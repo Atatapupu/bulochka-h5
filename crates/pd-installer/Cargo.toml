@@ -1,0 +1,60 @@
+[workspace]
+
+[package]
+name = "pd-installer"
+version = "5.0.31"
+edition = "2024"
+description = "Hand2Note 5 — Native Self-Contained Windows Setup & Uninstaller"
+build = "build.rs"
+
+[[bin]]
+name = "pd-pack"
+path = "src/pack.rs"
+
+[[bin]]
+name = "UninstallHand2Note5"
+path = "src/uninstall.rs"
+
+[[bin]]
+name = "Hand2Note5Setup"
+path = "src/setup.rs"
+
+[[bin]]
+name = "pd-sign"
+path = "src/sign.rs"
+
+[dependencies]
+zstd = "0.13"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+base64 = "0.22"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"

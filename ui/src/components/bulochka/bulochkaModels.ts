@@ -1,0 +1,52 @@
+import type { BulochkaAskModelDto } from '../../api/types';
+
+/** Real underlying model names from bulochka.gg ENGINE_CONFIG (no nicknames/jokes). */
+export const REAL_BULOCHKA_MODEL_NAMES: Record<string, string> = {
+  gemini: 'Gemini 4 Argon',
+  neon: 'Gemini 4 Neon',
+  carbon: 'Gemini 4 Carbon',
+  astra: 'GPT-6.2 Astra',
+  sol: 'GPT-6.2 SOL',
+  k3: 'Kimi K3.1 Pro',
+  opus: 'Claude Opus 5.5',
+  fable: 'Claude Fable 5.2',
+  deepseek: 'DeepSeek Flash',
+};
+
+/** Full fallback catalog matching bulochka.gg ENGINE_LABELS order when /api/v1/me hasn't loaded yet. */
+export const DEFAULT_BULOCHKA_MODELS: BulochkaAskModelDto[] = [
+  { id: 'gemini', label: 'Gemini 4 Argon', label_ru: 'Аргоновая', label_en: 'Gemini 4 Argon', credits: 1, efforts: ['low', 'medium', 'high'] },
+  { id: 'neon', label: 'Gemini 4 Neon', label_ru: 'Неоновая', label_en: 'Gemini 4 Neon', credits: 1, efforts: ['low', 'medium', 'high'] },
+  { id: 'carbon', label: 'Gemini 4 Carbon', label_ru: 'Угольная', label_en: 'Gemini 4 Carbon', credits: 1, efforts: ['low', 'medium', 'high'] },
+  { id: 'astra', label: 'GPT-6.2 Astra', label_ru: 'Космобулка', label_en: 'GPT-6.2 Astra', credits: 1, efforts: ['medium', 'high', 'xhigh'] },
+  { id: 'sol', label: 'GPT-6.2 SOL', label_ru: 'Солнечная', label_en: 'GPT-6.2 SOL', credits: 1, efforts: ['medium', 'high', 'xhigh'] },
+  { id: 'k3', label: 'Kimi K3.1 Pro', label_ru: 'Кимчи', label_en: 'Kimi K3.1 Pro', credits: 1, efforts: ['high'] },
+  { id: 'opus', label: 'Claude Opus 5.5', label_ru: 'Венская', label_en: 'Claude Opus 5.5', credits: 2, efforts: ['medium', 'high', 'xhigh'] },
+  { id: 'fable', label: 'Claude Fable 5.2', label_ru: 'Фаберже', label_en: 'Claude Fable 5.2', credits: 3, efforts: ['medium', 'high', 'xhigh'] },
+  { id: 'deepseek', label: 'DeepSeek Flash', label_ru: 'Китайская', label_en: 'DeepSeek Flash', credits: 1, efforts: ['high', 'max'] },
+];
+
+/** Real model name without jokes/nicknames (used on EN buttons and ALWAYS on hover tooltips). */
+export function getBulochkaRealModelName(m: Pick<BulochkaAskModelDto, 'id' | 'label'>): string {
+  return REAL_BULOCHKA_MODEL_NAMES[m.id] || m.label || m.id;
+}
+
+/** Button display label: playful Russian names on RU, clean real model names on EN. */
+export function getBulochkaModelButtonLabel(
+  m: Pick<BulochkaAskModelDto, 'id' | 'label' | 'label_ru'>,
+  lang: 'ru' | 'en'
+): string {
+  if (lang === 'ru') {
+    return m.label_ru || getBulochkaRealModelName(m);
+  }
+  return getBulochkaRealModelName(m);
+}
+
+/** Hover tooltip: always shows the actual underlying model name (never repeats the playful nickname). */
+export function getBulochkaModelTooltip(
+  m: Pick<BulochkaAskModelDto, 'id' | 'label' | 'credits'>,
+  lang: 'ru' | 'en'
+): string {
+  const real = getBulochkaRealModelName(m);
+  return `${real} · ${m.credits} ${lang === 'ru' ? 'кр.' : 'cr.'}`;
+}

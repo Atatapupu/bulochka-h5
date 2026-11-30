@@ -1,0 +1,779 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Ban,
+  BookOpen,
+  Compass,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  BulochkaStatusDto,
+  BulochkaStudySetRecord,
+  HandDetailResponse,
+  StudySetDetailResponse,
+  StudySetHandItemDto,
+  SubjectSpec,
+} from '../../api/types';
+import { useI18n } from '../../i18n';
+import { fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { CardRow } from '../CardTile';
+import { PdSelect } from '../PdSelect';
+import { VisualTableReplayer } from '../hand/VisualTableReplayer';
+import {
+  BulochkaHandPanel,
+  buildHeroDecisionStepMap,
+  bulochkaActionLabel,
+  bulochkaStreetLabel,
+  zoneCssClass,
+} from './BulochkaHandPanel';
+
+const SINGLE_EVALS_ID = '__single_evals__';
+
+const ACTION_COLOR_VAR: Record<string, string> = {
+  fold: 'var(--a-fold, #6f7785)',
+  check: 'var(--a-check, #5ba4cf)',
+  call: 'var(--a-call, #46b978)',
+  raise: 'var(--a-raise, #e8b873)',
+  allin: 'var(--a-allin, #e05252)',
+};
+
+function isStudyActiveStatus(status?: string | null): boolean {
+  const s = (status || '').trim().toLowerCase();
+  return s === 'running' || s === 'queued' || s === 'processing' || s === 'uploading';
+}
+
+function normalizeConsensusAction(raw?: string | null): 'fold' | 'check' | 'call' | 'raise' | 'allin' | '' {
+  const s = (raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s.includes('allin') || s.includes('all-in') || s.includes('all_in')) return 'allin';
+  if (s.includes('raise') || s.includes('bet')) return 'raise';
+  if (s.includes('call')) return 'call';
+  if (s.includes('check')) return 'check';
+  if (s.includes('fold')) return 'fold';
+  return '';
+}
+
+function zonePillClass(zone: string): string {
+  if (zone === 'ok') return 'zone-ok';
+  return zoneCssClass(zone);
+}
+
+interface BulochkaStudySpotsPaneProps {
+  dbKey: string;
+  subject: SubjectSpec;
+  bulochkaStatus: BulochkaStatusDto | null;
+  pendingStudySetId?: string | null;
+  onConsumedPendingStudySet?: () => void;
+  onBulochkaChanged: () => void;
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
+  dbKey,
+  subject,
+  bulochkaStatus,
+  pendingStudySetId,
+  onConsumedPendingStudySet,
+  onBulochkaChanged,
+  onNotify,
+}) => {
+  const { lang, tr } = useI18n();
+  const [sets, setSets] = useState<BulochkaStudySetRecord[]>([]);
+  const [loadingSets, setLoadingSets] = useState(false);
+  const [selectedSetId, setSelectedSetId] = useState<string>(SINGLE_EVALS_ID);
+  const [detail, setDetail] = useState<StudySetDetailResponse | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+
+  // Local instant filters inside active study set
+  const [zoneFilter, setZoneFilter] = useState<'all' | 'ok' | '10-20%' | '<10%'>('all');
+  const [streetFilter, setStreetFilter] = useState<string>('');
+  const [consensusFilter, setConsensusFilter] = useState<string>('');
+
+  // Embedded replayer + BulochkaHandPanel
+  const [selectedUid, setSelectedUid] = useState<number | null>(null);
+  const [selectedHand, setSelectedHand] = useState<HandDetailResponse | null>(null);
+  const [loadingHand, setLoadingHand] = useState(false);
+  const [stepIdx, setStepIdx] = useState(0);
+  const [unitMode, setUnitMode] = useState<'bb' | 'cash'>('bb');
+  const [maskNames, setMaskNames] = useState(false);
+
+  const pollRef = useRef<number | null>(null);
+  const heroPid = subject.kind === 'player' ? subject.player_id : null;
+  const aliasId = subject.kind === 'alias' ? subject.alias_id : null;
+
+  const loadSets = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!dbKey) {
+        setSets([]);
+        return;
+      }
+      setLoadingSets(true);
+      try {
+        const res = await api.bulochkaStudySets(signal);
+        if (signal?.aborted) return;
+        setSets(res.sets);
+        if (pendingStudySetId) {
+          setSelectedSetId(pendingStudySetId);
+          onConsumedPendingStudySet?.();
+        } else if (
+          selectedSetId !== SINGLE_EVALS_ID &&
+          !res.sets.some((s) => s.set_id === selectedSetId)
+        ) {
+          setSelectedSetId(res.sets[0]?.set_id ?? SINGLE_EVALS_ID);
+        } else if (selectedSetId === SINGLE_EVALS_ID && res.sets.length > 0 && !detail) {
+          setSelectedSetId(res.sets[0].set_id);
+        }
+      } catch {
+        if (!signal?.aborted) setSets([]);
+      } finally {
+        if (!signal?.aborted) setLoadingSets(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dbKey]
+  );
+
+  useEffect(() => {
+    if (pendingStudySetId) {
+      setSelectedSetId(pendingStudySetId);
+      setZoneFilter('all');
+      setStreetFilter('');
+      setConsensusFilter('');
+      onConsumedPendingStudySet?.();
+      void loadSets();
+    }
+  }, [pendingStudySetId, onConsumedPendingStudySet, loadSets]);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void loadSets(ac.signal);
+    return () => ac.abort();
+  }, [loadSets]);
+
+  const loadDetail = useCallback(
+    async (setId: string, signal?: AbortSignal, silent = false) => {
+      if (!dbKey || !setId) return;
+      if (!silent) setLoadingDetail(true);
+      try {
+        const res = await api.bulochkaStudySetDetail(
+          setId,
+          setId === SINGLE_EVALS_ID
+            ? {
+                hero_player_id: heroPid,
+                alias_id: aliasId,
+              }
+            : undefined,
+          signal
+        );
+        if (signal?.aborted) return;
+        setDetail(res);
+        setSets((prev) => {
+          if (setId === SINGLE_EVALS_ID) return prev;
+          const idx = prev.findIndex((s) => s.set_id === res.set.set_id);
+          if (idx === -1) return [res.set, ...prev];
+          const copy = [...prev];
+          copy[idx] = res.set;
+          return copy;
+        });
+      } catch {
+        if (!signal?.aborted && !silent) setDetail(null);
+      } finally {
+        if (!signal?.aborted && !silent) setLoadingDetail(false);
+      }
+    },
+    [dbKey, heroPid, aliasId]
+  );
+
+  useEffect(() => {
+    setZoneFilter('all');
+    setStreetFilter('');
+    setConsensusFilter('');
+    setSelectedUid(null);
+    setSelectedHand(null);
+    const ac = new AbortController();
+    void loadDetail(selectedSetId, ac.signal, false);
+    return () => ac.abort();
+  }, [selectedSetId, loadDetail]);
+
+  const detailActive = isStudyActiveStatus(detail?.set.status);
+
+  // Live 1.5s progress polling while study set evaluates or upload runs
+  useEffect(() => {
+    if (!detailActive || !selectedSetId || selectedSetId === SINGLE_EVALS_ID) return;
+    let cancelled = false;
+    const tick = async () => {
+      await loadDetail(selectedSetId, undefined, true);
+      if (cancelled) return;
+      pollRef.current = window.setTimeout(() => void tick(), 1500);
+    };
+    pollRef.current = window.setTimeout(() => void tick(), 1500);
+    return () => {
+      cancelled = true;
+      if (pollRef.current != null) window.clearTimeout(pollRef.current);
+    };
+  }, [detailActive, selectedSetId, loadDetail]);
+
+  // Trigger parent Bulochka account refresh once a running set completes
+  const prevStatusRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const cur = detail?.set.status;
+    if (
+      prevStatusRef.current &&
+      isStudyActiveStatus(prevStatusRef.current) &&
+      cur &&
+      !isStudyActiveStatus(cur)
+    ) {
+      onBulochkaChanged();
+    }
+    prevStatusRef.current = cur;
+  }, [detail?.set.status, onBulochkaChanged]);
+
+  const items = detail?.items ?? [];
+
+  const filteredItems = useMemo(() => {
+    return items.filter((item) => {
+      if (zoneFilter !== 'all') {
+        if (!item.eval) return false;
+        const z = item.worst_zone || 'ok';
+        if (zoneFilter === 'ok' && z !== 'ok') return false;
+        if (zoneFilter === '10-20%' && z !== '10-20%') return false;
+        if (zoneFilter === '<10%' && z !== '<10%') return false;
+      }
+      if (streetFilter) {
+        const focusMatch = detail?.set.focus_street
+          ? item.focus_street_matched &&
+            detail.set.focus_street.toLowerCase() === streetFilter
+          : false;
+        const anyStreetDec = item.eval?.decisions.some(
+          (d) => (d.street || '').toLowerCase() === streetFilter
+        );
+        if (!focusMatch && !anyStreetDec && item.primary_street !== streetFilter) {
+          return false;
+        }
+      }
+      if (consensusFilter) {
+        const norm = normalizeConsensusAction(item.focus_models_consensus);
+        if (norm !== consensusFilter) return false;
+      }
+      return true;
+    });
+  }, [items, zoneFilter, streetFilter, consensusFilter, detail?.set.focus_street]);
+
+  const selectedItem: StudySetHandItemDto | null = useMemo(
+    () => filteredItems.find((i) => i.hand_uid === selectedUid) ?? filteredItems[0] ?? null,
+    [filteredItems, selectedUid]
+  );
+
+  // Load HandDetail + auto-jump replayer to exact focus street decision index!
+  useEffect(() => {
+    if (!selectedItem) {
+      setSelectedHand(null);
+      return;
+    }
+    const ac = new AbortController();
+    setLoadingHand(true);
+    api
+      .getHand(selectedItem.hand_uid, selectedItem.hero_player_id || heroPid, ac.signal)
+      .then((h) => {
+        if (ac.signal.aborted) return;
+        setSelectedHand(h);
+        const stepMap = buildHeroDecisionStepMap(h);
+        const decIdx = selectedItem.focus_dec_index ?? 0;
+        const targetIdx =
+          decIdx < stepMap.length ? stepMap[decIdx] : Math.max(0, h.steps.length - 1);
+        setStepIdx(targetIdx);
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setSelectedHand(null);
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoadingHand(false);
+      });
+    return () => ac.abort();
+  }, [
+    selectedItem?.hand_uid,
+    selectedItem?.hero_player_id,
+    selectedItem?.focus_dec_index,
+    heroPid,
+  ]);
+
+  const handleCancelSet = async () => {
+    if (!detail || cancelling || detail.set.set_id === SINGLE_EVALS_ID) return;
+    setCancelling(true);
+    try {
+      await api.bulochkaStudySetCancel(detail.set.set_id);
+      await loadDetail(detail.set.set_id, undefined, true);
+      onNotify('info', tr('Оценка спота остановлена.', 'Spot evaluation cancelled.'));
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Не удалось остановить набор', 'Cancel failed')
+      );
+    } finally {
+      setCancelling(false);
+    }
+  };
+
+  const handleDeleteSet = async () => {
+    if (!detail || deleting || detail.set.set_id === SINGLE_EVALS_ID) return;
+    setDeleting(true);
+    try {
+      const targetId = detail.set.set_id;
+      await api.bulochkaStudySetDelete(targetId);
+      setSets((prev) => prev.filter((s) => s.set_id !== targetId));
+      const remaining = sets.filter((s) => s.set_id !== targetId);
+      setSelectedSetId(remaining[0]?.set_id ?? SINGLE_EVALS_ID);
+      onNotify(
+        'info',
+        tr(
+          'Набор удалён (локальный кэш разборов сохранён).',
+          'Study set deleted (local evaluation cache preserved).'
+        )
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка удаления набора', 'Delete failed')
+      );
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const handleMarkMetaOptimistic = useCallback(
+    (handUid: number, patch: { reviewed?: boolean; starred?: boolean }) => {
+      setDetail((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          items: prev.items.map((it) =>
+            it.hand_uid === handUid
+              ? {
+                  ...it,
+                  reviewed: patch.reviewed ?? it.reviewed,
+                  starred: patch.starred ?? it.starred,
+                }
+              : it
+          ),
+        };
+      });
+    },
+    []
+  );
+
+  const summary = detail?.summary ?? null;
+  const curSet = detail?.set ?? null;
+  const pctDone =
+    curSet && curSet.total_hands > 0
+      ? Math.min(100, Math.round((curSet.done_hands / curSet.total_hands) * 100))
+      : 0;
+
+  return (
+    <div className="bul-study-layout">
+      {/* Left Sidebar: Saved Spot Sets + Virtual Single Evals */}
+      <aside className="bul-study-sidebar pd-panel" aria-label={tr('Наборы разбора спотов', 'Spot study sets')}>
+        <div className="bul-study-side-head">
+          <span>{tr('Сохранённые споты', 'Saved Spots')}</span>
+          <button
+            type="button"
+            className="pd-btn xs ghost icon-only"
+            disabled={loadingSets}
+            onClick={() => void loadSets()}
+            title={tr('Обновить список наборов', 'Refresh study sets')}
+          >
+            <RefreshCw size={12} className={loadingSets ? 'spin' : undefined} />
+          </button>
+        </div>
+        <div className="bul-study-side-scroll">
+          {sets.map((s) => {
+            const active = selectedSetId === s.set_id;
+            const isRun = isStudyActiveStatus(s.status);
+            return (
+              <button
+                key={s.set_id}
+                type="button"
+                className={`bul-study-set-item ${active ? 'active' : ''}`}
+                onClick={() => setSelectedSetId(s.set_id)}
+              >
+                <div className="bul-study-set-top">
+                  <span className="bul-study-set-name" title={s.name}>
+                    {s.name}
+                  </span>
+                  {isRun ? <span className="pop-eval-dot" /> : null}
+                </div>
+                <div className="bul-study-set-meta">
+                  <span className="pd-badge" style={{ fontSize: 10 }}>
+                    {s.mode === 'study_all' ? tr('Все ходы', 'All actions') : tr('Ошибки', 'Mistakes')}
+                  </span>
+                  <span className="num faint">
+                    {fmtInt(s.done_hands)}/{fmtInt(s.total_hands)}
+                  </span>
+                  <span className="faint">{fmtDateCompact(s.created_at)}</span>
+                </div>
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            className={`bul-study-set-item ${selectedSetId === SINGLE_EVALS_ID ? 'active' : ''}`}
+            onClick={() => setSelectedSetId(SINGLE_EVALS_ID)}
+          >
+            <div className="bul-study-set-top">
+              <span className="bul-study-set-name">
+                <BookOpen size={12} style={{ verticalAlign: -2, marginRight: 5, color: 'var(--accent)' }} />
+                {tr('Одиночные разборы', 'Single Evaluations')}
+              </span>
+            </div>
+            <div className="bul-study-set-meta">
+              <span className="faint">
+                {tr('Кэш /evaluate активного игрока', 'Cached /evaluate hands')}
+              </span>
+            </div>
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content: Summary Header + Filters + Hand List + Replayer/Panel */}
+      <div className="bul-study-main">
+        {curSet ? (
+          <div className="bul-study-summary pd-panel">
+            <div className="bul-study-sum-head">
+              <div style={{ minWidth: 0, display: 'grid', gap: 2 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <b style={{ fontSize: 13.5 }}>{curSet.name}</b>
+                  <span className="pd-badge gold" style={{ fontSize: 10 }}>
+                    {curSet.mode === 'study_all' ? tr('Все ходы моделей', 'All Model Actions') : tr('Ошибки <20%', 'Mistakes <20%')}
+                  </span>
+                  {curSet.focus_street ? (
+                    <span className="pd-badge" style={{ fontSize: 10 }}>
+                      <Compass size={10} style={{ marginRight: 3 }} />
+                      {bulochkaStreetLabel(curSet.focus_street, lang)}
+                    </span>
+                  ) : null}
+                  {curSet.status === 'cancelled' ? (
+                    <span className="pd-badge" style={{ fontSize: 10, color: 'var(--warn)' }}>
+                      {tr('Остановлен', 'Cancelled')}
+                    </span>
+                  ) : curSet.status === 'error' ? (
+                    <span className="pd-badge" style={{ fontSize: 10, color: 'var(--a-allin)' }}>
+                      {tr('Ошибка', 'Error')}
+                    </span>
+                  ) : isStudyActiveStatus(curSet.status) ? (
+                    <span className="pd-badge" style={{ fontSize: 10, color: 'var(--accent)' }}>
+                      {fmtInt(curSet.done_hands)}/{fmtInt(curSet.total_hands)} ({pctDone}%)
+                    </span>
+                  ) : null}
+                </div>
+                <div className="faint" style={{ fontSize: 11.5 }}>
+                  {curSet.subject_label}
+                  {summary ? (
+                    <>
+                      {' · '}
+                      {tr('разобрано', 'evaluated')}: <b>{fmtInt(summary.evaluated_hands)}</b>
+                      {summary.ok_hands > 0 ? <> · OK: <b style={{ color: 'var(--hero)' }}>{fmtInt(summary.ok_hands)}</b></> : null}
+                      {summary.zone_10_20_hands > 0 ? <> · 10–20%: <b style={{ color: 'var(--warn)' }}>{fmtInt(summary.zone_10_20_hands)}</b></> : null}
+                      {summary.zone_lt10_hands > 0 ? <> · &lt;10%: <b style={{ color: 'var(--a-allin)' }}>{fmtInt(summary.zone_lt10_hands)}</b></> : null}
+                      {summary.failed_hands > 0 ? <> · {tr('ошибок расчёта', 'failed')}: {fmtInt(summary.failed_hands)}</> : null}
+                    </>
+                  ) : null}
+                  {curSet.error_text ? ` · ${curSet.error_text}` : ''}
+                </div>
+              </div>
+
+              {curSet.set_id !== SINGLE_EVALS_ID ? (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                  {isStudyActiveStatus(curSet.status) ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      disabled={cancelling}
+                      onClick={() => void handleCancelSet()}
+                    >
+                      <Ban size={12} />
+                      {cancelling ? tr('Стоп…', 'Stopping…') : tr('Остановить', 'Stop')}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost-danger"
+                    disabled={deleting}
+                    onClick={() => void handleDeleteSet()}
+                    title={tr('Удалить этот набор (оценённые руки останутся в кэше)', 'Delete study set (keeps cached evals)')}
+                  >
+                    <Trash2 size={12} />
+                    {tr('Удалить', 'Delete')}
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
+            {isStudyActiveStatus(curSet.status) && curSet.total_hands > 0 ? (
+              <div className="bul-progress-track">
+                <div className="bul-progress-fill" style={{ width: `${pctDone}%` }} />
+              </div>
+            ) : null}
+
+            {/* Arithmetic-Mean Model Action Frequencies (STRICTLY arithmetic means + explicit sample size n, zero medians!) */}
+            {summary && summary.decision_samples > 0 ? (
+              <div className="bul-study-freq-box">
+                <div className="bul-study-freq-meta">
+                  <span>
+                    <b>{tr('Средние частоты моделей', 'Arithmetic Mean Model Frequencies')}</b>
+                    {summary.focus_street && summary.target_street_decisions > 0 ? (
+                      <> · {bulochkaStreetLabel(summary.focus_street, lang)}</>
+                    ) : summary.focus_street && summary.target_street_decisions === 0 ? (
+                      <> · {tr('все улицы (нет решений на целевой)', 'all streets (no target street decs)')}</>
+                    ) : (
+                      <> · {tr('все улицы', 'all streets')}</>
+                    )}
+                    {' · '}
+                    <span className="num">n = {fmtInt(summary.decision_samples)}</span> {tr('решений', 'decisions')}
+                  </span>
+                  {summary.avg_raise_size_pot_pct != null && summary.raise_size_samples > 0 ? (
+                    <span className="num dim">
+                      {tr('Средний сайз бет/рейза:', 'Mean bet/raise:')}{' '}
+                      <b style={{ color: 'var(--accent)' }}>{summary.avg_raise_size_pot_pct.toFixed(1)}%</b>{' '}
+                      (n = {fmtInt(summary.raise_size_samples)})
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="bul-study-freq-bar" aria-label={tr('Распределение действий моделей', 'Model action frequencies')}>
+                  {summary.action_frequencies
+                    .filter((af) => af.mean_pct >= 0.5)
+                    .map((af) => (
+                      <div
+                        key={af.action}
+                        style={{
+                          width: `${Math.max(0, af.mean_pct)}%`,
+                          background: ACTION_COLOR_VAR[af.action] || 'var(--accent)',
+                        }}
+                        title={`${bulochkaActionLabel(af.action, lang)}: ${af.mean_pct.toFixed(1)}%`}
+                      />
+                    ))}
+                </div>
+
+                <div className="bul-study-pills">
+                  {summary.action_frequencies.map((af) => (
+                    <span key={af.action} className="bul-study-freq-chip num">
+                      <i
+                        className="bul-legend-swatch"
+                        style={{ background: ACTION_COLOR_VAR[af.action] || 'var(--accent)' }}
+                      />
+                      <span>{bulochkaActionLabel(af.action, lang)}</span>
+                      <b>{af.mean_pct.toFixed(1)}%</b>
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
+            {/* Study Filters: Zone + Street + Model Consensus Action */}
+            <div className="bul-study-filters">
+              <div className="pd-seg sm" role="group" aria-label={tr('Зона решения', 'Decision zone')}>
+                {(
+                  [
+                    { id: 'all', label: `${tr('Все', 'All')} (${fmtInt(items.length)})` },
+                    { id: 'ok', label: `OK (${fmtInt(summary?.ok_hands ?? 0)})` },
+                    { id: '10-20%', label: `10–20% (${fmtInt(summary?.zone_10_20_hands ?? 0)})` },
+                    { id: '<10%', label: `<10% (${fmtInt(summary?.zone_lt10_hands ?? 0)})` },
+                  ] as const
+                ).map((z) => (
+                  <button
+                    key={z.id}
+                    type="button"
+                    aria-pressed={zoneFilter === z.id}
+                    onClick={() => setZoneFilter(z.id)}
+                  >
+                    {z.label}
+                  </button>
+                ))}
+              </div>
+
+              <PdSelect
+                size="sm"
+                ariaLabel={tr('Фильтр по улице', 'Street filter')}
+                value={streetFilter}
+                style={{ minWidth: 112, flex: '0 1 140px' }}
+                options={[
+                  { value: '', label: tr('Все улицы', 'All streets') },
+                  { value: 'preflop', label: tr('Префлоп', 'Preflop') },
+                  { value: 'flop', label: tr('Флоп', 'Flop') },
+                  { value: 'turn', label: tr('Тёрн', 'Turn') },
+                  { value: 'river', label: tr('Ривер', 'River') },
+                ]}
+                onChange={(v) => setStreetFilter(v)}
+              />
+
+              <div className="pd-seg sm bul-study-consensus-seg" role="group" aria-label={tr('Консенсус моделей', 'Model consensus action')}>
+                {(
+                  [
+                    { id: '', label: tr('Любой ход моделей', 'Any model move') },
+                    { id: 'fold', label: bulochkaActionLabel('fold', lang) },
+                    { id: 'check', label: bulochkaActionLabel('check', lang) },
+                    { id: 'call', label: bulochkaActionLabel('call', lang) },
+                    { id: 'raise', label: bulochkaActionLabel('raise', lang) },
+                    { id: 'allin', label: bulochkaActionLabel('allin', lang) },
+                  ] as const
+                ).map((cf) => (
+                  <button
+                    key={cf.id || 'any'}
+                    type="button"
+                    aria-pressed={consensusFilter === cf.id}
+                    onClick={() => setConsensusFilter(cf.id)}
+                  >
+                    {cf.label}
+                  </button>
+                ))}
+              </div>
+
+              <span className="faint num" style={{ marginLeft: 'auto', fontSize: 11.5 }}>
+                {tr('Показано:', 'Shown:')} <b>{fmtInt(filteredItems.length)}</b>
+              </span>
+            </div>
+          </div>
+        ) : null}
+
+        {loadingDetail && items.length === 0 ? (
+          <div className="pd-panel" style={{ flex: '1 1 0', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+            <span className="dim">{tr('Загрузка разбора спота…', 'Loading spot study…')}</span>
+          </div>
+        ) : filteredItems.length === 0 ? (
+          <div className="pd-panel" style={{ flex: '1 1 0', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+            <span className="dim" style={{ textAlign: 'center', maxWidth: 440 }}>
+              {selectedSetId === SINGLE_EVALS_ID && items.length === 0
+                ? tr(
+                    'Здесь появятся все наборы «Изучение спота» из попапов/отчётов и разовые /evaluate-разборы. Откройте любой стат в Попапах → Вычитка.',
+                    'Spot Study sets from Popups/Reports and single-hand /evaluate reviews appear here. Open any stat in Popups → Vychitka.'
+                  )
+                : tr('Нет раздач под выбранные фильтры.', 'No hands match active filters.')}
+            </span>
+          </div>
+        ) : (
+          <div className="vy-workspace">
+            <aside className="vy-list-pane" aria-label={tr('Раздачи спота', 'Spot study hands')}>
+              <div className="vy-list-scroll">
+                {filteredItems.map((it) => {
+                  const active = selectedItem?.hand_uid === it.hand_uid;
+                  const zone = it.eval ? it.worst_zone || 'ok' : it.status;
+                  return (
+                    <button
+                      key={`${it.ord}-${it.hand_uid}`}
+                      type="button"
+                      className={`vy-mistake-row ${active ? 'active' : ''} ${it.reviewed ? 'reviewed' : ''}`}
+                      onClick={() => setSelectedUid(it.hand_uid)}
+                    >
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <CardRow cards={it.hole_cards} width={20} flat tight emptyPlaceholder />
+                          <span className="pd-badge" style={{ fontSize: 10 }}>{it.position || '—'}</span>
+                          {it.primary_topic ? (
+                            <span className="pd-badge" style={{ fontSize: 10 }}>{it.primary_topic}</span>
+                          ) : null}
+                        </div>
+                        {it.eval ? (
+                          <span className={`bul-zone-pill ${zonePillClass(zone)}`}>
+                            {zone === 'ok' ? 'OK' : zone}
+                          </span>
+                        ) : (
+                          <span className="pd-badge" style={{ fontSize: 10 }}>
+                            {it.status === 'error'
+                              ? tr('ошибка', 'err')
+                              : tr('ждёт', 'pending')}
+                          </span>
+                        )}
+                      </div>
+
+                      {it.eval ? (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11.5 }}>
+                          <span>
+                            <span className="faint">
+                              {bulochkaStreetLabel(
+                                (it.focus_street_matched && curSet?.focus_street) || it.primary_street,
+                                lang
+                              )}:
+                            </span>{' '}
+                            <b>{bulochkaActionLabel(it.focus_hero_action, lang)}</b>
+                            <span className="faint"> → </span>
+                            <b style={{ color: 'var(--accent)' }}>
+                              {bulochkaActionLabel(it.focus_models_consensus, lang)}
+                            </b>
+                          </span>
+                          <span
+                            className="num"
+                            style={{
+                              fontWeight: 650,
+                              color: it.net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)',
+                            }}
+                          >
+                            {fmtSignedBb(it.net_bb, 1)}
+                          </span>
+                        </div>
+                      ) : it.error_text ? (
+                        <div className="faint" style={{ fontSize: 11 }}>{it.error_text}</div>
+                      ) : null}
+
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                        {it.board_cards.length > 0 ? (
+                          <CardRow cards={it.board_cards.slice(0, 5)} width={16} flat tight />
+                        ) : (
+                          <span className="faint" style={{ fontSize: 10.5 }}>{tr('Префлоп', 'Preflop')}</span>
+                        )}
+                        <span className="faint" style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <span className="num">{fmtDateCompact(it.timestamp_utc)}</span>
+                          {it.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
+                          {it.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </aside>
+
+            <section className="vy-detail-pane">
+              <div className="bul-replayer-pane">
+                {loadingHand && !selectedHand ? (
+                  <div className="pd-empty" style={{ margin: 'auto' }}>
+                    {tr('Загрузка раздачи…', 'Loading hand…')}
+                  </div>
+                ) : selectedHand ? (
+                  <VisualTableReplayer
+                    hand={selectedHand}
+                    stepIdx={stepIdx}
+                    onStepChange={setStepIdx}
+                    unitMode={unitMode}
+                    onUnitModeChange={setUnitMode}
+                    maskNames={maskNames}
+                    onMaskNamesChange={setMaskNames}
+                  />
+                ) : (
+                  <div className="pd-empty" style={{ margin: 'auto' }}>
+                    {tr('Выберите раздачу слева', 'Select a hand on the left')}
+                  </div>
+                )}
+              </div>
+
+              {selectedHand ? (
+                <BulochkaHandPanel
+                  hand={selectedHand}
+                  targetPlayerId={selectedItem?.hero_player_id || heroPid}
+                  currentStepIdx={stepIdx}
+                  onSelectStep={setStepIdx}
+                  bulochkaStatus={bulochkaStatus}
+                  onMarkMetaChanged={handleMarkMetaOptimistic}
+                  onBulochkaChanged={onBulochkaChanged}
+                  onNotify={onNotify}
+                />
+              ) : null}
+            </section>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,6109 @@
+pub mod config_store;
+pub mod dedup;
+pub mod error;
+pub mod meta;
+pub mod segment;
+
+pub use config_store::{
+    default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
+    remap_folder_prefix, CustomStatRecord, GlobalConfigStore, PopupSummaryRecord,
+    ScriptPresetRecord, SETTING_BULOCHKA_API_KEY, SETTING_BULOCHKA_ASK_EFFORT,
+    SETTING_BULOCHKA_ASK_MODEL, SETTING_BULOCHKA_BASE_URL, SETTING_BULOCHKA_INSTALL_ID,
+    SETTING_BULOCHKA_SHOW_PROMO, SETTING_DB_SUMMARIES_CACHE, SETTING_H2N_CONFIG_DIR,
+    SETTING_HERO_NICK_PRESETS, SETTING_IMPORT_RENAME_HERO_ENABLED,
+    SETTING_IMPORT_RENAME_HERO_NICK, SETTING_LAST_DB_PATH, SETTING_LAST_SUBJECT_BY_DB,
+    SETTING_RECENT_DBS, SETTING_RESEARCH_PRESET_FOLDERS, SETTING_SIZING_BUCKETS,
+    SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN, SETTING_UI_LANGUAGE, SETTING_UI_PREFS,
+    SETTING_UI_THEME,
+};
+pub use dedup::{
+    full_hole_card_count, seat_exposed_bit, CardOverlayRec, DedupEntry, DedupReadHandle,
+    DedupStore, HandLocation, UNKNOWN_EXPOSED_MASK,
+};
+pub use error::{Result, StorageError};
+pub use meta::{
+    quarantine_fingerprint, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
+    BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
+    BulochkaUploadRecord, CohortRecord, MetaStore, PlayerInfo, PlayerMarkRecord,
+    PlayerSummaryDelta, PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord,
+    PlayerSummaryRow, PopupRecord, QuarantineRecord, ResearchRunRecord, UploadRecord,
+};
+pub use segment::{
+    read_segment_header, segment_dir_name, EventBlockEntry, PlayerBlockEntry, SegmentReader,
+    SegmentWriter, BLOCK_LRU_SLOTS, EVENT_BLOCK_HANDS, PLAYER_BLOCK_RECS, RAW_BLOCK_HANDS,
+    SEGMENT_VERSION, SEGMENT_VERSION_V1, SEGMENT_VERSION_V2, ZSTD_COLUMN_LEVEL,
+    ZSTD_COMPRESSION_LEVEL,
+};
+
+use error::{atomic_write_file, now_unix_secs};
+use pd_model::{
+    compute_hand_dedup_key, compute_tournament_hash, hand_flags, pf_flags, CanonicalHand,
+    EventV2Rec, GameFormat, HandRec, PlayerHandRec, QuarantineReason, Room,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::hash::{BuildHasherDefault, Hasher};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Identity hasher for already-hashed `u64` keys (e.g. `dedup_key` = XXH3-64).
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+/// Fast non-cryptographic FxHash for short player nicknames and `(u8, &str)` keys in ingest hot paths.
+#[derive(Default)]
+struct FxBytesHasher(u64);
+
+impl FxBytesHasher {
+    const K: u64 = 0x517cc1b727220a95;
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxBytesHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]);
+            self.add(word);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+            self.add(word);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            self.add(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add(i as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+type FastStrMap<V> = HashMap<String, V, BuildHasherDefault<FxBytesHasher>>;
+
+/// Sentinel value in `Database::cached_disk_bytes` indicating uncomputed / invalidated cache.
+const DISK_BYTES_UNSET: u64 = u64::MAX;
+
+/// Bitmask of all tournament `GameFormat` variants for fast segment pruning during tournament backfill.
+const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
+    | (1u32 << (GameFormat::Pko as u32))
+    | (1u32 << (GameFormat::MysteryBounty as u32))
+    | (1u32 << (GameFormat::BlastSpin as u32))
+    | (1u32 << (GameFormat::Sng as u32));
+
+/// Live atomic progress counter updated while opening a large multi-segment `.pddb` database.
+#[derive(Default, Debug)]
+pub struct DbOpenProgress {
+    pub segments_total: AtomicUsize,
+    pub segments_done: AtomicUsize,
+    pub cancel: AtomicBool,
+}
+
+/// Summary returned by [`Database::backfill_tournament_hashes`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TournamentBackfillReport {
+    pub segments_scanned: usize,
+    pub segments_written: usize,
+    pub hands_tagged: u64,
+}
+
+pub const DB_FORMAT_VERSION: u32 = 2;
+pub const MIN_SUPPORTED_DB_FORMAT_VERSION: u32 = 1;
+pub const COMPACT_MAX_HANDS_PER_SEGMENT: usize = 500_000;
+
+/// Flush batched in-memory `player_summary` deltas into SQLite once every 20 chunks (~1M hands)
+/// or once the in-memory delta map reaches 500k unique players, eliminating 95% of random 4-index
+/// B-tree WAL write amplification on 10M–500M-hand MTT imports.
+const SUMMARY_FLUSH_INTERVAL_CHUNKS: u32 = 20;
+const SUMMARY_FLUSH_MAX_PLAYERS: usize = 500_000;
+
+/// Options controlling how incoming hands are written into `.pddb` v2 segments.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IngestOptions {
+    /// When `true` (default), verbatim raw hand text is stored in zstd level-3 blocks (`raw_blocks.zst`).
+    /// When `false`, zero raw text blocks are written, saving ~200 B/hand on massive mining archives.
+    pub store_raw_text: bool,
+}
+
+impl Default for IngestOptions {
+    fn default() -> Self {
+        Self {
+            store_raw_text: true,
+        }
+    }
+}
+
+/// Active state handle for an in-progress streaming chunked upload (`begin_streaming_upload` ->
+/// `append_upload_chunk` × N -> `finish_streaming_upload`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamingUploadHandle {
+    pub upload_id: u32,
+    pub source_path: String,
+    pub options: IngestOptions,
+    pub created_at: i64,
+    pub chunks_written: u32,
+    pub segment_ids: Vec<u32>,
+    pub hands_parsed: u64,
+    pub hands_inserted: u64,
+    pub hands_deduped: u64,
+    pub cards_merged: u64,
+    pub hands_quarantined: u64,
+    pub first_hand_uid: Option<u64>,
+    pub last_hand_uid: Option<u64>,
+    pub rooms: BTreeSet<String>,
+    /// Deferred in-memory `player_summary` deltas flushed periodically & on upload finish
+    /// (prevents O(N_players × 4 B-trees) SQLite thrashing every 50k chunk on multi-million MTT DBs).
+    #[serde(skip)]
+    pub pending_summary_deltas: HashMap<u64, PlayerSummaryDelta>,
+    /// Running count of quarantine rows written to SQLite for this upload (avoids `SELECT COUNT(*)`).
+    #[serde(skip)]
+    pub quarantine_logged_sqlite: u64,
+}
+
+/// Summary returned by [`Database::append_upload_chunk`] for a single flushed chunk.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChunkReceipt {
+    pub upload_id: u32,
+    pub chunk_index: u32,
+    pub segment_id: Option<u32>,
+    pub hands_parsed: u64,
+    pub hands_inserted: u64,
+    pub hands_deduped: u64,
+    pub cards_merged: u64,
+    pub hands_quarantined: u64,
+    pub first_hand_uid: Option<u64>,
+    pub last_hand_uid: Option<u64>,
+    pub rooms: Vec<String>,
+}
+
+/// Persistent manifest stored at `<db>.pddb/manifest.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DbManifest {
+    pub format_version: u32,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub next_segment_id: u32,
+    pub next_hand_uid: u64,
+    pub next_upload_id: u32,
+    pub active_segments: Vec<u32>,
+    /// Set `true` while deferred `player_summary` deltas exist in RAM; if the app crashes mid-import,
+    /// `open_internal` detects `summary_dirty == true` and automatically rebuilds `player_summary`.
+    #[serde(default)]
+    pub summary_dirty: bool,
+    /// Committed entry count in `dedup.idx` / `dedup_masks.bin` for crash-tail truncation on open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_committed_count: Option<u64>,
+}
+
+impl DbManifest {
+    fn new() -> Self {
+        let now = now_unix_secs();
+        Self {
+            format_version: DB_FORMAT_VERSION,
+            created_at: now,
+            updated_at: now,
+            next_segment_id: 1,
+            next_hand_uid: 1,
+            next_upload_id: 1,
+            active_segments: Vec::new(),
+            summary_dirty: false,
+            dedup_committed_count: Some(0),
+        }
+    }
+}
+
+/// Prepared segment payload returned by [`Database::prepare_upload_chunk`] so the heavy
+/// parallel sort + Zstd compression + disk write can execute **off `db_arc.write()`** without
+/// stalling concurrent UI readers.
+pub struct PreparedChunkWork {
+    upload_id: u32,
+    source_str: String,
+    created_at: i64,
+    hands_parsed: u64,
+    hands_inserted: u64,
+    hands_deduped: u64,
+    cards_merged: u64,
+    hands_quarantined: u64,
+    first_hand_uid: Option<u64>,
+    last_hand_uid: Option<u64>,
+    next_hand_uid: u64,
+    next_segment_id: u32,
+    segment_id: Option<u32>,
+    segment_dir: Option<PathBuf>,
+    writer: Option<SegmentWriter>,
+    new_dedup_entries: Vec<DedupEntry>,
+    new_dedup_masks: Vec<u16>,
+    new_overlays: Vec<CardOverlayRec>,
+    quarantined: Vec<(String, String, QuarantineReason)>,
+    chunk_rooms: BTreeSet<String>,
+}
+
+/// Finished segment ready to be registered in [`Database::commit_prepared_chunk`] under a brief write lock.
+pub struct BuiltChunkWork {
+    upload_id: u32,
+    source_str: String,
+    created_at: i64,
+    hands_parsed: u64,
+    hands_inserted: u64,
+    hands_deduped: u64,
+    cards_merged: u64,
+    hands_quarantined: u64,
+    first_hand_uid: Option<u64>,
+    last_hand_uid: Option<u64>,
+    next_hand_uid: u64,
+    next_segment_id: u32,
+    segment_id: Option<u32>,
+    reader: Option<SegmentReader>,
+    new_dedup_entries: Vec<DedupEntry>,
+    new_dedup_masks: Vec<u16>,
+    new_overlays: Vec<CardOverlayRec>,
+    summary_deltas: Vec<(u64, PlayerSummaryDelta)>,
+    quarantined: Vec<(String, String, QuarantineReason)>,
+    chunk_rooms: BTreeSet<String>,
+}
+
+impl PreparedChunkWork {
+    /// Runs parallel summary accumulation, parallel player sort, parallel Zstd compression,
+    /// disk writes, and mmap open completely lock-free. Cleans up the partial segment directory on error.
+    pub fn build_segment(mut self) -> Result<BuiltChunkWork> {
+        let mut summary_deltas: Vec<(u64, PlayerSummaryDelta)> = Vec::new();
+        let reader = if let (Some(writer), Some(seg_dir)) =
+            (self.writer.take(), self.segment_dir.as_ref())
+        {
+            summary_deltas = writer.compute_player_summaries();
+            match writer.finish().and_then(|_| SegmentReader::open(seg_dir)) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(seg_dir);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(BuiltChunkWork {
+            upload_id: self.upload_id,
+            source_str: self.source_str,
+            created_at: self.created_at,
+            hands_parsed: self.hands_parsed,
+            hands_inserted: self.hands_inserted,
+            hands_deduped: self.hands_deduped,
+            cards_merged: self.cards_merged,
+            hands_quarantined: self.hands_quarantined,
+            first_hand_uid: self.first_hand_uid,
+            last_hand_uid: self.last_hand_uid,
+            next_hand_uid: self.next_hand_uid,
+            next_segment_id: self.next_segment_id,
+            segment_id: self.segment_id,
+            reader,
+            new_dedup_entries: self.new_dedup_entries,
+            new_dedup_masks: self.new_dedup_masks,
+            new_overlays: self.new_overlays,
+            summary_deltas,
+            quarantined: self.quarantined,
+            chunk_rooms: self.chunk_rooms,
+        })
+    }
+}
+
+/// Summary returned by [`Database::ingest_hands`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UploadReceipt {
+    pub upload_id: u32,
+    pub segment_id: Option<u32>,
+    /// Number of verified canonical hands submitted (`hands_inserted + hands_deduped`).
+    pub hands_parsed: u64,
+    pub hands_inserted: u64,
+    pub hands_deduped: u64,
+    /// Number of seat hole-card sets newly revealed and merged via `card_overlay.log` (or in-batch merge).
+    pub cards_merged: u64,
+    pub hands_quarantined: u64,
+    pub first_hand_uid: Option<u64>,
+    pub last_hand_uid: Option<u64>,
+    pub rooms: Vec<String>,
+}
+
+/// Summary returned by [`Database::compact_segments`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompactionReport {
+    pub segments_before: usize,
+    pub segments_after: usize,
+    pub hands_kept: u64,
+    pub hands_purged: u64,
+    pub overlays_kept: u64,
+    pub overlays_purged: u64,
+}
+
+/// Live progress snapshot emitted during segmented database compaction.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CompactionProgress {
+    pub segments_done: usize,
+    pub segments_total: usize,
+    pub hands_done: u64,
+    pub hands_total: u64,
+    pub hands_kept: u64,
+    pub hands_purged: u64,
+}
+
+/// Immutable snapshot plan captured before non-blocking compaction starts.
+#[derive(Clone, Debug)]
+pub struct CompactionPlan {
+    pub old_seg_ids: Vec<u32>,
+    pub expected_tombstones: HashSet<u32>,
+    pub segments_before: usize,
+    pub hands_total: u64,
+    pub keep_raw_text: bool,
+    pub has_overlays: bool,
+    pub next_seg_id: u32,
+    pub segments_root: PathBuf,
+}
+
+/// Ready-to-compress segment writer emitted when a compacted chunk reaches
+/// `COMPACT_MAX_HANDS_PER_SEGMENT`, allowing heavy sort/zstd compression off the DB lock.
+pub struct ReadyCompactionWriter {
+    pub seg_id: u32,
+    pub seg_dir: PathBuf,
+    pub writer: SegmentWriter,
+}
+
+/// Outcome of processing one source segment slice during non-blocking compaction.
+pub enum CompactSegmentStep {
+    /// Source segment completed cleanly.
+    SegmentDone,
+    /// Current compacted writer reached `COMPACT_MAX_HANDS_PER_SEGMENT`; flush it off-lock
+    /// via [`CompactionBatch::finish_ready_writer`], then continue the same source segment.
+    NeedFlush(ReadyCompactionWriter),
+}
+
+/// Mutable staging state accumulated across non-blocking compaction steps.
+/// Call [`CompactionBatch::cleanup_staged`] on cancellation or error so zero orphan folders remain.
+pub struct CompactionBatch {
+    cur_writer: Option<(u32, PathBuf, SegmentWriter)>,
+    pub new_seg_ids: Vec<u32>,
+    new_seg_dirs: Vec<PathBuf>,
+    new_readers: Vec<SegmentReader>,
+    new_dedup_entries: Vec<DedupEntry>,
+    new_dedup_masks: Vec<u16>,
+    live_hand_uids: Option<HashSet<u64>>,
+    pub segments_done: usize,
+    pub hands_done: u64,
+    pub hands_kept: u64,
+    pub hands_purged: u64,
+}
+
+impl CompactionBatch {
+    pub fn new(plan: &CompactionPlan) -> Self {
+        Self {
+            cur_writer: None,
+            new_seg_ids: Vec::new(),
+            new_seg_dirs: Vec::new(),
+            new_readers: Vec::new(),
+            new_dedup_entries: Vec::new(),
+            new_dedup_masks: Vec::new(),
+            live_hand_uids: if plan.has_overlays {
+                Some(HashSet::new())
+            } else {
+                None
+            },
+            segments_done: 0,
+            hands_done: 0,
+            hands_kept: 0,
+            hands_purged: 0,
+        }
+    }
+
+    /// Take the final in-progress writer (if non-empty) so it can be flushed off the DB lock.
+    pub fn take_final_writer(&mut self) -> Option<ReadyCompactionWriter> {
+        let (seg_id, seg_dir, writer) = self.cur_writer.take()?;
+        if writer.is_empty() {
+            return None;
+        }
+        Some(ReadyCompactionWriter {
+            seg_id,
+            seg_dir,
+            writer,
+        })
+    }
+
+    /// Run heavy sort + zstd compression + `SegmentReader::open` OFF the database lock.
+    pub fn finish_ready_writer(&mut self, ready: ReadyCompactionWriter) -> Result<()> {
+        self.new_seg_dirs.push(ready.seg_dir.clone());
+        ready.writer.finish()?;
+        let reader = SegmentReader::open(&ready.seg_dir)?;
+        self.new_seg_ids.push(ready.seg_id);
+        self.new_readers.push(reader);
+        Ok(())
+    }
+
+    /// Release all staged Windows `mmap` handles and delete any staged segment directories on cancel/error.
+    pub fn cleanup_staged(mut self) {
+        self.cur_writer = None;
+        self.new_readers.clear();
+        for dir in self.new_seg_dirs.drain(..) {
+            if dir.exists() {
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+}
+
+/// High-level honest database statistics returned by [`Database::stats_summary`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DbStatsSummary {
+    pub path: String,
+    pub format_version: u32,
+    pub active_segments: usize,
+    pub total_hands: u64,
+    pub tombstoned_hands: u64,
+    pub total_events: u64,
+    pub total_player_hands: u64,
+    pub unique_players: u64,
+    pub uploads_count: u64,
+    pub tombstoned_uploads_count: u64,
+    pub quarantined_hands: u64,
+    pub card_overlays_live: u64,
+    pub min_timestamp_utc: Option<i64>,
+    pub max_timestamp_utc: Option<i64>,
+    pub disk_bytes: u64,
+}
+
+/// Fast zero-mmap database summary for inactive DB listings (reads ONLY `manifest.json`,
+/// 128-byte segment `header.bin` files, and 3 `COUNT(*)` SQLite queries — never opens
+/// `dedup.idx`, never loads `players` into RAM, and never mmaps segment payloads).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LightweightDbSummary {
+    pub stats: DbStatsSummary,
+    pub db_snapshot_sig: String,
+    /// Pairs of `(GameType as u8, hand_count)` sorted descending by count.
+    pub game_type_counts: Vec<(u8, u64)>,
+    /// Pairs of `(GameFormat as u8, hand_count)` sorted descending by count.
+    pub game_format_counts: Vec<(u8, u64)>,
+}
+
+/// Zero-copy borrowed view of one player's participation in a live hand,
+/// with any non-tombstoned `card_overlay.log` hole cards already merged into `player`.
+#[derive(Copy, Clone, Debug)]
+pub struct PlayerHandItem<'a> {
+    pub player: PlayerHandRec,
+    pub hand: &'a HandRec,
+    pub events: &'a [EventV2Rec],
+    pub segment_id: u32,
+}
+
+/// Complete hand fetched by [`Database::get_hand_by_uid`] (with merged overlay hole cards and raw text).
+#[derive(Clone, Debug)]
+pub struct StoredHand {
+    pub hand: HandRec,
+    pub events: Vec<EventV2Rec>,
+    pub players: Vec<PlayerHandRec>,
+    pub raw_text: String,
+    pub segment_id: u32,
+    pub local_idx: u32,
+}
+
+/// Lightweight `Sync` view over live card overlays and tombstoned uploads, safe to share
+/// across Rayon worker threads during parallel full-database scans.
+#[derive(Copy, Clone)]
+pub struct CardOverlayView<'a> {
+    dedup: &'a DedupStore,
+    tombstoned: &'a HashSet<u32>,
+}
+
+impl<'a> CardOverlayView<'a> {
+    #[inline]
+    pub fn apply(&self, rec: &mut PlayerHandRec) -> bool {
+        self.dedup.apply_overlay(rec, self.tombstoned)
+    }
+}
+
+/// Main facade over a local `.pddb` database directory (segmented `mmap` MergeTree + SQLite WAL metadata).
+pub struct Database {
+    root: PathBuf,
+    read_only: bool,
+    manifest: DbManifest,
+    meta: MetaStore,
+    dedup: DedupStore,
+    segments: Vec<SegmentReader>,
+    segment_idx_by_id: HashMap<u32, usize>,
+    tombstoned_uploads: HashSet<u32>,
+    /// Per-room cache (`room_id -> (player_name -> player_id)`) for zero-allocation ingest lookups.
+    player_cache: HashMap<u8, FastStrMap<u64>>,
+    /// Reverse lookup (`player_id -> (room_id, player_name)`) for O(1) display name resolution.
+    player_by_id: HashMap<u64, (u8, String)>,
+    /// In-progress streaming chunked uploads keyed by `upload_id`.
+    active_uploads: HashMap<u32, StreamingUploadHandle>,
+    /// Lazy cache of live quarantine entry fingerprints to avoid duplicating already-logged broken hands on re-import.
+    quarantine_seen: Option<HashSet<u64>>,
+    /// Cached database byte size on disk (`DISK_BYTES_UNSET` when uncomputed or invalidated after mutations).
+    cached_disk_bytes: AtomicU64,
+}
+
+// Compile-time guarantee that `Database` can live inside `Arc<RwLock<Database>>` for 100% concurrent reads!
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Database>();
+};
+
+impl Database {
+    /// Open an existing `.pddb` directory or initialize a brand-new one.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal_with_progress(path.as_ref(), false, None)
+    }
+
+    /// Open an existing `.pddb` directory (or create it) while reporting per-segment progress.
+    pub fn open_or_create_with_progress(
+        path: impl AsRef<Path>,
+        progress: Option<Arc<DbOpenProgress>>,
+    ) -> Result<Self> {
+        Self::open_internal_with_progress(path.as_ref(), false, progress)
+    }
+
+    /// Open an existing `.pddb` directory strictly read-only (`mmap` + SQLite read-only).
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_internal_with_progress(path.as_ref(), true, None)
+    }
+
+    /// Ultra-fast summary for inactive databases on disk (< 5 ms even on 500M-hand / 200+ segment DBs).
+    /// Reads ONLY `manifest.json`, 128-byte `header.bin` of each active segment, and 3 `COUNT(*)` SQL
+    /// queries from `meta.sqlite` (strictly read-only). NEVER opens `dedup.idx`, NEVER calls
+    /// `load_all_players()`, and NEVER `mmap`s `events.zst` / `player_hands.zst` / `raw_blocks.zst`.
+    pub fn read_lightweight_summary(path: impl AsRef<Path>) -> Result<LightweightDbSummary> {
+        let root = path.as_ref();
+        let manifest_path = root.join("manifest.json");
+        if !manifest_path.is_file() {
+            return Err(StorageError::NotFound(format!(
+                "database manifest not found at {}",
+                manifest_path.display()
+            )));
+        }
+        let text = fs::read_to_string(&manifest_path)?;
+        let manifest: DbManifest = serde_json::from_str(&text)?;
+        if manifest.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
+            || manifest.format_version > DB_FORMAT_VERSION
+        {
+            return Err(StorageError::UnsupportedVersion {
+                path: manifest_path,
+                found: manifest.format_version,
+                expected: DB_FORMAT_VERSION,
+            });
+        }
+
+        let meta_path = root.join("meta.sqlite");
+        let meta = MetaStore::open_or_create(&meta_path, true)?;
+        let tombstoned = meta.load_tombstoned_uploads()?;
+        let unique_players = meta.count_players()?;
+        let (uploads_count, tombstoned_uploads_count) = meta.count_uploads()?;
+        let quarantined_hands = meta.count_quarantine()?;
+        drop(meta);
+
+        let segments_dir = root.join("segments");
+        let has_tombstones = !tombstoned.is_empty();
+        let mut total_hands = 0u64;
+        let mut tombstoned_hands = 0u64;
+        let mut total_events = 0u64;
+        let mut total_player_hands = 0u64;
+        let mut min_ts: Option<i64> = None;
+        let mut max_ts: Option<i64> = None;
+        let mut gt_counts = [0u64; 5];
+        let mut fmt_counts = [0u64; 8];
+
+        let mut sig_buf = Vec::with_capacity(72 + manifest.active_segments.len() * 32);
+        sig_buf.extend_from_slice(&manifest.format_version.to_le_bytes());
+        sig_buf.extend_from_slice(&manifest.created_at.to_le_bytes());
+        sig_buf.extend_from_slice(&(manifest.active_segments.len() as u64).to_le_bytes());
+
+        for &seg_id in &manifest.active_segments {
+            let dir = segments_dir.join(segment_dir_name(seg_id));
+            let hdr = read_segment_header(&dir)?;
+            sig_buf.extend_from_slice(&hdr.segment_id.to_le_bytes());
+            sig_buf.extend_from_slice(&hdr.n_hands.to_le_bytes());
+            sig_buf.extend_from_slice(&hdr.n_events.to_le_bytes());
+            sig_buf.extend_from_slice(&hdr.upload_id.to_le_bytes());
+
+            if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                tombstoned_hands += hdr.n_hands;
+                continue;
+            }
+            // Fast O(1) header path whenever the segment is intact (zero file scans!).
+            // Even when a compacted segment (`upload_id == 0`) has mixed game/format bits,
+            // attribute its bitmask cleanly without mapping multi-GB `hands.bin` on startup!
+            total_hands += hdr.n_hands;
+            total_events += hdr.n_events;
+            total_player_hands += hdr.n_player_hands;
+            if hdr.n_hands > 0 {
+                min_ts = Some(min_ts.map_or(hdr.min_timestamp_utc, |m| m.min(hdr.min_timestamp_utc)));
+                max_ts = Some(max_ts.map_or(hdr.max_timestamp_utc, |m| m.max(hdr.max_timestamp_utc)));
+
+                let gmask = hdr.game_mask;
+                if gmask.count_ones() == 1 {
+                    let idx = gmask.trailing_zeros() as usize;
+                    if idx < gt_counts.len() {
+                        gt_counts[idx] += hdr.n_hands;
+                    }
+                } else if gmask != 0 {
+                    // Mixed-game segment: split evenly across present game bits for card preview
+                    // (exact per-hand counts are computed once the DB is opened/activated).
+                    let bits = gmask.count_ones() as u64;
+                    let share = (hdr.n_hands / bits).max(1);
+                    for i in 0..gt_counts.len() {
+                        if (gmask & (1u32 << i)) != 0 {
+                            gt_counts[i] += share;
+                        }
+                    }
+                }
+
+                let fmask = hdr.format_mask;
+                if fmask.count_ones() == 1 {
+                    let idx = fmask.trailing_zeros() as usize;
+                    if idx < fmt_counts.len() {
+                        fmt_counts[idx] += hdr.n_hands;
+                    }
+                } else if fmask != 0 {
+                    let bits = fmask.count_ones() as u64;
+                    let share = (hdr.n_hands / bits).max(1);
+                    for i in 0..fmt_counts.len() {
+                        if (fmask & (1u32 << i)) != 0 {
+                            fmt_counts[i] += share;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut tomb: Vec<u32> = tombstoned.iter().copied().collect();
+        tomb.sort_unstable();
+        sig_buf.extend_from_slice(&(tomb.len() as u64).to_le_bytes());
+        for id in tomb {
+            sig_buf.extend_from_slice(&id.to_le_bytes());
+        }
+        let ov_len = fs::metadata(root.join("card_overlay.log"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        sig_buf.extend_from_slice(&ov_len.to_le_bytes());
+        let db_snapshot_sig = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&sig_buf));
+
+        let card_overlays_live = ov_len / std::mem::size_of::<CardOverlayRec>().max(1) as u64;
+        let disk_bytes = dir_disk_bytes(root).unwrap_or(0);
+
+        let mut game_type_counts: Vec<(u8, u64)> = gt_counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(i, &c)| (i as u8, c))
+            .collect();
+        game_type_counts.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut game_format_counts: Vec<(u8, u64)> = fmt_counts
+            .iter()
+            .enumerate()
+            .filter(|&(_, &c)| c > 0)
+            .map(|(i, &c)| (i as u8, c))
+            .collect();
+        game_format_counts.sort_by(|a, b| b.1.cmp(&a.1));
+
+        Ok(LightweightDbSummary {
+            stats: DbStatsSummary {
+                path: root.display().to_string(),
+                format_version: manifest.format_version,
+                active_segments: manifest.active_segments.len(),
+                total_hands,
+                tombstoned_hands,
+                total_events,
+                total_player_hands,
+                unique_players,
+                uploads_count,
+                tombstoned_uploads_count,
+                quarantined_hands,
+                card_overlays_live,
+                min_timestamp_utc: min_ts,
+                max_timestamp_utc: max_ts,
+                disk_bytes,
+            },
+            db_snapshot_sig,
+            game_type_counts,
+            game_format_counts,
+        })
+    }
+
+    fn open_internal_with_progress(
+        root: &Path,
+        read_only: bool,
+        progress: Option<Arc<DbOpenProgress>>,
+    ) -> Result<Self> {
+        let segments_dir = root.join("segments");
+        let quarantine_dir = root.join("quarantine");
+        let manifest_path = root.join("manifest.json");
+        let meta_path = root.join("meta.sqlite");
+        let dedup_path = root.join("dedup.idx");
+        let overlay_path = root.join("card_overlay.log");
+
+        if !read_only {
+            fs::create_dir_all(&segments_dir)?;
+            fs::create_dir_all(&quarantine_dir)?;
+        } else if !manifest_path.exists() {
+            return Err(StorageError::NotFound(format!(
+                "database manifest not found at {}",
+                manifest_path.display()
+            )));
+        }
+
+        let mut manifest = if manifest_path.exists() {
+            let text = fs::read_to_string(&manifest_path)?;
+            let m: DbManifest = serde_json::from_str(&text)?;
+            if m.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
+                || m.format_version > DB_FORMAT_VERSION
+            {
+                return Err(StorageError::UnsupportedVersion {
+                    path: manifest_path,
+                    found: m.format_version,
+                    expected: DB_FORMAT_VERSION,
+                });
+            }
+            m
+        } else {
+            let m = DbManifest::new();
+            let json = serde_json::to_vec_pretty(&m)?;
+            atomic_write_file(&manifest_path, &json)?;
+            m
+        };
+
+        let meta = MetaStore::open_or_create(&meta_path, read_only)?;
+        let mut dedup = DedupStore::open_or_create(dedup_path, overlay_path, read_only)?;
+        if !read_only {
+            if let Some(committed_cnt) = manifest.dedup_committed_count {
+                dedup.truncate_to_committed(committed_cnt)?;
+            }
+        }
+
+        // Reconcile next_upload_id with meta.sqlite
+        let max_sql_upload = meta.max_upload_id()?;
+        if manifest.next_upload_id <= max_sql_upload {
+            manifest.next_upload_id = max_sql_upload.saturating_add(1);
+        }
+
+        if progress
+            .as_ref()
+            .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+        {
+            return Err(StorageError::InvalidIndex("cancelled".into()));
+        }
+
+        let tombstoned_uploads = meta.load_tombstoned_uploads()?;
+        let players = meta.load_all_players()?;
+        let mut player_cache: HashMap<u8, FastStrMap<u64>> = HashMap::new();
+        let mut player_by_id: HashMap<u64, (u8, String)> = HashMap::with_capacity(players.len());
+        for p in players {
+            player_cache
+                .entry(p.room_id)
+                .or_default()
+                .insert(p.name.clone(), p.player_id);
+            player_by_id.insert(p.player_id, (p.room_id, p.name));
+        }
+
+        let seg_count = manifest.active_segments.len();
+        if let Some(ref p) = progress {
+            p.segments_total.store(seg_count, Ordering::Relaxed);
+            p.segments_done.store(0, Ordering::Relaxed);
+        }
+
+        // Open large multi-segment databases (100M–500M hands, thousands of segments) in parallel
+        // using a bounded pool (up to 8 threads) while preserving exact manifest segment order
+        // and short-circuiting cooperatively on `progress.cancel`!
+        let segments: Vec<SegmentReader> = if seg_count >= 16 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 2).clamp(2, 8))
+                .unwrap_or(4);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .ok();
+            let open_one = |&seg_id: &u32| -> Result<SegmentReader> {
+                if progress
+                    .as_ref()
+                    .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+                {
+                    return Err(StorageError::InvalidIndex("cancelled".into()));
+                }
+                let dir = segments_dir.join(segment_dir_name(seg_id));
+                let reader = SegmentReader::open(dir)?;
+                if let Some(ref p) = progress {
+                    p.segments_done.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(reader)
+            };
+            let opened: Result<Vec<SegmentReader>> = if let Some(pool) = pool {
+                pool.install(|| manifest.active_segments.par_iter().map(open_one).collect())
+            } else {
+                manifest.active_segments.iter().map(open_one).collect()
+            };
+            opened?
+        } else {
+            let mut opened = Vec::with_capacity(seg_count);
+            for &seg_id in &manifest.active_segments {
+                if progress
+                    .as_ref()
+                    .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+                {
+                    return Err(StorageError::InvalidIndex("cancelled".into()));
+                }
+                let dir = segments_dir.join(segment_dir_name(seg_id));
+                let reader = SegmentReader::open(dir)?;
+                if let Some(ref p) = progress {
+                    p.segments_done.fetch_add(1, Ordering::Relaxed);
+                }
+                opened.push(reader);
+            }
+            opened
+        };
+
+        let mut segment_idx_by_id = HashMap::with_capacity(segments.len());
+        for (idx, seg) in segments.iter().enumerate() {
+            segment_idx_by_id.insert(seg.segment_id(), idx);
+        }
+
+        let mut db = Self {
+            root: root.to_path_buf(),
+            read_only,
+            manifest,
+            meta,
+            dedup,
+            segments,
+            segment_idx_by_id,
+            tombstoned_uploads,
+            player_cache,
+            player_by_id,
+            active_uploads: HashMap::new(),
+            quarantine_seen: None,
+            cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
+        };
+
+        // Auto-backfill `player_summary` when opening an older v1 DB or recovering from an interrupted import.
+        // NEVER run a synchronous full-DB rebuild inside `open` for databases > 1M hands (a 270M-hand DB
+        // would stall startup for hours).
+        if !read_only
+            && db.fast_live_hand_count() <= 1_000_000
+            && (db.manifest.summary_dirty
+                || (db.meta.count_player_summaries()? == 0 && db.has_any_live_hands()))
+        {
+            db.rebuild_player_summary()?;
+            if db.manifest.summary_dirty {
+                db.manifest.summary_dirty = false;
+                db.save_manifest()?;
+            }
+        }
+
+        Ok(db)
+    }
+
+    /// Fast O(S) live hand count from segment headers (zero SQLite queries, zero directory walk).
+    pub fn fast_live_hand_count(&self) -> u64 {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut total = 0u64;
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            if !has_tombstones || hdr.upload_id != 0 {
+                total += hdr.n_hands;
+            } else {
+                for h in seg.hands() {
+                    if !self.tombstoned_uploads.contains(&h.upload_id) {
+                        total += 1;
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Ensures the dedup index is loaded AND `dedup_masks.bin` is backfilled for legacy pre-v5.0.7
+    /// databases (one-time parallel segment scan, ~1–3s for 10M hands), then returns a zero-copy
+    /// [`DedupReadHandle`] that import workers use to fast-skip live duplicates at 100k+ hands/s.
+    pub fn prepare_dedup_prefilter(&mut self) -> Result<DedupReadHandle> {
+        self.require_writable()?;
+        self.dedup.ensure_dedup_loaded()?;
+        if self.dedup.masks_need_backfill() && !self.segments.is_empty() {
+            self.backfill_dedup_masks()?;
+        }
+        let all_segments_live = self.tombstoned_uploads.is_empty();
+        let guaranteed_live_segments: HashSet<u32> = if all_segments_live {
+            HashSet::new()
+        } else {
+            self.segments
+                .iter()
+                .filter_map(|seg| {
+                    let hdr = seg.header();
+                    let seg_is_live = if hdr.upload_id != 0 {
+                        !self.tombstoned_uploads.contains(&hdr.upload_id)
+                    } else {
+                        !seg.hands()
+                            .iter()
+                            .any(|h| self.tombstoned_uploads.contains(&h.upload_id))
+                    };
+                    seg_is_live.then_some(hdr.segment_id)
+                })
+                .collect()
+        };
+        Ok(self
+            .dedup
+            .read_handle(all_segments_live, guaranteed_live_segments))
+    }
+
+    /// One-time parallel scan over all active segments to materialize `dedup_masks.bin` (2 B/hand),
+    /// folding in any live `card_overlay.log` hole cards.
+    fn backfill_dedup_masks(&mut self) -> Result<u64> {
+        let pool_threads = std::thread::available_parallelism()
+            .map(|n| (n.get() / 4).clamp(2, 6))
+            .unwrap_or(4);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(pool_threads)
+            .build()
+            .expect("failed to build backfill pool");
+
+        let has_overlays = self.dedup.has_overlays();
+        let ov_view = self.card_overlay_view();
+        let seg_masks: Result<Vec<(u32, Vec<u16>)>> = pool.install(|| {
+            self.segments
+                .par_iter()
+                .map(|seg| -> Result<(u32, Vec<u16>)> {
+                    let hands = seg.hands();
+                    let mut masks = vec![0u16; hands.len()];
+                    seg.for_each_player_block_serial(|blk| {
+                        for raw_rec in blk {
+                            let h_idx = raw_rec.hand_local_idx as usize;
+                            let Some(hand) = hands.get(h_idx) else {
+                                continue;
+                            };
+                            let mut rec = *raw_rec;
+                            if has_overlays {
+                                ov_view.apply(&mut rec);
+                            }
+                            if rec.hole_len >= full_hole_card_count(hand.game_type) {
+                                masks[h_idx] |= seat_exposed_bit(rec.seat_no);
+                            }
+                        }
+                    })?;
+                    Ok((seg.segment_id(), masks))
+                })
+                .collect()
+        });
+        let seg_masks = seg_masks?;
+        let by_seg: HashMap<u32, Vec<u16>> = seg_masks.into_iter().collect();
+        self.dedup.backfill_masks_from_segments(|seg_id, local_idx| {
+            by_seg
+                .get(&seg_id)
+                .and_then(|v| v.get(local_idx as usize))
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    fn has_any_live_hands(&self) -> bool {
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if hdr.n_hands == 0 {
+                continue;
+            }
+            if hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            if hdr.upload_id != 0 || self.tombstoned_uploads.is_empty() {
+                return true;
+            }
+            if seg
+                .hands()
+                .iter()
+                .any(|h| !self.tombstoned_uploads.contains(&h.upload_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Release lazily materialized v2 slice & LRU caches across all segments (plus lazy dedup map) to reclaim heap RAM.
+    pub fn release_slice_caches(&mut self) {
+        for seg in &mut self.segments {
+            seg.release_slice_caches();
+        }
+        self.dedup.unload_dedup_index();
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn manifest(&self) -> &DbManifest {
+        &self.manifest
+    }
+
+    pub fn segments(&self) -> &[SegmentReader] {
+        &self.segments
+    }
+
+    /// O(1) lookup of an active segment by its `segment_id`.
+    #[inline]
+    pub fn segment_by_id(&self, segment_id: u32) -> Option<&SegmentReader> {
+        let &idx = self.segment_idx_by_id.get(&segment_id)?;
+        self.segments.get(idx)
+    }
+
+    /// Fast O(1) in-memory lookup of `(room_id, player_name)` by `player_id`.
+    #[inline]
+    pub fn player_name(&self, player_id: u64) -> Option<(Room, &str)> {
+        self.player_by_id
+            .get(&player_id)
+            .map(|(rid, name)| (Room::from_u8(*rid), name.as_str()))
+    }
+
+    /// Deterministic 64-bit hex signature of the current live database state (active segments,
+    /// tombstoned uploads, and live card overlays) for `research_runs` / cache invalidation.
+    pub fn db_snapshot_sig(&self) -> String {
+        let mut buf = Vec::with_capacity(72 + self.segments.len() * 32);
+        buf.extend_from_slice(&self.manifest.format_version.to_le_bytes());
+        buf.extend_from_slice(&self.manifest.created_at.to_le_bytes());
+        buf.extend_from_slice(&(self.segments.len() as u64).to_le_bytes());
+        for seg in &self.segments {
+            let h = seg.header();
+            buf.extend_from_slice(&h.segment_id.to_le_bytes());
+            buf.extend_from_slice(&h.n_hands.to_le_bytes());
+            buf.extend_from_slice(&h.n_events.to_le_bytes());
+            buf.extend_from_slice(&h.upload_id.to_le_bytes());
+        }
+        let mut tomb: Vec<u32> = self.tombstoned_uploads.iter().copied().collect();
+        tomb.sort_unstable();
+        buf.extend_from_slice(&(tomb.len() as u64).to_le_bytes());
+        for id in tomb {
+            buf.extend_from_slice(&id.to_le_bytes());
+        }
+        let ov_sig = self.dedup.live_overlay_checksum(&self.tombstoned_uploads);
+        buf.extend_from_slice(&ov_sig.to_le_bytes());
+        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&buf))
+    }
+
+    /// Deterministic hex hash over a set of player IDs (order-independent) for `cohorts.membership_hash`.
+    pub fn compute_membership_hash(player_ids: &[u64]) -> String {
+        let mut sorted: Vec<u64> = player_ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut buf = Vec::with_capacity(sorted.len() * 8);
+        for id in sorted {
+            buf.extend_from_slice(&id.to_le_bytes());
+        }
+        format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&buf))
+    }
+
+    /// Inspect underlying SQLite `journal_mode` pragma (expected `"wal"`).
+    pub fn sqlite_journal_mode(&self) -> Result<String> {
+        self.meta.journal_mode()
+    }
+
+    /// Inspect underlying SQLite `foreign_keys` pragma (expected `true`).
+    pub fn sqlite_foreign_keys_enabled(&self) -> Result<bool> {
+        self.meta.foreign_keys_enabled()
+    }
+
+    #[inline]
+    pub fn is_upload_tombstoned(&self, upload_id: u32) -> bool {
+        self.tombstoned_uploads.contains(&upload_id)
+    }
+
+    #[inline]
+    pub fn tombstoned_uploads(&self) -> &HashSet<u32> {
+        &self.tombstoned_uploads
+    }
+
+    #[inline]
+    pub fn has_overlays(&self) -> bool {
+        self.dedup.has_overlays()
+    }
+
+    #[inline]
+    pub fn apply_card_overlay(&self, rec: &mut PlayerHandRec) -> bool {
+        self.dedup.apply_overlay(rec, &self.tombstoned_uploads)
+    }
+
+    /// Lightweight `Sync` read-only view for applying card overlays inside parallel Rayon scans
+    /// without capturing `&Database` (whose SQLite `MetaStore` is `!Sync`).
+    #[inline]
+    pub fn card_overlay_view(&self) -> CardOverlayView<'_> {
+        CardOverlayView {
+            dedup: &self.dedup,
+            tombstoned: &self.tombstoned_uploads,
+        }
+    }
+
+    fn require_writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(StorageError::ReadOnly)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// O(log S + log H) binary search for a live hand's location by monotonic `hand_uid`,
+    /// eliminating the duplicate `by_hand_uid` HashMap (~50% RAM reduction on 10M–100M+ hand DBs).
+    fn find_hand_location_by_uid(&self, hand_uid: u64) -> Option<HandLocation> {
+        // Segments are usually appended with monotonically increasing hand_uids; check range in O(1) per segment.
+        for seg in self.segments.iter().rev() {
+            let hands = seg.hands();
+            let (Some(first), Some(last)) = (hands.first(), hands.last()) else {
+                continue;
+            };
+            if hand_uid < first.hand_uid || hand_uid > last.hand_uid {
+                continue;
+            }
+            if let Ok(local_idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
+                return Some(HandLocation {
+                    hand_uid,
+                    segment_id: seg.segment_id(),
+                    local_idx: local_idx as u32,
+                    exposed_mask: UNKNOWN_EXPOSED_MASK,
+                });
+            }
+        }
+        None
+    }
+
+    fn save_manifest(&self) -> Result<()> {
+        let json = serde_json::to_vec_pretty(&self.manifest)?;
+        atomic_write_file(&self.root.join("manifest.json"), &json)
+    }
+
+    /// Start a streaming chunked upload that flushes one immutable v2 segment per chunk
+    /// (keeping RAM flat `< 500 MB` even on 100 GB / 90M-hand imports).
+    ///
+    /// Call [`Database::append_upload_chunk`] zero or more times, then finalize with
+    /// [`Database::finish_streaming_upload`] (or [`Database::cancel_streaming_upload`]).
+    pub fn begin_streaming_upload(
+        &mut self,
+        source: impl AsRef<str>,
+        opts: IngestOptions,
+    ) -> Result<u32> {
+        self.require_writable()?;
+        let upload_id = self.manifest.next_upload_id;
+        let now = now_unix_secs();
+        let source_path = source.as_ref().to_string();
+
+        let initial_rec = UploadRecord {
+            upload_id,
+            created_at: now,
+            source_path: source_path.clone(),
+            rooms_json: "[]".to_string(),
+            hands_parsed: 0,
+            hands_inserted: 0,
+            hands_deduped: 0,
+            cards_merged: 0,
+            hands_quarantined: 0,
+            tombstoned: false,
+        };
+        self.meta.begin_upload(&initial_rec)?;
+
+        self.manifest.next_upload_id = upload_id.saturating_add(1);
+        self.manifest.updated_at = now;
+        self.save_manifest()?;
+
+        self.active_uploads.insert(
+            upload_id,
+            StreamingUploadHandle {
+                upload_id,
+                source_path,
+                options: opts,
+                created_at: now,
+                chunks_written: 0,
+                segment_ids: Vec::new(),
+                hands_parsed: 0,
+                hands_inserted: 0,
+                hands_deduped: 0,
+                cards_merged: 0,
+                hands_quarantined: 0,
+                first_hand_uid: None,
+                last_hand_uid: None,
+                rooms: BTreeSet::new(),
+                pending_summary_deltas: HashMap::new(),
+                quarantine_logged_sqlite: 0,
+            },
+        );
+        Ok(upload_id)
+    }
+
+    /// Inspect metadata & running totals for an active streaming upload.
+    pub fn streaming_upload_handle(&self, upload_id: u32) -> Option<&StreamingUploadHandle> {
+        self.active_uploads.get(&upload_id)
+    }
+
+    /// Record hands that were fast-skipped as guaranteed live duplicates directly inside worker threads
+    /// so `uploads` totals stay 100% honest without shipping redundant `CanonicalHand` payloads.
+    pub fn record_fast_deduped(
+        &mut self,
+        upload_id: u32,
+        deduped_count: u64,
+        rooms: &[String],
+    ) -> Result<()> {
+        if deduped_count == 0 {
+            return Ok(());
+        }
+        self.require_writable()?;
+        let upload_rec = {
+            let handle = self.active_uploads.get_mut(&upload_id).ok_or_else(|| {
+                StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
+            })?;
+            handle.hands_parsed = handle.hands_parsed.saturating_add(deduped_count);
+            handle.hands_deduped = handle.hands_deduped.saturating_add(deduped_count);
+            for r in rooms {
+                if !r.trim().is_empty() {
+                    handle.rooms.insert(r.trim().to_string());
+                }
+            }
+            let all_rooms: Vec<String> = handle.rooms.iter().cloned().collect();
+            let rooms_json = serde_json::to_string(&all_rooms)?;
+            UploadRecord {
+                upload_id,
+                created_at: handle.created_at,
+                source_path: handle.source_path.clone(),
+                rooms_json,
+                hands_parsed: handle.hands_parsed,
+                hands_inserted: handle.hands_inserted,
+                hands_deduped: handle.hands_deduped,
+                cards_merged: handle.cards_merged,
+                hands_quarantined: handle.hands_quarantined,
+                tombstoned: false,
+            }
+        };
+        self.meta.update_upload_totals(&upload_rec)
+    }
+
+    /// Phase 1 (brief write lock) of lock-free streaming chunk ingest: deduplicates against
+    /// `dedup.idx`, resolves players in SQLite, reserves segment/hand UIDs, and builds an
+    /// uncommitted [`PreparedChunkWork`] whose heavy parallel sort + Zstd compression executes
+    /// completely OFF the DB write lock via [`PreparedChunkWork::build_segment`].
+    pub fn prepare_upload_chunk(
+        &mut self,
+        upload_id: u32,
+        hands: Vec<CanonicalHand>,
+        quarantined_in: Vec<(String, String, QuarantineReason)>,
+    ) -> Result<PreparedChunkWork> {
+        self.require_writable()?;
+        self.dedup.ensure_dedup_loaded()?;
+
+        let (source_str, opts, created_at) = {
+            let handle = self.active_uploads.get(&upload_id).ok_or_else(|| {
+                StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
+            })?;
+            (handle.source_path.clone(), handle.options, handle.created_at)
+        };
+
+        let hands_parsed = hands.len() as u64;
+
+        // Deduplicate repeated quarantine entries against live quarantine_log so re-importing
+        // the exact same pack never doubles Quarantine counts.
+        let quarantined: Vec<(String, String, QuarantineReason)> = if quarantined_in.is_empty() {
+            Vec::new()
+        } else {
+            if self.quarantine_seen.is_none() {
+                self.quarantine_seen = Some(self.meta.load_live_quarantine_fingerprints()?);
+            }
+            let seen = self.quarantine_seen.as_mut().unwrap();
+            let mut unique_q = Vec::with_capacity(quarantined_in.len());
+            for (room_hint, raw_snippet, reason) in quarantined_in {
+                let reason_s = reason.to_string();
+                let fp = quarantine_fingerprint(&room_hint, &reason_s, &raw_snippet);
+                if seen.insert(fp) {
+                    unique_q.push((room_hint, raw_snippet, reason));
+                }
+            }
+            unique_q
+        };
+        let hands_quarantined = quarantined.len() as u64;
+
+        let mut chunk_rooms: BTreeSet<String> = BTreeSet::new();
+        for (room_hint, _, _) in &quarantined {
+            if !room_hint.trim().is_empty() {
+                chunk_rooms.insert(room_hint.trim().to_string());
+            }
+        }
+
+        // Lazy allocations: zero wasted capacity when a chunk is 100% duplicates!
+        let hands_cap = hands.len();
+        let mut accepted: Vec<CanonicalHand> = Vec::new();
+        let mut batch_seen: HashMap<u64, usize, BuildHasherDefault<IdentityU64Hasher>> =
+            HashMap::default();
+        let mut new_overlays: Vec<CardOverlayRec> = Vec::new();
+        let mut known_seat_lens: HashMap<(u64, u8), u8> = HashMap::new();
+        // Chunk-local bounded cache (<=64 blocks, dropped on return) for duplicate card-merge lookups.
+        let mut dup_block_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> = HashMap::new();
+        let mut pending_mask_updates: Vec<(u64, u16)> = Vec::new();
+
+        let mut hands_deduped = 0u64;
+        let mut cards_merged = 0u64;
+
+        for mut hand in hands {
+            let room = Room::from_u8(hand.hand_rec.room_id);
+            chunk_rooms.insert(room.as_str().to_string());
+
+            if hand.hand_rec.dedup_key == 0 && !hand.room_hand_id.is_empty() {
+                hand.hand_rec.dedup_key = compute_hand_dedup_key(room, &hand.room_hand_id);
+            }
+            let dkey = hand.hand_rec.dedup_key;
+
+            // 1. Check in-chunk duplicate first
+            if let Some(&prev_idx) = batch_seen.get(&dkey) {
+                hands_deduped += 1;
+                let existing = &mut accepted[prev_idx];
+                let mut exposed_cnt = 0usize;
+                for inc_p in &hand.players {
+                    if inc_p.rec.hole_len == 0 {
+                        continue;
+                    }
+                    if let Some(ex_p) = existing
+                        .players
+                        .iter_mut()
+                        .find(|p| p.rec.seat_no == inc_p.rec.seat_no)
+                    {
+                        if inc_p.rec.hole_len > ex_p.rec.hole_len {
+                            ex_p.rec.hole_len = inc_p.rec.hole_len;
+                            ex_p.rec.hole_cards = inc_p.rec.hole_cards;
+                            ex_p.rec.preflop_flags |= pf_flags::HAS_HOLE_CARDS;
+                            cards_merged += 1;
+                        }
+                    }
+                }
+                for p in &existing.players {
+                    if p.rec.hole_len > 0 {
+                        exposed_cnt += 1;
+                    }
+                }
+                if exposed_cnt >= 2 {
+                    existing.hand_rec.flags |= hand_flags::HAS_EXPOSED_CARDS;
+                }
+                continue;
+            }
+
+            // 2. Check existing committed live hand in dedup.idx
+            if let Some(loc) = self.dedup.get_by_dedup_key(dkey) {
+                if let Some(seg) = self.segment_by_id(loc.segment_id) {
+                    if let Some(existing_hand) = seg.hand(loc.local_idx) {
+                        if !self.tombstoned_uploads.contains(&existing_hand.upload_id) {
+                            hands_deduped += 1;
+                            let mut incoming_mask: u16 = 0;
+                            for p in &hand.players {
+                                if p.rec.hole_len > 0 {
+                                    incoming_mask |= seat_exposed_bit(p.rec.seat_no);
+                                }
+                            }
+                            // Fast-path O(1) skip: `loc.exposed_mask` bit is set ONLY when stored
+                            // seat already holds FULL hole cards (`>= full_hole_card_count`), so
+                            // `(incoming_mask & !loc.exposed_mask) == 0` guarantees zero possible merge!
+                            if incoming_mask == 0
+                                || (loc.exposed_mask != UNKNOWN_EXPOSED_MASK
+                                    && (incoming_mask & !loc.exposed_mask) == 0)
+                            {
+                                continue;
+                            }
+
+                            let full_len = full_hole_card_count(existing_hand.game_type);
+                            let base_players =
+                                seg.hand_players_ephemeral_cached(loc.local_idx, &mut dup_block_cache);
+                            let mut resolved_mask: u16 = if loc.exposed_mask != UNKNOWN_EXPOSED_MASK {
+                                loc.exposed_mask
+                            } else {
+                                0
+                            };
+                            for bp in &base_players {
+                                if bp.hole_len >= full_len {
+                                    resolved_mask |= seat_exposed_bit(bp.seat_no);
+                                }
+                            }
+                            for inc_p in &hand.players {
+                                if inc_p.rec.hole_len == 0 {
+                                    continue;
+                                }
+                                let seat_bit = seat_exposed_bit(inc_p.rec.seat_no);
+                                if (resolved_mask & seat_bit) != 0 && inc_p.rec.hole_len <= full_len {
+                                    continue;
+                                }
+                                let key = (loc.hand_uid, inc_p.rec.seat_no);
+                                let current_len = if let Some(&cached) = known_seat_lens.get(&key) {
+                                    cached
+                                } else {
+                                    let base_len = base_players
+                                        .iter()
+                                        .find(|bp| bp.seat_no == inc_p.rec.seat_no)
+                                        .map(|bp| bp.hole_len)
+                                        .unwrap_or(0);
+                                    let ov_len = self
+                                        .dedup
+                                        .best_overlay(
+                                            loc.hand_uid,
+                                            inc_p.rec.seat_no,
+                                            base_len,
+                                            &self.tombstoned_uploads,
+                                        )
+                                        .map(|o| o.hole_len)
+                                        .unwrap_or(base_len);
+                                    known_seat_lens.insert(key, ov_len);
+                                    ov_len
+                                };
+                                if current_len >= full_len {
+                                    resolved_mask |= seat_exposed_bit(inc_p.rec.seat_no);
+                                }
+
+                                if inc_p.rec.hole_len > current_len {
+                                    new_overlays.push(CardOverlayRec {
+                                        hand_uid: loc.hand_uid,
+                                        upload_id,
+                                        seat_no: inc_p.rec.seat_no,
+                                        hole_len: inc_p.rec.hole_len,
+                                        hole_cards: inc_p.rec.hole_cards,
+                                        _pad: [0; 4],
+                                    });
+                                    known_seat_lens.insert(key, inc_p.rec.hole_len);
+                                    if inc_p.rec.hole_len >= full_len {
+                                        resolved_mask |= seat_exposed_bit(inc_p.rec.seat_no);
+                                    }
+                                    cards_merged += 1;
+                                }
+                            }
+                            let clean_mask = resolved_mask & !UNKNOWN_EXPOSED_MASK;
+                            if loc.exposed_mask != clean_mask {
+                                pending_mask_updates.push((dkey, clean_mask));
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 3. Fresh hand to insert (lazily reserve once first non-duplicate arrives -> 0 wasted RAM on 100% dupes)
+            if accepted.is_empty() {
+                accepted.reserve(hands_cap);
+                batch_seen.reserve(hands_cap);
+            }
+            batch_seen.insert(dkey, accepted.len());
+            accepted.push(hand);
+        }
+
+        self.dedup.set_exposed_masks_batch(&pending_mask_updates);
+
+        // Single-pass player resolution: assign cached `player_id` immediately so the push pass skips
+        // hash lookups for all already-known players, and collect unique missing `(room_id, &str)`
+        // without redundant `String::clone()` on intra-chunk repeats!
+        let mut est_events: usize = 0;
+        let mut est_players: usize = 0;
+        if !accepted.is_empty() {
+            let missing_vec: Vec<(u8, String)> = {
+                let mut missing_set: HashSet<(u8, &str), BuildHasherDefault<FxBytesHasher>> =
+                    HashSet::default();
+                for h in &mut accepted {
+                    est_events += h.events.len().min(u16::MAX as usize);
+                    est_players += h.players.len();
+                    let rid = h.hand_rec.room_id;
+                    if let Some(room_map) = self.player_cache.get(&rid) {
+                        for p in &mut h.players {
+                            if let Some(&pid) = room_map.get(p.player_name.as_str()) {
+                                p.rec.player_id = pid;
+                            } else {
+                                p.rec.player_id = 0;
+                                missing_set.insert((rid, p.player_name.as_str()));
+                            }
+                        }
+                    } else {
+                        for p in &mut h.players {
+                            p.rec.player_id = 0;
+                            missing_set.insert((rid, p.player_name.as_str()));
+                        }
+                    }
+                }
+                missing_set
+                    .into_iter()
+                    .map(|(rid, name)| (rid, name.to_owned()))
+                    .collect()
+            };
+            if !missing_vec.is_empty() {
+                let resolved = self.meta.ensure_players_batch(&missing_vec)?;
+                for (rid, name, pid) in resolved {
+                    self.player_cache
+                        .entry(rid)
+                        .or_default()
+                        .insert(name.clone(), pid);
+                    self.player_by_id.insert(pid, (rid, name));
+                }
+            }
+        }
+
+        let hands_inserted = accepted.len() as u64;
+        let mut segment_id: Option<u32> = None;
+        let mut segment_dir: Option<PathBuf> = None;
+        let mut writer_opt: Option<SegmentWriter> = None;
+        let mut new_dedup_entries: Vec<DedupEntry> = Vec::with_capacity(accepted.len());
+        let mut new_dedup_masks: Vec<u16> = Vec::with_capacity(accepted.len());
+        let mut first_hand_uid: Option<u64> = None;
+        let mut last_hand_uid: Option<u64> = None;
+        let mut next_hand_uid = self.manifest.next_hand_uid;
+        let mut next_segment_id = self.manifest.next_segment_id;
+
+        if !accepted.is_empty() {
+            let seg_id = next_segment_id;
+            next_segment_id = next_segment_id.saturating_add(1);
+            let seg_dir = self.root.join("segments").join(segment_dir_name(seg_id));
+            let mut writer = SegmentWriter::with_capacity(
+                &seg_dir,
+                seg_id,
+                upload_id,
+                opts.store_raw_text,
+                accepted.len(),
+                est_events,
+                est_players,
+            );
+            let mut player_recs_buf: Vec<PlayerHandRec> = Vec::with_capacity(10);
+
+            for mut hand in accepted {
+                let hand_uid = next_hand_uid;
+                next_hand_uid = next_hand_uid.saturating_add(1);
+                if first_hand_uid.is_none() {
+                    first_hand_uid = Some(hand_uid);
+                }
+                last_hand_uid = Some(hand_uid);
+
+                hand.hand_rec.hand_uid = hand_uid;
+                hand.hand_rec.upload_id = upload_id;
+                let rid = hand.hand_rec.room_id;
+                let full_len = full_hole_card_count(hand.hand_rec.game_type);
+
+                player_recs_buf.clear();
+                let mut room_map_opt: Option<&FastStrMap<u64>> = None;
+                let mut hand_exposed_mask: u16 = 0;
+                for mut p in hand.players {
+                    let pid = if p.rec.player_id != 0 {
+                        p.rec.player_id
+                    } else {
+                        let room_map = *room_map_opt.get_or_insert_with(|| {
+                            self.player_cache
+                                .get(&rid)
+                                .expect("player_cache populated above")
+                        });
+                        *room_map
+                            .get(p.player_name.as_str())
+                            .expect("player_cache populated above")
+                    };
+                    p.rec.player_id = pid;
+                    p.rec.hand_uid = hand_uid;
+                    p.rec.upload_id = upload_id;
+                    if p.rec.hole_len >= full_len {
+                        hand_exposed_mask |= seat_exposed_bit(p.rec.seat_no);
+                    }
+                    player_recs_buf.push(p.rec);
+                }
+
+                let tournament_hash = hand
+                    .tournament_id
+                    .as_deref()
+                    .map(|t| compute_tournament_hash(Room::from_u8(hand.hand_rec.room_id), t))
+                    .unwrap_or(0);
+                let local_idx = writer.push_hand_with_tournament_hash(
+                    hand.hand_rec,
+                    &hand.events,
+                    &player_recs_buf,
+                    &hand.raw_text,
+                    tournament_hash,
+                );
+                new_dedup_entries.push(DedupEntry {
+                    dedup_key: hand.hand_rec.dedup_key,
+                    hand_uid,
+                    segment_id: seg_id,
+                    local_idx,
+                });
+                new_dedup_masks.push(hand_exposed_mask);
+            }
+
+            segment_id = Some(seg_id);
+            segment_dir = Some(seg_dir);
+            writer_opt = Some(writer);
+        }
+
+        Ok(PreparedChunkWork {
+            upload_id,
+            source_str,
+            created_at,
+            hands_parsed,
+            hands_inserted,
+            hands_deduped,
+            cards_merged,
+            hands_quarantined,
+            first_hand_uid,
+            last_hand_uid,
+            next_hand_uid,
+            next_segment_id,
+            segment_id,
+            segment_dir,
+            writer: writer_opt,
+            new_dedup_entries,
+            new_dedup_masks,
+            new_overlays,
+            quarantined,
+            chunk_rooms,
+        })
+    }
+
+    /// Phase 3 (brief write lock) of lock-free streaming chunk ingest: persists dedup/overlay/quarantine,
+    /// commits SQLite totals/summaries, registers the built segment, and updates `manifest.json`.
+    pub fn commit_prepared_chunk(&mut self, built: BuiltChunkWork) -> Result<ChunkReceipt> {
+        self.require_writable()?;
+        let BuiltChunkWork {
+            upload_id,
+            source_str,
+            created_at,
+            hands_parsed,
+            hands_inserted,
+            hands_deduped,
+            cards_merged,
+            hands_quarantined,
+            first_hand_uid,
+            last_hand_uid,
+            next_hand_uid,
+            next_segment_id,
+            segment_id: new_segment_id,
+            reader: new_reader,
+            new_dedup_entries,
+            new_dedup_masks,
+            new_overlays,
+            summary_deltas,
+            quarantined,
+            chunk_rooms,
+        } = built;
+
+        // Persist dedup entries & card overlays
+        self.dedup
+            .append_dedup_entries_with_masks(&new_dedup_entries, &new_dedup_masks)?;
+        self.dedup.append_overlays(&new_overlays)?;
+
+        // Append quarantine JSONL file for easy offline inspection if any hands were quarantined
+        if !quarantined.is_empty() {
+            let q_path = self
+                .root
+                .join("quarantine")
+                .join(format!("upload_{upload_id:06}.jsonl"));
+            let q_file = OpenOptions::new().create(true).append(true).open(q_path)?;
+            let mut qw = BufWriter::new(q_file);
+            for (room_hint, raw_snippet, reason) in &quarantined {
+                let line = serde_json::json!({
+                    "upload_id": upload_id,
+                    "source_path": &source_str,
+                    "room_hint": room_hint,
+                    "reason": reason.to_string(),
+                    "raw_snippet": raw_snippet,
+                });
+                serde_json::to_writer(&mut qw, &line)?;
+                qw.write_all(b"\n")?;
+            }
+            qw.flush()?;
+        }
+
+        // Compute updated cumulative upload totals and accumulate player_summary deltas in memory.
+        // Only flush summary deltas to SQLite on chunk #1 (immediate UI visibility), every 20 chunks
+        // (~1M hands), or if >= 500k unique players accumulated — slashing SQLite B-tree write load by ~20x!
+        let (chunk_index, upload_rec, existing_q_count, summary_deltas_to_flush) = {
+            let handle = self.active_uploads.get_mut(&upload_id).ok_or_else(|| {
+                StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
+            })?;
+            handle.chunks_written = handle.chunks_written.saturating_add(1);
+            if let Some(sid) = new_segment_id {
+                handle.segment_ids.push(sid);
+            }
+            handle.hands_parsed += hands_parsed;
+            handle.hands_inserted += hands_inserted;
+            handle.hands_deduped += hands_deduped;
+            handle.cards_merged += cards_merged;
+            handle.hands_quarantined += hands_quarantined;
+            let prev_q = handle.quarantine_logged_sqlite;
+            handle.quarantine_logged_sqlite = handle
+                .quarantine_logged_sqlite
+                .saturating_add(hands_quarantined);
+            if handle.first_hand_uid.is_none() {
+                handle.first_hand_uid = first_hand_uid;
+            }
+            if last_hand_uid.is_some() {
+                handle.last_hand_uid = last_hand_uid;
+            }
+            for r in &chunk_rooms {
+                handle.rooms.insert(r.clone());
+            }
+            for (pid, d) in summary_deltas {
+                let entry = handle.pending_summary_deltas.entry(pid).or_default();
+                entry.hands += d.hands;
+                entry.vpip_opps += d.vpip_opps;
+                entry.vpip_count += d.vpip_count;
+                entry.pfr_count += d.pfr_count;
+                entry.three_bet_opps += d.three_bet_opps;
+                entry.three_bet_count += d.three_bet_count;
+                entry.saw_flop_count += d.saw_flop_count;
+                entry.wtsd_count += d.wtsd_count;
+                entry.wwsf_count += d.wwsf_count;
+                entry.won_sd_count += d.won_sd_count;
+                entry.net_bb_sum += d.net_bb_sum;
+                entry.ev_bb_sum += d.ev_bb_sum;
+            }
+            let should_flush_summaries = handle.chunks_written == 1
+                || handle.chunks_written % SUMMARY_FLUSH_INTERVAL_CHUNKS == 0
+                || handle.pending_summary_deltas.len() >= SUMMARY_FLUSH_MAX_PLAYERS;
+            let to_flush: Vec<(u64, PlayerSummaryDelta)> = if should_flush_summaries {
+                let mut v: Vec<(u64, PlayerSummaryDelta)> =
+                    std::mem::take(&mut handle.pending_summary_deltas)
+                        .into_iter()
+                        .collect();
+                v.sort_unstable_by_key(|(pid, _)| *pid);
+                v
+            } else {
+                Vec::new()
+            };
+            let all_rooms: Vec<String> = handle.rooms.iter().cloned().collect();
+            let rooms_json = serde_json::to_string(&all_rooms)?;
+            let rec = UploadRecord {
+                upload_id,
+                created_at,
+                source_path: source_str,
+                rooms_json,
+                hands_parsed: handle.hands_parsed,
+                hands_inserted: handle.hands_inserted,
+                hands_deduped: handle.hands_deduped,
+                cards_merged: handle.cards_merged,
+                hands_quarantined: handle.hands_quarantined,
+                tombstoned: false,
+            };
+            (handle.chunks_written, rec, prev_q, to_flush)
+        };
+
+        self.meta.commit_upload_chunk(
+            &upload_rec,
+            &quarantined,
+            existing_q_count,
+            &summary_deltas_to_flush,
+        )?;
+
+        // Commit manifest & live in-memory segment list (skip manifest disk rewrite on 100% duplicate chunks!)
+        let new_dirty = self
+            .active_uploads
+            .values()
+            .any(|h| !h.pending_summary_deltas.is_empty());
+        let dirty_changed = new_dirty != self.manifest.summary_dirty;
+        let has_new_seg = new_segment_id.is_some();
+
+        self.manifest.summary_dirty = new_dirty;
+        if has_new_seg {
+            self.manifest.next_hand_uid = next_hand_uid;
+            self.manifest.next_segment_id = next_segment_id;
+            self.manifest.dedup_committed_count = Some(self.dedup.on_disk_entry_count());
+        }
+        if let (Some(seg_id), Some(reader)) = (new_segment_id, new_reader) {
+            self.manifest.active_segments.push(seg_id);
+            let idx = self.segments.len();
+            self.segment_idx_by_id.insert(seg_id, idx);
+            self.segments.push(reader);
+        }
+        if has_new_seg || dirty_changed {
+            self.manifest.updated_at = now_unix_secs();
+            self.save_manifest()?;
+        }
+        self.invalidate_disk_bytes_cache();
+
+        Ok(ChunkReceipt {
+            upload_id,
+            chunk_index,
+            segment_id: new_segment_id,
+            hands_parsed,
+            hands_inserted,
+            hands_deduped,
+            cards_merged,
+            hands_quarantined,
+            first_hand_uid,
+            last_hand_uid,
+            rooms: chunk_rooms.into_iter().collect(),
+        })
+    }
+
+    /// Flush one chunk of verified `CanonicalHand`s and quarantined entries into an active
+    /// streaming upload, writing at most one immutable v2 segment and updating `dedup.idx`,
+    /// `card_overlay.log`, `uploads`, `quarantine_log`, and `player_summary` incrementally.
+    pub fn append_upload_chunk(
+        &mut self,
+        upload_id: u32,
+        hands: Vec<CanonicalHand>,
+        quarantined: Vec<(String, String, QuarantineReason)>,
+    ) -> Result<ChunkReceipt> {
+        let prepared = self.prepare_upload_chunk(upload_id, hands, quarantined)?;
+        let built = prepared.build_segment()?;
+        self.commit_prepared_chunk(built)
+    }
+
+    /// Finalize an active streaming upload, flushing any deferred `player_summary` deltas into
+    /// SQLite in a single transaction, and return its cumulative [`UploadReceipt`].
+    pub fn finish_streaming_upload(&mut self, upload_id: u32) -> Result<UploadReceipt> {
+        self.require_writable()?;
+        let handle = self.active_uploads.remove(&upload_id).ok_or_else(|| {
+            StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
+        })?;
+        if !handle.pending_summary_deltas.is_empty() {
+            let mut deltas: Vec<(u64, PlayerSummaryDelta)> =
+                handle.pending_summary_deltas.into_iter().collect();
+            deltas.sort_unstable_by_key(|(pid, _)| *pid);
+            self.meta.apply_player_summary_deltas(&deltas)?;
+        }
+        let still_dirty = self
+            .active_uploads
+            .values()
+            .any(|h| !h.pending_summary_deltas.is_empty());
+        if self.manifest.summary_dirty != still_dirty {
+            self.manifest.summary_dirty = still_dirty;
+            self.manifest.updated_at = now_unix_secs();
+            self.save_manifest()?;
+        }
+        // Release the in-memory dedup HashMap (~528 MB on 10M hands) once all uploads finish.
+        if self.active_uploads.is_empty() {
+            self.dedup.unload_dedup_index();
+            self.quarantine_seen = None;
+        }
+        self.invalidate_disk_bytes_cache();
+        Ok(UploadReceipt {
+            upload_id: handle.upload_id,
+            segment_id: handle.segment_ids.last().copied(),
+            hands_parsed: handle.hands_parsed,
+            hands_inserted: handle.hands_inserted,
+            hands_deduped: handle.hands_deduped,
+            cards_merged: handle.cards_merged,
+            hands_quarantined: handle.hands_quarantined,
+            first_hand_uid: handle.first_hand_uid,
+            last_hand_uid: handle.last_hand_uid,
+            rooms: handle.rooms.into_iter().collect(),
+        })
+    }
+
+    /// Cancel an active streaming upload. If `rollback_committed` is `true`, all chunks already
+    /// committed under `upload_id` are immediately tombstoned and subtracted from `player_summary`.
+    /// If zero hands/overlays/quarantine were processed, removes the empty upload row cleanly.
+    pub fn cancel_streaming_upload(
+        &mut self,
+        upload_id: u32,
+        rollback_committed: bool,
+    ) -> Result<UploadReceipt> {
+        let receipt = self.finish_streaming_upload(upload_id)?;
+        if receipt.hands_parsed == 0
+            && receipt.hands_inserted == 0
+            && receipt.hands_deduped == 0
+            && receipt.cards_merged == 0
+            && receipt.hands_quarantined == 0
+        {
+            let _ = self.meta.delete_empty_upload(upload_id);
+        } else if rollback_committed {
+            let _ = self.rollback_upload(upload_id)?;
+        }
+        Ok(receipt)
+    }
+
+    /// Ingest a batch of verified `CanonicalHand`s and quarantined entries with explicit [`IngestOptions`].
+    pub fn ingest_hands_with_options(
+        &mut self,
+        source: impl AsRef<str>,
+        hands: Vec<CanonicalHand>,
+        quarantined: Vec<(String, String, QuarantineReason)>,
+        opts: IngestOptions,
+    ) -> Result<UploadReceipt> {
+        let upload_id = self.begin_streaming_upload(source, opts)?;
+        match self.append_upload_chunk(upload_id, hands, quarantined) {
+            Ok(_) => self.finish_streaming_upload(upload_id),
+            Err(err) => {
+                let _ = self.active_uploads.remove(&upload_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Ingest a batch of verified `CanonicalHand`s and quarantined `(room_hint, raw_snippet, QuarantineReason)` entries
+    /// as a single atomic `upload_id` (with `store_raw_text = true`).
+    ///
+    /// Delegates cleanly to the streaming v2 chunked upload pipeline.
+    pub fn ingest_hands(
+        &mut self,
+        source: impl AsRef<str>,
+        hands: Vec<CanonicalHand>,
+        quarantined: Vec<(String, String, QuarantineReason)>,
+    ) -> Result<UploadReceipt> {
+        self.ingest_hands_with_options(source, hands, quarantined, IngestOptions::default())
+    }
+
+    /// Iterate all live hands for `player_id` across all active segments using O(1) Bloom pruning
+    /// + O(log P) CSR binary search, automatically merging `card_overlay.log` hole cards and
+    /// skipping tombstoned `upload_id`s.
+    pub fn iter_player_hands(&self, player_id: u64) -> PlayerHandIter<'_> {
+        PlayerHandIter {
+            db: self,
+            player_id,
+            seg_idx: 0,
+            current_slice: &[],
+            pos_in_slice: 0,
+        }
+    }
+
+    /// Tight bounded-RAM callback scan over all live hands for `player_id`
+    /// (uses 16-slot LRU block cache on v2, with merged `card_overlay.log` hole cards & tombstoned `upload_id` filtering).
+    pub fn for_each_player_hand<F>(&self, player_id: u64, mut f: F)
+    where
+        F: FnMut(PlayerHandItem<'_>),
+    {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let has_overlays = self.dedup.has_overlays();
+
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            let seg_id = hdr.segment_id;
+            let hands = seg.hands();
+            seg.for_each_player_hand_rec(player_id, |raw_rec| {
+                if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                    return;
+                }
+                let mut rec = raw_rec;
+                if has_overlays {
+                    self.dedup.apply_overlay(&mut rec, &self.tombstoned_uploads);
+                }
+                if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
+                    seg.with_hand_events(hand, |events| {
+                        f(PlayerHandItem {
+                            player: rec,
+                            hand,
+                            events,
+                            segment_id: seg_id,
+                        });
+                    });
+                }
+            });
+        }
+    }
+
+    /// Fallible variant of [`Database::for_each_player_hand`].
+    pub fn try_for_each_player_hand<E, F>(
+        &self,
+        player_id: u64,
+        mut f: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnMut(PlayerHandItem<'_>) -> std::result::Result<(), E>,
+    {
+        for item in self.iter_player_hands(player_id) {
+            f(item)?;
+        }
+        Ok(())
+    }
+
+    /// Scan all live hands across the entire database using bounded-RAM LRU block caching (skipping tombstoned uploads).
+    pub fn for_each_hand<F>(&self, mut f: F)
+    where
+        F: FnMut(&HandRec, &[EventV2Rec], u32),
+    {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            let seg_id = hdr.segment_id;
+            for hand in seg.hands() {
+                if has_tombstones && self.tombstoned_uploads.contains(&hand.upload_id) {
+                    continue;
+                }
+                seg.with_hand_events(hand, |events| {
+                    f(hand, events, seg_id);
+                });
+            }
+        }
+    }
+
+    /// Count live hands for `player_id` using Bloom pruning + CSR binary search (zero decompression for non-compacted segments).
+    pub fn player_hand_count(&self, player_id: u64) -> u64 {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut total = 0u64;
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            let Some(entry) = seg.player_csr_entry(player_id) else {
+                continue;
+            };
+            if entry.count == 0 {
+                continue;
+            }
+            if !has_tombstones || hdr.upload_id != 0 {
+                total += entry.count as u64;
+            } else {
+                seg.for_each_player_hand_rec(player_id, |r| {
+                    if !self.tombstoned_uploads.contains(&r.upload_id) {
+                        total += 1;
+                    }
+                });
+            }
+        }
+        total
+    }
+
+    /// Fast summary-only hand lookup (`HandRec` + `Vec<PlayerHandRec>` with card overlays),
+    /// skipping decompression of `events.zst` and `raw_blocks.zst`. Ideal for mistake/hand cards.
+    pub fn get_hand_summary_by_uid(&self, hand_uid: u64) -> Result<Option<(HandRec, Vec<PlayerHandRec>)>> {
+        let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+            return Ok(None);
+        };
+        let Some(seg) = self.segment_by_id(loc.segment_id) else {
+            return Ok(None);
+        };
+        let Some(&base_hand) = seg.hand(loc.local_idx) else {
+            return Ok(None);
+        };
+        if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+            return Ok(None);
+        }
+        let mut hand = base_hand;
+        let mut players = seg.hand_players(loc.local_idx);
+        let mut exposed_cnt = 0usize;
+        for p in &mut players {
+            self.dedup.apply_overlay(p, &self.tombstoned_uploads);
+            if p.hole_len > 0 {
+                exposed_cnt += 1;
+            }
+        }
+        if exposed_cnt >= 2 {
+            hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+        }
+        Ok(Some((hand, players)))
+    }
+
+    /// Retrieve a full hand (`HandRec`, `Vec<EventV2Rec>`, `Vec<PlayerHandRec>`, verbatim `raw_text`)
+    /// by `hand_uid`, with merged `card_overlay.log` hole cards. Returns `Ok(None)` if absent or tombstoned.
+    /// When the hand's segment was ingested with `store_raw_text = false`, `raw_text` is empty `""`.
+    pub fn get_hand_by_uid(&self, hand_uid: u64) -> Result<Option<StoredHand>> {
+        let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+            return Ok(None);
+        };
+        let Some(seg) = self.segment_by_id(loc.segment_id) else {
+            return Ok(None);
+        };
+        let Some(&base_hand) = seg.hand(loc.local_idx) else {
+            return Ok(None);
+        };
+        if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+            return Ok(None);
+        }
+
+        let mut hand = base_hand;
+        let events = seg.read_hand_events(&hand)?;
+        let mut players = seg.hand_players(loc.local_idx);
+        let mut exposed_cnt = 0usize;
+        for p in &mut players {
+            self.dedup.apply_overlay(p, &self.tombstoned_uploads);
+            if p.hole_len > 0 {
+                exposed_cnt += 1;
+            }
+        }
+        if exposed_cnt >= 2 {
+            hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+        }
+        let raw_text = seg.read_raw_hand(loc.local_idx)?;
+
+        Ok(Some(StoredHand {
+            hand,
+            events,
+            players,
+            raw_text,
+            segment_id: loc.segment_id,
+            local_idx: loc.local_idx,
+        }))
+    }
+
+    /// Fast CSR-indexed batch lookup `dedup_key -> live hand_uid` scoped to `player_ids`.
+    /// Uses O(1) Bloom pruning + O(log P) `player_csr.idx` lookup (instant even on 270M-hand DBs),
+    /// skipping tombstoned uploads.
+    pub fn lookup_hand_uids_by_dedup_keys_for_players(
+        &self,
+        player_ids: &[u64],
+        keys: &HashSet<u64>,
+    ) -> HashMap<u64, u64> {
+        let mut out = HashMap::with_capacity(keys.len().min(4096));
+        if keys.is_empty() || player_ids.is_empty() {
+            return out;
+        }
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        for seg in self.segments.iter().rev() {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            let hands = seg.hands();
+            for &pid in player_ids {
+                if seg.player_csr_entry(pid).is_none() {
+                    continue;
+                }
+                seg.for_each_player_hand_rec(pid, |rec| {
+                    if has_tombstones && self.tombstoned_uploads.contains(&rec.upload_id) {
+                        return;
+                    }
+                    if let Some(h) = hands.get(rec.hand_local_idx as usize) {
+                        if keys.contains(&h.dedup_key) && !out.contains_key(&h.dedup_key) {
+                            out.insert(h.dedup_key, h.hand_uid);
+                        }
+                    }
+                });
+                if out.len() >= keys.len() {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
+    /// Batch lookup `dedup_key -> live hand_uid` in O(K) when `dedup.idx` is loaded (verifying liveness
+    /// against `tombstoned_uploads`), or in a single linear mmap scan over `hands.bin` on databases
+    /// with `<= 2_000_000` live hands (refuses multi-GB full scans on large DBs; use
+    /// [`Database::lookup_hand_uids_by_dedup_keys_for_players`] when a subject is known).
+    pub fn lookup_hand_uids_by_dedup_keys(&self, keys: &HashSet<u64>) -> HashMap<u64, u64> {
+        let mut out = HashMap::with_capacity(keys.len().min(4096));
+        if keys.is_empty() {
+            return out;
+        }
+        if self.dedup.is_dedup_loaded() {
+            for &k in keys {
+                if let Some(loc) = self.dedup.get_by_dedup_key(k) {
+                    if let Some(seg) = self.segment_by_id(loc.segment_id) {
+                        if let Some(h) = seg.hand(loc.local_idx) {
+                            if !self.tombstoned_uploads.contains(&h.upload_id) {
+                                out.insert(k, loc.hand_uid);
+                            }
+                        }
+                    }
+                }
+            }
+            return out;
+        }
+        if self.fast_live_hand_count() > 2_000_000 {
+            return out;
+        }
+        for seg in self.segments.iter().rev() {
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            for h in seg.hands().iter().rev() {
+                if keys.contains(&h.dedup_key)
+                    && !out.contains_key(&h.dedup_key)
+                    && !self.tombstoned_uploads.contains(&h.upload_id)
+                {
+                    out.insert(h.dedup_key, h.hand_uid);
+                    if out.len() >= keys.len() {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Retrieve a full live hand by its canonical `dedup_key` (e.g. from `compute_hand_dedup_key`).
+    pub fn get_hand_by_dedup_key(&self, dedup_key: u64) -> Result<Option<StoredHand>> {
+        if self.dedup.is_dedup_loaded() {
+            let Some(loc) = self.dedup.get_by_dedup_key(dedup_key) else {
+                return Ok(None);
+            };
+            return self.get_hand_by_uid(loc.hand_uid);
+        }
+        // Read-only / lazy-dedup fallback: scan mmap `hands.bin` directly without loading 500 MB `dedup.idx`.
+        for seg in self.segments.iter().rev() {
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            for h in seg.hands().iter().rev() {
+                if h.dedup_key == dedup_key && !self.tombstoned_uploads.contains(&h.upload_id) {
+                    return self.get_hand_by_uid(h.hand_uid);
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns `true` if `hand_uid` exists, is live, and its segment stores verbatim raw text.
+    pub fn hand_has_raw_text(&self, hand_uid: u64) -> bool {
+        let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+            return false;
+        };
+        let Some(seg) = self.segment_by_id(loc.segment_id) else {
+            return false;
+        };
+        let Some(hand) = seg.hand(loc.local_idx) else {
+            return false;
+        };
+        !self.tombstoned_uploads.contains(&hand.upload_id) && seg.has_raw_text()
+    }
+
+    /// Direct O(1) raw-text lookup when caller already holds `(segment_id, local_idx)`.
+    /// Returns `Ok(String::new())` if that segment was written with `store_raw_text = false`.
+    pub fn raw_text_by_location(&self, segment_id: u32, local_idx: u32) -> Result<String> {
+        let seg = self
+            .segment_by_id(segment_id)
+            .ok_or(StorageError::MissingSegment(segment_id))?;
+        seg.read_raw_hand(local_idx)
+    }
+
+    /// Fast raw-text-only retrieval by `hand_uid` (uses segment's 4-slot zstd block cache).
+    /// Returns `Ok(None)` if hand is missing, tombstoned, or its segment did not store raw text.
+    pub fn get_raw_hand_by_uid(&self, hand_uid: u64) -> Result<Option<String>> {
+        let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+            return Ok(None);
+        };
+        let Some(seg) = self.segment_by_id(loc.segment_id) else {
+            return Ok(None);
+        };
+        let Some(hand) = seg.hand(loc.local_idx) else {
+            return Ok(None);
+        };
+        if self.tombstoned_uploads.contains(&hand.upload_id) {
+            return Ok(None);
+        }
+        seg.read_raw_hand_opt(loc.local_idx)
+    }
+
+    /// Uncached raw-text retrieval by `hand_uid` (bypasses block cache for cold latency checks).
+    /// Returns `Ok(None)` if hand is missing, tombstoned, or its segment did not store raw text.
+    pub fn get_raw_hand_by_uid_uncached(&self, hand_uid: u64) -> Result<Option<String>> {
+        let Some(loc) = self.find_hand_location_by_uid(hand_uid) else {
+            return Ok(None);
+        };
+        let Some(seg) = self.segment_by_id(loc.segment_id) else {
+            return Ok(None);
+        };
+        let Some(hand) = seg.hand(loc.local_idx) else {
+            return Ok(None);
+        };
+        if self.tombstoned_uploads.contains(&hand.upload_id) {
+            return Ok(None);
+        }
+        if !seg.has_raw_text() {
+            return Ok(None);
+        }
+        seg.read_raw_hand_uncached(loc.local_idx).map(Some)
+    }
+
+    /// Instant rollback: marks `upload_id` as `tombstoned = 1` in `meta.sqlite`, updates
+    /// in-memory filters immediately, and subtracts the rolled-back upload's exact contribution
+    /// from `player_summary` (scanning only segments touching `upload_id`).
+    /// Physical space is reclaimed on [`Database::compact_segments`].
+    pub fn rollback_upload(&mut self, upload_id: u32) -> Result<bool> {
+        self.require_writable()?;
+        if !self.active_uploads.is_empty() {
+            return Err(StorageError::Busy(
+                "cannot rollback an upload while an import is in progress".into(),
+            ));
+        }
+        let updated = self.meta.rollback_upload(upload_id)?;
+        if updated {
+            self.tombstoned_uploads.insert(upload_id);
+            self.quarantine_seen = None;
+            if self.dedup.has_overlays_for_upload(upload_id) {
+                self.dedup.invalidate_masks_file();
+            }
+            let mut neg_deltas: HashMap<u64, PlayerSummaryDelta> = HashMap::new();
+            for seg in &self.segments {
+                let hdr = seg.header();
+                if hdr.upload_id != 0 && hdr.upload_id != upload_id {
+                    continue;
+                }
+                for (local_idx, hand) in seg.hands().iter().enumerate() {
+                    if hand.upload_id != upload_id {
+                        continue;
+                    }
+                    let players = seg.hand_players(local_idx as u32);
+                    seg.with_hand_events(hand, |events| {
+                        accumulate_hand_player_summaries(hand, events, &players, -1, &mut neg_deltas);
+                    });
+                }
+            }
+            if !neg_deltas.is_empty() {
+                let delta_vec: Vec<(u64, PlayerSummaryDelta)> = neg_deltas.into_iter().collect();
+                self.meta.apply_player_summary_deltas(&delta_vec)?;
+            }
+            self.invalidate_disk_bytes_cache();
+        }
+        Ok(updated)
+    }
+
+    /// Recompute `meta.sqlite::player_summary` from scratch across all live (non-tombstoned) hands.
+    /// Returns the number of player summary rows written.
+    pub fn rebuild_player_summary(&mut self) -> Result<u64> {
+        self.require_writable()?;
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut deltas: HashMap<u64, PlayerSummaryDelta> = HashMap::new();
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            for (local_idx, hand) in seg.hands().iter().enumerate() {
+                if has_tombstones && self.tombstoned_uploads.contains(&hand.upload_id) {
+                    continue;
+                }
+                let players = seg.hand_players(local_idx as u32);
+                seg.with_hand_events(hand, |events| {
+                    accumulate_hand_player_summaries(hand, events, &players, 1, &mut deltas);
+                });
+            }
+        }
+        let rows: Vec<(u64, PlayerSummaryDelta)> = deltas.into_iter().collect();
+        self.meta.replace_all_player_summaries(&rows)
+    }
+
+    /// Step 1 of non-blocking compaction: capture an immutable plan under a read lock.
+    pub fn begin_compaction_plan(&self) -> Result<CompactionPlan> {
+        self.require_writable()?;
+        if !self.active_uploads.is_empty() {
+            return Err(StorageError::Busy(
+                "cannot compact segments while an import is in progress".into(),
+            ));
+        }
+        let old_seg_ids: Vec<u32> = self.segments.iter().map(|s| s.segment_id()).collect();
+        let hands_total: u64 = self.segments.iter().map(|s| s.header().n_hands).sum();
+        let keep_raw_text = self.segments.iter().any(|seg| {
+            let hdr = seg.header();
+            !(hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id))
+                && seg.has_raw_text()
+        });
+        Ok(CompactionPlan {
+            segments_before: old_seg_ids.len(),
+            old_seg_ids,
+            expected_tombstones: self.tombstoned_uploads.clone(),
+            hands_total,
+            keep_raw_text,
+            has_overlays: self.dedup.has_overlays(),
+            next_seg_id: self.manifest.next_segment_id,
+            segments_root: self.root.join("segments"),
+        })
+    }
+
+    /// Step 2 of non-blocking compaction: copy hands from one source segment (`seg_id`) starting at
+    /// `*start_local_idx` into `batch`, releasing the DB read lock whenever a 500k-hand output chunk
+    /// is ready to sort/compress (`CompactSegmentStep::NeedFlush`).
+    ///
+    /// Checks `cancel` cooperatively every 2 048 hands and emits progress via `on_progress`.
+    pub fn compact_plan_segment<F>(
+        &self,
+        plan: &mut CompactionPlan,
+        batch: &mut CompactionBatch,
+        seg_id: u32,
+        start_local_idx: &mut usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_progress: &mut F,
+    ) -> Result<CompactSegmentStep>
+    where
+        F: FnMut(CompactionProgress),
+    {
+        use std::sync::atomic::Ordering;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StorageError::Cancelled);
+        }
+
+        let Some(&seg_idx) = self.segment_idx_by_id.get(&seg_id) else {
+            return Err(StorageError::MissingSegment(seg_id));
+        };
+        let seg = &self.segments[seg_idx];
+        let hdr = seg.header();
+
+        if hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+            if *start_local_idx == 0 {
+                batch.hands_purged += hdr.n_hands;
+                batch.hands_done += hdr.n_hands;
+                batch.segments_done += 1;
+                *start_local_idx = hdr.n_hands as usize;
+                on_progress(CompactionProgress {
+                    segments_done: batch.segments_done,
+                    segments_total: plan.segments_before,
+                    hands_done: batch.hands_done,
+                    hands_total: plan.hands_total,
+                    hands_kept: batch.hands_kept,
+                    hands_purged: batch.hands_purged,
+                });
+            }
+            return Ok(CompactSegmentStep::SegmentDone);
+        }
+
+        let hands = seg.hands();
+        let seg_has_raw = seg.has_raw_text();
+        let hp_idx = seg.hand_players_index();
+        let players_buf = if hp_idx.is_some() {
+            Some(seg.read_all_player_hands_ephemeral()?)
+        } else {
+            None
+        };
+        let mut hand_players_scratch: Vec<PlayerHandRec> = Vec::with_capacity(10);
+
+        while *start_local_idx < hands.len() {
+            let local_idx = *start_local_idx;
+            let hand = hands[local_idx];
+
+            if (local_idx & 2047) == 0 && cancel.load(Ordering::Relaxed) {
+                return Err(StorageError::Cancelled);
+            }
+
+            if self.tombstoned_uploads.contains(&hand.upload_id) {
+                batch.hands_purged += 1;
+                batch.hands_done += 1;
+                *start_local_idx += 1;
+                if (batch.hands_done & 2047) == 0 {
+                    on_progress(CompactionProgress {
+                        segments_done: batch.segments_done,
+                        segments_total: plan.segments_before,
+                        hands_done: batch.hands_done,
+                        hands_total: plan.hands_total,
+                        hands_kept: batch.hands_kept,
+                        hands_purged: batch.hands_purged,
+                    });
+                }
+                continue;
+            }
+
+            // Roll over output segment writer OFF-LOCK when reaching chunk limit
+            if batch
+                .cur_writer
+                .as_ref()
+                .is_some_and(|(_, _, w)| w.len() >= COMPACT_MAX_HANDS_PER_SEGMENT)
+            {
+                let (w_seg_id, w_seg_dir, writer) = batch.cur_writer.take().unwrap();
+                on_progress(CompactionProgress {
+                    segments_done: batch.segments_done,
+                    segments_total: plan.segments_before,
+                    hands_done: batch.hands_done,
+                    hands_total: plan.hands_total,
+                    hands_kept: batch.hands_kept,
+                    hands_purged: batch.hands_purged,
+                });
+                return Ok(CompactSegmentStep::NeedFlush(ReadyCompactionWriter {
+                    seg_id: w_seg_id,
+                    seg_dir: w_seg_dir,
+                    writer,
+                }));
+            }
+
+            if batch.cur_writer.is_none() {
+                let out_seg_id = plan.next_seg_id;
+                plan.next_seg_id = plan.next_seg_id.saturating_add(1);
+                let out_seg_dir = plan.segments_root.join(segment_dir_name(out_seg_id));
+                // Compacted segments use upload_id = 0 in header so per-hand tombstoning remains exact
+                let writer =
+                    SegmentWriter::with_options(&out_seg_dir, out_seg_id, 0, plan.keep_raw_text);
+                batch.cur_writer = Some((out_seg_id, out_seg_dir, writer));
+            }
+
+            hand_players_scratch.clear();
+            if let (Some((hp_offsets, hp_positions)), Some(pbuf)) = (hp_idx, players_buf.as_ref()) {
+                let p_start = hp_offsets[local_idx] as usize;
+                let p_end = hp_offsets[local_idx + 1] as usize;
+                for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                    if let Some(&r) = pbuf.get(pos as usize) {
+                        hand_players_scratch.push(r);
+                    }
+                }
+            } else {
+                hand_players_scratch = seg.hand_players(local_idx as u32);
+            }
+
+            // Compute exact full-card exposure mask (folding live overlays) so post-compaction
+            // `dedup_masks.bin` stays 100% aligned with `dedup.idx`!
+            let full_len = full_hole_card_count(hand.game_type);
+            let mut mask: u16 = 0;
+            for r in &hand_players_scratch {
+                let mut eff_len = r.hole_len;
+                if plan.has_overlays {
+                    if let Some(ov) = self.dedup.best_overlay(
+                        hand.hand_uid,
+                        r.seat_no,
+                        eff_len,
+                        &self.tombstoned_uploads,
+                    ) {
+                        eff_len = ov.hole_len;
+                    }
+                }
+                if eff_len >= full_len {
+                    mask |= seat_exposed_bit(r.seat_no);
+                }
+            }
+
+            let raw_text = if plan.keep_raw_text && seg_has_raw {
+                seg.read_raw_hand(local_idx as u32)?
+            } else {
+                String::new()
+            };
+
+            let tournament_hash = seg.tournament_hash(local_idx as u32);
+            let (cur_seg_id, _, writer) = batch.cur_writer.as_mut().unwrap();
+            let new_local_idx = seg.with_hand_events(&hand, |events| {
+                writer.push_hand_with_tournament_hash(
+                    hand,
+                    events,
+                    &hand_players_scratch,
+                    &raw_text,
+                    tournament_hash,
+                )
+            });
+            batch.new_dedup_entries.push(DedupEntry {
+                dedup_key: hand.dedup_key,
+                hand_uid: hand.hand_uid,
+                segment_id: *cur_seg_id,
+                local_idx: new_local_idx,
+            });
+            batch.new_dedup_masks.push(mask);
+            if let Some(ref mut set) = batch.live_hand_uids {
+                set.insert(hand.hand_uid);
+            }
+            batch.hands_kept += 1;
+            batch.hands_done += 1;
+            *start_local_idx += 1;
+
+            if (batch.hands_done & 2047) == 0 {
+                on_progress(CompactionProgress {
+                    segments_done: batch.segments_done,
+                    segments_total: plan.segments_before,
+                    hands_done: batch.hands_done,
+                    hands_total: plan.hands_total,
+                    hands_kept: batch.hands_kept,
+                    hands_purged: batch.hands_purged,
+                });
+            }
+        }
+
+        batch.segments_done += 1;
+        on_progress(CompactionProgress {
+            segments_done: batch.segments_done,
+            segments_total: plan.segments_before,
+            hands_done: batch.hands_done,
+            hands_total: plan.hands_total,
+            hands_kept: batch.hands_kept,
+            hands_purged: batch.hands_purged,
+        });
+        Ok(CompactSegmentStep::SegmentDone)
+    }
+
+    /// Step 3 of non-blocking compaction: atomically rewrite dedup indices, update `manifest.json`,
+    /// swap in compacted segments (releasing old Windows `mmap` handles), and return old segment
+    /// directories to remove off-lock.
+    pub fn commit_compaction(
+        &mut self,
+        plan: &CompactionPlan,
+        mut batch: CompactionBatch,
+    ) -> Result<(CompactionReport, Vec<PathBuf>)> {
+        if let Err(e) = self.require_writable() {
+            batch.cleanup_staged();
+            return Err(e);
+        }
+        if !self.active_uploads.is_empty() {
+            batch.cleanup_staged();
+            return Err(StorageError::Busy(
+                "cannot commit compaction while an import is in progress".into(),
+            ));
+        }
+        let cur_seg_ids: Vec<u32> = self.segments.iter().map(|s| s.segment_id()).collect();
+        if cur_seg_ids != plan.old_seg_ids || self.tombstoned_uploads != plan.expected_tombstones {
+            batch.cleanup_staged();
+            return Err(StorageError::Busy(
+                "database changed while compaction was running — retry compaction".into(),
+            ));
+        }
+
+        let (overlays_kept, overlays_purged) = match self.dedup.rewrite_compacted(
+            &batch.new_dedup_entries,
+            &batch.new_dedup_masks,
+            batch.live_hand_uids.as_ref(),
+            &self.tombstoned_uploads,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                batch.cleanup_staged();
+                return Err(e);
+            }
+        };
+
+        let old_dirs: Vec<PathBuf> = self.segments.iter().map(|s| s.dir().to_path_buf()).collect();
+
+        self.manifest.active_segments = batch.new_seg_ids.clone();
+        self.manifest.next_segment_id = plan.next_seg_id;
+        self.manifest.dedup_committed_count = Some(batch.new_dedup_entries.len() as u64);
+        self.manifest.updated_at = now_unix_secs();
+        if let Err(e) = self.save_manifest() {
+            batch.cleanup_staged();
+            return Err(e);
+        }
+
+        let new_readers = std::mem::take(&mut batch.new_readers);
+        let mut new_idx_map = HashMap::with_capacity(new_readers.len());
+        for (idx, r) in new_readers.iter().enumerate() {
+            new_idx_map.insert(r.segment_id(), idx);
+        }
+        // Dropping `old_segments` here releases all Windows file mapping handles before callers delete `old_dirs`!
+        let old_segments = std::mem::replace(&mut self.segments, new_readers);
+        self.segment_idx_by_id = new_idx_map;
+        drop(old_segments);
+        self.invalidate_disk_bytes_cache();
+
+        let report = CompactionReport {
+            segments_before: plan.segments_before,
+            segments_after: self.segments.len(),
+            hands_kept: batch.hands_kept,
+            hands_purged: batch.hands_purged,
+            overlays_kept,
+            overlays_purged,
+        };
+        Ok((report, old_dirs))
+    }
+
+    /// Merge all active segments into clean compacted v2 segment(s), physically purging tombstoned
+    /// uploads and stale overlays, rewriting `dedup.idx`, aligned `dedup_masks.bin`, and
+    /// `card_overlay.log`, and safely releasing old `mmap` handles before deleting old segment directories.
+    pub fn compact_segments(&mut self) -> Result<CompactionReport> {
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut plan = self.begin_compaction_plan()?;
+        let mut batch = CompactionBatch::new(&plan);
+        let seg_ids = plan.old_seg_ids.clone();
+        let mut noop = |_p: CompactionProgress| {};
+
+        for seg_id in seg_ids {
+            let mut local_idx = 0usize;
+            loop {
+                match self.compact_plan_segment(
+                    &mut plan,
+                    &mut batch,
+                    seg_id,
+                    &mut local_idx,
+                    &cancel,
+                    &mut noop,
+                ) {
+                    Ok(CompactSegmentStep::SegmentDone) => break,
+                    Ok(CompactSegmentStep::NeedFlush(ready)) => {
+                        if let Err(e) = batch.finish_ready_writer(ready) {
+                            batch.cleanup_staged();
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => {
+                        batch.cleanup_staged();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if let Some(final_writer) = batch.take_final_writer() {
+            if let Err(e) = batch.finish_ready_writer(final_writer) {
+                batch.cleanup_staged();
+                return Err(e);
+            }
+        }
+
+        let (report, old_dirs) = self.commit_compaction(&plan, batch)?;
+        for dir in old_dirs {
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+        }
+        Ok(report)
+    }
+
+    /// Scan all active segments lacking `tournament_hashes.bin` that store raw hand text,
+    /// extract room-specific `tournament_id`s from raw headers, compute `compute_tournament_hash`,
+    /// atomically write `tournament_hashes.bin` whenever at least one hand has a non-zero hash,
+    /// and reset those segments' lazy `OnceLock` caches (zero writes to `hands.bin`/`events.zst`).
+    pub fn backfill_tournament_hashes(&mut self) -> Result<TournamentBackfillReport> {
+        self.require_writable()?;
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let candidates: Vec<usize> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seg)| {
+                let hdr = seg.header();
+                if hdr.n_hands == 0 {
+                    return None;
+                }
+                if has_tombstones
+                    && hdr.upload_id != 0
+                    && self.tombstoned_uploads.contains(&hdr.upload_id)
+                {
+                    return None;
+                }
+                if seg.has_tournament_hashes() || !seg.has_raw_text() {
+                    return None;
+                }
+                Some(idx)
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Ok(TournamentBackfillReport::default());
+        }
+
+        let scan_one = |seg_idx: usize| -> Result<(usize, bool, u64)> {
+            let seg = &self.segments[seg_idx];
+            let hdr = seg.header();
+            if hdr.format_mask != 0 && (hdr.format_mask & TOURNEY_FORMAT_MASK) == 0 {
+                return Ok((seg_idx, false, 0));
+            }
+            let hands = seg.hands();
+            let mut hashes = vec![0u64; hands.len()];
+            let mut tagged = 0u64;
+            seg.scan_raw_texts_ephemeral(
+                |local_idx| {
+                    hands
+                        .get(local_idx as usize)
+                        .is_some_and(|h| GameFormat::from_u8(h.format).is_tournament())
+                },
+                |local_idx, raw_text| {
+                    if let Some(h) = hands.get(local_idx as usize) {
+                        let room = Room::from_u8(h.room_id);
+                        if let Some(tid) = extract_tournament_id_from_raw(room, raw_text) {
+                            let th = compute_tournament_hash(room, &tid);
+                            if th != 0 {
+                                hashes[local_idx as usize] = th;
+                                tagged += 1;
+                            }
+                        }
+                    }
+                },
+            )?;
+            if tagged > 0 {
+                let out_path = seg.dir().join("tournament_hashes.bin");
+                atomic_write_file(&out_path, bytemuck::cast_slice(&hashes))?;
+                Ok((seg_idx, true, tagged))
+            } else {
+                Ok((seg_idx, false, 0))
+            }
+        };
+
+        let outcomes: Vec<(usize, bool, u64)> = if candidates.len() >= 4 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 3).clamp(2, 6))
+                .unwrap_or(4);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .ok();
+            let res: Result<Vec<(usize, bool, u64)>> = if let Some(pool) = pool {
+                pool.install(|| candidates.par_iter().map(|&idx| scan_one(idx)).collect())
+            } else {
+                candidates.iter().map(|&idx| scan_one(idx)).collect()
+            };
+            res?
+        } else {
+            let mut out = Vec::with_capacity(candidates.len());
+            for idx in candidates {
+                out.push(scan_one(idx)?);
+            }
+            out
+        };
+
+        let mut report = TournamentBackfillReport::default();
+        for (seg_idx, written, tagged) in outcomes {
+            report.segments_scanned += 1;
+            if written {
+                self.segments[seg_idx].reset_tournament_hashes_cache();
+                report.segments_written += 1;
+                report.hands_tagged = report.hands_tagged.saturating_add(tagged);
+            }
+        }
+        if report.segments_written > 0 {
+            self.invalidate_disk_bytes_cache();
+        }
+        Ok(report)
+    }
+
+    #[inline]
+    /// Fast cached/estimated on-disk database byte size (O(1) for huge 100M+ hand DBs,
+    /// avoiding 60,000+ `stat` syscalls before starting an import).
+    pub fn fast_disk_bytes(&self) -> u64 {
+        let cached = self.cached_disk_bytes.load(Ordering::Relaxed);
+        if cached != DISK_BYTES_UNSET {
+            return cached;
+        }
+        let computed = if self.segments.len() > 64 {
+            self.estimate_disk_bytes_fast()
+        } else {
+            dir_disk_bytes(&self.root).unwrap_or(0)
+        };
+        self.cached_disk_bytes.store(computed, Ordering::Relaxed);
+        computed
+    }
+
+    fn invalidate_disk_bytes_cache(&self) {
+        self.cached_disk_bytes
+            .store(DISK_BYTES_UNSET, Ordering::Relaxed);
+    }
+
+    fn estimate_disk_bytes_fast(&self) -> u64 {
+        let mut sum = 0u64;
+        if let Ok(rd) = fs::read_dir(&self.root) {
+            for entry in rd.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if !meta.is_dir() {
+                        sum = sum.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+        let q_dir = self.root.join("quarantine");
+        if q_dir.is_dir() {
+            if let Ok(rd) = fs::read_dir(&q_dir) {
+                for entry in rd.flatten() {
+                    if let Ok(meta) = entry.metadata() {
+                        if !meta.is_dir() {
+                            sum = sum.saturating_add(meta.len());
+                        }
+                    }
+                }
+            }
+        }
+        let mut unmapped_raw_segs: Vec<&SegmentReader> = Vec::new();
+        for seg in &self.segments {
+            sum = sum.saturating_add(seg.core_disk_bytes_no_io());
+            if seg.has_raw_text() && !seg.is_raw_blocks_mapped() {
+                unmapped_raw_segs.push(seg);
+            }
+        }
+        if !unmapped_raw_segs.is_empty() {
+            if unmapped_raw_segs.len() <= 256 {
+                for seg in unmapped_raw_segs {
+                    if let Ok(meta) = fs::metadata(seg.dir().join("raw_blocks.zst")) {
+                        sum = sum.saturating_add(meta.len());
+                    }
+                }
+            } else {
+                let total_unmapped_hands: u64 =
+                    unmapped_raw_segs.iter().map(|s| s.header().n_hands).sum();
+                let step = (unmapped_raw_segs.len() / 32).max(1);
+                let mut sample_bytes = 0u64;
+                let mut sample_hands = 0u64;
+                for seg in unmapped_raw_segs.iter().step_by(step).take(32) {
+                    if let Ok(meta) = fs::metadata(seg.dir().join("raw_blocks.zst")) {
+                        sample_bytes = sample_bytes.saturating_add(meta.len());
+                        sample_hands = sample_hands.saturating_add(seg.header().n_hands);
+                    }
+                }
+                if sample_hands > 0 {
+                    let est = ((sample_bytes as u128) * (total_unmapped_hands as u128)
+                        / (sample_hands as u128)) as u64;
+                    sum = sum.saturating_add(est);
+                }
+            }
+        }
+        sum
+    }
+
+    /// Compute honest live database metrics (excluding tombstoned uploads from live totals).
+    pub fn stats_summary(&self) -> Result<DbStatsSummary> {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut total_hands = 0u64;
+        let mut tombstoned_hands = 0u64;
+        let mut total_events = 0u64;
+        let mut total_player_hands = 0u64;
+        let mut min_ts: Option<i64> = None;
+        let mut max_ts: Option<i64> = None;
+
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                tombstoned_hands += hdr.n_hands;
+                continue;
+            }
+            if !has_tombstones || hdr.upload_id != 0 {
+                total_hands += hdr.n_hands;
+                total_events += hdr.n_events;
+                total_player_hands += hdr.n_player_hands;
+                if hdr.n_hands > 0 {
+                    min_ts = Some(min_ts.map_or(hdr.min_timestamp_utc, |m| m.min(hdr.min_timestamp_utc)));
+                    max_ts = Some(max_ts.map_or(hdr.max_timestamp_utc, |m| m.max(hdr.max_timestamp_utc)));
+                }
+            } else {
+                for h in seg.hands() {
+                    if self.tombstoned_uploads.contains(&h.upload_id) {
+                        tombstoned_hands += 1;
+                    } else {
+                        total_hands += 1;
+                        total_events += h.event_count as u64;
+                        total_player_hands += h.n_players as u64;
+                        min_ts = Some(min_ts.map_or(h.timestamp_utc, |m| m.min(h.timestamp_utc)));
+                        max_ts = Some(max_ts.map_or(h.timestamp_utc, |m| m.max(h.timestamp_utc)));
+                    }
+                }
+            }
+        }
+
+        let unique_players = self.meta.count_players()?;
+        let (uploads_count, tombstoned_uploads_count) = self.meta.count_uploads()?;
+        let quarantined_hands = self.meta.count_quarantine()?;
+        let card_overlays_live = self.dedup.live_overlay_count(&self.tombstoned_uploads);
+        let cached = self.cached_disk_bytes.load(Ordering::Relaxed);
+        let disk_bytes = if cached != DISK_BYTES_UNSET {
+            cached
+        } else {
+            let computed = if self.segments.len() > 64 {
+                self.estimate_disk_bytes_fast()
+            } else {
+                dir_disk_bytes(&self.root).unwrap_or(0)
+            };
+            self.cached_disk_bytes.store(computed, Ordering::Relaxed);
+            computed
+        };
+
+        Ok(DbStatsSummary {
+            path: self.root.display().to_string(),
+            format_version: self.manifest.format_version,
+            active_segments: self.segments.len(),
+            total_hands,
+            tombstoned_hands,
+            total_events,
+            total_player_hands,
+            unique_players,
+            uploads_count,
+            tombstoned_uploads_count,
+            quarantined_hands,
+            card_overlays_live,
+            min_timestamp_utc: min_ts,
+            max_timestamp_utc: max_ts,
+            disk_bytes,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+    // Players, Uploads & Quarantine queries
+    // -------------------------------------------------------------------------
+
+    pub fn list_players(
+        &self,
+        room_filter: Option<Room>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<PlayerInfo>> {
+        self.meta
+            .list_players(room_filter.map(|r| r as u8), query, limit, offset)
+    }
+
+    pub fn resolve_player_id(&self, room: Room, name: &str) -> Result<Option<u64>> {
+        if let Some(pid) = self
+            .player_cache
+            .get(&(room as u8))
+            .and_then(|m| m.get(name))
+            .copied()
+        {
+            return Ok(Some(pid));
+        }
+        self.meta.resolve_player_id(room as u8, name)
+    }
+
+    pub fn get_player(&self, player_id: u64) -> Result<Option<PlayerInfo>> {
+        self.meta.get_player(player_id)
+    }
+
+    /// O(1) lookup of a single player's incremental summary stats from `meta.sqlite::player_summary`
+    /// plus any in-flight deferred deltas from active streaming uploads.
+    pub fn get_player_summary(&self, player_id: u64) -> Result<Option<PlayerSummaryRecord>> {
+        let mut base = self.meta.get_player_summary(player_id)?;
+        for handle in self.active_uploads.values() {
+            if let Some(d) = handle.pending_summary_deltas.get(&player_id) {
+                if d.hands == 0 {
+                    continue;
+                }
+                let rec = base.get_or_insert(PlayerSummaryRecord {
+                    player_id,
+                    ..Default::default()
+                });
+                rec.hands = (rec.hands as i64 + d.hands).max(0) as u64;
+                rec.vpip_opps = (rec.vpip_opps as i64 + d.vpip_opps).max(0) as u64;
+                rec.vpip_count = (rec.vpip_count as i64 + d.vpip_count).max(0) as u64;
+                rec.pfr_count = (rec.pfr_count as i64 + d.pfr_count).max(0) as u64;
+                rec.three_bet_opps = (rec.three_bet_opps as i64 + d.three_bet_opps).max(0) as u64;
+                rec.three_bet_count = (rec.three_bet_count as i64 + d.three_bet_count).max(0) as u64;
+                rec.saw_flop_count = (rec.saw_flop_count as i64 + d.saw_flop_count).max(0) as u64;
+                rec.wtsd_count = (rec.wtsd_count as i64 + d.wtsd_count).max(0) as u64;
+                rec.wwsf_count = (rec.wwsf_count as i64 + d.wwsf_count).max(0) as u64;
+                rec.won_sd_count = (rec.won_sd_count as i64 + d.won_sd_count).max(0) as u64;
+                rec.net_bb_sum += d.net_bb_sum;
+                rec.ev_bb_sum += d.ev_bb_sum;
+            }
+        }
+        Ok(base.filter(|r| r.hands > 0))
+    }
+
+    /// Fast indexed query & sort over `meta.sqlite::player_summary` (< 5 ms on 100,000+ players).
+    pub fn query_player_summaries(&self, query: &PlayerSummaryQuery<'_>) -> Result<PlayerSummaryPage> {
+        self.meta.query_player_summaries(query)
+    }
+
+    /// Total number of players with cached rows in `meta.sqlite::player_summary`.
+    pub fn count_player_summaries(&self) -> Result<u64> {
+        self.meta.count_player_summaries()
+    }
+
+    pub fn list_uploads(&self) -> Result<Vec<UploadRecord>> {
+        self.meta.list_uploads()
+    }
+
+    pub fn get_upload(&self, upload_id: u32) -> Result<Option<UploadRecord>> {
+        self.meta.get_upload(upload_id)
+    }
+
+    pub fn count_quarantine(&self) -> Result<u64> {
+        self.meta.count_quarantine()
+    }
+
+    pub fn list_quarantine(
+        &self,
+        upload_id: Option<u32>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<QuarantineRecord>> {
+        self.meta.list_quarantine(upload_id, limit, offset)
+    }
+
+    // -------------------------------------------------------------------------
+    // Aliases CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_alias(&mut self, name: &str, members_json: &str) -> Result<AliasRecord> {
+        self.require_writable()?;
+        self.meta.create_alias(name, members_json)
+    }
+
+    pub fn get_alias(&self, alias_id: i64) -> Result<Option<AliasRecord>> {
+        self.meta.get_alias(alias_id)
+    }
+
+    pub fn get_alias_by_name(&self, name: &str) -> Result<Option<AliasRecord>> {
+        self.meta.get_alias_by_name(name)
+    }
+
+    pub fn list_aliases(&self) -> Result<Vec<AliasRecord>> {
+        self.meta.list_aliases()
+    }
+
+    pub fn update_alias(&mut self, alias_id: i64, name: &str, members_json: &str) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.update_alias(alias_id, name, members_json)
+    }
+
+    pub fn delete_alias(&mut self, alias_id: i64) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_alias(alias_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Cohorts CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_cohort(
+        &mut self,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+    ) -> Result<CohortRecord> {
+        self.require_writable()?;
+        self.meta
+            .create_cohort(name, mode, rule_json, membership_hash, members_json)
+    }
+
+    pub fn get_cohort(&self, cohort_id: i64) -> Result<Option<CohortRecord>> {
+        self.meta.get_cohort(cohort_id)
+    }
+
+    pub fn get_cohort_by_name(&self, name: &str) -> Result<Option<CohortRecord>> {
+        self.meta.get_cohort_by_name(name)
+    }
+
+    pub fn list_cohorts(&self) -> Result<Vec<CohortRecord>> {
+        self.meta.list_cohorts()
+    }
+
+    pub fn update_cohort(
+        &mut self,
+        cohort_id: i64,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+    ) -> Result<bool> {
+        self.require_writable()?;
+        self.meta
+            .update_cohort(cohort_id, name, mode, rule_json, membership_hash, members_json)
+    }
+
+    pub fn delete_cohort(&mut self, cohort_id: i64) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_cohort(cohort_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Player Marks CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_player_mark(
+        &mut self,
+        room: Room,
+        player_name: &str,
+        mark: &str,
+        note: &str,
+    ) -> Result<PlayerMarkRecord> {
+        self.require_writable()?;
+        self.meta
+            .upsert_player_mark(room as u8, player_name, mark, note)
+    }
+
+    pub fn get_player_mark(
+        &self,
+        room: Room,
+        player_name: &str,
+    ) -> Result<Option<PlayerMarkRecord>> {
+        self.meta.get_player_mark(room as u8, player_name)
+    }
+
+    pub fn list_player_marks(&self, room: Option<Room>) -> Result<Vec<PlayerMarkRecord>> {
+        self.meta.list_player_marks(room.map(|r| r as u8))
+    }
+
+    pub fn delete_player_mark(&mut self, room: Room, player_name: &str) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_player_mark(room as u8, player_name)
+    }
+
+    // -------------------------------------------------------------------------
+    // Popups CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn create_popup(
+        &mut self,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<PopupRecord> {
+        self.require_writable()?;
+        self.meta
+            .create_popup(name, source, layout_json, theme_json)
+    }
+
+    pub fn upsert_popup(
+        &mut self,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<PopupRecord> {
+        self.require_writable()?;
+        self.meta
+            .upsert_popup(name, source, layout_json, theme_json)
+    }
+
+    pub fn get_popup(&self, popup_id: i64) -> Result<Option<PopupRecord>> {
+        self.meta.get_popup(popup_id)
+    }
+
+    pub fn get_popup_by_name(&self, name: &str) -> Result<Option<PopupRecord>> {
+        self.meta.get_popup_by_name(name)
+    }
+
+    pub fn list_popups(&self) -> Result<Vec<PopupRecord>> {
+        self.meta.list_popups()
+    }
+
+    pub fn update_popup(
+        &mut self,
+        popup_id: i64,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<bool> {
+        self.require_writable()?;
+        self.meta
+            .update_popup(popup_id, name, source, layout_json, theme_json)
+    }
+
+    pub fn delete_popup(&mut self, popup_id: i64) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_popup(popup_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Research Runs CRUD
+    // -------------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_research_run(
+        &self,
+        title: &str,
+        kind: &str,
+        script_path: &str,
+        script_hash: &str,
+        params_json: &str,
+        payload_json: &str,
+    ) -> Result<ResearchRunRecord> {
+        self.require_writable()?;
+        self.meta.create_research_run(
+            title,
+            kind,
+            script_path,
+            script_hash,
+            params_json,
+            payload_json,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_research_run_in_folder(
+        &self,
+        title: &str,
+        kind: &str,
+        script_path: &str,
+        script_hash: &str,
+        params_json: &str,
+        payload_json: &str,
+        folder: &str,
+    ) -> Result<ResearchRunRecord> {
+        self.require_writable()?;
+        self.meta.create_research_run_in_folder(
+            title,
+            kind,
+            script_path,
+            script_hash,
+            params_json,
+            payload_json,
+            folder,
+        )
+    }
+
+    pub fn set_research_run_folder(&self, run_id: i64, folder: &str) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.set_research_run_folder(run_id, folder)
+    }
+
+    pub fn list_research_run_folders(&self) -> Result<Vec<String>> {
+        self.meta.list_research_run_folders()
+    }
+
+    pub fn create_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.create_research_run_folder(folder)
+    }
+
+    pub fn rename_research_run_folder(
+        &self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.rename_research_run_folder(old_folder, new_folder)
+    }
+
+    pub fn delete_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.delete_research_run_folder(folder)
+    }
+
+    pub fn get_research_run(&self, run_id: i64) -> Result<Option<ResearchRunRecord>> {
+        self.meta.get_research_run(run_id)
+    }
+
+    pub fn list_research_runs(
+        &self,
+        kind: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<ResearchRunRecord>> {
+        self.meta.list_research_runs(kind, limit, offset)
+    }
+
+    pub fn update_research_run(
+        &self,
+        run_id: i64,
+        title: &str,
+        params_json: &str,
+        payload_json: &str,
+    ) -> Result<bool> {
+        self.require_writable()?;
+        self.meta
+            .update_research_run(run_id, title, params_json, payload_json)
+    }
+
+    pub fn delete_research_run(&self, run_id: i64) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_research_run(run_id)
+    }
+
+    // --- Bulochka.gg local cache & upload tracking ---
+
+    pub fn get_db_setting(&self, key: &str) -> Result<Option<String>> {
+        self.meta.get_db_setting(key)
+    }
+
+    pub fn set_db_setting(&self, key: &str, val: &str) -> Result<()> {
+        self.require_writable()?;
+        self.meta.set_db_setting(key, val)
+    }
+
+    pub fn upsert_bulochka_upload(&self, rec: &BulochkaUploadRecord) -> Result<()> {
+        self.require_writable()?;
+        self.meta.upsert_bulochka_upload(rec)
+    }
+
+    pub fn list_bulochka_uploads(&self, limit: usize) -> Result<Vec<BulochkaUploadRecord>> {
+        self.meta.list_bulochka_uploads(limit)
+    }
+
+    pub fn get_bulochka_upload(&self, remote_upload_id: &str) -> Result<Option<BulochkaUploadRecord>> {
+        self.meta.get_bulochka_upload(remote_upload_id)
+    }
+
+    pub fn record_bulochka_sent_hands(
+        &self,
+        hero_player_id: u64,
+        remote_upload_id: &str,
+        items: &[(u64, String)],
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta
+            .record_bulochka_sent_hands(hero_player_id, remote_upload_id, items)
+    }
+
+    pub fn record_bulochka_sent_hands_entries(
+        &self,
+        remote_upload_id: &str,
+        entries: &[(u64, u64, String)],
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta
+            .record_bulochka_sent_hands_entries(remote_upload_id, entries)
+    }
+
+    pub fn get_bulochka_sent_hand_uids(&self, hero_player_id: u64) -> Result<HashSet<u64>> {
+        self.meta.get_bulochka_sent_hand_uids(hero_player_id)
+    }
+
+    pub fn lookup_bulochka_hand_uid_by_room_id(
+        &self,
+        hero_player_id: Option<u64>,
+        room_hand_id: &str,
+    ) -> Result<Option<u64>> {
+        self.meta
+            .lookup_bulochka_hand_uid_by_room_id(hero_player_id, room_hand_id)
+    }
+
+    pub fn lookup_bulochka_sent_hand_by_room_id(
+        &self,
+        hero_player_ids: Option<&[u64]>,
+        room_hand_id: &str,
+    ) -> Result<Option<(u64, u64)>> {
+        self.meta
+            .lookup_bulochka_sent_hand_by_room_id(hero_player_ids, room_hand_id)
+    }
+
+    pub fn upsert_bulochka_hand_eval(&self, rec: &BulochkaHandEvalRecord) -> Result<()> {
+        self.require_writable()?;
+        self.meta.upsert_bulochka_hand_eval(rec)
+    }
+
+    pub fn get_bulochka_hand_eval(
+        &self,
+        hand_uid: u64,
+        hero_player_id: Option<u64>,
+    ) -> Result<Option<BulochkaHandEvalRecord>> {
+        self.meta.get_bulochka_hand_eval(hand_uid, hero_player_id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_bulochka_hand_evals(
+        &self,
+        hero_player_id: Option<u64>,
+        zone: Option<&str>,
+        topic: Option<&str>,
+        street: Option<&str>,
+        only_unreviewed: bool,
+        only_starred: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(u64, Vec<BulochkaHandEvalRecord>)> {
+        self.meta.list_bulochka_hand_evals(
+            hero_player_id,
+            zone,
+            topic,
+            street,
+            only_unreviewed,
+            only_starred,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_bulochka_hand_evals_for_players(
+        &self,
+        hero_player_ids: Option<&[u64]>,
+        zone: Option<&str>,
+        topic: Option<&str>,
+        street: Option<&str>,
+        only_unreviewed: bool,
+        only_starred: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(u64, Vec<BulochkaHandEvalRecord>)> {
+        self.meta.list_bulochka_hand_evals_for_players(
+            hero_player_ids,
+            zone,
+            topic,
+            street,
+            only_unreviewed,
+            only_starred,
+            limit,
+            offset,
+        )
+    }
+
+    pub fn mark_bulochka_hand_eval(
+        &self,
+        hand_uid: u64,
+        hero_player_id: Option<u64>,
+        reviewed: Option<bool>,
+        starred: Option<bool>,
+    ) -> Result<bool> {
+        self.require_writable()?;
+        self.meta
+            .mark_bulochka_hand_eval(hand_uid, hero_player_id, reviewed, starred)
+    }
+
+    pub fn get_bulochka_badges_for_hands(
+        &self,
+        hand_uids: &[u64],
+        hero_player_id: Option<u64>,
+    ) -> Result<Vec<BulochkaBadgeRecord>> {
+        self.meta
+            .get_bulochka_badges_for_hands(hand_uids, hero_player_id)
+    }
+
+    pub fn get_bulochka_badges_for_hands_players(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<Vec<BulochkaBadgeRecord>> {
+        self.meta
+            .get_bulochka_badges_for_hands_players(hand_uids, hero_player_ids)
+    }
+
+    pub fn upsert_bulochka_hand_ask(&self, rec: &BulochkaHandAskRecord) -> Result<()> {
+        self.require_writable()?;
+        self.meta.upsert_bulochka_hand_ask(rec)
+    }
+
+    pub fn list_bulochka_hand_asks(&self, hand_uid: u64) -> Result<Vec<BulochkaHandAskRecord>> {
+        self.meta.list_bulochka_hand_asks(hand_uid)
+    }
+
+    pub fn get_bulochka_hand_ask(&self, ask_id: &str) -> Result<Option<BulochkaHandAskRecord>> {
+        self.meta.get_bulochka_hand_ask(ask_id)
+    }
+
+    pub fn upsert_bulochka_study_set(&self, rec: &BulochkaStudySetRecord) -> Result<()> {
+        self.require_writable()?;
+        self.meta.upsert_bulochka_study_set(rec)
+    }
+
+    pub fn get_bulochka_study_set(&self, set_id: &str) -> Result<Option<BulochkaStudySetRecord>> {
+        self.meta.get_bulochka_study_set(set_id)
+    }
+
+    pub fn list_bulochka_study_sets(&self, limit: usize) -> Result<Vec<BulochkaStudySetRecord>> {
+        self.meta.list_bulochka_study_sets(limit)
+    }
+
+    pub fn delete_bulochka_study_set(&self, set_id: &str) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_bulochka_study_set(set_id)
+    }
+
+    pub fn replace_bulochka_study_set_hands(
+        &self,
+        set_id: &str,
+        items: &[BulochkaStudySetHandRecord],
+    ) -> Result<()> {
+        self.require_writable()?;
+        self.meta.replace_bulochka_study_set_hands(set_id, items)
+    }
+
+    pub fn update_bulochka_study_set_hand(
+        &self,
+        set_id: &str,
+        hand_uid: u64,
+        status: &str,
+        error_text: &str,
+    ) -> Result<()> {
+        self.require_writable()?;
+        self.meta
+            .update_bulochka_study_set_hand(set_id, hand_uid, status, error_text)
+    }
+
+    pub fn list_bulochka_study_set_hands(
+        &self,
+        set_id: &str,
+    ) -> Result<Vec<BulochkaStudySetHandRecord>> {
+        self.meta.list_bulochka_study_set_hands(set_id)
+    }
+
+    pub fn get_bulochka_hand_evals_for_uids(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<HashMap<u64, BulochkaHandEvalRecord>> {
+        self.meta
+            .get_bulochka_hand_evals_for_uids(hand_uids, hero_player_ids)
+    }
+
+    pub fn list_bulochka_single_eval_hands(
+        &self,
+        hero_player_ids: Option<&[u64]>,
+        limit: usize,
+    ) -> Result<Vec<BulochkaHandEvalRecord>> {
+        self.meta
+            .list_bulochka_single_eval_hands(hero_player_ids, limit)
+    }
+
+    pub fn sync_bulochka_study_sets_for_upload(
+        &self,
+        remote_upload_id: &str,
+        status: &str,
+        done_hands: u64,
+        charged_hands: u64,
+        error_text: &str,
+    ) -> Result<()> {
+        self.require_writable()?;
+        self.meta.sync_bulochka_study_sets_for_upload(
+            remote_upload_id,
+            status,
+            done_hands,
+            charged_hands,
+            error_text,
+        )
+    }
+}
+
+/// Iterator over all live hands for a single `player_id` across all active segments.
+pub struct PlayerHandIter<'a> {
+    db: &'a Database,
+    player_id: u64,
+    seg_idx: usize,
+    current_slice: &'a [PlayerHandRec],
+    pos_in_slice: usize,
+}
+
+impl<'a> Iterator for PlayerHandIter<'a> {
+    type Item = PlayerHandItem<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            while self.pos_in_slice < self.current_slice.len() {
+                let raw_rec = self.current_slice[self.pos_in_slice];
+                self.pos_in_slice += 1;
+                if self.db.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                    continue;
+                }
+                let mut rec = raw_rec;
+                self.db
+                    .dedup
+                    .apply_overlay(&mut rec, &self.db.tombstoned_uploads);
+                let seg = &self.db.segments[self.seg_idx - 1];
+                if let Some(hand) = seg.hand(rec.hand_local_idx) {
+                    let events = seg.hand_events(hand);
+                    return Some(PlayerHandItem {
+                        player: rec,
+                        hand,
+                        events,
+                        segment_id: seg.segment_id(),
+                    });
+                }
+            }
+
+            if self.seg_idx >= self.db.segments.len() {
+                return None;
+            }
+            let seg = &self.db.segments[self.seg_idx];
+            self.seg_idx += 1;
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && self.db.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            self.current_slice = seg.player_hands_slice(self.player_id);
+            self.pos_in_slice = 0;
+        }
+    }
+}
+
+fn accumulate_hand_player_summaries(
+    hand: &HandRec,
+    events: &[EventV2Rec],
+    players: &[PlayerHandRec],
+    sign: i64,
+    deltas: &mut HashMap<u64, PlayerSummaryDelta>,
+) {
+    // Strictly preflop-only VPIP/PFR/acted detection + unified all-in preflop WTSD/WWSF exclusion.
+    let masks = segment::scan_hand_summary_masks(events);
+
+    let bb = hand.bb_units.max(1) as f64;
+    let sign_f = sign as f64;
+    for rec in players {
+        let seat = rec.seat_idx as usize;
+        let bit = if seat < 16 { 1u16 << seat } else { 0 };
+        let acted = (masks.acted_mask & bit) != 0;
+        let vpip = (masks.vpip_mask & bit) != 0;
+        let pfr = (masks.pfr_mask & bit) != 0;
+        let pf = rec.preflop_flags;
+
+        let d = deltas.entry(rec.player_id).or_default();
+        d.hands += sign;
+        if acted {
+            d.vpip_opps += sign;
+            if vpip {
+                d.vpip_count += sign;
+            }
+            if pfr {
+                d.pfr_count += sign;
+            }
+        }
+        if (pf & pf_flags::THREE_BET_OPP) != 0 {
+            d.three_bet_opps += sign;
+        }
+        if (pf & pf_flags::THREE_BET) != 0 {
+            d.three_bet_count += sign;
+        }
+        if (pf & pf_flags::SAW_FLOP) != 0
+            && !segment::is_seat_allin_preflop_summary(hand, pf, bit, &masks)
+        {
+            d.saw_flop_count += sign;
+            if (pf & pf_flags::WENT_TO_SD) != 0 {
+                d.wtsd_count += sign;
+                if (pf & pf_flags::WON_AT_SD) != 0 {
+                    d.won_sd_count += sign;
+                }
+            }
+            if (pf & pf_flags::WWSF_WON) != 0 {
+                d.wwsf_count += sign;
+            }
+        }
+        d.net_bb_sum += sign_f * ((rec.net_units as f64) / bb);
+        d.ev_bb_sum += sign_f * ((rec.ev_net_units as f64) / bb);
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
+    let hb = haystack.as_bytes();
+    let nl = needle_lower.len();
+    if nl == 0 || hb.len() < nl {
+        return None;
+    }
+    hb.windows(nl)
+        .position(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
+}
+
+/// Fast room-aware tournament ID extraction from raw hand history headers (first ~6 non-empty lines)
+/// used by [`Database::backfill_tournament_hashes`] across PS, GGPoker, CoinPoker, WPN, Winamax,
+/// 888poker, iPoker, Chico, ClubGG, WPT, and Suprema.
+fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
+    let trimmed = raw_text.trim_start_matches('\u{feff}');
+
+    // iPoker native XML (`<tournamentcode>...</tournamentcode>`)
+    if room == Room::IPoker || trimmed.starts_with('<') {
+        if let Some(open) = find_ascii_ci(trimmed, b"<tournamentcode>") {
+            let after = &trimmed[open + "<tournamentcode>".len()..];
+            if let Some(close) = find_ascii_ci(after, b"</tournamentcode>") {
+                let code = after[..close].trim();
+                if !code.is_empty() && code != "0" {
+                    return Some(code.to_string());
+                }
+            }
+        }
+    }
+
+    let mut header_lines: [&str; 6] = [""; 6];
+    let mut n_lines = 0usize;
+    for raw_line in trimmed.lines() {
+        let l = raw_line.trim_end_matches('\r').trim();
+        if l.is_empty() {
+            continue;
+        }
+        header_lines[n_lines] = l;
+        n_lines += 1;
+        if n_lines >= header_lines.len() {
+            break;
+        }
+    }
+    let lines = &header_lines[..n_lines];
+    if lines.is_empty() {
+        return None;
+    }
+
+    // 1. Standard `"Tournament #..."` across PS, GGPoker, CoinPoker, WPN, 888, Chico, ClubGG, WPT, Suprema, H2N exports
+    for &line in lines {
+        if let Some(pos) = find_ascii_ci(line, b"tournament #") {
+            let after = &line[pos + "tournament #".len()..];
+            let end = after
+                .find(|c: char| {
+                    c == ',' || c == ':' || c == ';' || c == ')' || c == ']' || c.is_whitespace()
+                })
+                .unwrap_or(after.len());
+            let tid = after[..end].trim_end_matches([',', ':', ';']);
+            if !tid.is_empty() {
+                return Some(tid.to_string());
+            }
+        }
+    }
+
+    // 2. Winamax native (`Table: 'NAME(512034707)#0001' 6-max ...`, fallback to HandId prefix before '-')
+    if room == Room::Winamax || lines[0].starts_with("Winamax Poker") {
+        for &line in lines.iter().skip(1) {
+            if line.starts_with("Table:") || line.starts_with("Table ") {
+                if let Some(q1) = line.find('\'') {
+                    let after_q1 = &line[q1 + 1..];
+                    if let Some(q2) = after_q1.find('\'') {
+                        let tname = &after_q1[..q2];
+                        let mut search = tname;
+                        while let Some(open) = search.rfind('(') {
+                            let rest = &search[open + 1..];
+                            if let Some(close) = rest.find(')') {
+                                let cand = rest[..close].trim();
+                                if !cand.is_empty() && cand.bytes().all(|b| b.is_ascii_digit()) {
+                                    return Some(cand.to_string());
+                                }
+                            }
+                            search = &search[..open];
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(hpos) = lines[0]
+            .find("HandId: #")
+            .or_else(|| lines[0].find("HandId:#"))
+        {
+            if let Some(after_hash) = lines[0][hpos..].split('#').nth(1) {
+                let id_end = after_hash
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                    .unwrap_or(after_hash.len());
+                let full_id = &after_hash[..id_end];
+                if let Some(first_seg) = full_id.split('-').next() {
+                    if !first_seg.is_empty() {
+                        return Some(first_seg.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Fallback `"Tourney #"` / `"Tournament ID:"` (ClubGG / misc)
+    for &line in lines {
+        for marker in [b"tourney #".as_slice(), b"tournament id:".as_slice()] {
+            if let Some(pos) = find_ascii_ci(line, marker) {
+                let after = line[pos + marker.len()..].trim_start();
+                let end = after
+                    .find(|c: char| {
+                        c == ',' || c == ':' || c == ';' || c == ')' || c == ']' || c.is_whitespace()
+                    })
+                    .unwrap_or(after.len());
+                let tid = after[..end].trim_end_matches([',', ':', ';']);
+                if !tid.is_empty() {
+                    return Some(tid.to_string());
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
+    let mut sum = 0u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            sum += dir_disk_bytes(&entry.path())?;
+        } else {
+            sum += meta.len();
+        }
+    }
+    Ok(sum)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat, GameType,
+        HoleCards, RawEvent, RawParsedHand, RawSeat, Street,
+    };
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDbDir(PathBuf);
+
+    impl TempDbDir {
+        fn new(label: &str) -> Self {
+            let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let dir = std::env::temp_dir().join(format!("pddb_test_{label}_{pid}_{n}.pddb"));
+            let _ = fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDbDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_sample_hand(
+        room: Room,
+        hand_id: &str,
+        ts: i64,
+        p1_name: &str,
+        p1_cards: &str,
+        p2_name: &str,
+        p2_cards: &str,
+        p3_name: &str,
+        p3_cards: &str,
+        raw_text: String,
+    ) -> CanonicalHand {
+        let raw = RawParsedHand {
+            room,
+            room_hand_id: hand_id.to_string(),
+            tournament_id: None,
+            table_name: "TableAlpha".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: ts,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 5_000,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(100_000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: p1_name.into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(p1_cards),
+                    is_hero: !p1_cards.is_empty(),
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: p2_name.into(),
+                    starting_stack: 500_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(p2_cards),
+                    is_hero: !p2_cards.is_empty(),
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: p3_name.into(),
+                    starting_stack: 800_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(p3_cards),
+                    is_hero: !p3_cards.is_empty(),
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 25_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 1200,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                RawEvent {
+                    actor_seat: 3,
+                    street: Street::Flop,
+                    action: ActionKind::Raise,
+                    amount: 70_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 2100,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 45_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 100_000),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(
+                    0,
+                    &[
+                        Card::parse("7c").unwrap(),
+                        Card::parse("6d").unwrap(),
+                        Card::parse("2s").unwrap(),
+                    ],
+                );
+                bs
+            },
+            raw_text,
+        };
+        canonicalize_and_verify(raw, 0, 0).expect("sample hand must verify")
+    }
+
+    #[test]
+    fn ingest_reopen_mmap_and_player_csr_scan() {
+        let tmp = TempDbDir::new("ingest_reopen");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        let hands = vec![
+            make_sample_hand(
+                Room::Poker888,
+                "888-1001",
+                1_700_000_010,
+                "Alice",
+                "Ah Kh",
+                "Bob",
+                "",
+                "Charlie",
+                "",
+                "888poker Hand #888-1001\nSeat 1: Alice\n".into(),
+            ),
+            make_sample_hand(
+                Room::Poker888,
+                "888-1002",
+                1_700_000_050,
+                "Alice",
+                "As Ad",
+                "Dave",
+                "",
+                "Charlie",
+                "",
+                "888poker Hand #888-1002\nSeat 1: Alice\n".into(),
+            ),
+        ];
+
+        let receipt = db
+            .ingest_hands(
+                "session1.txt",
+                hands,
+                vec![(
+                    "888poker".into(),
+                    "corrupt raw line".into(),
+                    QuarantineReason::ParseError("missing blinds".into()),
+                )],
+            )
+            .unwrap();
+
+        assert_eq!(receipt.upload_id, 1);
+        assert_eq!(receipt.segment_id, Some(1));
+        assert_eq!(receipt.hands_parsed, 2);
+        assert_eq!(receipt.hands_inserted, 2);
+        assert_eq!(receipt.hands_deduped, 0);
+        assert_eq!(receipt.cards_merged, 0);
+        assert_eq!(receipt.hands_quarantined, 1);
+        assert_eq!(receipt.first_hand_uid, Some(1));
+        assert_eq!(receipt.last_hand_uid, Some(2));
+        drop(db);
+
+        // Reopen fresh from disk via mmap
+        let db2 = Database::open_or_create(tmp.path()).unwrap();
+        let summary = db2.stats_summary().unwrap();
+        assert_eq!(summary.active_segments, 1);
+        assert_eq!(summary.total_hands, 2);
+        assert_eq!(summary.tombstoned_hands, 0);
+        assert_eq!(summary.unique_players, 4);
+        assert_eq!(summary.quarantined_hands, 1);
+        assert_eq!(summary.min_timestamp_utc, Some(1_700_000_010));
+        assert_eq!(summary.max_timestamp_utc, Some(1_700_000_050));
+
+        // Verify required v2 segment files exist on disk
+        let seg_dir = tmp.path().join("segments").join("seg_000001");
+        for fname in [
+            "header.bin",
+            "hands.bin",
+            "events.zst",
+            "event_blocks.idx",
+            "player_hands.zst",
+            "player_blocks.idx",
+            "player_csr.idx",
+            "hand_players.idx",
+            "raw_blocks.zst",
+            "raw_index.bin",
+        ] {
+            assert!(seg_dir.join(fname).exists(), "missing {fname}");
+        }
+        assert_eq!(db2.segments()[0].version(), SEGMENT_VERSION_V2);
+        assert!(db2.segments()[0].has_raw_text());
+
+        let alice_id = db2.resolve_player_id(Room::Poker888, "Alice").unwrap().unwrap();
+        let bob_id = db2.resolve_player_id(Room::Poker888, "Bob").unwrap().unwrap();
+        assert_eq!(db2.player_hand_count(alice_id), 2);
+        assert_eq!(db2.player_hand_count(bob_id), 1);
+
+        // Verify iter_player_hands and for_each_player_hand match
+        let iter_uids: Vec<u64> = db2
+            .iter_player_hands(alice_id)
+            .map(|item| {
+                assert_eq!(item.events.len(), 11);
+                item.hand.hand_uid
+            })
+            .collect();
+        assert_eq!(iter_uids, vec![1, 2]);
+
+        let mut cb_uids = Vec::new();
+        db2.for_each_player_hand(alice_id, |item| cb_uids.push(item.hand.hand_uid));
+        assert_eq!(cb_uids, vec![1, 2]);
+
+        // Verify bloom pruning skips non-existent player ID cleanly
+        assert_eq!(db2.iter_player_hands(999_999).count(), 0);
+
+        // Verify get_hand_by_uid returns complete data + raw text
+        let h1 = db2.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(h1.hand.hand_uid, 1);
+        assert_eq!(h1.events.len(), 11);
+        assert_eq!(h1.players.len(), 3);
+        assert_eq!(h1.raw_text, "888poker Hand #888-1001\nSeat 1: Alice\n");
+
+        // Verify quarantine log persisted
+        let q = db2.list_quarantine(Some(1), 10, 0).unwrap();
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].room_hint, "888poker");
+        assert!(q[0].reason.contains("missing blinds"));
+    }
+
+    #[test]
+    fn shared_table_duplicate_card_overlay_merge_and_rollback() {
+        let tmp = TempDbDir::new("card_overlay");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // Upload 1: Student A (Alice, seat 1) saw Ah Kh, did NOT see Charlie's cards (seat 3)
+        let h_student_a = make_sample_hand(
+            Room::CoinPoker,
+            "CP-55555",
+            1_700_100_000,
+            "Alice",
+            "Ah Kh",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "CoinPoker Hand #CP-55555 (Student A)\n".into(),
+        );
+        let r1 = db.ingest_hands("student_a.txt", vec![h_student_a], vec![]).unwrap();
+        assert_eq!(r1.hands_inserted, 1);
+        assert_eq!(r1.hands_deduped, 0);
+        assert_eq!(r1.cards_merged, 0);
+
+        // Upload 2: Student B (Charlie, seat 3) uploads the SAME hand with 9900-prefixed CoinPoker ID!
+        // Charlie has Qd Qc, does NOT see Alice's cards.
+        let h_student_b = make_sample_hand(
+            Room::CoinPoker,
+            "9900CP-55555",
+            1_700_100_000,
+            "Alice",
+            "",
+            "Bob",
+            "",
+            "Charlie",
+            "Qd Qc",
+            "CoinPoker Hand #9900CP-55555 (Student B)\n".into(),
+        );
+        let r2 = db.ingest_hands("student_b.txt", vec![h_student_b], vec![]).unwrap();
+        assert_eq!(r2.upload_id, 2);
+        assert_eq!(r2.segment_id, None); // Pure dedup + card overlay!
+        assert_eq!(r2.hands_inserted, 0);
+        assert_eq!(r2.hands_deduped, 1);
+        assert_eq!(r2.cards_merged, 1);
+
+        // Re-importing Student B's exact file is idempotent (cards_merged = 0)
+        let h_student_b_dup = make_sample_hand(
+            Room::CoinPoker,
+            "CP-55555",
+            1_700_100_000,
+            "Alice",
+            "",
+            "Bob",
+            "",
+            "Charlie",
+            "Qd Qc",
+            "dup".into(),
+        );
+        let r3 = db.ingest_hands("student_b_again.txt", vec![h_student_b_dup], vec![]).unwrap();
+        assert_eq!(r3.hands_deduped, 1);
+        assert_eq!(r3.cards_merged, 0);
+
+        drop(db);
+
+        // Reopen DB from disk and verify BOTH Alice's and Charlie's hole cards are served!
+        let mut db2 = Database::open_or_create(tmp.path()).unwrap();
+        let alice_id = db2.resolve_player_id(Room::CoinPoker, "Alice").unwrap().unwrap();
+        let charlie_id = db2.resolve_player_id(Room::CoinPoker, "Charlie").unwrap().unwrap();
+
+        let ah = Card::parse("Ah").unwrap().0;
+        let kh = Card::parse("Kh").unwrap().0;
+        let qd = Card::parse("Qd").unwrap().0;
+        let qc = Card::parse("Qc").unwrap().0;
+
+        // Check via iter_player_hands
+        let alice_rec = db2.iter_player_hands(alice_id).next().unwrap().player;
+        assert_eq!(alice_rec.hole_len, 2);
+        assert_eq!(&alice_rec.hole_cards[..2], &[ah, kh]);
+
+        let charlie_rec = db2.iter_player_hands(charlie_id).next().unwrap().player;
+        assert_eq!(charlie_rec.hole_len, 2);
+        assert_eq!(&charlie_rec.hole_cards[..2], &[qd, qc]);
+        assert_ne!(charlie_rec.preflop_flags & pf_flags::HAS_HOLE_CARDS, 0);
+
+        // Check via get_hand_by_uid
+        let stored = db2.get_hand_by_uid(1).unwrap().unwrap();
+        assert_ne!(stored.hand.flags & hand_flags::HAS_EXPOSED_CARDS, 0);
+        assert_eq!(&stored.players[0].hole_cards[..2], &[ah, kh]);
+        assert_eq!(&stored.players[2].hole_cards[..2], &[qd, qc]);
+
+        // Rolling back Student B's upload (upload_id = 2) hides ONLY Charlie's overlaid cards!
+        assert!(db2.rollback_upload(2).unwrap());
+        let charlie_after_rb = db2.iter_player_hands(charlie_id).next().unwrap().player;
+        assert_eq!(charlie_after_rb.hole_len, 0);
+        let alice_after_rb = db2.iter_player_hands(alice_id).next().unwrap().player;
+        assert_eq!(alice_after_rb.hole_len, 2);
+        assert_eq!(&alice_after_rb.hole_cards[..2], &[ah, kh]);
+    }
+
+    #[test]
+    fn rollback_upload_compact_segments_and_reimport() {
+        let tmp = TempDbDir::new("rollback_compact");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // Upload 1 -> seg_000001
+        let r1 = db
+            .ingest_hands(
+                "u1.txt",
+                vec![
+                    make_sample_hand(
+                        Room::PokerStars,
+                        "PS-1",
+                        1_700_001_000,
+                        "Hero",
+                        "Ah As",
+                        "V1",
+                        "",
+                        "V2",
+                        "",
+                        "PS Hand #1".into(),
+                    ),
+                    make_sample_hand(
+                        Room::PokerStars,
+                        "PS-2",
+                        1_700_002_000,
+                        "Hero",
+                        "Kd Ks",
+                        "V1",
+                        "",
+                        "V2",
+                        "",
+                        "PS Hand #2".into(),
+                    ),
+                ],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(r1.upload_id, 1);
+
+        // Upload 2 -> seg_000002 (will be rolled back!)
+        let r2 = db
+            .ingest_hands(
+                "u2.txt",
+                vec![make_sample_hand(
+                    Room::PokerStars,
+                    "PS-3",
+                    1_700_003_000,
+                    "Hero",
+                    "Qh Qs",
+                    "V1",
+                    "",
+                    "V2",
+                    "",
+                    "PS Hand #3".into(),
+                )],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(r2.upload_id, 2);
+
+        // Upload 3 -> seg_000003 (survives + adds overlay on PS-1!)
+        let r3 = db
+            .ingest_hands(
+                "u3.txt",
+                vec![
+                    make_sample_hand(
+                        Room::PokerStars,
+                        "PS-1",
+                        1_700_001_000,
+                        "Hero",
+                        "",
+                        "V1",
+                        "Jc Js",
+                        "V2",
+                        "",
+                        "PS Hand #1 dup".into(),
+                    ),
+                    make_sample_hand(
+                        Room::PokerStars,
+                        "PS-4",
+                        1_700_004_000,
+                        "Hero",
+                        "Th Ts",
+                        "V1",
+                        "",
+                        "V2",
+                        "",
+                        "PS Hand #4".into(),
+                    ),
+                ],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(r3.upload_id, 3);
+        assert_eq!(r3.hands_inserted, 1);
+        assert_eq!(r3.hands_deduped, 1);
+        assert_eq!(r3.cards_merged, 1);
+
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        assert_eq!(db.player_hand_count(hero_id), 4);
+        assert_eq!(db.stats_summary().unwrap().active_segments, 3);
+
+        // Instant rollback of upload 2 (hand_uid = 3)
+        assert!(db.rollback_upload(2).unwrap());
+        assert!(!db.rollback_upload(2).unwrap()); // Already tombstoned
+        assert_eq!(db.player_hand_count(hero_id), 3);
+        assert!(db.get_hand_by_uid(3).unwrap().is_none());
+        let sum_pre = db.stats_summary().unwrap();
+        assert_eq!(sum_pre.total_hands, 3);
+        assert_eq!(sum_pre.tombstoned_hands, 1);
+
+        // Compact all 3 segments -> 1 clean segment, physically purging PS-3 and deleting old seg dirs on Windows
+        let comp = db.compact_segments().unwrap();
+        assert_eq!(comp.segments_before, 3);
+        assert_eq!(comp.segments_after, 1);
+        assert_eq!(comp.hands_kept, 3);
+        assert_eq!(comp.hands_purged, 1);
+        assert_eq!(comp.overlays_kept, 1);
+        assert_eq!(comp.overlays_purged, 0);
+
+        assert!(!tmp.path().join("segments").join("seg_000001").exists());
+        assert!(!tmp.path().join("segments").join("seg_000002").exists());
+        assert!(!tmp.path().join("segments").join("seg_000003").exists());
+        assert!(tmp.path().join("segments").join("seg_000004").exists());
+
+        // Verify re-importing PS-3 after rollback + compaction inserts cleanly as a live hand!
+        let r4 = db
+            .ingest_hands(
+                "u4_reimport.txt",
+                vec![make_sample_hand(
+                    Room::PokerStars,
+                    "PS-3",
+                    1_700_003_000,
+                    "Hero",
+                    "Qh Qs",
+                    "V1",
+                    "",
+                    "V2",
+                    "",
+                    "PS Hand #3 reimported".into(),
+                )],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(r4.hands_inserted, 1);
+        assert_eq!(r4.hands_deduped, 0);
+
+        drop(db);
+
+        // Reopen and verify everything survived compaction + reimport intact
+        let db2 = Database::open_or_create(tmp.path()).unwrap();
+        assert_eq!(db2.stats_summary().unwrap().total_hands, 4);
+        assert_eq!(db2.stats_summary().unwrap().tombstoned_hands, 0);
+        let h1 = db2.get_hand_by_uid(1).unwrap().unwrap();
+        assert_eq!(h1.raw_text, "PS Hand #1");
+        assert_eq!(h1.players[1].hole_len, 2); // V1's overlay survived compaction!
+        let h_reimp = db2.get_hand_by_uid(r4.first_hand_uid.unwrap()).unwrap().unwrap();
+        assert_eq!(h_reimp.raw_text, "PS Hand #3 reimported");
+    }
+
+    #[test]
+    fn raw_hand_retrieval_latency_under_1ms() {
+        let tmp = TempDbDir::new("raw_latency");
+        let n_hands = 3_500usize; // spans 4 zstd blocks of 1,024 hands
+
+        let mut hands = Vec::with_capacity(n_hands);
+        for i in 0..n_hands {
+            // Realistic ~1.2 KB poker hand history text
+            let raw = format!(
+                "***** 888poker Hand History for Game {id} *****\n\
+                 $0.50/$1.00 Blinds No Limit Holdem - *** 27 11 2026 12:00:00\n\
+                 Table London 6 Max (Real Money)\n\
+                 Seat 1 is the button\n\
+                 Total number of players : 6\n\
+                 Seat 1: PlayerA_{g} ( $100.00 )\n\
+                 Seat 2: PlayerB_{g} ( $50.00 )\n\
+                 Seat 3: PlayerC_{g} ( $80.00 )\n\
+                 PlayerB_{g} posts small blind [$0.50]\n\
+                 PlayerC_{g} posts big blind [$1.00]\n\
+                 ** Dealing down cards **\n\
+                 Dealt to PlayerA_{g} [ Ah, Kh ]\n\
+                 PlayerA_{g} raises [$2.50]\n\
+                 PlayerB_{g} folds\n\
+                 PlayerC_{g} calls [$1.50]\n\
+                 ** Dealing flop ** [ 7c, 6d, 2s ]\n\
+                 PlayerC_{g} checks\n\
+                 PlayerA_{g} bets [$2.50]\n\
+                 PlayerC_{g} raises [$7.00]\n\
+                 PlayerA_{g} folds\n\
+                 Uncalled bet ($4.50) returned to PlayerC_{g}\n\
+                 PlayerC_{g} collected [ $10.00 ]\n\
+                 UniqueHandMarker={id}_hash_{h}\n",
+                id = 100_000 + i,
+                g = i % 50,
+                h = (i * 2654435761) % 999983
+            );
+            hands.push(make_sample_hand(
+                Room::Poker888,
+                &format!("888-{}", 100_000 + i),
+                1_700_000_000 + i as i64,
+                &format!("PlayerA_{}", i % 50),
+                "Ah Kh",
+                &format!("PlayerB_{}", i % 50),
+                "",
+                &format!("PlayerC_{}", i % 50),
+                "",
+                raw,
+            ));
+        }
+
+        {
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            let receipt = db.ingest_hands("bench_3500.txt", hands, vec![]).unwrap();
+            assert_eq!(receipt.hands_inserted, n_hands as u64);
+        }
+
+        // Reopen fresh via mmap
+        let db = Database::open_read_only(tmp.path()).unwrap();
+        // Probe 64 hands spread across all 4 zstd blocks (uncached cold decompression!)
+        let probe_uids: Vec<u64> = (0..64).map(|k| 1 + ((k * 53) % n_hands) as u64).collect();
+        // Warm up zstd thread-local decompressor once
+        let _ = db.get_raw_hand_by_uid_uncached(1).unwrap().unwrap();
+
+        let mut cold_us: Vec<f64> = Vec::with_capacity(probe_uids.len());
+        for &uid in &probe_uids {
+            let t0 = Instant::now();
+            let text = db.get_raw_hand_by_uid_uncached(uid).unwrap().unwrap();
+            let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+            let expected_id = 100_000 + (uid as usize - 1);
+            assert!(text.contains(&format!("UniqueHandMarker={expected_id}_hash_")));
+            cold_us.push(elapsed_us);
+        }
+
+        let mean_cold_us = cold_us.iter().sum::<f64>() / cold_us.len() as f64;
+        let min_cold_us = cold_us.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_cold_us = cold_us.iter().copied().fold(0.0f64, f64::max);
+
+        eprintln!(
+            "raw_hand_uncached latency: n={}, mean={:.1} us ({:.3} ms), min..max={:.1}..{:.1} us",
+            cold_us.len(),
+            mean_cold_us,
+            mean_cold_us / 1000.0,
+            min_cold_us,
+            max_cold_us
+        );
+        assert!(
+            mean_cold_us < 1_000.0,
+            "cold raw hand lookup mean {:.1} us exceeded 1000 us (< 1 ms target)",
+            mean_cold_us
+        );
+
+        // Cached lookup via read_raw_hand
+        let mut cached_us: Vec<f64> = Vec::with_capacity(probe_uids.len());
+        for &uid in &probe_uids {
+            let _ = db.get_raw_hand_by_uid(uid).unwrap().unwrap();
+        }
+        for &uid in &probe_uids {
+            let t0 = Instant::now();
+            let text = db.get_raw_hand_by_uid(uid).unwrap().unwrap();
+            cached_us.push(t0.elapsed().as_secs_f64() * 1_000_000.0);
+            assert!(!text.is_empty());
+        }
+        let mean_cached_us = cached_us.iter().sum::<f64>() / cached_us.len() as f64;
+        assert!(mean_cached_us < 500.0);
+    }
+
+    #[test]
+    fn sqlite_wal_metadata_and_full_crud() {
+        let tmp = TempDbDir::new("sqlite_crud");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // Aliases CRUD
+        let alias = db
+            .create_alias(
+                "TylerAll",
+                r#"[{"player_id":1,"from_ts":1700000000,"to_ts":null}]"#,
+            )
+            .unwrap();
+        assert_eq!(db.get_alias(alias.alias_id).unwrap().unwrap().name, "TylerAll");
+        assert!(db
+            .update_alias(alias.alias_id, "TylerMain", r#"[{"player_id":1},{"player_id":2}]"#)
+            .unwrap());
+        assert_eq!(
+            db.get_alias_by_name("TylerMain").unwrap().unwrap().alias_id,
+            alias.alias_id
+        );
+        assert_eq!(db.list_aliases().unwrap().len(), 1);
+        assert!(db.delete_alias(alias.alias_id).unwrap());
+        assert!(db.list_aliases().unwrap().is_empty());
+
+        // Cohorts CRUD
+        let cohort = db
+            .create_cohort(
+                "RegPool_NL100",
+                "dynamic",
+                r#"{"min_hands":5000,"vpip_range":[18,32]}"#,
+                "sha256:abc123",
+                "[1,2,3]",
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_cohort_by_name("RegPool_NL100").unwrap().unwrap().mode,
+            "dynamic"
+        );
+        assert!(db
+            .update_cohort(
+                cohort.cohort_id,
+                "RegPool_NL100",
+                "dynamic",
+                r#"{"min_hands":10000}"#,
+                "sha256:def456",
+                "[1,2,3,4]"
+            )
+            .unwrap());
+        assert_eq!(
+            db.get_cohort(cohort.cohort_id)
+                .unwrap()
+                .unwrap()
+                .membership_hash,
+            "sha256:def456"
+        );
+        assert_eq!(db.list_cohorts().unwrap().len(), 1);
+        assert!(db.delete_cohort(cohort.cohort_id).unwrap());
+
+        // Player Marks CRUD
+        let m1 = db
+            .upsert_player_mark(Room::Poker888, "Shark99", "green_reg", "3bets BTN wide")
+            .unwrap();
+        assert_eq!(m1.mark, "green_reg");
+        let m2 = db
+            .upsert_player_mark(Room::Poker888, "Shark99", "red_suspect", "check timing")
+            .unwrap();
+        assert_eq!(m2.mark, "red_suspect");
+        assert_eq!(
+            db.get_player_mark(Room::Poker888, "Shark99")
+                .unwrap()
+                .unwrap()
+                .note,
+            "check timing"
+        );
+        assert_eq!(db.list_player_marks(Some(Room::Poker888)).unwrap().len(), 1);
+        assert!(db.delete_player_mark(Room::Poker888, "Shark99").unwrap());
+
+        // Popups CRUD
+        let popup = db
+            .create_popup(
+                "SamplePopup",
+                "h2n3",
+                r#"{"rows":24,"cols":12,"cells":[]}"#,
+                r##"{"bg":"#111315","accent":"#e8b873"}"##,
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_popup_by_name("SamplePopup").unwrap().unwrap().source,
+            "h2n3"
+        );
+        let upserted = db
+            .upsert_popup(
+                "SamplePopup",
+                "h2n3",
+                r#"{"rows":24,"cols":12,"cells":[{"id":"vpip"}]}"#,
+                r##"{"bg":"#111315"}"##,
+            )
+            .unwrap();
+        assert_eq!(upserted.popup_id, popup.popup_id);
+        assert!(db
+            .update_popup(popup.popup_id, "SamplePopup_v2", "popupstudio", "{}", "{}")
+            .unwrap());
+        assert_eq!(db.list_popups().unwrap().len(), 1);
+        assert!(db.delete_popup(popup.popup_id).unwrap());
+
+        // Research Runs CRUD
+        let run = db
+            .create_research_run(
+                "Flop CBet Sizing Study",
+                "distribution",
+                "scripts/cbet_sizing.py",
+                "blake3:012345",
+                r#"{"stake":"NL100","street":"flop"}"#,
+                r#"{"n":12400,"mean_pct":54.2,"min":20.0,"max":150.0}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            db.get_research_run(run.run_id).unwrap().unwrap().title,
+            "Flop CBet Sizing Study"
+        );
+        assert!(db
+            .update_research_run(run.run_id, "Flop CBet Study v2", "{}", r#"{"n":13000}"#)
+            .unwrap());
+        assert_eq!(
+            db.list_research_runs(Some("distribution"), 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db.delete_research_run(run.run_id).unwrap());
+        assert!(db.list_research_runs(None, 10, 0).unwrap().is_empty());
+
+        drop(db);
+
+        // Read-only mode rejects mutating calls cleanly
+        let mut ro = Database::open_read_only(tmp.path()).unwrap();
+        assert!(ro.is_read_only());
+        assert_eq!(ro.sqlite_journal_mode().unwrap().to_lowercase(), "wal");
+        assert!(ro.sqlite_foreign_keys_enabled().unwrap());
+        assert!(matches!(
+            ro.create_alias("Fail", "[]"),
+            Err(StorageError::ReadOnly)
+        ));
+        assert!(matches!(ro.rollback_upload(1), Err(StorageError::ReadOnly)));
+        assert!(matches!(
+            ro.compact_segments(),
+            Err(StorageError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn rollback_after_compaction_and_in_batch_card_merge() {
+        let tmp = TempDbDir::new("rollback_after_compact");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        assert_eq!(db.sqlite_journal_mode().unwrap().to_lowercase(), "wal");
+        assert!(db.sqlite_foreign_keys_enabled().unwrap());
+
+        // Upload 1: contains TWO copies of the SAME hand in ONE batch (Student A + Student B)
+        let r1 = db
+            .ingest_hands(
+                "batch_shared.txt",
+                vec![
+                    make_sample_hand(
+                        Room::GGPoker,
+                        "GG-777",
+                        1_700_200_001,
+                        "HeroA",
+                        "Ac Kc",
+                        "HeroB",
+                        "",
+                        "Villain",
+                        "",
+                        "GG Hand #777 A".into(),
+                    ),
+                    make_sample_hand(
+                        Room::GGPoker,
+                        "GG-777",
+                        1_700_200_001,
+                        "HeroA",
+                        "",
+                        "HeroB",
+                        "Jd Jh",
+                        "Villain",
+                        "",
+                        "GG Hand #777 B".into(),
+                    ),
+                ],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(r1.hands_inserted, 1);
+        assert_eq!(r1.hands_deduped, 1);
+        assert_eq!(r1.cards_merged, 1);
+
+        // Upload 2: separate hand
+        let r2 = db
+            .ingest_hands(
+                "batch2.txt",
+                vec![make_sample_hand(
+                    Room::GGPoker,
+                    "GG-888",
+                    1_700_200_002,
+                    "HeroA",
+                    "Qc Qd",
+                    "HeroB",
+                    "",
+                    "Villain",
+                    "",
+                    "GG Hand #888".into(),
+                )],
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(r2.hands_inserted, 1);
+
+        // Compact uploads 1 + 2 into a single multi-upload segment (header.upload_id == 0)
+        let sig_before = db.db_snapshot_sig();
+        let comp = db.compact_segments().unwrap();
+        assert_eq!(comp.segments_before, 2);
+        assert_eq!(comp.segments_after, 1);
+        assert_eq!(comp.hands_kept, 2);
+
+        // Both merged cards from in-batch dedup must be intact
+        let h777 = db
+            .get_hand_by_dedup_key(compute_hand_dedup_key(Room::GGPoker, "GG-777"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(h777.players[0].hole_len, 2);
+        assert_eq!(h777.players[1].hole_len, 2);
+
+        // Now rollback Upload 2 AFTER compaction! Must hide ONLY GG-888 immediately!
+        assert!(db.rollback_upload(2).unwrap());
+        let sig_after = db.db_snapshot_sig();
+        assert_ne!(sig_before, sig_after);
+
+        let hero_a = db.resolve_player_id(Room::GGPoker, "HeroA").unwrap().unwrap();
+        assert_eq!(db.player_name(hero_a), Some((Room::GGPoker, "HeroA")));
+        assert_eq!(db.player_hand_count(hero_a), 1);
+        let live_uids: Vec<u64> = db
+            .iter_player_hands(hero_a)
+            .map(|item| item.hand.hand_uid)
+            .collect();
+        assert_eq!(live_uids, vec![1]);
+        assert!(db.get_hand_by_uid(2).unwrap().is_none());
+        let sum = db.stats_summary().unwrap();
+        assert_eq!(sum.total_hands, 1);
+        assert_eq!(sum.tombstoned_hands, 1);
+
+        // Verify order-independent membership hash
+        assert_eq!(
+            Database::compute_membership_hash(&[3, 1, 2, 1]),
+            Database::compute_membership_hash(&[2, 3, 1])
+        );
+    }
+
+    #[test]
+    fn bulk_ingest_and_compaction_10k_hands() {
+        let tmp = TempDbDir::new("bulk_10k");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        let make_batch = |start: usize, count: usize| -> Vec<CanonicalHand> {
+            (start..start + count)
+                .map(|i| {
+                    make_sample_hand(
+                        Room::Poker888,
+                        &format!("BULK-{i}"),
+                        1_700_500_000 + i as i64,
+                        &format!("Reg_{}", i % 40),
+                        "Ah Kh",
+                        &format!("Fish_{}", i % 100),
+                        "",
+                        &format!("Nit_{}", i % 60),
+                        "",
+                        format!("888 Hand #BULK-{i}\nSeat 1: Reg_{}\n", i % 40),
+                    )
+                })
+                .collect()
+        };
+
+        let b1 = make_batch(0, 5_000);
+        let b2 = make_batch(5_000, 5_000);
+
+        let t0 = Instant::now();
+        let r1 = db.ingest_hands("bulk_1.txt", b1, vec![]).unwrap();
+        let r2 = db.ingest_hands("bulk_2.txt", b2, vec![]).unwrap();
+        let ingest_s = t0.elapsed().as_secs_f64();
+        assert_eq!(r1.hands_inserted, 5_000);
+        assert_eq!(r2.hands_inserted, 5_000);
+        eprintln!(
+            "10,000 hands ingested across 2 segments in {:.3} s ({:.0} hands/s)",
+            ingest_s,
+            10_000.0 / ingest_s.max(1e-6)
+        );
+
+        let reg0 = db.resolve_player_id(Room::Poker888, "Reg_0").unwrap().unwrap();
+        assert_eq!(db.player_hand_count(reg0), 250);
+
+        let comp = db.compact_segments().unwrap();
+        assert_eq!(comp.segments_before, 2);
+        assert_eq!(comp.segments_after, 1);
+        assert_eq!(comp.hands_kept, 10_000);
+        assert_eq!(comp.hands_purged, 0);
+
+        // Spot-check raw text retrieval after compaction
+        let sample = db.get_hand_by_uid(7_777).unwrap().unwrap();
+        assert!(sample.raw_text.contains("BULK-7776"));
+        let direct_raw = db
+            .raw_text_by_location(sample.segment_id, sample.local_idx)
+            .unwrap();
+        assert_eq!(direct_raw, sample.raw_text);
+    }
+
+    #[test]
+    fn v2_compression_bytes_per_hand_and_no_raw_mode() {
+        let n_hands = 10_000usize;
+        let make_6max_batch = || -> Vec<CanonicalHand> {
+            (0..n_hands)
+                .map(|i| {
+                    let raw = format!(
+                        "***** 888poker Hand History for Game {id} *****\n\
+                         $0.50/$1.00 Blinds No Limit Holdem - *** 27 11 2026 12:00:00\n\
+                         Table London 6 Max (Real Money)\n\
+                         Seat 1 is the button\n\
+                         Seat 1: Reg_{r1} ($100.00)\nSeat 2: Reg_{r2} ($100.00)\nSeat 3: Fish_{f1} ($80.00)\n\
+                         Seat 4: Nit_{n1} ($100.00)\nSeat 5: Lag_{l1} ($120.00)\nSeat 6: Tag_{t1} ($95.00)\n\
+                         Reg_{r2} posts small blind [$0.50]\nFish_{f1} posts big blind [$1.00]\n\
+                         Dealt to Reg_{r1} [ Ah, Kh ]\n\
+                         Nit_{n1} folds\nLag_{l1} folds\nTag_{t1} folds\n\
+                         Reg_{r1} raises [$2.50]\nReg_{r2} folds\nFish_{f1} calls [$1.50]\n\
+                         ** Dealing flop ** [ 7c, 6d, 2s ]\n\
+                         Fish_{f1} checks\nReg_{r1} bets [$2.50]\nFish_{f1} raises [$7.00]\nReg_{r1} folds\n\
+                         Fish_{f1} collected [$10.00]\n",
+                        id = 500_000 + i,
+                        r1 = i % 30,
+                        r2 = (i + 1) % 30,
+                        f1 = i % 80,
+                        n1 = i % 50,
+                        l1 = i % 40,
+                        t1 = i % 45,
+                    );
+                    let raw_hand = RawParsedHand {
+                        room: Room::Poker888,
+                        room_hand_id: format!("888-6MAX-{i}"),
+                        tournament_id: None,
+                        table_name: "London 6 Max".into(),
+                        game_type: GameType::Nlh,
+                        format: GameFormat::Cash,
+                        currency: Currency::Usd,
+                        table_max: 6,
+                        button_seat: 1,
+                        timestamp_utc: 1_701_000_000 + (i as i64) * 3,
+                        sb_units: 5_000,
+                        bb_units: 10_000,
+                        ante_units: 0,
+                        straddle_units: 0,
+                        buyin_cents: 0,
+                        bounty_pool_cents: 0,
+                        tournament_level: 0,
+                        rake_units: 5_000,
+                        splash_fee_units: 0,
+                        splash_dropped_units: 0,
+                        jackpot_units: 0,
+                        cashout_fee_units: 0,
+                        total_pot_reported: Some(100_000),
+                        is_rit: false,
+                        is_two_boards: false,
+                        is_bomb_pot: false,
+                        fixed_short_bb: false,
+                        seats: vec![
+                            RawSeat {
+                                seat_no: 1,
+                                player_name: format!("Reg_{}", i % 30),
+                                starting_stack: 1_000_000 + ((i % 7) as i64) * 10_000,
+                                bounty: 0,
+                                hole_cards: HoleCards::parse_tokens("Ah Kh"),
+                                is_hero: true,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            },
+                            RawSeat {
+                                seat_no: 2,
+                                player_name: format!("Reg_{}", (i + 1) % 30),
+                                starting_stack: 1_000_000,
+                                bounty: 0,
+                                hole_cards: HoleCards::EMPTY,
+                                is_hero: false,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            },
+                            RawSeat {
+                                seat_no: 3,
+                                player_name: format!("Fish_{}", i % 80),
+                                starting_stack: 800_000 + ((i % 5) as i64) * 20_000,
+                                bounty: 0,
+                                hole_cards: HoleCards::EMPTY,
+                                is_hero: false,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            },
+                            RawSeat {
+                                seat_no: 4,
+                                player_name: format!("Nit_{}", i % 50),
+                                starting_stack: 1_000_000,
+                                bounty: 0,
+                                hole_cards: HoleCards::EMPTY,
+                                is_hero: false,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            },
+                            RawSeat {
+                                seat_no: 5,
+                                player_name: format!("Lag_{}", i % 40),
+                                starting_stack: 1_200_000,
+                                bounty: 0,
+                                hole_cards: HoleCards::EMPTY,
+                                is_hero: false,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            },
+                            RawSeat {
+                                seat_no: 6,
+                                player_name: format!("Tag_{}", i % 45),
+                                starting_stack: 950_000,
+                                bounty: 0,
+                                hole_cards: HoleCards::EMPTY,
+                                is_hero: false,
+                                is_sitting_out: false,
+                                showed_hand: false,
+                                mucked_hand: false,
+                            },
+                        ],
+                        events: vec![
+                            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                            RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                            RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                            RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                            RawEvent {
+                                actor_seat: 1,
+                                street: Street::Preflop,
+                                action: ActionKind::Raise,
+                                amount: 25_000,
+                                is_raise_to: true,
+                                is_allin_marked: false,
+                                board_idx: 0,
+                                time_ms: 900 + ((i % 13) as u32) * 100,
+                                synthesized: false,
+                            },
+                            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                            RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                            RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                            RawEvent {
+                                actor_seat: 3,
+                                street: Street::Flop,
+                                action: ActionKind::Raise,
+                                amount: 70_000,
+                                is_raise_to: true,
+                                is_allin_marked: false,
+                                board_idx: 0,
+                                time_ms: 1500,
+                                synthesized: false,
+                            },
+                            RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                            RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 45_000),
+                            RawEvent::simple(3, Street::Flop, ActionKind::Collect, 100_000),
+                        ],
+                        boards: {
+                            let mut bs = BoardSet::EMPTY;
+                            bs.set_board(
+                                0,
+                                &[
+                                    Card::parse("7c").unwrap(),
+                                    Card::parse("6d").unwrap(),
+                                    Card::parse("2s").unwrap(),
+                                ],
+                            );
+                            bs
+                        },
+                        raw_text: raw,
+                    };
+                    canonicalize_and_verify(raw_hand, 0, 0).unwrap()
+                })
+                .collect()
+        };
+
+        // 1. Without raw text (`store_raw_text = false`)
+        let tmp_noraw = TempDbDir::new("v2_noraw_10k");
+        {
+            let mut db = Database::open_or_create(tmp_noraw.path()).unwrap();
+            let r = db
+                .ingest_hands_with_options(
+                    "noraw_10k.txt",
+                    make_6max_batch(),
+                    vec![],
+                    IngestOptions {
+                        store_raw_text: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(r.hands_inserted, n_hands as u64);
+        }
+        let seg1_noraw = tmp_noraw.path().join("segments").join("seg_000001");
+        assert!(!seg1_noraw.join("raw_blocks.zst").exists());
+        assert!(!seg1_noraw.join("raw_index.bin").exists());
+
+        let db_noraw = Database::open_read_only(tmp_noraw.path()).unwrap();
+        let sum_noraw = db_noraw.stats_summary().unwrap();
+        let bph_noraw = (sum_noraw.disk_bytes as f64) / (n_hands as f64);
+        let seg_noraw_bytes = dir_disk_bytes(&seg1_noraw).unwrap();
+        let seg_bph_noraw = (seg_noraw_bytes as f64) / (n_hands as f64);
+        eprintln!(
+            "[v2 10k 6-max NO-RAW] total_db={:.1} B/hand (segment={:.1} B/hand, total={:.2} MB)",
+            bph_noraw,
+            seg_bph_noraw,
+            sum_noraw.disk_bytes as f64 / (1024.0 * 1024.0)
+        );
+        assert!(
+            bph_noraw < 650.0,
+            "v2 no-raw bytes/hand {bph_noraw:.1} exceeded 650 B/hand budget"
+        );
+
+        // Verify clean raw-text behavior when store_raw_text = false
+        assert!(!db_noraw.segments()[0].has_raw_text());
+        assert_eq!(db_noraw.segments()[0].read_raw_hand(0).unwrap(), "");
+        assert_eq!(db_noraw.segments()[0].read_raw_hand_opt(0).unwrap(), None);
+        assert_eq!(db_noraw.get_raw_hand_by_uid(1).unwrap(), None);
+        assert!(!db_noraw.hand_has_raw_text(1));
+        let h1 = db_noraw.get_hand_by_uid(1).unwrap().unwrap();
+        assert!(h1.raw_text.is_empty());
+        assert_eq!(h1.events.len(), 14);
+        assert_eq!(h1.players.len(), 6);
+        drop(db_noraw);
+
+        // Verify compaction preserves no-raw-text mode
+        {
+            let mut db_rw = Database::open_or_create(tmp_noraw.path()).unwrap();
+            let comp = db_rw.compact_segments().unwrap();
+            assert_eq!(comp.hands_kept, n_hands as u64);
+            assert!(!db_rw.segments()[0].has_raw_text());
+        }
+
+        // 2. With raw text (`store_raw_text = true`)
+        let tmp_raw = TempDbDir::new("v2_raw_10k");
+        {
+            let mut db = Database::open_or_create(tmp_raw.path()).unwrap();
+            let r = db
+                .ingest_hands_with_options(
+                    "raw_10k.txt",
+                    make_6max_batch(),
+                    vec![],
+                    IngestOptions {
+                        store_raw_text: true,
+                    },
+                )
+                .unwrap();
+            assert_eq!(r.hands_inserted, n_hands as u64);
+        }
+        let db_raw = Database::open_read_only(tmp_raw.path()).unwrap();
+        let sum_raw = db_raw.stats_summary().unwrap();
+        let bph_raw = (sum_raw.disk_bytes as f64) / (n_hands as f64);
+        eprintln!(
+            "[v2 10k 6-max WITH-RAW] total_db={:.1} B/hand (total={:.2} MB)",
+            bph_raw,
+            sum_raw.disk_bytes as f64 / (1024.0 * 1024.0)
+        );
+        assert!(
+            bph_raw < 850.0,
+            "v2 with-raw bytes/hand {bph_raw:.1} exceeded 850 B/hand budget"
+        );
+        assert!(db_raw.hand_has_raw_text(5_000));
+        assert!(db_raw
+            .get_raw_hand_by_uid(5_000)
+            .unwrap()
+            .unwrap()
+            .contains("Game 504999"));
+    }
+
+    #[test]
+    fn v1_backwards_compatibility_legacy_db() {
+        let Ok(env_path) = std::env::var("PD_TEST_LEGACY_V1_DB") else {
+            return;
+        };
+        let legacy_path = PathBuf::from(env_path);
+        if !legacy_path.join("manifest.json").exists() {
+            eprintln!(
+                "skipping legacy v1 compat check: {} not found",
+                legacy_path.display()
+            );
+            return;
+        }
+        let db = Database::open_read_only(&legacy_path).unwrap();
+        assert_eq!(db.manifest().format_version, 1);
+        let sum = db.stats_summary().unwrap();
+        assert!(sum.total_hands > 8_000, "expected >8000 hands in legacy v1 db");
+        assert!(
+            db.segments()
+                .iter()
+                .all(|s| s.version() == SEGMENT_VERSION_V1 || s.version() == SEGMENT_VERSION_V2),
+            "expected valid v1/v2 segments in legacy v1 db"
+        );
+
+        // Verify v1 reads: get_hand_by_uid, for_each_player_hand, player_hands_slice, raw text
+        let first_uid = db.segments()[0].hands()[0].hand_uid;
+        let stored = db.get_hand_by_uid(first_uid).unwrap().unwrap();
+        assert!(!stored.events.is_empty());
+        assert!(!stored.players.is_empty());
+        assert!(!stored.raw_text.is_empty());
+
+        let first_pid = stored.players[0].player_id;
+        let cnt = db.player_hand_count(first_pid);
+        assert!(cnt > 0);
+        let mut seen = 0u64;
+        db.for_each_player_hand(first_pid, |item| {
+            assert!(!item.events.is_empty());
+            seen += 1;
+        });
+        assert_eq!(seen, cnt);
+
+        // Also re-ingest all real hands from legacy v1 db into a fresh v2 DB (no-raw & with-raw)
+        // to measure REAL multi-room bytes/hand!
+        let tmp_v2 = TempDbDir::new("legacy_repack_v2");
+        let seg_dir_noraw = tmp_v2.path().join("seg_noraw");
+        let seg_dir_raw = tmp_v2.path().join("seg_raw");
+        let mut w_noraw = SegmentWriter::with_options(&seg_dir_noraw, 1, 1, false);
+        let mut w_raw = SegmentWriter::with_options(&seg_dir_raw, 2, 1, true);
+        let mut real_count = 0u64;
+        for seg in db.segments() {
+            for (idx, &hand) in seg.hands().iter().enumerate() {
+                let evs = seg.hand_events(&hand);
+                let pls = seg.hand_players(idx as u32);
+                let raw = seg.read_raw_hand(idx as u32).unwrap();
+                w_noraw.push_hand(hand, evs, &pls, &raw);
+                w_raw.push_hand(hand, evs, &pls, &raw);
+                real_count += 1;
+            }
+        }
+        w_noraw.finish().unwrap();
+        w_raw.finish().unwrap();
+
+        let bph_real_noraw = dir_disk_bytes(&seg_dir_noraw).unwrap() as f64 / real_count as f64;
+        let bph_real_raw = dir_disk_bytes(&seg_dir_raw).unwrap() as f64 / real_count as f64;
+        eprintln!(
+            "[REAL legacy v1 ({real_count} hands) repacked to v2] no-raw={bph_real_noraw:.1} B/hand | with-raw={bph_real_raw:.1} B/hand"
+        );
+        assert!(
+            bph_real_noraw < 650.0,
+            "real legacy v2 no-raw {bph_real_noraw:.1} B/hand exceeded 650 B/hand"
+        );
+        assert!(
+            bph_real_raw < 850.0,
+            "real legacy v2 with-raw {bph_real_raw:.1} B/hand exceeded 850 B/hand"
+        );
+
+        // Verify bit-for-bit event & player_hand roundtrip on real v2 segment!
+        let r_noraw = SegmentReader::open(&seg_dir_noraw).unwrap();
+        assert_eq!(r_noraw.version(), SEGMENT_VERSION_V2);
+        assert_eq!(r_noraw.hands().len() as u64, real_count);
+        let h0 = r_noraw.hand(0).unwrap();
+        let ev0_slice = r_noraw.hand_events(h0);
+        let ev0_read = r_noraw.read_hand_events(h0).unwrap();
+        assert_eq!(ev0_slice.len(), ev0_read.len());
+        assert_eq!(
+            bytemuck::cast_slice::<EventV2Rec, u8>(ev0_slice),
+            bytemuck::cast_slice::<EventV2Rec, u8>(&ev0_read)
+        );
+    }
+
+    #[test]
+    fn streaming_chunked_upload_and_incremental_player_summary() {
+        let tmp = TempDbDir::new("streaming_upload");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        let upload_id = db
+            .begin_streaming_upload(
+                "huge_archive.zip",
+                IngestOptions {
+                    store_raw_text: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(upload_id, 1);
+
+        // Chunk 1: 300 hands (spans > 1 event block of 256 hands!)
+        let chunk1: Vec<CanonicalHand> = (0..300)
+            .map(|i| {
+                make_sample_hand(
+                    Room::Poker888,
+                    &format!("STREAM-{i}"),
+                    1_702_000_000 + i as i64,
+                    "Hero",
+                    "Ah Kh",
+                    "Bob",
+                    "",
+                    "Charlie",
+                    "",
+                    format!("raw {i}"),
+                )
+            })
+            .collect();
+        let c1 = db
+            .append_upload_chunk(
+                upload_id,
+                chunk1,
+                vec![(
+                    "888poker".into(),
+                    "bad chunk1".into(),
+                    QuarantineReason::InvalidBigBlind,
+                )],
+            )
+            .unwrap();
+        assert_eq!(c1.chunk_index, 1);
+        assert_eq!(c1.segment_id, Some(1));
+        assert_eq!(c1.hands_inserted, 300);
+        assert_eq!(c1.hands_quarantined, 1);
+
+        // Chunk 2: 1 duplicate of STREAM-0 with Charlie's cards + 200 fresh hands
+        let mut chunk2 = vec![make_sample_hand(
+            Room::Poker888,
+            "STREAM-0",
+            1_702_000_000,
+            "Hero",
+            "",
+            "Bob",
+            "",
+            "Charlie",
+            "Qs Qd",
+            "dup".into(),
+        )];
+        for i in 300..500 {
+            chunk2.push(make_sample_hand(
+                Room::Poker888,
+                &format!("STREAM-{i}"),
+                1_702_000_000 + i as i64,
+                "Hero",
+                "As Ad",
+                "Bob",
+                "",
+                "Charlie",
+                "",
+                format!("raw {i}"),
+            ));
+        }
+        let c2 = db.append_upload_chunk(upload_id, chunk2, vec![]).unwrap();
+        assert_eq!(c2.chunk_index, 2);
+        assert_eq!(c2.segment_id, Some(2));
+        assert_eq!(c2.hands_inserted, 200);
+        assert_eq!(c2.hands_deduped, 1);
+        assert_eq!(c2.cards_merged, 1);
+
+        let receipt = db.finish_streaming_upload(upload_id).unwrap();
+        assert_eq!(receipt.upload_id, 1);
+        assert_eq!(receipt.hands_parsed, 501);
+        assert_eq!(receipt.hands_inserted, 500);
+        assert_eq!(receipt.hands_deduped, 1);
+        assert_eq!(receipt.cards_merged, 1);
+        assert_eq!(receipt.hands_quarantined, 1);
+        assert_eq!(db.segments().len(), 2);
+
+        // Verify incremental `player_summary` matches exact hand stats
+        let hero_id = db.resolve_player_id(Room::Poker888, "Hero").unwrap().unwrap();
+        let charlie_id = db
+            .resolve_player_id(Room::Poker888, "Charlie")
+            .unwrap()
+            .unwrap();
+        let hero_sum = db.get_player_summary(hero_id).unwrap().unwrap();
+        assert_eq!(hero_sum.hands, 500);
+        assert_eq!(hero_sum.vpip_opps, 500);
+        assert_eq!(hero_sum.vpip_count, 500);
+        assert_eq!(hero_sum.pfr_count, 500);
+        assert_eq!(hero_sum.saw_flop_count, 500);
+        assert!((hero_sum.net_bb_sum - (-5.0 * 500.0)).abs() < 1e-6);
+
+        let charlie_sum = db.get_player_summary(charlie_id).unwrap().unwrap();
+        assert_eq!(charlie_sum.hands, 500);
+        assert_eq!(charlie_sum.wwsf_count, 500);
+        assert!((charlie_sum.net_bb_sum - (5.0 * 500.0)).abs() < 1e-6);
+
+        // Add a second upload via streaming + cancel WITH rollback -> verify summary stays exact
+        let u2 = db
+            .begin_streaming_upload("cancelled.txt", IngestOptions::default())
+            .unwrap();
+        let extra = vec![make_sample_hand(
+            Room::Poker888,
+            "STREAM-EXTRA",
+            1_702_999_999,
+            "Hero",
+            "Kc Kd",
+            "NewFish",
+            "",
+            "Charlie",
+            "",
+            "extra".into(),
+        )];
+        db.append_upload_chunk(u2, extra, vec![]).unwrap();
+        assert_eq!(db.get_player_summary(hero_id).unwrap().unwrap().hands, 501);
+        let new_fish = db
+            .resolve_player_id(Room::Poker888, "NewFish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(db.get_player_summary(new_fish).unwrap().unwrap().hands, 1);
+
+        let _ = db.cancel_streaming_upload(u2, true).unwrap();
+        assert_eq!(db.get_player_summary(hero_id).unwrap().unwrap().hands, 500);
+        assert!(db.get_player_summary(new_fish).unwrap().is_none());
+
+        // Rollback upload 1 -> all summaries drop to 0 rows!
+        assert!(db.rollback_upload(1).unwrap());
+        assert_eq!(db.count_player_summaries().unwrap(), 0);
+        assert!(db.get_player_summary(hero_id).unwrap().is_none());
+    }
+
+    #[test]
+    fn player_summary_100k_players_query_under_5ms() {
+        let tmp = TempDbDir::new("summary_100k");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        let n_players = 100_000usize;
+        let missing: Vec<(u8, String)> = (0..n_players)
+            .map(|i| (Room::Poker888 as u8, format!("P888_{i:06}")))
+            .collect();
+        let resolved = db.meta.ensure_players_batch(&missing).unwrap();
+        let rows: Vec<(u64, PlayerSummaryDelta)> = resolved
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, _, pid))| {
+                let hands = ((i * 37) % 50_000 + 1) as i64;
+                let vpip_opps = hands;
+                let vpip_count = hands / 4;
+                let pfr_count = hands / 5;
+                let net_bb = ((i as i64 % 2001) - 1000) as f64 * 1.5;
+                (
+                    pid,
+                    PlayerSummaryDelta {
+                        hands,
+                        vpip_opps,
+                        vpip_count,
+                        pfr_count,
+                        three_bet_opps: hands / 3,
+                        three_bet_count: hands / 30,
+                        saw_flop_count: hands / 4,
+                        wtsd_count: hands / 12,
+                        wwsf_count: hands / 8,
+                        won_sd_count: hands / 24,
+                        net_bb_sum: net_bb,
+                        ev_bb_sum: net_bb * 0.95,
+                    },
+                )
+            })
+            .collect();
+        db.meta.replace_all_player_summaries(&rows).unwrap();
+        assert_eq!(db.count_player_summaries().unwrap(), n_players as u64);
+
+        // Warm up SQLite page cache once
+        let _ = db
+            .query_player_summaries(&PlayerSummaryQuery::default())
+            .unwrap();
+
+        let sorts = ["hands", "net_bb", "ev_bb"];
+        for sort in sorts {
+            let mut times_ms = Vec::with_capacity(5);
+            for _ in 0..5 {
+                let t0 = Instant::now();
+                let page = db
+                    .query_player_summaries(&PlayerSummaryQuery {
+                        room_id: None,
+                        name_contains: None,
+                        min_hands: None,
+                        sort_by: sort,
+                        limit: 50,
+                        offset: 0,
+                    })
+                    .unwrap();
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(page.total, n_players as u64);
+                assert_eq!(page.rows.len(), 50);
+                times_ms.push(ms);
+            }
+            let mean_ms = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
+            let min_ms = times_ms.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_ms = times_ms.iter().copied().fold(0.0f64, f64::max);
+            eprintln!(
+                "[player_summary 100k sort={sort}] n=5, mean={mean_ms:.3} ms, min..max={min_ms:.3}..{max_ms:.3} ms"
+            );
+            assert!(
+                mean_ms < 5.0,
+                "100k player_summary sort={sort} exceeded 5ms target: mean={mean_ms:.3}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn global_config_store_zstd_popups_and_zero_autoseed() {
+        let tmp = TempDbDir::new("global_cfg");
+        let cfg_path = tmp.path().join("config.sqlite");
+        let mut store = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+
+        assert_eq!(store.sqlite_journal_mode().unwrap().to_lowercase(), "wal");
+        // Zero popups auto-seeded by default!
+        assert_eq!(store.count_popups().unwrap(), 0);
+        assert!(store.list_popups().unwrap().is_empty());
+        assert!(store.list_popup_summaries().unwrap().is_empty());
+
+        // Construct a realistic ~1.8 MB H2N3-like popup JSON payload and verify zstd compression!
+        let mut big_json = String::with_capacity(2_000_000);
+        big_json.push_str(r#"{"name":"SamplePopup","pages":["#);
+        for p in 0..70 {
+            if p > 0 {
+                big_json.push(',');
+            }
+            big_json.push_str(&format!(r#"{{"id":"page_{p}","title":"Sheet {p}","cells":["#));
+            for c in 0..180 {
+                if c > 0 {
+                    big_json.push(',');
+                }
+                big_json.push_str(&format!(
+                    r##"{{"row":{},"col":{},"stat_id":"h2n:{}","style":{{"bg":"#1a1d20","fg":"#efebe4","align":"center"}}}}"##,
+                    c / 12,
+                    c % 12,
+                    (p * 180 + c) % 4500
+                ));
+            }
+            big_json.push_str("]}");
+        }
+        big_json.push_str("]}");
+        let raw_len = big_json.len();
+
+        let rec = store
+            .upsert_popup("SamplePopup", "h2n3", &big_json, r##"{"bg":"#111315"}"##)
+            .unwrap();
+        assert_eq!(rec.layout_json, big_json);
+
+        let summaries = store.list_popup_summaries().unwrap();
+        assert_eq!(summaries.len(), 1);
+        let comp_len = summaries[0].layout_comp_len as usize;
+        let ratio = (raw_len as f64) / (comp_len.max(1) as f64);
+        eprintln!(
+            "[GlobalConfigStore zstd popup] raw={} B -> compressed={} B ({:.1}x ratio, sqlite={} B)",
+            raw_len,
+            comp_len,
+            ratio,
+            store.disk_bytes()
+        );
+        assert!(
+            ratio >= 8.0,
+            "expected >= 8x zstd popup compression ratio, got {ratio:.2}x ({raw_len} -> {comp_len})"
+        );
+
+        let fetched = store.get_popup(rec.popup_id).unwrap().unwrap();
+        assert_eq!(fetched.layout_json, big_json);
+
+        // Custom stats CRUD
+        let cs = store
+            .upsert_custom_stat(
+                "CUSTOM_XR_FLOP",
+                "Flop Check-Raise",
+                "postflop",
+                r#"{"street":"flop","action":"raise"}"#,
+            )
+            .unwrap();
+        assert_eq!(cs.stat_id, "CUSTOM_XR_FLOP");
+        assert_eq!(store.list_custom_stats(Some("postflop")).unwrap().len(), 1);
+        assert!(store.delete_custom_stat("CUSTOM_XR_FLOP").unwrap());
+
+        // Settings helpers
+        store
+            .set_h2n_config_dir(r"C:\Program Files\Hand2Note\Config")
+            .unwrap();
+        assert_eq!(
+            store.get_h2n_config_dir().unwrap().as_deref(),
+            Some(r"C:\Program Files\Hand2Note\Config")
+        );
+        let recents = store.push_recent_db(r"D:\db\main.pddb", 10).unwrap();
+        assert_eq!(recents, vec![r"D:\db\main.pddb"]);
+        let recents2 = store.push_recent_db(r"E:\db\mtt.pddb", 10).unwrap();
+        assert_eq!(recents2, vec![r"E:\db\mtt.pddb", r"D:\db\main.pddb"]);
+        assert_eq!(
+            store.get_last_db_path().unwrap().as_deref(),
+            Some(r"E:\db\mtt.pddb")
+        );
+
+        // Script presets CRUD
+        let preset = store
+            .upsert_script_preset(
+                "River Overbet Study",
+                "distribution",
+                "scripts/river_overbet.py",
+                r#"{"min_pct":125}"#,
+                "River overbet EV by board texture",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .get_script_preset(preset.preset_id)
+                .unwrap()
+                .unwrap()
+                .name,
+            "River Overbet Study"
+        );
+        assert_eq!(store.list_script_presets(None).unwrap().len(), 1);
+        assert!(store.delete_script_preset(preset.preset_id).unwrap());
+    }
+
+    #[test]
+    fn dedup_masks_legacy_backfill_fast_skip_one_card_overlay_and_compaction() {
+        let tmp = TempDbDir::new("dedup_masks_v507");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // Hand 1: Alice shows ONLY 1 card ("Ah") at showdown; Bob has no exposed cards.
+        let h1 = make_sample_hand(
+            Room::CoinPoker,
+            "CP-MASK-1",
+            1_700_200_000,
+            "Alice",
+            "Ah",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "CoinPoker Hand #CP-MASK-1\n".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::CoinPoker,
+            "CP-MASK-2",
+            1_700_200_100,
+            "Alice",
+            "As Ks",
+            "Bob",
+            "Qd Qc",
+            "Charlie",
+            "",
+            "CoinPoker Hand #CP-MASK-2\n".into(),
+        );
+        let dk1 = compute_hand_dedup_key(Room::CoinPoker, &h1.room_hand_id);
+        let dk2 = compute_hand_dedup_key(Room::CoinPoker, &h2.room_hand_id);
+        let r1 = db.ingest_hands("base.txt", vec![h1, h2], vec![]).unwrap();
+        assert_eq!(r1.hands_inserted, 2);
+        drop(db);
+
+        // Simulate a legacy pre-v5.0.7 DB by deleting `dedup_masks.bin`!
+        let masks_path = tmp.path().join("dedup_masks.bin");
+        let _ = std::fs::remove_file(&masks_path);
+        assert!(!masks_path.exists());
+
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let handle = db.prepare_dedup_prefilter().unwrap();
+        assert!(masks_path.exists(), "legacy DB must auto-backfill dedup_masks.bin");
+
+        // Hand 2 already has Alice(seat 1) + Bob(seat 2) full 2-card hands -> fast-skip identical!
+        let bit1 = 1u16 << 1;
+        let bit2 = 1u16 << 2;
+        let bit3 = 1u16 << 3;
+        assert!(handle.can_fast_skip_duplicate(dk2, bit1 | bit2));
+        assert!(handle.can_fast_skip_duplicate(dk2, 0));
+        // If Charlie (seat 3) now has full cards, cannot fast-skip!
+        assert!(!handle.can_fast_skip_duplicate(dk2, bit3));
+        // Hand 1 had only 1 card for Alice (NOT full 2-card hand) -> incoming 2-card Alice MUST NOT fast-skip!
+        assert!(!handle.can_fast_skip_duplicate(dk1, bit1));
+        // Hand 1 with 0 incoming cards CAN fast-skip!
+        assert!(handle.can_fast_skip_duplicate(dk1, 0));
+        drop(handle);
+
+        // Overlay 2-card Hero hand for Alice on Hand 1 -> MUST merge cards and bump db_snapshot_sig!
+        let sig_before = db.db_snapshot_sig();
+        let h1_hero = make_sample_hand(
+            Room::CoinPoker,
+            "CP-MASK-1",
+            1_700_200_000,
+            "Alice",
+            "Ah Kh",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "CoinPoker Hand #CP-MASK-1 hero\n".into(),
+        );
+        let r2 = db.ingest_hands("hero_overlay.txt", vec![h1_hero.clone()], vec![]).unwrap();
+        assert_eq!(r2.hands_deduped, 1);
+        assert_eq!(r2.cards_merged, 1);
+        let sig_after_overlay = db.db_snapshot_sig();
+        assert_ne!(sig_before, sig_after_overlay, "overlay merge must bump snapshot sig");
+
+        // Now rolling back the overlay upload invalidates masks & bumps snapshot sig so re-import can re-merge!
+        assert!(db.rollback_upload(r2.upload_id).unwrap());
+        let sig_after_rb = db.db_snapshot_sig();
+        assert_ne!(sig_after_overlay, sig_after_rb, "overlay rollback must bump snapshot sig");
+
+        let handle_rb = db.prepare_dedup_prefilter().unwrap();
+        assert!(!handle_rb.can_fast_skip_duplicate(dk1, bit1), "rolled-back overlay seat must not fast-skip");
+        drop(handle_rb);
+
+        // Re-merge overlay and compact segments -> masks must remain aligned after compaction!
+        let r3 = db.ingest_hands("hero_overlay_2.txt", vec![h1_hero], vec![]).unwrap();
+        assert_eq!(r3.cards_merged, 1);
+        let _rep = db.compact_segments().unwrap();
+
+        let handle_post = db.prepare_dedup_prefilter().unwrap();
+        assert!(handle_post.can_fast_skip_duplicate(dk1, bit1), "compacted DB must keep merged mask aligned");
+        assert!(handle_post.can_fast_skip_duplicate(dk2, bit1 | bit2));
+        assert!(!handle_post.can_fast_skip_duplicate(dk2, bit3));
+    }
+
+    #[test]
+    fn active_upload_lockout_quarantine_dedup_and_zero_hand_cancel() {
+        let tmp = TempDbDir::new("lockout_quarantine_v507");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // 1) Ingest one real hand + one quarantined hand
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "PS-LOCK-1",
+            1_700_300_000,
+            "Hero",
+            "Ac Ad",
+            "Villain",
+            "Kc Kd",
+            "Third",
+            "",
+            "PokerStars Hand #PS-LOCK-1\n".into(),
+        );
+        let q1 = (
+            "pokerstars".to_string(),
+            "PokerStars Hand #BROKEN-1\nSeat 1: Hero".to_string(),
+            QuarantineReason::ParseError("bad header".into()),
+        );
+        let r1 = db.ingest_hands("pack1.txt", vec![h1.clone()], vec![q1.clone()]).unwrap();
+        assert_eq!(r1.hands_inserted, 1);
+        assert_eq!(r1.hands_quarantined, 1);
+        assert_eq!(db.meta.count_quarantine().unwrap(), 1);
+
+        // Re-importing the exact same broken hand must deduplicate quarantine fingerprint (stays 1, not 2!)
+        let r2 = db.ingest_hands("pack1_again.txt", vec![h1], vec![q1]).unwrap();
+        assert_eq!(r2.hands_deduped, 1);
+        assert_eq!(r2.hands_quarantined, 0);
+        assert_eq!(db.meta.count_quarantine().unwrap(), 1);
+
+        // 2) Active upload lockout: begin_streaming_upload blocks rollback_upload & compact_segments with Busy!
+        let active_uid = db
+            .begin_streaming_upload("in_flight.txt", IngestOptions::default())
+            .unwrap();
+        assert!(matches!(db.rollback_upload(r1.upload_id), Err(StorageError::Busy(_))));
+        assert!(matches!(db.compact_segments(), Err(StorageError::Busy(_))));
+
+        // Cancelling a 0-hand upload deletes the empty upload record cleanly
+        db.cancel_streaming_upload(active_uid, false).unwrap();
+        let uploads = db.list_uploads().unwrap();
+        assert!(!uploads.iter().any(|u| u.upload_id == active_uid));
+
+        // Once active upload finishes, rollback works normally and hides its quarantine rows from live count!
+        assert!(db.rollback_upload(r1.upload_id).unwrap());
+        assert_eq!(db.meta.count_quarantine().unwrap(), 0);
+        assert!(db.list_quarantine(None, 50, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn multi_player_ephemeral_and_reusable_block_readers_match_baseline() {
+        let tmp = TempDbDir::new("multi_player_reusable_v5025");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // Ingest 320 hands across 2 segments so we exercise multiple 256-hand event blocks & multiple segments
+        let mut batch1 = Vec::new();
+        let mut batch2 = Vec::new();
+        for i in 0..320u32 {
+            let p1 = format!("Reg_{}", i % 12);
+            let p2 = format!("Fish_{}", (i + 3) % 12);
+            let p3 = format!("Nit_{}", (i + 7) % 12);
+            let h = make_sample_hand(
+                Room::PokerStars,
+                &format!("PS-MP-{i}"),
+                1_700_500_000 + (i as i64) * 10,
+                &p1,
+                "Ah Kh",
+                &p2,
+                "Qd Qc",
+                &p3,
+                "",
+                format!("PokerStars Hand #PS-MP-{i}\n"),
+            );
+            if i < 270 {
+                batch1.push(h);
+            } else {
+                batch2.push(h);
+            }
+        }
+        db.ingest_hands("seg1.txt", batch1, vec![]).unwrap();
+        db.ingest_hands("seg2.txt", batch2, vec![]).unwrap();
+        assert_eq!(db.segments().len(), 2);
+
+        // Collect a multi-player alias across half of the pool
+        let mut members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
+        for k in 0..6 {
+            if let Some(pid) = db.resolve_player_id(Room::PokerStars, &format!("Reg_{k}")).unwrap() {
+                members.push((pid, None, None));
+            }
+            if let Some(pid) = db.resolve_player_id(Room::PokerStars, &format!("Fish_{k}")).unwrap() {
+                members.push((pid, None, None));
+            }
+        }
+        assert!(members.len() >= 8);
+
+        let mut reuse_players_buf: Vec<PlayerHandRec> = Vec::new();
+        let mut reuse_blk_buf: Vec<PlayerHandRec> = Vec::new();
+        let mut reuse_ev_buf: Vec<EventV2Rec> = Vec::new();
+
+        for seg in db.segments() {
+            // 1. `read_multi_player_hands_ephemeral` (serial & parallel) == sum of `read_player_hands_ephemeral`
+            let mut expected = Vec::new();
+            for &(pid, _, _) in &members {
+                expected.extend(seg.read_player_hands_ephemeral(pid).unwrap());
+            }
+            expected.sort_unstable_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+
+            for par in [false, true] {
+                let mut got = seg
+                    .read_multi_player_hands_ephemeral(&members, 0, par, |_, _, _| true)
+                    .unwrap();
+                got.sort_unstable_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+                assert_eq!(got.len(), expected.len(), "parallel={par}");
+                for (a, b) in got.iter().zip(expected.iter()) {
+                    assert_eq!(a.hand_uid, b.hand_uid);
+                    assert_eq!(a.player_id, b.player_id);
+                    assert_eq!(a.seat_idx, b.seat_idx);
+                    assert_eq!(a.preflop_flags, b.preflop_flags);
+                }
+            }
+
+            // 2. `read_all_player_hands_into` & `for_each_player_block_into` == `read_all_player_hands_ephemeral`
+            let all_ref = seg.read_all_player_hands_ephemeral().unwrap();
+            let got_len = seg.read_all_player_hands_into(&mut reuse_players_buf).unwrap();
+            assert_eq!(got_len, all_ref.len());
+            for (a, b) in reuse_players_buf[..got_len].iter().zip(all_ref.iter()) {
+                assert_eq!(a.hand_uid, b.hand_uid);
+                assert_eq!(a.player_id, b.player_id);
+                assert_eq!(a.seat_idx, b.seat_idx);
+            }
+
+            let mut streamed = Vec::new();
+            seg.for_each_player_block_into(&mut reuse_blk_buf, |blk| {
+                streamed.extend_from_slice(blk);
+            })
+            .unwrap();
+            assert_eq!(streamed.len(), all_ref.len());
+
+            // 3. `read_event_block_into` == `read_event_block_ephemeral` across every block
+            for b in 0..seg.event_block_count() {
+                let ep = seg.read_event_block_ephemeral(b).unwrap().unwrap();
+                let ri = seg.read_event_block_into(b, &mut reuse_ev_buf).unwrap().unwrap();
+                assert_eq!((ri.0, ri.1, ri.2, ri.3), (ep.0, ep.1, ep.2, ep.3.len()));
+                for (a, b_ev) in reuse_ev_buf[..ri.3].iter().zip(ep.3.iter()) {
+                    assert_eq!(a.actor_seat, b_ev.actor_seat);
+                    assert_eq!(a.action, b_ev.action);
+                    assert_eq!(a.amount, b_ev.amount);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v5027_tournament_hashes_backfill_cancel_and_player_dedup_lookup() {
+        let tmp = TempDbDir::new("v5027_storage");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // 1. Cash segment must NOT write `tournament_hashes.bin`
+        let cash_hand = make_sample_hand(
+            Room::PokerStars,
+            "PS-CASH-1",
+            1_700_600_000,
+            "Alice",
+            "Ah Kh",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "PokerStars Hand #PS-CASH-1: Hold'em No Limit ($0.50/$1.00 USD)\n".into(),
+        );
+        db.ingest_hands("cash.txt", vec![cash_hand], vec![]).unwrap();
+        assert!(!db.segments()[0].has_tournament_hashes());
+        assert_eq!(db.segments()[0].tournament_hash(0), 0);
+
+        // 2. Tournament hand writes `tournament_hashes.bin` and preserves it across compaction
+        let mut mtt1 = make_sample_hand(
+            Room::PokerStars,
+            "PS-MTT-1",
+            1_700_600_100,
+            "Alice",
+            "As Ad",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "PokerStars Hand #PS-MTT-1: Tournament #987654321, $10+$1 USD Hold'em No Limit\n".into(),
+        );
+        mtt1.hand_rec.format = GameFormat::Mtt as u8;
+        mtt1.tournament_id = Some("987654321".to_string());
+        let expected_h1 = compute_tournament_hash(Room::PokerStars, "987654321");
+        assert_ne!(expected_h1, 0);
+
+        db.ingest_hands("mtt1.txt", vec![mtt1], vec![]).unwrap();
+        assert!(db.segments()[1].has_tournament_hashes());
+        assert_eq!(db.segments()[1].tournament_hash(0), expected_h1);
+
+        // 3. Simulate legacy MTT segment without `tournament_hashes.bin` and backfill from raw headers
+        let mut wina_mtt = make_sample_hand(
+            Room::Winamax,
+            "2198537146421215233-1-1654321000",
+            1_700_600_200,
+            "Alice",
+            "Ks Kd",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "Winamax Poker - Tournament \"AFTER WORK\" buyIn: 18€ + 2€ level: 1 - HandId: #2198537146421215233-1-1654321000\nTable: 'AFTER WORK(512034707)#0001 (6-max)' 6-max (real money) Seat #1 is the button\n".into(),
+        );
+        wina_mtt.hand_rec.format = GameFormat::Mtt as u8;
+        wina_mtt.tournament_id = None; // simulate pre-v5.0.27 ingest
+        let r_wina = db.ingest_hands("wina.txt", vec![wina_mtt], vec![]).unwrap();
+        assert!(!db.segments()[2].has_tournament_hashes());
+
+        let bf = db.backfill_tournament_hashes().unwrap();
+        assert_eq!(bf.segments_written, 1);
+        assert_eq!(bf.hands_tagged, 1);
+        assert!(db.segments()[2].has_tournament_hashes());
+        assert_eq!(
+            db.segments()[2].tournament_hash(0),
+            compute_tournament_hash(Room::Winamax, "512034707")
+        );
+
+        // 4. Compaction preserves tournament hashes
+        db.compact_segments().unwrap();
+        assert_eq!(db.segments().len(), 1);
+        assert!(db.segments()[0].has_tournament_hashes());
+        assert_eq!(db.segments()[0].tournament_hash(0), 0);
+        assert_eq!(db.segments()[0].tournament_hash(1), expected_h1);
+        assert_eq!(
+            db.segments()[0].tournament_hash(2),
+            compute_tournament_hash(Room::Winamax, "512034707")
+        );
+
+        // 5. Fast CSR player dedup lookup respects tombstones
+        let alice_wina = db.resolve_player_id(Room::Winamax, "Alice").unwrap().unwrap();
+        let wina_key = compute_hand_dedup_key(Room::Winamax, "2198537146421215233-1-1654321000");
+        let mut keys = HashSet::new();
+        keys.insert(wina_key);
+        let found = db.lookup_hand_uids_by_dedup_keys_for_players(&[alice_wina], &keys);
+        assert_eq!(found.len(), 1);
+        db.rollback_upload(r_wina.upload_id).unwrap();
+        let after_rb = db.lookup_hand_uids_by_dedup_keys_for_players(&[alice_wina], &keys);
+        assert!(after_rb.is_empty());
+
+        // 6. Cooperative cancel in `open_or_create_with_progress`
+        drop(db);
+        let progress = Arc::new(DbOpenProgress::default());
+        progress.cancel.store(true, Ordering::Relaxed);
+        let res = Database::open_or_create_with_progress(tmp.path(), Some(progress));
+        assert!(matches!(res, Err(StorageError::InvalidIndex(_))));
+    }
+
+    #[test]
+    fn player_summary_excludes_preflop_allin_from_wtsd_wwsf_and_matches_segment_rebuild() {
+        let tmp = TempDbDir::new("summary_allin_pf");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+
+        // 1) Preflop all-in with full 5-card board (zero postflop decisions):
+        // saw_flop = true, went_to_sd = true, won_any_pot = true,
+        // MUST NOT inflate `saw_flop_count` / `wtsd_count` / `won_sd_count` / `wwsf_count`!
+        let mut ai_pf = make_sample_hand(
+            Room::PokerStars,
+            "AIPF-1",
+            1_703_000_000,
+            "Hero",
+            "As Ad",
+            "Bob",
+            "Ks Kd",
+            "Charlie",
+            "",
+            "ai pf".into(),
+        );
+        ai_pf.hand_rec.board_lens[0] = 5;
+        ai_pf.events = vec![EventV2Rec {
+            actor_seat: 0,
+            street: 0,
+            action: ActionKind::AllIn as u8,
+            action_num_on_street: 1,
+            active_players_with_chips: 2,
+            players_in_pot: 2,
+            aggressor_seat: 0,
+            board_idx: 0,
+            flags: pd_model::ev_flags::STRICT_ALLIN | pd_model::ev_flags::IS_AGGRESSIVE,
+            time_ms: 0,
+            amount: 100_000,
+            total_street_bet: 100_000,
+            effective_amount: 100_000,
+            pot_before: 15_000,
+            street_initial_pot: 15_000,
+            prev_bet_increment: 10_000,
+            own_stack_before: 100_000,
+            eff_stack_at_decision: 100_000,
+            eff_stack_vpiped: 100_000,
+            actor_invested_before: 0,
+        }];
+        for p in &mut ai_pf.players {
+            p.rec.preflop_flags |=
+                pf_flags::VPIP | pf_flags::SAW_FLOP | pf_flags::WENT_TO_SD | pf_flags::WON_AT_SD | pf_flags::WWSF_WON;
+        }
+
+        // 2) Normal postflop hand reaching showdown (contains Flop/River decisions -> MUST count!)
+        let mut postflop = make_sample_hand(
+            Room::PokerStars,
+            "POST-2",
+            1_703_000_100,
+            "Hero",
+            "Ah Kh",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "postflop".into(),
+        );
+        postflop.hand_rec.board_lens[0] = 5;
+        postflop.players[0].rec.preflop_flags |=
+            pf_flags::WENT_TO_SD | pf_flags::WON_AT_SD | pf_flags::WWSF_WON;
+        db.ingest_hands("summary.txt", vec![ai_pf, postflop], vec![]).unwrap();
+
+        let pid_hero = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let h_row = db.get_player_summary(pid_hero).unwrap().unwrap();
+        assert_eq!(h_row.hands, 2);
+        assert_eq!(h_row.saw_flop_count, 1, "only the non-allin-pf postflop hand counts toward saw_flop_count");
+        assert_eq!(h_row.wtsd_count, 1);
+        assert_eq!(h_row.wwsf_count, 1);
+
+        // Rebuild via `SegmentReader::compute_player_summary_deltas` and confirm 100% parity!
+        db.rebuild_player_summary().unwrap();
+        let h_row2 = db.get_player_summary(pid_hero).unwrap().unwrap();
+        assert_eq!(h_row2.saw_flop_count, h_row.saw_flop_count);
+        assert_eq!(h_row2.wtsd_count, h_row.wtsd_count);
+        assert_eq!(h_row2.wwsf_count, h_row.wwsf_count);
+    }
+
+    #[test]
+    fn bulochka_study_sets_crud_upload_sync_and_eval_cache_preservation() {
+        let dir = TempDbDir::new("pd_storage_study_sets");
+        let db = Database::open_or_create(&dir.0).unwrap();
+
+        let eval_row = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "evaluate".to_string(),
+            worst_zone: "ok".to_string(),
+            primary_topic: "3BP".to_string(),
+            primary_street: "river".to_string(),
+            hero_dec_index: 2,
+            min_hero_prob: 0.72,
+            reviewed: false,
+            starred: false,
+            payload_json: "{\"hand_id\":\"H101\",\"source\":\"evaluate\",\"decisions\":[]}".to_string(),
+            updated_at: 1_700_000_000,
+        };
+        db.upsert_bulochka_hand_eval(&eval_row).unwrap();
+
+        let set = BulochkaStudySetRecord {
+            set_id: "study_1".to_string(),
+            name: "Leet · ContBet RIVER".to_string(),
+            mode: "study_all".to_string(),
+            subject_label: "Leet (WPN)".to_string(),
+            hero_player_id: 7,
+            alias_id: None,
+            focus_street: "river".to_string(),
+            stat_id: "cbet_river".to_string(),
+            remote_upload_id: String::new(),
+            status: "running".to_string(),
+            total_hands: 2,
+            done_hands: 1,
+            cached_hands: 1,
+            failed_hands: 0,
+            charged_hands: 0,
+            error_text: String::new(),
+            created_at: 1_700_000_010,
+            updated_at: 1_700_000_010,
+        };
+        db.upsert_bulochka_study_set(&set).unwrap();
+        db.replace_bulochka_study_set_hands(
+            "study_1",
+            &[
+                BulochkaStudySetHandRecord {
+                    set_id: "study_1".to_string(),
+                    ord: 0,
+                    hand_uid: 101,
+                    hero_player_id: 7,
+                    status: "cached".to_string(),
+                    error_text: String::new(),
+                },
+                BulochkaStudySetHandRecord {
+                    set_id: "study_1".to_string(),
+                    ord: 1,
+                    hand_uid: 102,
+                    hero_player_id: 7,
+                    status: "pending".to_string(),
+                    error_text: String::new(),
+                },
+            ],
+        )
+        .unwrap();
+        db.update_bulochka_study_set_hand("study_1", 102, "done", "").unwrap();
+
+        let listed = db.list_bulochka_study_sets(20).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Leet · ContBet RIVER");
+        let hands = db.list_bulochka_study_set_hands("study_1").unwrap();
+        assert_eq!(hands.len(), 2);
+        assert_eq!(hands[1].status, "done");
+
+        let eval_map = db.get_bulochka_hand_evals_for_uids(&[101, 102], Some(&[7])).unwrap();
+        assert_eq!(eval_map.len(), 1);
+        assert_eq!(eval_map[&101].worst_zone, "ok");
+        assert_eq!(db.list_bulochka_single_eval_hands(Some(&[7]), 10).unwrap().len(), 1);
+
+        // Mistakes-mode set synced from upload status
+        let m_set = BulochkaStudySetRecord {
+            set_id: "study_m".to_string(),
+            mode: "mistakes".to_string(),
+            remote_upload_id: "up_99".to_string(),
+            status: "processing".to_string(),
+            total_hands: 3,
+            done_hands: 0,
+            ..set
+        };
+        db.upsert_bulochka_study_set(&m_set).unwrap();
+        db.replace_bulochka_study_set_hands(
+            "study_m",
+            &[BulochkaStudySetHandRecord {
+                set_id: "study_m".to_string(),
+                ord: 0,
+                hand_uid: 201,
+                hero_player_id: 7,
+                status: "pending".to_string(),
+                error_text: String::new(),
+            }],
+        )
+        .unwrap();
+        db.sync_bulochka_study_sets_for_upload("up_99", "done", 3, 3, "").unwrap();
+        let synced = db.get_bulochka_study_set("study_m").unwrap().unwrap();
+        assert_eq!(synced.status, "done");
+        assert_eq!(synced.done_hands, 3);
+        assert_eq!(synced.charged_hands, 3);
+        assert_eq!(db.list_bulochka_study_set_hands("study_m").unwrap()[0].status, "done");
+
+        // Deleting a study set must preserve cached `bulochka_hand_evals`!
+        assert!(db.delete_bulochka_study_set("study_1").unwrap());
+        assert!(db.get_bulochka_study_set("study_1").unwrap().is_none());
+        assert!(db.get_bulochka_hand_eval(101, Some(7)).unwrap().is_some());
+    }
+}

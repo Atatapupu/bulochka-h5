@@ -1,0 +1,362 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Download, FolderOpen, FolderSearch, Lock, Search } from 'lucide-react';
+import { api } from '../../api/client';
+import type { H2nScanResponse } from '../../api/types';
+import { useI18n } from '../../i18n';
+import { cleanPath, fmtInt } from '../../utils/format';
+import { Modal } from '../Modal';
+
+interface H2nImportModalProps {
+  open: boolean;
+  defaultConfigPath?: string;
+  autoScan?: boolean;
+  onClose: () => void;
+  onImported: (firstPopupId?: number) => void;
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+export const H2nImportModal: React.FC<H2nImportModalProps> = ({
+  open,
+  defaultConfigPath = '',
+  autoScan = false,
+  onClose,
+  onImported,
+  onNotify,
+}) => {
+  const { tr } = useI18n();
+  const [configPath, setConfigPath] = useState(defaultConfigPath);
+  const [popupStudioPath, setPopupStudioPath] = useState('');
+  const [scanResult, setScanResult] = useState<H2nScanResponse | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [importing, setImporting] = useState(false);
+  const [includeHuds, setIncludeHuds] = useState(false);
+  const [search, setSearch] = useState('');
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setConfigPath(defaultConfigPath);
+  }, [defaultConfigPath]);
+
+  const handleScan = useCallback(
+    async (pathOverride?: string) => {
+      setScanning(true);
+      setError(null);
+      try {
+        const target = (pathOverride ?? configPath).trim() || undefined;
+        const res = await api.scanH2nConfig(target);
+        setScanResult(res);
+        setSelected(new Set());
+        onNotify(
+          'good',
+          tr(
+            `Просканировано за ${Math.round(res.scan_ms)} мс: ${res.stats.popup_profiles} попапов, ${res.stats.hud_profiles} HUD`,
+            `Scanned in ${Math.round(res.scan_ms)} ms: ${res.stats.popup_profiles} popups, ${res.stats.hud_profiles} HUDs`
+          )
+        );
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : tr('Ошибка сканирования Config', 'Failed to scan Config folder'));
+      } finally {
+        setScanning(false);
+      }
+    },
+    [configPath, onNotify, tr]
+  );
+
+  useEffect(() => {
+    if (open && autoScan && defaultConfigPath.trim() && !scanResult && !scanning) {
+      void handleScan(defaultConfigPath);
+    }
+  }, [open, autoScan, scanResult, scanning, defaultConfigPath, handleScan]);
+
+  const visibleItems = useMemo(() => {
+    if (!scanResult) return [];
+    const list = includeHuds ? [...scanResult.popups, ...scanResult.huds] : scanResult.popups;
+    const q = search.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.pack_name ?? '').toLowerCase().includes(q)
+    );
+  }, [scanResult, includeHuds, search]);
+
+  const toggleItem = (name: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const handleImportSelected = async () => {
+    if (selected.size === 0 && !popupStudioPath.trim()) return;
+    setImporting(true);
+    setError(null);
+    try {
+      const res = await api.importH2nPopups({
+        config_path: popupStudioPath.trim() ? null : configPath.trim(),
+        names: Array.from(selected),
+        include_huds: includeHuds,
+        popupstudio_project_path: popupStudioPath.trim() || null,
+      });
+      if (res.errors.length > 0) {
+        onNotify(
+          'bad',
+          tr(
+            `Подключено ${res.imported.length}, ошибок: ${res.errors.length}`,
+            `Imported ${res.imported.length}, errors: ${res.errors.length}`
+          )
+        );
+      } else {
+        onNotify('good', tr(`Подключено попапов: ${res.imported.length}`, `Imported popups: ${res.imported.length}`));
+      }
+      onImported(res.imported[0]?.popup_id);
+      onClose();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : tr('Ошибка подключения попапов', 'Failed to import popups'));
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      size="wide"
+      title={tr('Подключить попапы из Hand2Note 3 Config', 'Import Popups from Hand2Note 3 Config')}
+      footer={
+        <>
+          <span className="dim" style={{ marginRight: 'auto', fontSize: 12.5 }}>
+            {tr('Выбрано:', 'Selected:')} <b>{selected.size}</b> ·{' '}
+            {tr('сохраняются глобально для всех баз', 'saved globally across all databases')}
+          </span>
+          <button type="button" className="pd-btn" onClick={onClose}>
+            {tr('Отмена', 'Cancel')}
+          </button>
+          <button
+            type="button"
+            className="pd-btn gold"
+            disabled={importing || (selected.size === 0 && !popupStudioPath.trim())}
+            onClick={() => void handleImportSelected()}
+          >
+            <Download size={14} />
+            {importing ? tr('Подключение...', 'Importing...') : tr('Подключить выбранные', 'Import Selected')}
+          </button>
+        </>
+      }
+    >
+      <div className="form-grid">
+        <div className="form-row">
+          <label htmlFor="h2n-config-path">
+            {tr('Папка Hand2Note 3 Config (включая зашифрованные паки)', 'Hand2Note 3 Config folder (encrypted packs supported)')}
+          </label>
+          <div className="form-inline">
+            <input
+              id="h2n-config-path"
+              className="pd-input mono"
+              style={{ flex: '1 1 280px', fontSize: 12.5 }}
+              value={configPath}
+              onChange={(e) => setConfigPath(e.target.value)}
+              placeholder={tr('Укажите папку Hand2Note 3 Config...', 'Choose Hand2Note 3 Config folder...')}
+            />
+            <button
+              type="button"
+              className="pd-btn"
+              onClick={async () => {
+                try {
+                  const res = await api.pickFolder({
+                    title: tr('Выбрать папку Hand2Note 3 Config', 'Select Hand2Note 3 Config Folder'),
+                    initial_dir: configPath.trim() || undefined,
+                  });
+                  if (!res.cancelled && res.path) {
+                    const picked = cleanPath(res.path);
+                    setConfigPath(picked);
+                    void handleScan(picked);
+                  }
+                } catch (err: unknown) {
+                  setError(err instanceof Error ? err.message : tr('Ошибка выбора папки', 'Failed to pick folder'));
+                }
+              }}
+            >
+              <FolderOpen size={14} />
+              {tr('Папка…', 'Browse…')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn gold"
+              disabled={scanning || !configPath.trim()}
+              onClick={() => void handleScan()}
+            >
+              <FolderSearch size={14} />
+              {scanning ? tr('Сканирование...', 'Scanning...') : tr('Сканировать', 'Scan')}
+            </button>
+          </div>
+        </div>
+
+        <div className="form-row">
+          <label htmlFor="ps-project-path">
+            {tr('Или JSON-проект попапа (project.json, опционально)', 'Or popup JSON project file (project.json, optional)')}
+          </label>
+          <div className="form-inline">
+            <input
+              id="ps-project-path"
+              className="pd-input mono"
+              style={{ flex: '1 1 280px', fontSize: 12.5 }}
+              value={popupStudioPath}
+              onChange={(e) => setPopupStudioPath(e.target.value)}
+              placeholder={tr('Путь к файлу project.json...', 'Path to project.json...')}
+            />
+            <button
+              type="button"
+              className="pd-btn"
+              onClick={async () => {
+                try {
+                  const res = await api.pickFiles({
+                    title: tr('Выбрать JSON-проект попапа', 'Select popup JSON project'),
+                    multiple: false,
+                    filters: [{ name: 'Popup JSON', extensions: ['json'] }],
+                  });
+                  if (!res.cancelled && res.paths.length > 0) {
+                    setPopupStudioPath(cleanPath(res.paths[0]));
+                  }
+                } catch (err: unknown) {
+                  setError(err instanceof Error ? err.message : tr('Ошибка выбора файла', 'Failed to pick file'));
+                }
+              }}
+            >
+              <FolderOpen size={14} />
+              {tr('Файл…', 'File…')}
+            </button>
+          </div>
+        </div>
+
+        {error ? (
+          <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{error}</div>
+        ) : null}
+
+        {scanResult ? (
+          <>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+              <span className="pd-badge gold">{tr('Попапов:', 'Popups:')} {fmtInt(scanResult.stats.popup_profiles)}</span>
+              <span className="pd-badge">HUD: {fmtInt(scanResult.stats.hud_profiles)}</span>
+              <span className="pd-badge">{tr('Фильтров:', 'Filters:')} {fmtInt(scanResult.stats.unique_filters)}</span>
+              <span className="pd-badge">{tr('Выражений:', 'Expressions:')} {fmtInt(scanResult.stats.unique_expressions)}</span>
+              <span className="dim" style={{ fontSize: 12, marginLeft: 'auto' }}>
+                {Math.round(scanResult.scan_ms)} {tr('мс', 'ms')} · {tr('ошибок:', 'errors:')} {scanResult.stats.failures}
+              </span>
+            </div>
+
+            <div className="form-inline">
+              <div style={{ position: 'relative', flex: '1 1 220px', display: 'flex', alignItems: 'center' }}>
+                <Search size={14} style={{ position: 'absolute', left: 9, color: 'var(--faint)' }} />
+                <input
+                  className="pd-input"
+                  style={{ width: '100%', paddingLeft: 30 }}
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={tr('Поиск попапа по названию или паку...', 'Search popup by name or pack...')}
+                />
+              </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--dim)', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={includeHuds}
+                  onChange={(e) => setIncludeHuds(e.target.checked)}
+                />
+                {tr('Показать HUD', 'Show HUDs')} ({scanResult.huds.length})
+              </label>
+              <button
+                type="button"
+                className="pd-btn sm"
+                onClick={() => setSelected(new Set(visibleItems.map((i) => i.name)))}
+              >
+                {tr('Выбрать все', 'Select All')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn sm ghost"
+                onClick={() => setSelected(new Set())}
+              >
+                {tr('Снять', 'Clear')}
+              </button>
+            </div>
+
+            <div
+              className="pd-table-wrap"
+              style={{
+                maxHeight: 340,
+                border: '1px solid var(--line)',
+                borderRadius: 10,
+              }}
+            >
+              <table className="pd-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: 34 }} />
+                    <th>{tr('Название', 'Name')}</th>
+                    <th>{tr('Пак', 'Pack')}</th>
+                    <th className="num">{tr('Вкладок', 'Tabs')}</th>
+                    <th>{tr('Тип', 'Type')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleItems.map((item) => {
+                    const isChecked = selected.has(item.name);
+                    return (
+                      <tr
+                        key={`${item.is_hud ? 'h' : 'p'}-${item.id}-${item.name}`}
+                        className={`clickable ${isChecked ? 'selected' : ''}`}
+                        onClick={() => toggleItem(item.name)}
+                      >
+                        <td>
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleItem(item.name)}
+                            onClick={(e) => e.stopPropagation()}
+                          />
+                        </td>
+                        <td style={{ fontWeight: 600 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            {item.was_encrypted ? (
+                              <Lock size={12} style={{ color: 'var(--accent)' }} />
+                            ) : null}
+                            {item.name}
+                          </span>
+                        </td>
+                        <td className="dim">{item.pack_name || '--'}</td>
+                        <td className="num">{fmtInt(item.page_count)}</td>
+                        <td>
+                          <span className={`pd-badge ${item.is_hud ? 'blue' : 'gold'}`}>
+                            {item.is_hud ? 'HUD' : 'Popup'}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {visibleItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="dim" style={{ textAlign: 'center', padding: 18 }}>
+                        {tr(`Ничего не найдено по запросу «${search}»`, `Nothing matched "${search}"`)}
+                      </td>
+                    </tr>
+                  ) : null}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : (
+          <div className="pd-empty" style={{ border: '1px dashed var(--line-2)', borderRadius: 10 }}>
+            {tr(
+              'Укажите папку и нажмите «Сканировать», чтобы увидеть доступные попапы из Hand2Note 3.',
+              'Select a Config folder and click "Scan" to browse available Hand2Note 3 popups.'
+            )}
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+};

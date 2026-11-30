@@ -1,0 +1,881 @@
+"""PokerDesk Python SDK — thin ctypes wrapper over `pokerdesk.dll` / `libpokerdesk.so`.
+
+Reads segmented `.pddb` databases directly at native Rust/mmap speed (zero raw-text parsing),
+supports zero-copy batched `HandRec`/`EventV2Rec`/`PlayerHandRec` iteration, Stat VM, Cell Inspector,
+AntiFraud, Dynamic Cohorts, H2N3 Config import, and saves custom research runs straight into
+`meta.sqlite::research_runs` so results appear immediately in the PokerDesk UI.
+
+Honesty rules enforced throughout:
+- No medians anywhere (strictly count `n`, `sum`, arithmetic `mean`, `min`, `max`, `std_dev`).
+- Missing / zero-sample metrics remain `None` (rendered `"--"`), never `0`.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import math
+import os
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+
+# =============================================================================
+# Exact #[repr(C)] Binary Mirrors of `pd-model` & `pd-ffi` Records
+# =============================================================================
+
+UNIT_SCALE = 10_000
+
+
+class HandRec(ctypes.Structure):
+    """Exact 136-byte mirror of `pd_model::HandRec`."""
+
+    _fields_ = [
+        ("hand_uid", ctypes.c_uint64),
+        ("dedup_key", ctypes.c_uint64),
+        ("timestamp_utc", ctypes.c_int64),
+        ("sb_units", ctypes.c_int64),
+        ("bb_units", ctypes.c_int64),
+        ("ante_units", ctypes.c_int64),
+        ("straddle_units", ctypes.c_int64),
+        ("rake_units", ctypes.c_int64),
+        ("splash_units", ctypes.c_int64),
+        ("event_offset", ctypes.c_uint64),
+        ("upload_id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("buyin_cents", ctypes.c_int32),
+        ("bounty_pool_cents", ctypes.c_int32),
+        ("event_count", ctypes.c_uint16),
+        ("tournament_level", ctypes.c_int16),
+        ("room_id", ctypes.c_uint8),
+        ("game_type", ctypes.c_uint8),
+        ("format", ctypes.c_uint8),
+        ("currency", ctypes.c_uint8),
+        ("table_max", ctypes.c_uint8),
+        ("n_players", ctypes.c_uint8),
+        ("button_seat", ctypes.c_uint8),
+        ("num_boards", ctypes.c_uint8),
+        ("board_lens", ctypes.c_uint8 * 3),
+        ("_pad0", ctypes.c_uint8),
+        ("boards", ctypes.c_uint8 * 15),
+        ("_pad1", ctypes.c_uint8),
+        ("board_texture_bits", ctypes.c_uint32),
+        ("raw_entry_idx", ctypes.c_uint32),
+    ]
+
+
+class EventV2Rec(ctypes.Structure):
+    """Exact 96-byte mirror of `pd_model::EventV2Rec`."""
+
+    _fields_ = [
+        ("actor_seat", ctypes.c_uint8),
+        ("street", ctypes.c_uint8),
+        ("action", ctypes.c_uint8),
+        ("action_num_on_street", ctypes.c_uint8),
+        ("active_players_with_chips", ctypes.c_uint8),
+        ("players_in_pot", ctypes.c_uint8),
+        ("aggressor_seat", ctypes.c_uint8),
+        ("board_idx", ctypes.c_uint8),
+        ("flags", ctypes.c_uint32),
+        ("time_ms", ctypes.c_uint32),
+        ("amount", ctypes.c_int64),
+        ("total_street_bet", ctypes.c_int64),
+        ("effective_amount", ctypes.c_int64),
+        ("pot_before", ctypes.c_int64),
+        ("street_initial_pot", ctypes.c_int64),
+        ("prev_bet_increment", ctypes.c_int64),
+        ("own_stack_before", ctypes.c_int64),
+        ("eff_stack_at_decision", ctypes.c_int64),
+        ("eff_stack_vpiped", ctypes.c_int64),
+        ("actor_invested_before", ctypes.c_int64),
+    ]
+
+
+class PlayerHandRec(ctypes.Structure):
+    """Exact 96-byte mirror of `pd_model::PlayerHandRec`."""
+
+    _fields_ = [
+        ("player_id", ctypes.c_uint64),
+        ("hand_uid", ctypes.c_uint64),
+        ("hand_local_idx", ctypes.c_uint32),
+        ("upload_id", ctypes.c_uint32),
+        ("starting_stack", ctypes.c_int64),
+        ("bounty_units", ctypes.c_int64),
+        ("net_units", ctypes.c_int64),
+        ("ev_net_units", ctypes.c_int64),
+        ("rake_units", ctypes.c_int64),
+        ("splash_units", ctypes.c_int64),
+        ("preflop_flags", ctypes.c_uint64),
+        ("seat_idx", ctypes.c_uint8),
+        ("seat_no", ctypes.c_uint8),
+        ("position", ctypes.c_uint8),
+        ("hole_len", ctypes.c_uint8),
+        ("hole_cards", ctypes.c_uint8 * 6),
+        ("flop_hand_class", ctypes.c_uint8),
+        ("turn_hand_class", ctypes.c_uint8),
+        ("river_hand_class", ctypes.c_uint8),
+        ("_pad", ctypes.c_uint8 * 3),
+    ]
+
+
+class PdPlayerHandBatchItem(ctypes.Structure):
+    """Zero-copy batch item delivered by `pd_iter_player_hands`."""
+
+    _fields_ = [
+        ("hand", ctypes.POINTER(HandRec)),
+        ("events", ctypes.POINTER(EventV2Rec)),
+        ("event_count", ctypes.c_uint32),
+        ("segment_id", ctypes.c_uint32),
+        ("player", PlayerHandRec),
+    ]
+
+
+class PdHandBatchItem(ctypes.Structure):
+    """Zero-copy whole-hand batch item delivered by `pd_iter_hands` (hand + all seated players + events)."""
+
+    _fields_ = [
+        ("hand", ctypes.POINTER(HandRec)),
+        ("players", ctypes.POINTER(PlayerHandRec)),
+        ("events", ctypes.POINTER(EventV2Rec)),
+        ("player_count", ctypes.c_uint32),
+        ("event_count", ctypes.c_uint32),
+        ("segment_id", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
+# ActionKind & Street constants matching `pd_model::event`
+STREET_PREFLOP = 0
+STREET_FLOP = 1
+STREET_TURN = 2
+STREET_RIVER = 3
+
+ACTION_FOLD = 10
+ACTION_CHECK = 11
+ACTION_CALL = 12
+ACTION_BET = 13
+ACTION_RAISE = 14
+ACTION_ALLIN = 15
+
+BATCH_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.POINTER(PdPlayerHandBatchItem),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+)
+
+HAND_BATCH_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.POINTER(PdHandBatchItem),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+)
+
+
+class PokerDeskError(RuntimeError):
+    """Raised when a native `pokerdesk.dll` operation reports an error."""
+
+
+def honest_summary(values: Iterable[float]) -> Dict[str, Any]:
+    """Compute honest summary statistics (strictly NO medians: n, sum, mean, min, max, std_dev)."""
+    n = 0
+    total = 0.0
+    mean = 0.0
+    m2 = 0.0
+    min_v = math.inf
+    max_v = -math.inf
+    for x in values:
+        if x is None or not math.isfinite(x):
+            continue
+        n += 1
+        total += x
+        delta = x - mean
+        mean += delta / n
+        m2 += delta * (x - mean)
+        if x < min_v:
+            min_v = x
+        if x > max_v:
+            max_v = x
+    if n == 0:
+        return {
+            "n": 0,
+            "sum": 0.0,
+            "mean": None,
+            "min": None,
+            "max": None,
+            "std_dev": None,
+        }
+    return {
+        "n": n,
+        "sum": total,
+        "mean": mean,
+        "min": min_v,
+        "max": max_v,
+        "std_dev": math.sqrt(max(0.0, m2 / n)),
+    }
+
+
+def _default_lib_name() -> str:
+    if sys.platform.startswith("win"):
+        return "pokerdesk.dll"
+    if sys.platform == "darwin":
+        return "libpokerdesk.dylib"
+    return "libpokerdesk.so"
+
+
+def find_pokerdesk_dll(dll_path: Optional[str | Path] = None) -> Path:
+    """Locate `pokerdesk.dll` / `libpokerdesk.so` via explicit arg, `POKERDESK_DLL`, or repo `target/`."""
+    if dll_path is not None:
+        p = Path(dll_path)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"PokerDesk native library not found at: {p}")
+
+    env_path = os.environ.get("POKERDESK_DLL")
+    if env_path:
+        p = Path(env_path)
+        if p.is_file():
+            return p
+
+    lib_name = _default_lib_name()
+    here = Path(__file__).resolve().parent
+    repo_root = here.parent.parent
+    candidates = [
+        repo_root / lib_name,
+        repo_root / "dist" / lib_name,
+        repo_root / "target" / "release" / lib_name,
+        repo_root / "target" / "debug" / lib_name,
+        Path.cwd() / lib_name,
+        Path.cwd() / "target" / "release" / lib_name,
+        Path.cwd() / "target" / "debug" / lib_name,
+        here / lib_name,
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+
+    searched = ", ".join(str(c) for c in candidates)
+    raise FileNotFoundError(
+        f"Could not find {lib_name}. Build with `cargo build -p pd-ffi` or set POKERDESK_DLL. Searched: {searched}"
+    )
+
+
+def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
+    c_p = ctypes.c_void_p
+    c_cp = ctypes.c_char_p
+    c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
+    c_i32 = ctypes.c_int32
+    c_i64 = ctypes.c_int64
+
+    lib.pd_abi_version.argtypes = []
+    lib.pd_abi_version.restype = c_u32
+
+    lib.pd_last_error.argtypes = []
+    lib.pd_last_error.restype = c_cp
+
+    lib.pd_free_string.argtypes = [c_p]
+    lib.pd_free_string.restype = None
+
+    lib.pd_struct_sizes_json.argtypes = []
+    lib.pd_struct_sizes_json.restype = c_p
+
+    lib.pd_open_db.argtypes = [c_cp, c_i32]
+    lib.pd_open_db.restype = c_p
+
+    lib.pd_close_db.argtypes = [c_p]
+    lib.pd_close_db.restype = None
+
+    lib.pd_db_summary_json.argtypes = [c_p]
+    lib.pd_db_summary_json.restype = c_p
+
+    lib.pd_list_players_json.argtypes = [c_p, c_i32, c_cp, c_u32, c_u32]
+    lib.pd_list_players_json.restype = c_p
+
+    lib.pd_import_path_json.argtypes = [c_p, c_cp, c_i32, c_u32]
+    lib.pd_import_path_json.restype = c_p
+
+    lib.pd_rollback_upload.argtypes = [c_p, c_u32]
+    lib.pd_rollback_upload.restype = c_i32
+
+    lib.pd_compact_db_json.argtypes = [c_p]
+    lib.pd_compact_db_json.restype = c_p
+
+    lib.pd_iter_player_hands.argtypes = [c_p, c_u64, c_u32, BATCH_CB_TYPE, c_p]
+    lib.pd_iter_player_hands.restype = c_i64
+
+    if hasattr(lib, "pd_iter_hands"):
+        lib.pd_iter_hands.argtypes = [c_p, c_i32, c_u32, c_u32, HAND_BATCH_CB_TYPE, c_p]
+        lib.pd_iter_hands.restype = c_i64
+
+    lib.pd_eval_stats_json.argtypes = [c_p, c_cp]
+    lib.pd_eval_stats_json.restype = c_p
+
+    lib.pd_inspect_cell_json.argtypes = [c_p, c_cp]
+    lib.pd_inspect_cell_json.restype = c_p
+
+    lib.pd_get_hand_json.argtypes = [c_p, c_u64]
+    lib.pd_get_hand_json.restype = c_p
+
+    lib.pd_save_research_run_json.argtypes = [c_p, c_cp, c_cp, c_cp, c_cp, c_cp, c_cp]
+    lib.pd_save_research_run_json.restype = c_p
+
+    lib.pd_list_research_runs_json.argtypes = [c_p, c_cp, c_u32, c_u32]
+    lib.pd_list_research_runs_json.restype = c_p
+
+    lib.pd_scan_h2n_config_json.argtypes = [c_cp]
+    lib.pd_scan_h2n_config_json.restype = c_p
+
+    lib.pd_import_h2n_popup_json.argtypes = [c_p, c_cp, c_cp]
+    lib.pd_import_h2n_popup_json.restype = c_p
+
+    lib.pd_run_antifraud_json.argtypes = [c_p, c_cp]
+    lib.pd_run_antifraud_json.restype = c_p
+
+    lib.pd_player_portrait_json.argtypes = [c_p, c_u64, c_cp]
+    lib.pd_player_portrait_json.restype = c_p
+
+    lib.pd_compare_players_json.argtypes = [c_p, c_u64, c_u64, c_cp]
+    lib.pd_compare_players_json.restype = c_p
+
+    lib.pd_eval_dynamic_cohort_json.argtypes = [c_p, c_cp]
+    lib.pd_eval_dynamic_cohort_json.restype = c_p
+
+    lib.pd_detect_behavioral_json.argtypes = [c_p, c_cp, c_cp]
+    lib.pd_detect_behavioral_json.restype = c_p
+
+    return lib
+
+
+_LOADED_LIBS: Dict[Path, ctypes.CDLL] = {}
+
+
+def load_library(dll_path: Optional[str | Path] = None) -> ctypes.CDLL:
+    resolved = find_pokerdesk_dll(dll_path).resolve()
+    cached = _LOADED_LIBS.get(resolved)
+    if cached is not None:
+        return cached
+    if sys.platform.startswith("win") and hasattr(os, "add_dll_directory"):
+        # Ensure MinGW runtime directory (if present alongside or in PATH) can resolve cleanly.
+        try:
+            os.add_dll_directory(str(resolved.parent))
+        except OSError:
+            pass
+    lib = _bind_library(ctypes.CDLL(str(resolved)))
+    # Self-verify exact ABI struct sizes at load time
+    sizes = _consume_json(lib, lib.pd_struct_sizes_json())
+    assert sizes["hand_rec"] == ctypes.sizeof(HandRec), (
+        f"HandRec ABI size mismatch: rust={sizes['hand_rec']} py={ctypes.sizeof(HandRec)}"
+    )
+    assert sizes["player_hand_rec"] == ctypes.sizeof(PlayerHandRec), (
+        f"PlayerHandRec ABI size mismatch: rust={sizes['player_hand_rec']} py={ctypes.sizeof(PlayerHandRec)}"
+    )
+    assert sizes["event_v2_rec"] == ctypes.sizeof(EventV2Rec), (
+        f"EventV2Rec ABI size mismatch: rust={sizes['event_v2_rec']} py={ctypes.sizeof(EventV2Rec)}"
+    )
+    assert sizes["batch_item"] == ctypes.sizeof(PdPlayerHandBatchItem), (
+        f"BatchItem ABI size mismatch: rust={sizes['batch_item']} py={ctypes.sizeof(PdPlayerHandBatchItem)}"
+    )
+    if "hand_batch_item" in sizes:
+        assert sizes["hand_batch_item"] == ctypes.sizeof(PdHandBatchItem), (
+            f"HandBatchItem ABI size mismatch: rust={sizes['hand_batch_item']} py={ctypes.sizeof(PdHandBatchItem)}"
+        )
+    _LOADED_LIBS[resolved] = lib
+    return lib
+
+
+def _consume_json(lib: ctypes.CDLL, ptr: Any) -> Dict[str, Any]:
+    if not ptr:
+        err = lib.pd_last_error()
+        msg = err.decode("utf-8", errors="replace") if err else "native FFI call returned NULL"
+        raise PokerDeskError(msg)
+    try:
+        raw = ctypes.cast(ptr, ctypes.c_char_p).value
+        if raw is None:
+            raise PokerDeskError("native FFI returned empty string")
+        data = json.loads(raw.decode("utf-8"))
+    finally:
+        lib.pd_free_string(ptr)
+    if isinstance(data, dict) and data.get("ok") is False:
+        raise PokerDeskError(str(data.get("error") or "unknown native error"))
+    return data
+
+
+def _file_sha256_short(script_path: Optional[str | Path]) -> Tuple[str, str]:
+    if not script_path:
+        return "", ""
+    p = Path(script_path)
+    path_str = str(p)
+    try:
+        h = hashlib.sha256(p.read_bytes()).hexdigest()[:16]
+    except OSError:
+        h = hashlib.sha256(path_str.encode("utf-8")).hexdigest()[:16]
+    return path_str, h
+
+
+class PokerDesk:
+    """High-performance Python interface to a local `.pddb` PokerDesk database."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        read_only: bool = False,
+        dll_path: Optional[str | Path] = None,
+    ) -> None:
+        self._lib = load_library(dll_path)
+        self.db_path = Path(db_path)
+        self.read_only = read_only
+        handle = self._lib.pd_open_db(
+            str(self.db_path).encode("utf-8"),
+            1 if read_only else 0,
+        )
+        if not handle:
+            err = self._lib.pd_last_error()
+            msg = err.decode("utf-8", errors="replace") if err else "pd_open_db returned NULL"
+            raise PokerDeskError(msg)
+        self._handle = handle
+
+    def close(self) -> None:
+        if getattr(self, "_handle", None):
+            self._lib.pd_close_db(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> "PokerDesk":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        self.close()
+
+    def _require_open(self) -> Any:
+        if not self._handle:
+            raise PokerDeskError("PokerDesk database handle is closed")
+        return self._handle
+
+    @property
+    def abi_version(self) -> int:
+        return int(self._lib.pd_abi_version())
+
+    def summary(self) -> Dict[str, Any]:
+        h = self._require_open()
+        return _consume_json(self._lib, self._lib.pd_db_summary_json(h))
+
+    def list_players(
+        self,
+        *,
+        room_id: int = -1,
+        query: Optional[str] = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        h = self._require_open()
+        q_bytes = query.encode("utf-8") if query else None
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_list_players_json(h, room_id, q_bytes, limit, offset),
+        )
+        return list(res.get("players", []))
+
+    def import_path(
+        self,
+        path: str | Path,
+        *,
+        compute_allin_ev: bool = True,
+        threads: int = 4,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_import_path_json(
+                h,
+                str(path).encode("utf-8"),
+                1 if compute_allin_ev else 0,
+                threads,
+            ),
+        )
+        return dict(res["report"])
+
+    def rollback_upload(self, upload_id: int) -> bool:
+        h = self._require_open()
+        rc = int(self._lib.pd_rollback_upload(h, upload_id))
+        if rc < 0:
+            err = self._lib.pd_last_error()
+            raise PokerDeskError(err.decode("utf-8") if err else "rollback failed")
+        return rc == 1
+
+    def compact(self) -> Dict[str, Any]:
+        h = self._require_open()
+        res = _consume_json(self._lib, self._lib.pd_compact_db_json(h))
+        return dict(res["report"])
+
+    def scan_player_hands_raw(
+        self,
+        player_id: int,
+        on_batch: Callable[[Any, int], Optional[bool]],
+        *,
+        batch_size: int = 1024,
+    ) -> int:
+        """Zero-copy batched scan directly over `mmap` segment buffers.
+
+        `player_id = 0` scans ALL live player-hands across the entire database.
+        `on_batch(items_ptr, count)` receives a ctypes pointer to `PdPlayerHandBatchItem[count]`.
+        Return truthy (`True` / non-zero) from `on_batch` to stop early.
+        """
+        h = self._require_open()
+        exc_box: List[BaseException] = []
+
+        @BATCH_CB_TYPE
+        def _trampoline(items_ptr: Any, count: int, _ud: Any) -> int:
+            try:
+                stop = on_batch(items_ptr, count)
+                return 1 if stop else 0
+            except BaseException as exc:  # pragma: no cover
+                exc_box.append(exc)
+                return 1
+
+        visited = int(
+            self._lib.pd_iter_player_hands(h, int(player_id), int(batch_size), _trampoline, None)
+        )
+        if exc_box:
+            raise exc_box[0]
+        if visited < 0:
+            err = self._lib.pd_last_error()
+            raise PokerDeskError(err.decode("utf-8") if err else "pd_iter_player_hands failed")
+        return visited
+
+    def scan_hands_raw(
+        self,
+        on_batch: Callable[[Any, int], Optional[bool]],
+        *,
+        game_type: int = -1,
+        min_players: int = 0,
+        batch_size: int = 256,
+    ) -> int:
+        """Zero-copy bounded-RAM whole-hand scan (`hand` + all seated `players` + `events`).
+
+        Ideal for multi-player researches (e.g., Hero cluster vs Opponent cluster, board textures,
+        3-bet pots) without ever leaking RAM on 10M–500M+ hand databases.
+        - `game_type`: `-1` = all, `0` = NLH, `1` = PLO4, `2` = PLO5, `3` = PLO6, `4` = ShortDeck.
+        - `min_players`: `0` = all hands, `3` = strictly 3-max+ (excludes HU).
+        - `on_batch(items_ptr, count)` receives `PdHandBatchItem[count]`. Return truthy to stop early.
+        """
+        h = self._require_open()
+        if not hasattr(self._lib, "pd_iter_hands"):
+            raise PokerDeskError("Loaded pokerdesk.dll does not export pd_iter_hands (rebuild pd-ffi)")
+        exc_box: List[BaseException] = []
+
+        @HAND_BATCH_CB_TYPE
+        def _trampoline(items_ptr: Any, count: int, _ud: Any) -> int:
+            try:
+                stop = on_batch(items_ptr, count)
+                return 1 if stop else 0
+            except BaseException as exc:  # pragma: no cover
+                exc_box.append(exc)
+                return 1
+
+        visited = int(
+            self._lib.pd_iter_hands(
+                h,
+                int(game_type),
+                int(min_players),
+                int(batch_size),
+                _trampoline,
+                None,
+            )
+        )
+        if exc_box:
+            raise exc_box[0]
+        if visited < 0:
+            err = self._lib.pd_last_error()
+            raise PokerDeskError(err.decode("utf-8") if err else "pd_iter_hands failed")
+        return visited
+
+    def iter_player_hands(
+        self,
+        player_id: int = 0,
+        *,
+        batch_size: int = 1024,
+    ) -> Iterator[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]]:
+        """Ergonomic Python generator yielding `(HandRec, PlayerHandRec, [EventV2Rec])` tuples.
+
+        For maximum throughput over millions of hands, prefer [`scan_player_hands_raw`].
+        """
+        buffered: List[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]] = []
+
+        def _collect(items_ptr: Any, count: int) -> bool:
+            for i in range(count):
+                it = items_ptr[i]
+                hand_copy = HandRec.from_buffer_copy(it.hand.contents)
+                player_copy = PlayerHandRec.from_buffer_copy(it.player)
+                ev_n = int(it.event_count)
+                evs = [EventV2Rec.from_buffer_copy(it.events[j]) for j in range(ev_n)]
+                buffered.append((hand_copy, player_copy, evs))
+            return False
+
+        self.scan_player_hands_raw(player_id, _collect, batch_size=batch_size)
+        yield from buffered
+
+    def eval_stats(
+        self,
+        stat_ids: Optional[Sequence[str]] = None,
+        *,
+        player_id: Optional[int] = None,
+        player_name: Optional[str] = None,
+        room: Optional[str] = None,
+        alias_name: Optional[str] = None,
+        cohort_name: Optional[str] = None,
+        pack: Optional[str] = None,
+        query: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        h = self._require_open()
+        req: Dict[str, Any] = {}
+        if player_id is not None:
+            req["player_id"] = int(player_id)
+        if player_name is not None:
+            req["player_name"] = player_name
+        if room is not None:
+            req["room"] = room
+        if alias_name is not None:
+            req["alias_name"] = alias_name
+        if cohort_name is not None:
+            req["cohort_name"] = cohort_name
+        if stat_ids is not None:
+            req["stat_ids"] = list(stat_ids)
+        if pack is not None:
+            req["pack"] = pack
+        if query is not None:
+            req["query"] = query
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_eval_stats_json(h, json.dumps(req).encode("utf-8")),
+        )
+        return dict(res["stats"])
+
+    def inspect_cell(
+        self,
+        stat_id: str,
+        *,
+        player_id: Optional[int] = None,
+        player_name: Optional[str] = None,
+        room: Optional[str] = None,
+        alias_name: Optional[str] = None,
+        cohort_name: Optional[str] = None,
+        query: Optional[Dict[str, Any]] = None,
+        include_hands: bool = False,
+        hand_set: str = "Action",
+        minus_stat_id: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        req: Dict[str, Any] = {
+            "stat_id": stat_id,
+            "include_hands": include_hands,
+            "hand_set": hand_set,
+            "limit": limit,
+            "offset": offset,
+        }
+        if player_id is not None:
+            req["player_id"] = int(player_id)
+        if player_name is not None:
+            req["player_name"] = player_name
+        if room is not None:
+            req["room"] = room
+        if alias_name is not None:
+            req["alias_name"] = alias_name
+        if cohort_name is not None:
+            req["cohort_name"] = cohort_name
+        if query is not None:
+            req["query"] = query
+        if minus_stat_id is not None:
+            req["minus_stat_id"] = minus_stat_id
+        return _consume_json(
+            self._lib,
+            self._lib.pd_inspect_cell_json(h, json.dumps(req).encode("utf-8")),
+        )
+
+    def get_hand(self, hand_uid: int) -> Dict[str, Any]:
+        h = self._require_open()
+        res = _consume_json(self._lib, self._lib.pd_get_hand_json(h, int(hand_uid)))
+        return dict(res["hand"])
+
+    def save_research_run(
+        self,
+        title: str,
+        kind: str,
+        payload: Dict[str, Any],
+        *,
+        params: Optional[Dict[str, Any]] = None,
+        script_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """Persist a custom research run directly into `meta.sqlite::research_runs`.
+
+        Saved runs appear immediately in the PokerDesk UI Research & Scripts Hub with
+        clickable `hand_uids` into the Hand Viewer and Replayer.
+        """
+        h = self._require_open()
+        sp, sh = _file_sha256_short(script_path)
+        params_str = json.dumps(params or {}, ensure_ascii=False)
+        payload_str = json.dumps(payload, ensure_ascii=False)
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_save_research_run_json(
+                h,
+                title.encode("utf-8"),
+                kind.encode("utf-8"),
+                sp.encode("utf-8"),
+                sh.encode("utf-8"),
+                params_str.encode("utf-8"),
+                payload_str.encode("utf-8"),
+            ),
+        )
+        return dict(res["run"])
+
+    def list_research_runs(
+        self,
+        *,
+        kind: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> List[Dict[str, Any]]:
+        h = self._require_open()
+        k_bytes = kind.encode("utf-8") if kind else None
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_list_research_runs_json(h, k_bytes, limit, offset),
+        )
+        return list(res.get("runs", []))
+
+    @classmethod
+    def scan_h2n_config(
+        cls,
+        config_dir: str | Path,
+        *,
+        dll_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        lib = load_library(dll_path)
+        return _consume_json(lib, lib.pd_scan_h2n_config_json(str(config_dir).encode("utf-8")))
+
+    def import_h2n_popup(self, config_dir: str | Path, popup_name_or_all: str) -> Dict[str, Any]:
+        h = self._require_open()
+        return _consume_json(
+            self._lib,
+            self._lib.pd_import_h2n_popup_json(
+                h,
+                str(config_dir).encode("utf-8"),
+                popup_name_or_all.encode("utf-8"),
+            ),
+        )
+
+    def run_antifraud(
+        self,
+        profile: str = "pd-core-screen",
+        *,
+        min_hands: Optional[int] = None,
+        options: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        opts = dict(options or {})
+        if min_hands is not None:
+            opts["min_hands"] = int(min_hands)
+        req = {"profile": profile, "options": opts}
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_run_antifraud_json(h, json.dumps(req).encode("utf-8")),
+        )
+        return dict(res["report"])
+
+    def player_portrait(
+        self,
+        player_id: int,
+        *,
+        query: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        q_bytes = json.dumps(query).encode("utf-8") if query else None
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_player_portrait_json(h, int(player_id), q_bytes),
+        )
+        return dict(res["portrait"])
+
+    def compare_players(
+        self,
+        player_a_id: int,
+        player_b_id: int,
+        *,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        c_bytes = json.dumps(config).encode("utf-8") if config else None
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_compare_players_json(h, int(player_a_id), int(player_b_id), c_bytes),
+        )
+        return dict(res["similarity"])
+
+    def eval_dynamic_cohort(
+        self,
+        name: str,
+        *,
+        rule_expr: Optional[str] = None,
+        rule: Optional[Dict[str, Any]] = None,
+        save: bool = False,
+        query: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        req: Dict[str, Any] = {"name": name, "save": bool(save)}
+        if rule_expr is not None:
+            req["rule_expr"] = rule_expr
+        if rule is not None:
+            req["rule"] = rule
+        if query is not None:
+            req["query"] = query
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_eval_dynamic_cohort_json(h, json.dumps(req).encode("utf-8")),
+        )
+        return dict(res["cohort"])
+
+    def detect_behavioral(
+        self,
+        detector: str,
+        *,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        c_bytes = json.dumps(config).encode("utf-8") if config else None
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_detect_behavioral_json(h, detector.encode("utf-8"), c_bytes),
+        )
+        return dict(res["report"])
+
+
+__all__ = [
+    "ACTION_ALLIN",
+    "ACTION_BET",
+    "ACTION_CALL",
+    "ACTION_CHECK",
+    "ACTION_FOLD",
+    "ACTION_RAISE",
+    "EventV2Rec",
+    "HandRec",
+    "PdHandBatchItem",
+    "PdPlayerHandBatchItem",
+    "PlayerHandRec",
+    "PokerDesk",
+    "PokerDeskError",
+    "STREET_FLOP",
+    "STREET_PREFLOP",
+    "STREET_RIVER",
+    "STREET_TURN",
+    "UNIT_SCALE",
+    "find_pokerdesk_dll",
+    "honest_summary",
+]

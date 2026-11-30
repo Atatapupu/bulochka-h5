@@ -1,0 +1,289 @@
+/* ============================================================================
+ * Hand2Note 5 Design System — Multi-Theme Tokens (Dark / Light / Neon)
+ * Default (:root): Warm graphite surfaces, honey gold accent, 5 unified action
+ * colors, 4-color flat Archivo 800 cards, global tabular-nums.
+ * ============================================================================ */
+
+:root {
+  color-scheme: dark;
+
+  /* Core warm graphite palette */
+  --bg: #111315;
+  --bg-deep: #0b0d0f;
+  --panel: #1a1d20;
+  --panel-2: #202427;
+  --panel-3: #272c30;
+  --surface-sub: #14171a;
+  --surface-popover: #181c20;
+  --surface-canvas: #121518;
+  --surface-sheet: #171a1d;
+  --surface-code: #0d1012;
+  --text-code: #d6d4ce;
+  --text-strong: #ffffff;
+  --surface-cell: #1b1f23;
+  --surface-cell-text: #16191d;
+  --surface-cell-head: #20252a;
+  --surface-cell-stat: #1d2126;
+  --surface-cell-hover: #293038;
+  --surface-cell-active: #303842;
+  --surface-track: rgba(255, 255, 255, 0.05);
+  --hover-subtle: rgba(255, 255, 255, 0.035);
+  --hairline: rgba(255, 255, 255, 0.06);
+  --backdrop: rgba(6, 8, 10, 0.78);
+
+  --line: #2a2e31;
+  --line-2: #35383a;
+  --line-3: #454a4e;
+
+  /* Warm cream text hierarchy */
+  --text: #efebe4;
+  --dim: #aaa8a3;
+  --faint: #77756f;
+
+  /* Primary accents */
+  --accent: #e8b873;
+  --accent-ink: #251b0e;
+  --accent-bg: rgba(232, 184, 115, 0.13);
+  --accent-bg-hover: rgba(232, 184, 115, 0.22);
+  --accent-soft: rgba(232, 184, 115, 0.08);
+  --accent-border: rgba(232, 184, 115, 0.42);
+  --hero: #3ddc84;
+  --hero-bg: rgba(61, 220, 132, 0.12);
+  --hero-border: rgba(61, 220, 132, 0.4);
+
+  /* Semantic soft surfaces */
+  --danger-bg: rgba(242, 119, 122, 0.14);
+  --danger-border: rgba(242, 119, 122, 0.4);
+  --warn-bg: rgba(230, 162, 60, 0.16);
+  --warn-border: rgba(230, 162, 60, 0.45);
+  --info-bg: rgba(127, 176, 224, 0.14);
+  --info-border: rgba(127, 176, 224, 0.35);
+  --progress-grad: linear-gradient(90deg, #d79c49 0%, #f0c98a 100%);
+
+  /* 5 Unified Poker Action Colors (everywhere: popups, charts, 13x13, plain, table) */
+  --a-fold: #9aa3ad;
+  --a-check: #7fb0e0;
+  --a-call: #2fae7a;
+  --a-raise: #e6a23c;
+  --a-allin: #f2777a;
+
+  /* 4-Color Flat Bold Cards (Archivo 800) */
+  --s-s: #3c4148;
+  --s-s-card: #4d535b;
+  --s-h: #d32f2f;
+  --s-d: #1f6fd1;
+  --s-c: #2e9b45;
+
+  /* Table Felt Variants (Standard emerald, PKO burgundy, Mystery violet) */
+  --felt-1: #237259;
+  --felt-2: #134535;
+  --felt-glow: rgba(35, 114, 89, 0.24);
+  --felt-pko-1: #94273a;
+  --felt-pko-2: #420d19;
+  --felt-pko-glow: rgba(148, 39, 58, 0.26);
+  --felt-mystery-1: #55409c;
+  --felt-mystery-2: #221748;
+  --felt-mystery-glow: rgba(85, 64, 156, 0.28);
+  --rail: #0d1012;
+  --rail-highlight: #2a3134;
+  --rail-line: #33403c;
+  --stage-bg-in: #15191d;
+  --stage-bg-out: #0b0d0f;
+
+  /* Status & semantic tones */
+  --good: #3ddc84;
+  --warn: #e6a23c;
+  --bad: #f2777a;
+  --info: #7fb0e0;
+
+  /* Typography */
+  --font-ui: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-card: "Archivo", "Segoe UI", Arial, sans-serif;
+  --font-mono: ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+
+  /* Radii & layout rhythm (tight native desktop proportions) */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 10px;
+  --nav-h: 46px;
+
+  /* Shadows */
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0 24px 60px rgba(0, 0, 0, 0.62);
+}
+
+/* ============================================================================
+ * Light Theme (Warm Studio Daylight — crisp paper surfaces, deep ink, amber)
+ * ============================================================================ */
+
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #efede8;
+  --bg-deep: #e4e1da;
+  --panel: #ffffff;
+  --panel-2: #f5f3ee;
+  --panel-3: #e9e6de;
+  --surface-sub: #f3f1ec;
+  --surface-popover: #ffffff;
+  --surface-canvas: #e8e5de;
+  --surface-sheet: #ffffff;
+  --surface-code: #f4f2ec;
+  --text-code: #23272e;
+  --text-strong: #111317;
+  --surface-cell: #ffffff;
+  --surface-cell-text: #f5f3ee;
+  --surface-cell-head: #eae6dd;
+  --surface-cell-stat: #faf9f6;
+  --surface-cell-hover: #efe9dc;
+  --surface-cell-active: #e6decd;
+  --surface-track: rgba(23, 25, 28, 0.085);
+  --hover-subtle: rgba(23, 25, 28, 0.045);
+  --hairline: rgba(23, 25, 28, 0.09);
+  --backdrop: rgba(17, 20, 26, 0.44);
+
+  --line: #dfdbd2;
+  --line-2: #cdc8bc;
+  --line-3: #b3ada0;
+
+  --text: #17191c;
+  --dim: #4f555e;
+  --faint: #737983;
+
+  --accent: #b86f12;
+  --accent-ink: #ffffff;
+  --accent-bg: rgba(184, 111, 18, 0.11);
+  --accent-bg-hover: rgba(184, 111, 18, 0.19);
+  --accent-soft: rgba(184, 111, 18, 0.07);
+  --accent-border: rgba(184, 111, 18, 0.38);
+  --hero: #15803d;
+  --hero-bg: rgba(21, 128, 61, 0.1);
+  --hero-border: rgba(21, 128, 61, 0.36);
+
+  --danger-bg: rgba(207, 52, 62, 0.1);
+  --danger-border: rgba(207, 52, 62, 0.36);
+  --warn-bg: rgba(196, 114, 6, 0.12);
+  --warn-border: rgba(196, 114, 6, 0.38);
+  --info-bg: rgba(34, 96, 168, 0.1);
+  --info-border: rgba(34, 96, 168, 0.34);
+  --progress-grad: linear-gradient(90deg, #b86f12 0%, #d98e2b 100%);
+
+  --a-fold: #666e78;
+  --a-check: #2260a8;
+  --a-call: #158052;
+  --a-raise: #c47206;
+  --a-allin: #cf343e;
+
+  --s-s: #2e333b;
+  --s-s-card: #3b424c;
+  --s-h: #d32f2f;
+  --s-d: #1a64c2;
+  --s-c: #23873a;
+
+  --felt-glow: rgba(35, 114, 89, 0.14);
+  --felt-pko-glow: rgba(148, 39, 58, 0.14);
+  --felt-mystery-glow: rgba(85, 64, 156, 0.16);
+  --stage-bg-in: #e4e7ec;
+  --stage-bg-out: #cfd5de;
+
+  --good: #15803d;
+  --warn: #c47206;
+  --bad: #cf343e;
+  --info: #2260a8;
+
+  --shadow-sm: 0 2px 8px rgba(20, 22, 28, 0.08);
+  --shadow-md: 0 10px 26px rgba(20, 22, 28, 0.14);
+  --shadow-lg: 0 20px 48px rgba(20, 22, 28, 0.22);
+}
+
+/* ============================================================================
+ * Neon Theme (Signature Cyber-Obsidian — electric cyan, ultraviolet, mint)
+ * ============================================================================ */
+
+:root[data-theme="neon"] {
+  color-scheme: dark;
+
+  --bg: #070a14;
+  --bg-deep: #04060d;
+  --panel: #0d1224;
+  --panel-2: #131a32;
+  --panel-3: #1b2546;
+  --surface-sub: #0a0f1f;
+  --surface-popover: #10172e;
+  --surface-canvas: #060913;
+  --surface-sheet: #0c1123;
+  --surface-code: #050811;
+  --text-code: #c7d6f5;
+  --text-strong: #f6f9ff;
+  --surface-cell: #10172e;
+  --surface-cell-text: #0c1122;
+  --surface-cell-head: #162040;
+  --surface-cell-stat: #121a34;
+  --surface-cell-hover: #1d294f;
+  --surface-cell-active: #233362;
+  --surface-track: rgba(0, 229, 255, 0.09);
+  --hover-subtle: rgba(0, 229, 255, 0.06);
+  --hairline: rgba(120, 165, 255, 0.12);
+  --backdrop: rgba(3, 5, 14, 0.82);
+
+  --line: #1e2849;
+  --line-2: #2b3966;
+  --line-3: #405490;
+
+  --text: #edf3ff;
+  --dim: #97a7cf;
+  --faint: #63739c;
+
+  --accent: #00e5ff;
+  --accent-ink: #031520;
+  --accent-bg: rgba(0, 229, 255, 0.13);
+  --accent-bg-hover: rgba(0, 229, 255, 0.22);
+  --accent-soft: rgba(0, 229, 255, 0.08);
+  --accent-border: rgba(0, 229, 255, 0.48);
+  --hero: #00f5a0;
+  --hero-bg: rgba(0, 245, 160, 0.13);
+  --hero-border: rgba(0, 245, 160, 0.44);
+
+  --danger-bg: rgba(255, 61, 129, 0.15);
+  --danger-border: rgba(255, 61, 129, 0.46);
+  --warn-bg: rgba(255, 183, 43, 0.15);
+  --warn-border: rgba(255, 183, 43, 0.45);
+  --info-bg: rgba(56, 189, 248, 0.15);
+  --info-border: rgba(56, 189, 248, 0.42);
+  --progress-grad: linear-gradient(90deg, #a855f7 0%, #00e5ff 100%);
+
+  --a-fold: #8292ba;
+  --a-check: #38bdf8;
+  --a-call: #00e699;
+  --a-raise: #ffb72b;
+  --a-allin: #ff3d81;
+
+  --s-s: #343d52;
+  --s-s-card: #434e69;
+  --s-h: #e63956;
+  --s-d: #1f80ff;
+  --s-c: #18b86a;
+
+  --felt-1: #0f6d69;
+  --felt-2: #06323a;
+  --felt-glow: rgba(0, 229, 255, 0.22);
+  --felt-pko-1: #9b1c53;
+  --felt-pko-2: #3b0824;
+  --felt-pko-glow: rgba(255, 61, 129, 0.26);
+  --felt-mystery-1: #6236c4;
+  --felt-mystery-2: #1f0e54;
+  --felt-mystery-glow: rgba(168, 85, 247, 0.3);
+  --stage-bg-in: #0e162c;
+  --stage-bg-out: #04060d;
+
+  --good: #00f5a0;
+  --warn: #ffb72b;
+  --bad: #ff3d81;
+  --info: #38bdf8;
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.45);
+  --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.58), 0 0 18px rgba(0, 229, 255, 0.06);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 28px rgba(0, 229, 255, 0.1);
+}

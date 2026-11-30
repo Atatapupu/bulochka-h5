@@ -1,0 +1,1029 @@
+/* ============================================================================
+ * PokerDesk Typed HTTP API Client (matched 100% to docs/API-CONTRACT.md)
+ * ============================================================================ */
+
+import type {
+  AliasDto,
+  AliasImportH2nResponse,
+  AliasMemberDto,
+  AntiFraudPortraitResponse,
+  AntiFraudProfileSummary,
+  AntiFraudRunResponse,
+  AntiFraudSimilarityResponse,
+  AutoImportFolderConfig,
+  AutoImportScanNowResponse,
+  AutoImportStatusResponse,
+  BackfillTournamentsResponse,
+  BulochkaBadgeRecord,
+  BulochkaEvaluateHandResponse,
+  BulochkaCabinetState,
+  BulochkaHandAskRecord,
+  BulochkaHandStateResponse,
+  BulochkaStatusDto,
+  BulochkaStudySetRecord,
+  BulochkaUploadRecord,
+  SyncCabinetResponse,
+  CohortDto,
+  CohortRule,
+  CompactJobStartResponse,
+  CompactJobStatus,
+  CompactReport,
+  CustomStatDto,
+  DatabaseInfo,
+  DatabasesResponse,
+  DetectedRoomFolderDto,
+  ExportConfigResponse,
+  FilterSpec,
+  GlobalSettingsDto,
+  H2nImportResponse,
+  H2nScanResponse,
+  HandDetailResponse,
+  HandPreviewItemDto,
+  HealthResponse,
+  ImportConfigResponse,
+  ImportJobStartResponse,
+  ImportJobStatus,
+  ImportReceipt,
+  ListStudySetsResponse,
+  ListVychitkaMistakesResponse,
+  PlayerGraphResponse,
+  PlayerMarkDto,
+  PlayerMarkKind,
+  PlayersResponse,
+  PopupDetailDto,
+  PopupEvaluateResponse,
+  PopupStatsSearchResponse,
+  PopupSummaryDto,
+  PortableResearchReport,
+  PotBucketDrill,
+  PotHandsPageResult,
+  PotHandsSort,
+  PotsReportRequest,
+  PotsReportResponse,
+  QuarantineResponse,
+  ResearchCompareRequest,
+  ResearchCompareResponse,
+  ResearchFolderScope,
+  ResearchFoldersResponse,
+  ResearchPresetDto,
+  ResearchRunDetail,
+  ResearchRunSummary,
+  ScriptRunResponse,
+  SizingBucketsConfig,
+  StartBrowserAuthResponse,
+  StartStudySetRequest,
+  StartStudySetResponse,
+  StartVychitkaResponse,
+  StatCatalogResponse,
+  StatsInspectRequest,
+  StatsInspectResponse,
+  StatsPreviewRequest,
+  StatsPreviewResponse,
+  StudySetDetailResponse,
+  StudySetPreviewRequest,
+  StudySetPreviewResponse,
+  SubjectSpec,
+  UpdateStatusDto,
+  UploadRecord,
+  UpsertResearchPresetRequest,
+  VychitkaPreviewResponse,
+  VychitkaSelectionRequest,
+} from './types';
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit & { signal?: AbortSignal }
+): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!res.ok) {
+    let code = 'HTTP_ERROR';
+    let message = `Ошибка сервера (${res.status})`;
+    try {
+      const payload = (await res.json()) as {
+        error?: { code?: string; message?: string };
+      };
+      if (payload?.error?.code) code = payload.error.code;
+      if (payload?.error?.message) message = payload.error.message;
+    } catch {
+      const text = await res.text().catch(() => '');
+      if (text) message = text.slice(0, 240);
+    }
+    throw new ApiError(res.status, code, message);
+  }
+
+  return (await res.json()) as T;
+}
+
+function buildQuery(params: Record<string, string | number | boolean | null | undefined>): string {
+  const sp = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') {
+      sp.set(k, String(v));
+    }
+  }
+  const str = sp.toString();
+  return str ? `?${str}` : '';
+}
+
+export const api = {
+  /* 1. Health & Databases */
+  health: () => requestJson<HealthResponse>('/api/health'),
+
+  listDatabases: () => requestJson<DatabasesResponse>('/api/databases'),
+
+  openOrCreateDatabase: (path: string, createIfMissing = true, activate = true) =>
+    requestJson<DatabaseInfo>('/api/databases', {
+      method: 'POST',
+      body: JSON.stringify({ path, create_if_missing: createIfMissing, activate }),
+    }),
+
+  activateDatabase: (path: string) =>
+    requestJson<DatabaseInfo>('/api/databases/active', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  deleteDatabase: (path: string) =>
+    requestJson<{ ok: boolean; deleted: string; freed_bytes: number }>('/api/databases/delete', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    }),
+
+  backfillTournaments: () =>
+    requestJson<BackfillTournamentsResponse>('/api/databases/backfill-tournaments', {
+      method: 'POST',
+    }),
+
+  getSettings: () => requestJson<GlobalSettingsDto>('/api/settings'),
+
+  saveSettings: (payload: {
+    h2n_config_dir?: string | null;
+    antifraud_profiles_dir?: string | null;
+    sizing_buckets?: SizingBucketsConfig | null;
+    ui_language?: 'ru' | 'en';
+    ui_theme?: 'dark' | 'light' | 'neon';
+    last_subject_by_db?: Record<string, unknown>;
+    set_last_subject?: { db_path: string; subject: unknown };
+    patch_ui_prefs?: Record<string, unknown>;
+    import_rename_hero_enabled?: boolean;
+    import_rename_hero_nick?: string;
+    hero_nick_presets?: string[];
+  }) =>
+    requestJson<GlobalSettingsDto>('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /* Native OS Explorer Dialogs */
+  pickFolder: (opts?: { title?: string; initial_dir?: string }) =>
+    requestJson<{ cancelled: boolean; path: string | null }>('/api/dialogs/pick-folder', {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }),
+
+  pickFiles: (opts?: {
+    title?: string;
+    initial_dir?: string;
+    multiple?: boolean;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }) =>
+    requestJson<{ cancelled: boolean; paths: string[] }>('/api/dialogs/pick-files', {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }),
+
+  saveFile: (opts?: {
+    title?: string;
+    initial_dir?: string;
+    default_name?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }) =>
+    requestJson<{ cancelled: boolean; path: string | null }>('/api/dialogs/save-file', {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }),
+
+  /* Portable Config Export / Import (`.pdpack.json`) */
+  exportConfigPack: (payload: {
+    popup_ids?: number[] | null;
+    include_all_popups?: boolean;
+    include_custom_stats?: boolean;
+    auto_include_popup_custom_stats?: boolean;
+    include_sizing_buckets?: boolean;
+    include_research_presets?: boolean;
+    preset_ids?: number[] | null;
+    include_aliases?: boolean;
+    alias_ids?: number[] | null;
+    pack_name?: string | null;
+    output_path?: string | null;
+  }) =>
+    requestJson<ExportConfigResponse>('/api/config/export', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  importConfigPack: (payload: {
+    file_path?: string | null;
+    pack?: Record<string, unknown> | null;
+    import_popups?: boolean;
+    import_custom_stats?: boolean;
+    import_sizing_buckets?: boolean;
+    import_research_presets?: boolean;
+    import_aliases?: boolean;
+  }) =>
+    requestJson<ImportConfigResponse>('/api/config/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  createStarterPopup: () =>
+    requestJson<PopupSummaryDto>('/api/popups/starter', {
+      method: 'POST',
+    }),
+
+  /* 2. Import, Uploads, Rollback, Compaction & Quarantine */
+  importHands: (path: string, storeRawText = true, paths?: string[], renameHeroTo?: string | null) =>
+    requestJson<ImportReceipt>('/api/import', {
+      method: 'POST',
+      body: JSON.stringify({
+        path,
+        paths: paths ?? [],
+        store_raw_text: storeRawText,
+        rename_hero_to: renameHeroTo || undefined,
+      }),
+    }),
+
+  startImportJob: (path: string, storeRawText = true, paths?: string[], renameHeroTo?: string | null) =>
+    requestJson<ImportJobStartResponse>('/api/import/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        path,
+        paths: paths ?? [],
+        store_raw_text: storeRawText,
+        rename_hero_to: renameHeroTo || undefined,
+      }),
+    }),
+
+  listImportJobs: () => requestJson<{ jobs: ImportJobStatus[] }>('/api/import/jobs'),
+
+  getImportJob: (jobId: string, signal?: AbortSignal) =>
+    requestJson<ImportJobStatus>(`/api/import/jobs/${encodeURIComponent(jobId)}`, { signal }),
+
+  cancelImportJob: (jobId: string) =>
+    requestJson<{ job_id: string; cancelling?: boolean; status?: string }>(
+      `/api/import/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' }
+    ),
+
+  /* 2b. Background Auto-Import Watch Folders */
+  getAutoImportStatus: () =>
+    requestJson<AutoImportStatusResponse>('/api/auto-import/status'),
+
+  updateAutoImportConfig: (payload: {
+    enabled?: boolean;
+    poll_interval_secs?: number;
+    folders?: AutoImportFolderConfig[];
+  }) =>
+    requestJson<AutoImportStatusResponse>('/api/auto-import/config', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  upsertWatchFolder: (payload: {
+    id?: string;
+    path: string;
+    label?: string;
+    enabled?: boolean;
+    target_db_path?: string | null;
+    store_raw_text?: boolean;
+    rename_hero_to?: string | null;
+    auto_enable_master?: boolean;
+  }) =>
+    requestJson<AutoImportStatusResponse>('/api/auto-import/folders', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteWatchFolder: (folderId: string) =>
+    requestJson<AutoImportStatusResponse>(`/api/auto-import/folders/${encodeURIComponent(folderId)}`, {
+      method: 'DELETE',
+    }),
+
+  scanAutoImportNow: (forceImmediate = true) =>
+    requestJson<AutoImportScanNowResponse>('/api/auto-import/scan-now', {
+      method: 'POST',
+      body: JSON.stringify({ force_immediate: forceImmediate }),
+    }),
+
+  discoverRoomFolders: () =>
+    requestJson<{ detected: DetectedRoomFolderDto[] }>('/api/auto-import/discover'),
+
+  listUploads: () => requestJson<{ uploads: UploadRecord[] }>('/api/uploads'),
+
+  rollbackUpload: (uploadId: number) =>
+    requestJson<{ upload_id: number; rolled_back: boolean }>(`/api/uploads/${uploadId}/rollback`, {
+      method: 'POST',
+    }),
+
+  compactDatabase: () =>
+    requestJson<CompactReport>('/api/compact', {
+      method: 'POST',
+    }),
+
+  startCompactJob: () =>
+    requestJson<CompactJobStartResponse>('/api/compact/start', {
+      method: 'POST',
+    }),
+
+  listCompactJobs: () => requestJson<{ jobs: CompactJobStatus[] }>('/api/compact/jobs'),
+
+  getCompactJob: (jobId: string, signal?: AbortSignal) =>
+    requestJson<CompactJobStatus>(`/api/compact/jobs/${encodeURIComponent(jobId)}`, { signal }),
+
+  cancelCompactJob: (jobId: string) =>
+    requestJson<{ job_id: string; cancelling?: boolean }>(
+      `/api/compact/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST' }
+    ),
+
+  listQuarantine: (opts?: { upload_id?: number; limit?: number; offset?: number }) =>
+    requestJson<QuarantineResponse>(`/api/quarantine${buildQuery(opts ?? {})}`),
+
+  /* 3. Players, Aliases & Cohorts */
+  listPlayers: (
+    opts?: {
+      q?: string;
+      room?: string;
+      limit?: number;
+      offset?: number;
+      sort?: 'hands' | 'name' | 'net_bb' | 'ev_bb';
+    },
+    signal?: AbortSignal
+  ) => requestJson<PlayersResponse>(`/api/players${buildQuery(opts ?? {})}`, { signal }),
+
+  getPlayerGraph: (
+    payload: { subject: SubjectSpec; filter?: FilterSpec | null; max_points?: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<PlayerGraphResponse>('/api/players/graph', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  listAliases: () => requestJson<{ aliases: AliasDto[] }>('/api/aliases'),
+
+  saveAlias: (payload: { alias_id?: number; name: string; members: AliasMemberDto[] }) =>
+    requestJson<AliasDto>('/api/aliases', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteAlias: (aliasId: number) =>
+    requestJson<{ deleted: boolean; alias_id: number }>(`/api/aliases/${aliasId}`, {
+      method: 'DELETE',
+    }),
+
+  importH2nAliases: (configPath: string, aliasNames: string[] = []) =>
+    requestJson<AliasImportH2nResponse>('/api/aliases/import-h2n', {
+      method: 'POST',
+      body: JSON.stringify({ config_path: configPath, alias_names: aliasNames }),
+    }),
+
+  listCohorts: () => requestJson<{ cohorts: CohortDto[] }>('/api/cohorts'),
+
+  createCohort: (payload: {
+    name: string;
+    mode: 'explicit' | 'dynamic';
+    player_ids?: number[];
+    rule?: CohortRule | null;
+  }) =>
+    requestJson<CohortDto>('/api/cohorts', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteCohort: (cohortId: number) =>
+    requestJson<{ deleted: boolean; cohort_id: number }>(`/api/cohorts/${cohortId}`, {
+      method: 'DELETE',
+    }),
+
+  /* 4. H2N3 Config Scanner & Importer */
+  scanH2nConfig: (path?: string) =>
+    requestJson<H2nScanResponse>('/api/h2n/scan', {
+      method: 'POST',
+      body: JSON.stringify({ path: path || null }),
+    }),
+
+  importH2nPopups: (payload: {
+    config_path?: string | null;
+    names?: string[];
+    include_huds?: boolean;
+    popupstudio_project_path?: string | null;
+  }) =>
+    requestJson<H2nImportResponse>('/api/h2n/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /* 5. Popups & Evaluation & XLSX Export */
+  listPopups: () => requestJson<{ popups: PopupSummaryDto[] }>('/api/popups'),
+
+  getPopup: (popupId: number) => requestJson<PopupDetailDto>(`/api/popups/${popupId}`),
+
+  listPopupStats: (
+    popupId: number,
+    opts?: { q?: string; page_id?: string; limit?: number; offset?: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<PopupStatsSearchResponse>(
+      `/api/popups/${popupId}/stats${buildQuery(opts ?? {})}`,
+      { signal }
+    ),
+
+  deletePopup: (popupId: number) =>
+    requestJson<{ deleted: boolean; popup_id: number }>(`/api/popups/${popupId}`, {
+      method: 'DELETE',
+    }),
+
+  evaluatePopup: (
+    popupId: number,
+    payload: { subject: SubjectSpec; filter?: FilterSpec | null; page_ids?: string[] | null },
+    signal?: AbortSignal
+  ) =>
+    requestJson<PopupEvaluateResponse>(`/api/popups/${popupId}/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  exportPopupXlsx: async (
+    popupId: number,
+    popupName: string,
+    payload: { subject: SubjectSpec; filter?: FilterSpec | null }
+  ) => {
+    const res = await fetch(`/api/popups/${popupId}/export-xlsx`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      throw new ApiError(res.status, 'EXPORT_ERROR', `Не удалось экспортировать .xlsx (${res.status})`);
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const safeName = popupName.replace(/[\\/:*?"<>|]+/g, '_');
+    a.download = `${safeName}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+
+  /* 6. Stats Catalog, Custom Stats, Inspector & Preview */
+  getStatsCatalog: () => requestJson<StatCatalogResponse>('/api/stats/catalog'),
+
+  listCustomStats: () => requestJson<{ stats: CustomStatDto[] }>('/api/stats/custom'),
+
+  deleteCustomStat: (statId: string) =>
+    requestJson<{ deleted: boolean; stat_id: string }>(
+      `/api/stats/custom/${encodeURIComponent(statId)}`,
+      { method: 'DELETE' }
+    ),
+
+  inspectStat: (payload: StatsInspectRequest, signal?: AbortSignal) =>
+    requestJson<StatsInspectResponse>('/api/stats/inspect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  previewStat: (payload: StatsPreviewRequest, signal?: AbortSignal) =>
+    requestJson<StatsPreviewResponse>('/api/stats/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  /* 7. Hand Viewer & Detached Floating Hand Windows */
+  getHand: (handUid: number, targetPlayerId?: number | null, signal?: AbortSignal) =>
+    requestJson<HandDetailResponse>(
+      `/api/hands/${handUid}${buildQuery({ target_player_id: targetPlayerId })}`,
+      { signal }
+    ),
+
+  getHandSummaries: (handUids: number[], targetPlayerId?: number | null, signal?: AbortSignal) =>
+    requestJson<{ items: HandPreviewItemDto[] }>('/api/hands/summaries', {
+      method: 'POST',
+      body: JSON.stringify({ hand_uids: handUids, target_player_id: targetPlayerId ?? null }),
+      signal,
+    }),
+
+  openHandWindow: (payload: {
+    hand_uid: number;
+    target_player_id?: number | null;
+    hand_list?: number[];
+    mode?: 'plain' | 'table' | 'both';
+    unit?: 'bb' | 'cash';
+    mask?: boolean;
+    title?: string;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      native: boolean;
+      window_id: number | null;
+      query: string;
+      width: number;
+      height: number;
+    }>('/api/windows/hand', {
+      method: 'POST',
+      body: JSON.stringify({
+        hand_uid: payload.hand_uid,
+        target_player_id: payload.target_player_id ?? null,
+        hand_list: payload.hand_list ?? [],
+        mode: payload.mode ?? 'plain',
+        unit: payload.unit ?? 'bb',
+        mask: Boolean(payload.mask),
+        title: payload.title,
+      }),
+    }),
+
+  pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>
+    requestJson<{ ok: boolean }>(`/api/windows/${windowId}/pin`, {
+      method: 'POST',
+      body: JSON.stringify({ always_on_top: alwaysOnTop }),
+    }),
+
+  resizeDetachedWindow: (
+    windowId: number,
+    width: number,
+    height: number,
+    opts?: { mode?: string; auto_fit?: boolean }
+  ) =>
+    requestJson<{ ok: boolean }>(`/api/windows/${windowId}/resize`, {
+      method: 'POST',
+      body: JSON.stringify({
+        width,
+        height,
+        mode: opts?.mode ?? null,
+        auto_fit: Boolean(opts?.auto_fit),
+      }),
+    }),
+
+  /* 8. Research & Scripts */
+  listResearch: (opts?: { kind?: string; limit?: number; offset?: number }) =>
+    requestJson<{ runs: ResearchRunSummary[]; folders: string[] }>(
+      `/api/research${buildQuery(opts ?? {})}`
+    ),
+
+  compareResearch: (payload: ResearchCompareRequest, signal?: AbortSignal) =>
+    requestJson<ResearchCompareResponse>('/api/research/compare', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  computePotsReport: (payload: PotsReportRequest, signal?: AbortSignal) =>
+    requestJson<PotsReportResponse>('/api/research/pots-report', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  queryPotsReportHands: (
+    payload: PotsReportRequest & {
+      drill?: PotBucketDrill | null;
+      sort?: PotHandsSort;
+      offset?: number;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<PotHandsPageResult>('/api/research/pots-report/hands', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  getResearchRun: (runId: number) => requestJson<ResearchRunDetail>(`/api/research/${runId}`),
+
+  exportResearchRun: (runId: number) =>
+    requestJson<PortableResearchReport>(`/api/research/${runId}/export`),
+
+  importResearchRun: (payload: {
+    report?: PortableResearchReport;
+    json_text?: string;
+    folder?: string;
+    title?: string;
+  }) =>
+    requestJson<ResearchRunDetail>('/api/research/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteResearchRun: (runId: number) =>
+    requestJson<{ deleted: boolean; run_id: number }>(`/api/research/${runId}`, {
+      method: 'DELETE',
+    }),
+
+  moveResearchRunFolder: (runId: number, folder: string) =>
+    requestJson<{ updated: boolean; id: number; folder: string }>(
+      `/api/research/${runId}/folder`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ folder }),
+      }
+    ),
+
+  runResearchScript: (payload: {
+    script_path: string;
+    args?: string[];
+    timeout_secs?: number;
+    folder?: string;
+    save_preset_name?: string | null;
+    save_preset_description?: string | null;
+    save_preset_folder?: string | null;
+  }) =>
+    requestJson<ScriptRunResponse>('/api/research/run-script', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  listResearchPresets: (kind?: 'script' | 'compare_matrix' | 'pots_report') =>
+    requestJson<{ presets: ResearchPresetDto[]; folders: string[] }>(
+      `/api/research/presets${buildQuery({ kind })}`
+    ),
+
+  saveResearchPreset: (payload: UpsertResearchPresetRequest) =>
+    requestJson<ResearchPresetDto>('/api/research/presets', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteResearchPreset: (presetId: number) =>
+    requestJson<{ deleted: boolean; preset_id: number }>(
+      `/api/research/presets/${presetId}`,
+      { method: 'DELETE' }
+    ),
+
+  moveResearchPresetFolder: (presetId: number, folder: string) =>
+    requestJson<{ updated: boolean; id: number; folder: string }>(
+      `/api/research/presets/${presetId}/folder`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ folder }),
+      }
+    ),
+
+  runResearchPreset: (
+    presetId: number,
+    opts?: { args?: string[]; timeout_secs?: number; folder?: string }
+  ) =>
+    requestJson<ScriptRunResponse>(`/api/research/presets/${presetId}/run`, {
+      method: 'POST',
+      body: JSON.stringify(opts ?? {}),
+    }),
+
+  listResearchFolders: (scope: ResearchFolderScope) =>
+    requestJson<ResearchFoldersResponse>(`/api/research/folders${buildQuery({ scope })}`),
+
+  createResearchFolder: (scope: ResearchFolderScope, folder: string) =>
+    requestJson<ResearchFoldersResponse>('/api/research/folders', {
+      method: 'POST',
+      body: JSON.stringify({ scope, folder }),
+    }),
+
+  renameResearchFolder: (scope: ResearchFolderScope, old_folder: string, new_folder: string) =>
+    requestJson<ResearchFoldersResponse>('/api/research/folders', {
+      method: 'PUT',
+      body: JSON.stringify({ scope, old_folder, new_folder }),
+    }),
+
+  deleteResearchFolder: (scope: ResearchFolderScope, folder: string) =>
+    requestJson<ResearchFoldersResponse>('/api/research/folders', {
+      method: 'DELETE',
+      body: JSON.stringify({ scope, folder }),
+    }),
+
+  /* 9. AntiFraud & Marks */
+  listAntifraudProfiles: () =>
+    requestJson<{ profiles: AntiFraudProfileSummary[] }>('/api/antifraud/profiles'),
+
+  runAntifraud: (
+    payload: {
+      profile_id?: string;
+      profile_path?: string | null;
+      min_hands?: number;
+      filter?: FilterSpec | null;
+      custom_profile_json?: Record<string, unknown> | null;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<AntiFraudRunResponse>('/api/antifraud/run', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  getAntifraudPortrait: (playerId: number) =>
+    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`),
+
+  runSimilarity: (
+    payload: {
+      player_ids?: number[];
+      min_hands?: number;
+      top_pairs?: number;
+      include_detectors?: boolean;
+      filter?: FilterSpec | null;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<AntiFraudSimilarityResponse>('/api/antifraud/similarity', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  listMarks: (room?: string) =>
+    requestJson<{ marks: PlayerMarkDto[] }>(`/api/marks${buildQuery({ room })}`),
+
+  saveMark: (payload: { room: string; player_name: string; mark: PlayerMarkKind; note: string }) =>
+    requestJson<PlayerMarkDto | { deleted: boolean }>('/api/marks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  /* 10. Native Bulochka.gg Integration */
+  bulochkaStatus: (refresh = false, signal?: AbortSignal) =>
+    requestJson<BulochkaStatusDto>(
+      `/api/bulochka/status?refresh=${refresh ? 'true' : 'false'}`,
+      { signal }
+    ),
+
+  bulochkaConnect: (payload: { api_key: string; base_url?: string | null }) =>
+    requestJson<BulochkaStatusDto>('/api/bulochka/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulochkaStartBrowserConnect: () =>
+    requestJson<StartBrowserAuthResponse>(
+      '/api/bulochka/connect/start-browser',
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+
+  bulochkaPreferences: (payload: {
+    ask_model?: string;
+    ask_effort?: string;
+    show_promo_without_key?: boolean;
+    base_url?: string;
+  }) =>
+    requestJson<BulochkaStatusDto>('/api/bulochka/preferences', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulochkaDisconnect: () =>
+    requestJson<BulochkaStatusDto>('/api/bulochka/disconnect', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  bulochkaHandState: (
+    handUid: number,
+    targetPlayerId?: number | null,
+    signal?: AbortSignal,
+    aliasId?: number | null
+  ) =>
+    requestJson<BulochkaHandStateResponse>(
+      `/api/bulochka/hands/${handUid}${buildQuery({
+        target_player_id: targetPlayerId,
+        alias_id: aliasId,
+      })}`,
+      { signal }
+    ),
+
+  bulochkaEvaluateHand: (
+    handUid: number,
+    payload?: { target_player_id?: number | null; alias_id?: number | null; force?: boolean }
+  ) =>
+    requestJson<BulochkaEvaluateHandResponse>(`/api/bulochka/hands/${handUid}/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  bulochkaAskHand: (
+    handUid: number,
+    payload: {
+      target_player_id?: number | null;
+      alias_id?: number | null;
+      question?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      lang?: 'ru' | 'en';
+      thread_id?: string | null;
+      focus_dec_index?: number | null;
+    }
+  ) =>
+    requestJson<BulochkaHandAskRecord>(`/api/bulochka/hands/${handUid}/ask`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulochkaGetAsk: (askId: string, signal?: AbortSignal) =>
+    requestJson<BulochkaHandAskRecord>(`/api/bulochka/ask/${encodeURIComponent(askId)}`, {
+      signal,
+    }),
+
+  bulochkaVychitkaPreview: (payload: VychitkaSelectionRequest, signal?: AbortSignal) =>
+    requestJson<VychitkaPreviewResponse>('/api/bulochka/vychitka/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  bulochkaVychitkaStart: (payload: VychitkaSelectionRequest) =>
+    requestJson<StartVychitkaResponse>('/api/bulochka/vychitka/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulochkaVychitkaUploads: (signal?: AbortSignal) =>
+    requestJson<{ uploads: BulochkaUploadRecord[] }>('/api/bulochka/vychitka/uploads', {
+      signal,
+    }),
+
+  bulochkaVychitkaSync: (remoteId: string) =>
+    requestJson<BulochkaUploadRecord>(
+      `/api/bulochka/vychitka/sync/${encodeURIComponent(remoteId)}`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+
+  bulochkaVychitkaCabinet: (signal?: AbortSignal) =>
+    requestJson<{ cabinet: BulochkaCabinetState | null }>('/api/bulochka/vychitka/cabinet', {
+      signal,
+    }),
+
+  bulochkaVychitkaSyncCabinet: (payload?: {
+    force?: boolean;
+    player?: string | null;
+    import_missing_hands?: boolean | null;
+  }) =>
+    requestJson<SyncCabinetResponse>('/api/bulochka/vychitka/sync-cabinet', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  bulochkaVychitkaMistakes: (
+    opts?: {
+      hero_player_id?: number | null;
+      alias_id?: number | null;
+      cohort_id?: number | null;
+      zone?: string;
+      topic?: string;
+      street?: string;
+      only_unreviewed?: boolean;
+      only_starred?: boolean;
+      limit?: number;
+      offset?: number;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<ListVychitkaMistakesResponse>(
+      `/api/bulochka/vychitka/mistakes${buildQuery({
+        hero_player_id: opts?.hero_player_id,
+        alias_id: opts?.alias_id,
+        cohort_id: opts?.cohort_id,
+        zone: opts?.zone,
+        topic: opts?.topic,
+        street: opts?.street,
+        only_unreviewed: opts?.only_unreviewed ? 'true' : undefined,
+        only_starred: opts?.only_starred ? 'true' : undefined,
+        limit: opts?.limit,
+        offset: opts?.offset,
+      })}`,
+      { signal }
+    ),
+
+  bulochkaVychitkaMark: (payload: {
+    hand_uid: number;
+    hero_player_id?: number | null;
+    reviewed?: boolean;
+    starred?: boolean;
+  }) =>
+    requestJson<{ updated: boolean }>('/api/bulochka/vychitka/mark', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulochkaBadges: (
+    handUids: number[],
+    heroPlayerId?: number | null,
+    signal?: AbortSignal,
+    aliasId?: number | null
+  ) =>
+    requestJson<{ badges: Record<string, BulochkaBadgeRecord> }>('/api/bulochka/badges', {
+      method: 'POST',
+      body: JSON.stringify({
+        hand_uids: handUids,
+        hero_player_id: heroPlayerId ?? null,
+        alias_id: aliasId ?? null,
+      }),
+      signal,
+    }),
+
+  bulochkaStudyPreview: (payload: StudySetPreviewRequest, signal?: AbortSignal) =>
+    requestJson<StudySetPreviewResponse>('/api/bulochka/study-sets/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  bulochkaStudyStart: (payload: StartStudySetRequest) =>
+    requestJson<StartStudySetResponse>('/api/bulochka/study-sets/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  bulochkaStudySets: (signal?: AbortSignal) =>
+    requestJson<ListStudySetsResponse>('/api/bulochka/study-sets', { signal }),
+
+  bulochkaStudySetDetail: (
+    setId: string,
+    opts?: { hero_player_id?: number | null; alias_id?: number | null },
+    signal?: AbortSignal
+  ) =>
+    requestJson<StudySetDetailResponse>(
+      `/api/bulochka/study-sets/${encodeURIComponent(setId)}${buildQuery({
+        hero_player_id: opts?.hero_player_id,
+        alias_id: opts?.alias_id,
+      })}`,
+      { signal }
+    ),
+
+  bulochkaStudySetCancel: (setId: string) =>
+    requestJson<{ cancelled: boolean; set: BulochkaStudySetRecord }>(
+      `/api/bulochka/study-sets/${encodeURIComponent(setId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+
+  bulochkaStudySetDelete: (setId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/bulochka/study-sets/${encodeURIComponent(setId)}`,
+      { method: 'DELETE' }
+    ),
+
+  /* Verified Signed Updates (Ed25519 + SHA-256) */
+  getUpdateStatus: () => requestJson<UpdateStatusDto>('/api/updates/status'),
+
+  checkForUpdates: () =>
+    requestJson<UpdateStatusDto>('/api/updates/check', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  downloadUpdate: () =>
+    requestJson<UpdateStatusDto>('/api/updates/download', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  launchUpdateInstaller: () =>
+    requestJson<UpdateStatusDto>('/api/updates/launch-installer', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  openUpdatesFolder: () =>
+    requestJson<{ opened: boolean; path: string }>('/api/updates/open-folder', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    }),
+
+  setUpdatePreferences: (autoCheckUpdates: boolean) =>
+    requestJson<UpdateStatusDto>('/api/updates/preferences', {
+      method: 'POST',
+      body: JSON.stringify({ auto_check_updates: autoCheckUpdates }),
+    }),
+};

@@ -1,0 +1,50 @@
+[workspace]
+
+[package]
+name = "pd-desktop"
+version = "5.0.31"
+edition = "2024"
+description = "Hand2Note 5 — Native Windows Desktop Application (tao + wry WebView2 + in-process pd-server)"
+build = "build.rs"
+
+[[bin]]
+name = "Hand2Note5"
+path = "src/main.rs"
+
+[dependencies]
+pd-server = { path = "../pd-server" }
+pd-storage = { path = "../pd-storage" }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "multipart"] }
+clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.38"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+wry = "0.58"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+strip = "symbols"
+
+[profile.dev]
+opt-level = 1

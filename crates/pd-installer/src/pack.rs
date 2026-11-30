@@ -1,0 +1,515 @@
+//! Clean release payload packer for `Hand2Note 5`.
+//!
+//! Strictly whitelists ONLY clean application binaries, built UI assets, clean Python SDK,
+//! and (for legacy builds) the uninstaller. Audits both filenames AND raw binary/text contents
+//! of every staged file to block databases, secrets, or build-machine home paths.
+
+mod bundle;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+static EMBEDDED_ICO: &[u8] = include_bytes!(env!("H2N5_ICON_PATH"));
+
+const FORBIDDEN_PATH_TOKENS: &[&str] = &[
+    ".pddb",
+    ".sqlite",
+    ".pdpack",
+    "__pycache__",
+    ".pyc",
+    ".pdb",
+    ".env",
+    ".key",
+    ".pem",
+];
+
+const FORBIDDEN_BYTE_MARKERS: &[&[u8]] = &[
+    b".cargo\\registry",
+    b".cargo/registry",
+    b".gemini\\antigravity",
+    b".gemini/antigravity",
+    b"antigravity\\scratch",
+    b"antigravity/scratch",
+    b"-----begin private key-----",
+    b"-----begin openssh private key-----",
+    b"h2n5-signing-secret-",
+];
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn find_windows_user_dir_leak(buf: &[u8]) -> Option<String> {
+    for suffix in [b":\\users\\" as &[u8], b":/users/"] {
+        let pat_len = 1 + suffix.len();
+        if buf.len() < pat_len {
+            continue;
+        }
+        for i in 0..=buf.len() - pat_len {
+            if buf[i].is_ascii_alphabetic() && &buf[i + 1..i + pat_len] == suffix {
+                let end = (i + 48).min(buf.len());
+                return Some(String::from_utf8_lossy(&buf[i..end]).into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn find_unix_home_dir_leak(buf: &[u8]) -> Option<String> {
+    for prefix in [b"/users/" as &[u8], b"/home/"] {
+        if buf.len() <= prefix.len() + 2 {
+            continue;
+        }
+        for i in 0..=buf.len() - prefix.len() - 2 {
+            if &buf[i..i + prefix.len()] != prefix {
+                continue;
+            }
+            // Allow URLs like `https://example.com/users/profile` where `/` follows domain chars.
+            if i > 0 {
+                let prev = buf[i - 1];
+                if !matches!(prev, 0 | b'\n' | b'\r' | b'\t' | b' ' | b'"' | b'\'' | b'=') {
+                    continue;
+                }
+            }
+            let rest = &buf[i + prefix.len()..];
+            let seg_len = rest
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                .count();
+            if seg_len > 0 && i + prefix.len() + seg_len < buf.len() && rest[seg_len] == b'/' {
+                let end = (i + 48).min(buf.len());
+                return Some(String::from_utf8_lossy(&buf[i..end]).into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn scan_lowercased_stream(rel: &str, encoding: &str, buf: &[u8]) -> Result<(), String> {
+    if let Some(snippet) = find_windows_user_dir_leak(buf) {
+        return Err(format!(
+            "AUDIT BLOCKED: host Windows user path ({encoding}) leaked inside '{rel}': {snippet}"
+        ));
+    }
+    if let Some(snippet) = find_unix_home_dir_leak(buf) {
+        return Err(format!(
+            "AUDIT BLOCKED: host Unix home path ({encoding}) leaked inside '{rel}': {snippet}"
+        ));
+    }
+    for marker in FORBIDDEN_BYTE_MARKERS {
+        if contains_subslice(buf, marker) {
+            return Err(format!(
+                "AUDIT BLOCKED: forbidden marker '{}' ({encoding}) found inside '{rel}'",
+                String::from_utf8_lossy(marker)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn scan_bytes_for_leaks(rel: &str, bytes: &[u8]) -> Result<(), String> {
+    let ascii_low: Vec<u8> = bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
+    scan_lowercased_stream(rel, "ascii/utf8", &ascii_low)?;
+
+    // Also scan UTF-16LE strings (both even & odd alignments) inside Windows binaries/scripts.
+    for offset in [0usize, 1usize] {
+        if bytes.len() <= offset + 1 {
+            continue;
+        }
+        let u16_ascii: Vec<u8> = bytes[offset..]
+            .chunks_exact(2)
+            .map(|pair| {
+                if pair[1] == 0 && pair[0] < 0x80 {
+                    pair[0].to_ascii_lowercase()
+                } else {
+                    0
+                }
+            })
+            .collect();
+        scan_lowercased_stream(rel, "utf16le", &u16_ascii)?;
+    }
+
+    Ok(())
+}
+
+fn collect_dir_recursive(
+    root: &Path,
+    rel_prefix: &str,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    let mut entries: Vec<PathBuf> = fs::read_dir(root)?
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 filename"))?;
+        let rel = if rel_prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if path.is_dir() {
+            collect_dir_recursive(&path, &rel, out)?;
+        } else if path.is_file() {
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn audit_whitelist(entries: &[(String, PathBuf)]) -> Result<(), String> {
+    for (rel, src) in entries {
+        let low_rel = rel.to_ascii_lowercase();
+        let low_name = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        for bad in FORBIDDEN_PATH_TOKENS {
+            if low_rel.contains(bad) || low_name.contains(bad) {
+                return Err(format!(
+                    "AUDIT BLOCKED: forbidden token '{bad}' matched entry '{rel}' ({})",
+                    src.display()
+                ));
+            }
+        }
+        let bytes = fs::read(src)
+            .map_err(|e| format!("audit read '{}': {e}", src.display()))?;
+        scan_bytes_for_leaks(rel, &bytes)?;
+    }
+    Ok(())
+}
+
+fn collect_clean_app_files(root: &Path, uninstaller: Option<&Path>) -> Vec<(String, PathBuf)> {
+    let dist = root.join("dist");
+    let mut files: Vec<(String, PathBuf)> = vec![
+        ("Hand2Note 5.exe".to_string(), dist.join("Hand2Note 5.exe")),
+        ("WebView2Loader.dll".to_string(), dist.join("WebView2Loader.dll")),
+        ("pokerdesk.dll".to_string(), dist.join("pokerdesk.dll")),
+    ];
+    if let Some(uninst) = uninstaller {
+        files.push(("Uninstall Hand2Note 5.exe".to_string(), uninst.to_path_buf()));
+    }
+    files.push((
+        "bindings/python/__init__.py".to_string(),
+        root.join("bindings").join("python").join("__init__.py"),
+    ));
+    files.push((
+        "bindings/python/pokerdesk.py".to_string(),
+        root.join("bindings").join("python").join("pokerdesk.py"),
+    ));
+
+    let ui_dist = dist.join("ui").join("dist");
+    if !ui_dist.join("index.html").is_file() {
+        eprintln!("ERROR: built UI missing at {}", ui_dist.display());
+        std::process::exit(1);
+    }
+    collect_dir_recursive(&ui_dist, "ui/dist", &mut files).expect("scan ui/dist");
+
+    for (rel, src) in &files {
+        if !src.is_file() {
+            eprintln!("ERROR: required whitelisted file missing: {rel} -> {}", src.display());
+            std::process::exit(1);
+        }
+    }
+
+    if let Err(err) = audit_whitelist(&files) {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
+
+    println!("Clean payload manifest ({} files):", files.len());
+    for (rel, src) in &files {
+        let len = fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        println!("  - {:48} {:>10} bytes", rel, len);
+    }
+
+    files
+}
+
+fn fnv1a_64_seeded(seed: u64, data: &[u8]) -> u64 {
+    let mut h = seed;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+/// Computes a deterministic RFC-4122-shaped GUID for a staged MSI component.
+fn deterministic_msi_guid(rel: &str) -> String {
+    let key = format!("hand2note5-msi-comp:{rel}");
+    let h1 = fnv1a_64_seeded(0xcbf2_9ce4_8422_2325, key.as_bytes());
+    let h2 = fnv1a_64_seeded(0x9e37_79b9_7f4a_7c15, key.as_bytes());
+    let mut b = [0u8; 16];
+    b[..8].copy_from_slice(&h1.to_be_bytes());
+    b[8..].copy_from_slice(&h2.to_be_bytes());
+    b[6] = (b[6] & 0x0f) | 0x50;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn msi_id(prefix: &str, key: &str) -> String {
+    let hash = fnv1a_64_seeded(0xcbf2_9ce4_8422_2325, key.as_bytes()) as u32;
+    let mut clean: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .take(38)
+        .collect();
+    if clean.is_empty() {
+        clean.push_str("item");
+    }
+    format!("{prefix}_{clean}_{hash:08x}")
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct MsiDirNode {
+    id: String,
+    children: BTreeMap<String, MsiDirNode>,
+}
+
+fn write_dir_tree_xml(out: &mut String, children: &BTreeMap<String, MsiDirNode>, indent: usize) {
+    let pad = " ".repeat(indent);
+    for (name, node) in children {
+        if node.children.is_empty() {
+            let _ = writeln!(
+                out,
+                "{pad}<Directory Id=\"{}\" Name=\"{}\" />",
+                node.id,
+                xml_escape(name)
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{pad}<Directory Id=\"{}\" Name=\"{}\">",
+                node.id,
+                xml_escape(name)
+            );
+            write_dir_tree_xml(out, &node.children, indent + 2);
+            let _ = writeln!(out, "{pad}</Directory>");
+        }
+    }
+}
+
+/// Emits a zero-ICE38/ICE64 declarative WiX v5 fragment for all non-EXE payload files.
+fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
+    let mut dir_tree: BTreeMap<String, MsiDirNode> = BTreeMap::new();
+    let mut all_dirs: BTreeSet<(usize, String, String)> = BTreeSet::new();
+
+    for (rel, _) in files {
+        if rel == "Hand2Note 5.exe" {
+            continue;
+        }
+        if let Some((dir_rel, _)) = rel.rsplit_once('/') {
+            let mut cur_map = &mut dir_tree;
+            let mut acc = String::new();
+            let parts: Vec<&str> = dir_rel.split('/').collect();
+            for (depth, seg) in parts.iter().enumerate() {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                let id = msi_id("Dir", &acc);
+                all_dirs.insert((depth + 1, acc.clone(), id.clone()));
+                let entry = cur_map.entry((*seg).to_string()).or_insert_with(|| MsiDirNode {
+                    id,
+                    children: BTreeMap::new(),
+                });
+                cur_map = &mut entry.children;
+            }
+        }
+    }
+
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<Wix xmlns=\"http://wixtoolset.org/schemas/v4/wxs\">\n  <Fragment>\n    <DirectoryRef Id=\"INSTALLFOLDER\">\n",
+    );
+    write_dir_tree_xml(&mut xml, &dir_tree, 6);
+    xml.push_str("    </DirectoryRef>\n\n    <ComponentGroup Id=\"AppPayloadFiles\">\n");
+
+    for (idx, (rel, _)) in files.iter().enumerate() {
+        if rel == "Hand2Note 5.exe" {
+            continue;
+        }
+        let target_dir = match rel.rsplit_once('/') {
+            Some((dir_rel, _)) => msi_id("Dir", dir_rel),
+            None => "INSTALLFOLDER".to_string(),
+        };
+        let comp_id = msi_id(&format!("Comp_{idx:02}"), rel);
+        let file_id = msi_id(&format!("File_{idx:02}"), rel);
+        let guid = deterministic_msi_guid(rel);
+        let win_rel = xml_escape(&rel.replace('/', "\\"));
+        let _ = writeln!(
+            xml,
+            "      <Component Id=\"{comp_id}\" Directory=\"{target_dir}\" Guid=\"{guid}\">\n        <File Id=\"{file_id}\" Source=\"$(var.StageDir)\\{win_rel}\" KeyPath=\"no\" />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>"
+        );
+    }
+
+    xml.push_str(
+        "      <Component Id=\"CleanupSubdirsComponent\" Directory=\"INSTALLFOLDER\" Guid=\"A2C4E6F8-1357-49BD-9ACE-2468ACE01357\">\n",
+    );
+    for (_, _, dir_id) in all_dirs.iter().rev() {
+        let rm_id = format!("Rm_{dir_id}");
+        let _ = writeln!(
+            xml,
+            "        <RemoveFolder Id=\"{rm_id}\" Directory=\"{dir_id}\" On=\"uninstall\" />"
+        );
+    }
+    xml.push_str(
+        "        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"SubdirCleanup\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n    </ComponentGroup>\n  </Fragment>\n</Wix>\n",
+    );
+
+    if let Some(parent) = wxs_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).expect("create wxs parent directory");
+    }
+    fs::write(wxs_out, xml).unwrap_or_else(|e| {
+        panic!("write wxs '{}': {e}", wxs_out.display());
+    });
+}
+
+fn run_msi_stage(root: &Path, stage_dir: &Path, ico_out: &Path, wxs_out: &Path) {
+    let files = collect_clean_app_files(root, None);
+    if stage_dir.exists() {
+        fs::remove_dir_all(stage_dir).expect("remove existing msi_stage directory");
+    }
+    fs::create_dir_all(stage_dir).expect("create msi_stage directory");
+
+    let mut raw_bytes: u64 = 0;
+    for (rel, src) in &files {
+        let mut dst = stage_dir.to_path_buf();
+        for part in rel.split('/') {
+            dst.push(part);
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).expect("create staged parent directory");
+        }
+        let copied = fs::copy(src, &dst).unwrap_or_else(|e| {
+            panic!("copy '{}' -> '{}': {e}", src.display(), dst.display());
+        });
+        raw_bytes += copied;
+    }
+
+    if let Some(parent) = ico_out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).expect("create ico parent directory");
+    }
+    fs::write(ico_out, EMBEDDED_ICO).unwrap_or_else(|e| {
+        panic!("write icon '{}': {e}", ico_out.display());
+    });
+
+    generate_app_files_wxs(&files, wxs_out);
+    println!(
+        "MSI_STAGE_OK files={} raw_bytes={} wxs={}",
+        files.len(),
+        raw_bytes,
+        wxs_out.display()
+    );
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--msi-stage") {
+        if args.len() != 6 {
+            eprintln!("Usage: pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out>");
+            std::process::exit(2);
+        }
+        run_msi_stage(
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            Path::new(&args[5]),
+        );
+        return;
+    }
+
+    if args.len() < 4 {
+        eprintln!(
+            "Usage:\n  pd-pack --msi-stage <workspace_root> <stage_dir> <ico_out> <wxs_out>\n  pd-pack <workspace_root> <uninstaller_exe> <output_payload.pdpk.zst> [zstd_level]"
+        );
+        std::process::exit(2);
+    }
+
+    let root = PathBuf::from(&args[1]);
+    let uninstaller = PathBuf::from(&args[2]);
+    let output = PathBuf::from(&args[3]);
+    let level: i32 = args
+        .get(4)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(19);
+
+    let files = collect_clean_app_files(&root, Some(&uninstaller));
+
+    let (raw_bytes, compressed_bytes) =
+        bundle::pack_files(&files, &output, level).expect("pack_files failed");
+    let ratio = (compressed_bytes as f64 / raw_bytes.max(1) as f64) * 100.0;
+    println!(
+        "PACK_OK raw={} bytes ({:.2} MB) -> zstd(L{})={} bytes ({:.2} MB, {:.1}%)",
+        raw_bytes,
+        raw_bytes as f64 / (1024.0 * 1024.0),
+        level,
+        compressed_bytes,
+        compressed_bytes as f64 / (1024.0 * 1024.0),
+        ratio
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scan_bytes_for_leaks;
+
+    #[test]
+    fn detects_windows_user_path_ascii_and_utf16le() {
+        let ascii = br"panic at C:\Users\Alice\proj\main.rs:12";
+        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", ascii).is_err());
+
+        let wide: Vec<u8> = "D:\\Users\\Bob\\secret.txt"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", &wide).is_err());
+        let mut unaligned = vec![0x90u8];
+        unaligned.extend_from_slice(&wide);
+        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", &unaligned).is_err());
+    }
+
+    #[test]
+    fn detects_unix_home_cargo_and_signing_secret_markers() {
+        assert!(scan_bytes_for_leaks("app.exe", b"\"/Users/dev/src/main.rs\"").is_err());
+        assert!(scan_bytes_for_leaks("app.exe", b" /home/runner/work/app/main.rs").is_err());
+        assert!(scan_bytes_for_leaks("app.exe", br".cargo\registry\src\crate").is_err());
+        let secret = concat!("h2n5-signing-", "secret-v1");
+        assert!(scan_bytes_for_leaks("cfg.json", secret.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn allows_remapped_paths_and_https_urls() {
+        let clean = br"/src/crates/pd-server/src/lib.rs /cargo/registry/src/crate C:\Poker\HandHistory https://github.com/Atatapupu/bulochka-h5 https://example.com/users/profile";
+        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", clean).is_ok());
+    }
+}

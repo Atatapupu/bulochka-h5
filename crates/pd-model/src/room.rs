@@ -1,0 +1,245 @@
+use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::xxh3_64;
+
+/// Fixed-point monetary/chip unit scale: `1.0000 = 10_000` units.
+/// Eliminates all float rounding errors on cents (`$0.01 = 100`), half-cents (`$0.005 = 50`),
+/// fractional chips, splits, and exact sizing bucket boundaries `[lo, hi)`.
+pub const UNIT_SCALE: i64 = 10_000;
+
+/// Exact integer amount in `1/10_000` of a base currency unit / chip.
+pub type Units = i64;
+
+#[inline]
+pub fn units_from_f64(v: f64) -> Units {
+    (v * (UNIT_SCALE as f64)).round() as i64
+}
+
+#[inline]
+pub fn units_to_f64(u: Units) -> f64 {
+    (u as f64) / (UNIT_SCALE as f64)
+}
+
+/// Exact integer parsing of decimal string like `"1,234.50"`, `"$0.25"`, `"₮12.5"`.
+/// Strips thousands commas, currency symbols (`$`, `€`, `£`, `¥`, `₮`, `₽`), and whitespace.
+pub fn parse_units(raw: &str) -> Option<Units> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut neg = false;
+    let mut int_part: i64 = 0;
+    let mut frac_part: i64 = 0;
+    let mut frac_digits: u32 = 0;
+    let mut in_frac = false;
+    let mut saw_digit = false;
+
+    for ch in s.chars() {
+        match ch {
+            '-' if !saw_digit => neg = true,
+            '+' if !saw_digit => {}
+            '0'..='9' => {
+                saw_digit = true;
+                let d = (ch as u8 - b'0') as i64;
+                if in_frac {
+                    if frac_digits < 4 {
+                        frac_part = frac_part * 10 + d;
+                        frac_digits += 1;
+                    } else if frac_digits == 4 {
+                        // Round half up on 5th decimal digit
+                        if d >= 5 {
+                            frac_part += 1;
+                        }
+                        frac_digits += 1;
+                    }
+                } else {
+                    int_part = int_part.checked_mul(10)?.checked_add(d)?;
+                }
+            }
+            '.' => {
+                if in_frac {
+                    return None;
+                }
+                in_frac = true;
+            }
+            ',' | '$' | '€' | '£' | '¥' | '₮' | '₽' | ' ' | '\u{00a0}' => {}
+            _ => return None,
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    while frac_digits < 4 {
+        frac_part *= 10;
+        frac_digits += 1;
+    }
+    let total = int_part.checked_mul(UNIT_SCALE)?.checked_add(frac_part)?;
+    Some(if neg { -total } else { total })
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub enum Room {
+    Unknown = 0,
+    Poker888 = 1,
+    CoinPoker = 2,
+    PokerStars = 3,
+    GGPoker = 4,
+    Wpn = 5,
+    Winamax = 6,
+    IPoker = 7,
+    WptGlobal = 8,
+    Chico = 9,
+    ClubGG = 10,
+    Suprema = 11,
+    ClawPoker = 12,
+}
+
+impl Room {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Poker888 => "888poker",
+            Self::CoinPoker => "coinpoker",
+            Self::PokerStars => "pokerstars",
+            Self::GGPoker => "ggpoker",
+            Self::Wpn => "wpn",
+            Self::Winamax => "winamax",
+            Self::IPoker => "ipoker",
+            Self::WptGlobal => "wpt",
+            Self::Chico => "chico",
+            Self::ClubGG => "clubgg",
+            Self::Suprema => "suprema",
+            Self::ClawPoker => "clawpoker",
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Poker888,
+            2 => Self::CoinPoker,
+            3 => Self::PokerStars,
+            4 => Self::GGPoker,
+            5 => Self::Wpn,
+            6 => Self::Winamax,
+            7 => Self::IPoker,
+            8 => Self::WptGlobal,
+            9 => Self::Chico,
+            10 => Self::ClubGG,
+            11 => Self::Suprema,
+            12 => Self::ClawPoker,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub enum GameType {
+    Nlh = 0,
+    Plo4 = 1,
+    Plo5 = 2,
+    Plo6 = 3,
+    ShortDeck = 4,
+}
+
+impl GameType {
+    pub const fn hole_card_count(self) -> u8 {
+        match self {
+            Self::Nlh | Self::ShortDeck => 2,
+            Self::Plo4 => 4,
+            Self::Plo5 => 5,
+            Self::Plo6 => 6,
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Plo4,
+            2 => Self::Plo5,
+            3 => Self::Plo6,
+            4 => Self::ShortDeck,
+            _ => Self::Nlh,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub enum GameFormat {
+    Cash = 0,
+    Mtt = 1,
+    Pko = 2,
+    MysteryBounty = 3,
+    BlastSpin = 4,
+    Sng = 5,
+    SnapZoom = 6,
+    AllInOrFold = 7,
+}
+
+impl GameFormat {
+    pub const fn is_tournament(self) -> bool {
+        matches!(
+            self,
+            Self::Mtt | Self::Pko | Self::MysteryBounty | Self::BlastSpin | Self::Sng
+        )
+    }
+
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Mtt,
+            2 => Self::Pko,
+            3 => Self::MysteryBounty,
+            4 => Self::BlastSpin,
+            5 => Self::Sng,
+            6 => Self::SnapZoom,
+            7 => Self::AllInOrFold,
+            _ => Self::Cash,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+pub enum Currency {
+    Chips = 0,
+    Usd = 1,
+    Eur = 2,
+    Gbp = 3,
+    Usdt = 4,
+    Cny = 5,
+    Cad = 6,
+    Brl = 7,
+    Other = 255,
+}
+
+impl Currency {
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Usd,
+            2 => Self::Eur,
+            3 => Self::Gbp,
+            4 => Self::Usdt,
+            5 => Self::Cny,
+            6 => Self::Cad,
+            7 => Self::Brl,
+            255 => Self::Other,
+            _ => Self::Chips,
+        }
+    }
+}
+
+/// Deterministic canonical hand deduplication key hash from `(room, normalized_room_hand_id)`.
+/// Normalizes CoinPoker H2N4 `9900`-prefixed IDs and whitespace so duplicates across sources collide cleanly.
+pub fn compute_hand_dedup_key(room: Room, room_hand_id: &str) -> u64 {
+    let trimmed = room_hand_id.trim();
+    let norm = if room == Room::CoinPoker && trimmed.len() > 8 && trimmed.starts_with("9900") {
+        &trimmed[4..]
+    } else {
+        trimmed
+    };
+    let mut buf = Vec::with_capacity(norm.len() + 2);
+    buf.push(room as u8);
+    buf.push(b':');
+    buf.extend_from_slice(norm.as_bytes());
+    xxh3_64(&buf)
+}

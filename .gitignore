@@ -1,0 +1,27 @@
+/target/
+/crates/*/target/
+/tests/target/
+**/*.rs.bk
+*.pddb/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+ui/node_modules/
+ui/dist/
+dist/ui/
+dist/*.exe
+dist/*.dll
+dist/*.msi
+/Hand2Note 5.exe
+/WebView2Loader.dll
+crates/pd-installer/payload.pdpk.zst
+crates/pd-installer/msi_stage/
+crates/pd-installer/hand2note5.ico
+crates/pd-installer/AppFiles.wxs
+.tools/
+tools/pokerdom-converter/out/
+**/__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

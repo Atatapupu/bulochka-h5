@@ -1,0 +1,11 @@
+[package]
+name = "pd-equity"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+serde.workspace = true
+
+[build-dependencies]
+cc = "1"

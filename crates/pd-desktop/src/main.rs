@@ -1,0 +1,1011 @@
+//! PokerDesk — Native Standalone Windows Desktop Application (`PokerDesk.exe`).
+//!
+//! Embeds the system Windows 11 WebView2 engine (`tao` + `wry`) with zero Electron and zero
+//! browser chrome, runs `pd-server` in-process on an ephemeral localhost port (`127.0.0.1:0`),
+//! applies native dark Windows 11 titlebar styling (`DWMWA_USE_IMMERSIVE_DARK_MODE`),
+//! and cleanly shuts down the Tokio runtime & checkpoints SQLite WAL on window close.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod config;
+mod icon;
+mod win32;
+
+use anyhow::{Context, Result};
+use axum::response::Html;
+use axum::routing::get;
+use clap::Parser;
+use config::{
+    load_settings, remove_runtime_info, resolve_desktop_env, save_last_db_path, save_popout_sizes,
+    write_runtime_info, DesktopCli, ResolvedDesktopEnv, SavedWindowSize,
+};
+use pd_server::{build_router, AppState, DesktopWindowHost, OpenHandWindowRequest};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tao::dpi::{LogicalSize, PhysicalPosition};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::window::{Theme, Window, WindowBuilder, WindowId};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+
+#[cfg(windows)]
+use tao::platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows};
+#[cfg(windows)]
+use wry::WebViewBuilderExtWindows;
+
+const DEFAULT_WINDOW_WIDTH: f64 = 1480.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 920.0;
+const MIN_WINDOW_WIDTH: f64 = 960.0;
+const MIN_WINDOW_HEIGHT: f64 = 640.0;
+
+/// Warm graphite `#111315` matching PokerDesk / bulochka.gg surface background.
+const GRAPHITE_BG_RGBA: (u8, u8, u8, u8) = (0x11, 0x13, 0x15, 0xff);
+
+/// Owns the in-process Tokio runtime, Axum server task, and `AppState` so closing the native
+/// window deterministically drains HTTP traffic, saves last-opened DB, drops all open `.pddb`
+/// handles, and checkpoints SQLite WAL to disk before process exit.
+struct EmbeddedServer {
+    runtime: tokio::runtime::Runtime,
+    state: Arc<AppState>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    server_task: Option<tokio::task::JoinHandle<()>>,
+    bound_addr: SocketAddr,
+    settings_path: PathBuf,
+    runtime_info_path: PathBuf,
+}
+
+/// Preferred stable localhost ports for WebView2 origin stability so `window.localStorage`
+/// (selected alias, popup, page, display toggles) persists cleanly across app restarts.
+const DESKTOP_PREFERRED_PORTS: [u16; 8] = [47895, 47896, 47897, 47898, 47899, 47900, 47901, 47902];
+
+/// Returns `true` when `uri` is an external `http://` or `https://` website (e.g. `https://bulochka.gg/...`)
+/// that should open in the user's default system browser rather than inside WebView2.
+fn is_external_http_url(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty() && host != "127.0.0.1" && host != "localhost" && host != "::1"
+}
+
+/// Peeks `active_segments.len()` from `<db_path>/manifest.json` without opening the database.
+fn peek_manifest_segment_count(db_path: &Path) -> Option<usize> {
+    #[derive(serde::Deserialize)]
+    struct ManifestSegmentsOnly {
+        #[serde(default)]
+        active_segments: Vec<u32>,
+    }
+    let text = std::fs::read_to_string(db_path.join("manifest.json")).ok()?;
+    let parsed: ManifestSegmentsOnly = serde_json::from_str(&text).ok()?;
+    Some(parsed.active_segments.len())
+}
+
+impl EmbeddedServer {
+    fn start(env: &ResolvedDesktopEnv) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("pd-desktop-srv")
+            .enable_all()
+            .build()
+            .context("failed to build Tokio runtime")?;
+
+        // Open large multi-segment DBs (> 16 segments) asynchronously in the background so the
+        // HTTP server, native window, and WebView2 appear in < 200 ms with live open progress.
+        // Small DBs (<= 16 segments) and new DBs still open synchronously so startup & tests are ready immediately.
+        let mut startup_cfg = env.server_config.clone();
+        let bg_open_db: Option<PathBuf> = startup_cfg.initial_db.as_ref().and_then(|db_path| {
+            let segs = peek_manifest_segment_count(db_path).unwrap_or(0);
+            if segs > 16 {
+                Some(db_path.clone())
+            } else {
+                None
+            }
+        });
+        if bg_open_db.is_some() {
+            startup_cfg.initial_db = None;
+        }
+
+        let state = AppState::new(startup_cfg)
+            .context("failed to initialize PokerDesk AppState")?;
+
+        let mut router = build_router(state.clone());
+        if !env.ui_dist_found {
+            router = router.fallback(get(missing_ui_fallback_page));
+        }
+
+        let host = env.server_config.host.clone();
+        let req_port = env.server_config.port;
+        let (listener, bound_addr) = runtime.block_on(async {
+            let listener = if req_port == 0 {
+                let mut bound: Option<TcpListener> = None;
+                for p in DESKTOP_PREFERRED_PORTS {
+                    if let Ok(l) = TcpListener::bind(format!("{host}:{p}")).await {
+                        bound = Some(l);
+                        break;
+                    }
+                }
+                match bound {
+                    Some(l) => l,
+                    None => TcpListener::bind(format!("{host}:0"))
+                        .await
+                        .with_context(|| format!("failed to bind local HTTP server on {host}:0"))?,
+                }
+            } else {
+                let bind_target = format!("{host}:{req_port}");
+                TcpListener::bind(&bind_target)
+                    .await
+                    .with_context(|| format!("failed to bind local HTTP server on {bind_target}"))?
+            };
+            let addr = listener
+                .local_addr()
+                .context("failed to query bound local address")?;
+            Ok::<_, anyhow::Error>((listener, addr))
+        })?;
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let auto_state = state.clone();
+        let server_task = runtime.spawn(async move {
+            pd_server::handlers_auto_import::spawn_auto_import_worker(auto_state);
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        write_runtime_info(&env.runtime_info_path, bound_addr, &env.server_config);
+
+        if let Some(db_path) = bg_open_db {
+            state.start_background_open_db(db_path);
+        }
+
+        Ok(Self {
+            runtime,
+            state,
+            shutdown_tx: Some(shutdown_tx),
+            server_task: Some(server_task),
+            bound_addr,
+            settings_path: env.settings_path.clone(),
+            runtime_info_path: env.runtime_info_path.clone(),
+        })
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.bound_addr)
+    }
+
+    /// Gracefully shuts down Axum + Tokio, persists `last_db_path`, closes all open `.pddb`
+    /// handles, and explicitly checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`).
+    fn shutdown(mut self) {
+        // 0. Cancel any in-flight background database open so shutdown finishes promptly
+        self.state.cancel_background_open_db();
+
+        // 1. Persist the currently active database path ONLY if a DB is actually active
+        // (closing while a large DB is still opening in background must NOT overwrite `last_db_path`).
+        if let Ok((active_path, _)) = self.state.active_db() {
+            save_last_db_path(&self.settings_path, &active_path);
+        }
+
+        // 2. Collect all opened database paths and shared config path before tearing down AppState
+        let config_sqlite_path = self.state.config_path.clone();
+        let opened_db_paths: Vec<PathBuf> = self
+            .state
+            .list_registered_dbs()
+            .map(|(_, list)| list.into_iter().map(|(p, _)| p).collect())
+            .unwrap_or_default();
+
+        // 3. Signal Axum graceful shutdown and wait briefly for in-flight HTTP requests to drain
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(task) = self.server_task.take() {
+            let _ = self
+                .runtime
+                .block_on(async { tokio::time::timeout(Duration::from_millis(600), task).await });
+        }
+
+        // 4. Shut down Tokio worker pool cleanly
+        self.runtime.shutdown_timeout(Duration::from_millis(500));
+
+        // 5. Release every `Database` handle held by `AppState` so SQLite connections close
+        if let Ok(mut mgr) = self.state.db_mgr.write() {
+            mgr.active_path = None;
+            mgr.databases.clear();
+        }
+        drop(self.state);
+
+        // 6. Explicitly checkpoint & truncate SQLite WAL for every opened database AND global config.sqlite
+        for db_dir in opened_db_paths {
+            checkpoint_sqlite_file(&db_dir.join("meta.sqlite"));
+        }
+        checkpoint_sqlite_file(&config_sqlite_path);
+
+        // 7. Remove ephemeral runtime info file
+        remove_runtime_info(&self.runtime_info_path);
+    }
+}
+
+fn checkpoint_sqlite_file(sqlite_path: &Path) {
+    if !sqlite_path.is_file() {
+        return;
+    }
+    if let Ok(conn) = rusqlite::Connection::open(sqlite_path) {
+        let _ = conn.busy_timeout(Duration::from_millis(1500));
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+}
+
+async fn missing_ui_fallback_page() -> Html<&'static str> {
+    Html(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Hand2Note 5</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #111315; color: #efebe4;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .card {
+    max-width: 520px; padding: 28px 32px; border-radius: 12px;
+    background: #1a1d20; border: 1px solid #2b3036;
+  }
+  h1 { margin: 0 0 12px; color: #e8b873; font-size: 20px; }
+  p { margin: 8px 0; line-height: 1.5; color: #c7c1b8; font-size: 14px; }
+  code { background: #111315; padding: 2px 6px; border-radius: 4px; color: #e8b873; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Hand2Note 5 UI bundle not found</h1>
+    <p>The local Hand2Note 5 backend server is running, but built frontend assets (<code>ui/dist/index.html</code>) were not found next to <code>Hand2Note 5.exe</code>.</p>
+    <p>Run <code>npm run build</code> inside <code>ui/</code> or pass <code>--ui-dir &lt;path&gt;</code>.</p>
+  </div>
+</body>
+</html>"#,
+    )
+}
+
+fn compute_centered_geometry(
+    monitor: Option<tao::monitor::MonitorHandle>,
+) -> (LogicalSize<f64>, Option<PhysicalPosition<i32>>) {
+    let Some(mon) = monitor else {
+        return (
+            LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            None,
+        );
+    };
+
+    let scale = mon.scale_factor().max(0.5);
+    let mon_phys_pos = mon.position();
+    let mon_phys_size = mon.size();
+    let mon_size = mon_phys_size.to_logical::<f64>(scale);
+
+    // Respect default 1480x920 while ensuring window fits comfortably on smaller displays
+    let max_w = (mon_size.width - 40.0).max(MIN_WINDOW_WIDTH);
+    let max_h = (mon_size.height - 80.0).max(MIN_WINDOW_HEIGHT);
+    let w = DEFAULT_WINDOW_WIDTH.min(max_w);
+    let h = DEFAULT_WINDOW_HEIGHT.min(max_h);
+
+    let phys_w = (w * scale).round() as i32;
+    let phys_h = (h * scale).round() as i32;
+    let x = mon_phys_pos.x + ((mon_phys_size.width as i32 - phys_w) / 2).max(0);
+    let y = mon_phys_pos.y + ((mon_phys_size.height as i32 - phys_h) / 2).max(0);
+
+    (LogicalSize::new(w, h), Some(PhysicalPosition::new(x, y)))
+}
+
+#[derive(Debug)]
+enum DesktopCommand {
+    OpenHandWindow {
+        window_id: u64,
+        req: OpenHandWindowRequest,
+    },
+    SetAlwaysOnTop {
+        window_id: u64,
+        on_top: bool,
+    },
+    Resize {
+        window_id: u64,
+        width: u32,
+        height: u32,
+        mode: Option<String>,
+        auto_fit: bool,
+    },
+}
+
+struct TaoWindowHost {
+    proxy: EventLoopProxy<DesktopCommand>,
+    next_id: AtomicU64,
+}
+
+impl DesktopWindowHost for TaoWindowHost {
+    fn open_hand_window(&self, req: OpenHandWindowRequest) -> Result<u64, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.proxy
+            .send_event(DesktopCommand::OpenHandWindow { window_id: id, req })
+            .map_err(|_| "desktop event loop closed".to_string())?;
+        Ok(id)
+    }
+
+    fn set_window_always_on_top(&self, window_id: u64, on_top: bool) -> Result<(), String> {
+        self.proxy
+            .send_event(DesktopCommand::SetAlwaysOnTop { window_id, on_top })
+            .map_err(|_| "desktop event loop closed".to_string())
+    }
+
+    fn resize_window(
+        &self,
+        window_id: u64,
+        width: u32,
+        height: u32,
+        mode: Option<String>,
+        auto_fit: bool,
+    ) -> Result<(), String> {
+        self.proxy
+            .send_event(DesktopCommand::Resize {
+                window_id,
+                width,
+                height,
+                mode,
+                auto_fit,
+            })
+            .map_err(|_| "desktop event loop closed".to_string())
+    }
+}
+
+struct DetachedWindowEntry {
+    app_id: u64,
+    mode: String,
+    ignore_resize_until: Instant,
+    // IMPORTANT: `_webview` MUST be declared before `window` so Rust drops the WebView2 controller
+    // strictly before destroying its parent HWND!
+    _webview: WebView,
+    window: Window,
+}
+
+fn mode_min_inner_size(mode: &str) -> (f64, f64) {
+    match mode {
+        "table" => (520.0, 460.0),
+        "both" => (760.0, 480.0),
+        _ => (380.0, 400.0),
+    }
+}
+
+fn compute_detached_position(
+    monitor: Option<tao::monitor::MonitorHandle>,
+    width: f64,
+    height: f64,
+    cascade_idx: u32,
+) -> Option<PhysicalPosition<i32>> {
+    let mon = monitor?;
+    let scale = mon.scale_factor().max(0.5);
+    let mon_phys_pos = mon.position();
+    let mon_phys_size = mon.size();
+    let mon_size = mon_phys_size.to_logical::<f64>(scale);
+
+    // Lay out up to 3–4 compact hand cards side-by-side cleanly before cascading down,
+    // computing physical pixels directly so mixed-DPI multi-monitor setups NEVER spawn on the wrong screen!
+    let slot = cascade_idx % 4;
+    let step_x = if width <= 500.0 && mon_size.width >= width * 2.5 {
+        width + 18.0
+    } else {
+        42.0
+    };
+    let max_x = (mon_size.width - width - 24.0).max(0.0);
+    let max_y = (mon_size.height - height - 56.0).max(0.0);
+
+    let raw_x = 36.0 + (slot as f64) * step_x;
+    let raw_y = 44.0 + ((cascade_idx / 4) as f64 * 36.0) + ((slot % 2) as f64 * 14.0);
+    let off_x = (raw_x % (max_x.max(1.0) + 1.0)).min(max_x);
+    let off_y = (raw_y % (max_y.max(1.0) + 1.0)).min(max_y);
+    let phys_x = mon_phys_pos.x + (off_x * scale).round() as i32;
+    let phys_y = mon_phys_pos.y + (off_y * scale).round() as i32;
+    Some(PhysicalPosition::new(phys_x, phys_y))
+}
+
+fn clamp_window_onto_monitor(
+    win: &Window,
+    monitor: Option<tao::monitor::MonitorHandle>,
+    logical_w: f64,
+    logical_h: f64,
+) {
+    let Some(mon) = monitor else { return };
+    let Ok(cur_pos) = win.outer_position() else { return };
+    let scale = mon.scale_factor().max(0.5);
+    let m_pos = mon.position();
+    let m_sz = mon.size();
+    let win_phys_w = (logical_w * scale).round() as i32 + 16;
+    let win_phys_h = (logical_h * scale).round() as i32 + 44;
+    let min_x = m_pos.x;
+    let max_x = (m_pos.x + m_sz.width as i32 - win_phys_w).max(min_x);
+    let min_y = m_pos.y;
+    let max_y = (m_pos.y + m_sz.height as i32 - win_phys_h).max(min_y);
+    let nx = cur_pos.x.clamp(min_x, max_x);
+    let ny = cur_pos.y.clamp(min_y, max_y);
+    if nx != cur_pos.x || ny != cur_pos.y {
+        win.set_outer_position(PhysicalPosition::new(nx, ny));
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = DesktopCli::parse();
+    let _single_guard: Option<win32::SingleInstanceGuard> =
+        if cli.port == 0 && cli.db.is_none() && cli.positional_db.is_none() {
+        match win32::acquire_single_instance_or_focus() {
+            Some(g) => Some(g),
+            None => return Ok(()),
+        }
+    } else {
+        None
+    };
+    let env = resolve_desktop_env(&cli);
+
+    // Ensure embedded HTTP server is bound and ready before opening the native window
+    let server = EmbeddedServer::start(&env)?;
+    let url = server.url();
+
+    let mut event_loop_builder = EventLoopBuilder::<DesktopCommand>::with_user_event();
+    #[cfg(windows)]
+    {
+        event_loop_builder.with_theme(Some(Theme::Dark));
+    }
+    let event_loop = event_loop_builder.build();
+
+    let proxy = event_loop.create_proxy();
+    server.state.set_window_host(Arc::new(TaoWindowHost {
+        proxy,
+        next_id: AtomicU64::new(1),
+    }));
+
+    let (win_size, win_pos) = compute_centered_geometry(event_loop.primary_monitor());
+    let titlebar_icon = icon::build_window_icon(32);
+    let taskbar_icon = icon::build_window_icon(64);
+
+    let mut window_builder = WindowBuilder::new()
+        .with_title(format!("Hand2Note 5 · v{}", env!("H2N5_APP_VERSION")))
+        .with_inner_size(win_size)
+        .with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+        .with_resizable(true)
+        .with_theme(Some(Theme::Dark))
+        .with_visible(false);
+
+    if let Some(pos) = win_pos {
+        window_builder = window_builder.with_position(pos);
+    }
+    if let Some(ic) = titlebar_icon {
+        window_builder = window_builder.with_window_icon(Some(ic));
+    }
+
+    let window = window_builder
+        .build(&event_loop)
+        .context("failed to create native Hand2Note 5 window")?;
+    let main_window_id = window.id();
+
+    #[cfg(windows)]
+    {
+        if let Some(ic) = taskbar_icon {
+            window.set_taskbar_icon(Some(ic));
+        }
+        win32::apply_dark_titlebar(window.hwnd());
+    }
+    #[cfg(not(windows))]
+    let _ = taskbar_icon;
+
+    // Keep WebView2 user data inside `%LOCALAPPDATA%\Hand2Note 5\WebView2` so the app folder stays clean
+    let mut web_context = WebContext::new(Some(env.webview_data_dir.clone()));
+    let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(&url)
+        .with_background_color(GRAPHITE_BG_RGBA)
+        .with_hotkeys_zoom(true)
+        .with_focused(true)
+        .with_devtools(env.devtools)
+        .with_navigation_handler(|uri| {
+            if is_external_http_url(&uri) {
+                win32::open_external_url(&uri);
+                return false;
+            }
+            true
+        })
+        .with_new_window_req_handler(|uri, _features| {
+            if is_external_http_url(&uri) {
+                win32::open_external_url(&uri);
+                return NewWindowResponse::Deny;
+            }
+            NewWindowResponse::Allow
+        });
+
+    #[cfg(windows)]
+    {
+        webview_builder = webview_builder.with_theme(wry::Theme::Dark);
+    }
+
+    let webview = webview_builder.build(&window).context(
+        "failed to initialize Windows WebView2 (ensure Microsoft Edge WebView2 Runtime is installed)",
+    )?;
+    #[cfg(windows)]
+    win32::attach_smooth_resize_subclass(window.hwnd());
+
+    // Reveal the window only after dark titlebar & graphite WebView2 surface are ready (zero flash)
+    window.set_visible(true);
+    window.set_focus();
+
+    let base_url = url;
+    let devtools_enabled = env.devtools;
+    let settings_path = env.settings_path.clone();
+    let mut saved_popout_sizes: HashMap<String, SavedWindowSize> =
+        load_settings(&settings_path).popout_sizes;
+    let mut popout_sizes_dirty = false;
+    let mut detached_windows: HashMap<WindowId, DetachedWindowEntry> = HashMap::new();
+    let mut app_id_to_wid: HashMap<u64, WindowId> = HashMap::new();
+    let mut cascade_idx: u32 = 0;
+
+    let mut webview_slot = Some(webview);
+    let mut context_slot = Some(web_context);
+    let mut server_slot = Some(server);
+
+    event_loop.run(move |event, target, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::UserEvent(DesktopCommand::OpenHandWindow { window_id, req }) => {
+                let Some(ctx) = context_slot.as_mut() else {
+                    return;
+                };
+                let monitor = window
+                    .current_monitor()
+                    .or_else(|| target.primary_monitor());
+                let (max_mon_w, max_mon_h) = monitor
+                    .as_ref()
+                    .map(|m| {
+                        let s = m.scale_factor().max(0.5);
+                        let sz = m.size().to_logical::<f64>(s);
+                        ((sz.width - 36.0).max(400.0), (sz.height - 72.0).max(420.0))
+                    })
+                    .unwrap_or((1800.0, 1000.0));
+
+                let mode_key = req.mode.clone();
+                let saved_for_mode = saved_popout_sizes.get(&mode_key).copied();
+                let (raw_w, raw_h) = match saved_for_mode {
+                    Some(sz) => (f64::from(sz.width), f64::from(sz.height)),
+                    None => (f64::from(req.width), f64::from(req.height)),
+                };
+                let w = raw_w.clamp(340.0, max_mon_w.min(2000.0));
+                let h = raw_h.clamp(360.0, max_mon_h.min(1400.0));
+                let pos = compute_detached_position(monitor, w, h, cascade_idx);
+                cascade_idx = cascade_idx.wrapping_add(1);
+
+                let (mode_min_w, mode_min_h) = mode_min_inner_size(&mode_key);
+                let mut wb = WindowBuilder::new()
+                    .with_title(&req.title)
+                    .with_inner_size(LogicalSize::new(w, h))
+                    .with_min_inner_size(LogicalSize::new(
+                        f64::from(req.min_width).max(mode_min_w).max(340.0),
+                        f64::from(req.min_height).max(mode_min_h).max(360.0),
+                    ))
+                    .with_resizable(true)
+                    .with_theme(Some(Theme::Dark))
+                    .with_visible(false);
+                if let Some(p) = pos {
+                    wb = wb.with_position(p);
+                }
+                if let Some(ic) = icon::build_window_icon(32) {
+                    wb = wb.with_window_icon(Some(ic));
+                }
+
+                let Ok(child_win) = wb.build(target) else {
+                    return;
+                };
+
+                #[cfg(windows)]
+                {
+                    if let Some(ic) = icon::build_window_icon(64) {
+                        child_win.set_taskbar_icon(Some(ic));
+                    }
+                    win32::apply_dark_titlebar(child_win.hwnd());
+                }
+
+                let saved_flag = if saved_for_mode.is_some() {
+                    "&saved_size=1"
+                } else {
+                    ""
+                };
+                let saved_modes_csv: String = saved_popout_sizes
+                    .keys()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let saved_modes_q = if saved_modes_csv.is_empty() {
+                    String::new()
+                } else {
+                    format!("&saved_modes={saved_modes_csv}")
+                };
+                let child_url = format!(
+                    "{base_url}/?{}&win_id={window_id}{saved_flag}{saved_modes_q}",
+                    req.url_query
+                );
+                let mut wvb = WebViewBuilder::new_with_web_context(ctx)
+                    .with_url(&child_url)
+                    .with_background_color(GRAPHITE_BG_RGBA)
+                    .with_hotkeys_zoom(true)
+                    .with_focused(true)
+                    .with_devtools(devtools_enabled)
+                    .with_navigation_handler(|uri| {
+                        if is_external_http_url(&uri) {
+                            win32::open_external_url(&uri);
+                            return false;
+                        }
+                        true
+                    })
+                    .with_new_window_req_handler(|uri, _features| {
+                        if is_external_http_url(&uri) {
+                            win32::open_external_url(&uri);
+                            return NewWindowResponse::Deny;
+                        }
+                        NewWindowResponse::Allow
+                    });
+                #[cfg(windows)]
+                {
+                    wvb = wvb.with_theme(wry::Theme::Dark);
+                }
+
+                if let Ok(child_wv) = wvb.build(&child_win) {
+                    #[cfg(windows)]
+                    win32::attach_smooth_resize_subclass(child_win.hwnd());
+                    let wid = child_win.id();
+                    child_win.set_visible(true);
+                    child_win.set_focus();
+                    app_id_to_wid.insert(window_id, wid);
+                    detached_windows.insert(
+                        wid,
+                        DetachedWindowEntry {
+                            app_id: window_id,
+                            mode: mode_key,
+                            ignore_resize_until: Instant::now() + Duration::from_millis(400),
+                            _webview: child_wv,
+                            window: child_win,
+                        },
+                    );
+                }
+            }
+            Event::UserEvent(DesktopCommand::SetAlwaysOnTop { window_id, on_top }) => {
+                if let Some(wid) = app_id_to_wid.get(&window_id) {
+                    if let Some(entry) = detached_windows.get(wid) {
+                        entry.window.set_always_on_top(on_top);
+                    }
+                }
+            }
+            Event::UserEvent(DesktopCommand::Resize {
+                window_id,
+                width,
+                height,
+                mode,
+                auto_fit,
+            }) => {
+                if let Some(wid) = app_id_to_wid.get(&window_id).copied() {
+                    if let Some(entry) = detached_windows.get_mut(&wid) {
+                        let mode_changed = mode
+                            .as_deref()
+                            .is_some_and(|m| !m.is_empty() && m != entry.mode);
+                        if let Some(m) = mode.filter(|s| !s.is_empty()) {
+                            entry.mode = m;
+                        }
+                        // Never let delayed auto_fit clobber a user's saved size for the active mode!
+                        if auto_fit && saved_popout_sizes.contains_key(&entry.mode) {
+                            return;
+                        }
+                        let cur_mon = entry
+                            .window
+                            .current_monitor()
+                            .or_else(|| target.primary_monitor());
+                        let (max_w, max_h) = cur_mon
+                            .as_ref()
+                            .map(|m| {
+                                let s = m.scale_factor().max(0.5);
+                                let sz = m.size().to_logical::<f64>(s);
+                                ((sz.width - 36.0).max(400.0), (sz.height - 72.0).max(400.0))
+                            })
+                            .unwrap_or((1800.0, 1000.0));
+                        if mode_changed {
+                            let (min_w, min_h) = mode_min_inner_size(&entry.mode);
+                            entry
+                                .window
+                                .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
+                        }
+                        let (target_w, target_h) = if mode_changed && !auto_fit {
+                            if let Some(saved) = saved_popout_sizes.get(&entry.mode) {
+                                (f64::from(saved.width), f64::from(saved.height))
+                            } else {
+                                (f64::from(width), f64::from(height))
+                            }
+                        } else {
+                            (f64::from(width), f64::from(height))
+                        };
+                        let clamped_w = target_w.clamp(340.0, max_w.min(2000.0));
+                        let clamped_h = target_h.clamp(360.0, max_h.min(1400.0));
+                        entry.ignore_resize_until = Instant::now() + Duration::from_millis(380);
+                        entry
+                            .window
+                            .set_inner_size(LogicalSize::new(clamped_w, clamped_h));
+                        clamp_window_onto_monitor(&entry.window, cur_mon, clamped_w, clamped_h);
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::ScaleFactorChanged { .. },
+                ..
+            } => {
+                // Cross-monitor DPI transitions trigger a synthetic Resized event; never mistake it
+                // for a manual user resize!
+                if let Some(entry) = detached_windows.get_mut(&window_id) {
+                    entry.ignore_resize_until = Instant::now() + Duration::from_millis(500);
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(phys_size),
+                ..
+            } => {
+                if window_id != main_window_id && phys_size.width > 0 && phys_size.height > 0 {
+                    if let Some(entry) = detached_windows.get(&window_id) {
+                        if !entry.window.is_maximized()
+                            && Instant::now() >= entry.ignore_resize_until
+                        {
+                            let scale = entry.window.scale_factor().max(0.5);
+                            let logical: LogicalSize<u32> = phys_size.to_logical(scale);
+                            if logical.width >= 340 && logical.height >= 360 {
+                                saved_popout_sizes.insert(
+                                    entry.mode.clone(),
+                                    SavedWindowSize {
+                                        width: logical.width.clamp(340, 2000),
+                                        height: logical.height.clamp(360, 1400),
+                                    },
+                                );
+                                popout_sizes_dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if window_id != main_window_id {
+                    // Close ONLY this floating hand window; persist remembered size if user resized it
+                    if let Some(entry) = detached_windows.remove(&window_id) {
+                        app_id_to_wid.remove(&entry.app_id);
+                        entry.window.set_visible(false);
+                        drop(entry);
+                    }
+                    if popout_sizes_dirty {
+                        save_popout_sizes(&settings_path, &saved_popout_sizes);
+                        popout_sizes_dirty = false;
+                    }
+                    return;
+                }
+                if popout_sizes_dirty {
+                    save_popout_sizes(&settings_path, &saved_popout_sizes);
+                    popout_sizes_dirty = false;
+                }
+                window.set_visible(false);
+                // Tear down all detached floating windows first, then main WebView2 & local server
+                app_id_to_wid.clear();
+                detached_windows.clear();
+                let _ = webview_slot.take();
+                let _ = context_slot.take();
+                if let Some(srv) = server_slot.take() {
+                    srv.shutdown();
+                }
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::LoopDestroyed => {
+                if popout_sizes_dirty {
+                    save_popout_sizes(&settings_path, &saved_popout_sizes);
+                    popout_sizes_dirty = false;
+                }
+                app_id_to_wid.clear();
+                detached_windows.clear();
+                let _ = webview_slot.take();
+                let _ = context_slot.take();
+                if let Some(srv) = server_slot.take() {
+                    srv.shutdown();
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn install_crash_diagnostics(crash_log_path: PathBuf) {
+    win32::install_unhandled_exception_filter(&crash_log_path);
+
+    let log_for_hook = crash_log_path;
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown location".to_string());
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mem = win32::system_memory_summary();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let ver = env!("H2N5_APP_VERSION");
+        let entry = format!(
+            "\n=== RUST PANIC (v{ver}, unix={ts}, pid={}, thread={thread_name}) ===\nLocation: {loc}\nMessage:  {payload}\nMemory:   {mem}\nBacktrace:\n{bt}\n========================================================\n",
+            std::process::id()
+        );
+        if let Some(parent) = log_for_hook.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_for_hook)
+        {
+            let _ = std::io::Write::write_all(&mut f, entry.as_bytes());
+        }
+        if thread_name == "main" {
+            let msg = format!(
+                "Hand2Note 5 v{ver} столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nЛог сохранён в:\n{}",
+                log_for_hook.display()
+            );
+            win32::show_error_dialog("Hand2Note 5 — Unexpected Error", &msg);
+        }
+    }));
+}
+
+fn main() {
+    let crash_log_path = config::resolve_crash_log_path();
+    install_crash_diagnostics(crash_log_path);
+
+    if let Err(err) = run() {
+        let msg = format!("{err:#}");
+        win32::show_error_dialog("Hand2Note 5 — Startup Error", &msg);
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    #[test]
+    fn programmatic_icon_has_gold_spade_five_and_transparent_corners() {
+        let rgba = icon::render_icon_rgba_for_test(64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        // Outer corner (0, 0) must be transparent due to rounded badge
+        assert_eq!(rgba[3], 0, "top-left corner should be transparent");
+        // Left spade lobe pixel (u = -0.31 -> px = 22, v = 0.0 -> py = 32) must be warm gold
+        let spade_idx = (32 * 64 + 22) * 4;
+        assert_eq!(rgba[spade_idx + 3], 255, "spade pixel should be opaque");
+        assert!(
+            rgba[spade_idx] > 180 && rgba[spade_idx + 1] > 130 && rgba[spade_idx] > rgba[spade_idx + 2],
+            "spade pixel should be warm gold, got RGBA=({}, {}, {}, {})",
+            rgba[spade_idx],
+            rgba[spade_idx + 1],
+            rgba[spade_idx + 2],
+            rgba[spade_idx + 3]
+        );
+        // Right numeral "5" top bar pixel (u = +0.35 -> px = 43, v = -0.40 -> py = 19) must be champagne gold
+        let five_idx = (19 * 64 + 43) * 4;
+        assert_eq!(rgba[five_idx + 3], 255, "numeral 5 pixel should be opaque");
+        assert!(
+            rgba[five_idx] > 200 && rgba[five_idx + 1] > 160 && rgba[five_idx] > rgba[five_idx + 2],
+            "numeral 5 pixel should be champagne gold, got RGBA=({}, {}, {}, {})",
+            rgba[five_idx],
+            rgba[five_idx + 1],
+            rgba[five_idx + 2],
+            rgba[five_idx + 3]
+        );
+    }
+
+    #[test]
+    fn embedded_server_ephemeral_port_health_and_graceful_wal_shutdown() {
+        let tmp = std::env::temp_dir().join(format!("pd_desktop_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let db_path = tmp.join("unit_test.pddb");
+        let ui_dir = tmp.join("ui_dist");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(ui_dir.join("index.html"), "<!doctype html><title>PokerDesk</title>").unwrap();
+
+        let env = ResolvedDesktopEnv {
+            server_config: pd_server::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: Some(db_path.clone()),
+                ui_dist_dir: Some(ui_dir),
+                default_h2n_config: PathBuf::from(pd_server::DEFAULT_H2N_CONFIG_DIR),
+                dll_path: None,
+            },
+            webview_data_dir: tmp.join("wv2"),
+            settings_path: tmp.join("settings.json"),
+            runtime_info_path: tmp.join("runtime.json"),
+            ui_dist_found: true,
+            devtools: false,
+        };
+
+        let server = EmbeddedServer::start(&env).expect("embedded server should start");
+        assert!(server.bound_addr.port() > 0);
+        assert!(env.runtime_info_path.is_file());
+
+        // Hit live /api/health over TCP
+        let mut stream = TcpStream::connect(server.bound_addr).expect("connect to embedded server");
+        stream
+            .write_all(
+                format!(
+                    "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    server.bound_addr
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "unexpected response: {resp}");
+        assert!(resp.contains("\"status\":\"ok\""), "missing status ok: {resp}");
+
+        // Graceful shutdown must persist settings.json, clean runtime.json, and flush SQLite WAL
+        server.shutdown();
+        assert!(!env.runtime_info_path.exists());
+        assert!(env.settings_path.is_file());
+        let wal_path = db_path.join("meta.sqlite-wal");
+        let wal_len = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len, 0, "SQLite WAL should be flushed & truncated on shutdown");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn external_url_classifier_handles_bulochka_and_local_origins() {
+        assert!(is_external_http_url("https://bulochka.gg/account#keys"));
+        assert!(is_external_http_url("https://bulochka.gg/connect?token=abc"));
+        assert!(is_external_http_url("http://example.com/path"));
+        assert!(!is_external_http_url("http://127.0.0.1:47895/?hand_uid=42"));
+        assert!(!is_external_http_url("http://localhost:47895/"));
+        assert!(!is_external_http_url("http://[::1]:47895/"));
+        assert!(!is_external_http_url("javascript:alert(1)"));
+        assert!(!is_external_http_url("file:///C:/Windows/win.ini"));
+    }
+}

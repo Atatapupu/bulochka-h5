@@ -1,0 +1,1578 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Check,
+  Download,
+  ExternalLink,
+  FolderOpen,
+  Gift,
+  KeyRound,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Unplug,
+  Upload,
+} from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  AliasDto,
+  BulochkaStatusDto,
+  CustomStatDto,
+  PopupSummaryDto,
+  ResearchPresetDto,
+  SizingBucketsConfig,
+  UpdateStatusDto,
+} from '../api/types';
+import { useI18n } from '../i18n';
+import { useTheme, type UiTheme } from '../theme';
+import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
+import { Modal } from './Modal';
+import {
+  DEFAULT_BULOCHKA_MODELS,
+  getBulochkaModelButtonLabel,
+  getBulochkaModelTooltip,
+} from './bulochka/bulochkaModels';
+
+const DEFAULT_POSTFLOP_EDGES = [25, 40, 60, 90, 110, 175];
+const DEFAULT_PREFLOP_BB_EDGES = [2, 2.5, 3, 4, 5, 7];
+
+function parseNumericEdges(raw: string, integerOnly: boolean): number[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  // Support European decimal commas when users type `"2; 2,5; 3"` or `"2 2,5 3"` while preserving `"2, 2.5, 3"`
+  const tokens = /[;\s]/.test(trimmed) && !/,\s/.test(trimmed)
+    ? trimmed.split(/[;\s]+/).map((s) => s.replace(',', '.'))
+    : trimmed.split(/[\s,;]+/);
+  const nums = tokens
+    .map((s) => Number(s.trim().replace(',', '.')))
+    .filter((v) => Number.isFinite(v) && v > 0 && v <= (integerOnly ? 5000 : 500))
+    .map((v) => (integerOnly ? Math.round(v) : Math.round(v * 100) / 100));
+  const uniq = Array.from(new Set(nums)).sort((a, b) => a - b);
+  return uniq.slice(0, 16);
+}
+
+function previewEdgeLabels(edges: number[], unit: '%' | 'bb'): string[] {
+  if (edges.length === 0) return [];
+  const out: string[] = [`≤${edges[0]}${unit}`];
+  for (let i = 0; i < edges.length - 1; i++) {
+    out.push(`${edges[i]}–${edges[i + 1]}${unit}`);
+  }
+  out.push(`${edges[edges.length - 1]}${unit}+`);
+  return out;
+}
+
+interface SettingsModalProps {
+  open: boolean;
+  onClose: () => void;
+  appVersion?: string;
+  h2nConfigPath: string;
+  onChangeH2nConfigPath: (next: string) => void;
+  bulochkaStatus?: BulochkaStatusDto | null;
+  onBulochkaChanged?: () => void;
+  updateStatus?: UpdateStatusDto | null;
+  onUpdateStatusChanged?: (next: UpdateStatusDto) => void;
+  onPopupsChanged?: (selectPopupId?: number) => void;
+  onSizingChanged?: () => void;
+  onPresetsChanged?: () => void;
+  onSubjectsChanged?: () => void;
+  onCatalogChanged?: () => void;
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  onClose,
+  appVersion,
+  h2nConfigPath,
+  onChangeH2nConfigPath,
+  bulochkaStatus,
+  onBulochkaChanged,
+  updateStatus,
+  onUpdateStatusChanged,
+  onPopupsChanged,
+  onSizingChanged,
+  onPresetsChanged,
+  onSubjectsChanged,
+  onCatalogChanged,
+  onNotify,
+}) => {
+  const { lang, setLang, tr } = useI18n();
+  const { theme, setTheme } = useTheme();
+
+  const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
+  const [selectedPopupIds, setSelectedPopupIds] = useState<Set<number>>(new Set());
+  const [presets, setPresets] = useState<ResearchPresetDto[]>([]);
+  const [selectedPresetIds, setSelectedPresetIds] = useState<Set<number>>(new Set());
+  const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
+  const [incCustomStats, setIncCustomStats] = useState(true);
+  const [incResearchPresets, setIncResearchPresets] = useState(true);
+  const [incAliases, setIncAliases] = useState(true);
+  const [incSizing, setIncSizing] = useState(true);
+  const [busyExport, setBusyExport] = useState(false);
+  const [busyImport, setBusyImport] = useState(false);
+  const [busyStarter, setBusyStarter] = useState(false);
+
+  const [postflopDraft, setPostflopDraft] = useState(DEFAULT_POSTFLOP_EDGES.join(', '));
+  const [preflopDraft, setPreflopDraft] = useState(DEFAULT_PREFLOP_BB_EDGES.join(', '));
+  const [savingSizing, setSavingSizing] = useState(false);
+
+  const [h2nDraft, setH2nDraft] = useState(h2nConfigPath);
+  const [h2nConnected, setH2nConnected] = useState(Boolean(h2nConfigPath.trim()));
+
+  // Bulochka.gg integration state
+  const [bulLocal, setBulLocal] = useState<BulochkaStatusDto | null>(bulochkaStatus ?? null);
+  const [bulKeyDraft, setBulKeyDraft] = useState('');
+  const [bulBusy, setBulBusy] = useState(false);
+
+  // Verified updates state
+  const [updLocal, setUpdLocal] = useState<UpdateStatusDto | null>(updateStatus ?? null);
+  const [updBusy, setUpdBusy] = useState<'check' | 'download' | 'launch' | 'prefs' | null>(null);
+
+  useEffect(() => {
+    if (bulochkaStatus !== undefined) setBulLocal(bulochkaStatus);
+  }, [bulochkaStatus]);
+
+  useEffect(() => {
+    if (updateStatus !== undefined) setUpdLocal(updateStatus);
+  }, [updateStatus]);
+
+  const refreshUpdateStatus = async () => {
+    try {
+      const st = await api.getUpdateStatus();
+      setUpdLocal(st);
+      onUpdateStatusChanged?.(st);
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    setUpdBusy('check');
+    try {
+      const st = await api.checkForUpdates();
+      setUpdLocal(st);
+      onUpdateStatusChanged?.(st);
+      if (st.status === 'not_configured') {
+        onNotify(
+          'info',
+          tr(
+            'Ключ подписи Ed25519 ещё не привязан к этой сборке — автопроверка отключена.',
+            'Ed25519 signing key is not embedded in this build yet.'
+          )
+        );
+      } else if (st.status === 'update_available') {
+        onNotify(
+          'good',
+          tr(`Доступна проверенная версия v${st.latest_version}`, `Verified update v${st.latest_version} available`)
+        );
+      } else if (st.status === 'up_to_date') {
+        onNotify('good', tr('Установлена актуальная версия', 'You are on the latest version'));
+      } else if (st.status === 'error' && st.error) {
+        onNotify('bad', st.error);
+      }
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка проверки обновлений', 'Update check failed'));
+    } finally {
+      setUpdBusy(null);
+    }
+  };
+
+  const handleToggleAutoCheckUpdates = async (checked: boolean) => {
+    setUpdBusy('prefs');
+    try {
+      const st = await api.setUpdatePreferences(checked);
+      setUpdLocal(st);
+      onUpdateStatusChanged?.(st);
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось сохранить настройку', 'Failed to save update setting'));
+    } finally {
+      setUpdBusy(null);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    setUpdBusy('download');
+    try {
+      const st = await api.downloadUpdate();
+      setUpdLocal(st);
+      onUpdateStatusChanged?.(st);
+      onNotify(
+        'good',
+        tr('Файл .msi скачан и прошёл проверку SHA-256', 'Installer .msi downloaded and verified via SHA-256')
+      );
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка загрузки обновления', 'Update download failed'));
+    } finally {
+      setUpdBusy(null);
+    }
+  };
+
+  const handleLaunchUpdateInstaller = async () => {
+    setUpdBusy('launch');
+    try {
+      const st = await api.launchUpdateInstaller();
+      setUpdLocal(st);
+      onUpdateStatusChanged?.(st);
+      onNotify(
+        'info',
+        tr('Запущен установщик .msi. Закройте Hand2Note 5 во время установки, если мастер попросит.', 'Launched .msi installer wizard.')
+      );
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось запустить установщик', 'Failed to launch installer'));
+    } finally {
+      setUpdBusy(null);
+    }
+  };
+
+  const handleOpenUpdatesFolder = async () => {
+    try {
+      await api.openUpdatesFolder();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось открыть папку', 'Failed to open updates folder'));
+    }
+  };
+
+  const refreshBulochka = async (forceRefresh = false) => {
+    try {
+      const st = await api.bulochkaStatus(forceRefresh);
+      setBulLocal(st);
+      if (forceRefresh) onBulochkaChanged?.();
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  const handleBulConnect = async () => {
+    const k = bulKeyDraft.trim();
+    if (!k) return;
+    setBulBusy(true);
+    try {
+      const st = await api.bulochkaConnect({ api_key: k });
+      setBulLocal(st);
+      setBulKeyDraft('');
+      onBulochkaChanged?.();
+      onNotify('good', tr('API-ключ Bulochka.gg подключён', 'Bulochka.gg API key connected'));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось подключить ключ', 'Failed to connect key'));
+    } finally {
+      setBulBusy(false);
+    }
+  };
+
+  const handleBulBrowserConnect = async () => {
+    setBulBusy(true);
+    try {
+      const res = await api.bulochkaStartBrowserConnect();
+      const url = res.auth_url || res.open_url;
+      if (url) window.open(url, '_blank', 'noopener');
+      onNotify(
+        'info',
+        tr(
+          'Открыли bulochka.gg — войдите по коду на почту, и ключ привяжется автоматически.',
+          'Opened bulochka.gg — sign in via email code and your key links automatically.'
+        )
+      );
+      let tries = 0;
+      const timer = window.setInterval(async () => {
+        tries += 1;
+        if (tries > 45) {
+          window.clearInterval(timer);
+          return;
+        }
+        try {
+          const st = await api.bulochkaStatus(true);
+          if (st.connected) {
+            window.clearInterval(timer);
+            setBulLocal(st);
+            onBulochkaChanged?.();
+            onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+          }
+        } catch {
+          // ignore
+        }
+      }, 2500);
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска входа', 'Failed to start browser link'));
+    } finally {
+      setBulBusy(false);
+    }
+  };
+
+  const handleBulDisconnect = async () => {
+    setBulBusy(true);
+    try {
+      const st = await api.bulochkaDisconnect();
+      setBulLocal(st);
+      onBulochkaChanged?.();
+      onNotify('info', tr('Ключ Bulochka.gg отключён (локальный кэш сохранён)', 'Bulochka.gg key disconnected (local cache kept)'));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка отключения', 'Disconnect failed'));
+    } finally {
+      setBulBusy(false);
+    }
+  };
+
+  const handleBulPrefs = async (patch: { ask_model?: string; show_promo_without_key?: boolean }) => {
+    try {
+      const st = await api.bulochkaPreferences(patch);
+      setBulLocal(st);
+      onBulochkaChanged?.();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка сохранения настроек Bulochka.gg', 'Failed to save Bulochka.gg prefs'));
+    }
+  };
+
+  const refreshData = async () => {
+    try {
+      const [pRes, sRes, prRes, csRes, alRes] = await Promise.all([
+        api.listPopups(),
+        api.getSettings(),
+        api.listResearchPresets().catch(() => ({ presets: [] as ResearchPresetDto[] })),
+        api.listCustomStats().catch(() => ({ stats: [] as CustomStatDto[] })),
+        api.listAliases().catch(() => ({ aliases: [] as AliasDto[] })),
+      ]);
+      setPopups(pRes.popups);
+      setSelectedPopupIds(new Set(pRes.popups.map((p) => p.popup_id)));
+      setPresets(prRes.presets);
+      setSelectedPresetIds(new Set(prRes.presets.map((p) => p.preset_id)));
+      setCustomStats(csRes.stats);
+      setAliases(alRes.aliases);
+      const dir = (sRes.h2n_config_dir ?? '').trim();
+      setH2nDraft(dir);
+      setH2nConnected(Boolean(dir));
+      if (sRes.sizing_buckets) {
+        setPostflopDraft(sRes.sizing_buckets.postflop_pot_edges.join(', '));
+        setPreflopDraft(sRes.sizing_buckets.preflop_bb_edges.join(', '));
+      }
+    } catch {
+      // ignore transient error
+    }
+  };
+
+  useEffect(() => {
+    if (open) {
+      void refreshData();
+      void refreshBulochka(false);
+      void refreshUpdateStatus();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
+
+  const updDisplay = updLocal ?? updateStatus ?? null;
+  const updNotes = updDisplay
+    ? (lang === 'ru' ? updDisplay.notes_ru || updDisplay.notes_en : updDisplay.notes_en || updDisplay.notes_ru)
+    : null;
+  const updRepoUrl = `https://github.com/${updDisplay?.repo || 'Atatapupu/bulochka-h5'}`;
+
+  const parsedPostflop = useMemo(() => parseNumericEdges(postflopDraft, true), [postflopDraft]);
+  const parsedPreflop = useMemo(() => parseNumericEdges(preflopDraft, false), [preflopDraft]);
+  const postflopPreview = useMemo(() => previewEdgeLabels(parsedPostflop, '%'), [parsedPostflop]);
+  const preflopPreview = useMemo(() => previewEdgeLabels(parsedPreflop, 'bb'), [parsedPreflop]);
+
+  const handleExportPack = async (
+    overridePopupIds?: number[],
+    defaultFileName?: string,
+    overridePresetIds?: number[]
+  ) => {
+    setBusyExport(true);
+    try {
+      const singlePopup = overridePopupIds !== undefined;
+      const singlePreset = overridePresetIds !== undefined;
+      const ids = singlePopup ? overridePopupIds : singlePreset ? [] : Array.from(selectedPopupIds);
+      const presetIds = singlePreset
+        ? overridePresetIds
+        : singlePopup
+          ? []
+          : incResearchPresets
+            ? Array.from(selectedPresetIds)
+            : [];
+      const includePresets = singlePreset ? true : singlePopup ? false : incResearchPresets && presetIds.length > 0;
+      const saveDlg = await api.saveFile({
+        title: tr('Экспорт пакета настроек (.pdpack.json)', 'Export Config Pack (.pdpack.json)'),
+        default_name: defaultFileName ?? 'hand2note5-config.pdpack.json',
+        filters: [
+          { name: 'Hand2Note 5 Pack (.pdpack.json)', extensions: ['json'] },
+        ],
+      });
+      if (saveDlg.cancelled) return;
+
+      const outputPath = saveDlg.path ?? null;
+      const res = await api.exportConfigPack({
+        popup_ids: ids,
+        include_all_popups: false,
+        include_custom_stats: singlePopup || singlePreset ? false : incCustomStats,
+        auto_include_popup_custom_stats: true,
+        include_sizing_buckets: singlePopup || singlePreset ? false : incSizing,
+        include_research_presets: includePresets,
+        preset_ids: includePresets ? presetIds : undefined,
+        include_aliases: singlePopup || singlePreset ? false : incAliases,
+        output_path: outputPath,
+      });
+
+      if (!outputPath && res.pack) {
+        const blob = new Blob([JSON.stringify(res.pack, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = defaultFileName ?? 'hand2note5-config.pdpack.json';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
+
+      onNotify(
+        'good',
+        tr(
+          `Экспортировано: попапов ${res.popups_count}, алиасов ${res.aliases_count ?? 0}, статов ${res.custom_stats_count}, шаблонов ${res.research_presets_count} (${fmtBytes(res.bytes_written)})`,
+          `Exported: ${res.popups_count} popups, ${res.aliases_count ?? 0} aliases, ${res.custom_stats_count} stats, ${res.research_presets_count} templates (${fmtBytes(res.bytes_written)})`
+        )
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка экспорта настроек', 'Failed to export config pack')
+      );
+    } finally {
+      setBusyExport(false);
+    }
+  };
+
+  const handleImportPack = async () => {
+    setBusyImport(true);
+    try {
+      const pick = await api.pickFiles({
+        title: tr('Импорт пакета настроек (.pdpack.json)', 'Import Config Pack (.pdpack.json)'),
+        multiple: false,
+        filters: [{ name: 'Hand2Note 5 Pack / JSON', extensions: ['json'] }],
+      });
+      if (pick.cancelled || pick.paths.length === 0) return;
+      const res = await api.importConfigPack({
+        file_path: pick.paths[0],
+        import_popups: true,
+        import_custom_stats: true,
+        import_sizing_buckets: true,
+        import_research_presets: true,
+        import_aliases: true,
+      });
+      await refreshData();
+      if (res.popups_imported > 0) {
+        onPopupsChanged?.(res.first_popup_id ?? undefined);
+      }
+      if (res.custom_stats_imported > 0) {
+        onCatalogChanged?.();
+      }
+      if (res.research_presets_imported > 0) {
+        onPresetsChanged?.();
+      }
+      if ((res.aliases_imported ?? 0) > 0) {
+        onSubjectsChanged?.();
+      }
+      if (res.sizing_buckets_updated) {
+        onSizingChanged?.();
+      }
+      onNotify(
+        'good',
+        tr(
+          `Импортировано: попапов ${res.popups_imported}, алиасов ${res.aliases_imported ?? 0}, статов ${res.custom_stats_imported}, шаблонов ${res.research_presets_imported}${res.sizing_buckets_updated ? ', сайзинги обновлены' : ''}`,
+          `Imported: ${res.popups_imported} popups, ${res.aliases_imported ?? 0} aliases, ${res.custom_stats_imported} stats, ${res.research_presets_imported} templates${res.sizing_buckets_updated ? ', sizing updated' : ''}`
+        )
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка импорта пакета', 'Failed to import config pack')
+      );
+    } finally {
+      setBusyImport(false);
+    }
+  };
+
+  const handleSaveSizing = async (overridePostflop?: number[], overridePreflop?: number[]) => {
+    const postEdges = overridePostflop ?? parsedPostflop;
+    const preEdges = overridePreflop ?? parsedPreflop;
+    if (postEdges.length === 0 || preEdges.length === 0) {
+      onNotify(
+        'bad',
+        tr('Укажите хотя бы одну положительную границу сайзинга', 'Enter at least one positive sizing boundary')
+      );
+      return;
+    }
+    setSavingSizing(true);
+    try {
+      const payload: SizingBucketsConfig = {
+        postflop_pot_edges: postEdges,
+        preflop_bb_edges: preEdges,
+      };
+      const updated = await api.saveSettings({ sizing_buckets: payload });
+      if (updated.sizing_buckets) {
+        setPostflopDraft(updated.sizing_buckets.postflop_pot_edges.join(', '));
+        setPreflopDraft(updated.sizing_buckets.preflop_bb_edges.join(', '));
+      }
+      onSizingChanged?.();
+      onNotify(
+        'good',
+        tr('Границы сайзингов сохранены (действуют сразу в инспекторе)', 'Sizing buckets saved (live in Stat Inspector)')
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка сохранения сайзингов', 'Failed to save sizing buckets')
+      );
+    } finally {
+      setSavingSizing(false);
+    }
+  };
+
+  const handlePickH2nDir = async () => {
+    try {
+      const res = await api.pickFolder({
+        title: tr('Выбрать папку Hand2Note 3 Config', 'Select Hand2Note 3 Config Folder'),
+        initial_dir: h2nDraft.trim() || undefined,
+      });
+      if (!res.cancelled && res.path) {
+        const picked = cleanPath(res.path);
+        setH2nDraft(picked);
+        onChangeH2nConfigPath(picked);
+        setH2nConnected(true);
+        onNotify('good', tr('Папка Hand2Note 3 Config подключена', 'Hand2Note 3 Config folder connected'));
+      }
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка выбора папки', 'Folder picker error'));
+    }
+  };
+
+  const handleSaveH2nDir = () => {
+    const trimmed = h2nDraft.trim();
+    onChangeH2nConfigPath(trimmed);
+    setH2nConnected(Boolean(trimmed));
+    onNotify(
+      'good',
+      trimmed
+        ? tr('Путь к Hand2Note 3 Config сохранён', 'Hand2Note 3 Config path saved')
+        : tr('Папка Hand2Note 3 Config отключена', 'Hand2Note 3 Config disconnected')
+    );
+  };
+
+  const handleDisconnectH2n = () => {
+    setH2nDraft('');
+    setH2nConnected(false);
+    onChangeH2nConfigPath('');
+    onNotify(
+      'info',
+      tr('Папка Hand2Note 3 Config отключена', 'Hand2Note 3 Config disconnected')
+    );
+  };
+
+  const handleCreateStarter = async () => {
+    setBusyStarter(true);
+    try {
+      const created = await api.createStarterPopup();
+      await refreshData();
+      onPopupsChanged?.(created.popup_id);
+      onNotify(
+        'good',
+        tr(`Создан стартовый попап «${created.name}»`, `Created starter popup "${created.name}"`)
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Не удалось создать стартовый попап', 'Failed to create starter popup')
+      );
+    } finally {
+      setBusyStarter(false);
+    }
+  };
+
+  const handleDeletePopup = async (p: PopupSummaryDto) => {
+    const ok = window.confirm(
+      tr(`Удалить попап «${cleanText(p.name)}»?`, `Delete popup "${cleanText(p.name)}"?`)
+    );
+    if (!ok) return;
+    try {
+      await api.deletePopup(p.popup_id);
+      await refreshData();
+      onPopupsChanged?.();
+      onNotify('info', tr(`Попап «${cleanText(p.name)}» удалён`, `Deleted popup "${cleanText(p.name)}"`));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления попапа', 'Failed to delete popup'));
+    }
+  };
+
+  const togglePopupSel = (pid: number) => {
+    setSelectedPopupIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+
+  const togglePresetSel = (pid: number) => {
+    setSelectedPresetIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(pid)) next.delete(pid);
+      else next.add(pid);
+      return next;
+    });
+  };
+
+  const handleDeletePreset = async (pr: ResearchPresetDto) => {
+    const ok = window.confirm(
+      tr(`Удалить шаблон ресерча «${pr.name}»?`, `Delete research template "${pr.name}"?`)
+    );
+    if (!ok) return;
+    try {
+      await api.deleteResearchPreset(pr.preset_id);
+      await refreshData();
+      onPresetsChanged?.();
+      onNotify('info', tr(`Шаблон «${pr.name}» удалён`, `Deleted template "${pr.name}"`));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
+    }
+  };
+
+  const handleDeleteCustomStat = async (st: CustomStatDto) => {
+    const ok = window.confirm(
+      tr(`Удалить кастомный стат «${st.stat_id}»?`, `Delete custom stat "${st.stat_id}"?`)
+    );
+    if (!ok) return;
+    try {
+      await api.deleteCustomStat(st.stat_id);
+      await refreshData();
+      onCatalogChanged?.();
+      onNotify('info', tr(`Стат «${st.stat_id}» удалён`, `Deleted stat "${st.stat_id}"`));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления стата', 'Failed to delete stat'));
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      size="wide"
+      title={tr('Настройки и перенос конфигов', 'Settings & Config Packs')}
+      footer={
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 10 }}>
+          <span className="faint mono" style={{ fontSize: 11.5 }}>
+            {appVersion ? `Hand2Note 5 · v${appVersion}` : 'Hand2Note 5'}
+          </span>
+          <button type="button" className="pd-btn sm gold" onClick={onClose}>
+            {tr('Готово', 'Done')}
+          </button>
+        </div>
+      }
+    >
+      <div style={{ display: 'grid', gap: 14 }}>
+        {/* 1. Interface Theme & Language */}
+        <section className="sb-street-card" style={{ gap: 12 }}>
+          <div style={{ display: 'grid', gap: 8 }}>
+            <b style={{ fontSize: 13.5 }}>{tr('Тема оформления', 'Theme')}</b>
+            <div className="theme-picker-grid" role="group" aria-label={tr('Тема оформления', 'Theme')}>
+              {(
+                [
+                  {
+                    id: 'dark' as UiTheme,
+                    label: tr('Тёмная', 'Dark'),
+                    bg: '#111315',
+                    panel: '#1d2126',
+                    accent: '#e8b873',
+                    hero: '#3ddc84',
+                    bar: '#35383a',
+                  },
+                  {
+                    id: 'light' as UiTheme,
+                    label: tr('Светлая', 'Light'),
+                    bg: '#efede8',
+                    panel: '#ffffff',
+                    accent: '#b86f12',
+                    hero: '#15803d',
+                    bar: '#cdc8bc',
+                  },
+                  {
+                    id: 'neon' as UiTheme,
+                    label: 'Neon',
+                    bg: '#070a14',
+                    panel: '#121a34',
+                    accent: '#00e5ff',
+                    hero: '#a855f7',
+                    bar: '#2b3966',
+                  },
+                ] as const
+              ).map((t) => {
+                const active = theme === t.id;
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    className="theme-card"
+                    aria-pressed={active}
+                    onClick={() => setTheme(t.id)}
+                  >
+                    <div
+                      className="theme-card-preview"
+                      style={{
+                        background: t.bg,
+                        boxShadow:
+                          t.id === 'neon'
+                            ? 'inset 0 0 0 1px rgba(0, 229, 255, 0.35), 0 0 10px rgba(0, 229, 255, 0.14)'
+                            : undefined,
+                      }}
+                    >
+                      <div className="theme-card-preview-top">
+                        <span className="theme-card-bar" style={{ background: t.bar }} />
+                        <span
+                          className="theme-card-dot"
+                          style={{
+                            background: t.accent,
+                            boxShadow: t.id === 'neon' ? '0 0 8px #00e5ff' : undefined,
+                          }}
+                        />
+                      </div>
+                      <div className="theme-card-preview-rows">
+                        <span className="theme-card-pill" style={{ background: t.panel }} />
+                        <span className="theme-card-pill" style={{ background: t.accent, opacity: 0.85 }} />
+                        <span className="theme-card-pill" style={{ background: t.hero, opacity: 0.8 }} />
+                      </div>
+                    </div>
+                    <div className="theme-card-foot">
+                      <span className="theme-card-name">{t.label}</span>
+                      {active ? (
+                        <span className="theme-card-check" aria-hidden="true">
+                          <Check size={11} strokeWidth={3} />
+                        </span>
+                      ) : null}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              paddingTop: 10,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <b style={{ fontSize: 13.5 }}>{tr('Язык интерфейса', 'Interface Language')}</b>
+            <div className="pd-seg" role="group" aria-label={tr('Язык', 'Language')}>
+              <button type="button" aria-pressed={lang === 'ru'} onClick={() => setLang('ru')}>
+                Русский (RU)
+              </button>
+              <button type="button" aria-pressed={lang === 'en'} onClick={() => setLang('en')}>
+                English (EN)
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* 1a. Verified Signed Updates & Security */}
+        <section className="sb-street-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 }}>
+              <b style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <ShieldCheck size={14} style={{ color: 'var(--accent)' }} />
+                {tr('Обновления и безопасность', 'Updates & Security')}
+              </b>
+              <span className="pd-badge mono" style={{ fontSize: 10.5 }}>
+                v{updDisplay?.current_version || appVersion || '—'}
+              </span>
+              {updDisplay?.status === 'update_available' ? (
+                <span className="pd-badge gold" style={{ fontSize: 10.5 }}>
+                  {tr(`Доступна v${updDisplay.latest_version} · Ed25519 ✓`, `Update v${updDisplay.latest_version} · Ed25519 ✓`)}
+                </span>
+              ) : updDisplay?.status === 'up_to_date' ? (
+                <span className="pd-badge green" style={{ fontSize: 10.5 }}>
+                  {tr('Актуальная версия', 'Up to date')}
+                </span>
+              ) : updDisplay?.status === 'error' ? (
+                <span className="pd-badge" style={{ fontSize: 10.5, color: 'var(--bad, #f87171)' }}>
+                  {tr('Ошибка проверки', 'Check failed')}
+                </span>
+              ) : !updDisplay || !updDisplay.key_configured || updDisplay.status === 'not_configured' ? (
+                <span className="pd-badge" style={{ fontSize: 10.5 }}>
+                  {tr('Ключ подписи не привязан', 'Signing key not configured')}
+                </span>
+              ) : (
+                <span className="pd-badge" style={{ fontSize: 10.5 }}>
+                  {tr('Ожидание проверки', 'Not checked')}
+                </span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              className="pd-btn xs"
+              disabled={updBusy !== null}
+              onClick={() => void handleCheckUpdates()}
+            >
+              <RefreshCw size={12} />
+              {updBusy === 'check'
+                ? tr('Проверка…', 'Checking…')
+                : tr('Проверить обновления', 'Check for Updates')}
+            </button>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <a
+              href={updRepoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="pd-btn xs ghost"
+              style={{ textDecoration: 'none' }}
+            >
+              <ExternalLink size={12} />
+              <span>{updDisplay?.repo || 'Atatapupu/bulochka-h5'}</span>
+            </a>
+
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={updDisplay?.auto_check_updates ?? true}
+                disabled={updBusy === 'prefs'}
+                onChange={(e) => void handleToggleAutoCheckUpdates(e.target.checked)}
+              />
+              <span>
+                {tr(
+                  'Проверять наличие обновлений при запуске (только метаданные, без автоустановки)',
+                  'Check for update metadata on startup (never auto-installs)'
+                )}
+              </span>
+            </label>
+          </div>
+
+          {updDisplay?.status === 'update_available' ? (
+            <div
+              style={{
+                display: 'grid',
+                gap: 8,
+                padding: '10px 12px',
+                borderRadius: 8,
+                background: 'var(--surface-2, rgba(255,255,255,0.03))',
+                border: '1px solid var(--accent-border, rgba(232,184,115,0.3))',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <b className="mono" style={{ fontSize: 13 }}>
+                    v{updDisplay.latest_version}
+                  </b>
+                  {updDisplay.commit ? (
+                    <span className="faint mono" style={{ fontSize: 11.5 }}>
+                      commit {updDisplay.commit.slice(0, 10)}
+                    </span>
+                  ) : null}
+                  {updDisplay.msi_size_bytes ? (
+                    <span className="faint mono" style={{ fontSize: 11.5 }}>
+                      {fmtBytes(updDisplay.msi_size_bytes)}
+                    </span>
+                  ) : null}
+                </div>
+                {updDisplay.release_url ? (
+                  <a
+                    href={updDisplay.release_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="pd-btn xs ghost"
+                    style={{ textDecoration: 'none' }}
+                  >
+                    <ExternalLink size={12} />
+                    <span>GitHub Release</span>
+                  </a>
+                ) : null}
+              </div>
+
+              {updNotes ? (
+                <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>{updNotes}</div>
+              ) : null}
+
+              {updDisplay.msi_sha256 ? (
+                <div className="faint mono" style={{ fontSize: 11, wordBreak: 'break-all', overflowWrap: 'anywhere' }}>
+                  SHA-256: {updDisplay.msi_sha256}
+                </div>
+              ) : null}
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                {!updDisplay.downloaded_verified ? (
+                  <button
+                    type="button"
+                    className="pd-btn sm gold"
+                    disabled={updBusy !== null}
+                    onClick={() => void handleDownloadUpdate()}
+                  >
+                    <Download size={13} />
+                    {updBusy === 'download'
+                      ? tr('Скачивание и проверка…', 'Downloading & verifying…')
+                      : tr('Скачать и проверить SHA-256', 'Download & Verify SHA-256')}
+                  </button>
+                ) : (
+                  <>
+                    <span className="pd-badge green" style={{ fontSize: 11 }}>
+                      {tr('SHA-256 подтверждён', 'SHA-256 verified')}
+                    </span>
+                    <button
+                      type="button"
+                      className="pd-btn sm gold"
+                      disabled={updBusy !== null}
+                      onClick={() => void handleLaunchUpdateInstaller()}
+                    >
+                      <Check size={13} />
+                      {updBusy === 'launch'
+                        ? tr('Запуск…', 'Launching…')
+                        : tr('Запустить установщик (.msi)', 'Run Installer (.msi)')}
+                    </button>
+                    <button
+                      type="button"
+                      className="pd-btn sm"
+                      onClick={() => void handleOpenUpdatesFolder()}
+                    >
+                      <FolderOpen size={13} />
+                      {tr('Открыть папку', 'Open Folder')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {updDisplay?.status === 'error' && updDisplay.error ? (
+            <div style={{ fontSize: 12, color: 'var(--bad, #f87171)', overflowWrap: 'anywhere' }}>
+              {updDisplay.error}
+            </div>
+          ) : null}
+
+          <div className="faint" style={{ fontSize: 11.5, lineHeight: 1.45 }}>
+            {tr(
+              'Скачивание и установка никогда не запускаются автоматически. Каждый файл .msi проверяется по вшитому ключу Ed25519 и SHA-256.',
+              'Downloads and installs never run automatically. Every .msi is verified via embedded Ed25519 key and SHA-256.'
+            )}
+          </div>
+        </section>
+
+        {/* 1b. Bulochka.gg Integration (MTT Vychitka, 3 Models & Ask Bulochka) */}
+        <section className="sb-street-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <b style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Sparkles size={14} style={{ color: 'var(--accent)' }} />
+                {tr('Интеграция Bulochka.gg (Вычитка и разбор раздач)', 'Bulochka.gg Integration (Vychitka & Hand Review)')}
+              </b>
+              <span className={`pd-badge ${bulLocal?.connected ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
+                {bulLocal?.connected
+                  ? `${tr('Подключено', 'Connected')}${bulLocal.key_last4 ? ` · ••••${bulLocal.key_last4}` : ''}`
+                  : tr('Не подключено', 'Not connected')}
+              </span>
+            </div>
+            {bulLocal?.connected ? (
+              <div style={{ display: 'inline-flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="pd-btn xs ghost"
+                  disabled={bulBusy}
+                  onClick={() => void refreshBulochka(true)}
+                  title={tr('Обновить баланс с bulochka.gg', 'Refresh balance from bulochka.gg')}
+                >
+                  <RefreshCw size={12} />
+                  {tr('Обновить', 'Refresh')}
+                </button>
+                <button
+                  type="button"
+                  className="pd-btn xs ghost-danger"
+                  disabled={bulBusy}
+                  onClick={() => void handleBulDisconnect()}
+                >
+                  <Unplug size={12} />
+                  {tr('Отключить', 'Disconnect')}
+                </button>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="faint" style={{ fontSize: 12, lineHeight: 1.45 }}>
+            {tr(
+              'Вычитка турнирных раздач и разбор с Булочкой.',
+              'Tournament leak review and Bulochka AI analysis.'
+            )}
+          </div>
+
+          {bulLocal?.connected ? (
+            <>
+              <div className="bul-settings-balances">
+                <div className="bul-settings-stat">
+                  <small>{tr('Вычитка (раздачи)', 'Vychitka hands')}</small>
+                  <b>{bulLocal.account?.hands_left != null ? fmtInt(bulLocal.account.hands_left) : '--'}</b>
+                </div>
+                <div className="bul-settings-stat">
+                  <small>{tr('Полные разборы', 'Full hand evals')}</small>
+                  <b>
+                    {bulLocal.account?.eval_left != null
+                      ? fmtInt(bulLocal.account.eval_left)
+                      : tr('по 20 разд.', '20 hands ea.')}
+                  </b>
+                </div>
+                <div className="bul-settings-stat">
+                  <small>{tr('Кредиты Булочки', 'Bulochka credits')}</small>
+                  <b>{bulLocal.account?.credits_balance != null ? fmtInt(bulLocal.account.credits_balance) : '--'}</b>
+                </div>
+              </div>
+
+              {bulLocal.account?.trial?.active && bulLocal.account.trial.neon_reward_status === 'locked_need_hands' ? (
+                <div className="bul-reward-box">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontWeight: 700, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                      <Gift size={13} />
+                      {tr(
+                        `Награда триала: +${bulLocal.account.trial.neon_reward_credits ?? 5} кредитов Булочки (любые модели)`,
+                        `Trial reward: +${bulLocal.account.trial.neon_reward_credits ?? 5} Bulochka credits (any model)`
+                      )}
+                    </span>
+                    <span className="mono dim">
+                      {fmtInt(bulLocal.account.trial.neon_reward_hands_done ?? 0)} / {fmtInt(bulLocal.account.trial.neon_reward_hands_need ?? 5000)}
+                    </span>
+                  </div>
+                  <div className="bul-progress-track">
+                    <div
+                      className="bul-progress-fill"
+                      style={{
+                        width: `${Math.min(
+                          100,
+                          Math.round(
+                            ((bulLocal.account.trial.neon_reward_hands_done ?? 0) /
+                              Math.max(1, bulLocal.account.trial.neon_reward_hands_need ?? 5000)) *
+                              100
+                          )
+                        )}%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : null}
+
+              <div style={{ display: 'grid', gap: 6 }}>
+                <span className="dim" style={{ fontSize: 12 }}>
+                  {tr('Модель Булочки по умолчанию:', 'Default Bulochka model:')}
+                </span>
+                <div className="bul-model-pills">
+                  {(bulLocal.account?.ask_models?.length
+                    ? bulLocal.account.ask_models
+                    : DEFAULT_BULOCHKA_MODELS
+                  ).map((m) => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      className={`bul-dec-chip bul-model-pill ${bulLocal.ask_model === m.id ? 'active' : ''}`}
+                      onClick={() => void handleBulPrefs({ ask_model: m.id })}
+                      title={getBulochkaModelTooltip(m, lang)}
+                    >
+                      <span>{getBulochkaModelButtonLabel(m, lang)}</span>
+                      <span className="faint" style={{ fontSize: 10 }}>
+                        {m.credits} {tr('кр.', 'cr.')}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                {bulLocal.remote_error ? (
+                  <span style={{ fontSize: 11.5, color: 'var(--warn)' }}>{bulLocal.remote_error}</span>
+                ) : null}
+              </div>
+            </>
+          ) : (
+            <div style={{ display: 'grid', gap: 8 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="pd-btn sm gold"
+                  disabled={bulBusy}
+                  onClick={() => void handleBulBrowserConnect()}
+                >
+                  <ExternalLink size={13} />
+                  {tr('Подключить через bulochka.gg (1 клик)', 'Connect via bulochka.gg (1 click)')}
+                </button>
+                <input
+                  type="password"
+                  className="pd-input mono"
+                  style={{ flex: '1 1 200px', minWidth: 0, fontSize: 12.5 }}
+                  value={bulKeyDraft}
+                  onChange={(e) => setBulKeyDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && bulKeyDraft.trim()) void handleBulConnect();
+                  }}
+                  placeholder={tr('Или вставьте API-ключ vyk_…', 'Or paste API key vyk_…')}
+                />
+                <button
+                  type="button"
+                  className="pd-btn sm"
+                  disabled={bulBusy || !bulKeyDraft.trim()}
+                  onClick={() => void handleBulConnect()}
+                >
+                  <KeyRound size={13} />
+                  {tr('Подключить', 'Connect')}
+                </button>
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap', fontSize: 12 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, color: 'var(--dim)', cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={bulLocal?.show_promo_without_key ?? true}
+                    onChange={(e) => void handleBulPrefs({ show_promo_without_key: e.target.checked })}
+                  />
+                  {tr(
+                    'Показывать кнопку Bulochka.gg на турнирных раздачах без ключа',
+                    'Show Bulochka.gg button on tournament hands before connecting'
+                  )}
+                </label>
+                <a
+                  href={bulLocal?.keys_url || 'https://bulochka.gg/account#keys'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="pd-ext-link"
+                >
+                  {tr('Получить ключ на bulochka.gg →', 'Get key at bulochka.gg →')}
+                </a>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* 2. Portable Config Pack Export / Import */}
+        <section className="sb-street-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div>
+              <b style={{ fontSize: 13.5 }}>
+                {tr('Экспорт и импорт конфигов', 'Config Pack Export & Import')}
+              </b>
+              <div className="faint" style={{ fontSize: 12 }}>
+                {tr(
+                  'Бэкап и перенос попапов, статов, алиасов и шаблонов в один файл.',
+                  'Back up or transfer popups, stats, aliases, and templates in one file.'
+                )}
+              </div>
+            </div>
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <button
+                type="button"
+                className="pd-btn sm gold"
+                disabled={
+                  busyExport ||
+                  (selectedPopupIds.size === 0 &&
+                    !incCustomStats &&
+                    !(incResearchPresets && selectedPresetIds.size > 0) &&
+                    !(incAliases && aliases.length > 0) &&
+                    !incSizing)
+                }
+                onClick={() => void handleExportPack()}
+              >
+                <Download size={13} />
+                {busyExport ? tr('Экспорт...', 'Exporting...') : tr('Экспорт в файл…', 'Export to File…')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn sm"
+                disabled={busyImport}
+                onClick={() => void handleImportPack()}
+              >
+                <Upload size={13} />
+                {busyImport ? tr('Импорт...', 'Importing...') : tr('Импорт из файла…', 'Import from File…')}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, fontSize: 12.5, color: 'var(--dim)' }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={incAliases}
+                onChange={(e) => setIncAliases(e.target.checked)}
+              />
+              {tr(`Алиасы (${aliases.length})`, `Aliases (${aliases.length})`)}
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={incCustomStats}
+                onChange={(e) => setIncCustomStats(e.target.checked)}
+              />
+              {tr(`Кастомные статы (${customStats.length})`, `Custom stats (${customStats.length})`)}
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={incResearchPresets}
+                onChange={(e) => setIncResearchPresets(e.target.checked)}
+              />
+              {tr(`Шаблоны ресерчей (${selectedPresetIds.size}/${presets.length})`, `Research templates (${selectedPresetIds.size}/${presets.length})`)}
+            </label>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={incSizing}
+                onChange={(e) => setIncSizing(e.target.checked)}
+              />
+              {tr('Настройки бетсайзингов', 'Bet-sizing buckets')}
+            </label>
+            {popups.length > 0 ? (
+              <span className="faint">
+                {tr(
+                  `Попапов: ${selectedPopupIds.size} из ${popups.length}`,
+                  `Popups: ${selectedPopupIds.size} of ${popups.length}`
+                )}
+              </span>
+            ) : null}
+          </div>
+
+          {/* Installed Popups Management List */}
+          <div style={{ display: 'grid', gap: 6 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+              <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
+                {tr(`Установленные попапы (${popups.length})`, `Installed Popups (${popups.length})`)}
+              </span>
+              <button
+                type="button"
+                className="pd-btn xs"
+                disabled={busyStarter}
+                onClick={() => void handleCreateStarter()}
+              >
+                <Sparkles size={12} />
+                {busyStarter
+                  ? tr('Создание...', 'Creating...')
+                  : tr('Установить стартовый попап (NLH)', 'Install Starter Popup (NLH)')}
+              </button>
+            </div>
+            {popups.length === 0 ? (
+              <div className="faint" style={{ fontSize: 12, padding: '6px 0' }}>
+                {tr(
+                  'Попапов пока нет — импортируйте .pdpack.json, подключите Hand2Note 3 Config ниже или установите открытый стартовый попап.',
+                  'No popups installed yet — import a .pdpack.json file, connect Hand2Note 3 Config below, or install the open-source starter popup.'
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'grid', gap: 4, maxHeight: 165, overflowY: 'auto' }}>
+                {popups.map((p) => {
+                  const checked = selectedPopupIds.has(p.popup_id);
+                  const safeFile = `${cleanText(p.name).replace(/[\\/:*?"<>|]+/g, '_')}.pdpack.json`;
+                  return (
+                    <div
+                      key={p.popup_id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '5px 8px',
+                        borderRadius: 7,
+                        background: 'var(--panel)',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => togglePopupSel(p.popup_id)}
+                        aria-label={cleanText(p.name)}
+                      />
+                      <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {cleanText(p.name)}
+                      </b>
+                      <span className="pd-badge" style={{ fontSize: 10 }}>
+                        {p.page_count} {tr('вкл.', 'tabs')}
+                      </span>
+                      <span className="faint" style={{ fontSize: 11 }}>{p.source}</span>
+                      <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost icon-only"
+                          title={tr('Экспортировать только этот попап', 'Export only this popup')}
+                          onClick={() => void handleExportPack([p.popup_id], safeFile)}
+                        >
+                          <Download size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost-danger icon-only"
+                          title={tr('Удалить попап', 'Delete popup')}
+                          onClick={() => void handleDeletePopup(p)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Global Research Templates Management List */}
+          <div style={{ display: 'grid', gap: 6, paddingTop: 4, borderTop: '1px solid var(--line)' }}>
+            <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
+              {tr(`Шаблоны ресерчей (${presets.length})`, `Research Templates (${presets.length})`)}
+            </span>
+            {presets.length === 0 ? (
+              <div className="faint" style={{ fontSize: 12, padding: '2px 0' }}>
+                {tr(
+                  'Шаблонов пока нет — добавляйте Python-скрипты и наборы статов матрицы во вкладке «Ресерчи».',
+                  'No research templates yet — save Python scripts or Compare Matrix stat sets in the "Research" tab.'
+                )}
+              </div>
+            ) : (
+              <div style={{ display: 'grid', gap: 4, maxHeight: 150, overflowY: 'auto' }}>
+                {presets.map((pr) => {
+                  const checked = selectedPresetIds.has(pr.preset_id);
+                  const isMatrix = pr.kind === 'compare_matrix';
+                  const isPots = pr.kind === 'pots_report';
+                  const safeFile = `${cleanText(pr.name).replace(/[\\/:*?"<>|]+/g, '_')}.pdpack.json`;
+                  return (
+                    <div
+                      key={pr.preset_id}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        padding: '5px 8px',
+                        borderRadius: 7,
+                        background: 'var(--panel)',
+                        border: '1px solid var(--line)',
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => togglePresetSel(pr.preset_id)}
+                        aria-label={pr.name}
+                      />
+                      <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {pr.name}
+                      </b>
+                      <span className={`pd-badge ${isMatrix ? 'blue' : isPots ? 'green' : 'gold'}`} style={{ fontSize: 10 }}>
+                        {isMatrix ? tr('Матрица', 'Matrix') : isPots ? tr('Банки и позиции', 'Pots & Positions') : 'Python'}
+                      </span>
+                      <span className="faint mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {isMatrix
+                          ? `${Array.isArray(pr.params?.stats) ? pr.params.stats.length : 0} ${tr('стат.', 'stats')}`
+                          : isPots
+                            ? pr.description || tr('Шаблон фильтров', 'Filter preset')
+                            : pr.has_embedded_code
+                              ? tr('код встроен', 'embedded')
+                              : fileBasename(pr.script_path)}
+                      </span>
+                      <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost icon-only"
+                          title={tr('Экспортировать только этот шаблон', 'Export only this template')}
+                          onClick={() => void handleExportPack(undefined, safeFile, [pr.preset_id])}
+                        >
+                          <Download size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost-danger icon-only"
+                          title={tr('Удалить шаблон', 'Delete template')}
+                          onClick={() => void handleDeletePreset(pr)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Custom Stats Management List */}
+          {customStats.length > 0 ? (
+            <div style={{ display: 'grid', gap: 6, paddingTop: 4, borderTop: '1px solid var(--line)' }}>
+              <span className="dim" style={{ fontSize: 12, fontWeight: 650 }}>
+                {tr(`Кастомные статы (${customStats.length})`, `Custom Stats (${customStats.length})`)}
+              </span>
+              <div style={{ display: 'grid', gap: 4, maxHeight: 130, overflowY: 'auto' }}>
+                {customStats.map((st) => (
+                  <div
+                    key={st.stat_id}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      padding: '5px 8px',
+                      borderRadius: 7,
+                      background: 'var(--panel)',
+                      border: '1px solid var(--line)',
+                    }}
+                  >
+                    <b className="mono" style={{ fontSize: 12 }}>{st.stat_id}</b>
+                    {st.name && st.name !== st.stat_id ? (
+                      <span className="dim" style={{ fontSize: 12, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {st.name}
+                      </span>
+                    ) : null}
+                    <span className="pd-badge" style={{ fontSize: 10 }}>{st.kind}</span>
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost-danger icon-only"
+                      style={{ marginLeft: 'auto' }}
+                      title={tr('Удалить стат', 'Delete stat')}
+                      onClick={() => void handleDeleteCustomStat(st)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+        </section>
+
+        {/* 3. Editable Bet-Sizing Buckets */}
+        <section className="sb-street-card" style={{ gap: 10 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div>
+              <b style={{ fontSize: 13.5 }}>
+                {tr('Интервалы бетсайзинга', 'Bet-Sizing Buckets')}
+              </b>
+              <div className="faint" style={{ fontSize: 12 }}>
+                {tr('Границы через запятую.', 'Comma-separated upper bounds.')}
+              </div>
+            </div>
+            <div style={{ display: 'inline-flex', gap: 6 }}>
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                disabled={savingSizing}
+                onClick={() => {
+                  setPostflopDraft(DEFAULT_POSTFLOP_EDGES.join(', '));
+                  setPreflopDraft(DEFAULT_PREFLOP_BB_EDGES.join(', '));
+                  void handleSaveSizing(DEFAULT_POSTFLOP_EDGES, DEFAULT_PREFLOP_BB_EDGES);
+                }}
+              >
+                <RotateCcw size={12} />
+                {tr('По умолчанию', 'Reset Default')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn xs gold"
+                disabled={savingSizing}
+                onClick={() => void handleSaveSizing()}
+              >
+                <Save size={12} />
+                {savingSizing ? tr('Сохранение...', 'Saving...') : tr('Сохранить сайзинги', 'Save Sizing')}
+              </button>
+            </div>
+          </div>
+
+          <div className="db-create-grid" style={{ alignItems: 'start' }}>
+            <div className="form-row">
+              <label htmlFor="sizing-postflop-edges">
+                {tr('Постфлоп (% от банка)', 'Postflop (% of pot)')}
+              </label>
+              <input
+                id="sizing-postflop-edges"
+                className="pd-input mono"
+                style={{ fontSize: 12.5 }}
+                value={postflopDraft}
+                onChange={(e) => setPostflopDraft(e.target.value)}
+                placeholder="25, 40, 60, 90, 110, 175"
+              />
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {postflopPreview.map((lbl) => (
+                  <span key={lbl} className="pd-badge" style={{ fontSize: 10.5 }}>
+                    {lbl}
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="form-row">
+              <label htmlFor="sizing-preflop-edges">
+                {tr('Префлоп (в bb)', 'Preflop (in bb)')}
+              </label>
+              <input
+                id="sizing-preflop-edges"
+                className="pd-input mono"
+                style={{ fontSize: 12.5 }}
+                value={preflopDraft}
+                onChange={(e) => setPreflopDraft(e.target.value)}
+                placeholder="2, 2.5, 3, 4, 5, 7"
+              />
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                {preflopPreview.map((lbl) => (
+                  <span key={lbl} className="pd-badge" style={{ fontSize: 10.5 }}>
+                    {lbl}
+                  </span>
+                ))}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 4. Optional Hand2Note 3 Config Folder Connection + Clean Disconnect */}
+        <section className="sb-street-card" style={{ gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+              <b style={{ fontSize: 13.5 }}>
+                {tr('Папка Hand2Note 3 Config (опционально)', 'Hand2Note 3 Config Folder (optional)')}
+              </b>
+              <span className={`pd-badge ${h2nConnected ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
+                {h2nConnected ? tr('Подключено', 'Connected') : tr('Не подключено', 'Not connected')}
+              </span>
+            </div>
+            {h2nConnected ? (
+              <button
+                type="button"
+                className="pd-btn xs ghost-danger"
+                onClick={handleDisconnectH2n}
+                title={tr('Отключить папку Hand2Note 3 Config', 'Disconnect Hand2Note 3 Config folder')}
+              >
+                <Unplug size={12} />
+                {tr('Отключить', 'Disconnect')}
+              </button>
+            ) : null}
+          </div>
+
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <input
+              id="settings-h2n-cfg"
+              className="pd-input mono"
+              style={{ flex: '1 1 220px', minWidth: 0, fontSize: 12.5 }}
+              value={h2nDraft}
+              onChange={(e) => setH2nDraft(e.target.value)}
+              placeholder={tr('Не задана — укажите при необходимости импорта из H2N3', 'Not set — pick a folder to import H2N3 configs')}
+            />
+            <button
+              type="button"
+              className="pd-btn sm"
+              onClick={() => void handlePickH2nDir()}
+            >
+              <FolderOpen size={13} />
+              {tr('Папка…', 'Browse…')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              disabled={h2nDraft.trim() === h2nConfigPath.trim()}
+              onClick={handleSaveH2nDir}
+            >
+              <Save size={13} />
+              {tr('Сохранить', 'Save')}
+            </button>
+          </div>
+          <span className="faint" style={{ fontSize: 12 }}>
+            {tr(
+              'Нужна только для импорта ваших попапов (.profile) и алиасов (.alias) из Hand2Note 3. Можно отключить в любой момент — уже импортированные попапы останутся.',
+              'Only needed to import legacy popups (.profile) and aliases (.alias) from Hand2Note 3. Disconnecting keeps already imported popups.'
+            )}
+          </span>
+        </section>
+      </div>
+    </Modal>
+  );
+};

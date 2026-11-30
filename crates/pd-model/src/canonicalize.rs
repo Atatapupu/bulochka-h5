@@ -1,0 +1,1163 @@
+use crate::binary::{EventV2Rec, HandRec, PlayerHandRec};
+use crate::card::{Card, NO_CARD};
+use crate::event::{ev_flags, ActionKind, Street};
+use crate::hand::{hand_flags, pf_flags, HandAccounting, Position, QuarantineReason, RawParsedHand};
+use crate::room::{compute_hand_dedup_key, Units};
+
+/// Fully verified and enriched canonical hand ready for storage and EV calculation.
+#[derive(Clone, Debug)]
+pub struct CanonicalHand {
+    pub hand_rec: HandRec,
+    pub events: Vec<EventV2Rec>,
+    pub players: Vec<CanonicalPlayer>,
+    pub accounting: HandAccounting,
+    pub room_hand_id: String,
+    pub tournament_id: Option<String>,
+    pub table_name: String,
+    pub raw_text: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CanonicalPlayer {
+    pub player_name: String,
+    pub rec: PlayerHandRec,
+    pub total_put_in: Units,
+    pub total_returned: Units,
+    pub total_collected: Units,
+    pub folded_street: Option<Street>,
+    pub is_allin: bool,
+    pub allin_street: Option<Street>,
+}
+
+/// Assign canonical positions (`BTN/SB/BB/UTG/...`) to active seats clockwise after `button_seat`.
+/// Returns `(positions_by_seat_idx, seat_extra_flags, is_hu_table, has_dead_sb)`.
+fn assign_positions(raw: &RawParsedHand) -> (Vec<Position>, Vec<u64>, bool, bool) {
+    let n = raw.seats.len();
+    let mut positions = vec![Position::Unknown; n];
+    let mut extra = vec![0u64; n];
+    if n < 2 {
+        return (positions, extra, false, false);
+    }
+
+    // Sort active seat indices clockwise by physical seat_no
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by_key(|&i| raw.seats[i].seat_no);
+
+    // Find button index in sorted clockwise order.
+    // If button_seat is exact match, use it; otherwise find seat right before SB poster,
+    // or right before BB poster when button_seat is missing (0), or highest seat <= button_seat.
+    let btn_ord = order
+        .iter()
+        .position(|&i| raw.seats[i].seat_no == raw.button_seat)
+        .or_else(|| {
+            // Infer from SB poster
+            let sb_seat = raw
+                .events
+                .iter()
+                .find(|e| e.action == ActionKind::PostSb)
+                .map(|e| e.actor_seat);
+            if let Some(sb_no) = sb_seat {
+                if let Some(sb_pos) = order.iter().position(|&i| raw.seats[i].seat_no == sb_no) {
+                    return if n == 2 {
+                        Some(sb_pos)
+                    } else {
+                        Some((sb_pos + n - 1) % n)
+                    };
+                }
+            }
+            if raw.button_seat == 0 {
+                let bb_seat = raw
+                    .events
+                    .iter()
+                    .find(|e| e.action == ActionKind::PostBb)
+                    .map(|e| e.actor_seat);
+                if let Some(bb_no) = bb_seat {
+                    if let Some(bb_pos) = order.iter().position(|&i| raw.seats[i].seat_no == bb_no)
+                    {
+                        return Some((bb_pos + n - 1) % n);
+                    }
+                }
+            }
+            order
+                .iter()
+                .rposition(|&i| raw.seats[i].seat_no <= raw.button_seat)
+                .or(Some(n - 1))
+        })
+        .unwrap_or(0);
+
+    let is_hu = n == 2;
+    let has_sb_post = raw.events.iter().any(|e| e.action == ActionKind::PostSb);
+
+    if is_hu {
+        let btn_idx = order[btn_ord];
+        let bb_idx = order[(btn_ord + 1) % 2];
+        positions[btn_idx] = Position::Btn;
+        positions[bb_idx] = Position::Bb;
+        extra[btn_idx] |= pf_flags::HU_TABLE | pf_flags::SB_ON_BTN;
+        extra[bb_idx] |= pf_flags::HU_TABLE;
+        // Detect rare BB-on-BTN in HU (e.g. 888)
+        let bb_posted_by_btn = raw
+            .events
+            .iter()
+            .any(|e| e.action == ActionKind::PostBb && e.actor_seat == raw.seats[btn_idx].seat_no);
+        if bb_posted_by_btn {
+            extra[btn_idx] |= pf_flags::BB_ON_BTN;
+            extra[btn_idx] &= !pf_flags::SB_ON_BTN;
+        }
+        return (positions, extra, true, false);
+    }
+
+    // Standard 3..10-max clockwise order starting AT button:
+    // rel=0 -> BTN, then clockwise around the table.
+    // Map remaining non-blind seats from CO backwards!
+    let mut ring: Vec<usize> = Vec::with_capacity(n);
+    for k in 0..n {
+        ring.push(order[(btn_ord + k) % n]);
+    }
+
+    // Check who actually posted BB and SB in the clockwise ring.
+    // Never assume `!has_sb_post` means ring[1] == BB: e.g. ClubGG Level (0/BB) has a live SB
+    // seated at ring[1] with 0 posted SB while ring[2] posts BB (so ring[1]=SB, ring[2]=BB!).
+    // Conversely, in 3+-max SB-on-BTN (ring[0] posts SB, ring[1] posts BB), there is NO separate
+    // SB seat between BTN and BB, so ring[1]=BB and ring[2..]=UTG..CO!
+    let bb_ring_pos = raw
+        .events
+        .iter()
+        .find(|e| e.action == ActionKind::PostBb)
+        .and_then(|e| ring.iter().position(|&idx| raw.seats[idx].seat_no == e.actor_seat));
+
+    let sb_posted_by_btn = raw
+        .events
+        .iter()
+        .any(|e| e.action == ActionKind::PostSb && e.actor_seat == raw.seats[ring[0]].seat_no);
+
+    let two_slot_blinds = bb_ring_pos == Some(1) && (!has_sb_post || sb_posted_by_btn);
+
+    if two_slot_blinds {
+        // ring[0] = BTN (or BTN+SB), ring[1] = BB, ring[2..n] = UTG..CO
+        positions[ring[0]] = Position::Btn;
+        positions[ring[1]] = Position::Bb;
+        let rem = &ring[2..];
+        assign_non_blind_positions(rem, &mut positions);
+        for &idx in &ring {
+            extra[idx] |= pf_flags::DEAD_SB_HAND;
+        }
+    } else {
+        // ring[0] = BTN, ring[1] = SB (even if SB=0 / missing PostSb), ring[2] = BB, ring[3..n] = UTG..CO
+        positions[ring[0]] = Position::Btn;
+        positions[ring[1]] = Position::Sb;
+        positions[ring[2]] = Position::Bb;
+        let rem = &ring[3..];
+        assign_non_blind_positions(rem, &mut positions);
+    }
+
+    // Detect rare 888 / ClubGG sb_on_btn on 3+ handed tables
+    if sb_posted_by_btn {
+        extra[ring[0]] |= pf_flags::SB_ON_BTN;
+    }
+
+    (positions, extra, false, two_slot_blinds)
+}
+
+fn assign_non_blind_positions(rem: &[usize], positions: &mut [Position]) {
+    // `rem` is ordered from earliest to act preflop (UTG) to latest (CO).
+    let m = rem.len();
+    // Standard suffix mapping from CO backwards: CO, HJ, LJ, UTG2, UTG1, UTG...
+    match m {
+        0 => {}
+        1 => positions[rem[0]] = Position::Co,
+        2 => {
+            positions[rem[0]] = Position::Hj;
+            positions[rem[1]] = Position::Co;
+        }
+        3 => {
+            positions[rem[0]] = Position::Lj;
+            positions[rem[1]] = Position::Hj;
+            positions[rem[2]] = Position::Co;
+        }
+        4 => {
+            positions[rem[0]] = Position::Utg;
+            positions[rem[1]] = Position::Lj;
+            positions[rem[2]] = Position::Hj;
+            positions[rem[3]] = Position::Co;
+        }
+        5 => {
+            positions[rem[0]] = Position::Utg;
+            positions[rem[1]] = Position::Utg1;
+            positions[rem[2]] = Position::Lj;
+            positions[rem[3]] = Position::Hj;
+            positions[rem[4]] = Position::Co;
+        }
+        6 => {
+            positions[rem[0]] = Position::Utg;
+            positions[rem[1]] = Position::Utg1;
+            positions[rem[2]] = Position::Utg2;
+            positions[rem[3]] = Position::Lj;
+            positions[rem[4]] = Position::Hj;
+            positions[rem[5]] = Position::Co;
+        }
+        _ => {
+            // 10+ max: earliest seats get UTG, last 5 get UTG1, UTG2, LJ, HJ, CO
+            for (k, &idx) in rem.iter().enumerate() {
+                let from_end = m - 1 - k;
+                positions[idx] = match from_end {
+                    0 => Position::Co,
+                    1 => Position::Hj,
+                    2 => Position::Lj,
+                    3 => Position::Utg2,
+                    4 => Position::Utg1,
+                    _ => Position::Utg,
+                };
+            }
+        }
+    }
+}
+
+/// Central canonicalization, EventV2 enrichment, and strict chip-accounting validator.
+/// Guarantees identical poker rules across ALL 10+ room parsers and ZERO silent drops.
+pub fn canonicalize_and_verify(
+    raw: RawParsedHand,
+    hand_uid: u64,
+    upload_id: u32,
+) -> Result<CanonicalHand, QuarantineReason> {
+    if raw.bb_units <= 0 {
+        return Err(QuarantineReason::InvalidBigBlind);
+    }
+    if raw.seats.len() < 2 {
+        return Err(QuarantineReason::TooFewSeats);
+    }
+
+    // Validate no duplicate dealt cards across seats and primary board
+    let mut seen_cards = [false; 52];
+    for s in &raw.seats {
+        for &c in s.hole_cards.as_slice() {
+            if c.is_valid() {
+                if seen_cards[c.0 as usize] {
+                    return Err(QuarantineReason::DuplicateCard(c.to_string()));
+                }
+                seen_cards[c.0 as usize] = true;
+            }
+        }
+    }
+    for &c in raw.boards.board(0) {
+        if c.is_valid() {
+            if seen_cards[c.0 as usize] {
+                return Err(QuarantineReason::DuplicateCard(c.to_string()));
+            }
+            seen_cards[c.0 as usize] = true;
+        }
+    }
+
+    let n = raw.seats.len();
+    let (positions, pos_extra_flags, is_hu_table, has_dead_sb) = assign_positions(&raw);
+
+    // Map physical seat_no -> dense index `0..n`
+    let mut seat_no_to_idx = [0xFFu8; 32];
+    for (idx, s) in raw.seats.iter().enumerate() {
+        if (s.seat_no as usize) < seat_no_to_idx.len() {
+            seat_no_to_idx[s.seat_no as usize] = idx as u8;
+        }
+    }
+
+    // Postflop clockwise acting order (first after BTN -> BTN last)
+    let mut postflop_order: Vec<usize> = (0..n).collect();
+    postflop_order.sort_by_key(|&i| raw.seats[i].seat_no);
+    let btn_ord = postflop_order
+        .iter()
+        .position(|&i| positions[i] == Position::Btn)
+        .unwrap_or(0);
+    let mut pf_rank = vec![0usize; n];
+    for k in 0..n {
+        let idx = postflop_order[(btn_ord + 1 + k) % n];
+        pf_rank[idx] = k;
+    }
+
+    // Track dynamic state across the hand
+    let mut stacks: Vec<Units> = raw.seats.iter().map(|s| s.starting_stack.max(0)).collect();
+    let mut invested_total: Vec<Units> = vec![0; n];
+    let mut invested_street: Vec<Units> = vec![0; n];
+    let mut returned_total: Vec<Units> = vec![0; n];
+    let mut collected_total: Vec<Units> = vec![0; n];
+    let mut folded: Vec<bool> = vec![false; n];
+    let mut folded_street: Vec<Option<Street>> = vec![None; n];
+    let mut is_allin_seat: Vec<bool> = vec![false; n];
+    let mut allin_street: Vec<Option<Street>> = vec![None; n];
+    let mut participated: Vec<bool> = vec![false; n];
+    let mut sitting_out: Vec<bool> = raw.seats.iter().map(|s| s.is_sitting_out).collect();
+    let is_cap_table = raw.raw_text.contains("reached the")
+        || raw
+            .table_name
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| w.eq_ignore_ascii_case("cap"));
+    let mut vpiped: Vec<bool> = vec![false; n];
+    let mut pf_bits: Vec<u64> = pos_extra_flags;
+    let mut action_count_street: Vec<u8> = vec![0; n];
+    let mut acted_since_full_raise: Vec<bool> = vec![false; n];
+    let mut street_decisions: [u32; 4] = [0; 4];
+    let mut street_live_with_chips: [Option<usize>; 4] = [None; 4];
+
+    for (i, s) in raw.seats.iter().enumerate() {
+        if !s.hole_cards.is_empty() {
+            pf_bits[i] |= pf_flags::HAS_HOLE_CARDS;
+        }
+        if s.is_hero {
+            pf_bits[i] |= pf_flags::IS_HERO;
+        }
+    }
+
+    let mut current_street = Street::Preflop;
+    let mut pot: Units = raw.splash_dropped_units;
+    let mut street_initial_pot: Units = raw.splash_dropped_units;
+    let mut preflop_voluntary_started = false;
+    let mut current_bet: Units = 0;
+    let mut last_full_raise_inc: Units = raw.bb_units;
+    let mut aggressor_seat: u8 = 0xFF;
+    let mut pfa_seat: u8 = 0xFF;
+    let mut preflop_raise_count: u8 = 0;
+    let mut preflop_limp_seen = false;
+    let mut flop_aggr_seen = false;
+    let mut any_timings = false;
+    let mut street_last_aggr_ev_idx: [Option<usize>; 4] = [None; 4];
+
+    let h2n_allin_threshold = (raw.bb_units * 3) / 2; // 1.5 bb exact integer
+
+    let mut out_events: Vec<EventV2Rec> = Vec::with_capacity(raw.events.len());
+
+    for ev in &raw.events {
+        if ev.time_ms > 0 {
+            any_timings = true;
+        }
+
+        // Street transition resets street bets & action counters
+        if ev.street.is_betting_street() && ev.street != current_street {
+            let prev_st = current_street as usize;
+            let next_st = ev.street as usize;
+            if next_st > prev_st && next_st < 4 {
+                let live_now = (0..n)
+                    .filter(|&i| {
+                        participated[i]
+                            && !sitting_out[i]
+                            && !folded[i]
+                            && !is_allin_seat[i]
+                            && stacks[i] > 0
+                    })
+                    .count();
+                for s in (prev_st + 1)..=next_st {
+                    if street_live_with_chips[s].is_none() {
+                        street_live_with_chips[s] = Some(live_now);
+                    }
+                }
+            }
+            current_street = ev.street;
+            street_initial_pot = pot;
+            current_bet = 0;
+            last_full_raise_inc = raw.bb_units;
+            aggressor_seat = 0xFF;
+            invested_street.fill(0);
+            action_count_street.fill(0);
+            acted_since_full_raise.fill(false);
+
+            // Mark SawFlop / SawTurn / SawRiver for non-folded players
+            let saw_bit = match current_street {
+                Street::Flop => pf_flags::SAW_FLOP,
+                Street::Turn => pf_flags::SAW_TURN,
+                Street::River => pf_flags::SAW_RIVER,
+                _ => 0,
+            };
+            if saw_bit != 0 {
+                for i in 0..n {
+                    if !folded[i] {
+                        pf_bits[i] |= saw_bit;
+                    }
+                }
+            }
+        }
+
+        // Observer / splash events without a seated actor
+        let idx_opt = if (ev.actor_seat as usize) < seat_no_to_idx.len() {
+            let v = seat_no_to_idx[ev.actor_seat as usize];
+            if v == 0xFF { None } else { Some(v as usize) }
+        } else {
+            None
+        };
+
+        let Some(idx) = idx_opt else {
+            // Preserve meta/observer/splash events with actor_seat=0xFF
+            if matches!(
+                ev.action,
+                ActionKind::SplashDrop
+                    | ActionKind::ObserverEnter
+                    | ActionKind::ObserverSitDown
+                    | ActionKind::ObserverBuyin
+            ) {
+                out_events.push(EventV2Rec {
+                    actor_seat: 0xFF,
+                    street: ev.street as u8,
+                    action: ev.action as u8,
+                    action_num_on_street: 0,
+                    active_players_with_chips: 0,
+                    players_in_pot: 0,
+                    aggressor_seat: 0xFF,
+                    board_idx: ev.board_idx,
+                    flags: 0,
+                    time_ms: ev.time_ms,
+                    amount: ev.amount,
+                    total_street_bet: 0,
+                    effective_amount: ev.amount,
+                    pot_before: pot,
+                    street_initial_pot,
+                    prev_bet_increment: 0,
+                    own_stack_before: 0,
+                    eff_stack_at_decision: 0,
+                    eff_stack_vpiped: 0,
+                    actor_invested_before: 0,
+                });
+            }
+            continue;
+        };
+
+        if current_street == Street::Preflop
+            && !preflop_voluntary_started
+            && ev.action.is_decision()
+        {
+            street_initial_pot = pot;
+            preflop_voluntary_started = true;
+        }
+
+        let own_stack_before = stacks[idx];
+        let actor_invested_before = invested_total[idx];
+        let pot_before = pot;
+
+        // Compute live player counts and 4 stack definitions strictly BEFORE action (zero lookahead!)
+        // Treat capped / marked-all-in seats as having 0 playable chips behind so Cap tables never
+        // corrupt effective stacks, IP/OOP geometry, or raise availability.
+        let mut players_in_pot = 0u8;
+        let mut active_with_chips = 0u8;
+        let mut max_other_effective_total: Units = 0;
+        let mut max_vpiped_other: Units = 0;
+        let mut has_vpiped_other = false;
+
+        // Actor's total available behind + already committed on street
+        let actor_total_available = own_stack_before + invested_street[idx];
+        for j in 0..n {
+            if !folded[j] {
+                players_in_pot += 1;
+                let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
+                if rem_j > 0 {
+                    active_with_chips += 1;
+                }
+                if j != idx {
+                    let other_avail = rem_j + invested_street[j];
+                    if other_avail > max_other_effective_total {
+                        max_other_effective_total = other_avail;
+                    }
+                    if vpiped[j] {
+                        has_vpiped_other = true;
+                        if other_avail > max_vpiped_other {
+                            max_vpiped_other = other_avail;
+                        }
+                    }
+                }
+            }
+        }
+        // Remaining stack-based effective stack at decision = min(own_stack_before, max_other_stack_or_committed_diff)
+        let max_other_stack = (0..n)
+            .filter(|&j| j != idx && !folded[j])
+            .map(|j| {
+                let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
+                rem_j + (invested_street[j] - invested_street[idx]).max(0)
+            })
+            .max()
+            .unwrap_or(0);
+        let eff_stack_at_decision = own_stack_before.min(max_other_stack);
+        let eff_stack_vpiped = if has_vpiped_other {
+            let max_vpip_stack = (0..n)
+                .filter(|&j| j != idx && !folded[j] && vpiped[j])
+                .map(|j| {
+                    let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
+                    rem_j + (invested_street[j] - invested_street[idx]).max(0)
+                })
+                .max()
+                .unwrap_or(0);
+            own_stack_before.min(max_vpip_stack)
+        } else {
+            eff_stack_at_decision
+        };
+
+        // Compute relative position among live players with chips (plus actor if actor has chips)
+        let mut flags: u32 = 0;
+        if ev.synthesized {
+            flags |= ev_flags::SYNTHESIZED_FOLD;
+        }
+        if pfa_seat == idx as u8 {
+            flags |= ev_flags::IS_PFA;
+        }
+
+        if ev.action.is_decision() {
+            participated[idx] = true;
+            sitting_out[idx] = false;
+            if (current_street as usize) < 4 {
+                street_decisions[current_street as usize] += 1;
+            }
+            let mut live_before = 0usize;
+            let mut live_after = 0usize;
+            let my_rank = pf_rank[idx];
+            for j in 0..n {
+                if j != idx && !folded[j] && !is_allin_seat[j] && stacks[j] > 0 {
+                    if pf_rank[j] < my_rank {
+                        live_before += 1;
+                    } else {
+                        live_after += 1;
+                    }
+                }
+            }
+            if live_after == 0 && live_before > 0 {
+                flags |= ev_flags::IS_IP_ALL | ev_flags::REL_POS_LAST;
+            } else if live_before == 0 && live_after > 0 {
+                flags |= ev_flags::IS_OOP_ALL | ev_flags::REL_POS_FIRST;
+            } else if live_before > 0 && live_after > 0 {
+                flags |= ev_flags::REL_POS_MIDDLE;
+            }
+
+            // Determine legal raise availability BEFORE action
+            let to_call = (current_bet - invested_street[idx]).max(0);
+            let min_raise_add = if current_bet == 0 {
+                raw.bb_units
+            } else {
+                to_call + last_full_raise_inc.max(raw.bb_units)
+            };
+            let betting_reopened = !acted_since_full_raise[idx];
+            if betting_reopened && own_stack_before > to_call && max_other_stack > to_call {
+                flags |= ev_flags::RAISE_AVAIL;
+                if own_stack_before > min_raise_add && max_other_stack > min_raise_add {
+                    flags |= ev_flags::RAISE_NONALLIN_AVAIL;
+                }
+            }
+            if aggressor_seat != 0xFF && is_allin_seat[aggressor_seat as usize] {
+                flags |= ev_flags::FACING_ALLIN;
+            }
+
+            action_count_street[idx] = action_count_street[idx].saturating_add(1);
+            if action_count_street[idx] == 1 {
+                flags |= ev_flags::IS_FIRST_ACTOR_STREET;
+            }
+        }
+
+        // Compute actual chips added & mutate state
+        let mut chips_added: Units = 0;
+        let mut effective_amount: Units = 0;
+        let mut canonical_action = ev.action;
+        let prev_bet_inc_snapshot = last_full_raise_inc;
+        let raise_avail = (flags & ev_flags::RAISE_AVAIL) != 0;
+
+        match ev.action {
+            ActionKind::PostAnte | ActionKind::PostDead => {
+                // Never subtract posts beyond starting stack (fixes PokerLens all-in-on-post bug!)
+                chips_added = ev.amount.max(0).min(stacks[idx]);
+                stacks[idx] -= chips_added;
+                invested_total[idx] += chips_added;
+                if chips_added > 0 {
+                    participated[idx] = true;
+                }
+                pot += chips_added;
+                effective_amount = chips_added;
+                if (stacks[idx] == 0 && chips_added > 0) || ev.is_allin_marked {
+                    is_allin_seat[idx] = true;
+                    allin_street[idx].get_or_insert(current_street);
+                    flags |= ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
+                }
+            }
+            ActionKind::PostSb | ActionKind::PostBb | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+                chips_added = ev.amount.max(0).min(stacks[idx]);
+                stacks[idx] -= chips_added;
+                invested_total[idx] += chips_added;
+                invested_street[idx] += chips_added;
+                if chips_added > 0 {
+                    participated[idx] = true;
+                }
+                pot += chips_added;
+                if invested_street[idx] > current_bet {
+                    current_bet = invested_street[idx];
+                }
+                if ev.action == ActionKind::PostStraddle {
+                    pf_bits[idx] |= pf_flags::POSTED_STRADDLE;
+                }
+                effective_amount = chips_added;
+                if (stacks[idx] == 0 && chips_added > 0) || ev.is_allin_marked {
+                    is_allin_seat[idx] = true;
+                    allin_street[idx].get_or_insert(current_street);
+                    flags |= ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
+                }
+            }
+            ActionKind::Fold => {
+                // Record preflop/flop opportunity flags BEFORE folding
+                record_decision_opportunities(
+                    current_street,
+                    idx,
+                    preflop_raise_count,
+                    preflop_limp_seen,
+                    pfa_seat,
+                    aggressor_seat,
+                    flop_aggr_seen,
+                    current_bet,
+                    invested_street[idx],
+                    raise_avail,
+                    ActionKind::Fold,
+                    &mut pf_bits,
+                );
+                folded[idx] = true;
+                folded_street[idx] = Some(current_street);
+                acted_since_full_raise[idx] = true;
+                let to_call = (current_bet - invested_street[idx]).max(0);
+                effective_amount = to_call.min(own_stack_before);
+            }
+            ActionKind::Check => {
+                record_decision_opportunities(
+                    current_street,
+                    idx,
+                    preflop_raise_count,
+                    preflop_limp_seen,
+                    pfa_seat,
+                    aggressor_seat,
+                    flop_aggr_seen,
+                    current_bet,
+                    invested_street[idx],
+                    raise_avail,
+                    ActionKind::Check,
+                    &mut pf_bits,
+                );
+                acted_since_full_raise[idx] = true;
+            }
+            ActionKind::Call => {
+                let to_call = (current_bet - invested_street[idx]).max(0);
+                let requested = if ev.amount > 0 { ev.amount } else { to_call };
+                chips_added = requested.min(stacks[idx]);
+                effective_amount = chips_added;
+
+                record_decision_opportunities(
+                    current_street,
+                    idx,
+                    preflop_raise_count,
+                    preflop_limp_seen,
+                    pfa_seat,
+                    aggressor_seat,
+                    flop_aggr_seen,
+                    current_bet,
+                    invested_street[idx],
+                    raise_avail,
+                    ActionKind::Call,
+                    &mut pf_bits,
+                );
+
+                stacks[idx] -= chips_added;
+                invested_total[idx] += chips_added;
+                invested_street[idx] += chips_added;
+                if invested_street[idx] > current_bet {
+                    current_bet = invested_street[idx];
+                }
+                pot += chips_added;
+                vpiped[idx] = true;
+                pf_bits[idx] |= pf_flags::VPIP;
+                if current_street == Street::Preflop && preflop_raise_count == 0 {
+                    preflop_limp_seen = true;
+                    pf_bits[idx] |= pf_flags::LIMP;
+                }
+                acted_since_full_raise[idx] = true;
+                flags |= ev_flags::IS_VOLUNTARY;
+                if stacks[idx] == 0 || ev.is_allin_marked {
+                    if !is_cap_table && ev.is_allin_marked && stacks[idx] > raw.bb_units.max(100) * 2
+                    {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "corrupted starting stack: seat {} marked all-in on call with {} units remaining",
+                            raw.seats[idx].seat_no, stacks[idx]
+                        )));
+                    }
+                    is_allin_seat[idx] = true;
+                    allin_street[idx].get_or_insert(current_street);
+                    pf_bits[idx] |= pf_flags::HAD_ALLIN;
+                    flags |= ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB;
+                } else if stacks[idx] <= h2n_allin_threshold {
+                    flags |= ev_flags::H2N_ALLIN_15BB;
+                }
+            }
+            ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => {
+                let desired_add = if ev.action == ActionKind::AllIn && ev.amount <= 0 {
+                    stacks[idx]
+                } else if ev.is_raise_to {
+                    (ev.amount - invested_street[idx]).max(0)
+                } else {
+                    ev.amount.max(0)
+                };
+                chips_added = desired_add.min(stacks[idx]);
+                let new_street_bet = invested_street[idx] + chips_added;
+
+                // Normalize `AllIn` into Call vs Bet vs Raise semantics cleanly
+                if ev.action == ActionKind::AllIn {
+                    if new_street_bet <= current_bet {
+                        canonical_action = ActionKind::Call;
+                    } else if current_bet == 0 {
+                        canonical_action = ActionKind::Bet;
+                    } else {
+                        canonical_action = ActionKind::Raise;
+                    }
+                } else if ev.action == ActionKind::Raise && current_bet == 0 {
+                    canonical_action = ActionKind::Bet;
+                }
+
+                let is_aggr = new_street_bet > current_bet;
+                record_decision_opportunities(
+                    current_street,
+                    idx,
+                    preflop_raise_count,
+                    preflop_limp_seen,
+                    pfa_seat,
+                    aggressor_seat,
+                    flop_aggr_seen,
+                    current_bet,
+                    invested_street[idx],
+                    raise_avail,
+                    canonical_action,
+                    &mut pf_bits,
+                );
+
+                // Effective bet amount capped by maximum opponent total available behind
+                let max_other_behind_total = (0..n)
+                    .filter(|&j| j != idx && !folded[j])
+                    .map(|j| {
+                        let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
+                        rem_j + invested_street[j]
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let eff_new_bet = new_street_bet.min(max_other_behind_total);
+                effective_amount = (eff_new_bet - invested_street[idx]).max(0).min(chips_added);
+
+                stacks[idx] -= chips_added;
+                invested_total[idx] += chips_added;
+                invested_street[idx] = new_street_bet;
+                pot += chips_added;
+                vpiped[idx] = true;
+                pf_bits[idx] |= pf_flags::VPIP;
+                flags |= ev_flags::IS_VOLUNTARY;
+
+                let is_strict_ai = stacks[idx] == 0 || ev.is_allin_marked;
+                if is_strict_ai {
+                    if !is_cap_table && ev.is_allin_marked && stacks[idx] > raw.bb_units.max(100) * 2
+                    {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "corrupted starting stack: seat {} marked all-in on bet/raise with {} units remaining",
+                            raw.seats[idx].seat_no, stacks[idx]
+                        )));
+                    }
+                    is_allin_seat[idx] = true;
+                    allin_street[idx].get_or_insert(current_street);
+                    pf_bits[idx] |= pf_flags::HAD_ALLIN;
+                    flags |= ev_flags::STRICT_ALLIN | ev_flags::H2N_ALLIN_15BB;
+                } else if stacks[idx] <= h2n_allin_threshold {
+                    flags |= ev_flags::H2N_ALLIN_15BB;
+                }
+                if new_street_bet >= max_other_behind_total && max_other_behind_total > 0 {
+                    flags |= ev_flags::EFFECTIVE_ALLIN;
+                }
+
+                if is_aggr {
+                    let raise_inc = new_street_bet - current_bet;
+                    let is_full_raise = current_bet == 0 || raise_inc >= last_full_raise_inc;
+                    if is_full_raise {
+                        last_full_raise_inc = raise_inc.max(raw.bb_units);
+                        acted_since_full_raise.fill(false);
+                    } else if is_strict_ai {
+                        flags |= ev_flags::INCOMPLETE_ALLIN;
+                    }
+                    acted_since_full_raise[idx] = true;
+                    current_bet = new_street_bet;
+                    aggressor_seat = idx as u8;
+                    flags |= ev_flags::IS_AGGRESSIVE;
+
+                    if current_street == Street::Preflop {
+                        preflop_raise_count = preflop_raise_count.saturating_add(1);
+                        pfa_seat = idx as u8;
+                        pf_bits[idx] |= pf_flags::PFR;
+                        if preflop_raise_count == 1 && !preflop_limp_seen {
+                            pf_bits[idx] |= pf_flags::RFI;
+                        } else if preflop_raise_count == 2 {
+                            pf_bits[idx] |= pf_flags::THREE_BET;
+                        } else if preflop_raise_count == 3 {
+                            pf_bits[idx] |= pf_flags::FOUR_BET;
+                        }
+                    } else if current_street == Street::Flop && !flop_aggr_seen {
+                        flop_aggr_seen = true;
+                        if pfa_seat == idx as u8 {
+                            pf_bits[idx] |= pf_flags::CBET_FLOP;
+                        }
+                    }
+
+                    if (current_street as usize) < 4 {
+                        street_last_aggr_ev_idx[current_street as usize] = Some(out_events.len());
+                    }
+                } else {
+                    acted_since_full_raise[idx] = true;
+                }
+            }
+            ActionKind::UncalledReturn => {
+                let ret = ev.amount.max(0);
+                returned_total[idx] += ret;
+                stacks[idx] += ret;
+                pot = (pot - ret).max(0);
+                chips_added = ret;
+                effective_amount = ret;
+            }
+            ActionKind::Collect | ActionKind::CashOut => {
+                sitting_out[idx] = false;
+                let col = ev.amount.max(0);
+                collected_total[idx] += col;
+                if col > 0 {
+                    pf_bits[idx] |= pf_flags::WON_ANY_POT;
+                    if (pf_bits[idx] & pf_flags::SAW_FLOP) != 0 {
+                        pf_bits[idx] |= pf_flags::WWSF_WON;
+                    }
+                }
+                chips_added = col;
+                effective_amount = col;
+            }
+            ActionKind::Show | ActionKind::Muck => {
+                sitting_out[idx] = false;
+                // Do NOT set WENT_TO_SD here: voluntary shows after uncontested folds and
+                // exposed-card exports (ClawPoker, 888 PLO4) emit `shows [...]` even when no
+                // showdown happened. True showdown (`reached_sd`) is computed strictly below
+                // from `non_folded_count >= 2 && 5-card board`.
+            }
+            _ => {}
+        }
+
+        let _ = actor_total_available; // kept clear above
+        out_events.push(EventV2Rec {
+            actor_seat: idx as u8,
+            street: ev.street as u8,
+            action: canonical_action as u8,
+            action_num_on_street: action_count_street[idx],
+            active_players_with_chips: active_with_chips,
+            players_in_pot,
+            aggressor_seat,
+            board_idx: ev.board_idx,
+            flags,
+            time_ms: ev.time_ms,
+            amount: chips_added,
+            total_street_bet: invested_street[idx],
+            effective_amount,
+            pot_before,
+            street_initial_pot,
+            prev_bet_increment: prev_bet_inc_snapshot,
+            own_stack_before,
+            eff_stack_at_decision,
+            eff_stack_vpiped,
+            actor_invested_before,
+        });
+    }
+
+    // Back-patch H2N `p4` (`IS_LAST_AGGR_STREET`) for each street's final aggressive event
+    for opt_idx in street_last_aggr_ev_idx.into_iter().flatten() {
+        out_events[opt_idx].flags |= ev_flags::IS_LAST_AGGR_STREET;
+    }
+
+    // Finalize Showdown / BB-walk / Won/Lost at SD flags
+    let non_folded_count = folded.iter().filter(|&&f| !f).count();
+    let has_full_board = raw.boards.lens[0] == 5 || raw.boards.lens[1] == 5;
+    let reached_sd = non_folded_count >= 2 && has_full_board;
+    if reached_sd {
+        for i in 0..n {
+            if !folded[i] {
+                pf_bits[i] |= pf_flags::WENT_TO_SD;
+                if collected_total[i] > 0 {
+                    pf_bits[i] |= pf_flags::WON_AT_SD;
+                } else {
+                    pf_bits[i] |= pf_flags::LOST_AT_SD;
+                }
+            }
+        }
+    }
+    // BB walk: everyone folded preflop to BB without any VPIP or raise
+    if non_folded_count == 1 && current_street == Street::Preflop && preflop_raise_count == 0 && !preflop_limp_seen {
+        for i in 0..n {
+            if !folded[i] && positions[i] == Position::Bb {
+                pf_bits[i] |= pf_flags::BB_WALK;
+            }
+        }
+    }
+
+    // Universal poker invariant: a dealt postflop street (FLOP/TURN/RIVER) CANNOT finish with ZERO
+    // voluntary decisions while >= 2 active, non-folded, non-all-in players still hold chips > 0.
+    // Catches corrupted dataminer stacks (e.g. placeholder 2,000,000 stack hiding a real all-in)
+    // and missing street headers (`*** FLOP ***` / `*** TURN ***` dropped in raw text) with 0% FP.
+    let max_board_len = raw.boards.lens[0]
+        .max(raw.boards.lens[1])
+        .max(raw.boards.lens[2]);
+    let max_dealt_street: usize = if max_board_len >= 5 {
+        3
+    } else if max_board_len >= 4 {
+        2
+    } else if max_board_len >= 3 {
+        1
+    } else {
+        0
+    };
+    if max_dealt_street >= 1 {
+        let final_live_with_chips = (0..n)
+            .filter(|&i| {
+                participated[i]
+                    && !sitting_out[i]
+                    && !folded[i]
+                    && !is_allin_seat[i]
+                    && stacks[i] > 0
+            })
+            .count();
+        for s in 1..=max_dealt_street {
+            let live_s = street_live_with_chips[s].unwrap_or(final_live_with_chips);
+            if street_decisions[s] == 0 && live_s >= 2 {
+                let s_name = match s {
+                    1 => "FLOP",
+                    2 => "TURN",
+                    _ => "RIVER",
+                };
+                return Err(QuarantineReason::InvalidAction(format!(
+                    "unacted {s_name} with {live_s} active non-all-in players still holding chips (corrupted stack or missing street/all-in marker)"
+                )));
+            }
+        }
+    }
+
+    // Strict chip conservation accounting check
+    let total_put_in: Units = invested_total.iter().sum();
+    let total_returned: Units = returned_total.iter().sum();
+    let total_collected: Units = collected_total.iter().sum();
+    let imbalance_units = total_put_in + raw.splash_dropped_units
+        - total_returned
+        - total_collected
+        - raw.rake_units
+        - raw.splash_fee_units
+        - raw.jackpot_units
+        - raw.cashout_fee_units;
+
+    // Allow <= 1 cent (100 units) for minor split-pot odd-cent rounding; quarantine anything larger.
+    let tolerance = 100.max(raw.bb_units / 100);
+    if imbalance_units.abs() > tolerance {
+        return Err(QuarantineReason::ChipImbalance {
+            imbalance_units,
+            bb_units: raw.bb_units,
+        });
+    }
+
+    let accounting = HandAccounting {
+        total_put_in,
+        total_returned,
+        total_collected,
+        rake_units: raw.rake_units,
+        splash_fee_units: raw.splash_fee_units,
+        splash_dropped_units: raw.splash_dropped_units,
+        jackpot_units: raw.jackpot_units,
+        cashout_fee_units: raw.cashout_fee_units,
+        imbalance_units,
+    };
+
+    // Pack HandRec
+    let mut hflags: u32 = 0;
+    if raw.is_rit || raw.boards.num_boards > 1 {
+        hflags |= hand_flags::HAS_RIT;
+    }
+    if raw.is_two_boards {
+        hflags |= hand_flags::HAS_TWO_BOARDS;
+    }
+    if raw.straddle_units > 0 {
+        hflags |= hand_flags::HAS_STRADDLE;
+    }
+    if raw.is_bomb_pot {
+        hflags |= hand_flags::HAS_BOMB_POT;
+    }
+    if raw.bounty_pool_cents > 0 || raw.seats.iter().any(|s| s.bounty > 0) {
+        hflags |= hand_flags::HAS_PKO;
+    }
+    if raw.seats.iter().filter(|s| !s.hole_cards.is_empty()).count() >= 2 {
+        hflags |= hand_flags::HAS_EXPOSED_CARDS;
+    }
+    if has_dead_sb {
+        hflags |= hand_flags::HAS_DEAD_SB;
+    }
+    if is_hu_table {
+        hflags |= hand_flags::IS_HU_TABLE;
+    }
+    if raw.splash_dropped_units > 0 || raw.splash_fee_units > 0 {
+        hflags |= hand_flags::HAS_SPLASH;
+    }
+    if raw.cashout_fee_units != 0 || raw.events.iter().any(|e| e.action == ActionKind::CashOut) {
+        hflags |= hand_flags::HAS_CASHOUT;
+    }
+    if raw.fixed_short_bb {
+        hflags |= hand_flags::FIXED_SHORT_BB;
+    }
+    if any_timings {
+        hflags |= hand_flags::HAS_TIMINGS;
+    }
+
+    let mut flat_boards = [NO_CARD.0; 15];
+    for b in 0..3 {
+        for c in 0..5 {
+            flat_boards[b * 5 + c] = raw.boards.boards[b][c].0;
+        }
+    }
+
+    let hand_rec = HandRec {
+        hand_uid,
+        dedup_key: compute_hand_dedup_key(raw.room, &raw.room_hand_id),
+        timestamp_utc: raw.timestamp_utc,
+        sb_units: raw.sb_units,
+        bb_units: raw.bb_units,
+        ante_units: raw.ante_units,
+        straddle_units: raw.straddle_units,
+        rake_units: raw.rake_units,
+        splash_units: raw.splash_dropped_units - raw.splash_fee_units,
+        event_offset: 0,
+        upload_id,
+        flags: hflags,
+        buyin_cents: raw.buyin_cents,
+        bounty_pool_cents: raw.bounty_pool_cents,
+        event_count: out_events.len().min(u16::MAX as usize) as u16,
+        tournament_level: raw.tournament_level,
+        room_id: raw.room as u8,
+        game_type: raw.game_type as u8,
+        format: raw.format as u8,
+        currency: raw.currency as u8,
+        table_max: raw.table_max,
+        n_players: n as u8,
+        button_seat: raw.button_seat,
+        num_boards: raw.boards.num_boards,
+        board_lens: raw.boards.lens,
+        _pad0: 0,
+        boards: flat_boards,
+        _pad1: 0,
+        board_texture_bits: 0,
+        raw_entry_idx: 0,
+    };
+
+    // Proportional rake attribution (weighted contributed) per seat
+    let net_put_in_total: Units = (0..n)
+        .map(|i| (invested_total[i] - returned_total[i]).max(0))
+        .sum();
+
+    let mut players = Vec::with_capacity(n);
+    for (i, s) in raw.seats.into_iter().enumerate() {
+        let net_units = collected_total[i] + returned_total[i] - invested_total[i];
+        let contrib = (invested_total[i] - returned_total[i]).max(0);
+        let rake_share = if net_put_in_total > 0 && raw.rake_units > 0 {
+            ((raw.rake_units as i128 * contrib as i128) / net_put_in_total as i128) as Units
+        } else {
+            0
+        };
+        let mut hcards = [Card::NONE.0; 6];
+        for (k, &c) in s.hole_cards.as_slice().iter().enumerate() {
+            hcards[k] = c.0;
+        }
+        let rec = PlayerHandRec {
+            player_id: 0, // assigned by pd-storage player table
+            hand_uid,
+            hand_local_idx: 0,
+            upload_id,
+            starting_stack: s.starting_stack,
+            bounty_units: s.bounty,
+            net_units,
+            ev_net_units: net_units, // overwritten by pd-equity when all-in EV applies
+            rake_units: rake_share,
+            splash_units: 0,
+            preflop_flags: pf_bits[i],
+            seat_idx: i as u8,
+            seat_no: s.seat_no,
+            position: positions[i] as u8,
+            hole_len: s.hole_cards.len,
+            hole_cards: hcards,
+            flop_hand_class: 0,
+            turn_hand_class: 0,
+            river_hand_class: 0,
+            _pad: [0; 3],
+        };
+        players.push(CanonicalPlayer {
+            player_name: s.player_name,
+            rec,
+            total_put_in: invested_total[i],
+            total_returned: returned_total[i],
+            total_collected: collected_total[i],
+            folded_street: folded_street[i],
+            is_allin: is_allin_seat[i],
+            allin_street: allin_street[i],
+        });
+    }
+
+    Ok(CanonicalHand {
+        hand_rec,
+        events: out_events,
+        players,
+        accounting,
+        room_hand_id: raw.room_hand_id,
+        tournament_id: raw.tournament_id,
+        table_name: raw.table_name,
+        raw_text: raw.raw_text,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_decision_opportunities(
+    street: Street,
+    idx: usize,
+    preflop_raise_count: u8,
+    preflop_limp_seen: bool,
+    pfa_seat: u8,
+    aggressor_seat: u8,
+    flop_aggr_seen: bool,
+    current_bet: Units,
+    actor_street_bet: Units,
+    raise_avail: bool,
+    action: ActionKind,
+    pf_bits: &mut [u64],
+) {
+    match street {
+        Street::Preflop => {
+            if preflop_raise_count == 0 && !preflop_limp_seen && action != ActionKind::Check {
+                pf_bits[idx] |= pf_flags::RFI_OPP | pf_flags::LIMP_OPP;
+            } else if preflop_raise_count == 1 && current_bet > actor_street_bet {
+                if raise_avail {
+                    pf_bits[idx] |= pf_flags::THREE_BET_OPP;
+                }
+                if action == ActionKind::Call && (pf_bits[idx] & pf_flags::VPIP) == 0 {
+                    pf_bits[idx] |= pf_flags::COLD_CALL;
+                }
+            } else if preflop_raise_count == 2 && current_bet > actor_street_bet {
+                if raise_avail {
+                    pf_bits[idx] |= pf_flags::FOUR_BET_OPP;
+                }
+                if (pf_bits[idx] & pf_flags::PFR) != 0 {
+                    pf_bits[idx] |= pf_flags::FOLD_TO_3BET_OPP;
+                    if action == ActionKind::Fold {
+                        pf_bits[idx] |= pf_flags::FOLD_TO_3BET;
+                    } else if action == ActionKind::Call {
+                        pf_bits[idx] |= pf_flags::CALL_3BET;
+                    }
+                }
+            }
+        }
+        Street::Flop => {
+            if !flop_aggr_seen && current_bet == 0 && pfa_seat == idx as u8 {
+                pf_bits[idx] |= pf_flags::CBET_FLOP_OPP;
+            } else if flop_aggr_seen
+                && current_bet > actor_street_bet
+                && pfa_seat != idx as u8
+                && aggressor_seat == pfa_seat
+            {
+                if (pf_bits[idx] & pf_flags::FOLD_TO_CBET_FLOP_OPP) == 0 {
+                    pf_bits[idx] |= pf_flags::FOLD_TO_CBET_FLOP_OPP;
+                    if action == ActionKind::Fold {
+                        pf_bits[idx] |= pf_flags::FOLD_TO_CBET_FLOP;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}

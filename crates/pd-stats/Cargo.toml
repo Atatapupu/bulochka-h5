@@ -1,0 +1,13 @@
+[package]
+name = "pd-stats"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+pd-equity = { path = "../pd-equity" }
+pd-storage = { path = "../pd-storage" }
+serde.workspace = true
+serde_json.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

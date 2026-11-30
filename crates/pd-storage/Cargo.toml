@@ -1,0 +1,17 @@
+[package]
+name = "pd-storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+memmap2.workspace = true
+zstd.workspace = true
+rusqlite.workspace = true
+bytemuck.workspace = true
+xxhash-rust.workspace = true
+rayon.workspace = true

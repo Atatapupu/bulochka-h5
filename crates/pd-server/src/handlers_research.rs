@@ -1,0 +1,1653 @@
+use crate::dto::{build_query_filter, resolve_subject_global, FilterSpec, SubjectSpec};
+use crate::error::{ApiError, ApiResult};
+use crate::handlers_stats::{looks_like_h2n_stat_id, resolve_stat_id_in_registry};
+use crate::state::{AppState, CachedPopup};
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::Json;
+use pd_antifraud::{
+    build_subjects_compare, CompareStatRowSpec, CompareSubjectSpec, SubjectsComparePayload,
+    SubjectsCompareSpec,
+};
+use pd_stats::{
+    compute_pot_report, pot_report_to_dashboard_json, query_pot_report_hands, FlopPlayersFilter,
+    NetThresholdScope, PotBucketDrill, PotHandsPageResult, PotHandsSort, PotReportResult,
+    PotReportSections, PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef,
+    StatRegistry, TriFilter,
+};
+use pd_storage::{normalize_folder_path, ResearchRunRecord, ScriptPresetRecord};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const MAX_EMBEDDED_SCRIPT_BYTES: usize = 512 * 1024;
+
+#[derive(Deserialize)]
+pub struct ListResearchQuery {
+    pub kind: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResearchRunSummaryDto {
+    pub run_id: i64,
+    pub title: String,
+    pub kind: String,
+    pub script_path: String,
+    pub script_hash: String,
+    pub params: serde_json::Value,
+    pub folder: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ResearchRunDetailDto {
+    pub run_id: i64,
+    pub title: String,
+    pub kind: String,
+    pub script_path: String,
+    pub script_hash: String,
+    pub params: serde_json::Value,
+    pub payload: serde_json::Value,
+    pub folder: String,
+    pub created_at: i64,
+}
+
+fn to_summary(rec: ResearchRunRecord) -> ResearchRunSummaryDto {
+    let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+    ResearchRunSummaryDto {
+        run_id: rec.run_id,
+        title: rec.title,
+        kind: rec.kind,
+        script_path: rec.script_path,
+        script_hash: rec.script_hash,
+        params,
+        folder: rec.folder,
+        created_at: rec.created_at,
+    }
+}
+
+fn to_detail(rec: ResearchRunRecord) -> ResearchRunDetailDto {
+    let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+    let payload = serde_json::from_str(&rec.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+    ResearchRunDetailDto {
+        run_id: rec.run_id,
+        title: rec.title,
+        kind: rec.kind,
+        script_path: rec.script_path,
+        script_hash: rec.script_hash,
+        params,
+        payload,
+        folder: rec.folder,
+        created_at: rec.created_at,
+    }
+}
+
+#[derive(Serialize)]
+pub struct ListResearchResponse {
+    pub runs: Vec<ResearchRunSummaryDto>,
+    pub folders: Vec<String>,
+}
+
+pub async fn list_research_runs(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListResearchQuery>,
+) -> ApiResult<Json<ListResearchResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let offset = q.offset.unwrap_or(0);
+    let kind = q.kind.filter(|s| !s.trim().is_empty());
+
+    let (runs, folders) =
+        tokio::task::spawn_blocking(move || -> ApiResult<(Vec<ResearchRunSummaryDto>, Vec<String>)> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let rows = db.list_research_runs(kind.as_deref(), limit, offset)?;
+            let folders = db.list_research_run_folders()?;
+            Ok((rows.into_iter().map(to_summary).collect(), folders))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(ListResearchResponse { runs, folders }))
+}
+
+pub async fn get_research_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<i64>,
+) -> ApiResult<Json<ResearchRunDetailDto>> {
+    let (_p, db_arc) = state.active_db()?;
+    let detail = tokio::task::spawn_blocking(move || -> ApiResult<ResearchRunDetailDto> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let rec = db
+            .get_research_run(run_id)?
+            .ok_or_else(|| ApiError::not_found(format!("research run {run_id} not found")))?;
+        Ok(to_detail(rec))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(detail))
+}
+
+#[derive(Serialize)]
+pub struct DeleteResearchResponse {
+    pub deleted: bool,
+    pub run_id: i64,
+}
+
+pub async fn delete_research_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<i64>,
+) -> ApiResult<Json<DeleteResearchResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let deleted = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        Ok(db.delete_research_run(run_id)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(DeleteResearchResponse { deleted, run_id }))
+}
+
+#[derive(Deserialize)]
+pub struct RunScriptRequest {
+    pub script_path: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub save_preset_name: Option<String>,
+    #[serde(default)]
+    pub save_preset_description: Option<String>,
+    #[serde(default)]
+    pub save_preset_folder: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RunScriptResponse {
+    pub exit_code: i32,
+    pub success: bool,
+    pub duration_ms: f64,
+    pub stdout: String,
+    pub stderr: String,
+    pub new_runs: Vec<ResearchRunSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_preset: Option<ResearchPresetDto>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ResearchPresetDto {
+    pub preset_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub script_path: String,
+    pub params: serde_json::Value,
+    pub description: String,
+    pub folder: String,
+    pub has_embedded_code: bool,
+    pub script_exists: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn preset_record_to_dto(rec: ScriptPresetRecord) -> ResearchPresetDto {
+    let mut params: serde_json::Value =
+        serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+    let has_embedded_code = params
+        .get("script_code")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    // Strip raw script_code from lightweight listing payload so preset lists stay tiny & instant
+    if let Some(obj) = params.as_object_mut() {
+        obj.remove("script_code");
+    }
+    let trimmed_path = rec.script_path.trim();
+    let script_exists = !trimmed_path.is_empty() && Path::new(trimmed_path).is_file();
+    ResearchPresetDto {
+        preset_id: rec.preset_id,
+        name: rec.name,
+        kind: rec.kind,
+        script_path: rec.script_path,
+        params,
+        description: rec.description,
+        folder: rec.folder,
+        has_embedded_code,
+        script_exists,
+        created_at: rec.created_at,
+        updated_at: rec.updated_at,
+    }
+}
+
+fn read_script_code_if_small(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() as usize > MAX_EMBEDDED_SCRIPT_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+pub struct ListPresetsQuery {
+    pub kind: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ListResearchPresetsResponse {
+    pub presets: Vec<ResearchPresetDto>,
+    pub folders: Vec<String>,
+}
+
+pub async fn list_research_presets(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListPresetsQuery>,
+) -> ApiResult<Json<ListResearchPresetsResponse>> {
+    let kind = q.kind.filter(|s| !s.trim().is_empty());
+    let state_cl = state.clone();
+    let (presets, folders) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(Vec<ResearchPresetDto>, Vec<String>)> {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let rows = cfg.list_script_presets(kind.as_deref())?;
+            let folders = cfg.list_preset_folders()?;
+            Ok((rows.into_iter().map(preset_record_to_dto).collect(), folders))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(ListResearchPresetsResponse { presets, folders }))
+}
+
+#[derive(Deserialize)]
+pub struct UpsertResearchPresetRequest {
+    pub name: String,
+    #[serde(default = "default_script_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub script_path: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default = "default_true")]
+    pub embed_script_code: bool,
+}
+
+fn default_script_kind() -> String {
+    "script".to_string()
+}
+
+pub async fn upsert_research_preset(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpsertResearchPresetRequest>,
+) -> ApiResult<Json<ResearchPresetDto>> {
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("preset name cannot be empty"));
+    }
+    let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
+        "compare_matrix" | "compare" | "matrix" => "compare_matrix".to_string(),
+        "pots_report" | "pots" | "pot_report" => "pots_report".to_string(),
+        _ => "script".to_string(),
+    };
+    let script_path = req.script_path.trim().to_string();
+    if kind == "script"
+        && script_path.is_empty()
+        && !req
+            .params
+            .get("script_code")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "script preset requires a script_path or embedded script_code",
+        ));
+    }
+
+    let folder = normalize_folder_path(&req.folder);
+    let state_cl = state.clone();
+    let dto = tokio::task::spawn_blocking(move || -> ApiResult<ResearchPresetDto> {
+        let mut params_val = if req.params.is_object() {
+            req.params
+        } else {
+            serde_json::json!({})
+        };
+        if kind == "script" && req.embed_script_code && !script_path.is_empty() {
+            if let Some(code) = read_script_code_if_small(Path::new(&script_path)) {
+                if let Some(obj) = params_val.as_object_mut() {
+                    obj.insert("script_code".to_string(), serde_json::Value::String(code));
+                }
+            }
+        }
+        let params_json = serde_json::to_string(&params_val)?;
+        let mut cfg = state_cl
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let rec = cfg.upsert_script_preset_in_folder(
+            &name,
+            &kind,
+            &script_path,
+            &params_json,
+            req.description.trim(),
+            &folder,
+        )?;
+        Ok(preset_record_to_dto(rec))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(dto))
+}
+
+#[derive(Serialize)]
+pub struct DeleteResearchPresetResponse {
+    pub deleted: bool,
+    pub preset_id: i64,
+}
+
+pub async fn delete_research_preset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(preset_id): AxumPath<i64>,
+) -> ApiResult<Json<DeleteResearchPresetResponse>> {
+    let state_cl = state.clone();
+    let deleted = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        let mut cfg = state_cl
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        Ok(cfg.delete_script_preset(preset_id)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(DeleteResearchPresetResponse { deleted, preset_id }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct RunPresetRequest {
+    #[serde(default)]
+    pub args: Option<Vec<String>>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+async fn execute_python_research_script(
+    state: &Arc<AppState>,
+    script_path: PathBuf,
+    args: Vec<String>,
+    timeout_secs: u64,
+    target_folder: Option<String>,
+) -> ApiResult<RunScriptResponse> {
+    if !script_path.is_file() {
+        return Err(ApiError::not_found(format!(
+            "script not found at {}",
+            script_path.display()
+        )));
+    }
+
+    let (db_path, db_arc) = state.active_db()?;
+    let dll_opt = state.resolve_dll_path();
+    let sdk_dir_opt = state.resolve_python_sdk_dir();
+    let timeout = Duration::from_secs(timeout_secs.clamp(1, 1800));
+
+    // Capture max existing run_id before running script
+    let db_arc_before = db_arc.clone();
+    let prev_max_id: i64 = tokio::task::spawn_blocking(move || -> ApiResult<i64> {
+        let db = db_arc_before
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let runs = db.list_research_runs(None, 1, 0)?;
+        Ok(runs.first().map_or(0, |r| r.run_id))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let t0 = Instant::now();
+    let mut cmd = tokio::process::Command::new("python");
+    cmd.stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.arg(&script_path);
+    for a in &args {
+        cmd.arg(a);
+    }
+    cmd.env("POKERDESK_DB", &db_path);
+    if let Some(ref dll) = dll_opt {
+        cmd.env("POKERDESK_DLL", dll);
+    }
+    if let Some(ref sdk_dir) = sdk_dir_opt {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let next_pp = match std::env::var("PYTHONPATH") {
+            Ok(existing) if !existing.trim().is_empty() => {
+                format!("{}{sep}{existing}", sdk_dir.display())
+            }
+            _ => sdk_dir.display().to_string(),
+        };
+        cmd.env("PYTHONPATH", next_pp);
+    }
+    cmd.env("PYTHONIOENCODING", "utf-8");
+
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| {
+            ApiError::bad_request(format!(
+                "script timed out after {} seconds",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| ApiError::internal(format!("failed to spawn python: {e}")))?;
+
+    let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let exit_code = output.status.code().unwrap_or(-1);
+    let success = output.status.success();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    // Reload any newly persisted research_runs from meta.sqlite (WAL-visible immediately)
+    let norm_target_folder = target_folder
+        .as_deref()
+        .map(normalize_folder_path)
+        .filter(|s| !s.is_empty());
+    let new_runs = tokio::task::spawn_blocking(move || -> ApiResult<Vec<ResearchRunSummaryDto>> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let latest = db.list_research_runs(None, 50, 0)?;
+        let mut out = Vec::new();
+        for mut r in latest {
+            if r.run_id > prev_max_id {
+                if let Some(ref fld) = norm_target_folder {
+                    if r.folder.is_empty() {
+                        let _ = db.set_research_run_folder(r.run_id, fld);
+                        r.folder = fld.clone();
+                    }
+                }
+                out.push(to_summary(r));
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(RunScriptResponse {
+        exit_code,
+        success,
+        duration_ms,
+        stdout,
+        stderr,
+        new_runs,
+        saved_preset: None,
+    })
+}
+
+pub async fn run_research_preset(
+    State(state): State<Arc<AppState>>,
+    AxumPath(preset_id): AxumPath<i64>,
+    body: Option<Json<RunPresetRequest>>,
+) -> ApiResult<Json<RunScriptResponse>> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let state_cl = state.clone();
+    let (script_path, default_args, preset_folder) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(PathBuf, Vec<String>, String)> {
+            let rec = {
+                let cfg = state_cl
+                    .global_config
+                    .lock()
+                    .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+                cfg.get_script_preset(preset_id)?
+                    .ok_or_else(|| ApiError::not_found(format!("research preset {preset_id} not found")))?
+            };
+            if rec.kind != "script" {
+                return Err(ApiError::bad_request(
+                    "only Python script presets can be executed via /run",
+                ));
+            }
+            let params: serde_json::Value =
+                serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+            let default_args: Vec<String> = params
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let direct = PathBuf::from(rec.script_path.trim());
+            if !rec.script_path.trim().is_empty() && direct.is_file() {
+                return Ok((direct, default_args, rec.folder));
+            }
+            if let Some(code) = params.get("script_code").and_then(|v| v.as_str()) {
+                if !code.trim().is_empty() {
+                    let cache_dir = state_cl.preset_scripts_dir();
+                    std::fs::create_dir_all(&cache_dir).map_err(|e| {
+                        ApiError::internal(format!("cannot create preset scripts dir: {e}"))
+                    })?;
+                    let mat_path = cache_dir.join(format!("preset_{}.py", rec.preset_id));
+                    std::fs::write(&mat_path, code).map_err(|e| {
+                        ApiError::internal(format!("cannot write embedded script: {e}"))
+                    })?;
+                    return Ok((mat_path, default_args, rec.folder));
+                }
+            }
+            Err(ApiError::not_found(format!(
+                "script file '{}' not found and preset has no embedded copy",
+                rec.script_path
+            )))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let args = req.args.unwrap_or(default_args);
+    let target_folder = req
+        .folder
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| if preset_folder.is_empty() { None } else { Some(preset_folder) });
+    let resp = execute_python_research_script(
+        &state,
+        script_path,
+        args,
+        req.timeout_secs.unwrap_or(300),
+        target_folder,
+    )
+    .await?;
+    Ok(Json(resp))
+}
+
+pub async fn run_research_script(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RunScriptRequest>,
+) -> ApiResult<Json<RunScriptResponse>> {
+    let script_str = req.script_path.trim().to_string();
+    if script_str.is_empty() {
+        return Err(ApiError::bad_request("script_path cannot be empty"));
+    }
+    let script_path = PathBuf::from(&script_str);
+    let mut resp = execute_python_research_script(
+        &state,
+        script_path.clone(),
+        req.args.clone(),
+        req.timeout_secs.unwrap_or(300),
+        req.folder.clone(),
+    )
+    .await?;
+
+    if let Some(preset_name) = req
+        .save_preset_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    {
+        let desc = req
+            .save_preset_description
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let preset_folder = normalize_folder_path(
+            req.save_preset_folder
+                .as_deref()
+                .or(req.folder.as_deref())
+                .unwrap_or(""),
+        );
+        let args_cl = req.args.clone();
+        let state_cl = state.clone();
+        let saved = tokio::task::spawn_blocking(move || -> ApiResult<ResearchPresetDto> {
+            let mut params_val = serde_json::json!({ "args": args_cl });
+            if let Some(code) = read_script_code_if_small(&script_path) {
+                if let Some(obj) = params_val.as_object_mut() {
+                    obj.insert("script_code".to_string(), serde_json::Value::String(code));
+                }
+            }
+            let params_json = serde_json::to_string(&params_val)?;
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let rec = cfg.upsert_script_preset_in_folder(
+                &preset_name,
+                "script",
+                &script_str,
+                &params_json,
+                &desc,
+                &preset_folder,
+            )?;
+            Ok(preset_record_to_dto(rec))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+        resp.saved_preset = Some(saved);
+    }
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// POST /api/research/compare — Live Subjects x Stats Research Matrix
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct CompareSubjectItemReq {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub spec: SubjectSpec,
+}
+
+#[derive(Deserialize)]
+pub struct CompareStatItemReq {
+    pub stat_id: String,
+    #[serde(default)]
+    pub popup_id: Option<i64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub min_sample: Option<u64>,
+    #[serde(default)]
+    pub decimals: Option<usize>,
+}
+
+#[derive(Deserialize)]
+pub struct CompareSubjectsRequest {
+    #[serde(default)]
+    pub title: Option<String>,
+    pub subjects: Vec<CompareSubjectItemReq>,
+    pub stats: Vec<CompareStatItemReq>,
+    #[serde(default)]
+    pub popup_ids: Vec<i64>,
+    #[serde(default)]
+    pub reference_subject_id: Option<String>,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub max_sample_hands: Option<usize>,
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub folder: Option<String>,
+}
+
+fn copy_stat_with_deps(
+    src: &StatRegistry,
+    dst: &mut StatRegistry,
+    stat_id: &str,
+    visited: &mut HashSet<String>,
+) {
+    let key = stat_id.to_ascii_lowercase();
+    if !visited.insert(key) {
+        return;
+    }
+    let Some(def) = src.get(stat_id) else {
+        return;
+    };
+    match def {
+        StatDef::Plain(p) => {
+            dst.register_plain(p.clone());
+        }
+        StatDef::Expression(e) => {
+            if let Ok(refs) = e.referenced_stat_ids() {
+                for r in refs {
+                    copy_stat_with_deps(src, dst, &r, visited);
+                }
+            }
+            dst.register_expression(e.clone());
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct CompareSubjectsResponse {
+    pub eval_ms: f64,
+    pub saved_run_id: Option<i64>,
+    pub payload: SubjectsComparePayload,
+}
+
+pub async fn compare_subjects(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CompareSubjectsRequest>,
+) -> ApiResult<Json<CompareSubjectsResponse>> {
+    if req.subjects.is_empty() {
+        return Err(ApiError::bad_request("select at least one subject"));
+    }
+    if req.stats.is_empty() {
+        return Err(ApiError::bad_request("select at least one stat"));
+    }
+    if req.subjects.len() > 24 {
+        return Err(ApiError::bad_request("maximum 24 subjects per matrix"));
+    }
+    if req.stats.len() > 150 {
+        return Err(ApiError::bad_request("maximum 150 stats per matrix"));
+    }
+
+    let (_p, db_arc) = state.active_db()?;
+    let state_cl = state.clone();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<CompareSubjectsResponse> {
+        let t0 = Instant::now();
+        let mut reg = state_cl.build_registry_with_custom_stats();
+        let mut loaded_popups: HashMap<i64, Arc<CachedPopup>> = HashMap::new();
+        for &pid in &req.popup_ids {
+            if !loaded_popups.contains_key(&pid) {
+                loaded_popups.insert(pid, state_cl.load_cached_popup(pid)?);
+            }
+        }
+        for st in &req.stats {
+            if let Some(pid) = st.popup_id {
+                if !loaded_popups.contains_key(&pid) {
+                    loaded_popups.insert(pid, state_cl.load_cached_popup(pid)?);
+                }
+            }
+        }
+
+        let mut resolved_stat_ids: Vec<String> = Vec::with_capacity(req.stats.len());
+        let mut copied: HashSet<String> = HashSet::new();
+        for st in &req.stats {
+            if let Some(pid) = st.popup_id {
+                if let Some(cached) = loaded_popups.get(&pid) {
+                    if let Some(rid) = resolve_stat_id_in_registry(&cached.registry, &st.stat_id) {
+                        copy_stat_with_deps(&cached.registry, &mut reg, &rid, &mut copied);
+                        resolved_stat_ids.push(rid);
+                        continue;
+                    }
+                }
+            }
+            if let Some(rid) = resolve_stat_id_in_registry(&reg, &st.stat_id) {
+                resolved_stat_ids.push(rid);
+                continue;
+            }
+            // Search explicitly requested popups
+            let mut found = None;
+            for cached in loaded_popups.values() {
+                if let Some(rid) = resolve_stat_id_in_registry(&cached.registry, &st.stat_id) {
+                    copy_stat_with_deps(&cached.registry, &mut reg, &rid, &mut copied);
+                    found = Some(rid);
+                    break;
+                }
+            }
+            if let Some(rid) = found {
+                resolved_stat_ids.push(rid);
+                continue;
+            }
+            // Auto-discover H2N3 popup stat if caller omitted popup_id
+            if looks_like_h2n_stat_id(&st.stat_id) {
+                if let Some(cached) = state_cl.find_popup_for_stat(&st.stat_id)? {
+                    if let Some(rid) = resolve_stat_id_in_registry(&cached.registry, &st.stat_id) {
+                        copy_stat_with_deps(&cached.registry, &mut reg, &rid, &mut copied);
+                        resolved_stat_ids.push(rid);
+                        continue;
+                    }
+                }
+            }
+            resolved_stat_ids.push(st.stat_id.clone());
+        }
+
+        let (title, payload) = {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let base_filter = build_query_filter(req.filter.as_ref())?;
+
+            let mut resolved_subjects = Vec::with_capacity(req.subjects.len());
+            for s in &req.subjects {
+                let (subject, default_label) = resolve_subject_global(&state_cl, &db, &s.spec)?;
+                let label = s
+                    .label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or(&default_label)
+                    .to_string();
+                resolved_subjects.push(CompareSubjectSpec {
+                    id: s.id.clone(),
+                    label,
+                    subject,
+                    filter_override: None,
+                });
+            }
+
+            let resolved_stats: Vec<CompareStatRowSpec> = req
+                .stats
+                .iter()
+                .zip(resolved_stat_ids.into_iter())
+                .map(|(st, resolved_id)| CompareStatRowSpec {
+                    stat_id: resolved_id.clone(),
+                    label: st
+                        .label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or(&resolved_id)
+                        .to_string(),
+                    min_sample: st.min_sample,
+                    decimals: st.decimals.unwrap_or(1),
+                })
+                .collect();
+
+            let title = req
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    resolved_subjects
+                        .iter()
+                        .take(4)
+                        .map(|s| s.label.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" vs ")
+                });
+
+            let spec = SubjectsCompareSpec {
+                title: title.clone(),
+                base_filter,
+                subjects: resolved_subjects,
+                stats: resolved_stats,
+                reference_subject_id: req.reference_subject_id.clone(),
+                max_sample_hands: req.max_sample_hands.unwrap_or(25).min(60),
+            };
+
+            let payload = build_subjects_compare(&db, &reg, &spec)?;
+            (title, payload)
+        };
+        let saved_run_id = if req.save {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let params = serde_json::json!({
+                "subjects": payload.subjects.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
+                "stats_count": payload.rows.len(),
+                "reference_subject_id": payload.reference_subject_id,
+                "db_snapshot_sig": db.db_snapshot_sig(),
+            });
+            let params_json = serde_json::to_string(&params)?;
+            let payload_json = serde_json::to_string(&payload)?;
+            let target_folder = req
+                .folder
+                .as_deref()
+                .map(normalize_folder_path)
+                .unwrap_or_default();
+            let rec = db.create_research_run_in_folder(
+                &title,
+                "subjects_compare",
+                "",
+                "",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            Some(rec.run_id)
+        } else {
+            None
+        };
+
+        Ok(CompareSubjectsResponse {
+            eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            saved_run_id,
+            payload,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// Nested Folders & Subfolders for Templates (`presets`) & Per-DB Reports (`runs`)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct FolderScopeQuery {
+    #[serde(default = "default_runs_scope")]
+    pub scope: String,
+}
+
+fn default_runs_scope() -> String {
+    "runs".to_string()
+}
+
+#[derive(Serialize)]
+pub struct ResearchFoldersResponse {
+    pub scope: String,
+    pub folders: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateFolderRequest {
+    #[serde(default = "default_runs_scope")]
+    pub scope: String,
+    pub folder: String,
+}
+
+#[derive(Deserialize)]
+pub struct RenameFolderRequest {
+    #[serde(default = "default_runs_scope")]
+    pub scope: String,
+    pub old_folder: String,
+    pub new_folder: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteFolderRequest {
+    #[serde(default = "default_runs_scope")]
+    pub scope: String,
+    pub folder: String,
+}
+
+#[derive(Deserialize)]
+pub struct MoveItemFolderRequest {
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Serialize)]
+pub struct MoveItemFolderResponse {
+    pub updated: bool,
+    pub id: i64,
+    pub folder: String,
+}
+
+fn parse_folder_scope(raw: &str) -> ApiResult<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "presets" | "preset" | "templates" | "template" => Ok("presets"),
+        "runs" | "run" | "reports" | "report" => Ok("runs"),
+        other => Err(ApiError::bad_request(format!(
+            "unknown folder scope '{other}' (expected 'presets' or 'runs')"
+        ))),
+    }
+}
+
+pub async fn list_research_folders(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<FolderScopeQuery>,
+) -> ApiResult<Json<ResearchFoldersResponse>> {
+    let scope = parse_folder_scope(&q.scope)?;
+    let folders = if scope == "presets" {
+        let state_cl = state.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            Ok(cfg.list_preset_folders()?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        let (_p, db_arc) = state.active_db()?;
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            Ok(db.list_research_run_folders()?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    };
+    Ok(Json(ResearchFoldersResponse {
+        scope: scope.to_string(),
+        folders,
+    }))
+}
+
+pub async fn create_research_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateFolderRequest>,
+) -> ApiResult<Json<ResearchFoldersResponse>> {
+    let scope = parse_folder_scope(&req.scope)?;
+    let norm = normalize_folder_path(&req.folder);
+    if norm.is_empty() {
+        return Err(ApiError::bad_request("folder name cannot be empty"));
+    }
+    let folders = if scope == "presets" {
+        let state_cl = state.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            Ok(cfg.create_preset_folder(&norm)?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        let (_p, db_arc) = state.active_db()?;
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            Ok(db.create_research_run_folder(&norm)?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    };
+    Ok(Json(ResearchFoldersResponse {
+        scope: scope.to_string(),
+        folders,
+    }))
+}
+
+pub async fn rename_research_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RenameFolderRequest>,
+) -> ApiResult<Json<ResearchFoldersResponse>> {
+    let scope = parse_folder_scope(&req.scope)?;
+    let old_norm = normalize_folder_path(&req.old_folder);
+    let new_norm = normalize_folder_path(&req.new_folder);
+    if old_norm.is_empty() || new_norm.is_empty() {
+        return Err(ApiError::bad_request(
+            "old_folder and new_folder cannot be empty",
+        ));
+    }
+    if new_norm.starts_with(&format!("{old_norm}/")) {
+        return Err(ApiError::bad_request(
+            "cannot move a folder inside its own subfolder",
+        ));
+    }
+    let folders = if scope == "presets" {
+        let state_cl = state.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            Ok(cfg.rename_preset_folder(&old_norm, &new_norm)?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        let (_p, db_arc) = state.active_db()?;
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            Ok(db.rename_research_run_folder(&old_norm, &new_norm)?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    };
+    Ok(Json(ResearchFoldersResponse {
+        scope: scope.to_string(),
+        folders,
+    }))
+}
+
+pub async fn delete_research_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DeleteFolderRequest>,
+) -> ApiResult<Json<ResearchFoldersResponse>> {
+    let scope = parse_folder_scope(&req.scope)?;
+    let norm = normalize_folder_path(&req.folder);
+    if norm.is_empty() {
+        return Err(ApiError::bad_request("folder path cannot be empty"));
+    }
+    let folders = if scope == "presets" {
+        let state_cl = state.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            Ok(cfg.delete_preset_folder(&norm)?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        let (_p, db_arc) = state.active_db()?;
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            Ok(db.delete_research_run_folder(&norm)?)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    };
+    Ok(Json(ResearchFoldersResponse {
+        scope: scope.to_string(),
+        folders,
+    }))
+}
+
+pub async fn move_research_preset_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(preset_id): AxumPath<i64>,
+    Json(req): Json<MoveItemFolderRequest>,
+) -> ApiResult<Json<MoveItemFolderResponse>> {
+    let folder = normalize_folder_path(&req.folder);
+    let folder_cl = folder.clone();
+    let state_cl = state.clone();
+    let updated = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        let mut cfg = state_cl
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        Ok(cfg.set_script_preset_folder(preset_id, &folder_cl)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(MoveItemFolderResponse {
+        updated,
+        id: preset_id,
+        folder,
+    }))
+}
+
+pub async fn move_research_run_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<i64>,
+    Json(req): Json<MoveItemFolderRequest>,
+) -> ApiResult<Json<MoveItemFolderResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let folder = normalize_folder_path(&req.folder);
+    let folder_cl = folder.clone();
+    let updated = tokio::task::spawn_blocking(move || -> ApiResult<bool> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        Ok(db.set_research_run_folder(run_id, &folder_cl)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(MoveItemFolderResponse {
+        updated,
+        id: run_id,
+        folder,
+    }))
+}
+
+// ============================================================================
+// Single Computed Report Portable Export & Import (`.pdreport.json`)
+// ============================================================================
+
+pub const PORTABLE_REPORT_FORMAT: &str = "hand2note5-research-report/v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PortableResearchReport {
+    pub format: String,
+    pub exported_at: i64,
+    pub title: String,
+    pub kind: String,
+    #[serde(default)]
+    pub folder: String,
+    #[serde(default)]
+    pub script_path: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    pub payload: serde_json::Value,
+}
+
+pub async fn export_research_run(
+    State(state): State<Arc<AppState>>,
+    AxumPath(run_id): AxumPath<i64>,
+) -> ApiResult<Json<PortableResearchReport>> {
+    let (_p, db_arc) = state.active_db()?;
+    let report = tokio::task::spawn_blocking(move || -> ApiResult<PortableResearchReport> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let rec = db
+            .get_research_run(run_id)?
+            .ok_or_else(|| ApiError::not_found(format!("research run {run_id} not found")))?;
+        let params = serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+        let payload = serde_json::from_str(&rec.payload_json).unwrap_or_else(|_| serde_json::json!({}));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Ok(PortableResearchReport {
+            format: PORTABLE_REPORT_FORMAT.to_string(),
+            exported_at: now,
+            title: rec.title,
+            kind: rec.kind,
+            folder: rec.folder,
+            script_path: rec.script_path,
+            params,
+            payload,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(report))
+}
+
+#[derive(Deserialize)]
+pub struct ImportResearchReportRequest {
+    #[serde(default)]
+    pub report: Option<PortableResearchReport>,
+    #[serde(default)]
+    pub json_text: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+pub async fn import_research_run(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ImportResearchReportRequest>,
+) -> ApiResult<Json<ResearchRunDetailDto>> {
+    let (_p, db_arc) = state.active_db()?;
+    let mut parsed: PortableResearchReport = if let Some(r) = req.report {
+        r
+    } else if let Some(ref raw) = req.json_text {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::bad_request("report JSON cannot be empty"));
+        }
+        if trimmed.len() > 32 * 1024 * 1024 {
+            return Err(ApiError::bad_request("report JSON exceeds 32 MB limit"));
+        }
+        if let Ok(r) = serde_json::from_str::<PortableResearchReport>(trimmed) {
+            r
+        } else {
+            // Also accept raw ReportCanvas payload JSON directly
+            let val: serde_json::Value = serde_json::from_str(trimmed)
+                .map_err(|e| ApiError::bad_request(format!("invalid report JSON: {e}")))?;
+            let title = val
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Imported Report")
+                .to_string();
+            let kind = val
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dashboard")
+                .to_string();
+            PortableResearchReport {
+                format: PORTABLE_REPORT_FORMAT.to_string(),
+                exported_at: 0,
+                title,
+                kind,
+                folder: String::new(),
+                script_path: String::new(),
+                params: serde_json::json!({}),
+                payload: val,
+            }
+        }
+    } else {
+        return Err(ApiError::bad_request("provide `report` or `json_text`"));
+    };
+
+    if let Some(t) = req.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parsed.title = t.to_string();
+    }
+    if parsed.title.trim().is_empty() {
+        parsed.title = "Imported Report".to_string();
+    }
+    if parsed.kind.trim().is_empty() {
+        parsed.kind = "dashboard".to_string();
+    }
+    let target_folder = normalize_folder_path(
+        req.folder
+            .as_deref()
+            .unwrap_or(&parsed.folder),
+    );
+
+    let detail = tokio::task::spawn_blocking(move || -> ApiResult<ResearchRunDetailDto> {
+        let params_json = serde_json::to_string(&parsed.params)?;
+        let payload_json = serde_json::to_string(&parsed.payload)?;
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let rec = db.create_research_run_in_folder(
+            parsed.title.trim(),
+            parsed.kind.trim(),
+            parsed.script_path.trim(),
+            "imported",
+            &params_json,
+            &payload_json,
+            &target_folder,
+        )?;
+        Ok(to_detail(rec))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(detail))
+}
+
+// ============================================================================
+// POST /api/research/pots-report — Native Rust «Банки, позиции и стеки» + «Фильтры Стаса»
+// ============================================================================
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PotsReportRequest {
+    #[serde(default)]
+    pub subject: SubjectSpec,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub stack_basis: PotReportStackBasis,
+    #[serde(default)]
+    pub min_stack_bb: Option<f64>,
+    #[serde(default)]
+    pub max_stack_bb: Option<f64>,
+    #[serde(default)]
+    pub stack_edges_bb: Option<Vec<f64>>,
+    #[serde(default)]
+    pub min_pot_bb: Option<f64>,
+    #[serde(default)]
+    pub max_pot_bb: Option<f64>,
+    #[serde(default)]
+    pub pot_edges_bb: Option<Vec<f64>>,
+    #[serde(default)]
+    pub net_scope: NetThresholdScope,
+    #[serde(default)]
+    pub min_won_bb: Option<f64>,
+    #[serde(default)]
+    pub min_lost_bb: Option<f64>,
+    #[serde(default)]
+    pub min_abs_net_bb: Option<f64>,
+    #[serde(default)]
+    pub min_invested_bb: Option<f64>,
+    #[serde(default)]
+    pub max_invested_bb: Option<f64>,
+    #[serde(default)]
+    pub pot_types: Vec<PotTypeFilter>,
+    #[serde(default)]
+    pub flop_players: FlopPlayersFilter,
+    #[serde(default)]
+    pub allin_preflop: TriFilter,
+    #[serde(default)]
+    pub saw_flop: TriFilter,
+    #[serde(default)]
+    pub went_to_sd: TriFilter,
+    #[serde(default)]
+    pub vpip_only: bool,
+    #[serde(default)]
+    pub busted_only: bool,
+    #[serde(default)]
+    pub stas_tags: Vec<StasFilterTag>,
+    #[serde(default)]
+    pub sections: Option<PotReportSections>,
+    #[serde(default)]
+    pub top_hands_limit: Option<usize>,
+    #[serde(default)]
+    pub max_bucket_sample_hands: Option<usize>,
+    /// Optional: save the computed report into `research_runs` of the active DB.
+    #[serde(default)]
+    pub save: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    /// Optional: save the configuration as a reusable cross-DB template (`kind: "pots_report"`).
+    #[serde(default)]
+    pub save_preset_name: Option<String>,
+    #[serde(default)]
+    pub save_preset_folder: Option<String>,
+    #[serde(default)]
+    pub save_preset_description: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PotsReportResponse {
+    pub eval_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_run_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_preset: Option<ResearchPresetDto>,
+    pub report: PotReportResult,
+}
+
+pub async fn compute_pots_report(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PotsReportRequest>,
+) -> ApiResult<Json<PotsReportResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let state_cl = state.clone();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<PotsReportResponse> {
+        let mut spec = PotReportSpec {
+            filter: build_query_filter(req.filter.as_ref())?,
+            stack_basis: req.stack_basis,
+            min_stack_bb: req.min_stack_bb,
+            max_stack_bb: req.max_stack_bb,
+            min_pot_bb: req.min_pot_bb,
+            max_pot_bb: req.max_pot_bb,
+            net_scope: req.net_scope,
+            min_won_bb: req.min_won_bb,
+            min_lost_bb: req.min_lost_bb,
+            min_abs_net_bb: req.min_abs_net_bb,
+            min_invested_bb: req.min_invested_bb,
+            max_invested_bb: req.max_invested_bb,
+            pot_types: req.pot_types.clone(),
+            flop_players: req.flop_players,
+            allin_preflop: req.allin_preflop,
+            saw_flop: req.saw_flop,
+            went_to_sd: req.went_to_sd,
+            vpip_only: req.vpip_only,
+            busted_only: req.busted_only,
+            stas_tags: req.stas_tags.clone(),
+            sections: req.sections.clone().unwrap_or_default(),
+            top_hands_limit: req.top_hands_limit.unwrap_or(50).min(200),
+            max_bucket_sample_hands: req.max_bucket_sample_hands.unwrap_or(40).min(100),
+            ..PotReportSpec::default()
+        };
+        if let Some(ref edges) = req.stack_edges_bb {
+            if !edges.is_empty() {
+                spec.stack_edges_bb = edges.clone();
+            }
+        }
+        if let Some(ref edges) = req.pot_edges_bb {
+            if !edges.is_empty() {
+                spec.pot_edges_bb = edges.clone();
+            }
+        }
+
+        let report = {
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+            compute_pot_report(&db, &subject, &subject_label, &spec)?
+        };
+
+        let eval_ms = report.eval_ms;
+        let report_title = req
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Банки и позиции · {}", report.subject_label));
+
+        let saved_run_id = if req.save {
+            let dashboard = pot_report_to_dashboard_json(&report_title, &report);
+            let params_json = serde_json::to_string(&req)?;
+            let payload_json = serde_json::to_string(&dashboard)?;
+            let target_folder = normalize_folder_path(req.folder.as_deref().unwrap_or(""));
+            let db = db_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let rec = db.create_research_run_in_folder(
+                &report_title,
+                "pots_report",
+                "",
+                "native_rust",
+                &params_json,
+                &payload_json,
+                &target_folder,
+            )?;
+            Some(rec.run_id)
+        } else {
+            None
+        };
+
+        let saved_preset = if let Some(preset_name) = req
+            .save_preset_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let preset_folder = normalize_folder_path(
+                req.save_preset_folder
+                    .as_deref()
+                    .or(req.folder.as_deref())
+                    .unwrap_or(""),
+            );
+            let desc = req
+                .save_preset_description
+                .as_deref()
+                .unwrap_or("")
+                .trim();
+            let config_val = serde_json::json!({
+                "filter": req.filter,
+                "stack_basis": req.stack_basis,
+                "min_stack_bb": req.min_stack_bb,
+                "max_stack_bb": req.max_stack_bb,
+                "stack_edges_bb": report.stack_edges_bb,
+                "min_pot_bb": req.min_pot_bb,
+                "max_pot_bb": req.max_pot_bb,
+                "pot_edges_bb": report.pot_edges_bb,
+                "net_scope": req.net_scope,
+                "min_won_bb": req.min_won_bb,
+                "min_lost_bb": req.min_lost_bb,
+                "min_abs_net_bb": req.min_abs_net_bb,
+                "min_invested_bb": req.min_invested_bb,
+                "max_invested_bb": req.max_invested_bb,
+                "pot_types": req.pot_types,
+                "flop_players": req.flop_players,
+                "allin_preflop": req.allin_preflop,
+                "saw_flop": req.saw_flop,
+                "went_to_sd": req.went_to_sd,
+                "vpip_only": req.vpip_only,
+                "busted_only": req.busted_only,
+                "stas_tags": req.stas_tags,
+                "sections": spec.sections,
+                "top_hands_limit": spec.top_hands_limit,
+            });
+            let params_json = serde_json::to_string(&config_val)?;
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let rec = cfg.upsert_script_preset_in_folder(
+                preset_name,
+                "pots_report",
+                "",
+                &params_json,
+                desc,
+                &preset_folder,
+            )?;
+            Some(preset_record_to_dto(rec))
+        } else {
+            None
+        };
+
+        Ok(PotsReportResponse {
+            eval_ms,
+            saved_run_id,
+            saved_preset,
+            report,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PotsReportHandsRequest {
+    #[serde(flatten)]
+    pub report_req: PotsReportRequest,
+    #[serde(default)]
+    pub drill: Option<PotBucketDrill>,
+    #[serde(default)]
+    pub sort: PotHandsSort,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default = "default_pots_hands_limit")]
+    pub limit: usize,
+}
+
+fn default_pots_hands_limit() -> usize {
+    100
+}
+
+pub async fn query_pots_report_hands(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PotsReportHandsRequest>,
+) -> ApiResult<Json<PotHandsPageResult>> {
+    let (_p, db_arc) = state.active_db()?;
+    let state_cl = state.clone();
+
+    let page = tokio::task::spawn_blocking(move || -> ApiResult<PotHandsPageResult> {
+        let r = &req.report_req;
+        let spec = PotReportSpec {
+            filter: build_query_filter(r.filter.as_ref())?,
+            stack_basis: r.stack_basis,
+            min_stack_bb: r.min_stack_bb,
+            max_stack_bb: r.max_stack_bb,
+            min_pot_bb: r.min_pot_bb,
+            max_pot_bb: r.max_pot_bb,
+            net_scope: r.net_scope,
+            min_won_bb: r.min_won_bb,
+            min_lost_bb: r.min_lost_bb,
+            min_abs_net_bb: r.min_abs_net_bb,
+            min_invested_bb: r.min_invested_bb,
+            max_invested_bb: r.max_invested_bb,
+            pot_types: r.pot_types.clone(),
+            flop_players: r.flop_players,
+            allin_preflop: r.allin_preflop,
+            saw_flop: r.saw_flop,
+            went_to_sd: r.went_to_sd,
+            vpip_only: r.vpip_only,
+            busted_only: r.busted_only,
+            stas_tags: r.stas_tags.clone(),
+            ..PotReportSpec::default()
+        };
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let (subject, _label) = resolve_subject_global(&state_cl, &db, &r.subject)?;
+        Ok(query_pot_report_hands(
+            &db,
+            &subject,
+            &spec,
+            req.drill.as_ref(),
+            req.sort,
+            req.offset,
+            req.limit,
+        )?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(page))
+}

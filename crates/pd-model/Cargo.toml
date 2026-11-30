@@ -1,0 +1,10 @@
+[package]
+name = "pd-model"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+bytemuck.workspace = true
+xxhash-rust.workspace = true

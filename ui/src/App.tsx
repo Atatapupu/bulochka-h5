@@ -1,0 +1,2132 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Database,
+  Filter,
+  FlaskConical,
+  LayoutGrid,
+  RotateCcw,
+  Settings,
+  TrendingUp,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import { api } from './api/client';
+import type {
+  AliasDto,
+  AllInMode,
+  BulochkaStatusDto,
+  CohortDto,
+  CompactJobStatus,
+  DatabaseInfo,
+  FilterSpec,
+  GameFormat,
+  GameType,
+  HandListPager,
+  HandPreviewItemDto,
+  ImportJobStatus,
+  OpenHandFn,
+  Room,
+  StatCatalogItem,
+  StudySetMode,
+  UpdateStatusDto,
+} from './api/types';
+import { registerEscapeHandler } from './utils/escapeStack';
+import { DateRangeControl } from './components/DateRangeControl';
+import { HandViewerModal } from './components/hand/HandViewerModal';
+import { ToastStack, type ToastMessage } from './components/Modal';
+import { PdSelect } from './components/PdSelect';
+import { PlayerGraphModal } from './components/PlayerGraphModal';
+import { SettingsModal } from './components/SettingsModal';
+import {
+  SubjectPickerModal,
+  type ActiveSubjectInfo,
+} from './components/SubjectPickerModal';
+import { useI18n } from './i18n';
+import { DatabaseView } from './views/DatabaseView';
+import { PopupsView } from './views/PopupsView';
+import { ResearchView } from './views/ResearchView';
+import { fileBasename, fmtInt, formatLabel, gameTypeLabel, roomLabel } from './utils/format';
+import {
+  type DateRangeSpec,
+  EMPTY_DATE_RANGE,
+  formatDateRangeBadge,
+  getUiPref,
+  hydrateUiPrefsFromServer,
+  isDateRangeActive,
+  normalizeDateRangeSpec,
+  resolveDateRangeTimestamps,
+  setUiPref,
+  subscribeUiPrefs,
+} from './utils/uiPrefs';
+
+type NavTab = 'popups' | 'research' | 'database';
+
+const H2N_CONFIG_KEY = 'h2n5:config-path';
+const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
+
+function normalizeDbKeyPath(p: string): string {
+  return p.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function parseSavedSubjectEntry(hit: unknown): ActiveSubjectInfo | null {
+  if (!hit || typeof hit !== 'object') return null;
+  const obj = hit as Partial<ActiveSubjectInfo>;
+  if (!obj.spec || typeof obj.spec !== 'object' || typeof obj.spec.kind !== 'string') return null;
+  return {
+    spec: obj.spec,
+    label: typeof obj.label === 'string' ? obj.label : '',
+    kindLabel: typeof obj.kindLabel === 'string' ? obj.kindLabel : '',
+    hands: typeof obj.hands === 'number' ? obj.hands : undefined,
+  };
+}
+
+function readSavedSubjectFromMap(
+  map: Record<string, unknown> | undefined | null,
+  dbPath: string
+): ActiveSubjectInfo | null {
+  if (!map || typeof map !== 'object') return null;
+  const targetKey = normalizeDbKeyPath(dbPath);
+  if (!targetKey) return null;
+  const direct = parseSavedSubjectEntry(map[targetKey]);
+  if (direct) return direct;
+  for (const [k, v] of Object.entries(map)) {
+    if (normalizeDbKeyPath(k) === targetKey) {
+      return parseSavedSubjectEntry(v);
+    }
+  }
+  return null;
+}
+
+function readSavedSubjectForDb(dbPath: string): ActiveSubjectInfo | null {
+  try {
+    const raw = window.localStorage.getItem(LAST_SUBJECT_BY_DB_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw) as Record<string, unknown>;
+    return readSavedSubjectFromMap(map, dbPath);
+  } catch {
+    return null;
+  }
+}
+
+function writeSavedSubjectForDb(dbPath: string, info: ActiveSubjectInfo): void {
+  try {
+    const raw = window.localStorage.getItem(LAST_SUBJECT_BY_DB_KEY);
+    const map: Record<string, ActiveSubjectInfo> = raw ? (JSON.parse(raw) as Record<string, ActiveSubjectInfo>) : {};
+    map[normalizeDbKeyPath(dbPath)] = info;
+    window.localStorage.setItem(LAST_SUBJECT_BY_DB_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
+  { id: '888poker', label: '888poker' },
+  { id: 'coinpoker', label: 'CoinPoker' },
+  { id: 'pokerstars', label: 'PokerStars' },
+  { id: 'ggpoker', label: 'GGPoker' },
+  { id: 'wpn', label: 'WPN' },
+  { id: 'winamax', label: 'Winamax' },
+  { id: 'ipoker', label: 'iPoker' },
+  { id: 'wpt', label: 'WPT Global' },
+  { id: 'chico', label: 'Chico' },
+  { id: 'clubgg', label: 'ClubGG' },
+  { id: 'suprema', label: 'Suprema' },
+  { id: 'clawpoker', label: 'ClawPoker' },
+];
+
+const GAME_OPTIONS: Array<{ id: GameType; label: string }> = [
+  { id: 'nlh', label: "NL Hold'em" },
+  { id: 'plo4', label: 'PLO4' },
+  { id: 'plo5', label: 'PLO5' },
+  { id: 'plo6', label: 'PLO6' },
+  { id: 'short_deck', label: 'Short Deck' },
+];
+
+const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
+  { id: 'cash', label: 'Кэш' },
+  { id: 'mtt', label: 'MTT' },
+  { id: 'pko', label: 'PKO' },
+  { id: 'mystery_bounty', label: 'Mystery' },
+  { id: 'blast_spin', label: 'BLAST/Spin' },
+  { id: 'sng', label: 'SNG' },
+  { id: 'snap_zoom', label: 'Snap/Zoom' },
+  { id: 'allin_or_fold', label: 'AoF' },
+];
+
+export const App: React.FC = () => {
+  const { lang, setLang, tr } = useI18n();
+  const [nav, setNav] = useState<NavTab>('popups');
+  const [appVersion, setAppVersion] = useState<string>('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [graphOpen, setGraphOpen] = useState(false);
+  const [popupsRev, setPopupsRev] = useState(0);
+  const [sizingRev, setSizingRev] = useState(0);
+  const [presetsRev, setPresetsRev] = useState(0);
+  const [pendingPopupSelectId, setPendingPopupSelectId] = useState<number | null>(null);
+  const [bulochkaStatus, setBulochkaStatus] = useState<BulochkaStatusDto | null>(null);
+  const [pendingResearchTab, setPendingResearchTab] = useState<'vychitka' | null>(null);
+  const [pendingVychitkaSpot, setPendingVychitkaSpot] = useState<{ handUids: number[]; label: string } | null>(null);
+  const [pendingStudySetId, setPendingStudySetId] = useState<string | null>(null);
+  const [pendingVychitkaMode, setPendingVychitkaMode] = useState<'mistakes' | 'study' | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateStatusDto | null>(null);
+
+  const refreshBulochkaStatus = useCallback(async (forceRefresh = false) => {
+    try {
+      const st = await api.bulochkaStatus(forceRefresh);
+      setBulochkaStatus(st);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const openVychitkaTab = useCallback((handUids?: number[], spotLabel?: string) => {
+    setPendingStudySetId(null);
+    setPendingVychitkaMode('mistakes');
+    if (handUids && handUids.length > 0) {
+      setPendingVychitkaSpot({ handUids, label: spotLabel || '' });
+    }
+    setPendingResearchTab('vychitka');
+    setNav('research');
+  }, []);
+
+  const openVychitkaStudySet = useCallback(
+    (setId: string, mode: StudySetMode) => {
+      setPendingVychitkaSpot(null);
+      setPendingStudySetId(setId);
+      setPendingVychitkaMode(mode === 'study_all' ? 'study' : 'mistakes');
+      setPendingResearchTab('vychitka');
+      setNav('research');
+      void refreshBulochkaStatus(true);
+    },
+    [refreshBulochkaStatus]
+  );
+
+  // Shared H2N3 Config directory setting (clean empty default on OSS installs; empty = disconnected)
+  const [h2nConfigPath, setH2nConfigPathState] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(H2N_CONFIG_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+
+  const setH2nConfigPath = useCallback((next: string) => {
+    const trimmed = next.trim();
+    setH2nConfigPathState(trimmed);
+    try {
+      window.localStorage.setItem(H2N_CONFIG_KEY, trimmed);
+    } catch {
+      // ignore storage errors
+    }
+    api.saveSettings({ h2n_config_dir: trimmed }).catch(() => {});
+  }, []);
+
+  // Databases & catalog
+  const [databases, setDatabases] = useState<DatabaseInfo[]>([]);
+  const [activeDbPath, setActiveDbPath] = useState<string | null>(null);
+  const [dbLoaded, setDbLoaded] = useState(false);
+  const [dbLoadError, setDbLoadError] = useState<string | null>(null);
+  const [openingDb, setOpeningDb] = useState<{
+    path: string | null;
+    done: number;
+    total: number;
+    error: string | null;
+  } | null>(null);
+  const [autoImportEnabled, setAutoImportEnabled] = useState<boolean>(false);
+  const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
+  const [numericFields, setNumericFields] = useState<string[]>([]);
+  const trRef = useRef(tr);
+  trRef.current = tr;
+
+  // Active subject (Player / Alias / Cohort / All) — defaults to last selected per DB or top-hands player (NEVER Pool!)
+  const [subjectInfo, setSubjectInfoState] = useState<ActiveSubjectInfo>({
+    spec: { kind: 'all' },
+    label: 'Вся база',
+    kindLabel: 'Пул',
+  });
+  const [subjectReady, setSubjectReady] = useState(false);
+  const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const [subjectsRev, setSubjectsRev] = useState(0);
+  const [subjectPickerOpen, setSubjectPickerOpen] = useState(false);
+
+  const serverLastSubjectsRef = useRef<Record<string, unknown>>({});
+
+  const persistSubjectForDb = useCallback((dbPath: string, next: ActiveSubjectInfo) => {
+    writeSavedSubjectForDb(dbPath, next);
+    serverLastSubjectsRef.current[normalizeDbKeyPath(dbPath)] = next;
+    api.saveSettings({ set_last_subject: { db_path: dbPath, subject: next } }).catch(() => {});
+  }, []);
+
+  const setSubjectInfo = useCallback(
+    (next: ActiveSubjectInfo) => {
+      setSubjectInfoState(next);
+      if (activeDbPath) {
+        persistSubjectForDb(activeDbPath, next);
+      }
+    },
+    [activeDbPath, persistSubjectForDb]
+  );
+
+  // Filters (live inside ONE compact popover; active game is ALWAYS strictly isolated — NEVER mixes NLH + PLO!)
+  const [roomFilter, setRoomFilter] = useState<Room | ''>('');
+  const [gameFilter, setGameFilter] = useState<GameType>('nlh');
+  const [formatFilter, setFormatFilter] = useState<GameFormat | 'all_mtt' | ''>('');
+  const [dateRange, setDateRangeState] = useState<DateRangeSpec>(() =>
+    normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE))
+  );
+  const [dateRangeStampMs, setDateRangeStampMs] = useState<number>(() => Date.now());
+  const [allinMode, setAllinModeState] = useState<AllInMode>(() => {
+    const saved = getUiPref<string>('global_allin_mode', 'strict');
+    return saved === 'h2n_15bb' ? 'h2n_15bb' : 'strict';
+  });
+  const [filtersOpen, setFiltersOpen] = useState(false);
+
+  const setDateRange = useCallback((next: DateRangeSpec) => {
+    const norm = normalizeDateRangeSpec(next);
+    setDateRangeState(norm);
+    setDateRangeStampMs(Date.now());
+    setUiPref('global_date_range', norm.mode === 'all' ? null : norm);
+  }, []);
+
+  const setAllinMode = useCallback((next: AllInMode) => {
+    setAllinModeState(next);
+    setUiPref('global_allin_mode', next === 'strict' ? null : next);
+  }, []);
+
+  useEffect(() => {
+    return subscribeUiPrefs(() => {
+      const srvDate = normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE));
+      setDateRangeState(srvDate);
+      setDateRangeStampMs(Date.now());
+      const srvAllin = getUiPref<string>('global_allin_mode', 'strict');
+      setAllinModeState(srvAllin === 'h2n_15bb' ? 'h2n_15bb' : 'strict');
+    });
+  }, []);
+
+  const filterPopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (filterPopoverRef.current?.contains(target)) return;
+      if (target.closest('.pd-select-menu')) return;
+      setFiltersOpen(false);
+    };
+    const unregEsc = registerEscapeHandler(() => setFiltersOpen(false));
+    window.addEventListener('mousedown', onDown);
+    return () => {
+      unregEsc();
+      window.removeEventListener('mousedown', onDown);
+    };
+  }, [filtersOpen]);
+
+  // Global Hand Viewer Modal (with full clickable Hand List previews + live on-demand pagination!)
+  const [viewerHand, setViewerHand] = useState<{
+    uid: number;
+    list: number[];
+    previews?: HandPreviewItemDto[];
+    targetPlayerId?: number | null;
+    aliasId?: number | null;
+    pager?: HandListPager | null;
+  } | null>(null);
+  const [loadingMoreViewerHands, setLoadingMoreViewerHands] = useState(false);
+  const viewerHandRef = useRef(viewerHand);
+  viewerHandRef.current = viewerHand;
+  const viewerLoadLockRef = useRef(false);
+  const viewerSessionRef = useRef(0);
+
+  // Toasts
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastSeq = useRef(1);
+
+  const notify = useCallback((tone: 'info' | 'good' | 'bad', text: string) => {
+    const id = toastSeq.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    window.setTimeout(
+      () => {
+        setToasts((prev) => prev.filter((t) => t.id !== id));
+      },
+      tone === 'bad' ? 4500 : 3000
+    );
+  }, []);
+
+  // Hoisted streaming import job state (survives tab switches, refreshes DB/subject on completion!)
+  const [activeImportJob, setActiveImportJob] = useState<ImportJobStatus | null>(null);
+  const [startingImport, setStartingImport] = useState(false);
+  const [cancellingImport, setCancellingImport] = useState(false);
+  const importPollTimerRef = useRef<number | null>(null);
+  const importPollAbortRef = useRef<AbortController | null>(null);
+
+  // Hoisted non-blocking compaction job state (survives tab switches & F5 reload, shows live progress!)
+  const [activeCompactJob, setActiveCompactJob] = useState<CompactJobStatus | null>(null);
+  const [startingCompact, setStartingCompact] = useState(false);
+  const [cancellingCompact, setCancellingCompact] = useState(false);
+  const compactPollTimerRef = useRef<number | null>(null);
+  const compactPollAbortRef = useRef<AbortController | null>(null);
+
+  const subjectInfoRef = useRef<ActiveSubjectInfo>(subjectInfo);
+  subjectInfoRef.current = subjectInfo;
+  const activeDbPathRef = useRef<string | null>(activeDbPath);
+  activeDbPathRef.current = activeDbPath;
+
+  const isImportRunning = activeImportJob?.status === 'running';
+  const isCompactRunning = activeCompactJob?.status === 'running';
+  const isDbBusy = isImportRunning || isCompactRunning;
+
+  const refreshCatalog = useCallback(async () => {
+    try {
+      const res = await api.getStatsCatalog();
+      setCatalog(res.stats);
+      setNumericFields(res.numeric_fields);
+    } catch {
+      // ignore transient error
+    }
+  }, []);
+
+  const refreshDatabases = useCallback(async () => {
+    const maxAttempts = 4;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        const res = await api.listDatabases();
+        setDatabases(res.databases);
+        setActiveDbPath(res.active_path);
+        setDbLoadError(null);
+        setDbLoaded(true);
+        return;
+      } catch (err: unknown) {
+        lastErr = err;
+        if (attempt + 1 < maxAttempts) {
+          await new Promise((resolve) => window.setTimeout(resolve, 350 * (attempt + 1)));
+        }
+      }
+    }
+    setDbLoadError(
+      lastErr instanceof Error
+        ? lastErr.message
+        : trRef.current(
+            'Не удалось получить список баз от локального сервера',
+            'Failed to reach local server for database list'
+          )
+    );
+    setDbLoaded(true);
+  }, []);
+
+  const activateDatabaseFlow = useCallback(
+    async (path: string) => {
+      if (!path || path === activeDbPathRef.current) return;
+      try {
+        setSubjectReady(false);
+        setRoomFilter('');
+        const info = await api.activateDatabase(path);
+        await refreshDatabases();
+        const dbName = info?.name || fileBasename(path).replace(/\.pddb$/i, '');
+        notify('good', trRef.current(`Активна база «${dbName}»`, `Active database: "${dbName}"`));
+      } catch (err: unknown) {
+        setSubjectReady(true);
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Ошибка переключения базы', 'Failed to switch database')
+        );
+      }
+    },
+    [notify, refreshDatabases]
+  );
+
+  const refreshSubjects = useCallback(async () => {
+    try {
+      const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
+      setAliases(aRes.aliases);
+      setCohorts(cRes.cohorts);
+
+      // Keep active subject valid & fresh if an alias/cohort was edited, renamed, or deleted
+      const cur = subjectInfoRef.current;
+      const curDb = activeDbPathRef.current;
+      if (cur.spec.kind === 'alias') {
+        const aid = cur.spec.alias_id;
+        const found = aRes.aliases.find((a) => a.alias_id === aid);
+        if (!found) {
+          const fallback: ActiveSubjectInfo = { spec: { kind: 'all' }, label: 'Вся база', kindLabel: 'Пул' };
+          setSubjectInfoState(fallback);
+          if (curDb) persistSubjectForDb(curDb, fallback);
+        } else if (found.name !== cur.label || found.total_hands !== cur.hands) {
+          const updated: ActiveSubjectInfo = {
+            ...cur,
+            label: found.name,
+            hands: found.total_hands,
+          };
+          setSubjectInfoState(updated);
+          if (curDb) persistSubjectForDb(curDb, updated);
+        }
+      } else if (cur.spec.kind === 'cohort') {
+        const cid = cur.spec.cohort_id;
+        const found = cRes.cohorts.find((c) => c.cohort_id === cid);
+        if (!found) {
+          const fallback: ActiveSubjectInfo = { spec: { kind: 'all' }, label: 'Вся база', kindLabel: 'Пул' };
+          setSubjectInfoState(fallback);
+          if (curDb) persistSubjectForDb(curDb, fallback);
+        } else if (found.name !== cur.label) {
+          const updated: ActiveSubjectInfo = { ...cur, label: found.name };
+          setSubjectInfoState(updated);
+          if (curDb) persistSubjectForDb(curDb, updated);
+        }
+      } else if (cur.spec.kind === 'player') {
+        const pid = cur.spec.player_id;
+        const bareName = cur.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
+        if (bareName) {
+          const qRes = await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }));
+          const pl = qRes.players.find((p) => p.player_id === pid);
+          if (pl) {
+            const refreshed: ActiveSubjectInfo = {
+              spec: { kind: 'player', player_id: pl.player_id },
+              label: `${pl.name} (${roomLabel(pl.room)})`,
+              kindLabel: 'Игрок',
+              hands: pl.hands,
+            };
+            setSubjectInfoState(refreshed);
+            if (curDb) persistSubjectForDb(curDb, refreshed);
+          }
+        }
+      }
+      setSubjectsRev((r) => r + 1);
+    } catch {
+      setAliases([]);
+      setCohorts([]);
+    }
+  }, [persistSubjectForDb]);
+
+  const stopImportPolling = useCallback(() => {
+    if (importPollTimerRef.current != null) {
+      window.clearTimeout(importPollTimerRef.current);
+      importPollTimerRef.current = null;
+    }
+    importPollAbortRef.current?.abort();
+    importPollAbortRef.current = null;
+  }, []);
+
+  const beginImportPolling = useCallback(
+    (jobId: string) => {
+      stopImportPolling();
+      let consecutiveErrors = 0;
+
+      const tick = async () => {
+        const ac = new AbortController();
+        importPollAbortRef.current = ac;
+        try {
+          const st = await api.getImportJob(jobId, ac.signal);
+          if (ac.signal.aborted) return;
+          consecutiveErrors = 0;
+          setActiveImportJob(st);
+          if (st.status !== 'running') {
+            stopImportPolling();
+            setCancellingImport(false);
+            if (st.status === 'done') {
+              notify(
+                'good',
+                `Импорт завершён: +${fmtInt(st.hands_inserted)} рук (${Math.round(st.hands_per_sec).toLocaleString('ru-RU')} рук/с)`
+              );
+            } else if (st.status === 'cancelled') {
+              notify('info', `Импорт остановлен: сохранено ${fmtInt(st.hands_inserted)} рук`);
+            } else if (st.status === 'error') {
+              notify('bad', st.error || 'Ошибка потокового импорта');
+            }
+            await refreshDatabases();
+            await refreshSubjects();
+            return;
+          }
+          importPollTimerRef.current = window.setTimeout(() => {
+            void tick();
+          }, 450);
+        } catch {
+          if (ac.signal.aborted) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors < 5) {
+            importPollTimerRef.current = window.setTimeout(() => {
+              void tick();
+            }, 900);
+          } else {
+            stopImportPolling();
+            setCancellingImport(false);
+            setActiveImportJob((prev) =>
+              prev && prev.status === 'running'
+                ? { ...prev, status: 'error', error: 'Потеряна связь с сервером при опросе статуса импорта' }
+                : prev
+            );
+            notify('bad', 'Потеряна связь с сервером при опросе статуса импорта');
+          }
+        }
+      };
+
+      void tick();
+    },
+    [stopImportPolling, notify, refreshDatabases, refreshSubjects]
+  );
+
+  const handleStartImportJob = useCallback(
+    async (paths: string[], storeRawText: boolean, renameHeroTo?: string | null) => {
+      if (paths.length === 0 || !activeDbPathRef.current) return;
+      setStartingImport(true);
+      try {
+        const started = await api.startImportJob(
+          paths[0],
+          storeRawText,
+          paths.length > 1 ? paths : undefined,
+          renameHeroTo
+        );
+        beginImportPolling(started.job_id);
+      } catch (err: unknown) {
+        notify('bad', err instanceof Error ? err.message : 'Не удалось запустить импорт');
+      } finally {
+        setStartingImport(false);
+      }
+    },
+    [beginImportPolling, notify]
+  );
+
+  const handleCancelImportJob = useCallback(async () => {
+    if (!activeImportJob || activeImportJob.status !== 'running') return;
+    setCancellingImport(true);
+    try {
+      await api.cancelImportJob(activeImportJob.job_id);
+    } catch (err: unknown) {
+      setCancellingImport(false);
+      notify('bad', err instanceof Error ? err.message : 'Ошибка остановки импорта');
+    }
+  }, [activeImportJob, notify]);
+
+  const stopCompactPolling = useCallback(() => {
+    if (compactPollTimerRef.current != null) {
+      window.clearTimeout(compactPollTimerRef.current);
+      compactPollTimerRef.current = null;
+    }
+    compactPollAbortRef.current?.abort();
+    compactPollAbortRef.current = null;
+  }, []);
+
+  const beginCompactPolling = useCallback(
+    (jobId: string) => {
+      stopCompactPolling();
+      let consecutiveErrors = 0;
+
+      const tick = async () => {
+        const ac = new AbortController();
+        compactPollAbortRef.current = ac;
+        try {
+          const st = await api.getCompactJob(jobId, ac.signal);
+          if (ac.signal.aborted) return;
+          consecutiveErrors = 0;
+          setActiveCompactJob(st);
+          if (st.status !== 'running') {
+            stopCompactPolling();
+            setCancellingCompact(false);
+            if (st.status === 'done') {
+              notify(
+                'good',
+                `Компакция завершена: ${st.segments_total} → ${st.segments_after} сегм., очищено ${fmtInt(st.hands_purged)} рук`
+              );
+            } else if (st.status === 'cancelled') {
+              notify('info', 'Компакция остановлена, временные файлы удалены');
+            } else if (st.status === 'error') {
+              notify('bad', st.error || 'Ошибка компакции');
+            }
+            await refreshDatabases();
+            return;
+          }
+          compactPollTimerRef.current = window.setTimeout(() => {
+            void tick();
+          }, 350);
+        } catch {
+          if (ac.signal.aborted) return;
+          consecutiveErrors += 1;
+          if (consecutiveErrors < 5) {
+            compactPollTimerRef.current = window.setTimeout(() => {
+              void tick();
+            }, 800);
+          } else {
+            stopCompactPolling();
+            setCancellingCompact(false);
+            setActiveCompactJob((prev) =>
+              prev && prev.status === 'running'
+                ? { ...prev, status: 'error', error: 'Потеряна связь с сервером при опросе статуса компакции' }
+                : prev
+            );
+            notify('bad', 'Потеряна связь с сервером при опросе статуса компакции');
+          }
+        }
+      };
+
+      void tick();
+    },
+    [stopCompactPolling, notify, refreshDatabases]
+  );
+
+  const handleStartCompactJob = useCallback(async () => {
+    if (!activeDbPathRef.current) return;
+    setStartingCompact(true);
+    try {
+      const started = await api.startCompactJob();
+      beginCompactPolling(started.job_id);
+    } catch (err: unknown) {
+      notify('bad', err instanceof Error ? err.message : 'Не удалось запустить компакцию');
+    } finally {
+      setStartingCompact(false);
+    }
+  }, [beginCompactPolling, notify]);
+
+  const handleCancelCompactJob = useCallback(async () => {
+    if (!activeCompactJob || activeCompactJob.status !== 'running') return;
+    setCancellingCompact(true);
+    try {
+      await api.cancelCompactJob(activeCompactJob.job_id);
+    } catch (err: unknown) {
+      setCancellingCompact(false);
+      notify('bad', err instanceof Error ? err.message : 'Ошибка остановки компакции');
+    }
+  }, [activeCompactJob, notify]);
+
+  useEffect(() => {
+    void refreshDatabases();
+    void refreshCatalog();
+    void refreshBulochkaStatus(false);
+    api
+      .health()
+      .then((h) => {
+        if (h.version) {
+          setAppVersion(h.version);
+          document.title = `Hand2Note 5 · v${h.version}`;
+        }
+        if (h.opening_db_path || h.opening_db_error) {
+          setOpeningDb({
+            path: h.opening_db_path ?? null,
+            done: h.opening_segments_done ?? 0,
+            total: h.opening_segments_total ?? 0,
+            error: h.opening_db_error ?? null,
+          });
+        }
+      })
+      .catch(() => {});
+    api
+      .getSettings()
+      .then((s) => {
+        hydrateUiPrefsFromServer(s.ui_prefs);
+        const dir = (s.h2n_config_dir ?? '').trim();
+        setH2nConfigPathState(dir);
+        try {
+          window.localStorage.setItem(H2N_CONFIG_KEY, dir);
+        } catch {
+          // ignore
+        }
+      })
+      .catch(() => {});
+    api
+      .getUpdateStatus()
+      .then((st) => {
+        setUpdateInfo(st);
+        if (st.key_configured && st.auto_check_updates) {
+          api
+            .checkForUpdates()
+            .then((checked) => setUpdateInfo(checked))
+            .catch(() => {});
+        }
+      })
+      .catch(() => {});
+    // Resume any active background import or compaction job on app mount/reload
+    api
+      .listImportJobs()
+      .then((res) => {
+        const running = res.jobs.find((j) => j.status === 'running');
+        if (running) {
+          setActiveImportJob(running);
+          beginImportPolling(running.job_id);
+        }
+      })
+      .catch(() => {});
+    api
+      .listCompactJobs()
+      .then((res) => {
+        const running = res.jobs.find((j) => j.status === 'running');
+        if (running) {
+          setActiveCompactJob(running);
+          beginCompactPolling(running.job_id);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      stopImportPolling();
+      stopCompactPolling();
+    };
+  }, [
+    refreshDatabases,
+    refreshCatalog,
+    refreshBulochkaStatus,
+    beginImportPolling,
+    stopImportPolling,
+    beginCompactPolling,
+    stopCompactPolling,
+  ]);
+
+  // Live progress poll while the backend is opening a large DB in the background
+  const openingDbPathActive = Boolean(openingDb?.path);
+  useEffect(() => {
+    if (!openingDbPathActive) return;
+    let cancelled = false;
+    const pollHealth = async () => {
+      try {
+        const h = await api.health();
+        if (cancelled) return;
+        if (h.opening_db_path) {
+          setOpeningDb({
+            path: h.opening_db_path,
+            done: h.opening_segments_done ?? 0,
+            total: h.opening_segments_total ?? 0,
+            error: h.opening_db_error ?? null,
+          });
+        } else {
+          if (h.opening_db_error) {
+            setOpeningDb({
+              path: null,
+              done: 0,
+              total: 0,
+              error: h.opening_db_error,
+            });
+            notify('bad', h.opening_db_error);
+          } else {
+            setOpeningDb(null);
+          }
+          await refreshDatabases();
+        }
+      } catch {
+        // retry on next 400ms tick
+      }
+    };
+    const id = window.setInterval(() => void pollHealth(), 400);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [openingDbPathActive, notify, refreshDatabases]);
+
+  useEffect(() => {
+    if (!activeDbPath) {
+      setSubjectReady(dbLoaded && !openingDbPathActive);
+      return;
+    }
+    let cancelled = false;
+    setSubjectReady(false);
+
+    (async () => {
+      try {
+        const [aRes, cRes, topRes, settingsRes] = await Promise.all([
+          api.listAliases().catch(() => ({ aliases: [] as AliasDto[] })),
+          api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[] })),
+          api.listPlayers({ limit: 1, sort: 'hands' }).catch(() => ({ players: [], total: 0 })),
+          api.getSettings().catch(() => null),
+        ]);
+        if (cancelled) return;
+        setAliases(aRes.aliases);
+        setCohorts(cRes.cohorts);
+        if (settingsRes?.last_subject_by_db && typeof settingsRes.last_subject_by_db === 'object') {
+          serverLastSubjectsRef.current = {
+            ...serverLastSubjectsRef.current,
+            ...settingsRes.last_subject_by_db,
+          };
+        }
+
+        // 1) Restore last selected subject for this database (server config.sqlite first, then localStorage)
+        const saved =
+          readSavedSubjectFromMap(serverLastSubjectsRef.current, activeDbPath) ??
+          readSavedSubjectForDb(activeDbPath);
+        if (saved) {
+          const savedSpec = saved.spec;
+          if (savedSpec.kind === 'all') {
+            setSubjectInfoState(saved);
+            return;
+          }
+          if (savedSpec.kind === 'alias') {
+            const al =
+              aRes.aliases.find((a) => a.alias_id === savedSpec.alias_id) ??
+              (saved.label
+                ? aRes.aliases.find((a) => a.name.toLowerCase() === saved.label.toLowerCase())
+                : undefined);
+            if (al) {
+              const refreshed: ActiveSubjectInfo = {
+                spec: { kind: 'alias', alias_id: al.alias_id },
+                label: al.name,
+                kindLabel: 'Алиас',
+                hands: al.total_hands,
+              };
+              setSubjectInfoState(refreshed);
+              writeSavedSubjectForDb(activeDbPath, refreshed);
+              return;
+            }
+          }
+          if (savedSpec.kind === 'cohort') {
+            const co = cRes.cohorts.find((c) => c.cohort_id === savedSpec.cohort_id);
+            if (co) {
+              setSubjectInfoState({
+                spec: { kind: 'cohort', cohort_id: co.cohort_id },
+                label: co.name,
+                kindLabel: 'Когорта',
+              });
+              return;
+            }
+          }
+          if (savedSpec.kind === 'player') {
+            const pid = savedSpec.player_id;
+            const bareName = saved.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
+            const qRes = bareName
+              ? await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }))
+              : { players: [], total: 0 };
+            if (cancelled) return;
+            const pl = qRes.players.find((p) => p.player_id === pid);
+            if (pl) {
+              const refreshed: ActiveSubjectInfo = {
+                spec: { kind: 'player', player_id: pl.player_id },
+                label: `${pl.name} (${roomLabel(pl.room)})`,
+                kindLabel: 'Игрок',
+                hands: pl.hands,
+              };
+              setSubjectInfoState(refreshed);
+              writeSavedSubjectForDb(activeDbPath, refreshed);
+              return;
+            }
+          }
+        }
+
+        // 2) First open on this DB (or saved entity removed): pick the player with the MOST hands!
+        const top = topRes.players[0];
+        if (top) {
+          const topInfo: ActiveSubjectInfo = {
+            spec: { kind: 'player', player_id: top.player_id },
+            label: `${top.name} (${roomLabel(top.room)})`,
+            kindLabel: 'Игрок',
+            hands: top.hands,
+          };
+          setSubjectInfoState(topInfo);
+          persistSubjectForDb(activeDbPath, topInfo);
+        } else {
+          setSubjectInfoState({
+            spec: { kind: 'all' },
+            label: 'Вся база',
+            kindLabel: 'Пул',
+          });
+        }
+      } finally {
+        if (!cancelled) setSubjectReady(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDbPath, dbLoaded, openingDbPathActive, persistSubjectForDb]);
+
+  const activeDb = useMemo(
+    () => databases.find((d) => d.is_active) ?? databases[0] ?? null,
+    [databases]
+  );
+
+  const dbGameTypes = useMemo(() => activeDb?.game_types ?? [], [activeDb]);
+  const dbGameFormats = useMemo(() => activeDb?.game_formats ?? [], [activeDb]);
+  const lastScopedDbRef = useRef<string | null>(null);
+
+  // MTT family grouping: MTT is the top-level tournament discipline (Freezeout + PKO + Mystery together),
+  // whereas non-KO tournaments are properly named `Freezeout` whenever PKO / Mystery also exist!
+  const mttFamilyFormats = useMemo(
+    () =>
+      dbGameFormats.filter(
+        (gf) => gf.game_format === 'mtt' || gf.game_format === 'pko' || gf.game_format === 'mystery_bounty'
+      ),
+    [dbGameFormats]
+  );
+  const hasMttSubtypes = mttFamilyFormats.length >= 2;
+  const mttFamilyTotalHands = useMemo(
+    () => mttFamilyFormats.reduce((sum, gf) => sum + gf.count, 0),
+    [mttFamilyFormats]
+  );
+
+  // Build clean poker-native format choices (MTT (All) -> Freezeout / PKO / Mystery, then Cash / Spin / SNG)
+  const formatScopeOptions = useMemo(() => {
+    const nonMtt = dbGameFormats.filter(
+      (gf) => gf.game_format !== 'mtt' && gf.game_format !== 'pko' && gf.game_format !== 'mystery_bounty'
+    );
+    const shortNameOf = (fmt: string, asMttSubtype: boolean): string => {
+      switch (fmt) {
+        case 'cash':
+          return 'Cash';
+        case 'mtt':
+          return asMttSubtype ? 'Freezeout' : 'MTT';
+        case 'pko':
+          return 'PKO';
+        case 'mystery_bounty':
+          return 'Mystery';
+        case 'blast_spin':
+          return 'Spin';
+        case 'sng':
+          return 'SNG';
+        case 'snap_zoom':
+          return 'Zoom';
+        case 'allin_or_fold':
+          return 'AoF';
+        default:
+          return fmt.toUpperCase();
+      }
+    };
+
+    const opts: Array<{
+      value: GameFormat | 'all_mtt';
+      label: string;
+      selectedLabel: string;
+      count: number;
+    }> = [];
+
+    if (hasMttSubtypes) {
+      const mttAllLbl = tr('MTT (все)', 'MTT (All)');
+      opts.push({
+        value: 'all_mtt',
+        label: `${mttAllLbl} (${fmtInt(mttFamilyTotalHands)})`,
+        selectedLabel: 'MTT',
+        count: mttFamilyTotalHands,
+      });
+      // Sort MTT subtypes by count descending (`PKO`, `Freezeout`, `Mystery`)
+      const sortedMtt = [...mttFamilyFormats].sort((a, b) => b.count - a.count);
+      for (const gf of sortedMtt) {
+        const s = shortNameOf(gf.game_format, true);
+        opts.push({
+          value: gf.game_format as GameFormat,
+          label: `↳ ${s} (${fmtInt(gf.count)})`,
+          selectedLabel: s,
+          count: gf.count,
+        });
+      }
+      for (const gf of [...nonMtt].sort((a, b) => b.count - a.count)) {
+        const s = shortNameOf(gf.game_format, false);
+        opts.push({
+          value: gf.game_format as GameFormat,
+          label: `${s} (${fmtInt(gf.count)})`,
+          selectedLabel: s,
+          count: gf.count,
+        });
+      }
+    } else {
+      for (const gf of [...dbGameFormats].sort((a, b) => b.count - a.count)) {
+        const s = shortNameOf(gf.game_format, false);
+        opts.push({
+          value: gf.game_format as GameFormat,
+          label: `${s} (${fmtInt(gf.count)})`,
+          selectedLabel: s,
+          count: gf.count,
+        });
+      }
+    }
+    return opts;
+  }, [dbGameFormats, mttFamilyFormats, hasMttSubtypes, mttFamilyTotalHands, tr]);
+
+  // Auto-scope to the DOMINANT game type & format (defaulting to `all_mtt` when MTT dominates!)
+  // so MTT DBs with Freezeout+PKO+Mystery never hide half the database behind only PKO!
+  useEffect(() => {
+    const curPath = activeDb?.path ?? null;
+    if (!curPath || (dbGameTypes.length === 0 && dbGameFormats.length === 0)) return;
+    const isNewDb = lastScopedDbRef.current !== curPath;
+    if (isNewDb) {
+      lastScopedDbRef.current = curPath;
+    }
+
+    if (dbGameTypes.length > 0) {
+      const dominantGame = dbGameTypes.reduce((best, cur) =>
+        cur.count > best.count ? cur : best
+      ).game_type;
+      if (isNewDb || !dbGameTypes.some((g) => g.game_type === gameFilter)) {
+        setGameFilter(dominantGame);
+      }
+    }
+
+    if (dbGameFormats.length <= 1) {
+      if (isNewDb || (formatFilter && dbGameFormats.length === 1 && dbGameFormats[0].game_format !== formatFilter)) {
+        setFormatFilter('');
+      }
+    } else {
+      const validSelection =
+        (formatFilter === 'all_mtt' && hasMttSubtypes) ||
+        dbGameFormats.some((f) => f.game_format === formatFilter);
+      if (isNewDb || !formatFilter || !validSelection) {
+        const maxNonMtt = dbGameFormats
+          .filter(
+            (gf) => gf.game_format !== 'mtt' && gf.game_format !== 'pko' && gf.game_format !== 'mystery_bounty'
+          )
+          .reduce((best, cur) => (cur.count > best.count ? cur : best), { game_format: '', count: -1 });
+        if (hasMttSubtypes && mttFamilyTotalHands >= maxNonMtt.count) {
+          setFormatFilter('all_mtt');
+        } else {
+          const dominantFormat = dbGameFormats.reduce((best, cur) =>
+            cur.count > best.count ? cur : best
+          ).game_format as GameFormat;
+          setFormatFilter(dominantFormat);
+        }
+      }
+    }
+  }, [activeDb?.path, dbGameTypes, dbGameFormats, hasMttSubtypes, mttFamilyTotalHands, gameFilter, formatFilter]);
+
+  const activeFilter: FilterSpec | null = useMemo(() => {
+    const f: FilterSpec = {
+      game_types: [gameFilter],
+    };
+    if (roomFilter) {
+      f.rooms = [roomFilter];
+    }
+    if (formatFilter === 'all_mtt') {
+      f.game_formats = mttFamilyFormats.map((gf) => gf.game_format as GameFormat);
+    } else if (formatFilter) {
+      f.game_formats = [formatFilter];
+    }
+    const { minTs, maxTs } = resolveDateRangeTimestamps(dateRange, dateRangeStampMs);
+    if (minTs != null) {
+      f.min_timestamp_utc = minTs;
+    }
+    if (maxTs != null) {
+      f.max_timestamp_utc = maxTs;
+    }
+    if (allinMode !== 'strict') {
+      f.allin_mode = allinMode;
+    }
+    return f;
+  }, [roomFilter, gameFilter, formatFilter, mttFamilyFormats, dateRange, dateRangeStampMs, allinMode]);
+
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ key: string; label: string; clear: () => void }> = [];
+    if (roomFilter) {
+      chips.push({ key: 'room', label: roomLabel(roomFilter), clear: () => setRoomFilter('') });
+    }
+    // Never duplicate the format chip below TopBar when the TopBar already displays the format switcher!
+    if (formatFilter && dbGameFormats.length <= 1) {
+      chips.push({
+        key: 'format',
+        label: formatLabel(formatFilter, lang),
+        clear: () => setFormatFilter(''),
+      });
+    }
+    if (isDateRangeActive(dateRange)) {
+      const badge = formatDateRangeBadge(dateRange, lang);
+      chips.push({
+        key: 'dates',
+        label:
+          dateRange.mode === 'rolling'
+            ? tr(`Последние ${badge}`, `Last ${badge}`)
+            : badge,
+        clear: () => setDateRange(EMPTY_DATE_RANGE),
+      });
+    }
+    if (allinMode !== 'strict') {
+      chips.push({
+        key: 'allin',
+        label: tr('Олл-ин H2N ≤1.5 bb', 'All-in H2N ≤1.5 bb'),
+        clear: () => setAllinMode('strict'),
+      });
+    }
+    return chips;
+  }, [roomFilter, formatFilter, dbGameFormats.length, dateRange, allinMode, lang, tr, setDateRange, setAllinMode]);
+
+  const resetAllFilters = () => {
+    setRoomFilter('');
+    // Preserve mandatory format isolation when DB contains multiple formats (no pointless bounce-back!)
+    if (dbGameFormats.length <= 1) {
+      setFormatFilter('');
+    }
+    setDateRange(EMPTY_DATE_RANGE);
+    setAllinMode('strict');
+  };
+
+  const targetPlayerId =
+    subjectInfo.spec.kind === 'player' ? subjectInfo.spec.player_id : null;
+
+  const openHand: OpenHandFn = useCallback(
+    (
+      handUid,
+      handList,
+      previews,
+      overrideTargetPlayerId,
+      pager,
+      overrideAliasId
+    ) => {
+      viewerSessionRef.current += 1;
+      viewerLoadLockRef.current = false;
+      setLoadingMoreViewerHands(false);
+      setViewerHand({
+        uid: handUid,
+        list: handList.length ? handList : [handUid],
+        previews,
+        targetPlayerId: overrideTargetPlayerId ?? null,
+        aliasId: overrideAliasId ?? null,
+        pager: pager ?? null,
+      });
+    },
+    []
+  );
+
+  const handleLoadMoreViewerHands = useCallback(
+    async (navigateToFirstNew = false): Promise<number | null> => {
+      const initial = viewerHandRef.current;
+      if (!initial?.pager || !initial.pager.hasMore || viewerLoadLockRef.current) return null;
+      const session = viewerSessionRef.current;
+      viewerLoadLockRef.current = true;
+      setLoadingMoreViewerHands(true);
+      try {
+        let nextOffset = initial.pager.nextOffset;
+        let firstNewUid: number | null = null;
+        const maxSteps = navigateToFirstNew ? 3 : 1;
+        const seen = new Set(initial.list);
+        const allAddedUids: number[] = [];
+        const allAddedPreviews: HandPreviewItemDto[] = [];
+        let lastPage: Awaited<ReturnType<HandListPager['loadMore']>> | null = null;
+
+        for (let step = 0; step < maxSteps; step += 1) {
+          const page = await initial.pager.loadMore(nextOffset);
+          if (viewerSessionRef.current !== session) return null;
+          lastPage = page;
+          nextOffset += page.fetchedRawCount;
+
+          const stepAdded: number[] = [];
+          for (const uid of page.uids) {
+            if (!seen.has(uid)) {
+              seen.add(uid);
+              stepAdded.push(uid);
+              allAddedUids.push(uid);
+            }
+          }
+          if (page.previews.length > 0) {
+            allAddedPreviews.push(...page.previews);
+          }
+          if (stepAdded.length > 0 && firstNewUid == null) {
+            firstNewUid = stepAdded[0];
+          }
+          if (!navigateToFirstNew || stepAdded.length > 0 || !page.hasMore || page.fetchedRawCount <= 0) {
+            break;
+          }
+        }
+
+        if (lastPage) {
+          const finalPage = lastPage;
+          const finalNextOffset = nextOffset;
+          setViewerHand((prev) => {
+            if (!prev || !prev.pager) return prev;
+            const prevSeen = new Set(prev.list);
+            const uniqueNewUids = allAddedUids.filter((uid) => !prevSeen.has(uid));
+            const mergedPreviews = prev.previews ? [...prev.previews] : [];
+            if (allAddedPreviews.length > 0) {
+              const prevUidSet = new Set(mergedPreviews.map((p) => p.hand_uid));
+              for (const p of allAddedPreviews) {
+                if (!prevUidSet.has(p.hand_uid)) {
+                  prevUidSet.add(p.hand_uid);
+                  mergedPreviews.push(p);
+                }
+              }
+            }
+            const nextTotal = prev.pager.totalIsLowerBound
+              ? Math.max(prev.pager.totalCount, finalPage.totalCount)
+              : finalPage.totalIsLowerBound
+                ? Math.max(prev.pager.totalCount, finalPage.totalCount)
+                : finalPage.totalCount;
+            const nextIsLowerBound =
+              prev.pager.totalIsLowerBound === false ? false : Boolean(finalPage.totalIsLowerBound);
+            const nextUid =
+              navigateToFirstNew && uniqueNewUids.length > 0 ? uniqueNewUids[0] : prev.uid;
+            return {
+              ...prev,
+              uid: nextUid,
+              list: uniqueNewUids.length > 0 ? [...prev.list, ...uniqueNewUids] : prev.list,
+              previews: mergedPreviews.length > 0 ? mergedPreviews : prev.previews,
+              pager: {
+                ...prev.pager,
+                nextOffset: finalNextOffset,
+                totalCount: Math.max(
+                  nextTotal,
+                  prev.pager.baseOffset + prev.list.length + uniqueNewUids.length
+                ),
+                totalIsLowerBound: nextIsLowerBound,
+                hasMore: finalPage.hasMore && finalPage.fetchedRawCount > 0,
+              },
+            };
+          });
+        }
+        return firstNewUid;
+      } catch (err: unknown) {
+        if (viewerSessionRef.current === session) {
+          notify(
+            'bad',
+            err instanceof Error
+              ? err.message
+              : tr('Не удалось догрузить раздачи', 'Failed to load more hands')
+          );
+        }
+        return null;
+      } finally {
+        if (viewerSessionRef.current === session) {
+          viewerLoadLockRef.current = false;
+          setLoadingMoreViewerHands(false);
+        }
+      }
+    },
+    [notify, tr]
+  );
+
+  const autoImportRevRef = useRef<number | null>(null);
+  const autoImportHandsRef = useRef<number>(0);
+
+  // Single initial auto-import check on DB load to discover if background watch folders are enabled
+  useEffect(() => {
+    if (!activeDbPath) return;
+    let cancelled = false;
+    api
+      .getAutoImportStatus()
+      .then((res) => {
+        if (cancelled) return;
+        autoImportRevRef.current = res.status.revision;
+        autoImportHandsRef.current = res.status.session_hands_inserted;
+        setAutoImportEnabled(Boolean(res.config.enabled));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeDbPath]);
+
+  // Only poll auto-import every 15s while auto-import is actually enabled
+  useEffect(() => {
+    if (!activeDbPath || !autoImportEnabled) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.getAutoImportStatus();
+        if (cancelled) return;
+        if (!res.config.enabled) {
+          setAutoImportEnabled(false);
+          return;
+        }
+        const rev = res.status.revision;
+        const total = res.status.session_hands_inserted;
+        if (autoImportRevRef.current == null) {
+          autoImportRevRef.current = rev;
+          autoImportHandsRef.current = total;
+          return;
+        }
+        if (rev > autoImportRevRef.current) {
+          const delta = Math.max(0, total - autoImportHandsRef.current);
+          autoImportRevRef.current = rev;
+          autoImportHandsRef.current = total;
+          await refreshDatabases();
+          await refreshSubjects();
+          if (delta > 0) {
+            notify(
+              'good',
+              tr(
+                `Автоимпорт: +${fmtInt(delta)} новых рук`,
+                `Auto-import: +${fmtInt(delta)} new hands`
+              )
+            );
+          }
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    };
+    const id = window.setInterval(() => void poll(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [activeDbPath, autoImportEnabled, refreshDatabases, refreshSubjects, notify, tr]);
+
+  const dbKey = `${activeDbPath ?? 'none'}:${activeDb?.db_snapshot_sig ?? '0'}`;
+
+  return (
+    <div className="pd-shell">
+      {/* Single Minimalist 52px Top Bar (ZERO second clutter bar!) */}
+      <header className="pd-topbar">
+        <div className="pd-topbar-left">
+          <div className="pd-brand" title={appVersion ? `Hand2Note 5 · v${appVersion}` : 'Hand2Note 5'}>
+            <span className="pd-brand-mark" aria-hidden="true">
+              H5
+            </span>
+            <span className="pd-brand-text">Hand2Note 5</span>
+          </div>
+
+          <div className="pd-db-picker">
+            {(() => {
+              const openingName = openingDb?.path
+                ? fileBasename(openingDb.path).replace(/\.pddb$/i, '')
+                : '';
+              const openingProgressText =
+                openingDb?.path
+                  ? tr(
+                      `Открываем ${openingName}${openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total})` : ''}…`,
+                      `Opening ${openingName}${openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total})` : ''}…`
+                    )
+                  : '';
+              const dbOptions = openingDb?.path
+                ? [
+                    { value: '__opening__', label: openingProgressText },
+                    ...databases.map((db) => ({
+                      value: db.path,
+                      label: `${db.name} (${fmtInt(db.total_hands)})`,
+                    })),
+                  ]
+                : !dbLoaded
+                  ? [{ value: '', label: tr('Загрузка…', 'Loading…') }]
+                  : dbLoadError && databases.length === 0
+                    ? [{ value: '', label: tr('Ошибка связи с БД', 'DB load error') }]
+                    : databases.length === 0
+                      ? [{ value: '', label: tr('Нет базы', 'No database') }]
+                      : databases.map((db) => ({
+                          value: db.path,
+                          label: `${db.name} (${fmtInt(db.total_hands)})`,
+                        }));
+              return (
+                <PdSelect
+                  fullWidth
+                  size="sm"
+                  disabled={isDbBusy}
+                  style={{ height: 28, fontWeight: 600 }}
+                  ariaLabel={tr('Активная база', 'Active database')}
+                  value={openingDb?.path ? '__opening__' : (activeDbPath ?? '')}
+                  options={dbOptions}
+                  onChange={async (p) => {
+                    if (!p || p === '__opening__' || p === activeDbPath) return;
+                    await activateDatabaseFlow(p);
+                  }}
+                />
+              );
+            })()}
+          </div>
+
+          {/* Primary Cash / MTT (Freezeout / PKO / Mystery) format isolation */}
+          {formatScopeOptions.length === 2 ? (
+            <div className="pd-seg pd-topbar-seg" role="group" aria-label={tr('Формат игры', 'Game format')}>
+              {formatScopeOptions.map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  aria-pressed={formatFilter === opt.value}
+                  onClick={() => setFormatFilter(opt.value)}
+                  title={opt.label}
+                >
+                  {opt.selectedLabel}
+                </button>
+              ))}
+            </div>
+          ) : formatScopeOptions.length > 2 ? (
+            <div className="pd-topbar-scope-select">
+              <PdSelect
+                size="sm"
+                fullWidth
+                style={{ height: 28, fontWeight: 650, borderColor: 'var(--accent-border)', color: 'var(--accent)' }}
+                ariaLabel={tr('Формат игры', 'Game format')}
+                value={formatFilter || formatScopeOptions[0].value}
+                options={formatScopeOptions.map((opt) => ({
+                  value: opt.value,
+                  label: opt.label,
+                  selectedLabel: opt.selectedLabel,
+                }))}
+                onChange={(val) => setFormatFilter(val as GameFormat | 'all_mtt')}
+              />
+            </div>
+          ) : null}
+
+          {/* Secondary NLH / PLO isolation (2 items -> non-shrinking pill, 3+ -> compact dropdown so buttons NEVER clip!) */}
+          {dbGameTypes.length === 2 ? (
+            <div className="pd-seg pd-topbar-seg" role="group" aria-label={tr('Тип игры', 'Game type')}>
+              {dbGameTypes.map((gt) => (
+                <button
+                  key={gt.game_type}
+                  type="button"
+                  aria-pressed={gameFilter === gt.game_type}
+                  onClick={() => setGameFilter(gt.game_type)}
+                  title={`${gameTypeLabel(gt.game_type)}: ${fmtInt(gt.count)} ${tr('рук', 'hands')}`}
+                >
+                  {gt.game_type === 'nlh'
+                    ? 'NLH'
+                    : gt.game_type === 'short_deck'
+                      ? 'SD'
+                      : gt.game_type.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          ) : dbGameTypes.length > 2 ? (
+            <div className="pd-topbar-scope-select">
+              <PdSelect
+                size="sm"
+                fullWidth
+                style={{ height: 28, fontWeight: 650 }}
+                ariaLabel={tr('Тип игры', 'Game type')}
+                value={gameFilter}
+                options={dbGameTypes.map((gt) => {
+                  const shortLbl =
+                    gt.game_type === 'nlh'
+                      ? 'NLH'
+                      : gt.game_type === 'short_deck'
+                        ? 'SD'
+                        : gt.game_type.toUpperCase();
+                  return {
+                    value: gt.game_type,
+                    label: `${shortLbl} (${fmtInt(gt.count)})`,
+                    selectedLabel: shortLbl,
+                  };
+                })}
+                onChange={(val) => setGameFilter(val as GameType)}
+              />
+            </div>
+          ) : null}
+        </div>
+
+        {/* ONLY 3 CLEAN TABS */}
+        <nav className="pd-nav" aria-label={tr('Разделы Hand2Note 5', 'Hand2Note 5 sections')}>
+          <button
+            type="button"
+            className="pd-nav-tab"
+            aria-current={nav === 'popups' ? 'page' : undefined}
+            onClick={() => setNav('popups')}
+          >
+            <LayoutGrid size={15} />
+            {tr('Попапы', 'Popups')}
+          </button>
+          <button
+            type="button"
+            className="pd-nav-tab"
+            aria-current={nav === 'research' ? 'page' : undefined}
+            onClick={() => setNav('research')}
+          >
+            <FlaskConical size={15} />
+            {tr('Ресерчи', 'Research')}
+          </button>
+          <button
+            type="button"
+            className="pd-nav-tab"
+            aria-current={nav === 'database' ? 'page' : undefined}
+            onClick={() => setNav('database')}
+            title={
+              isCompactRunning && activeCompactJob
+                ? tr(
+                    `Идёт компакция: ${activeCompactJob.hands_total > 0 ? Math.min(99, Math.round((activeCompactJob.hands_done / activeCompactJob.hands_total) * 95)) : 0}%`,
+                    `Compacting: ${activeCompactJob.hands_total > 0 ? Math.min(99, Math.round((activeCompactJob.hands_done / activeCompactJob.hands_total) * 95)) : 0}%`
+                  )
+                : isImportRunning && activeImportJob
+                  ? tr('Идёт импорт раздач', 'Hand import in progress')
+                  : undefined
+            }
+          >
+            <Database size={15} />
+            {tr('Базы', 'Databases')}
+            {isCompactRunning && activeCompactJob ? (
+              <span className="pd-badge gold num" style={{ fontSize: 10, padding: '0 5px', height: 17 }}>
+                {activeCompactJob.hands_total > 0
+                  ? `${Math.min(99, Math.round((activeCompactJob.hands_done / activeCompactJob.hands_total) * 95))}%`
+                  : '…'}
+              </span>
+            ) : isImportRunning && activeImportJob ? (
+              <span className="pd-badge gold num" style={{ fontSize: 10, padding: '0 5px', height: 17 }}>
+                {activeImportJob.bytes_total > 0
+                  ? `${Math.min(99, Math.round((activeImportJob.bytes_read / activeImportJob.bytes_total) * 100))}%`
+                  : activeImportJob.files_total > 0
+                    ? `${Math.min(99, Math.round((activeImportJob.files_done / activeImportJob.files_total) * 100))}%`
+                    : '…'}
+              </span>
+            ) : null}
+          </button>
+        </nav>
+
+        {/* Right: Subject picker pill + Filters popover + RU/EN + Settings */}
+        <div className="pd-topbar-right">
+          {(() => {
+            const subjectLoading = !dbLoaded || !subjectReady || Boolean(openingDb?.path);
+            return (
+              <button
+                type="button"
+                className={`pd-subject-pill ${
+                  subjectLoading
+                    ? ''
+                    : subjectInfo.spec.kind === 'alias'
+                      ? 'alias'
+                      : subjectInfo.spec.kind !== 'all'
+                        ? 'active'
+                        : ''
+                }`}
+                disabled={subjectLoading}
+                onClick={() => setSubjectPickerOpen(true)}
+                title={tr('Выбрать игрока, алиас, когорту или всю базу', 'Select player, alias, cohort, or pool')}
+              >
+                <UserCheck
+                  size={14}
+                  style={{
+                    color: subjectLoading
+                      ? 'var(--faint)'
+                      : subjectInfo.spec.kind === 'alias'
+                        ? 'var(--accent)'
+                        : 'var(--hero)',
+                    flex: 'none',
+                  }}
+                />
+                {subjectLoading ? (
+                  <span className="pd-subject-name dim">{tr('Загрузка…', 'Loading…')}</span>
+                ) : (
+                  <>
+                    <span
+                      className={`pd-subject-kind ${
+                        subjectInfo.spec.kind === 'player' ? 'player' : ''
+                      }`}
+                    >
+                      {subjectInfo.spec.kind === 'all'
+                        ? tr('Пул', 'Pool')
+                        : subjectInfo.spec.kind === 'player'
+                          ? tr('Игрок', 'Player')
+                          : subjectInfo.spec.kind === 'alias'
+                            ? tr('Алиас', 'Alias')
+                            : subjectInfo.spec.kind === 'cohort'
+                              ? tr('Когорта', 'Cohort')
+                              : subjectInfo.kindLabel}
+                    </span>
+                    <span className="pd-subject-name">
+                      {subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+                    </span>
+                    {subjectInfo.hands != null ? (
+                      <span className="pd-subject-hands">{fmtInt(subjectInfo.hands)}</span>
+                    ) : null}
+                  </>
+                )}
+              </button>
+            );
+          })()}
+
+          <button
+            type="button"
+            className={`pd-btn sm ${graphOpen ? 'active' : ''}`}
+            onClick={() => setGraphOpen(true)}
+            title={tr('Открыть график результатов выбранного игрока (Net / All-in EV / SD / Non-SD)', 'Open player results graph (Net / All-in EV / SD / Non-SD)')}
+          >
+            <TrendingUp size={13} style={{ color: 'var(--hero)' }} />
+            <span className="pd-topbar-btn-label">{tr('График', 'Graph')}</span>
+          </button>
+
+          <div className="pd-popover-anchor" ref={filterPopoverRef}>
+            <button
+              type="button"
+              className={`pd-btn sm ${activeFilterChips.length > 0 || filtersOpen ? 'active' : ''}`}
+              aria-expanded={filtersOpen}
+              onClick={() => setFiltersOpen((v) => !v)}
+            >
+              <Filter size={13} />
+              <span className="pd-topbar-btn-label">{tr('Фильтры', 'Filters')}</span>
+              {activeFilterChips.length > 0 ? ` (${activeFilterChips.length})` : ''}
+            </button>
+
+            {filtersOpen ? (
+              <div className="pd-filter-popover" role="dialog" aria-label={tr('Фильтры выборки', 'Sample filters')}>
+                <div className="pd-filter-popover-head">
+                  <b>{tr('Фильтры выборки', 'Sample Filters')}</b>
+                  {activeFilterChips.length > 0 ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost"
+                      style={{ color: 'var(--accent)' }}
+                      onClick={resetAllFilters}
+                    >
+                      <RotateCcw size={12} />
+                      {tr('Сбросить', 'Reset')}
+                    </button>
+                  ) : null}
+                </div>
+
+                <div className="pd-filter-grid">
+                  <div className="form-row">
+                    <label>{tr('Рум', 'Room')}</label>
+                    <PdSelect
+                      fullWidth
+                      size="sm"
+                      ariaLabel={tr('Фильтр по руму', 'Room filter')}
+                      value={roomFilter}
+                      options={[
+                        { value: '', label: tr('Все румы', 'All rooms') },
+                        ...ROOM_OPTIONS.map((r) => ({ value: r.id, label: r.label })),
+                      ]}
+                      onChange={(val) => setRoomFilter(val as Room | '')}
+                    />
+                  </div>
+                  <div className="form-row">
+                    <label>{tr('Игра (строго одна)', 'Game (strict single)')}</label>
+                    <PdSelect
+                      fullWidth
+                      size="sm"
+                      ariaLabel={tr('Тип игры', 'Game type')}
+                      value={gameFilter}
+                      options={(dbGameTypes.length > 0
+                        ? dbGameTypes.map((g) => ({
+                            value: g.game_type,
+                            label: `${gameTypeLabel(g.game_type)} (${fmtInt(g.count)})`,
+                          }))
+                        : GAME_OPTIONS.map((g) => ({ value: g.id, label: g.label })))}
+                      onChange={(val) => {
+                        if (val) setGameFilter(val as GameType);
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="pd-filter-grid">
+                  <div className="form-row">
+                    <label>
+                      {dbGameFormats.length > 1
+                        ? tr('Формат (строго один)', 'Format (strict single)')
+                        : tr('Формат', 'Format')}
+                    </label>
+                    <PdSelect
+                      fullWidth
+                      size="sm"
+                      ariaLabel={tr('Фильтр по формату', 'Format filter')}
+                      value={formatFilter}
+                      options={
+                        formatScopeOptions.length > 1
+                          ? formatScopeOptions.map((opt) => ({
+                              value: opt.value,
+                              label: opt.label,
+                            }))
+                          : [
+                              { value: '', label: tr('Все форматы', 'All formats') },
+                              ...(dbGameFormats.length === 1
+                                ? dbGameFormats.map((gf) => ({
+                                    value: gf.game_format,
+                                    label: `${gf.game_format === 'mtt' ? 'MTT' : formatLabel(gf.game_format, lang)} (${fmtInt(gf.count)})`,
+                                  }))
+                                : FORMAT_OPTIONS.map((f) => ({
+                                    value: f.id,
+                                    label: formatLabel(f.id, lang),
+                                  }))),
+                            ]
+                      }
+                      onChange={(val) => setFormatFilter(val as GameFormat | 'all_mtt' | '')}
+                    />
+                  </div>
+                  <div className="form-row">
+                    <label>{tr('Режим олл-ина', 'All-in mode')}</label>
+                    <PdSelect
+                      fullWidth
+                      size="sm"
+                      ariaLabel={tr('Режим олл-ина', 'All-in mode')}
+                      value={allinMode}
+                      options={[
+                        { value: 'strict', label: tr('Строгий (0 bb)', 'Strict (0 bb)') },
+                        { value: 'h2n_15bb', label: 'H2N (≤1.5 bb)' },
+                      ]}
+                      onChange={(val) => setAllinMode(val as AllInMode)}
+                    />
+                  </div>
+                </div>
+
+                <div className="form-row">
+                  <DateRangeControl
+                    label={tr('Период дат', 'Date range')}
+                    value={dateRange}
+                    onChange={setDateRange}
+                  />
+                </div>
+
+                <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="pd-btn sm gold"
+                    onClick={() => setFiltersOpen(false)}
+                  >
+                    {tr('Готово', 'Done')}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="pd-seg" role="group" aria-label={tr('Язык интерфейса', 'Interface language')}>
+            <button
+              type="button"
+              aria-pressed={lang === 'ru'}
+              onClick={() => setLang('ru')}
+            >
+              RU
+            </button>
+            <button
+              type="button"
+              aria-pressed={lang === 'en'}
+              onClick={() => setLang('en')}
+            >
+              EN
+            </button>
+          </div>
+
+          {updateInfo?.status === 'update_available' && updateInfo.latest_version ? (
+            <button
+              type="button"
+              className="pd-btn xs gold"
+              onClick={() => setSettingsOpen(true)}
+              title={tr(
+                `Доступна проверенная версия v${updateInfo.latest_version} (Ed25519 ✓)`,
+                `Verified update v${updateInfo.latest_version} available (Ed25519 ✓)`
+              )}
+            >
+              ↑ v{updateInfo.latest_version}
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className="pd-btn sm ghost icon-only"
+            onClick={() => setSettingsOpen(true)}
+            title={tr('Настройки, экспорт/импорт конфигов и сайзинги', 'Settings, config packs & bet sizing')}
+            aria-label={tr('Настройки', 'Settings')}
+          >
+            <Settings size={15} />
+          </button>
+        </div>
+      </header>
+
+      {/* Live thin progress bar when opening a large database in the background */}
+      {openingDb?.path ? (
+        <div
+          className="pd-active-filters"
+          role="status"
+          style={{
+            justifyContent: 'space-between',
+            borderBottomColor: 'var(--accent-border)',
+            background: 'var(--accent-soft)',
+          }}
+        >
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 260px' }}>
+            <span className="pop-eval-dot" />
+            <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text)', whiteSpace: 'nowrap' }}>
+              {tr(
+                `Открываем ${fileBasename(openingDb.path).replace(/\.pddb$/i, '')}${
+                  openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total} сегм.)` : ''
+                }…`,
+                `Opening ${fileBasename(openingDb.path).replace(/\.pddb$/i, '')}${
+                  openingDb.total > 0 ? ` (${openingDb.done} / ${openingDb.total} segs)` : ''
+                }…`
+              )}
+            </span>
+            <div className="imp-progress-bar" style={{ maxWidth: 220, height: 5 }}>
+              <div
+                className={`imp-progress-fill ${openingDb.total <= 0 ? 'indeterminate' : ''}`}
+                style={
+                  openingDb.total > 0
+                    ? { width: `${Math.min(100, Math.round((openingDb.done / openingDb.total) * 100))}%` }
+                    : undefined
+                }
+              />
+            </div>
+          </div>
+          <button
+            type="button"
+            className="pd-btn xs"
+            onClick={() => setNav('database')}
+          >
+            {tr('Выбрать другую базу', 'Choose another DB')}
+          </button>
+        </div>
+      ) : openingDb?.error ? (
+        <div
+          className="pd-active-filters"
+          role="alert"
+          style={{
+            justifyContent: 'space-between',
+            borderBottomColor: 'var(--danger-border)',
+            background: 'var(--danger-bg)',
+          }}
+        >
+          <span style={{ fontSize: 12, color: 'var(--a-allin)' }}>{openingDb.error}</span>
+          <div style={{ display: 'inline-flex', gap: 6 }}>
+            <button type="button" className="pd-btn xs" onClick={() => setNav('database')}>
+              {tr('Выбрать базу', 'Choose DB')}
+            </button>
+            <button type="button" className="pd-btn xs ghost" onClick={() => setOpeningDb(null)}>
+              <X size={12} />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Explicit DB connection / timeout error banner (NEVER mask under empty DB!) */}
+      {dbLoadError ? (
+        <div
+          className="pd-active-filters"
+          role="alert"
+          style={{
+            justifyContent: 'space-between',
+            borderBottomColor: 'var(--danger-border)',
+            background: 'var(--danger-bg)',
+          }}
+        >
+          <span style={{ fontSize: 12, color: 'var(--a-allin)' }}>
+            {tr('Не удалось загрузить базы данных:', 'Failed to load databases:')} {dbLoadError}
+          </span>
+          <button
+            type="button"
+            className="pd-btn xs gold"
+            onClick={() => {
+              setDbLoadError(null);
+              setDbLoaded(false);
+              void refreshDatabases();
+            }}
+          >
+            {tr('Повторить', 'Retry')}
+          </button>
+        </div>
+      ) : null}
+
+      {/* Removable pills ONLY when 1+ filters are active (0px height otherwise!) */}
+      {activeFilterChips.length > 0 ? (
+        <div className="pd-active-filters" aria-label={tr('Активные фильтры', 'Active filters')}>
+          {activeFilterChips.map((chip) => (
+            <button
+              key={chip.key}
+              type="button"
+              className="pd-filter-chip"
+              onClick={chip.clear}
+              title={tr('Нажмите, чтобы снять фильтр', 'Click to remove filter')}
+            >
+              <span>{chip.label}</span>
+              <X size={11} />
+            </button>
+          ))}
+          {activeFilterChips.length > 1 ? (
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              style={{ color: 'var(--dim)', height: 23, fontSize: 11.5 }}
+              onClick={resetAllFilters}
+            >
+              {tr('Сбросить все', 'Clear all')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Main Active Screen — PopupsView stays mounted across tab switches for instant 0ms return */}
+      <main className="pd-main">
+        <div
+          className="pd-view-slot"
+          style={{
+            display: nav === 'popups' ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: '100%',
+            height: '100%',
+          }}
+        >
+          <PopupsView
+            visible={nav === 'popups'}
+            dbLoaded={dbLoaded}
+            subjectReady={subjectReady}
+            dbKey={dbKey}
+            subjectsRev={subjectsRev}
+            totalHands={activeDb?.total_hands ?? 0}
+            popupsRev={popupsRev}
+            sizingRev={sizingRev}
+            pendingSelectPopupId={pendingPopupSelectId}
+            onConsumedSelectPopupId={() => setPendingPopupSelectId(null)}
+            subject={subjectInfo.spec}
+            filter={activeFilter}
+            catalog={catalog}
+            numericFields={numericFields}
+            h2nConfigPath={h2nConfigPath}
+            bulochkaStatus={bulochkaStatus}
+            subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+            onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+            onOpenStudySet={openVychitkaStudySet}
+            onCatalogChanged={() => {
+              void refreshCatalog();
+            }}
+            onSizingChanged={() => setSizingRev((r) => r + 1)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenDatabase={() => setNav('database')}
+            onOpenHand={openHand}
+            onNotify={notify}
+          />
+        </div>
+
+        <div
+          className="pd-view-slot"
+          style={{
+            display: nav === 'research' ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: '100%',
+            height: '100%',
+          }}
+        >
+          <ResearchView
+            visible={nav === 'research'}
+            subjectReady={subjectReady}
+            dbKey={dbKey}
+            totalHands={activeDb?.total_hands ?? 0}
+            subjectsRev={subjectsRev}
+            presetsRev={presetsRev}
+            sizingRev={sizingRev}
+            catalog={catalog}
+            subject={subjectInfo.spec}
+            subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+            filter={activeFilter}
+            bulochkaStatus={bulochkaStatus}
+            pendingInnerTab={pendingResearchTab}
+            onConsumedPendingInnerTab={() => setPendingResearchTab(null)}
+            pendingVychitkaHands={pendingVychitkaSpot?.handUids ?? null}
+            pendingVychitkaLabel={pendingVychitkaSpot?.label ?? null}
+            onClearPendingVychitka={() => setPendingVychitkaSpot(null)}
+            pendingStudySetId={pendingStudySetId}
+            pendingVychitkaMode={pendingVychitkaMode}
+            onConsumedPendingStudySet={() => {
+              setPendingStudySetId(null);
+              setPendingVychitkaMode(null);
+            }}
+            onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+            onOpenStudySet={openVychitkaStudySet}
+            onBulochkaChanged={() => void refreshBulochkaStatus(true)}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onOpenHand={openHand}
+            onPresetsChanged={() => setPresetsRev((r) => r + 1)}
+            onSubjectsChanged={refreshSubjects}
+            onNotify={notify}
+          />
+        </div>
+
+        <div
+          className="pd-view-slot"
+          style={{
+            display: nav === 'database' ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: '100%',
+            height: '100%',
+          }}
+        >
+          <DatabaseView
+            visible={nav === 'database'}
+            databases={databases}
+            activeDbPath={activeDbPath}
+            h2nConfigPath={h2nConfigPath}
+            activeImportJob={activeImportJob}
+            startingImport={startingImport}
+            cancellingImport={cancellingImport}
+            onStartImport={handleStartImportJob}
+            onCancelImport={handleCancelImportJob}
+            activeCompactJob={activeCompactJob}
+            startingCompact={startingCompact}
+            cancellingCompact={cancellingCompact}
+            onStartCompact={handleStartCompactJob}
+            onCancelCompact={handleCancelCompactJob}
+            onDismissCompactJob={() => setActiveCompactJob(null)}
+            onChangeH2nConfigPath={setH2nConfigPath}
+            onActivateDatabase={activateDatabaseFlow}
+            onAutoImportEnabledChanged={setAutoImportEnabled}
+            onOpenSettings={() => setSettingsOpen(true)}
+            onDatabasesChanged={refreshDatabases}
+            onSubjectsChanged={refreshSubjects}
+            onNotify={notify}
+          />
+        </div>
+      </main>
+
+      {/* Player / Alias / Cohort Results Graph Modal (Net / All-in EV / SD / Non-SD) */}
+      <PlayerGraphModal
+        open={graphOpen}
+        onClose={() => setGraphOpen(false)}
+        dbKey={dbKey}
+        subjectsRev={subjectsRev}
+        subject={subjectInfo.spec}
+        subjectLabel={subjectInfo.label}
+        filter={activeFilter}
+        onPickSubject={() => setSubjectPickerOpen(true)}
+      />
+
+      {/* Global Settings, Portable Packs & Bet-Sizing Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        appVersion={appVersion}
+        h2nConfigPath={h2nConfigPath}
+        onChangeH2nConfigPath={setH2nConfigPath}
+        bulochkaStatus={bulochkaStatus}
+        onBulochkaChanged={() => void refreshBulochkaStatus(true)}
+        updateStatus={updateInfo}
+        onUpdateStatusChanged={setUpdateInfo}
+        onPopupsChanged={(pid) => {
+          if (pid != null) setPendingPopupSelectId(pid);
+          setPopupsRev((r) => r + 1);
+        }}
+        onSizingChanged={() => setSizingRev((r) => r + 1)}
+        onPresetsChanged={() => setPresetsRev((r) => r + 1)}
+        onSubjectsChanged={refreshSubjects}
+        onCatalogChanged={() => {
+          void refreshCatalog();
+        }}
+        onNotify={notify}
+      />
+
+      {/* Subject Picker Modal */}
+      <SubjectPickerModal
+        open={subjectPickerOpen}
+        onClose={() => setSubjectPickerOpen(false)}
+        dbKey={dbKey}
+        activeSubject={subjectInfo}
+        h2nConfigPath={h2nConfigPath}
+        onChangeH2nConfigPath={setH2nConfigPath}
+        aliases={aliases}
+        cohorts={cohorts}
+        onSelect={setSubjectInfo}
+        onSubjectsChanged={refreshSubjects}
+        onNotify={notify}
+      />
+
+      {/* Global Dual Hand Viewer Modal (Список раздач + Текст + Стол) */}
+      <HandViewerModal
+        handUid={viewerHand?.uid ?? null}
+        targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
+        aliasId={
+          viewerHand?.aliasId ??
+          (subjectInfo.spec.kind === 'alias' ? subjectInfo.spec.alias_id : null)
+        }
+        handList={viewerHand?.list ?? []}
+        handPreviews={viewerHand?.previews}
+        baseOffset={viewerHand?.pager?.baseOffset ?? 0}
+        totalCount={viewerHand?.pager?.totalCount}
+        totalIsLowerBound={viewerHand?.pager?.totalIsLowerBound ?? false}
+        hasMoreHands={viewerHand?.pager?.hasMore ?? false}
+        loadMoreBatchSize={viewerHand?.pager?.pageSize ?? 50}
+        loadingMoreHands={loadingMoreViewerHands}
+        onLoadMoreHands={viewerHand?.pager ? handleLoadMoreViewerHands : undefined}
+        bulochkaStatus={bulochkaStatus}
+        onBulochkaChanged={() => void refreshBulochkaStatus(true)}
+        onOpenVychitka={() => openVychitkaTab()}
+        onNavigateHand={(uid) =>
+          setViewerHand((prev) =>
+            prev ? { ...prev, uid } : { uid, list: [uid] }
+          )
+        }
+        onClose={() => {
+          viewerSessionRef.current += 1;
+          viewerLoadLockRef.current = false;
+          setLoadingMoreViewerHands(false);
+          setViewerHand(null);
+        }}
+        onNotify={notify}
+      />
+
+      <ToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+    </div>
+  );
+};
+
+export default App;

@@ -1,0 +1,1461 @@
+/* ============================================================================
+ * Native Bulochka.gg Integration Styles (warm graphite, honey gold #e8b873,
+ * 5 unified poker action colors, 4-color suits, global tabular-nums)
+ * ============================================================================ */
+
+/* Right-pane header tabs inside Hand Viewer (Раздача | Разбор Bulochka.gg) */
+.hv-right-col {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  background: var(--panel);
+  border-left: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.hv-body.mode-plain .hv-right-col {
+  width: 100%;
+  max-width: 520px;
+  height: 100%;
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+  box-shadow: var(--shadow-md);
+}
+
+.hv-right-col .h2n-card-wrap {
+  border-left: 0;
+  max-width: none;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.hv-right-tabs {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-sub);
+  flex: none;
+}
+
+.hv-right-tabs .pd-seg button[aria-pressed="true"] .hv-right-tab-dot.zone-red {
+  border: 1px solid rgba(17, 19, 21, 0.5);
+}
+
+.hv-right-tab-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  margin-left: 5px;
+  vertical-align: middle;
+}
+
+.hv-right-tab-dot.zone-red {
+  background: var(--a-allin);
+  box-shadow: 0 0 6px rgba(242, 119, 122, 0.55);
+}
+
+.hv-right-tab-dot.zone-warn {
+  background: var(--a-raise);
+}
+
+.hv-right-tab-dot.zone-ok {
+  background: var(--hero);
+}
+
+/* Micro-dots next to hero decisions in PlainHandCard */
+.h2n-dec-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.h2n-dec-dot.zone-red {
+  background: var(--a-allin);
+}
+
+.h2n-dec-dot.zone-warn {
+  background: var(--a-raise);
+}
+
+.h2n-dec-dot.zone-ok {
+  background: var(--hero);
+}
+
+/* ============================================================================
+ * Bulochka Hand Analysis Panel (inside HandViewerModal & Vychitka workspace)
+ * ============================================================================ */
+
+.bul-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px;
+  gap: 12px;
+  background: var(--panel);
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.bul-card {
+  display: grid;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: var(--r-md);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+
+.bul-card.gold {
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, var(--accent-soft) 0%, var(--panel-2) 100%);
+}
+
+.bul-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bul-card-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.bul-brand-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.bul-zone-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 99px;
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.bul-zone-pill.zone-red {
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  color: var(--a-allin);
+}
+
+.bul-zone-pill.zone-warn {
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  color: var(--a-raise);
+}
+
+.bul-zone-pill.zone-ok {
+  background: var(--hero-bg);
+  border: 1px solid var(--hero-border);
+  color: var(--hero);
+}
+
+/* Decision chips strip */
+.bul-dec-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.bul-dec-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+
+.bul-dec-chip:hover {
+  border-color: var(--line-3);
+  color: var(--text);
+}
+
+.bul-dec-chip.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--text);
+}
+
+/* Compact wrapping grid for all 9 Bulochka models */
+.bul-model-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.bul-model-pill {
+  padding: 3.5px 7px;
+  font-size: 11px;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+/* Verdict phrase box */
+.bul-verdict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* 3-model stacked action probability bars */
+.bul-models-grid {
+  display: grid;
+  gap: 7px;
+}
+
+.bul-model-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
+.bul-model-name {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bul-stacked-bar {
+  display: flex;
+  height: 21px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+}
+
+.bul-seg {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #101214;
+  white-space: nowrap;
+  overflow: hidden;
+  padding: 0 2px;
+  transition: width 0.2s ease;
+}
+
+:root[data-theme="light"] .bul-seg {
+  color: #ffffff;
+}
+
+.bul-seg.fold {
+  background: var(--a-fold);
+}
+
+.bul-seg.check {
+  background: var(--a-check);
+}
+
+.bul-seg.call {
+  background: var(--a-call);
+}
+
+.bul-seg.raise {
+  background: var(--a-raise);
+}
+
+.bul-seg.allin {
+  background: var(--a-allin);
+}
+
+.bul-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: 11px;
+  color: var(--dim);
+}
+
+.bul-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.bul-legend-swatch {
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  flex: none;
+}
+
+/* Compact .szt sizing distribution table */
+.bul-szt-wrap {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.bul-szt-title {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--dim);
+}
+
+.bul-szt-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.bul-szt-table th,
+.bul-szt-table td {
+  padding: 3px 5px;
+  border-bottom: 1px solid var(--line);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.bul-szt-table th:first-child,
+.bul-szt-table td:first-child {
+  text-align: left;
+  color: var(--dim);
+}
+
+.bul-szt-table th {
+  font-weight: 600;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+
+.bul-szt-cell-peak {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.bul-szt-name {
+  color: var(--text);
+  font-weight: 550;
+}
+
+.bul-szt-range {
+  display: inline-block;
+  margin-left: 5px;
+  color: var(--faint);
+  font-size: 10.5px;
+}
+
+/* Trial Reward Ladder progress box */
+.bul-reward-box {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.bul-progress-track {
+  height: 6px;
+  border-radius: 99px;
+  background: var(--surface-sub);
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+
+.bul-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: var(--progress-grad);
+  transition: width 0.25s ease;
+}
+
+/* Ask Bulochka Markdown answer & thread */
+.bul-ask-list {
+  display: grid;
+  gap: 8px;
+}
+
+.bul-ask-item {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+}
+
+.bul-ask-q {
+  font-size: 11.5px;
+  color: var(--dim);
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--line);
+}
+
+.bul-ask-md {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.bul-ask-md p {
+  margin: 0 0 7px;
+}
+
+.bul-ask-md p:last-child {
+  margin-bottom: 0;
+}
+
+.bul-ask-md ul,
+.bul-ask-md ol {
+  margin: 4px 0 7px 18px;
+  padding: 0;
+}
+
+.bul-ask-md li {
+  margin-bottom: 3px;
+}
+
+.bul-ask-md h3,
+.bul-ask-md h4 {
+  margin: 8px 0 4px;
+  font-size: 12.5px;
+  color: var(--accent);
+}
+
+.bul-ask-md code {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--panel-2);
+}
+
+.bul-suit-h {
+  color: #f05a5a;
+  font-weight: 700;
+}
+
+.bul-suit-d {
+  color: #4f9cff;
+  font-weight: 700;
+}
+
+.bul-suit-c {
+  color: #4bd172;
+  font-weight: 700;
+}
+
+.bul-suit-s {
+  color: #d6d9de;
+  font-weight: 700;
+}
+
+:root[data-theme="light"] .bul-suit-h { color: #c92632; }
+:root[data-theme="light"] .bul-suit-d { color: #1962bd; }
+:root[data-theme="light"] .bul-suit-c { color: #1b873e; }
+:root[data-theme="light"] .bul-suit-s { color: #20242b; }
+
+/* ============================================================================
+ * Research -> Vychitka Workspace
+ * ============================================================================ */
+
+.vy-shell {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  gap: 10px;
+}
+
+/* Disconnected Showcase (calm, informative, zero neon slop) */
+.vy-showcase {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10px 4px 20px;
+}
+
+.vy-showcase-inner {
+  width: 100%;
+  max-width: 960px;
+  display: grid;
+  gap: 14px;
+}
+
+.vy-hero-card {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(290px, 0.95fr);
+  gap: 18px;
+  padding: 18px 20px;
+  border-radius: var(--r-lg);
+  background: linear-gradient(135deg, var(--accent-soft) 0%, var(--panel) 55%);
+  border: 1px solid var(--accent-border);
+}
+
+.vy-value-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.vy-value-item {
+  display: grid;
+  gap: 5px;
+  padding: 12px;
+  border-radius: var(--r-md);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+/* Connected Vychitka Top Bar */
+.vy-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: var(--r-md);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.vy-stat-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.vy-balance-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--r-sm);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.vy-balance-pill b {
+  color: var(--text);
+}
+
+/* Active aggregated upload banner (shown ONLY while batches are processing) */
+.vy-active-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 7px 11px;
+  border-radius: var(--r-md);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 12px;
+}
+
+/* Single compact aggregated filter & sort bar */
+.vy-unified-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 8px;
+  border-radius: var(--r-md);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+}
+
+.vy-unified-left,
+.vy-unified-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+/* Structured 2-column Topics popover & History popover */
+.vy-topics-popover,
+.vy-history-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  z-index: 60;
+  border-radius: var(--r-md);
+  background: var(--surface-popover);
+  border: 1px solid var(--line-3);
+  box-shadow: var(--shadow-lg);
+  padding: 10px 12px;
+  display: grid;
+  gap: 9px;
+}
+
+.vy-topics-popover {
+  left: 0;
+  width: min(500px, calc(100vw - 28px));
+}
+
+.vy-history-popover {
+  right: 0;
+  width: min(400px, calc(100vw - 28px));
+}
+
+.vy-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.vy-topics-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.vy-topics-group {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+}
+
+.vy-topics-group-title {
+  font-size: 10.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--faint);
+}
+
+.vy-topics-grid {
+  display: grid;
+  gap: 3px;
+}
+
+.vy-topic-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s, border-color 0.1s;
+}
+
+.vy-topic-option:hover {
+  background: var(--panel-2);
+  border-color: var(--line-2);
+}
+
+.vy-topic-option.active {
+  background: var(--accent-bg);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.vy-history-list {
+  display: grid;
+  gap: 5px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.vy-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+}
+
+/* Warm inviting accent glow for the last Research tab ("Вычитка") */
+.pd-seg button.res-tab-vychitka {
+  position: relative;
+  color: var(--accent);
+  background: linear-gradient(135deg, var(--accent-bg) 0%, var(--accent-soft) 100%);
+  border: 1px solid var(--accent-border);
+  box-shadow: 0 0 14px var(--accent-soft);
+  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease, color 0.16s ease;
+}
+
+.pd-seg button.res-tab-vychitka:hover {
+  color: var(--accent);
+  background: linear-gradient(135deg, var(--accent-bg-hover) 0%, var(--accent-bg) 100%);
+  border-color: var(--accent);
+  box-shadow: 0 0 20px var(--accent-bg);
+}
+
+.pd-seg button.res-tab-vychitka[aria-pressed='true'] {
+  color: var(--accent-ink);
+  background: var(--progress-grad);
+  border-color: var(--accent);
+  box-shadow: 0 0 20px var(--accent-border);
+}
+
+:root[data-theme="neon"] .pd-seg button.res-tab-vychitka {
+  color: #7eeeff;
+  background: linear-gradient(135deg, rgba(168, 85, 247, 0.18) 0%, rgba(0, 229, 255, 0.1) 100%);
+  border-color: rgba(0, 229, 255, 0.45);
+  box-shadow: 0 0 16px rgba(0, 229, 255, 0.16);
+}
+
+:root[data-theme="neon"] .pd-seg button.res-tab-vychitka[aria-pressed='true'] {
+  color: #031520;
+  background: linear-gradient(135deg, #00e5ff 0%, #a855f7 100%);
+  border-color: #66f0ff;
+  box-shadow: 0 0 22px rgba(0, 229, 255, 0.42);
+}
+
+@media (max-width: 560px) {
+  .vy-topics-cols {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Main split workspace: left mistakes list + right table replayer + Bulochka panel */
+.vy-workspace {
+  display: grid;
+  grid-template-columns: minmax(270px, 320px) minmax(0, 1fr);
+  gap: 10px;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.vy-list-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+.vy-list-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: grid;
+  align-content: start;
+  gap: 5px;
+}
+
+.vy-mistake-row {
+  display: grid;
+  gap: 5px;
+  padding: 8px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-sub);
+  cursor: pointer;
+  text-align: left;
+  color: var(--text);
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.vy-mistake-row:hover {
+  border-color: var(--line-3);
+  background: var(--panel-2);
+}
+
+.vy-mistake-row.active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+}
+
+.vy-mistake-row.reviewed {
+  opacity: 0.7;
+}
+
+.vy-detail-pane {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 370px);
+  min-height: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  overflow: hidden;
+}
+
+/* Inline badge inside CellInspectorDrawer hand strip */
+.hstrip-right-col {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: none;
+}
+
+.hstrip-right-col .hstrip-net {
+  min-width: 44px;
+}
+
+.hstrip-bul-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.hstrip-bul-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex: none;
+}
+
+.hstrip-bul-badge.zone-red {
+  background: var(--danger-bg);
+  color: var(--a-allin);
+  border: 1px solid var(--danger-border);
+}
+
+.hstrip-bul-badge.zone-warn {
+  background: var(--warn-bg);
+  color: var(--a-raise);
+  border: 1px solid var(--warn-border);
+}
+
+.hstrip-bul-badge.has-ask {
+  background: var(--accent-bg);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+/* Settings Bulochka card */
+.bul-settings-balances {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.bul-settings-stat {
+  display: grid;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.bul-settings-stat small {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.bul-settings-stat b {
+  font-size: 15px;
+  color: var(--text);
+}
+
+/* Responsive behavior (tablets & 360–430px mobile widths) */
+@media (max-width: 1120px) {
+  .vy-detail-pane {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    overflow-y: auto;
+  }
+  .vy-detail-pane > div:first-child,
+  .vy-detail-pane .bul-replayer-pane {
+    border-right: 0 !important;
+    border-bottom: 1px solid var(--line);
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+  .vy-detail-pane .tbl-wrap {
+    height: auto;
+    min-height: 0;
+  }
+  .vy-detail-pane .tbl-stage {
+    flex: none;
+    min-height: 310px;
+  }
+}
+
+@media (max-width: 860px) {
+  .res-tabs-seg {
+    max-width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .res-tabs-seg::-webkit-scrollbar {
+    display: none;
+  }
+  .vy-shell {
+    flex: none;
+    min-height: auto;
+    overflow: visible;
+    padding-bottom: 18px;
+  }
+  .vy-hero-card {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vy-value-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vy-workspace {
+    flex: none;
+    min-height: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .vy-list-pane {
+    flex: none;
+    min-height: 185px;
+    max-height: 240px;
+  }
+  .vy-detail-pane {
+    min-height: 0;
+    height: auto;
+    overflow: visible;
+  }
+  .bul-settings-balances {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 520px) {
+  .res-tabs-seg {
+    flex-wrap: wrap;
+    width: 100%;
+    overflow-x: visible;
+  }
+  .res-tabs-seg > button {
+    padding: 4px 8px;
+    font-size: 11.5px;
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+  .bul-model-row {
+    grid-template-columns: 64px minmax(0, 1fr);
+  }
+  .bul-panel {
+    padding: 9px;
+  }
+  .vy-topbar {
+    padding: 8px;
+  }
+}
+
+/* Dual-Purpose Vychitka: Mode Switcher, SpotAnalysisModal, Study Spots Pane & Green OK Badges */
+.hstrip-bul-badge.zone-ok {
+  background: var(--hero-soft, rgba(70, 185, 120, 0.14));
+  border: 1px solid var(--hero-border, rgba(70, 185, 120, 0.35));
+  color: var(--hero, #46b978);
+}
+
+.bul-mode-tabs {
+  flex-shrink: 0;
+}
+
+.bul-spot-modal {
+  display: grid;
+  gap: 12px;
+}
+
+.bul-spot-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.bul-spot-field {
+  display: grid;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.bul-spot-field > span {
+  color: var(--dim);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.bul-spot-sample-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+}
+
+.bul-spot-stats-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.bul-spot-modes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.bul-spot-mode-card {
+  text-align: left;
+  display: grid;
+  gap: 7px;
+  align-content: start;
+  padding: 11px 12px;
+  border-radius: var(--r-md, 8px);
+  border: 1px solid var(--line-2);
+  background: var(--panel);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+
+.bul-spot-mode-card:hover {
+  border-color: var(--line-3);
+  background: var(--surface-sub);
+}
+
+.bul-spot-mode-card.active {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(232, 184, 115, 0.08));
+  box-shadow: inset 0 0 0 1px var(--accent-border, rgba(232, 184, 115, 0.35));
+}
+
+.bul-spot-mode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.bul-spot-mode-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.bul-spot-mode-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dim);
+}
+
+.bul-spot-mode-meta {
+  display: grid;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--text);
+}
+
+.bul-spot-dest-box {
+  display: grid;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+}
+
+.bul-spot-warn {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: rgba(232, 184, 115, 0.1);
+  border: 1px solid rgba(232, 184, 115, 0.35);
+  color: var(--warn, #e8b873);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.bul-spot-warn.bad {
+  background: rgba(224, 82, 82, 0.1);
+  border-color: rgba(224, 82, 82, 0.38);
+  color: var(--a-allin, #e05252);
+}
+
+.bul-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: var(--dim);
+}
+
+/* Study · Spots Layout & Summary */
+.bul-study-layout {
+  display: grid;
+  grid-template-columns: 230px minmax(0, 1fr);
+  gap: 10px;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bul-study-sidebar {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.bul-study-side-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--dim);
+}
+
+.bul-study-side-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px;
+  display: grid;
+  gap: 5px;
+  align-content: start;
+}
+
+.bul-study-set-item {
+  width: 100%;
+  text-align: left;
+  display: grid;
+  gap: 4px;
+  padding: 8px 9px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--surface-sub);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.12s, background 0.12s;
+}
+
+.bul-study-set-item:hover {
+  border-color: var(--line-3);
+}
+
+.bul-study-set-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft, rgba(232, 184, 115, 0.1));
+}
+
+.bul-study-set-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bul-study-set-name {
+  font-size: 12px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bul-study-set-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+}
+
+.bul-study-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  min-height: 0;
+  max-width: 100%;
+  overflow-y: auto;
+}
+
+.bul-study-summary {
+  padding: 10px 12px;
+  display: grid;
+  gap: 9px;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bul-study-sum-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bul-study-freq-box {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  background: var(--surface-sub);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+
+.bul-study-freq-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.bul-study-freq-bar {
+  display: flex;
+  height: 11px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--line);
+}
+
+.bul-study-pills {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.bul-study-freq-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--dim);
+}
+
+.bul-study-freq-chip b {
+  color: var(--text);
+}
+
+.bul-study-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bul-replayer-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-right: 1px solid var(--line);
+}
+
+.bul-study-main .vy-workspace {
+  min-height: 525px;
+}
+
+@media (max-width: 1580px) {
+  .bul-study-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+  .bul-study-sidebar {
+    max-height: none;
+  }
+  .bul-study-side-scroll {
+    flex: none;
+    display: flex;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    gap: 6px;
+    padding: 6px 8px;
+  }
+  .bul-study-set-item {
+    flex: 0 0 auto;
+    width: auto;
+    min-width: 175px;
+    max-width: 260px;
+  }
+}
+
+@media (max-width: 1340px) {
+  .bul-study-main .vy-workspace {
+    min-height: auto;
+  }
+  .bul-study-main .vy-detail-pane {
+    grid-template-columns: minmax(0, 1fr);
+    height: auto;
+    overflow-y: auto;
+  }
+  .bul-study-main .bul-replayer-pane {
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    height: auto;
+    overflow: visible;
+  }
+  .bul-study-main .tbl-wrap {
+    height: auto;
+    min-height: 0;
+  }
+  .bul-study-main .tbl-stage {
+    flex: none;
+    min-height: 310px;
+  }
+}
+
+@media (max-width: 900px) {
+  .bul-study-layout {
+    flex: none;
+    min-height: auto;
+  }
+  .bul-study-main {
+    overflow: visible;
+  }
+}
+
+@media (max-width: 640px) {
+  .bul-spot-modes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .bul-mode-tabs {
+    width: 100%;
+  }
+  .bul-mode-tabs > button {
+    flex: 1 1 0;
+    justify-content: center;
+  }
+  .bul-study-side-scroll {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    max-height: 185px;
+    overflow-y: auto;
+    overflow-x: hidden;
+  }
+  .bul-study-set-item {
+    min-width: 0;
+    max-width: none;
+    width: 100%;
+  }
+  .bul-study-filters {
+    gap: 6px;
+  }
+  .bul-study-filters > * {
+    max-width: 100%;
+    min-width: 0;
+  }
+  .bul-study-filters .pd-seg {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    max-width: 100%;
+    overflow: visible;
+  }
+  .bul-study-filters .pd-seg > button {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  .bul-study-filters .pd-select-wrap,
+  .bul-study-filters .pd-select {
+    max-width: 100%;
+    min-width: 0 !important;
+  }
+}

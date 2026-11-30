@@ -1,0 +1,31 @@
+[package]
+name = "pd-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+pd-equity = { path = "../pd-equity" }
+pd-parsers = { path = "../pd-parsers" }
+pd-storage = { path = "../pd-storage" }
+pd-stats = { path = "../pd-stats" }
+pd-h2n = { path = "../pd-h2n" }
+pd-antifraud = { path = "../pd-antifraud" }
+serde.workspace = true
+serde_json.workspace = true
+flate2.workspace = true
+rayon.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+zip.workspace = true
+sha2.workspace = true
+ed25519-dalek.workspace = true
+base64.workspace = true
+reqwest.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rfd = "0.15"

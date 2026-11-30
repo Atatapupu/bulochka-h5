@@ -1,0 +1,1108 @@
+use crate::error::{now_unix_secs, Result, StorageError};
+use crate::meta::{AliasRecord, PopupRecord};
+use crate::segment::{compress_block, decompress_block, ZSTD_COMPRESSION_LEVEL};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Lightweight metadata summary for a popup stored in [`GlobalConfigStore`] (without decompressing JSON).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PopupSummaryRecord {
+    pub popup_id: i64,
+    pub name: String,
+    pub source: String,
+    pub layout_uncomp_len: u64,
+    pub layout_comp_len: u64,
+    pub theme_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Shared custom stat definition stored in [`GlobalConfigStore`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CustomStatRecord {
+    pub stat_id: String,
+    pub name: String,
+    pub category: String,
+    pub spec_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Shared research script preset stored in [`GlobalConfigStore`].
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ScriptPresetRecord {
+    pub preset_id: i64,
+    pub name: String,
+    pub kind: String,
+    pub script_path: String,
+    pub params_json: String,
+    pub description: String,
+    #[serde(default)]
+    pub folder: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Normalize a nested folder path (e.g. `" Postflop\\River / Overbets "` -> `"Postflop/River/Overbets"`).
+/// Root folder is `""`. Drops empty segments, `"."`, and `".."`.
+pub fn normalize_folder_path(raw: &str) -> String {
+    let replaced = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        let t = seg.trim();
+        if t.is_empty() || t == "." || t == ".." {
+            continue;
+        }
+        parts.push(t);
+        if parts.len() >= 10 {
+            break;
+        }
+    }
+    let joined = parts.join("/");
+    if joined.len() <= 240 {
+        joined
+    } else {
+        let mut out = String::new();
+        for ch in joined.chars() {
+            if out.len() + ch.len_utf8() > 240 {
+                break;
+            }
+            out.push(ch);
+        }
+        out.trim_end_matches('/').to_string()
+    }
+}
+
+/// Return all ancestor folder paths including `norm` itself (e.g. `"A/B/C"` -> `["A", "A/B", "A/B/C"]`).
+pub fn folder_ancestors(norm: &str) -> Vec<String> {
+    if norm.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    for seg in norm.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if !acc.is_empty() {
+            acc.push('/');
+        }
+        acc.push_str(seg);
+        out.push(acc.clone());
+    }
+    out
+}
+
+/// Parent folder path (`"A/B/C"` -> `"A/B"`, `"A"` -> `""`, `""` -> `""`).
+pub fn parent_folder(norm: &str) -> String {
+    match norm.rsplit_once('/') {
+        Some((p, _)) => p.to_string(),
+        None => String::new(),
+    }
+}
+
+/// Remap a folder path if it equals `old_prefix` or is a descendant of `old_prefix`.
+pub fn remap_folder_prefix(current: &str, old_prefix: &str, new_prefix: &str) -> Option<String> {
+    if old_prefix.is_empty() {
+        return None;
+    }
+    if current == old_prefix {
+        return Some(new_prefix.to_string());
+    }
+    if let Some(rest) = current.strip_prefix(old_prefix) {
+        if let Some(suffix) = rest.strip_prefix('/') {
+            return Some(if new_prefix.is_empty() {
+                suffix.to_string()
+            } else {
+                format!("{new_prefix}/{suffix}")
+            });
+        }
+    }
+    None
+}
+
+pub const SETTING_H2N_CONFIG_DIR: &str = "h2n_config_dir";
+pub const SETTING_LAST_DB_PATH: &str = "last_db_path";
+pub const SETTING_RECENT_DBS: &str = "recent_dbs";
+pub const SETTING_SIZING_BUCKETS: &str = "sizing_buckets_json";
+pub const SETTING_UI_LANGUAGE: &str = "ui_language";
+pub const SETTING_UI_THEME: &str = "ui_theme";
+pub const SETTING_UI_PREFS: &str = "ui_prefs_json";
+pub const SETTING_BULOCHKA_API_KEY: &str = "bulochka_api_key";
+pub const SETTING_BULOCHKA_INSTALL_ID: &str = "bulochka_install_id";
+pub const SETTING_BULOCHKA_ASK_MODEL: &str = "bulochka_ask_model";
+pub const SETTING_BULOCHKA_ASK_EFFORT: &str = "bulochka_ask_effort";
+pub const SETTING_BULOCHKA_SHOW_PROMO: &str = "bulochka_show_promo";
+pub const SETTING_BULOCHKA_BASE_URL: &str = "bulochka_base_url";
+pub const SETTING_LAST_SUBJECT_BY_DB: &str = "last_subject_by_db_json";
+pub const SETTING_DB_SUMMARIES_CACHE: &str = "db_summaries_cache_json";
+pub const SETTING_IMPORT_RENAME_HERO_ENABLED: &str = "import_rename_hero_enabled";
+pub const SETTING_IMPORT_RENAME_HERO_NICK: &str = "import_rename_hero_nick";
+pub const SETTING_HERO_NICK_PRESETS: &str = "hero_nick_presets_json";
+pub const SETTING_RESEARCH_PRESET_FOLDERS: &str = "research_preset_folders_json";
+pub const SETTING_AUTO_IMPORT_CONFIG: &str = "auto_import_config_json";
+pub const SETTING_AUTO_IMPORT_SEEN: &str = "auto_import_seen_json";
+
+/// Default shared global config database path (`%LOCALAPPDATA%\Hand2Note 5\config.sqlite` on Windows).
+pub fn default_global_config_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local)
+                .join("Hand2Note 5")
+                .join("config.sqlite");
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            return PathBuf::from(roaming)
+                .join("Hand2Note 5")
+                .join("config.sqlite");
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            return PathBuf::from(xdg).join("hand2note5").join("config.sqlite");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("hand2note5")
+                .join("config.sqlite");
+        }
+    }
+    PathBuf::from("Hand2Note5_config.sqlite")
+}
+
+const CONFIG_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS popups (
+    popup_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name              TEXT NOT NULL UNIQUE,
+    source            TEXT NOT NULL,
+    layout_json_zst   BLOB NOT NULL,
+    layout_uncomp_len INTEGER NOT NULL,
+    theme_json        TEXT NOT NULL,
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cfg_popups_updated ON popups(updated_at DESC, name ASC);
+
+CREATE TABLE IF NOT EXISTS custom_stats (
+    stat_id    TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    category   TEXT NOT NULL DEFAULT 'custom',
+    spec_json  TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cfg_custom_stats_category ON custom_stats(category, name);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS script_presets (
+    preset_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL,
+    script_path TEXT NOT NULL,
+    params_json TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    folder      TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cfg_script_presets_kind ON script_presets(kind, name);
+
+CREATE TABLE IF NOT EXISTS aliases (
+    alias_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL UNIQUE,
+    members_json TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cfg_aliases_name ON aliases(name);
+"#;
+
+/// Standalone lightweight SQLite WAL store shared across all `.pddb` hand databases.
+///
+/// Keeps popups (zstd-compressed `layout_json_zst` BLOB), custom stats, user settings
+/// (`h2n_config_dir`, `last_db_path`, `recent_dbs`), and script presets completely separate
+/// from `.pddb` so hand databases contain zero popup duplication.
+///
+/// Never auto-seeds any default/fake popups.
+pub struct GlobalConfigStore {
+    path: PathBuf,
+    conn: Connection,
+}
+
+impl GlobalConfigStore {
+    /// Open or initialize the shared config store at `path` (creating parent directories if needed).
+    /// Zero popups are auto-seeded.
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        conn.execute_batch(CONFIG_SCHEMA_SQL)?;
+        // Safe migration for existing config.sqlite databases created before v5.0.26
+        let has_folder: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(script_presets)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "folder")
+        };
+        if !has_folder {
+            conn.execute(
+                "ALTER TABLE script_presets ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+        Ok(Self { path, conn })
+    }
+
+    /// Open or initialize the shared config store at [`default_global_config_path`].
+    pub fn open_default() -> Result<Self> {
+        Self::open_or_create(default_global_config_path())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn sqlite_journal_mode(&self) -> Result<String> {
+        let mode: String = self
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn disk_bytes(&self) -> u64 {
+        let mut total = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        let wal = PathBuf::from(format!("{}-wal", self.path.display()));
+        total += fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        total
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Popups CRUD (zstd-compressed layout_json_zst BLOB)
+    // -------------------------------------------------------------------------
+
+    pub fn create_popup(
+        &mut self,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<PopupRecord> {
+        let now = now_unix_secs();
+        let compressed = compress_block(layout_json.as_bytes(), ZSTD_COMPRESSION_LEVEL)?;
+        let uncomp_len = layout_json.len() as i64;
+        self.conn.execute(
+            "INSERT INTO popups (
+                name, source, layout_json_zst, layout_uncomp_len, theme_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![name, source, compressed, uncomp_len, theme_json, now, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(PopupRecord {
+            popup_id: id,
+            name: name.to_string(),
+            source: source.to_string(),
+            layout_json: layout_json.to_string(),
+            theme_json: theme_json.to_string(),
+            created_at: now,
+            updated_at: now,
+        })
+    }
+
+    pub fn upsert_popup(
+        &mut self,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<PopupRecord> {
+        let now = now_unix_secs();
+        let compressed = compress_block(layout_json.as_bytes(), ZSTD_COMPRESSION_LEVEL)?;
+        let uncomp_len = layout_json.len() as i64;
+        self.conn.execute(
+            "INSERT INTO popups (
+                name, source, layout_json_zst, layout_uncomp_len, theme_json, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(name) DO UPDATE SET
+                 source = excluded.source,
+                 layout_json_zst = excluded.layout_json_zst,
+                 layout_uncomp_len = excluded.layout_uncomp_len,
+                 theme_json = excluded.theme_json,
+                 updated_at = excluded.updated_at",
+            params![name, source, compressed, uncomp_len, theme_json, now, now],
+        )?;
+        self.get_popup_by_name(name)?
+            .ok_or_else(|| StorageError::NotFound(format!("popup '{name}'")))
+    }
+
+    pub fn update_popup_by_id(
+        &mut self,
+        popup_id: i64,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<Option<PopupRecord>> {
+        let now = now_unix_secs();
+        let compressed = compress_block(layout_json.as_bytes(), ZSTD_COMPRESSION_LEVEL)?;
+        let uncomp_len = layout_json.len() as i64;
+        let changed = self.conn.execute(
+            "UPDATE popups SET
+                name = ?1,
+                source = ?2,
+                layout_json_zst = ?3,
+                layout_uncomp_len = ?4,
+                theme_json = ?5,
+                updated_at = ?6
+             WHERE popup_id = ?7",
+            params![
+                name,
+                source,
+                compressed,
+                uncomp_len,
+                theme_json,
+                now,
+                popup_id
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_popup(popup_id)
+    }
+
+    pub fn get_popup(&self, popup_id: i64) -> Result<Option<PopupRecord>> {
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT popup_id, name, source, layout_json_zst, layout_uncomp_len,
+                        theme_json, created_at, updated_at
+                 FROM popups WHERE popup_id = ?1",
+                params![popup_id],
+                extract_compressed_popup_row,
+            )
+            .optional()?;
+        row_opt.map(|r| decode_compressed_popup(r, &self.path)).transpose()
+    }
+
+    /// Fast metadata-only timestamp check for cache validation (avoids decompressing 12+ MB `layout_json_zst`!).
+    pub fn get_popup_updated_at(&self, popup_id: i64) -> Result<Option<i64>> {
+        let ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT updated_at FROM popups WHERE popup_id = ?1",
+                params![popup_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ts)
+    }
+
+    pub fn get_popup_by_name(&self, name: &str) -> Result<Option<PopupRecord>> {
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT popup_id, name, source, layout_json_zst, layout_uncomp_len,
+                        theme_json, created_at, updated_at
+                 FROM popups WHERE name = ?1",
+                params![name],
+                extract_compressed_popup_row,
+            )
+            .optional()?;
+        row_opt.map(|r| decode_compressed_popup(r, &self.path)).transpose()
+    }
+
+    pub fn list_popups(&self) -> Result<Vec<PopupRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT popup_id, name, source, layout_json_zst, layout_uncomp_len,
+                    theme_json, created_at, updated_at
+             FROM popups ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], extract_compressed_popup_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(decode_compressed_popup(r?, &self.path)?);
+        }
+        Ok(out)
+    }
+
+    /// Fast O(P) listing of popup metadata without decompressing any `layout_json_zst` blobs.
+    pub fn list_popup_summaries(&self) -> Result<Vec<PopupSummaryRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT popup_id, name, source, layout_uncomp_len, LENGTH(layout_json_zst),
+                    theme_json, created_at, updated_at
+             FROM popups ORDER BY updated_at DESC, name ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(PopupSummaryRecord {
+                popup_id: r.get(0)?,
+                name: r.get(1)?,
+                source: r.get(2)?,
+                layout_uncomp_len: r.get::<_, i64>(3)?.max(0) as u64,
+                layout_comp_len: r.get::<_, i64>(4)?.max(0) as u64,
+                theme_json: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_popups(&self) -> Result<u64> {
+        let c: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM popups", [], |r| r.get(0))?;
+        Ok(c.max(0) as u64)
+    }
+
+    pub fn update_popup(
+        &mut self,
+        popup_id: i64,
+        name: &str,
+        source: &str,
+        layout_json: &str,
+        theme_json: &str,
+    ) -> Result<bool> {
+        let now = now_unix_secs();
+        let compressed = compress_block(layout_json.as_bytes(), ZSTD_COMPRESSION_LEVEL)?;
+        let uncomp_len = layout_json.len() as i64;
+        let changed = self.conn.execute(
+            "UPDATE popups
+             SET name = ?1, source = ?2, layout_json_zst = ?3, layout_uncomp_len = ?4,
+                 theme_json = ?5, updated_at = ?6
+             WHERE popup_id = ?7",
+            params![name, source, compressed, uncomp_len, theme_json, now, popup_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_popup(&mut self, popup_id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM popups WHERE popup_id = ?1", params![popup_id])?;
+        Ok(changed > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Custom Stats CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_custom_stat(
+        &mut self,
+        stat_id: &str,
+        name: &str,
+        category: &str,
+        spec_json: &str,
+    ) -> Result<CustomStatRecord> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO custom_stats (stat_id, name, category, spec_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(stat_id) DO UPDATE SET
+                 name = excluded.name,
+                 category = excluded.category,
+                 spec_json = excluded.spec_json,
+                 updated_at = excluded.updated_at",
+            params![stat_id, name, category, spec_json, now, now],
+        )?;
+        self.get_custom_stat(stat_id)?
+            .ok_or_else(|| StorageError::NotFound(format!("custom_stat '{stat_id}'")))
+    }
+
+    pub fn get_custom_stat(&self, stat_id: &str) -> Result<Option<CustomStatRecord>> {
+        self.conn
+            .query_row(
+                "SELECT stat_id, name, category, spec_json, created_at, updated_at
+                 FROM custom_stats WHERE stat_id = ?1",
+                params![stat_id],
+                map_custom_stat_row,
+            )
+            .optional()
+            .map_err(StorageError::Sqlite)
+    }
+
+    pub fn list_custom_stats(&self, category: Option<&str>) -> Result<Vec<CustomStatRecord>> {
+        let mut out = Vec::new();
+        if let Some(cat) = category {
+            let mut stmt = self.conn.prepare(
+                "SELECT stat_id, name, category, spec_json, created_at, updated_at
+                 FROM custom_stats WHERE category = ?1 ORDER BY name ASC",
+            )?;
+            let rows = stmt.query_map(params![cat], map_custom_stat_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT stat_id, name, category, spec_json, created_at, updated_at
+                 FROM custom_stats ORDER BY category ASC, name ASC",
+            )?;
+            let rows = stmt.query_map([], map_custom_stat_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_custom_stat(&mut self, stat_id: &str) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM custom_stats WHERE stat_id = ?1",
+            params![stat_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Settings (key-value + typed helpers)
+    // -------------------------------------------------------------------------
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(StorageError::Sqlite)
+    }
+
+    pub fn set_setting(&mut self, key: &str, value: &str) -> Result<()> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO settings (key, value, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = excluded.updated_at",
+            params![key, value, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&mut self, key: &str) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(changed > 0)
+    }
+
+    pub fn list_settings(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM settings ORDER BY key ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_h2n_config_dir(&self) -> Result<Option<String>> {
+        self.get_setting(SETTING_H2N_CONFIG_DIR)
+    }
+
+    pub fn set_h2n_config_dir(&mut self, dir: &str) -> Result<()> {
+        self.set_setting(SETTING_H2N_CONFIG_DIR, dir)
+    }
+
+    pub fn get_last_db_path(&self) -> Result<Option<String>> {
+        self.get_setting(SETTING_LAST_DB_PATH)
+    }
+
+    pub fn set_last_db_path(&mut self, path: &str) -> Result<()> {
+        self.set_setting(SETTING_LAST_DB_PATH, path)
+    }
+
+    pub fn get_recent_dbs(&self) -> Result<Vec<String>> {
+        match self.get_setting(SETTING_RECENT_DBS)? {
+            Some(raw) if !raw.trim().is_empty() => Ok(serde_json::from_str(&raw)?),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    pub fn set_recent_dbs(&mut self, paths: &[String]) -> Result<()> {
+        let json = serde_json::to_string(paths)?;
+        self.set_setting(SETTING_RECENT_DBS, &json)
+    }
+
+    /// Move `path` to the front of `recent_dbs`, deduplicating (case-insensitive on Windows)
+    /// and capping at `max_entries`, and also updating `last_db_path`.
+    pub fn push_recent_db(&mut self, path: &str, max_entries: usize) -> Result<Vec<String>> {
+        let list = self.remember_recent_db(path, max_entries)?;
+        self.set_last_db_path(path)?;
+        Ok(list)
+    }
+
+    /// Add or promote `path` in `recent_dbs` WITHOUT overwriting `last_db_path`.
+    pub fn remember_recent_db(&mut self, path: &str, max_entries: usize) -> Result<Vec<String>> {
+        let mut list = self.get_recent_dbs()?;
+        #[cfg(windows)]
+        list.retain(|p| !p.eq_ignore_ascii_case(path));
+        #[cfg(not(windows))]
+        list.retain(|p| p != path);
+        list.insert(0, path.to_string());
+        if max_entries > 0 && list.len() > max_entries {
+            list.truncate(max_entries);
+        }
+        self.set_recent_dbs(&list)?;
+        Ok(list)
+    }
+
+    /// Remove `path` from `recent_dbs` (does NOT delete files on disk).
+    pub fn remove_recent_db(&mut self, path: &str) -> Result<Vec<String>> {
+        let mut list = self.get_recent_dbs()?;
+        #[cfg(windows)]
+        list.retain(|p| !p.eq_ignore_ascii_case(path));
+        #[cfg(not(windows))]
+        list.retain(|p| p != path);
+        self.set_recent_dbs(&list)?;
+        Ok(list)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Script Presets & Nested Folders CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_script_preset(
+        &mut self,
+        name: &str,
+        kind: &str,
+        script_path: &str,
+        params_json: &str,
+        description: &str,
+    ) -> Result<ScriptPresetRecord> {
+        self.upsert_script_preset_in_folder(name, kind, script_path, params_json, description, "")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_script_preset_in_folder(
+        &mut self,
+        name: &str,
+        kind: &str,
+        script_path: &str,
+        params_json: &str,
+        description: &str,
+        folder: &str,
+    ) -> Result<ScriptPresetRecord> {
+        let now = now_unix_secs();
+        let norm_folder = normalize_folder_path(folder);
+        if !norm_folder.is_empty() {
+            let _ = self.create_preset_folder(&norm_folder);
+        }
+        self.conn.execute(
+            "INSERT INTO script_presets (
+                name, kind, script_path, params_json, description, folder, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(name) DO UPDATE SET
+                 kind = excluded.kind,
+                 script_path = excluded.script_path,
+                 params_json = excluded.params_json,
+                 description = excluded.description,
+                 folder = excluded.folder,
+                 updated_at = excluded.updated_at",
+            params![name, kind, script_path, params_json, description, norm_folder, now, now],
+        )?;
+        self.get_script_preset_by_name(name)?
+            .ok_or_else(|| StorageError::NotFound(format!("script_preset '{name}'")))
+    }
+
+    pub fn set_script_preset_folder(&mut self, preset_id: i64, folder: &str) -> Result<bool> {
+        let norm = normalize_folder_path(folder);
+        if !norm.is_empty() {
+            let _ = self.create_preset_folder(&norm);
+        }
+        let now = now_unix_secs();
+        let changed = self.conn.execute(
+            "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
+            params![norm, now, preset_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    fn read_saved_preset_folders(&self) -> Result<Vec<String>> {
+        match self.get_setting(SETTING_RESEARCH_PRESET_FOLDERS)? {
+            Some(raw) if !raw.trim().is_empty() => {
+                Ok(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn write_saved_preset_folders(&mut self, folders: &[String]) -> Result<()> {
+        let json = serde_json::to_string(folders)?;
+        self.set_setting(SETTING_RESEARCH_PRESET_FOLDERS, &json)
+    }
+
+    pub fn list_preset_folders(&self) -> Result<Vec<String>> {
+        let mut set = std::collections::BTreeSet::new();
+        for f in self.read_saved_preset_folders()? {
+            let norm = normalize_folder_path(&f);
+            for anc in folder_ancestors(&norm) {
+                set.insert(anc);
+            }
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT folder FROM script_presets WHERE folder != ''")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            let norm = normalize_folder_path(&r?);
+            for anc in folder_ancestors(&norm) {
+                set.insert(anc);
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    pub fn create_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        let norm = normalize_folder_path(folder);
+        let mut set: std::collections::BTreeSet<String> = self.list_preset_folders()?.into_iter().collect();
+        for anc in folder_ancestors(&norm) {
+            set.insert(anc);
+        }
+        let out: Vec<String> = set.into_iter().collect();
+        self.write_saved_preset_folders(&out)?;
+        Ok(out)
+    }
+
+    pub fn rename_preset_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+        let old_norm = normalize_folder_path(old_folder);
+        let new_norm = normalize_folder_path(new_folder);
+        if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
+            return self.list_preset_folders();
+        }
+        // Remap script_presets rows
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut acc = Vec::new();
+            for row in mapped {
+                acc.push(row?);
+            }
+            acc
+        };
+        let now = now_unix_secs();
+        for (pid, f) in rows {
+            let fn_norm = normalize_folder_path(&f);
+            if let Some(updated) = remap_folder_prefix(&fn_norm, &old_norm, &new_norm) {
+                self.conn.execute(
+                    "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
+                    params![updated, now, pid],
+                )?;
+            }
+        }
+        let mut set = std::collections::BTreeSet::new();
+        for f in self.read_saved_preset_folders()? {
+            let fn_norm = normalize_folder_path(&f);
+            let target = remap_folder_prefix(&fn_norm, &old_norm, &new_norm).unwrap_or(fn_norm);
+            for anc in folder_ancestors(&target) {
+                set.insert(anc);
+            }
+        }
+        for anc in folder_ancestors(&new_norm) {
+            set.insert(anc);
+        }
+        let out: Vec<String> = set.into_iter().collect();
+        self.write_saved_preset_folders(&out)?;
+        self.list_preset_folders()
+    }
+
+    pub fn delete_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        let target = normalize_folder_path(folder);
+        if target.is_empty() {
+            return self.list_preset_folders();
+        }
+        let parent = parent_folder(&target);
+        let rows: Vec<(i64, String)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
+            let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut acc = Vec::new();
+            for row in mapped {
+                acc.push(row?);
+            }
+            acc
+        };
+        let now = now_unix_secs();
+        for (pid, f) in rows {
+            let fn_norm = normalize_folder_path(&f);
+            if let Some(updated) = remap_folder_prefix(&fn_norm, &target, &parent) {
+                self.conn.execute(
+                    "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
+                    params![updated, now, pid],
+                )?;
+            }
+        }
+        let mut set = std::collections::BTreeSet::new();
+        for f in self.read_saved_preset_folders()? {
+            let fn_norm = normalize_folder_path(&f);
+            if fn_norm == target {
+                continue;
+            }
+            let updated = remap_folder_prefix(&fn_norm, &target, &parent).unwrap_or(fn_norm);
+            for anc in folder_ancestors(&updated) {
+                set.insert(anc);
+            }
+        }
+        let out: Vec<String> = set.into_iter().collect();
+        self.write_saved_preset_folders(&out)?;
+        self.list_preset_folders()
+    }
+
+    pub fn get_script_preset(&self, preset_id: i64) -> Result<Option<ScriptPresetRecord>> {
+        self.conn
+            .query_row(
+                "SELECT preset_id, name, kind, script_path, params_json, description, folder, created_at, updated_at
+                 FROM script_presets WHERE preset_id = ?1",
+                params![preset_id],
+                map_script_preset_row,
+            )
+            .optional()
+            .map_err(StorageError::Sqlite)
+    }
+
+    pub fn get_script_preset_by_name(&self, name: &str) -> Result<Option<ScriptPresetRecord>> {
+        self.conn
+            .query_row(
+                "SELECT preset_id, name, kind, script_path, params_json, description, folder, created_at, updated_at
+                 FROM script_presets WHERE name = ?1",
+                params![name],
+                map_script_preset_row,
+            )
+            .optional()
+            .map_err(StorageError::Sqlite)
+    }
+
+    pub fn list_script_presets(&self, kind: Option<&str>) -> Result<Vec<ScriptPresetRecord>> {
+        let mut out = Vec::new();
+        if let Some(k) = kind {
+            let mut stmt = self.conn.prepare(
+                "SELECT preset_id, name, kind, script_path, params_json, description, folder, created_at, updated_at
+                 FROM script_presets WHERE kind = ?1 ORDER BY updated_at DESC, name ASC",
+            )?;
+            let rows = stmt.query_map(params![k], map_script_preset_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT preset_id, name, kind, script_path, params_json, description, folder, created_at, updated_at
+                 FROM script_presets ORDER BY updated_at DESC, name ASC",
+            )?;
+            let rows = stmt.query_map([], map_script_preset_row)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn delete_script_preset(&mut self, preset_id: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM script_presets WHERE preset_id = ?1",
+            params![preset_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared Global Aliases CRUD (persists across ALL databases & restarts)
+    // -------------------------------------------------------------------------
+
+    pub fn create_alias(&mut self, name: &str, members_json: &str) -> Result<AliasRecord> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO aliases (name, members_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![name, members_json, now, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        Ok(AliasRecord {
+            alias_id: id,
+            name: name.to_string(),
+            members_json: members_json.to_string(),
+            created_at: now,
+        })
+    }
+
+    pub fn upsert_alias(&mut self, name: &str, members_json: &str) -> Result<AliasRecord> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO aliases (name, members_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET
+                 members_json = excluded.members_json,
+                 updated_at = excluded.updated_at",
+            params![name, members_json, now, now],
+        )?;
+        self.get_alias_by_name(name)?
+            .ok_or_else(|| StorageError::NotFound(format!("alias '{name}'")))
+    }
+
+    pub fn get_alias(&self, alias_id: i64) -> Result<Option<AliasRecord>> {
+        self.conn
+            .query_row(
+                "SELECT alias_id, name, members_json, created_at FROM aliases WHERE alias_id = ?1",
+                params![alias_id],
+                map_alias_row,
+            )
+            .optional()
+            .map_err(StorageError::Sqlite)
+    }
+
+    pub fn get_alias_by_name(&self, name: &str) -> Result<Option<AliasRecord>> {
+        self.conn
+            .query_row(
+                "SELECT alias_id, name, members_json, created_at FROM aliases WHERE name = ?1 COLLATE NOCASE",
+                params![name],
+                map_alias_row,
+            )
+            .optional()
+            .map_err(StorageError::Sqlite)
+    }
+
+    pub fn list_aliases(&self) -> Result<Vec<AliasRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT alias_id, name, members_json, created_at
+             FROM aliases
+             ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
+        )?;
+        let rows = stmt.query_map([], map_alias_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn update_alias(&mut self, alias_id: i64, name: &str, members_json: &str) -> Result<bool> {
+        let now = now_unix_secs();
+        let changed = self.conn.execute(
+            "UPDATE aliases SET name = ?2, members_json = ?3, updated_at = ?4 WHERE alias_id = ?1",
+            params![alias_id, name, members_json, now],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_alias(&mut self, alias_id: i64) -> Result<bool> {
+        let changed = self.conn.execute(
+            "DELETE FROM aliases WHERE alias_id = ?1",
+            params![alias_id],
+        )?;
+        Ok(changed > 0)
+    }
+}
+
+struct RawCompressedPopup {
+    popup_id: i64,
+    name: String,
+    source: String,
+    layout_json_zst: Vec<u8>,
+    layout_uncomp_len: i64,
+    theme_json: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+fn extract_compressed_popup_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawCompressedPopup> {
+    Ok(RawCompressedPopup {
+        popup_id: r.get(0)?,
+        name: r.get(1)?,
+        source: r.get(2)?,
+        layout_json_zst: r.get(3)?,
+        layout_uncomp_len: r.get(4)?,
+        theme_json: r.get(5)?,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+    })
+}
+
+fn decode_compressed_popup(raw: RawCompressedPopup, db_path: &Path) -> Result<PopupRecord> {
+    let layout_json = if raw.layout_uncomp_len <= 0 {
+        String::new()
+    } else {
+        let bytes = decompress_block(&raw.layout_json_zst, raw.layout_uncomp_len as usize)?;
+        String::from_utf8(bytes).map_err(|e| StorageError::Corrupt {
+            path: db_path.to_path_buf(),
+            detail: format!("invalid UTF-8 in compressed popup '{}': {e}", raw.name),
+        })?
+    };
+    Ok(PopupRecord {
+        popup_id: raw.popup_id,
+        name: raw.name,
+        source: raw.source,
+        layout_json,
+        theme_json: raw.theme_json,
+        created_at: raw.created_at,
+        updated_at: raw.updated_at,
+    })
+}
+
+fn map_custom_stat_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CustomStatRecord> {
+    Ok(CustomStatRecord {
+        stat_id: r.get(0)?,
+        name: r.get(1)?,
+        category: r.get(2)?,
+        spec_json: r.get(3)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
+}
+
+fn map_script_preset_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ScriptPresetRecord> {
+    Ok(ScriptPresetRecord {
+        preset_id: r.get(0)?,
+        name: r.get(1)?,
+        kind: r.get(2)?,
+        script_path: r.get(3)?,
+        params_json: r.get(4)?,
+        description: r.get(5)?,
+        folder: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+fn map_alias_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AliasRecord> {
+    Ok(AliasRecord {
+        alias_id: r.get(0)?,
+        name: r.get(1)?,
+        members_json: r.get(2)?,
+        created_at: r.get(3)?,
+    })
+}

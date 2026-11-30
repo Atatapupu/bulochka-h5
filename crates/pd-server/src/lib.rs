@@ -1,0 +1,5562 @@
+//! Local Axum 0.8 HTTP server for the PokerDesk / Hand2Note 5 analytics UI, API, and static SPA assets.
+
+pub mod dto;
+pub mod error;
+pub mod handlers_antifraud;
+pub mod handlers_auto_import;
+pub mod handlers_bulochka;
+pub mod handlers_db;
+pub mod handlers_hands;
+pub mod handlers_players;
+pub mod handlers_popups;
+pub mod handlers_research;
+pub mod handlers_stats;
+pub mod importer;
+pub mod state;
+pub mod updater;
+
+pub use error::{ApiError, ApiResult};
+pub use state::{
+    AppState, DesktopWindowHost, OpenHandWindowRequest, ServerConfig, DEFAULT_H2N_CONFIG_DIR,
+};
+
+use axum::http::Method;
+use axum::routing::{delete, get, patch, post};
+use axum::Router;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tower_http::cors::{Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
+
+async fn api_not_found() -> ApiError {
+    ApiError::not_found("API endpoint not found")
+}
+
+/// Resolves the static `ui/dist/` directory if present on disk.
+pub fn resolve_ui_dist_dir(config: &ServerConfig) -> Option<PathBuf> {
+    if let Some(ref explicit) = config.ui_dist_dir {
+        if explicit.is_dir() {
+            return Some(explicit.clone());
+        }
+    }
+    let candidates = [
+        PathBuf::from("ui/dist"),
+        PathBuf::from("../ui/dist"),
+        PathBuf::from("../../ui/dist"),
+    ];
+    for c in candidates {
+        if c.is_dir() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Builds the complete Axum 0.8 `Router` with all `/api/*` endpoints, CORS, and static SPA fallback.
+pub fn build_router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(Any)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::DELETE,
+            Method::PUT,
+            Method::PATCH,
+            Method::OPTIONS,
+        ])
+        .allow_headers(Any);
+
+    let api = Router::new()
+        // Health, Global Settings & Databases
+        .route("/health", get(handlers_db::health))
+        .route(
+            "/settings",
+            get(handlers_db::get_settings).post(handlers_db::update_settings),
+        )
+        .route(
+            "/databases",
+            get(handlers_db::list_databases).post(handlers_db::open_or_create_database),
+        )
+        .route("/databases/active", post(handlers_db::set_active_database))
+        .route("/databases/delete", post(handlers_db::delete_database))
+        .route(
+            "/databases/backfill-tournaments",
+            post(handlers_db::backfill_tournaments),
+        )
+        // Native OS Explorer Dialogs
+        .route("/dialogs/pick-folder", post(handlers_db::dialog_pick_folder))
+        .route("/dialogs/pick-files", post(handlers_db::dialog_pick_files))
+        .route("/dialogs/save-file", post(handlers_db::dialog_save_file))
+        // Portable Config Export / Import (`.pdpack.json`)
+        .route("/config/export", post(handlers_db::export_config_pack))
+        .route("/config/import", post(handlers_db::import_config_pack))
+        // Streaming Import (Sync + Async Background Jobs), Uploads, Rollback, Compaction, Quarantine
+        .route("/import", post(handlers_db::import_hands))
+        .route("/import/start", post(handlers_db::start_import_job))
+        .route("/import/jobs", get(handlers_db::list_import_jobs))
+        .route("/import/jobs/{job_id}", get(handlers_db::get_import_job))
+        .route(
+            "/import/jobs/{job_id}/cancel",
+            post(handlers_db::cancel_import_job),
+        )
+        // Background Auto-Import Watch Folders (room folders, H2N3 archive, custom GG/CoinPoker drop folders)
+        .route(
+            "/auto-import/status",
+            get(handlers_auto_import::get_auto_import_status),
+        )
+        .route(
+            "/auto-import/config",
+            post(handlers_auto_import::update_auto_import_config),
+        )
+        .route(
+            "/auto-import/folders",
+            post(handlers_auto_import::upsert_watch_folder),
+        )
+        .route(
+            "/auto-import/folders/{id}",
+            delete(handlers_auto_import::delete_watch_folder),
+        )
+        .route(
+            "/auto-import/scan-now",
+            post(handlers_auto_import::scan_auto_import_now),
+        )
+        .route(
+            "/auto-import/discover",
+            get(handlers_auto_import::discover_room_folders),
+        )
+        .route("/uploads", get(handlers_db::list_uploads))
+        .route("/uploads/{id}/rollback", post(handlers_db::rollback_upload))
+        .route("/compact", post(handlers_db::compact_database))
+        .route("/compact/start", post(handlers_db::start_compact_job))
+        .route("/compact/jobs", get(handlers_db::list_compact_jobs))
+        .route("/compact/jobs/{job_id}", get(handlers_db::get_compact_job))
+        .route(
+            "/compact/jobs/{job_id}/cancel",
+            post(handlers_db::cancel_compact_job),
+        )
+        .route("/quarantine", get(handlers_db::list_quarantine))
+        // Players, Aliases, Cohorts & Player Results Graph
+        .route("/players", get(handlers_players::list_players))
+        .route("/players/graph", post(handlers_players::player_graph))
+        .route(
+            "/aliases",
+            get(handlers_players::list_aliases).post(handlers_players::upsert_alias),
+        )
+        .route("/aliases/{id}", delete(handlers_players::delete_alias))
+        .route("/aliases/import-h2n", post(handlers_players::import_h2n_aliases))
+        .route(
+            "/cohorts",
+            get(handlers_players::list_cohorts).post(handlers_players::create_cohort),
+        )
+        .route("/cohorts/{id}", delete(handlers_players::delete_cohort))
+        // H2N3 Config Scanner & Importer (shared GlobalConfigStore)
+        .route(
+            "/h2n/scan",
+            get(handlers_popups::h2n_scan_get).post(handlers_popups::h2n_scan_post),
+        )
+        .route("/h2n/import", post(handlers_popups::h2n_import))
+        // Popups (shared across all `.pddb` DBs), Live Evaluation, Custom CRUD & Native XLSX Export
+        .route(
+            "/popups",
+            get(handlers_popups::list_popups).post(handlers_popups::create_custom_popup),
+        )
+        .route("/popups/starter", post(handlers_popups::create_starter_popup))
+        .route(
+            "/popups/{id}",
+            get(handlers_popups::get_popup)
+                .put(handlers_popups::update_custom_popup)
+                .delete(handlers_popups::delete_popup),
+        )
+        .route("/popups/{id}/stats", get(handlers_popups::list_popup_stats))
+        .route("/popups/{id}/evaluate", post(handlers_popups::evaluate_popup))
+        .route(
+            "/popups/{id}/export-xlsx",
+            get(handlers_popups::export_popup_xlsx_get)
+                .post(handlers_popups::export_popup_xlsx_post),
+        )
+        // Stats Catalog, Custom Stats (shared GlobalConfigStore), 1-Click Cell Inspector & Preview
+        .route("/stats/catalog", get(handlers_stats::stats_catalog))
+        .route(
+            "/stats/custom",
+            get(handlers_stats::list_custom_stats).post(handlers_stats::upsert_custom_stat),
+        )
+        .route(
+            "/stats/custom/{id}",
+            delete(handlers_stats::delete_custom_stat),
+        )
+        .route("/stats/inspect", post(handlers_stats::inspect_stat))
+        .route("/stats/preview", post(handlers_stats::preview_stat))
+        .route("/stats/by-player", post(handlers_stats::stats_by_player))
+        // Hand Viewer (H2N Plain + Visual Replayer + Optional Raw HH) & Batch Rail Previews
+        .route("/hands/summaries", post(handlers_hands::batch_hand_summaries))
+        .route("/hands/{uid}", get(handlers_hands::get_hand))
+        // Optional Bulochka.gg Integration (100% user-initiated, local SQLite cache & anti-double-charge)
+        .route("/bulochka/status", get(handlers_bulochka::get_status))
+        .route("/bulochka/connect", post(handlers_bulochka::connect_key))
+        .route(
+            "/bulochka/connect/start-browser",
+            post(handlers_bulochka::start_browser_connect),
+        )
+        .route(
+            "/bulochka/preferences",
+            post(handlers_bulochka::update_preferences),
+        )
+        .route("/bulochka/disconnect", post(handlers_bulochka::disconnect_key))
+        .route("/bulochka/badges", post(handlers_bulochka::get_hand_badges))
+        .route(
+            "/bulochka/hands/{uid}",
+            get(handlers_bulochka::get_hand_bulochka_state),
+        )
+        .route(
+            "/bulochka/hands/{uid}/evaluate",
+            post(handlers_bulochka::evaluate_single_hand),
+        )
+        .route(
+            "/bulochka/hands/{uid}/ask",
+            post(handlers_bulochka::ask_bulochka_for_hand),
+        )
+        .route("/bulochka/ask/{ask_id}", get(handlers_bulochka::get_ask_status))
+        .route(
+            "/bulochka/vychitka/preview",
+            post(handlers_bulochka::preview_vychitka),
+        )
+        .route(
+            "/bulochka/vychitka/start",
+            post(handlers_bulochka::start_vychitka_upload),
+        )
+        .route(
+            "/bulochka/vychitka/uploads",
+            get(handlers_bulochka::list_vychitka_uploads),
+        )
+        .route(
+            "/bulochka/vychitka/sync/{remote_id}",
+            post(handlers_bulochka::sync_vychitka_upload),
+        )
+        .route(
+            "/bulochka/vychitka/cabinet",
+            get(handlers_bulochka::get_vychitka_cabinet_state),
+        )
+        .route(
+            "/bulochka/vychitka/sync-cabinet",
+            post(handlers_bulochka::sync_vychitka_cabinet),
+        )
+        .route(
+            "/bulochka/vychitka/mistakes",
+            get(handlers_bulochka::list_vychitka_mistakes),
+        )
+        .route(
+            "/bulochka/vychitka/mark",
+            post(handlers_bulochka::mark_vychitka_mistake),
+        )
+        .route(
+            "/bulochka/study-sets/preview",
+            post(handlers_bulochka::preview_study_set),
+        )
+        .route(
+            "/bulochka/study-sets/start",
+            post(handlers_bulochka::start_study_set),
+        )
+        .route(
+            "/bulochka/study-sets",
+            get(handlers_bulochka::list_study_sets),
+        )
+        .route(
+            "/bulochka/study-sets/{set_id}",
+            get(handlers_bulochka::get_study_set_detail)
+                .delete(handlers_bulochka::delete_study_set),
+        )
+        .route(
+            "/bulochka/study-sets/{set_id}/cancel",
+            post(handlers_bulochka::cancel_study_set),
+        )
+        // Detached Floating Hand Details Windows (native OS windows in pd-desktop)
+        .route("/windows/hand", post(handlers_hands::open_hand_window))
+        .route(
+            "/windows/{window_id}/pin",
+            post(handlers_hands::pin_detached_window),
+        )
+        .route(
+            "/windows/{window_id}/resize",
+            post(handlers_hands::resize_detached_window),
+        )
+        // Research & Scripts Hub (+ shared cross-DB templates, nested folders, native Pots/Stas report)
+        .route("/research", get(handlers_research::list_research_runs))
+        .route("/research/import", post(handlers_research::import_research_run))
+        .route(
+            "/research/pots-report",
+            post(handlers_research::compute_pots_report),
+        )
+        .route(
+            "/research/pots-report/hands",
+            post(handlers_research::query_pots_report_hands),
+        )
+        .route(
+            "/research/folders",
+            get(handlers_research::list_research_folders)
+                .post(handlers_research::create_research_folder)
+                .put(handlers_research::rename_research_folder)
+                .delete(handlers_research::delete_research_folder),
+        )
+        .route(
+            "/research/presets",
+            get(handlers_research::list_research_presets)
+                .post(handlers_research::upsert_research_preset),
+        )
+        .route(
+            "/research/presets/{preset_id}",
+            delete(handlers_research::delete_research_preset),
+        )
+        .route(
+            "/research/presets/{preset_id}/folder",
+            patch(handlers_research::move_research_preset_folder),
+        )
+        .route(
+            "/research/presets/{preset_id}/run",
+            post(handlers_research::run_research_preset),
+        )
+        .route("/research/compare", post(handlers_research::compare_subjects))
+        .route(
+            "/research/{run_id}",
+            get(handlers_research::get_research_run).delete(handlers_research::delete_research_run),
+        )
+        .route(
+            "/research/{run_id}/folder",
+            patch(handlers_research::move_research_run_folder),
+        )
+        .route(
+            "/research/{run_id}/export",
+            get(handlers_research::export_research_run),
+        )
+        .route(
+            "/research/run-script",
+            post(handlers_research::run_research_script),
+        )
+        // AntiFraud (Real JSON Profiles Only) & Player Marks
+        .route(
+            "/antifraud/profiles",
+            get(handlers_antifraud::list_antifraud_profiles),
+        )
+        .route("/antifraud/run", post(handlers_antifraud::run_antifraud))
+        .route(
+            "/antifraud/portrait/{player_id}",
+            get(handlers_antifraud::get_player_portrait),
+        )
+        .route(
+            "/antifraud/similarity",
+            post(handlers_antifraud::compute_similarity),
+        )
+        .route(
+            "/marks",
+            get(handlers_antifraud::list_marks).post(handlers_antifraud::upsert_mark),
+        )
+        // Cryptographically Verified User-Initiated Updates (Ed25519 + SHA-256)
+        .route("/updates/status", get(updater::get_status))
+        .route("/updates/check", post(updater::check_updates))
+        .route("/updates/download", post(updater::download_update))
+        .route(
+            "/updates/launch-installer",
+            post(updater::launch_installer),
+        )
+        .route("/updates/open-folder", post(updater::open_updates_folder))
+        .route("/updates/preferences", post(updater::set_preferences))
+        .fallback(api_not_found);
+
+    let mut router = Router::new().nest("/api", api).with_state(state.clone());
+
+    if let Some(ui_dir) = resolve_ui_dist_dir(&state.config) {
+        let index_file = ui_dir.join("index.html");
+        let serve = ServeDir::new(ui_dir).fallback(ServeFile::new(index_file));
+        router = router.fallback_service(serve);
+    }
+
+    router.layer(cors)
+}
+
+/// Launches the PokerDesk Axum HTTP server (`pokerdesk serve`) using an explicit `config.sqlite` path.
+pub async fn start_server_with_config_path(
+    config: ServerConfig,
+    config_path: PathBuf,
+) -> anyhow::Result<()> {
+    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
+    let state = AppState::new_with_config_path(config, config_path)?;
+    handlers_auto_import::spawn_auto_import_worker(state.clone());
+    let app = build_router(state);
+
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!("PokerDesk server listening on http://{addr}");
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Launches the PokerDesk Axum HTTP server (`pokerdesk serve`).
+pub async fn start_server(config: ServerConfig) -> anyhow::Result<()> {
+    let cfg_path = config.resolve_config_path();
+    start_server_with_config_path(config, cfg_path).await
+}
+
+// ============================================================================
+// Live Axum HTTP Integration Tests against Real Temp `.pddb` + Isolated Config
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pd_h2n::{
+        ImportedCell, ImportedCellKind, ImportedPage, ImportedPopup, ResolvedCellStyle,
+        TextCellKind,
+    };
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pd_server_test_{tag}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct HttpResponse {
+        status: u16,
+        headers: String,
+        body: Vec<u8>,
+    }
+
+    impl HttpResponse {
+        fn json(&self) -> serde_json::Value {
+            serde_json::from_slice(&self.body).unwrap_or_else(|e| {
+                panic!(
+                    "expected JSON body (status={}): {e} | body={}",
+                    self.status,
+                    String::from_utf8_lossy(&self.body)
+                )
+            })
+        }
+    }
+
+    async fn http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        json_body: Option<&serde_json::Value>,
+    ) -> HttpResponse {
+        let mut stream = TcpStream::connect(addr).await.expect("connect live server");
+        let payload = json_body.map(|v| serde_json::to_vec(v).unwrap());
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+        if let Some(ref p) = payload {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", p.len()));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if let Some(ref p) = payload {
+            stream.write_all(p).await.unwrap();
+        }
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+
+        let split = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP response must contain header/body separator");
+        let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+        let status_line = headers.lines().next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let body = raw[split + 4..].to_vec();
+        HttpResponse {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    async fn spawn_test_server(
+        ui_dist: Option<PathBuf>,
+        config_path: PathBuf,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: ui_dist,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, config_path).unwrap();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    fn make_synthetic_popup(name: &str) -> ImportedPopup {
+        ImportedPopup {
+            source_format: "h2n3".to_string(),
+            id: "test_popup_9001".to_string(),
+            source_id: Some(9001),
+            name: name.to_string(),
+            layout_version: pd_h2n::CURRENT_POPUP_LAYOUT_VERSION,
+            pages: vec![ImportedPage {
+                id: "page_1".to_string(),
+                title: "Tab\0One".to_string(),
+                path: "Tab\0One".to_string(),
+                tab_id: 1,
+                rows: 2,
+                cols: 3,
+                cells: vec![
+                    ImportedCell {
+                        panel_idx: 0,
+                        row: 0,
+                        col: 0,
+                        row_span: 1,
+                        col_span: 1,
+                        label: Some("Cell\0Lbl".to_string()),
+                        content: ImportedCellKind::Text {
+                            text: "Header\0Text".to_string(),
+                            text_kind: TextCellKind::Plain,
+                        },
+                        style: ResolvedCellStyle::default(),
+                        color_ranges_dependency_id: None,
+                        assigned_popup_id: None,
+                        display_options: None,
+                    },
+                    ImportedCell {
+                        panel_idx: 0,
+                        row: 1,
+                        col: 0,
+                        row_span: 1,
+                        col_span: 1,
+                        label: Some("VPIP".to_string()),
+                        content: ImportedCellKind::BoundStat {
+                            stat_key: "VPIP".to_string(),
+                            display: None,
+                            display_metric: None,
+                            ev_street: None,
+                            omit_unit: false,
+                        },
+                        style: ResolvedCellStyle::default(),
+                        color_ranges_dependency_id: None,
+                        assigned_popup_id: None,
+                        display_options: None,
+                    },
+                    ImportedCell {
+                        panel_idx: 0,
+                        row: 1,
+                        col: 1,
+                        row_span: 1,
+                        col_span: 1,
+                        label: Some("5Bet".to_string()),
+                        content: ImportedCellKind::BoundStat {
+                            stat_key: "FIVEBET".to_string(),
+                            display: None,
+                            display_metric: None,
+                            ev_street: None,
+                            omit_unit: false,
+                        },
+                        style: ResolvedCellStyle::default(),
+                        color_ranges_dependency_id: None,
+                        assigned_popup_id: None,
+                        display_options: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    const SAMPLE_PS_HANDS: &str = "\
+PokerStars Hand #9000001001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/20 14:00:00 ET
+Table 'Alpha' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: VillainSB ($100.00 in chips)
+Seat 3: VillainBB ($100.00 in chips)
+VillainSB: posts small blind $0.50
+VillainBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Ah Kh]
+Hero: raises $1.50 to $2.50
+VillainSB: folds
+VillainBB: calls $1.50
+*** FLOP *** [7c 6d 2s]
+VillainBB: checks
+Hero: bets $2.50
+VillainBB: folds
+Uncalled bet ($2.50) returned to Hero
+Hero collected $5.25 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $5.50 | Rake $0.25
+Board [7c 6d 2s]
+Seat 1: Hero (button) collected ($5.25)
+Seat 2: VillainSB (small blind) folded before Flop
+Seat 3: VillainBB (big blind) folded on the Flop
+
+PokerStars Hand #9000001002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/20 14:02:00 ET
+Table 'Alpha' 6-max Seat #1 is the button
+Seat 1: Hero ($103.00 in chips)
+Seat 2: VillainSB ($99.50 in chips)
+Seat 3: VillainBB ($97.50 in chips)
+VillainSB: posts small blind $0.50
+VillainBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [As Ac]
+Hero: raises $1.50 to $2.50
+VillainSB: folds
+VillainBB: calls $1.50
+*** FLOP *** [Qs 8s 2d]
+VillainBB: checks
+Hero: checks
+*** TURN *** [Qs 8s 2d] [4c]
+VillainBB: checks
+Hero: bets $3.00
+VillainBB: calls $3.00
+*** RIVER *** [Qs 8s 2d 4c] [9h]
+VillainBB: checks
+Hero: checks
+*** SHOW DOWN ***
+VillainBB: shows [Qd Jc] (a pair of Queens)
+Hero: shows [As Ac] (a pair of Aces)
+Hero collected $11.00 from pot
+*** SUMMARY ***
+Total pot $11.50 | Rake $0.50
+Board [Qs 8s 2d 4c 9h]
+Seat 1: Hero (button) showed [As Ac] and won ($11.00) with a pair of Aces
+Seat 2: VillainSB (small blind) folded before Flop
+Seat 3: VillainBB (big blind) showed [Qd Jc] and lost with a pair of Queens
+
+PokerStars Hand #9000001003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/20 14:04:00 ET
+Table 'Alpha' 6-max Seat #1 is the button
+Seat 1: Hero ($108.50 in chips)
+Seat 2: VillainSB ($99.00 in chips)
+Seat 3: VillainBB ($92.00 in chips)
+VillainSB: posts small blind $0.50
+VillainBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [7c 2d]
+Hero: folds
+VillainSB: folds
+Uncalled bet ($0.50) returned to VillainBB
+VillainBB collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00
+Seat 1: Hero (button) folded before Flop (didn't bet)
+Seat 2: VillainSB (small blind) folded before Flop
+Seat 3: VillainBB (big blind) collected ($1.00)
+";
+
+    const SAMPLE_REAL_AF_PROFILE_JSON: &str = r#"{
+        "id": "test-real-v1",
+        "label": "Test Real JSON Screen",
+        "description": "Real test JSON AntiFraud profile (Reduce -> Prove -> Veto).",
+        "room": "pokerstars",
+        "minHands": 1,
+        "statKeys": ["VPIP", "PFR"],
+        "values": {
+            "vpip": { "statKey": "VPIP", "label": "VPIP" },
+            "pfr": { "statKey": "PFR", "label": "PFR" }
+        },
+        "layers": {
+            "reduce": [
+                { "id": "vpip-min", "valueKey": "vpip", "op": ">=", "value": 50.0 }
+            ],
+            "prove": [
+                {
+                    "id": "pfr-core",
+                    "all": [
+                        { "valueKey": "pfr", "op": ">=", "value": 50.0 }
+                    ]
+                }
+            ],
+            "veto": []
+        }
+    }"#;
+
+    #[tokio::test]
+    async fn live_axum_full_api_end_to_end_against_temp_pddb() {
+        let tmp = TempDir::new("e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("live_test.pddb");
+        let hh_file = tmp.0.join("sample_ps.txt");
+        let ui_dir = tmp.0.join("ui_dist");
+        let af_dir = tmp.0.join("af_profiles");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::create_dir_all(&af_dir).unwrap();
+        fs::write(ui_dir.join("index.html"), "<!doctype html><title>PokerDesk</title>").unwrap();
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+        fs::write(af_dir.join("test-real-v1.json"), SAMPLE_REAL_AF_PROFILE_JSON).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(Some(ui_dir), cfg_path).await;
+
+        // 1. Health, Settings & Static SPA fallback
+        let r = http_request(addr, "GET", "/api/health", None).await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["status"], "ok");
+
+        let spa = http_request(addr, "GET", "/popups", None).await;
+        assert_eq!(spa.status, 200);
+        assert!(String::from_utf8_lossy(&spa.body).contains("PokerDesk"));
+
+        let set_get = http_request(addr, "GET", "/api/settings", None).await;
+        assert_eq!(set_get.status, 200);
+        assert!(set_get.json()["h2n_config_dir"].is_string());
+
+        let set_upd = http_request(
+            addr,
+            "POST",
+            "/api/settings",
+            Some(&serde_json::json!({
+                "antifraud_profiles_dir": af_dir.display().to_string()
+            })),
+        )
+        .await;
+        assert_eq!(set_upd.status, 200);
+        assert_eq!(
+            set_upd.json()["antifraud_profiles_dir"].as_str().unwrap(),
+            af_dir.display().to_string()
+        );
+
+        // 2. Clean DB MUST start with ZERO fake popups (NO "Hand2Note 5 Core Popup"!)
+        let r = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["is_active"], true);
+        assert!(
+            !r.json()["path"].as_str().unwrap().starts_with(r"\\?\"),
+            "POST /api/databases must never leak Windows UNC prefix: {}",
+            r.json()["path"]
+        );
+
+        let pops_clean = http_request(addr, "GET", "/api/popups", None).await;
+        assert_eq!(pops_clean.status, 200);
+        assert_eq!(
+            pops_clean.json()["popups"].as_array().unwrap().len(),
+            0,
+            "clean database MUST start with ZERO fake popups"
+        );
+
+        let dbs = http_request(addr, "GET", "/api/databases", None).await;
+        assert_eq!(dbs.status, 200);
+        let dbs_j = dbs.json();
+        assert_eq!(dbs_j["databases"].as_array().unwrap().len(), 1);
+        assert!(
+            !dbs_j["active_path"].as_str().unwrap().starts_with(r"\\?\"),
+            "GET /api/databases active_path must never leak Windows UNC prefix"
+        );
+        assert!(
+            !dbs_j["databases"][0]["path"]
+                .as_str()
+                .unwrap()
+                .starts_with(r"\\?\"),
+            "GET /api/databases databases[0].path must never leak Windows UNC prefix"
+        );
+
+        let health_active = http_request(addr, "GET", "/api/health", None).await;
+        assert_eq!(health_active.status, 200);
+        assert!(
+            !health_active.json()["active_db_path"]
+                .as_str()
+                .unwrap()
+                .starts_with(r"\\?\"),
+            "GET /api/health active_db_path must never leak Windows UNC prefix"
+        );
+
+        // 3. Import real PokerStars hands via sync POST /api/import (All-in EV always ON)
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        let imp_j = imp.json();
+        assert_eq!(imp_j["hands_parsed"], 3);
+        assert_eq!(imp_j["hands_inserted"], 3);
+        assert_eq!(imp_j["hands_quarantined"], 0);
+        assert!(imp_j["db_size_bytes"].as_u64().unwrap() > 0);
+        let first_uid = imp_j["first_hand_uid"].as_u64().unwrap();
+
+        // Check bytes_per_hand reported on DatabaseInfoDto
+        let dbs_after = http_request(addr, "GET", "/api/databases", None).await;
+        assert_eq!(dbs_after.status, 200);
+        assert!(dbs_after.json()["databases"][0]["bytes_per_hand"].as_f64().unwrap() > 0.0);
+
+        // 4. Uploads & Quarantine
+        let ups = http_request(addr, "GET", "/api/uploads", None).await;
+        assert_eq!(ups.status, 200);
+        assert_eq!(ups.json()["uploads"].as_array().unwrap().len(), 1);
+
+        let quar = http_request(addr, "GET", "/api/quarantine", None).await;
+        assert_eq!(quar.status, 200);
+        assert_eq!(quar.json()["total_live_quarantined"], 0);
+
+        // 5. Fast Players list from meta.sqlite::player_summary with live VPIP/PFR/net_bb
+        let pl = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        assert_eq!(pl.status, 200);
+        let pl_j = pl.json();
+        assert_eq!(pl_j["players"].as_array().unwrap().len(), 1);
+        let hero_id = pl_j["players"][0]["player_id"].as_u64().unwrap();
+        assert_eq!(pl_j["players"][0]["hands"], 3);
+        assert!(pl_j["players"][0]["vpip_pct"].as_f64().unwrap() > 60.0);
+
+        // 6. Aliases & Dynamic Cohorts CRUD
+        let al = http_request(
+            addr,
+            "POST",
+            "/api/aliases",
+            Some(&serde_json::json!({
+                "name": "HeroAlias",
+                "members": [{ "player_id": hero_id }]
+            })),
+        )
+        .await;
+        assert_eq!(al.status, 200);
+        let _alias_id = al.json()["alias_id"].as_i64().unwrap();
+
+        let coh = http_request(
+            addr,
+            "POST",
+            "/api/cohorts",
+            Some(&serde_json::json!({
+                "name": "ActiveHero",
+                "mode": "dynamic",
+                "rule": {
+                    "min_hands": 2,
+                    "conditions": [{ "stat_id": "VPIP", "op": ">=", "value": 50.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(coh.status, 200);
+        assert!(coh.json()["member_count"].as_u64().unwrap() >= 1);
+
+        // 7. Custom Stats CRUD in GlobalConfigStore + Stat Builder Preview + 1-Click Inspector
+        let save_cs = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "MY_BTN_CBET",
+                "name": "My BTN CBet",
+                "kind": "plain",
+                "plain": {
+                    "id": "MY_BTN_CBET",
+                    "scope": "Flop",
+                    "positions": ["BTN"],
+                    "is_pfa": true,
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(save_cs.status, 200);
+        assert_eq!(save_cs.json()["stat_id"], "MY_BTN_CBET");
+
+        let list_cs = http_request(addr, "GET", "/api/stats/custom", None).await;
+        assert_eq!(list_cs.status, 200);
+        assert_eq!(list_cs.json()["stats"].as_array().unwrap().len(), 1);
+
+        let cat = http_request(addr, "GET", "/api/stats/catalog", None).await;
+        assert_eq!(cat.status, 200);
+        assert!(cat.json()["stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "MY_BTN_CBET"));
+
+        // Inspect our saved custom stat directly (no popup_id needed!)
+        let insp_custom = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "MY_BTN_CBET",
+                "subject": { "kind": "player", "player_id": hero_id },
+                "hand_set": "action"
+            })),
+        )
+        .await;
+        assert_eq!(insp_custom.status, 200);
+        assert_eq!(insp_custom.json()["stat"]["actions"], 1);
+        assert_eq!(insp_custom.json()["stat"]["opps"], 2);
+
+        let del_cs = http_request(addr, "DELETE", "/api/stats/custom/MY_BTN_CBET", None).await;
+        assert_eq!(del_cs.status, 200);
+        assert_eq!(del_cs.json()["deleted"], true);
+
+        // Canonical 1-Click Cell Inspector (histograms + 13x13 + 6 categories + Action/Miss hands)
+        let insp = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_id },
+                "hand_set": "action"
+            })),
+        )
+        .await;
+        assert_eq!(insp.status, 200);
+        let insp_j = insp.json();
+        assert_eq!(insp_j["stat"]["actions"], 1);
+        assert_eq!(insp_j["stat"]["opps"], 2);
+        assert_eq!(insp_j["histograms"].as_array().unwrap().len(), 5);
+        assert_eq!(insp_j["matrix"]["cells"].as_array().unwrap().len(), 169);
+        assert_eq!(insp_j["categories"]["categories"].as_array().unwrap().len(), 6);
+        assert_eq!(insp_j["hands"]["total_count"], 1);
+
+        // Stat Builder Live Preview
+        let prev = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_id },
+                "mode": "plain",
+                "plain": {
+                    "id": "MY_BTN_CBET_PREVIEW",
+                    "scope": "Flop",
+                    "positions": ["BTN"],
+                    "is_pfa": true,
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(prev.status, 200);
+        assert_eq!(prev.json()["action_total"], 1);
+        assert_eq!(prev.json()["miss_total"], 1);
+
+        // 8. Hand Viewer (H2N Plain + Visual Replayer + live opponent VPIP/PFR + Raw HH)
+        let hand = http_request(
+            addr,
+            "GET",
+            &format!("/api/hands/{first_uid}?target_player_id={hero_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(hand.status, 200);
+        let hand_j = hand.json();
+        assert_eq!(hand_j["hand_uid"], first_uid);
+        assert_eq!(hand_j["has_raw_text"], true);
+        assert_eq!(hand_j["seats"].as_array().unwrap().len(), 3);
+        assert_eq!(hand_j["seats"][0]["live_stats"]["hands"].as_u64().unwrap(), 3);
+        assert!(!hand_j["steps"].as_array().unwrap().is_empty());
+        assert!(hand_j["plain_view"]["plain_text"]
+            .as_str()
+            .unwrap()
+            .contains("PREFLOP"));
+        assert!(hand_j["raw_text"]
+            .as_str()
+            .unwrap()
+            .contains("PokerStars Hand #9000001001"));
+
+        // 9. AntiFraud: NEVER exposes fake "pd-core-screen", discovers real JSON profiles, runs them cleanly
+        let profs = http_request(addr, "GET", "/api/antifraud/profiles", None).await;
+        assert_eq!(profs.status, 200);
+        let prof_arr = profs.json()["profiles"].as_array().unwrap().clone();
+        assert!(
+            !prof_arr.iter().any(|p| p["id"] == "pd-core-screen"
+                || p["label"] == "Hand2Note 5 Core Screen"),
+            "fake pd-core-screen MUST NOT exist in /api/antifraud/profiles"
+        );
+        assert!(
+            prof_arr.iter().any(|p| p["id"] == "test-real-v1"
+                && p["room"] == "pokerstars"
+                && p["source_path"].as_str().unwrap().contains("test-real-v1.json")),
+            "real JSON AntiFraud profile must be auto-discovered"
+        );
+
+        // Requesting deleted fake pd-core-screen MUST return 404 (no silent fallback!)
+        let fake_af = http_request(
+            addr,
+            "POST",
+            "/api/antifraud/run",
+            Some(&serde_json::json!({
+                "profile_id": "pd-core-screen",
+                "min_hands": 1
+            })),
+        )
+        .await;
+        assert_eq!(fake_af.status, 404);
+
+        let af_run = http_request(
+            addr,
+            "POST",
+            "/api/antifraud/run",
+            Some(&serde_json::json!({
+                "profile_id": "test-real-v1",
+                "min_hands": 1
+            })),
+        )
+        .await;
+        assert_eq!(af_run.status, 200);
+        let af_j = af_run.json();
+        assert_eq!(af_j["evaluated_players"], 3);
+        let af_roster = af_j["roster"].as_array().unwrap();
+        let review_rows = af_roster
+            .iter()
+            .filter(|row| row["needs_review"] == true)
+            .count();
+        assert_eq!(
+            af_j["flagged_for_review"].as_u64().unwrap() as usize,
+            review_rows,
+            "flagged_for_review must exactly match rows with needs_review=true"
+        );
+        assert_eq!(
+            af_j["needs_review"].as_u64().unwrap() as usize,
+            review_rows
+        );
+        for row in af_roster {
+            assert_eq!(
+                row["needs_review"].as_bool().unwrap(),
+                row["verdict"].as_str().unwrap() == "review"
+            );
+            let why = row["why"].as_str().unwrap();
+            assert!(
+                !why.contains("pass-reduce")
+                    && !why.contains("pass-prove")
+                    && !why.contains("pass-veto"),
+                "raw internal why token leaked: {why}"
+            );
+            for rs in row["reasons"].as_array().unwrap() {
+                let lbl = rs["label"].as_str().unwrap();
+                let thr = rs["threshold"].as_str().unwrap();
+                assert!(
+                    !lbl.contains("pass-") && !thr.contains("pass-reduce"),
+                    "raw internal reason leaked: label={lbl} threshold={thr}"
+                );
+                assert_ne!(thr, "info", "info axis should not masquerade as rule threshold");
+            }
+        }
+
+        let port = http_request(
+            addr,
+            "GET",
+            &format!("/api/antifraud/portrait/{hero_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(port.status, 200);
+        let total_cubes: usize = port.json()["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["cubes"].as_array().unwrap().len())
+            .sum();
+        assert_eq!(total_cubes, 102);
+
+        let sim = http_request(
+            addr,
+            "POST",
+            "/api/antifraud/similarity",
+            Some(&serde_json::json!({ "min_hands": 1 })),
+        )
+        .await;
+        assert_eq!(sim.status, 200);
+        assert_eq!(sim.json()["players_compared"], 3);
+
+        let mk = http_request(
+            addr,
+            "POST",
+            "/api/marks",
+            Some(&serde_json::json!({
+                "room": "pokerstars",
+                "player_name": "Hero",
+                "mark": "review",
+                "note": "Check flop bet size"
+            })),
+        )
+        .await;
+        assert_eq!(mk.status, 200);
+        assert_eq!(mk.json()["mark"], "review");
+
+        let mks = http_request(addr, "GET", "/api/marks", None).await;
+        assert_eq!(mks.status, 200);
+        assert_eq!(mks.json()["marks"].as_array().unwrap().len(), 1);
+
+        // 10. Research runs list + Rollback + Compact
+        let res_list = http_request(addr, "GET", "/api/research", None).await;
+        assert_eq!(res_list.status, 200);
+
+        let rb = http_request(addr, "POST", "/api/uploads/1/rollback", None).await;
+        assert_eq!(rb.status, 200);
+        assert_eq!(rb.json()["rolled_back"], true);
+
+        let comp = http_request(addr, "POST", "/api/compact", None).await;
+        assert_eq!(comp.status, 200);
+        assert_eq!(comp.json()["hands_purged"], 3);
+
+        // Verify CORS header is present
+        assert!(
+            r.headers.to_ascii_lowercase().contains("access-control-allow-origin"),
+            "CORS header must be present: {}",
+            r.headers
+        );
+
+        // Verify clean JSON error envelope on unknown /api/* route
+        let missing = http_request(addr, "GET", "/api/does-not-exist", None).await;
+        assert_eq!(missing.status, 404);
+        assert_eq!(missing.json()["error"]["code"], "NOT_FOUND");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_axum_streaming_async_import_no_raw_and_shared_global_config() {
+        let tmp = TempDir::new("stream_shared");
+        let cfg_path = tmp.0.join("shared_config.sqlite");
+        let db_a = tmp.0.join("db_a.pddb");
+        let db_b = tmp.0.join("db_b_legacy.pddb");
+        let hh_file = tmp.0.join("sample_ps.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        // Seed db_b as a legacy DB containing 1 fake builtin popup (must be skipped!) and 1 real popup with NUL bytes
+        {
+            let mut db = pd_storage::Database::open_or_create(&db_b).unwrap();
+            let fake_builtin = make_synthetic_popup("Hand2Note 5 Core Popup");
+            db.upsert_popup(
+                "Hand2Note 5 Core Popup",
+                "builtin",
+                &serde_json::to_string(&fake_builtin).unwrap(),
+                "{}",
+            )
+            .unwrap();
+            let real_nul = make_synthetic_popup("Nul\0Popup");
+            db.upsert_popup(
+                "Nul\0Popup",
+                "h2n3",
+                &serde_json::to_string(&real_nul).unwrap(),
+                "{}",
+            )
+            .unwrap();
+        }
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        // 1. Open db_a & start async streaming import with store_raw_text = false!
+        let open_a = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_a.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_a.status, 200);
+
+        let start = http_request(
+            addr,
+            "POST",
+            "/api/import/start",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": false,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(start.status, 200);
+        let job_id = start.json()["job_id"].as_str().unwrap().to_string();
+
+        // Poll GET /api/import/jobs/{job_id} until done
+        let mut final_job = serde_json::Value::Null;
+        for _ in 0..100 {
+            let poll = http_request(addr, "GET", &format!("/api/import/jobs/{job_id}"), None).await;
+            assert_eq!(poll.status, 200);
+            let j = poll.json();
+            if j["status"] != "running" {
+                final_job = j;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(final_job["status"], "done", "job status={final_job}");
+        assert_eq!(final_job["hands_parsed"], 3);
+        assert_eq!(final_job["hands_inserted"], 3);
+        assert_eq!(final_job["hands_quarantined"], 0);
+        assert_eq!(final_job["files_done"], 1);
+        assert_eq!(final_job["files_total"], 1);
+        assert_eq!(final_job["store_raw_text"], false);
+        assert!(final_job["db_size_bytes"].as_u64().unwrap() > 0);
+        assert!(final_job["upload_id"].as_u64().is_some());
+
+        let jobs_list = http_request(addr, "GET", "/api/import/jobs", None).await;
+        assert_eq!(jobs_list.status, 200);
+        assert_eq!(jobs_list.json()["jobs"].as_array().unwrap().len(), 1);
+
+        // Cancel endpoint works cleanly (idempotent on finished job, 404 on unknown)
+        let cancel_ok =
+            http_request(addr, "POST", &format!("/api/import/jobs/{job_id}/cancel"), None).await;
+        assert_eq!(cancel_ok.status, 200);
+        let cancel_missing =
+            http_request(addr, "POST", "/api/import/jobs/nonexistent/cancel", None).await;
+        assert_eq!(cancel_missing.status, 404);
+
+        // 2. Hand Viewer on store_raw_text=false MUST still produce full plain_view + steps + seats, raw_text: null!
+        let drill_no_raw = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "VPIP",
+                "subject": { "kind": "all" },
+                "hand_set": "action"
+            })),
+        )
+        .await;
+        assert_eq!(drill_no_raw.status, 200);
+        let first_uid = drill_no_raw.json()["hands"]["items"][0]["hand_uid"]
+            .as_u64()
+            .unwrap();
+        let hand = http_request(addr, "GET", &format!("/api/hands/{first_uid}"), None).await;
+        assert_eq!(hand.status, 200);
+        let hj = hand.json();
+        assert_eq!(hj["has_raw_text"], false);
+        assert!(hj["raw_text"].is_null(), "raw_text must be null when not stored");
+        assert_eq!(hj["seats"].as_array().unwrap().len(), 3);
+        assert!(!hj["steps"].as_array().unwrap().is_empty());
+        assert!(hj["plain_view"]["plain_text"]
+            .as_str()
+            .unwrap()
+            .contains("PREFLOP"));
+
+        // 3. Open legacy db_b -> migrates ONLY real non-builtin popup into shared GlobalConfigStore!
+        let open_b = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_b.display().to_string(),
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_b.status, 200);
+
+        // Switch back to db_a -> shared popup MUST still be visible across DBs!
+        let act_a = http_request(
+            addr,
+            "POST",
+            "/api/databases/active",
+            Some(&serde_json::json!({ "path": db_a.display().to_string() })),
+        )
+        .await;
+        assert_eq!(act_a.status, 200);
+
+        let pops = http_request(addr, "GET", "/api/popups", None).await;
+        assert_eq!(pops.status, 200);
+        let pop_list = pops.json()["popups"].as_array().unwrap().clone();
+        assert_eq!(
+            pop_list.len(),
+            1,
+            "only real non-builtin legacy popup should migrate; fake builtin must be skipped: {pop_list:?}"
+        );
+        let migrated_id = pop_list[0]["popup_id"].as_i64().unwrap();
+        assert_eq!(pop_list[0]["name"], "NulPopup");
+
+        // Verify NUL sanitization on GET /api/popups/{id}
+        let det = http_request(addr, "GET", &format!("/api/popups/{migrated_id}"), None).await;
+        assert_eq!(det.status, 200);
+        let det_raw = String::from_utf8_lossy(&det.body);
+        assert!(!det_raw.contains("\\u0000"), "NUL leaked in popup detail: {det_raw}");
+        let det_j = det.json();
+        assert_eq!(det_j["name"], "NulPopup");
+        assert_eq!(det_j["pages"][0]["title"], "TabOne");
+        assert_eq!(det_j["pages"][0]["cells"][0]["text"], "HeaderText");
+
+        // Evaluate shared popup against db_a (honest "--" on 5Bet with 0 opps!)
+        let pl = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        let hero_id = pl.json()["players"][0]["player_id"].as_u64().unwrap();
+        let eval = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{migrated_id}/evaluate"),
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_id }
+            })),
+        )
+        .await;
+        assert_eq!(eval.status, 200);
+        let eval_j = eval.json();
+        assert_eq!(eval_j["total_hands"], 3);
+        assert_eq!(eval_j["cells"]["page_1:1:0"]["actions"], 2);
+        assert_eq!(eval_j["cells"]["page_1:1:0"]["opps"], 3);
+        assert_eq!(eval_j["cells"]["page_1:1:1"]["no_data"], true);
+        assert_eq!(eval_j["cells"]["page_1:1:1"]["display"], "--");
+        assert!(eval_j["cells"]["page_1:1:1"]["value"].is_null());
+
+        // Real OOXML .xlsx export from shared popup
+        let xlsx = http_request(
+            addr,
+            "GET",
+            &format!("/api/popups/{migrated_id}/export-xlsx?subject_kind=player&subject_id={hero_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(xlsx.status, 200);
+        assert_eq!(&xlsx.body[..4], b"PK\x03\x04", "must download real OOXML .xlsx ZIP");
+
+        // Delete popup from GlobalConfigStore
+        let del = http_request(addr, "DELETE", &format!("/api/popups/{migrated_id}"), None).await;
+        assert_eq!(del.status, 200);
+        assert_eq!(del.json()["deleted"], true);
+
+        let pops_after = http_request(addr, "GET", "/api/popups", None).await;
+        assert_eq!(pops_after.json()["popups"].as_array().unwrap().len(), 0);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_axum_research_python_script_and_h2n3_popup_eval_and_1click_inspect() {
+        let tmp = TempDir::new("script_h2n");
+        let cfg_path = tmp.0.join("h2n_config.sqlite");
+        let db_path = tmp.0.join("script_test.pddb");
+        let hh_file = tmp.0.join("sample_ps.txt");
+        let py_file = tmp.0.join("test_research.py");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        // Python script reading POKERDESK_DB, saving a research_run row to meta.sqlite, printing JSON
+        fs::write(
+            &py_file,
+            r#"import os, sqlite3, json, time, sys
+db_dir = os.environ["POKERDESK_DB"]
+conn = sqlite3.connect(os.path.join(db_dir, "meta.sqlite"))
+payload = {"rows": [{"label": "Flop CBet", "mean": 50.0, "n": 2, "min": 0.0, "max": 100.0, "sigma": 50.0}]}
+conn.execute(
+    "INSERT INTO research_runs (title, kind, script_path, script_hash, params_json, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ("Py Script Audit", "table", __file__, "hash123", json.dumps({"args": sys.argv[1:]}), json.dumps(payload), int(time.time()))
+)
+conn.commit()
+conn.close()
+print("PY_RESEARCH_OK", " ".join(sys.argv[1:]))
+"#,
+        )
+        .unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        let r = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(r.status, 200);
+
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+
+        // Execute Python script via POST /api/research/run-script
+        let run = http_request(
+            addr,
+            "POST",
+            "/api/research/run-script",
+            Some(&serde_json::json!({
+                "script_path": py_file.display().to_string(),
+                "args": ["--tag", "live"]
+            })),
+        )
+        .await;
+        assert_eq!(run.status, 200);
+        let run_j = run.json();
+        assert_eq!(run_j["success"], true);
+        assert!(run_j["stdout"].as_str().unwrap().contains("PY_RESEARCH_OK --tag live"));
+        assert_eq!(run_j["new_runs"].as_array().unwrap().len(), 1);
+        let run_id = run_j["new_runs"][0]["run_id"].as_i64().unwrap();
+
+        let detail = http_request(addr, "GET", &format!("/api/research/{run_id}"), None).await;
+        assert_eq!(detail.status, 200);
+        assert_eq!(detail.json()["title"], "Py Script Audit");
+        assert_eq!(detail.json()["payload"]["rows"][0]["n"], 2);
+
+        // Expression Stat Builder preview
+        let expr_prev = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "mode": "expression",
+                "expression": { "id": "VPIP_MINUS_PFR", "formula": "Value(VPIP) - Value(PFR)" }
+            })),
+        )
+        .await;
+        assert_eq!(expr_prev.status, 200);
+        assert_eq!(expr_prev.json()["stat"]["no_data"], false);
+
+        // Live H2N3 Config scan + import into GlobalConfigStore + evaluate + 1-Click Cell Inspector on H2N3 cells!
+        let h2n_dir = PathBuf::from(DEFAULT_H2N_CONFIG_DIR);
+        if h2n_dir.is_dir() {
+            let scan = http_request(addr, "GET", "/api/h2n/scan", None).await;
+            assert_eq!(scan.status, 200);
+            let scan_j = scan.json();
+            assert!(scan_j["stats"]["popup_profiles"].as_u64().unwrap() >= 50);
+
+            let imp_h2n = http_request(
+                addr,
+                "POST",
+                "/api/h2n/import",
+                Some(&serde_json::json!({ "names": ["CL_2_CHECK"] })),
+            )
+            .await;
+            assert_eq!(imp_h2n.status, 200);
+            let h2n_pid = imp_h2n.json()["imported"][0]["popup_id"].as_i64().unwrap();
+
+            let h2n_detail = http_request(addr, "GET", &format!("/api/popups/{h2n_pid}"), None).await;
+            assert_eq!(h2n_detail.status, 200);
+            assert!(
+                !String::from_utf8_lossy(&h2n_detail.body).contains("\\u0000"),
+                "GET /api/popups/{{id}} must strip stray NUL bytes"
+            );
+
+            let ev_h2n = http_request(
+                addr,
+                "POST",
+                &format!("/api/popups/{h2n_pid}/evaluate"),
+                Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+            )
+            .await;
+            assert_eq!(ev_h2n.status, 200);
+            assert!(
+                !String::from_utf8_lossy(&ev_h2n.body).contains("\\u0000"),
+                "POST /api/popups/{{id}}/evaluate must strip stray NUL bytes"
+            );
+            assert!(ev_h2n.json()["total_hands"].as_u64().unwrap() > 0);
+
+            // Pick a real H2N3 stat cell (`h2n_f_<id>` or `h2n_e_<id>`) from CL_2_CHECK and run 1-Click Inspect!
+            let det_j = h2n_detail.json();
+            let first_h2n_stat = det_j["pages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|p| p["cells"].as_array().unwrap().iter())
+                .find_map(|c| {
+                    if c["kind"] == "stat" && c["inspectable"] == true {
+                        c["stat_id"].as_str().map(String::from)
+                    } else {
+                        None
+                    }
+                })
+                .expect("CL_2_CHECK must have at least one inspectable H2N3 stat cell");
+
+            let insp_h2n = http_request(
+                addr,
+                "POST",
+                "/api/stats/inspect",
+                Some(&serde_json::json!({
+                    "popup_id": h2n_pid,
+                    "stat_id": first_h2n_stat,
+                    "subject": { "kind": "all" },
+                    "hand_set": "opp"
+                })),
+            )
+            .await;
+            assert_eq!(
+                insp_h2n.status,
+                200,
+                "1-click inspect failed on H2N3 cell {first_h2n_stat}: {}",
+                String::from_utf8_lossy(&insp_h2n.body)
+            );
+            let insp_j = insp_h2n.json();
+            assert_eq!(insp_j["histograms"].as_array().unwrap().len(), 5);
+            assert_eq!(insp_j["matrix"]["cells"].as_array().unwrap().len(), 169);
+            assert_eq!(insp_j["categories"]["categories"].as_array().unwrap().len(), 6);
+
+            // Also verify `h2n:<num>` shorthand resolves natively on the same H2N3 popup!
+            if let Some(num) = first_h2n_stat
+                .strip_prefix("h2n_f_")
+                .or_else(|| first_h2n_stat.strip_prefix("h2n_e_"))
+            {
+                let insp_short = http_request(
+                    addr,
+                    "POST",
+                    "/api/stats/inspect",
+                    Some(&serde_json::json!({
+                        "popup_id": h2n_pid,
+                        "stat_id": format!("h2n:{num}"),
+                        "subject": { "kind": "all" },
+                        "hand_set": "opp"
+                    })),
+                )
+                .await;
+                assert_eq!(insp_short.status, 200);
+            }
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_axum_global_research_presets_embedded_run_and_portable_pack() {
+        let tmp = TempDir::new("research_presets");
+        let cfg_path = tmp.0.join("shared_config.sqlite");
+        let db_a = tmp.0.join("db_a.pddb");
+        let db_b = tmp.0.join("db_b.pddb");
+        let hh_file = tmp.0.join("sample_ps.txt");
+        let py_file = tmp.0.join("portable_research.py");
+        let pack_file = tmp.0.join("shared.pdpack.json");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        fs::write(
+            &py_file,
+            r#"import os, sqlite3, json, time, sys
+db_dir = os.environ["POKERDESK_DB"]
+conn = sqlite3.connect(os.path.join(db_dir, "meta.sqlite"))
+payload = {"rows": [{"label": "Portable Template", "mean": 42.0, "n": 3}]}
+conn.execute(
+    "INSERT INTO research_runs (title, kind, script_path, script_hash, params_json, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    ("Portable Preset Output", "table", __file__, "h_portable", json.dumps({"args": sys.argv[1:]}), json.dumps(payload), int(time.time()))
+)
+conn.commit()
+conn.close()
+print("PORTABLE_PRESET_OK", " ".join(sys.argv[1:]))
+"#,
+        )
+        .unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        // 1. Create DB A + import sample hands
+        let r_a = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_a.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(r_a.status, 200);
+        let imp_a = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+        )
+        .await;
+        assert_eq!(imp_a.status, 200);
+
+        // 2. Save Python script preset (auto-embeds source) + Compare Matrix preset
+        let save_py = http_request(
+            addr,
+            "POST",
+            "/api/research/presets",
+            Some(&serde_json::json!({
+                "name": "3BP Turn Template",
+                "kind": "script",
+                "script_path": py_file.display().to_string(),
+                "params": { "args": ["--mode", "mtt"] },
+                "description": "Reusable across every DB",
+                "embed_script_code": true
+            })),
+        )
+        .await;
+        assert_eq!(save_py.status, 200);
+        let py_preset_j = save_py.json();
+        let py_preset_id = py_preset_j["preset_id"].as_i64().unwrap();
+        assert_eq!(py_preset_j["has_embedded_code"], true);
+        assert_eq!(py_preset_j["script_exists"], true);
+        // Raw source code must be stripped from DTO payload
+        assert!(py_preset_j["params"].get("script_code").is_none());
+
+        let save_cmp = http_request(
+            addr,
+            "POST",
+            "/api/research/presets",
+            Some(&serde_json::json!({
+                "name": "MTT Core Matrix",
+                "kind": "compare_matrix",
+                "params": {
+                    "transposed": true,
+                    "stats": [
+                        { "stat_id": "VPIP", "label": "VPIP" },
+                        { "stat_id": "PFR", "label": "PFR" }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(save_cmp.status, 200);
+        let cmp_preset_id = save_cmp.json()["preset_id"].as_i64().unwrap();
+
+        // 3. Switch to brand-new DB B & delete original .py file on disk!
+        let r_b = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_b.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(r_b.status, 200);
+        fs::remove_file(&py_file).unwrap();
+
+        // Both global presets MUST still appear in DB B
+        let list_all = http_request(addr, "GET", "/api/research/presets", None).await;
+        assert_eq!(list_all.status, 200);
+        assert_eq!(list_all.json()["presets"].as_array().unwrap().len(), 2);
+
+        // Execute the Python preset on DB B even though original .py was deleted (uses materialized embedded code!)
+        let run_p = http_request(
+            addr,
+            "POST",
+            &format!("/api/research/presets/{py_preset_id}/run"),
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(run_p.status, 200, "run failed: {}", String::from_utf8_lossy(&run_p.body));
+        let run_pj = run_p.json();
+        assert_eq!(run_pj["success"], true);
+        assert!(run_pj["stdout"].as_str().unwrap().contains("PORTABLE_PRESET_OK --mode mtt"));
+        assert_eq!(run_pj["new_runs"].as_array().unwrap().len(), 1);
+        assert_eq!(run_pj["new_runs"][0]["title"], "Portable Preset Output");
+
+        // Verify DB B now has 1 saved report, while DB A still has 0
+        let runs_b = http_request(addr, "GET", "/api/research", None).await;
+        assert_eq!(runs_b.json()["runs"].as_array().unwrap().len(), 1);
+
+        // 4. Export portable .pdpack.json including research presets -> delete both -> import back!
+        let exp = http_request(
+            addr,
+            "POST",
+            "/api/config/export",
+            Some(&serde_json::json!({
+                "include_all_popups": false,
+                "include_custom_stats": false,
+                "include_sizing_buckets": false,
+                "include_research_presets": true,
+                "output_path": pack_file.display().to_string()
+            })),
+        )
+        .await;
+        assert_eq!(exp.status, 200);
+        assert_eq!(exp.json()["research_presets_count"], 2);
+
+        let d1 = http_request(addr, "DELETE", &format!("/api/research/presets/{py_preset_id}"), None).await;
+        let d2 = http_request(addr, "DELETE", &format!("/api/research/presets/{cmp_preset_id}"), None).await;
+        assert_eq!(d1.json()["deleted"], true);
+        assert_eq!(d2.json()["deleted"], true);
+
+        let list_empty = http_request(addr, "GET", "/api/research/presets", None).await;
+        assert_eq!(list_empty.json()["presets"].as_array().unwrap().len(), 0);
+
+        let imp_pack = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": false,
+                "import_custom_stats": false,
+                "import_sizing_buckets": false,
+                "import_research_presets": true
+            })),
+        )
+        .await;
+        assert_eq!(imp_pack.status, 200);
+        assert_eq!(imp_pack.json()["research_presets_imported"], 2);
+
+        let list_restored = http_request(addr, "GET", "/api/research/presets", None).await;
+        let restored_arr = list_restored.json()["presets"].as_array().unwrap().clone();
+        assert_eq!(restored_arr.len(), 2);
+        assert!(restored_arr.iter().any(|p| p["name"] == "3BP Turn Template" && p["has_embedded_code"] == true));
+        assert!(restored_arr.iter().any(|p| p["name"] == "MTT Core Matrix" && p["kind"] == "compare_matrix"));
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn recent_databases_persist_across_restart_and_delete_removes_db() {
+        let tmp = TempDir::new("recent_dbs_restart");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db1 = tmp.0.join("alpha.pddb");
+        let db2 = tmp.0.join("beta.pddb");
+        let db3 = tmp.0.join("gamma.pddb");
+        let not_a_db = tmp.0.join("not_a_db");
+        fs::create_dir_all(&not_a_db).unwrap();
+        fs::write(not_a_db.join("keep.txt"), b"important").unwrap();
+
+        // Session 1: create & switch across 3 databases, ending on `gamma.pddb`
+        {
+            let state = AppState::new_with_config_path(
+                ServerConfig {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    initial_db: Some(db1.clone()),
+                    ui_dist_dir: None,
+                    default_h2n_config: tmp.0.join("no_h2n"),
+                    dll_path: None,
+                },
+                cfg_path.clone(),
+            )
+            .unwrap();
+            let _ = state.open_or_create_db(&db2, true, true).unwrap();
+            let _ = state.open_or_create_db(&db3, true, true).unwrap();
+        }
+
+        // Session 2 (simulated restart): open ONLY `gamma.pddb` as initial_db
+        let state2 = AppState::new_with_config_path(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: Some(db3.clone()),
+                ui_dist_dir: None,
+                default_h2n_config: tmp.0.join("no_h2n"),
+                dll_path: None,
+            },
+            cfg_path.clone(),
+        )
+        .unwrap();
+        let app = build_router(state2);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let list = http_request(addr, "GET", "/api/databases", None).await;
+        assert_eq!(list.status, 200);
+        let dbs = list.json()["databases"].as_array().unwrap().clone();
+        assert_eq!(dbs.len(), 3, "all 3 databases must survive app restart: {dbs:?}");
+        assert_eq!(dbs[0]["name"], "gamma.pddb");
+        assert_eq!(dbs[0]["is_active"], true);
+        let names: Vec<String> = dbs
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_string())
+            .collect();
+        assert!(names.contains(&"alpha.pddb".to_string()));
+        assert!(names.contains(&"beta.pddb".to_string()));
+
+        // Activating an inactive persisted DB works seamlessly (now `alpha.pddb` is active, `gamma.pddb` is open-inactive)
+        let act = http_request(
+            addr,
+            "POST",
+            "/api/databases/active",
+            Some(&serde_json::json!({ "path": db1.display().to_string() })),
+        )
+        .await;
+        assert_eq!(act.status, 200);
+        assert_eq!(act.json()["name"], "alpha.pddb");
+        assert_eq!(act.json()["is_active"], true);
+
+        // Deleting an inactive persisted DB (`beta.pddb`, never opened in Session 2) removes list entry AND folder on disk
+        let del = http_request(
+            addr,
+            "POST",
+            "/api/databases/delete",
+            Some(&serde_json::json!({ "path": db2.display().to_string() })),
+        )
+        .await;
+        assert_eq!(del.status, 200, "delete inactive beta.pddb failed: {}", String::from_utf8_lossy(&del.body));
+        assert!(del.json()["freed_bytes"].as_u64().unwrap() > 0);
+        assert!(!db2.exists(), "deleted DB directory must be removed from disk");
+
+        // Deleting a previously-opened inactive DB (`gamma.pddb`) must cleanly drop Windows handles and delete disk folder
+        let del_open = http_request(
+            addr,
+            "POST",
+            "/api/databases/delete",
+            Some(&serde_json::json!({ "path": db3.display().to_string() })),
+        )
+        .await;
+        assert_eq!(del_open.status, 200, "delete previously-open gamma.pddb failed: {}", String::from_utf8_lossy(&del_open.body));
+        assert!(!db3.exists(), "previously-open inactive DB directory must be removed from disk");
+
+        let list2 = http_request(addr, "GET", "/api/databases", None).await;
+        assert_eq!(list2.json()["databases"].as_array().unwrap().len(), 1);
+        assert_eq!(list2.json()["databases"][0]["name"], "alpha.pddb");
+
+        // Active DB cannot be deleted directly
+        let del_active = http_request(
+            addr,
+            "POST",
+            "/api/databases/delete",
+            Some(&serde_json::json!({ "path": db1.display().to_string() })),
+        )
+        .await;
+        assert_eq!(del_active.status, 400);
+        assert!(db1.join("manifest.json").is_file());
+
+        // Safety guard: arbitrary non-.pddb directories MUST be rejected and untouched
+        let del_other = http_request(
+            addr,
+            "POST",
+            "/api/databases/delete",
+            Some(&serde_json::json!({ "path": not_a_db.display().to_string() })),
+        )
+        .await;
+        assert_eq!(del_other.status, 400);
+        assert!(not_a_db.join("keep.txt").is_file(), "non-.pddb directory must NEVER be deleted");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn large_multi_segment_db_delete_returns_immediately_and_purges_in_background() {
+        let tmp = TempDir::new("large_async_delete");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let active_db = tmp.0.join("active.pddb");
+        let large_db = tmp.0.join("large_20_segs.pddb");
+
+        let state = AppState::new_with_config_path(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: Some(active_db.clone()),
+                ui_dist_dir: None,
+                default_h2n_config: tmp.0.join("no_h2n"),
+                dll_path: None,
+            },
+            cfg_path,
+        )
+        .unwrap();
+
+        {
+            let _ = pd_storage::Database::open_or_create(&large_db).unwrap();
+        }
+        let segs_root = large_db.join("segments");
+        for i in 1..=20u32 {
+            let sd = segs_root.join(format!("seg_{i:06}"));
+            fs::create_dir_all(&sd).unwrap();
+            fs::write(sd.join("hands.bin"), b"dummy").unwrap();
+            fs::write(sd.join("events.zst"), b"dummy").unwrap();
+        }
+
+        let freed = state.delete_database(&large_db).unwrap();
+        assert_eq!(freed, 0, "uncached >16-seg DB skips slow pre-scan and returns immediately");
+        assert!(!large_db.exists(), "target DB folder must disappear immediately via atomic rename");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let leftover = fs::read_dir(&tmp.0)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains(".deleting."));
+            if !leftover {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "background purge did not finish removing .deleting directory"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
+    #[tokio::test]
+    async fn h2n3_prior_street_ip_oop_last_action_and_replayer_deal_steps_and_net_profit() {
+        use pd_h2n::{
+            compile_h2n_filter, ActionInFilter, ActionParam, ActionRow, FilterEntity,
+            H2nActionType, H2nStreet, MultiEntityHeader, RangeF64, StreetDetails, StreetFilter,
+        };
+        use pd_stats::{QueryFilter, StatEngine, StatRegistry, Subject};
+
+        let tmp = TempDir::new("h2n_p2_p4_replayer");
+        let db_dir = tmp.0.join("reg.pddb");
+        let cfg_path = tmp.0.join("config.sqlite");
+
+        // 7 realistic PokerStars 6-max hands testing every edge case reported by Tyler:
+        // H1 (91001): Hero BTN opens, BB calls. Flop BB X, Hero B, BB C. Turn BB X, Hero X. River BB X, Hero B (IP BXB -> MATCH!)
+        // H2 (91002): Hero SB opens (OOP!), BB calls. Flop Hero B, BB C. Turn Hero X, BB X. River Hero B (OOP BXB -> REJECT IP!)
+        // H3 (91003): Hero BTN opens, BB 3bets, Hero calls (3BP!). Flop BB X, Hero B, BB C. Turn BB X, Hero X. River BB X, Hero B (3BP -> REJECT SRP p4!)
+        // H4 (91004): Villain BTN opens, Hero BB calls (OOP). Flop Hero X, BTN X. Turn Hero X, BTN X. River Hero B (OOP XXB Action -> MATCH!)
+        // H5 (91005): Villain BTN opens, Hero BB calls (OOP). Flop Hero X, BTN X. Turn Hero X, BTN X. River Hero X (OOP XXB Miss -> MATCH!)
+        // H6 (91006): Villain BTN opens, Hero BB calls (OOP). Flop Hero X, BTN X. Turn Hero X, BTN B, Hero C (Turn X-C!). River Hero X (MUST BE REJECTED from OOP XXB Action AND Miss!)
+        // H7 (91007): Villain CO opens, Hero BTN calls (IP!). Flop CO X, Hero X. Turn CO X, Hero X. River CO X, Hero B (IP XXB -> REJECT OOP p75!)
+        // H8 (91008): Hero CO raises $2.50, folds around (test net profit in plain_text = +1.50 bb, NOT gross 2.50/3.50!)
+        let hh = "\
+PokerStars Hand #9100001001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:01 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: VillBB ($100.00 in chips)
+VillSB: posts small blind $0.50
+VillBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Ah Kh]
+Hero: raises $1.50 to $2.50
+VillSB: folds
+VillBB: calls $1.50
+*** FLOP *** [Qs 7d 4c]
+VillBB: checks
+Hero: bets $2.00
+VillBB: calls $2.00
+*** TURN *** [Qs 7d 4c] [8s]
+VillBB: checks
+Hero: checks
+*** RIVER *** [Qs 7d 4c 8s] [Ad]
+VillBB: checks
+Hero: bets $6.00
+VillBB: folds
+Uncalled bet ($6.00) returned to Hero
+Hero collected $9.00 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $9.50 | Rake $0.50
+Board [Qs 7d 4c 8s Ad]
+Seat 1: Hero (button) collected ($9.00)
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: VillBB (big blind) folded on the River
+
+PokerStars Hand #9100001002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:02 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: VillBTN ($100.00 in chips)
+Seat 2: Hero ($100.00 in chips)
+Seat 3: VillBB ($100.00 in chips)
+Hero: posts small blind $0.50
+VillBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [6c 7d]
+VillBTN: folds
+Hero: raises $2.00 to $3.00
+VillBB: calls $2.00
+*** FLOP *** [Qs 7h 4s]
+Hero: bets $2.00
+VillBB: calls $2.00
+*** TURN *** [Qs 7h 4s] [8c]
+Hero: checks
+VillBB: checks
+*** RIVER *** [Qs 7h 4s 8c] [As]
+Hero: bets $6.00
+VillBB: folds
+Uncalled bet ($6.00) returned to Hero
+Hero collected $9.50 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $10.00 | Rake $0.50
+Board [Qs 7h 4s 8c As]
+Seat 1: VillBTN (button) folded before Flop
+Seat 2: Hero (small blind) collected ($9.50)
+Seat 3: VillBB (big blind) folded on the River
+
+PokerStars Hand #9100001003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:03 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: VillBB ($100.00 in chips)
+VillSB: posts small blind $0.50
+VillBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Kd Qd]
+Hero: raises $1.50 to $2.50
+VillSB: folds
+VillBB: raises $7.50 to $10.00
+Hero: calls $7.50
+*** FLOP *** [Qs 7d 4c]
+VillBB: checks
+Hero: bets $6.00
+VillBB: calls $6.00
+*** TURN *** [Qs 7d 4c] [8s]
+VillBB: checks
+Hero: checks
+*** RIVER *** [Qs 7d 4c 8s] [2d]
+VillBB: checks
+Hero: bets $12.00
+VillBB: folds
+Uncalled bet ($12.00) returned to Hero
+Hero collected $31.50 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $32.50 | Rake $1.00
+Board [Qs 7d 4c 8s 2d]
+Seat 1: Hero (button) collected ($31.50)
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: VillBB (big blind) folded on the River
+
+PokerStars Hand #9100001004:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:04 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: VillBTN ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: Hero ($100.00 in chips)
+VillSB: posts small blind $0.50
+Hero: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Jh 9h]
+VillBTN: raises $1.50 to $2.50
+VillSB: folds
+Hero: calls $1.50
+*** FLOP *** [Js 7c 2d]
+Hero: checks
+VillBTN: checks
+*** TURN *** [Js 7c 2d] [3s]
+Hero: checks
+VillBTN: checks
+*** RIVER *** [Js 7c 2d 3s] [9c]
+Hero: bets $4.00
+VillBTN: folds
+Uncalled bet ($4.00) returned to Hero
+Hero collected $5.25 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $5.50 | Rake $0.25
+Board [Js 7c 2d 3s 9c]
+Seat 1: VillBTN (button) folded on the River
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: Hero (big blind) collected ($5.25)
+
+PokerStars Hand #9100001005:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:05 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: VillBTN ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: Hero ($100.00 in chips)
+VillSB: posts small blind $0.50
+Hero: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Tc 8c]
+VillBTN: raises $1.50 to $2.50
+VillSB: folds
+Hero: calls $1.50
+*** FLOP *** [Js 7c 2d]
+Hero: checks
+VillBTN: checks
+*** TURN *** [Js 7c 2d] [3s]
+Hero: checks
+VillBTN: checks
+*** RIVER *** [Js 7c 2d 3s] [9c]
+Hero: checks
+VillBTN: checks
+*** SHOW DOWN ***
+Hero: shows [Tc 8c] (a straight, Seven to Jack)
+VillBTN: mucks hand
+Hero collected $5.25 from pot
+*** SUMMARY ***
+Total pot $5.50 | Rake $0.25
+Board [Js 7c 2d 3s 9c]
+Seat 1: VillBTN (button) mucked
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: Hero (big blind) showed [Tc 8c] and won ($5.25) with a straight, Seven to Jack
+
+PokerStars Hand #9100001006:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:06 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: VillBTN ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: Hero ($100.00 in chips)
+VillSB: posts small blind $0.50
+Hero: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Td Jd]
+VillBTN: raises $1.50 to $2.50
+VillSB: folds
+Hero: calls $1.50
+*** FLOP *** [Qs Qc 6d]
+Hero: checks
+VillBTN: checks
+*** TURN *** [Qs Qc 6d] [Ts]
+Hero: checks
+VillBTN: bets $3.00
+Hero: calls $3.00
+*** RIVER *** [Qs Qc 6d Ts] [3h]
+Hero: checks
+VillBTN: checks
+*** SHOW DOWN ***
+Hero: shows [Td Jd] (two pair, Queens and Tens)
+VillBTN: mucks hand
+Hero collected $11.00 from pot
+*** SUMMARY ***
+Total pot $11.50 | Rake $0.50
+Board [Qs Qc 6d Ts 3h]
+Seat 1: VillBTN (button) mucked
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: Hero (big blind) showed [Td Jd] and won ($11.00) with two pair, Queens and Tens
+
+PokerStars Hand #9100001007:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:07 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: VillBB ($100.00 in chips)
+Seat 4: VillCO ($100.00 in chips)
+VillSB: posts small blind $0.50
+VillBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Ts Th]
+VillCO: raises $1.50 to $2.50
+Hero: calls $2.50
+VillSB: folds
+VillBB: folds
+*** FLOP *** [Jc 9s 9d]
+VillCO: checks
+Hero: checks
+*** TURN *** [Jc 9s 9d] [3h]
+VillCO: checks
+Hero: checks
+*** RIVER *** [Jc 9s 9d 3h] [9c]
+VillCO: checks
+Hero: bets $5.00
+VillCO: folds
+Uncalled bet ($5.00) returned to Hero
+Hero collected $6.00 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $6.50 | Rake $0.50
+Board [Jc 9s 9d 3h 9c]
+Seat 1: Hero (button) collected ($6.00)
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: VillBB (big blind) folded before Flop
+Seat 4: VillCO folded on the River
+
+PokerStars Hand #9100001008:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:08 ET
+Table 'T1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: VillSB ($100.00 in chips)
+Seat 3: VillBB ($100.00 in chips)
+VillSB: posts small blind $0.50
+VillBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Qs 4h]
+Hero: raises $1.50 to $2.50
+VillSB: folds
+VillBB: folds
+Uncalled bet ($1.50) returned to Hero
+Hero collected $2.50 from pot
+Hero: doesn't show hand
+*** SUMMARY ***
+Total pot $2.50 | Rake $0
+Seat 1: Hero (button) collected ($2.50)
+Seat 2: VillSB (small blind) folded before Flop
+Seat 3: VillBB (big blind) folded before Flop
+";
+        let hh_file = tmp.0.join("reg.txt");
+        fs::write(&hh_file, hh).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        let create = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({ "path": db_dir.display().to_string() })),
+        )
+        .await;
+        assert_eq!(create.status, 200);
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": hh_file.display().to_string(), "store_raw_text": true })),
+        )
+        .await;
+        assert_eq!(imp.status, 200, "import failed: {}", String::from_utf8_lossy(&imp.body));
+
+        // Compile exact H2N3 filters and evaluate via StatEngine on `reg.pddb`
+        let bxb_ip = FilterEntity {
+            header: MultiEntityHeader {
+                id: -387289660,
+                name: "pu_Pr_Fb_Tx_Rb_IP_bb0+".into(),
+                ..Default::default()
+            },
+            streets: vec![
+                StreetFilter {
+                    street: H2nStreet::Pre,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Raise,
+                            is_players_action: true,
+                            params: vec![
+                                ActionParam { id: 0, name: None, value: 1.0 },
+                                ActionParam { id: 4, name: None, value: 1.0 },
+                                ActionParam { id: 78, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::Flop,
+                    details: Some(StreetDetails {
+                        initial_players_count: Some(RangeF64 { left: Some(2.0), right: Some(2.0) }),
+                        initial_pot: None,
+                    }),
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Bet,
+                            is_players_action: true,
+                            params: vec![
+                                ActionParam { id: 3, name: None, value: 1.0 },
+                                ActionParam { id: 4, name: None, value: 1.0 },
+                                ActionParam { id: 2, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::Turn,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Check,
+                            is_players_action: true,
+                            params: vec![
+                                ActionParam { id: 3, name: None, value: 1.0 },
+                                ActionParam { id: 4, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::River,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Bet,
+                            is_players_action: true,
+                            params: vec![ActionParam { id: 3, name: None, value: 1.0 }],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let xxb_oop = FilterEntity {
+            header: MultiEntityHeader {
+                id: -1387289116,
+                name: "pu_Pc_Fx_Tx_Rb_OOP_bb0+".into(),
+                ..Default::default()
+            },
+            streets: vec![
+                StreetFilter {
+                    street: H2nStreet::Pre,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![
+                            ActionInFilter {
+                                action_type: H2nActionType::Raise,
+                                is_players_action: false,
+                                player_id: Some(1),
+                                params: vec![
+                                    ActionParam { id: 0, name: None, value: 1.0 },
+                                    ActionParam { id: 4, name: None, value: 1.0 },
+                                    ActionParam { id: 78, name: None, value: 1.0 },
+                                ],
+                                ..Default::default()
+                            },
+                            ActionInFilter {
+                                action_type: H2nActionType::Call,
+                                is_players_action: true,
+                                params: vec![
+                                    ActionParam { id: 3, name: None, value: 1.0 },
+                                    ActionParam { id: 4, name: None, value: 1.0 },
+                                ],
+                                ..Default::default()
+                            },
+                        ],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::Flop,
+                    details: Some(StreetDetails {
+                        initial_players_count: Some(RangeF64 { left: Some(2.0), right: Some(2.0) }),
+                        initial_pot: None,
+                    }),
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Check,
+                            is_players_action: true,
+                            params: vec![
+                                ActionParam { id: 3, name: None, value: 1.0 },
+                                ActionParam { id: 4, name: None, value: 1.0 },
+                                ActionParam { id: 75, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::Turn,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Check,
+                            is_players_action: true,
+                            params: vec![
+                                ActionParam { id: 3, name: None, value: 1.0 },
+                                ActionParam { id: 4, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::River,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![ActionInFilter {
+                            action_type: H2nActionType::Bet,
+                            is_players_action: true,
+                            params: vec![ActionParam { id: 3, name: None, value: 1.0 }],
+                            ..Default::default()
+                        }],
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let db = pd_storage::Database::open_read_only(&db_dir).unwrap();
+        let hero_id = db
+            .resolve_player_id(pd_model::Room::PokerStars, "Hero")
+            .unwrap()
+            .expect("Hero player_id");
+        let mut reg = StatRegistry::new();
+        let c_bxb = compile_h2n_filter(&bxb_ip);
+        let c_xxb = compile_h2n_filter(&xxb_oop);
+        reg.register_plain(c_bxb.def);
+        reg.register_plain(c_xxb.def);
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &[c_bxb.stat_id.as_str(), c_xxb.stat_id.as_str()],
+        )
+        .unwrap();
+
+        let r_bxb = &res[&c_bxb.stat_id];
+        assert_eq!(
+            (r_bxb.actions, r_bxb.opps),
+            (1, 1),
+            "Raiser IP BXB must match ONLY H1 (IP SRP BXB) and reject H2 (OOP) and H3 (3BP): {r_bxb:?}"
+        );
+        let r_xxb = &res[&c_xxb.stat_id];
+        assert_eq!(
+            (r_xxb.actions, r_xxb.opps),
+            (1, 2),
+            "Caller OOP XXB must match ONLY H4 (Action) + H5 (Miss) and reject H6 (Turn X-C) and H7 (IP): {r_xxb:?}"
+        );
+
+        // Verify replayer synthetic street-deal steps on H1 (12:00:01) and H8 net profit (12:00:08)
+        let mut all_hands: Vec<(i64, u64)> = db
+            .segments()
+            .iter()
+            .flat_map(|seg| seg.hands().iter().map(|h| (h.timestamp_utc, h.hand_uid)))
+            .collect();
+        all_hands.sort_by_key(|&(ts, _)| ts);
+        assert_eq!(all_hands.len(), 8);
+        let h1_uid = all_hands[0].1.to_string();
+        let h8_uid = all_hands[7].1.to_string();
+
+        let h1_detail = http_request(addr, "GET", &format!("/api/hands/{h1_uid}"), None)
+            .await
+            .json();
+        let steps = h1_detail["steps"].as_array().unwrap();
+        let deal_flop_idx = steps
+            .iter()
+            .position(|s| s["action"] == "deal_flop")
+            .expect("must have deal_flop step");
+        let first_flop_act_idx = steps
+            .iter()
+            .position(|s| s["street"] == "flop" && s["action"] != "deal_flop")
+            .expect("must have flop action");
+        assert!(
+            deal_flop_idx < first_flop_act_idx,
+            "deal_flop must precede first flop action"
+        );
+        assert_eq!(steps[deal_flop_idx]["street"], "flop");
+        assert_eq!(steps[deal_flop_idx]["actor_seat_idx"], 255);
+
+        let deal_turn_idx = steps
+            .iter()
+            .position(|s| s["action"] == "deal_turn")
+            .expect("must have deal_turn step");
+        let first_turn_act_idx = steps
+            .iter()
+            .position(|s| s["street"] == "turn" && s["action"] != "deal_turn")
+            .expect("must have turn action");
+        assert!(
+            deal_turn_idx < first_turn_act_idx,
+            "deal_turn must precede first turn action"
+        );
+        assert_eq!(steps[deal_turn_idx]["street"], "turn");
+
+        let deal_river_idx = steps
+            .iter()
+            .position(|s| s["action"] == "deal_river")
+            .expect("must have deal_river step");
+        let first_river_act_idx = steps
+            .iter()
+            .position(|s| s["street"] == "river" && s["action"] != "deal_river")
+            .expect("must have river action");
+        assert!(
+            deal_river_idx < first_river_act_idx,
+            "deal_river must precede first river action"
+        );
+        assert_eq!(steps[deal_river_idx]["street"], "river");
+        assert_eq!(h1_detail["boards"][0].as_array().unwrap().len(), 5);
+
+        // Verify H8 plain_text winner reports signed NET profit (+1.50 bb), NOT gross collected (2.50 bb)
+        let h8_detail = http_request(addr, "GET", &format!("/api/hands/{h8_uid}"), None)
+            .await
+            .json();
+        let plain_text = h8_detail["plain_view"]["plain_text"].as_str().unwrap();
+        assert!(
+            plain_text.contains("+$1.50 (+1.50bb)"),
+            "plain_text winner must display signed net profit (+$1.50 (+1.50bb)), got:\n{plain_text}"
+        );
+        assert!(
+            !plain_text.contains("won $2.50"),
+            "plain_text must NOT display gross collected ($2.50), got:\n{plain_text}"
+        );
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bulochka_integration_end_to_end_with_mock_upstream() {
+        use axum::extract::Path as AxumPath;
+        use std::sync::atomic::AtomicUsize;
+
+        let eval_hits = Arc::new(AtomicUsize::new(0));
+        let eval_hits_cl = eval_hits.clone();
+        let last_hh_sent = Arc::new(std::sync::Mutex::new(String::new()));
+        let last_hh_cl = last_hh_sent.clone();
+        let last_upload_hand_id = Arc::new(std::sync::Mutex::new(String::new()));
+        let last_upload_hand_id_put = last_upload_hand_id.clone();
+        let last_upload_hand_id_mistakes = last_upload_hand_id.clone();
+
+        // Bind mock Bulochka.gg upstream on 127.0.0.1:0
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let mock_base_for_url = mock_base.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "9999",
+                        "hands_left": 10000,
+                        "hands_held": 0,
+                        "eval_left": 100,
+                        "credits_balance": 0,
+                        "credits_held": 0,
+                        "plan": { "kind": "trial_h2n5", "name": "Trial H2N5", "expires_at": "2026-12-28T00:00:00Z", "renews": false },
+                        "coach_mode": false,
+                        "trial": {
+                            "active": true,
+                            "ask_models_allowed": ["neon"],
+                            "eval_left": 100,
+                            "neon_reward_status": "locked_need_hands",
+                            "neon_reward_hands_done": 0,
+                            "neon_reward_hands_need": 5000,
+                            "neon_reward_credits": 5,
+                            "neon_reward_retry_after_s": null
+                        },
+                        "limits": {
+                            "upload_max_files": 50,
+                            "upload_max_file_bytes": 314572800,
+                            "upload_max_hands": 100000,
+                            "evaluate_price_hands": 20,
+                            "evaluate_min_age_minutes": 120,
+                            "evaluate_rate_per_minute": 12
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/hands/evaluate",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let hits = eval_hits_cl.clone();
+                    let hh_slot = last_hh_cl.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let hh = body["hand_history"].as_str().unwrap_or("").to_string();
+                        *hh_slot.lock().unwrap() = hh;
+                        axum::Json(serde_json::json!({
+                            "hand_id": "1001",
+                            "charged": 20,
+                            "cached": false,
+                            "hands_left": 9980,
+                            "size_lo": [0.25, 0.5, 0.75],
+                            "size_hi": [0.5, 0.75, 1.25],
+                            "decisions": [
+                                {
+                                    "street": "flop",
+                                    "pot_bb": 6.5,
+                                    "to_call_bb": 0.0,
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "zone": "<10%",
+                                    "hero_dec_index": 1,
+                                    "hero_action_prob_avg": 0.06,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "tournament_type": "mtt",
+                                    "bounty": false,
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.05, "call": 0.0, "raise": 0.95, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.70, 0.20, 0.05] },
+                                        { "model": "Arkadij-2y", "fold": 0.0, "check": 0.07, "call": 0.0, "raise": 0.93, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.68, 0.20, 0.05] },
+                                        { "model": "TylerRM", "fold": 0.0, "check": 0.06, "call": 0.0, "raise": 0.94, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.69, 0.20, 0.05] }
+                                    ]
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/ask",
+                post(|axum::Json(_body): axum::Json<serde_json::Value>| async {
+                    axum::Json(serde_json::json!({
+                        "id": "ask_mock_1",
+                        "thread": "thr_mock_1",
+                        "price_credits": 1,
+                        "status": "running"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/ask/{id}",
+                get(|AxumPath(id): AxumPath<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "thread": "thr_mock_1",
+                        "status": "done",
+                        "answer": "**Контбет 33% на A♠ 7♦ 2♣ обязателен:** у Hero натсовое преимущество.",
+                        "answered_by": "Gemini 4 Neon"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/url",
+                post(move || {
+                    let base = mock_base_for_url.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "up_mock_1",
+                            "files": [{ "upload_url": format!("{base}/mock-r2-put") }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mock-r2-put",
+                axum::routing::put(move |body: axum::body::Bytes| {
+                    let hid_slot = last_upload_hand_id_put.clone();
+                    async move {
+                        let cursor = std::io::Cursor::new(body.to_vec());
+                        if let Ok(mut zr) = zip::ZipArchive::new(cursor) {
+                            if let Ok(mut f) = zr.by_index(0) {
+                                use std::io::Read as _;
+                                let mut s = String::new();
+                                let _ = f.read_to_string(&mut s);
+                                if let Some(rest) = s.split("PokerStars Hand #").nth(1) {
+                                    if let Some(id_part) = rest.split(':').next() {
+                                        *hid_slot.lock().unwrap() = id_part.trim().to_string();
+                                    }
+                                }
+                            }
+                        }
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/start",
+                post(|| async { axum::Json(serde_json::json!({ "ok": true, "status": "queued" })) }),
+            )
+            .route(
+                "/api/v1/uploads/{id}",
+                get(|AxumPath(id): AxumPath<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "status": "done",
+                        "name": "H2N5 Test",
+                        "hands": 1,
+                        "mistakes": 1,
+                        "charged": 1,
+                        "hands_left": 9979
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/mistakes",
+                get(move || {
+                    let hid_slot = last_upload_hand_id_mistakes.clone();
+                    async move {
+                        let hid = hid_slot.lock().unwrap().clone();
+                        axum::Json(serde_json::json!({
+                            "total": 1,
+                            "size_lo": [0.25, 0.5],
+                            "size_hi": [0.5, 0.75],
+                            "mistakes": [{
+                                "hand_id": hid,
+                                "zone": "<10%",
+                                "hero_action": "check",
+                                "models_consensus": "raise",
+                                "hero_action_prob_avg": 0.06,
+                                "hero_dec_index": 1,
+                                "topic": "RvBB",
+                                "decision": "cbet_ip",
+                                "tournament_type": "mtt",
+                                "bounty": false,
+                                "spot": { "street": "flop", "pot_bb": 6.5, "to_call_bb": 0.0 },
+                                "models": [
+                                    { "model": "Glum", "fold": 0.0, "check": 0.05, "call": 0.0, "raise": 0.95, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.75, 0.20] },
+                                    { "model": "Arkadij-2y", "fold": 0.0, "check": 0.07, "call": 0.0, "raise": 0.93, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.73, 0.20] },
+                                    { "model": "TylerRM", "fold": 0.0, "check": 0.06, "call": 0.0, "raise": 0.94, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.74, 0.20] }
+                                ]
+                            }]
+                        }))
+                    }
+                }),
+            );
+
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let tmp = TempDir::new("bulochka_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("mtt_test.pddb");
+        let hh_file = tmp.0.join("mtt_plus_cash.txt");
+        let sample_mtt_and_cash = "\
+PokerStars Hand #8800001001: Tournament #550001, $10+$1 USD Hold'em No Limit - Level IV (100/200) - 2026/11/20 14:00:00 UTC
+Table '550001 1' 6-max Seat #1 is the button
+Seat 1: HeroMtt (10000 in chips)
+Seat 2: VilSB (10000 in chips)
+Seat 3: VilBB (10000 in chips)
+HeroMtt: posts the ante 25
+VilSB: posts the ante 25
+VilBB: posts the ante 25
+VilSB: posts small blind 100
+VilBB: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroMtt [As Kd]
+HeroMtt: raises 250 to 450
+VilSB: folds
+VilBB: calls 250
+*** FLOP *** [Ac 7d 2s]
+VilBB: checks
+HeroMtt: checks
+*** TURN *** [Ac 7d 2s] [9h]
+VilBB: checks
+HeroMtt: bets 600
+VilBB: folds
+Uncalled bet (600) returned to HeroMtt
+HeroMtt collected 1075 from pot
+HeroMtt: doesn't show hand
+*** SUMMARY ***
+Total pot 1075 | Rake 0
+Board [Ac 7d 2s 9h]
+Seat 1: HeroMtt (button) collected (1075)
+Seat 2: VilSB (small blind) folded before Flop
+Seat 3: VilBB (big blind) folded on the Turn
+
+PokerStars Hand #8800001002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/20 14:05:00 ET
+Table 'CashOnly' 6-max Seat #1 is the button
+Seat 1: HeroMtt ($100.00 in chips)
+Seat 2: VilSB ($100.00 in chips)
+Seat 3: VilBB ($100.00 in chips)
+VilSB: posts small blind $0.50
+VilBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMtt [Ah Kh]
+HeroMtt: raises $1.50 to $2.50
+VilSB: folds
+VilBB: folds
+Uncalled bet ($1.50) returned to HeroMtt
+HeroMtt collected $2.50 from pot
+*** SUMMARY ***
+Total pot $2.50 | Rake $0.00
+Seat 1: HeroMtt (button) collected ($2.50)
+Seat 2: VilSB (small blind) folded before Flop
+Seat 3: VilBB (big blind) folded before Flop
+";
+        fs::write(&hh_file, sample_mtt_and_cash).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        // 1. Open DB and import 1 MTT hand + 1 Cash hand
+        let db_res = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(db_res.status, 200);
+
+        let imp_res = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": false,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp_res.status, 200);
+        assert_eq!(imp_res.json()["hands_inserted"], 2);
+        let mtt_uid = imp_res.json()["first_hand_uid"].as_u64().unwrap();
+
+        let pl = http_request(addr, "GET", "/api/players?q=HeroMtt", None).await.json();
+        let hero_pid = pl["players"][0]["player_id"].as_u64().unwrap();
+
+        // 2. Connect API key against mock upstream; verify secret NEVER leaks
+        let secret_key = "vyk_test_secret_token_0000009999";
+        let conn = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/connect",
+            Some(&serde_json::json!({
+                "api_key": secret_key,
+                "base_url": mock_base
+            })),
+        )
+        .await;
+        assert_eq!(conn.status, 200);
+        let conn_txt = String::from_utf8_lossy(&conn.body);
+        assert!(!conn_txt.contains(secret_key), "API key must NEVER leak in /connect response");
+        let conn_j = conn.json();
+        assert_eq!(conn_j["connected"], true);
+        assert_eq!(conn_j["key_last4"], "9999");
+        assert_eq!(conn_j["account"]["hands_left"], 10000);
+        assert_eq!(conn_j["account"]["eval_left"], 100);
+        assert_eq!(
+            conn_j["account"]["trial"]["neon_reward_status"],
+            "locked_need_hands"
+        );
+
+        // Verify portable .pdpack.json export NEVER leaks API key
+        let pack_res = http_request(
+            addr,
+            "POST",
+            "/api/config/export",
+            Some(&serde_json::json!({
+                "include_all_popups": true,
+                "include_custom_stats": true,
+                "include_sizing_buckets": true
+            })),
+        )
+        .await;
+        assert_eq!(pack_res.status, 200);
+        assert!(
+            !String::from_utf8_lossy(&pack_res.body).contains("vyk_test_secret"),
+            "config pack export must NEVER leak bulochka_api_key"
+        );
+
+        // 3. Hand eligibility + evaluate (with local SQLite cache dedup)
+        let st = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/hands/{mtt_uid}?target_player_id={hero_pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(st.status, 200);
+        assert_eq!(st.json()["eligibility"]["can_evaluate"], true);
+        assert!(st.json()["eval"].is_null());
+
+        let ev1 = http_request(
+            addr,
+            "POST",
+            &format!("/api/bulochka/hands/{mtt_uid}/evaluate"),
+            Some(&serde_json::json!({ "target_player_id": hero_pid })),
+        )
+        .await;
+        assert_eq!(ev1.status, 200);
+        let ev1_j = ev1.json();
+        assert_eq!(ev1_j["cached_locally"], false);
+        assert_eq!(ev1_j["charged"], 20);
+        assert_eq!(ev1_j["eval"]["decisions"][0]["zone"], "<10%");
+        assert_eq!(eval_hits.load(Ordering::SeqCst), 1);
+
+        // Canonical PokerStars UTC HH check (even with store_raw_text=false!)
+        let sent_hh = last_hh_sent.lock().unwrap().clone();
+        assert!(sent_hh.contains("Hold'em No Limit") && sent_hh.contains("UTC]"));
+        assert!(sent_hh.contains("Dealt to HeroMtt [As Kd]"));
+        assert!(sent_hh.contains("*** SUMMARY ***"));
+
+        // Second evaluate call MUST serve from local SQLite cache (0 upstream hits, 0 charge)
+        let ev2 = http_request(
+            addr,
+            "POST",
+            &format!("/api/bulochka/hands/{mtt_uid}/evaluate"),
+            Some(&serde_json::json!({ "target_player_id": hero_pid })),
+        )
+        .await;
+        assert_eq!(ev2.status, 200);
+        assert_eq!(ev2.json()["cached_locally"], true);
+        assert_eq!(ev2.json()["charged"], 0);
+        assert_eq!(eval_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Ask Bulochka + poll to done
+        let ask1 = http_request(
+            addr,
+            "POST",
+            &format!("/api/bulochka/hands/{mtt_uid}/ask"),
+            Some(&serde_json::json!({ "target_player_id": hero_pid, "model": "neon" })),
+        )
+        .await;
+        assert_eq!(ask1.status, 200);
+        assert_eq!(ask1.json()["ask_id"], "ask_mock_1");
+
+        let ask_poll = http_request(addr, "GET", "/api/bulochka/ask/ask_mock_1", None).await;
+        assert_eq!(ask_poll.status, 200);
+        assert_eq!(ask_poll.json()["status"], "done");
+        assert!(ask_poll.json()["answer_md"]
+            .as_str()
+            .unwrap()
+            .contains("Контбет 33%"));
+
+        // 5. Vychitka preview (filters Cash out!), start upload, sync mistakes, anti-double-charge check & badges
+        let prev1 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid }
+            })),
+        )
+        .await;
+        assert_eq!(prev1.status, 200);
+        let p1 = prev1.json();
+        assert_eq!(p1["eligible_mtt_nlh"], 1);
+        assert_eq!(p1["skipped_non_mtt_or_plo"], 1);
+        assert_eq!(p1["new_to_send"], 1);
+        assert_eq!(p1["already_sent"], 0);
+
+        let start = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/start",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "upload_name": "Test MTT"
+            })),
+        )
+        .await;
+        assert_eq!(start.status, 200);
+        assert_eq!(start.json()["hands_sent_total"], 1);
+
+        // Second preview MUST report already_sent=1, new_to_send=0 (zero double-charging!)
+        let prev2 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid }
+            })),
+        )
+        .await;
+        assert_eq!(prev2.status, 200);
+        assert_eq!(prev2.json()["already_sent"], 1);
+        assert_eq!(prev2.json()["new_to_send"], 0);
+
+        let sync = http_request(addr, "POST", "/api/bulochka/vychitka/sync/up_mock_1", None).await;
+        assert_eq!(sync.status, 200);
+        assert_eq!(sync.json()["status"], "done");
+
+        let mistakes = http_request(addr, "GET", "/api/bulochka/vychitka/mistakes?zone=all", None).await;
+        assert_eq!(mistakes.status, 200);
+        assert_eq!(mistakes.json()["items"].as_array().unwrap().len(), 1);
+        assert_eq!(mistakes.json()["items"][0]["primary_topic"], "RvBB");
+
+        let mark = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/mark",
+            Some(&serde_json::json!({
+                "hand_uid": mtt_uid,
+                "hero_player_id": hero_pid,
+                "reviewed": true,
+                "starred": true
+            })),
+        )
+        .await;
+        assert_eq!(mark.status, 200);
+        assert_eq!(mark.json()["updated"], true);
+
+        let badges = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/badges",
+            Some(&serde_json::json!({
+                "hand_uids": [mtt_uid],
+                "hero_player_id": hero_pid
+            })),
+        )
+        .await;
+        assert_eq!(badges.status, 200);
+        let b_map = &badges.json()["badges"];
+        assert_eq!(b_map[&mtt_uid.to_string()]["worst_zone"], "<10%");
+        assert_eq!(b_map[&mtt_uid.to_string()]["has_ask"], true);
+        assert_eq!(b_map[&mtt_uid.to_string()]["starred"], true);
+
+        srv_handle.abort();
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn global_aliases_persist_across_restart_cross_db_pack_and_multiroom_vychitka() {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{get, post, put};
+        use std::sync::Mutex as StdMutex;
+
+        let tmp = TempDir::new("global_aliases_e2e");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let cfg_path_fresh = tmp.0.join("config_fresh.sqlite");
+        let pack_path = tmp.0.join("aliases_export.pdpack.json");
+        let db1_path = tmp.0.join("db1.pddb");
+        let db2_path = tmp.0.join("db2.pddb");
+        let hh_db1_ps = tmp.0.join("db1_ps.txt");
+        let hh_db1_gg = tmp.0.join("db1_gg.txt");
+        let hh_db2 = tmp.0.join("db2_swapped_ids.txt");
+
+        // DB 1: HeroPS plays 1 PokerStars MTT hand (#70001) + HeroGG plays 1 GGPoker MTT hand (#70002)
+        let ps_hand = "\
+PokerStars Hand #70001: Tournament #550001, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2025/05/01 12:00:00 UTC
+Table '550001 1' 6-max Seat #1 is the button
+Seat 1: HeroPS (10000 in chips)
+Seat 2: VilA (10000 in chips)
+Seat 3: VilB (10000 in chips)
+VilA: posts small blind 100
+VilB: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroPS [As Kd]
+HeroPS: raises 250 to 450
+VilA: folds
+VilB: calls 250
+*** FLOP *** [Qs 7d 2c]
+VilB: checks
+HeroPS: checks
+*** TURN *** [Qs 7d 2c] [9h]
+VilB: checks
+HeroPS: checks
+*** RIVER *** [Qs 7d 2c 9h] [3s]
+VilB: checks
+HeroPS: checks
+*** SHOW DOWN ***
+VilB: shows [Jc 8c] (high card Queen)
+HeroPS: shows [As Kd] (high card Ace)
+HeroPS collected 1000 from pot
+*** SUMMARY ***
+Total pot 1000 | Rake 0
+Board [Qs 7d 2c 9h 3s]
+Seat 1: HeroPS (button) showed [As Kd] and won (1000)
+Seat 2: VilA (small blind) folded before Flop
+Seat 3: VilB (big blind) showed [Jc 8c] and lost
+";
+        let gg_hand = "\
+Poker Hand #TM70002: Tournament #880002, $20 Bounty Hold'em No Limit - Level1(100/200) - 2025/05/01 12:15:00
+Table '1' 6-max Seat #1 is the button
+Seat 1: HeroGG (10,000 in chips)
+Seat 2: Opp1 (10,000 in chips)
+Seat 3: Opp2 (10,000 in chips)
+Opp1: posts small blind 100
+Opp2: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroGG [Ah Qh]
+HeroGG: raises 250 to 450
+Opp1: folds
+Opp2: calls 250
+*** FLOP *** [Kh 9d 4c]
+Opp2: checks
+HeroGG: checks
+*** TURN *** [Kh 9d 4c] [2s]
+Opp2: checks
+HeroGG: checks
+*** RIVER *** [Kh 9d 4c 2s] [6d]
+Opp2: checks
+HeroGG: checks
+*** SHOW DOWN ***
+Opp2: shows [7c 5c] (high card King)
+HeroGG: shows [Ah Qh] (high card Ace)
+HeroGG collected 1,000 from pot
+*** SUMMARY ***
+Total pot 1,000 | Rake 0
+Board [Kh 9d 4c 2s 6d]
+Seat 1: HeroGG (button) showed [Ah Qh] and won (1,000)
+Seat 2: Opp1 (small blind) folded before Flop
+Seat 3: Opp2 (big blind) showed [7c 5c] and lost
+";
+        fs::write(&hh_db1_ps, ps_hand).unwrap();
+        fs::write(&hh_db1_gg, gg_hand).unwrap();
+
+        // DB 2: introduce decoy players FIRST so `HeroPS` gets a completely different numeric `player_id`!
+        let db2_hands = "\
+PokerStars Hand #80001: Tournament #550002, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2025/05/02 12:00:00 UTC
+Table '550002 1' 6-max Seat #1 is the button
+Seat 1: DecoyOne (10000 in chips)
+Seat 2: DecoyTwo (10000 in chips)
+Seat 3: DecoyThree (10000 in chips)
+DecoyTwo: posts small blind 100
+DecoyThree: posts big blind 200
+*** HOLE CARDS ***
+Dealt to DecoyOne [Kc Qc]
+DecoyOne: folds
+DecoyTwo: folds
+Uncalled bet (100) returned to DecoyThree
+DecoyThree collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+Seat 1: DecoyOne (button) folded before Flop
+Seat 2: DecoyTwo (small blind) folded before Flop
+Seat 3: DecoyThree (big blind) collected (200)
+
+PokerStars Hand #80002: Tournament #550002, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2025/05/02 12:05:00 UTC
+Table '550002 1' 6-max Seat #1 is the button
+Seat 1: HeroPS (10000 in chips)
+Seat 2: DecoyTwo (10000 in chips)
+Seat 3: DecoyThree (10000 in chips)
+DecoyTwo: posts small blind 100
+DecoyThree: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroPS [Ad Ac]
+HeroPS: raises 300 to 500
+DecoyTwo: folds
+DecoyThree: folds
+Uncalled bet (300) returned to HeroPS
+HeroPS collected 500 from pot
+*** SUMMARY ***
+Total pot 500 | Rake 0
+Seat 1: HeroPS (button) collected (500)
+Seat 2: DecoyTwo (small blind) folded before Flop
+Seat 3: DecoyThree (big blind) folded before Flop
+";
+        fs::write(&hh_db2, db2_hands).unwrap();
+
+        // Spawn mock Bulochka upstream capturing uploaded ZIP hand IDs & returning mistakes for BOTH rooms!
+        let uploaded_hids: Arc<StdMutex<Vec<String>>> = Arc::new(StdMutex::new(Vec::new()));
+        let up_hids_put = uploaded_hids.clone();
+        let up_hids_mis = uploaded_hids.clone();
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let mock_base_u = mock_base.clone();
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "4242",
+                        "hands_left": 10000,
+                        "eval_left": 100,
+                        "credits_balance": 5,
+                        "trial": {
+                            "active": true,
+                            "ask_models_allowed": ["neon"],
+                            "eval_left": 100,
+                            "neon_reward_status": "locked_need_hands",
+                            "neon_reward_hands_done": 0,
+                            "neon_reward_hands_need": 5000,
+                            "neon_reward_credits": 5
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/url",
+                post(move || {
+                    let mb = mock_base_u.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "up_alias_1",
+                            "files": [{ "name": "a.zip", "upload_url": format!("{mb}/storage/put/up_alias_1") }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/storage/put/{id}",
+                put(move |body: axum::body::Bytes| {
+                    let slot = up_hids_put.clone();
+                    async move {
+                        let cur = std::io::Cursor::new(body.to_vec());
+                        let mut archive = zip::ZipArchive::new(cur).unwrap();
+                        let mut text = String::new();
+                        std::io::Read::read_to_string(&mut archive.by_index(0).unwrap(), &mut text)
+                            .unwrap();
+                        let mut found = Vec::new();
+                        for line in text.lines() {
+                            if let Some(rest) = line.strip_prefix("PokerStars Hand #") {
+                                if let Some(hid) = rest.split(':').next() {
+                                    found.push(hid.trim().to_string());
+                                }
+                            }
+                        }
+                        *slot.lock().unwrap() = found;
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/start",
+                post(|AxumPath(id): AxumPath<String>| async move {
+                    axum::Json(serde_json::json!({ "id": id, "status": "queued" }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}",
+                get(|AxumPath(id): AxumPath<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "name": "Alias Multiroom",
+                        "status": "done",
+                        "hands": 2,
+                        "mistakes": 2,
+                        "charged": 2,
+                        "hands_left": 9998
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/mistakes",
+                get(move || {
+                    let hids = up_hids_mis.lock().unwrap().clone();
+                    async move {
+                        let items: Vec<serde_json::Value> = hids
+                            .iter()
+                            .enumerate()
+                            .map(|(i, hid)| {
+                                serde_json::json!({
+                                    "hand_id": hid,
+                                    "zone": if i == 0 { "<10%" } else { "10-20%" },
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_dec_index": 1,
+                                    "hero_action_prob_avg": if i == 0 { 0.05 } else { 0.14 },
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "spot": { "street": "flop", "pot_bb": 5.0, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.05, "call": 0.0, "raise": 0.95, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.7, 0.2, 0.05] }
+                                    ]
+                                })
+                            })
+                            .collect();
+                        let total = items.len();
+                        axum::Json(serde_json::json!({
+                            "total": total,
+                            "size_lo": [0.25, 0.5, 0.75],
+                            "size_hi": [0.5, 0.75, 1.25],
+                            "mistakes": items
+                        }))
+                    }
+                }),
+            );
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        // --- SESSION 1: Create DB 1 + DB 2, create multi-room global alias, save last_subject_by_db ---
+        let alias_id: i64;
+        let db1_ps_uid: u64;
+        let db1_gg_uid: u64;
+        {
+            let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+            // Open DB 1 and import both rooms
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/databases",
+                    Some(&serde_json::json!({ "path": db1_path.display().to_string(), "create_if_missing": true, "activate": true })),
+                )
+                .await
+                .status,
+                200
+            );
+            let imp1 = http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_db1_ps.display().to_string(), "threads": 2 })),
+            )
+            .await;
+            assert_eq!(imp1.status, 200);
+            db1_ps_uid = imp1.json()["first_hand_uid"].as_u64().unwrap();
+
+            let imp2 = http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_db1_gg.display().to_string(), "threads": 2 })),
+            )
+            .await;
+            assert_eq!(imp2.status, 200);
+            db1_gg_uid = imp2.json()["first_hand_uid"].as_u64().unwrap();
+
+            // Create multi-room alias combining HeroPS (PokerStars) + HeroGG (GGPoker)
+            let created = http_request(
+                addr,
+                "POST",
+                "/api/aliases",
+                Some(&serde_json::json!({
+                    "name": "My MultiRoom",
+                    "members": [
+                        { "room": "pokerstars", "player_name": "HeroPS" },
+                        { "room": "ggpoker", "player_name": "HeroGG" }
+                    ]
+                })),
+            )
+            .await;
+            assert_eq!(created.status, 200, "create alias failed: {}", String::from_utf8_lossy(&created.body));
+            let cj = created.json();
+            alias_id = cj["alias_id"].as_i64().unwrap();
+            assert_eq!(cj["matched_members"], 2);
+            assert_eq!(cj["total_hands"], 2);
+
+            // Persist selected alias for DB 1 in server-side settings (`config.sqlite`)
+            let set_res = http_request(
+                addr,
+                "POST",
+                "/api/settings",
+                Some(&serde_json::json!({
+                    "set_last_subject": {
+                        "db_path": db1_path.display().to_string(),
+                        "subject": {
+                            "spec": { "kind": "alias", "alias_id": alias_id },
+                            "label": "My MultiRoom",
+                            "kindLabel": "Алиас",
+                            "hands": 2
+                        }
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(set_res.status, 200);
+
+            // Connect Bulochka key in Session 1
+            let conn = http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({
+                    "api_key": "vyk_alias_test_token_0000004242",
+                    "base_url": mock_base
+                })),
+            )
+            .await;
+            assert_eq!(conn.status, 200, "connect failed: {}", String::from_utf8_lossy(&conn.body));
+
+            // Shut down Session 1 completely (simulates closing Hand2Note 5 window!)
+            srv_handle.abort();
+        }
+
+        // --- SESSION 2 (FULL RESTART on SAME config.sqlite!): verify alias, last_subject, cross-DB & multi-room Vychitka! ---
+        {
+            let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+            // Even BEFORE activating any DB, global aliases must already be returned!
+            let al_before_db = http_request(addr, "GET", "/api/aliases", None).await;
+            assert_eq!(al_before_db.status, 200);
+            assert_eq!(al_before_db.json()["aliases"].as_array().unwrap().len(), 1);
+
+            // Re-open DB 1 after restart
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/databases",
+                    Some(&serde_json::json!({ "path": db1_path.display().to_string(), "create_if_missing": false, "activate": true })),
+                )
+                .await
+                .status,
+                200
+            );
+
+            // 1. Alias MUST still exist after restart with exact live hand count (2)
+            let al_list = http_request(addr, "GET", "/api/aliases", None).await;
+            assert_eq!(al_list.status, 200);
+            let arr = al_list.json()["aliases"].as_array().unwrap().clone();
+            assert_eq!(arr.len(), 1, "global alias must survive full server restart");
+            assert_eq!(arr[0]["alias_id"], alias_id);
+            assert_eq!(arr[0]["name"], "My MultiRoom");
+            assert_eq!(arr[0]["matched_members"], 2);
+            assert_eq!(arr[0]["total_hands"], 2);
+
+            // 2. Server-side `last_subject_by_db` MUST still remember the active Alias for DB 1!
+            let st_get = http_request(addr, "GET", "/api/settings", None).await;
+            assert_eq!(st_get.status, 200);
+            let map = st_get.json()["last_subject_by_db"].as_object().unwrap().clone();
+            assert_eq!(map.len(), 1);
+            let saved_entry = map.values().next().unwrap();
+            assert_eq!(saved_entry["spec"]["kind"], "alias");
+            assert_eq!(saved_entry["spec"]["alias_id"], alias_id);
+
+            // 3. Multi-room Alias Vychitka: preview -> start -> 2nd preview (0 new!) -> sync -> mistakes?alias_id -> badges(alias_id)
+            let prev1 = http_request(
+                addr,
+                "POST",
+                "/api/bulochka/vychitka/preview",
+                Some(&serde_json::json!({
+                    "subject": { "kind": "alias", "alias_id": alias_id }
+                })),
+            )
+            .await;
+            assert_eq!(prev1.status, 200);
+            let p1 = prev1.json();
+            assert_eq!(p1["eligible_mtt_nlh"], 2, "both PS and GG hands must be eligible");
+            assert_eq!(p1["new_to_send"], 2);
+            assert_eq!(p1["hero_player_ids"].as_array().unwrap().len(), 2);
+
+            let start = http_request(
+                addr,
+                "POST",
+                "/api/bulochka/vychitka/start",
+                Some(&serde_json::json!({
+                    "subject": { "kind": "alias", "alias_id": alias_id },
+                    "upload_name": "Alias Multiroom"
+                })),
+            )
+            .await;
+            assert_eq!(start.status, 200, "alias start failed: {}", String::from_utf8_lossy(&start.body));
+            assert_eq!(start.json()["hands_sent_total"], 2);
+
+            // Anti-double-charge across BOTH alias members!
+            let prev2 = http_request(
+                addr,
+                "POST",
+                "/api/bulochka/vychitka/preview",
+                Some(&serde_json::json!({
+                    "subject": { "kind": "alias", "alias_id": alias_id }
+                })),
+            )
+            .await;
+            assert_eq!(prev2.status, 200);
+            assert_eq!(prev2.json()["already_sent"], 2, "both alias members must be deduped!");
+            assert_eq!(prev2.json()["new_to_send"], 0);
+
+            // Sync upload -> BOTH rooms' mistakes must be stored under their respective hero_player_id
+            let sync = http_request(addr, "POST", "/api/bulochka/vychitka/sync/up_alias_1", None).await;
+            assert_eq!(sync.status, 200);
+            assert_eq!(sync.json()["status"], "done");
+
+            // Query mistakes filtered by `alias_id` -> MUST return BOTH hands (HeroPS + HeroGG)!
+            let mis = http_request(
+                addr,
+                "GET",
+                &format!("/api/bulochka/vychitka/mistakes?alias_id={alias_id}&zone=all"),
+                None,
+            )
+            .await;
+            assert_eq!(mis.status, 200);
+            let mis_items = mis.json()["items"].as_array().unwrap().clone();
+            assert_eq!(mis_items.len(), 2, "alias mistakes must include BOTH HeroPS and HeroGG: {mis_items:?}");
+            let mut hero_names: Vec<String> = mis_items
+                .iter()
+                .map(|m| m["hero_name"].as_str().unwrap().to_string())
+                .collect();
+            hero_names.sort();
+            assert_eq!(hero_names, vec!["HeroGG".to_string(), "HeroPS".to_string()]);
+
+            // Badges filtered by `alias_id` MUST return BOTH hands!
+            let badges = http_request(
+                addr,
+                "POST",
+                "/api/bulochka/badges",
+                Some(&serde_json::json!({
+                    "hand_uids": [db1_ps_uid, db1_gg_uid],
+                    "alias_id": alias_id
+                })),
+            )
+            .await;
+            assert_eq!(badges.status, 200);
+            let bmap = badges.json()["badges"].as_object().unwrap().clone();
+            assert_eq!(bmap.len(), 2, "badges with alias_id must cover both rooms");
+
+            // 4. Switch to DB 2 (completely different numeric player_ids!) -> global alias MUST still exist
+            //    and resolve by `(room_id, name)` strictly to `HeroPS` (1 hand, NOT DecoyOne)!
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/databases",
+                    Some(&serde_json::json!({ "path": db2_path.display().to_string(), "create_if_missing": true, "activate": true })),
+                )
+                .await
+                .status,
+                200
+            );
+            let imp_db2 = http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_db2.display().to_string(), "threads": 2 })),
+            )
+            .await;
+            assert_eq!(imp_db2.status, 200);
+            assert_eq!(imp_db2.json()["hands_inserted"], 2);
+
+            let al_db2 = http_request(addr, "GET", "/api/aliases", None).await.json();
+            assert_eq!(al_db2["aliases"].as_array().unwrap().len(), 1);
+            assert_eq!(al_db2["aliases"][0]["matched_members"], 1, "only HeroPS is in DB 2");
+            assert_eq!(al_db2["aliases"][0]["total_hands"], 1, "HeroPS has exactly 1 hand in DB 2");
+
+            // Graph query on DB 2 with global alias must return 1 hand (HeroPS's +1.5bb win, NOT DecoyOne's fold!)
+            let gr = http_request(
+                addr,
+                "POST",
+                "/api/players/graph",
+                Some(&serde_json::json!({
+                    "subject": { "kind": "alias", "alias_id": alias_id }
+                })),
+            )
+            .await;
+            assert_eq!(gr.status, 200);
+            assert_eq!(gr.json()["total_hands"], 1);
+            assert!(gr.json()["net_bb"].as_f64().unwrap() > 1.0, "HeroPS won blinds in DB 2");
+
+            // 5. Export `.pdpack.json` with aliases -> import into brand-new `config_fresh.sqlite`!
+            let exp = http_request(
+                addr,
+                "POST",
+                "/api/config/export",
+                Some(&serde_json::json!({
+                    "include_all_popups": false,
+                    "include_custom_stats": false,
+                    "include_sizing_buckets": false,
+                    "include_research_presets": false,
+                    "include_aliases": true,
+                    "output_path": pack_path.display().to_string()
+                })),
+            )
+            .await;
+            assert_eq!(exp.status, 200);
+            assert_eq!(exp.json()["aliases_count"], 1);
+
+            srv_handle.abort();
+        }
+
+        // --- SESSION 3: Fresh machine (`config_fresh.sqlite`) imports `.pdpack.json` -> alias transfers intact! ---
+        {
+            let (addr, srv_handle) = spawn_test_server(None, cfg_path_fresh).await;
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/databases",
+                    Some(&serde_json::json!({ "path": db1_path.display().to_string(), "create_if_missing": false, "activate": true })),
+                )
+                .await
+                .status,
+                200
+            );
+            assert_eq!(
+                http_request(addr, "GET", "/api/aliases", None)
+                    .await
+                    .json()["aliases"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                0
+            );
+            let imp_pack = http_request(
+                addr,
+                "POST",
+                "/api/config/import",
+                Some(&serde_json::json!({
+                    "file_path": pack_path.display().to_string(),
+                    "import_aliases": true
+                })),
+            )
+            .await;
+            assert_eq!(imp_pack.status, 200);
+            assert_eq!(imp_pack.json()["aliases_imported"], 1);
+
+            let restored = http_request(addr, "GET", "/api/aliases", None).await.json();
+            assert_eq!(restored["aliases"].as_array().unwrap().len(), 1);
+            assert_eq!(restored["aliases"][0]["name"], "My MultiRoom");
+            assert_eq!(restored["aliases"][0]["matched_members"], 2);
+            assert_eq!(restored["aliases"][0]["total_hands"], 2);
+
+            srv_handle.abort();
+        }
+
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn inspect_stat_pagination_beyond_50_and_batch_summaries_beyond_200() {
+        let dir = TempDir::new("pager_220");
+        let db_path = dir.0.join("pager_220.pddb");
+        let cfg_path = dir.0.join("config.sqlite");
+        let hh_path = dir.0.join("mtt_220.txt");
+
+        let total_hands: usize = 220;
+        let mut hh_buf = String::with_capacity(total_hands * 850);
+        for i in 0..total_hands {
+            let hand_num = 880_000_000u64 + i as u64;
+            let mins = i % 60;
+            let hours = (i / 60) % 24;
+            hh_buf.push_str(&format!(
+                "PokerStars Hand #{hand_num}: Tournament #9990001, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/20 {hours:02}:{mins:02}:00 ET\n\
+Table '9990001 1' 6-max Seat #1 is the button\n\
+Seat 1: HeroPager (10000 in chips)\n\
+Seat 2: VillPager (10000 in chips)\n\
+HeroPager: posts the ante 25\n\
+VillPager: posts the ante 25\n\
+HeroPager: posts small blind 100\n\
+VillPager: posts big blind 200\n\
+*** HOLE CARDS ***\n\
+Dealt to HeroPager [Ah Kd]\n\
+HeroPager: raises 300 to 500\n\
+VillPager: calls 300\n\
+*** FLOP *** [As 7d 2c]\n\
+VillPager: checks\n\
+HeroPager: bets 400\n\
+VillPager: folds\n\
+Uncalled bet (400) returned to HeroPager\n\
+HeroPager collected 1050 from pot\n\
+*** SUMMARY ***\n\
+Total pot 1050 | Rake 0\n\
+Board [As 7d 2c]\n\
+Seat 1: HeroPager (button) (small blind) collected (1050)\n\
+Seat 2: VillPager (big blind) folded on the Flop\n\n"
+            ));
+        }
+        std::fs::write(&hh_path, hh_buf).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": hh_path.display().to_string(), "threads": 2 })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["hands_inserted"], total_hands as u64);
+
+        let players = http_request(addr, "GET", "/api/players?q=HeroPager&limit=5", None)
+            .await
+            .json();
+        let hero_pid = players["players"][0]["player_id"].as_u64().unwrap();
+
+        // Page through all 220 hands with limit=50 -> 50, 50, 50, 50, 20 with ZERO duplicates/skips
+        let mut seen = std::collections::HashSet::new();
+        let mut all_uids = Vec::new();
+        let mut offset = 0usize;
+        for expected_len in [50usize, 50, 50, 50, 20] {
+            let r = http_request(
+                addr,
+                "POST",
+                "/api/stats/inspect",
+                Some(&serde_json::json!({
+                    "stat_id": "VPIP",
+                    "subject": { "kind": "player", "player_id": hero_pid },
+                    "hand_set": "action",
+                    "limit": 50,
+                    "offset": offset,
+                    "hands_only": offset > 0
+                })),
+            )
+            .await;
+            assert_eq!(r.status, 200);
+            let j = r.json();
+            assert_eq!(j["hands"]["total_count"].as_u64().unwrap(), total_hands as u64);
+            let items = j["hands"]["items"].as_array().unwrap();
+            assert_eq!(items.len(), expected_len, "page at offset {offset}");
+            for item in items {
+                let uid = item["hand_uid"].as_u64().unwrap();
+                assert!(seen.insert(uid), "duplicate hand_uid {uid} across pages");
+                all_uids.push(uid);
+            }
+            offset += items.len();
+        }
+        assert_eq!(all_uids.len(), total_hands);
+
+        // Single large page (limit=1000 > old 500 clamp) returns all 220 hands at once
+        let big = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "VPIP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "limit": 1000,
+                "offset": 0,
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(big.status, 200);
+        assert_eq!(big.json()["hands"]["items"].as_array().unwrap().len(), total_hands);
+
+        // Batch hand summaries accepts >200 uids without truncating at old 200 cap
+        let sums = http_request(
+            addr,
+            "POST",
+            "/api/hands/summaries",
+            Some(&serde_json::json!({
+                "hand_uids": all_uids,
+                "target_player_id": hero_pid
+            })),
+        )
+        .await;
+        assert_eq!(sums.status, 200);
+        assert_eq!(sums.json()["items"].as_array().unwrap().len(), total_hands);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn async_compact_job_progress_merges_segments_and_reclaims_rolled_back_hands() {
+        let dir = TempDir::new("async_compact_e2e");
+        let db_path = dir.0.join("compact_multi.pddb");
+        let cfg_path = dir.0.join("config.sqlite");
+
+        // Create 4 separate hand files -> 4 segments; roll back upload #2 -> 1 tombstoned segment
+        let make_hh = |base_num: u64, count: usize| {
+            let mut s = String::new();
+            for i in 0..count {
+                let n = base_num + i as u64;
+                s.push_str(&format!(
+                    "PokerStars Hand #{n}: Tournament #7770001, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/22 10:{:02}:00 ET\n\
+Table '7770001 1' 6-max Seat #1 is the button\n\
+Seat 1: HeroCmp (10000 in chips)\n\
+Seat 2: VillCmp (10000 in chips)\n\
+HeroCmp: posts small blind 100\n\
+VillCmp: posts big blind 200\n\
+*** HOLE CARDS ***\n\
+Dealt to HeroCmp [As Kd]\n\
+HeroCmp: raises 300 to 500\n\
+VillCmp: folds\n\
+Uncalled bet (300) returned to HeroCmp\n\
+HeroCmp collected 400 from pot\n\
+*** SUMMARY ***\n\
+Total pot 400 | Rake 0\n\
+Seat 1: HeroCmp (button) (small blind) collected (400)\n\
+Seat 2: VillCmp (big blind) folded before Flop\n\n",
+                    i % 60
+                ));
+            }
+            s
+        };
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let mut upload_ids = Vec::new();
+        for batch_idx in 0..4u64 {
+            let hh = dir.0.join(format!("batch_{batch_idx}.txt"));
+            std::fs::write(&hh, make_hh(550_000_000 + batch_idx * 100, 15)).unwrap();
+            let imp = http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh.display().to_string(), "threads": 2 })),
+            )
+            .await;
+            assert_eq!(imp.status, 200);
+            upload_ids.push(imp.json()["upload_id"].as_u64().unwrap());
+        }
+
+        // Roll back upload #2 (15 hands tombstoned)
+        let rb = http_request(
+            addr,
+            "POST",
+            &format!("/api/uploads/{}/rollback", upload_ids[1]),
+            None,
+        )
+        .await;
+        assert_eq!(rb.status, 200);
+        assert_eq!(rb.json()["rolled_back"], true);
+
+        // Start async compaction job via /api/compact/start
+        let start = http_request(addr, "POST", "/api/compact/start", None).await;
+        assert_eq!(start.status, 200);
+        let job_id = start.json()["job_id"].as_str().unwrap().to_string();
+
+        // Poll until completion (<= 5s)
+        let mut final_status = serde_json::Value::Null;
+        for _ in 0..100 {
+            let st = http_request(addr, "GET", &format!("/api/compact/jobs/{job_id}"), None).await;
+            assert_eq!(st.status, 200);
+            let j = st.json();
+            if j["status"].as_str() != Some("running") {
+                final_status = j;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        assert_eq!(final_status["status"], "done");
+        assert_eq!(final_status["phase"], "done");
+        assert_eq!(final_status["segments_total"], 4);
+        assert_eq!(final_status["segments_after"], 1);
+        assert_eq!(final_status["hands_kept"], 45);
+        assert_eq!(final_status["hands_purged"], 15);
+
+        // Verify list_compact_jobs includes our job and active DB now shows 1 segment & 0 tombstoned hands
+        let jobs = http_request(addr, "GET", "/api/compact/jobs", None).await.json();
+        assert!(jobs["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["job_id"] == job_id));
+        let dbs = http_request(addr, "GET", "/api/databases", None).await.json();
+        let active_db = dbs["databases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["is_active"] == true)
+            .unwrap();
+        assert_eq!(active_db["active_segments"], 1);
+        assert_eq!(active_db["total_hands"], 45);
+        assert_eq!(active_db["tombstoned_hands"], 0);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn inspect_stat_single_pass_and_cache_invalidation() {
+        let dir = TempDir::new("inspect_cache_v5025");
+        let db_path = dir.0.join("inspect_cache.pddb");
+        let cfg_path = dir.0.join("config.sqlite");
+        let make_hh = |base_num: u64, count: usize| {
+            let mut s = String::new();
+            for i in 0..count {
+                let n = base_num + i as u64;
+                s.push_str(&format!(
+                    "PokerStars Hand #{n}: Tournament #8880001, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/25 11:{:02}:00 ET\n\
+Table '8880001 1' 6-max Seat #1 is the button\n\
+Seat 1: HeroCache (10000 in chips)\n\
+Seat 2: VillCache (10000 in chips)\n\
+HeroCache: posts small blind 100\n\
+VillCache: posts big blind 200\n\
+*** HOLE CARDS ***\n\
+Dealt to HeroCache [As Kd]\n\
+HeroCache: raises 300 to 500\n\
+VillCache: calls 300\n\
+*** FLOP *** [Ah 7d 2c]\n\
+VillCache: checks\n\
+HeroCache: bets 400\n\
+VillCache: folds\n\
+Uncalled bet (400) returned to HeroCache\n\
+HeroCache collected 1000 from pot\n\
+*** SUMMARY ***\n\
+Total pot 1000 | Rake 0\n\
+Seat 1: HeroCache (button) (small blind) collected (1000)\n\
+Seat 2: VillCache (big blind) folded on the Flop\n\n",
+                    i % 60
+                ));
+            }
+            s
+        };
+
+        let f1 = dir.0.join("b1.txt");
+        let f2 = dir.0.join("b2.txt");
+        std::fs::write(&f1, make_hh(55000001, 10)).unwrap();
+        std::fs::write(&f2, make_hh(55000101, 5)).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": f1.display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 1. Cold single-pass inspect returns exact 10/10 CBET_FLOP + 10 hands
+        let req_body = serde_json::json!({
+            "stat_id": "CBET_FLOP",
+            "subject": { "kind": "all" },
+            "hand_set": "action",
+            "limit": 50,
+            "offset": 0
+        });
+        let r1 = http_request(addr, "POST", "/api/stats/inspect", Some(&req_body)).await;
+        assert_eq!(r1.status, 200);
+        let j1 = r1.json();
+        assert_eq!(j1["stat"]["actions"], 10);
+        assert_eq!(j1["stat"]["opps"], 10);
+        assert_eq!(j1["hands"]["total_count"], 10);
+        assert_eq!(j1["hands"]["items"].as_array().unwrap().len(), 10);
+
+        // 2. Second identical call hits `inspect_stat_cache` and returns bit-for-bit identical payload
+        let r2 = http_request(addr, "POST", "/api/stats/inspect", Some(&req_body)).await;
+        assert_eq!(r2.status, 200);
+        assert_eq!(r2.json(), j1);
+
+        // 3. Ingesting 5 more hands changes `db_snapshot_sig` -> cache auto-invalidates -> 15/15!
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": f2.display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+        let r3 = http_request(addr, "POST", "/api/stats/inspect", Some(&req_body)).await;
+        assert_eq!(r3.status, 200);
+        let j3 = r3.json();
+        assert_eq!(j3["stat"]["actions"], 15);
+        assert_eq!(j3["stat"]["opps"], 15);
+        assert_eq!(j3["hands"]["total_count"], 15);
+        assert_eq!(j3["hands"]["items"].as_array().unwrap().len(), 15);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn e2e_v5026_nested_folders_pots_report_custom_popup_and_auto_import() {
+        let tmp = TempDir::new("v5026_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db1_path = tmp.0.join("hero_main.pddb");
+        let db2_path = tmp.0.join("other_db.pddb");
+        let watch_dir = tmp.0.join("gg_drop_folder");
+        std::fs::create_dir_all(&watch_dir).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+        // 1. Create and activate DB1
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db1_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 2. AUTO-IMPORT: drop an anonymous GG/PokerStars "Hero" hand into watch folder with Hero -> TylerHero rename!
+        let gg_hand_1 = "\
+PokerStars Hand #990001001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:00 UTC
+Table 'Drop1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: VilA ($100.00 in chips)
+Seat 3: VilB ($100.00 in chips)
+VilA: posts small blind $0.50
+VilB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises $2.00 to $3.00
+VilA: calls $2.50
+VilB: calls $2.00
+*** FLOP *** [Ah Kd 4c]
+VilA: checks
+VilB: checks
+Hero: bets $6.00
+VilA: calls $6.00
+VilB: calls $6.00
+*** TURN *** [Ah Kd 4c] [7d]
+VilA: checks
+VilB: checks
+Hero: bets $20.00
+VilA: calls $20.00
+VilB: folds
+*** RIVER *** [Ah Kd 4c 7d] [2s]
+VilA: checks
+Hero: bets $35.00
+VilA: folds
+Uncalled bet ($35.00) returned to Hero
+Hero collected $65.00 from pot
+*** SUMMARY ***
+Total pot $67.00 | Rake $2.00
+Board [Ah Kd 4c 7d 2s]
+";
+        let drop_file = watch_dir.join("session1.txt");
+        std::fs::write(&drop_file, gg_hand_1).unwrap();
+
+        let add_wf = http_request(
+            addr,
+            "POST",
+            "/api/auto-import/folders",
+            Some(&serde_json::json!({
+                "path": watch_dir.display().to_string(),
+                "label": "GG Drop",
+                "enabled": true,
+                "target_db_path": db1_path.display().to_string(),
+                "rename_hero_to": "TylerHero",
+                "store_raw_text": true
+            })),
+        )
+        .await;
+        assert_eq!(add_wf.status, 200);
+        assert_eq!(add_wf.json()["config"]["enabled"], true);
+
+        let scan1 = http_request(
+            addr,
+            "POST",
+            "/api/auto-import/scan-now",
+            Some(&serde_json::json!({ "force_immediate": true })),
+        )
+        .await;
+        assert_eq!(scan1.status, 200);
+        assert_eq!(scan1.json()["ran"], true);
+        assert_eq!(scan1.json()["hands_inserted"], 1);
+        assert_eq!(scan1.json()["files_processed"], 1);
+
+        // Second immediate scan on unchanged file -> 0 files processed!
+        let scan2 = http_request(
+            addr,
+            "POST",
+            "/api/auto-import/scan-now",
+            Some(&serde_json::json!({ "force_immediate": true })),
+        )
+        .await;
+        assert_eq!(scan2.status, 200);
+        assert_eq!(scan2.json()["hands_inserted"], 0);
+        assert_eq!(scan2.json()["files_processed"], 0);
+
+        // Append a second all-in preflop hand to the SAME file -> incremental import adds strictly +1 hand!
+        let gg_hand_2 = "\n\
+PokerStars Hand #990001002: Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:05:00 UTC
+Table 'Drop1' 6-max Seat #1 is the button
+Seat 1: Hero ($50.00 in chips)
+Seat 2: VilA ($50.00 in chips)
+Hero: posts small blind $0.50
+VilA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Qc Qd]
+Hero: raises $49.50 to $50.00 and is all-in
+VilA: calls $49.00 and is all-in
+*** FLOP *** [Ac 9h 2d]
+*** TURN *** [Ac 9h 2d] [5s]
+*** RIVER *** [Ac 9h 2d 5s] [3c]
+*** SHOW DOWN ***
+Hero: shows [Qc Qd] (a pair of Queens)
+VilA: shows [As Kh] (a pair of Aces)
+VilA collected $98.00 from pot
+*** SUMMARY ***
+Total pot $100.00 | Rake $2.00
+Board [Ac 9h 2d 5s 3c]
+";
+        std::fs::write(&drop_file, format!("{gg_hand_1}{gg_hand_2}")).unwrap();
+        let scan3 = http_request(
+            addr,
+            "POST",
+            "/api/auto-import/scan-now",
+            Some(&serde_json::json!({ "force_immediate": true })),
+        )
+        .await;
+        assert_eq!(scan3.status, 200);
+        assert_eq!(scan3.json()["hands_inserted"], 1);
+        assert_eq!(scan3.json()["hands_deduped"], 1);
+
+        // Verify Hero was renamed to TylerHero!
+        let players = http_request(addr, "GET", "/api/players?q=TylerHero", None).await;
+        assert_eq!(players.status, 200);
+        let plist = players.json()["players"].as_array().unwrap().clone();
+        assert_eq!(plist.len(), 1, "Hero must be renamed to TylerHero: {plist:?}");
+        assert_eq!(plist[0]["name"], "TylerHero");
+        let hero_pid = plist[0]["player_id"].as_u64().unwrap();
+
+        // 3. NATIVE POTS REPORT + STAS FILTERS + SAVE IN NESTED FOLDER + PORTABLE EXPORT/IMPORT
+        let pots_req = serde_json::json!({
+            "subject": { "kind": "player", "player_id": hero_pid },
+            "stack_edges_bb": [30.0, 75.0],
+            "pot_edges_bb": [20.0, 80.0],
+            "save": true,
+            "title": "Tyler Pots Audit",
+            "folder": "Postflop/Stas",
+            "save_preset_name": "Stas Template 1",
+            "save_preset_folder": "Templates/Stas"
+        });
+        let pr = http_request(addr, "POST", "/api/research/pots-report", Some(&pots_req)).await;
+        assert_eq!(pr.status, 200);
+        let pj = pr.json();
+        assert_eq!(pj["report"]["matched_hands"], 2);
+        let saved_run_id = pj["saved_run_id"].as_i64().unwrap();
+        let saved_preset_id = pj["saved_preset"]["preset_id"].as_i64().unwrap();
+        assert_eq!(pj["saved_preset"]["folder"], "Templates/Stas");
+        // Check canonical PokerLens Stas filters:
+        // hand 1 is 3-way flop with net +36 bb (`net_gt_30`, `way3_flop`), hand 2 is `allin_pf`!
+        let stas_rows = pj["report"]["by_stas_filters"].as_array().unwrap();
+        let net_gt_30 = stas_rows.iter().find(|r| r["key"] == "net_gt_30").unwrap();
+        let way3 = stas_rows.iter().find(|r| r["key"] == "way3_flop").unwrap();
+        let allin_pf = stas_rows.iter().find(|r| r["key"] == "allin_pf").unwrap();
+        assert_eq!(net_gt_30["hands"], 1, "hand 1 (+36 bb net) must hit Stas >30 bb filter");
+        assert_eq!(way3["hands"], 1, "hand 1 must hit Stas 3-way flop");
+        assert_eq!(allin_pf["hands"], 1, "hand 2 must hit Stas all-in preflop");
+        assert_eq!(pj["report"]["top_won"].as_array().unwrap().len(), 1);
+        assert_eq!(pj["report"]["top_lost"].as_array().unwrap().len(), 1);
+
+        // Filter specifically for Won >= 20 bb postflop (HM2 preset!) -> strictly hand 1!
+        let hm2_won = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "saw_flop": "only",
+                "allin_preflop": "exclude",
+                "min_won_bb": 20.0
+            })),
+        )
+        .await;
+        assert_eq!(hm2_won.status, 200);
+        assert_eq!(hm2_won.json()["report"]["matched_hands"], 1);
+
+        // Verify canonical Stas tag JSON names (`net_2_13`, `net_gt_30`, `way3_flop`) AND legacy alias `inv_2_13`!
+        let stas_net = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "stas_tags": ["net_2_13"]
+            })),
+        )
+        .await;
+        assert_eq!(stas_net.status, 200);
+        assert_eq!(stas_net.json()["report"]["matched_hands"], 0);
+
+        let stas_inv_alias = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "stas_tags": ["inv_2_13"]
+            })),
+        )
+        .await;
+        assert_eq!(stas_inv_alias.status, 200, "legacy alias inv_2_13 must remain deserializable");
+        assert_eq!(stas_inv_alias.json()["report"]["matched_hands"], 0);
+
+        let stas_gt30 = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "stas_tags": ["net_gt_30"]
+            })),
+        )
+        .await;
+        assert_eq!(stas_gt30.status, 200);
+        assert_eq!(stas_gt30.json()["report"]["matched_hands"], 1);
+
+        let stas_3w = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "stas_tags": ["way3_flop"]
+            })),
+        )
+        .await;
+        assert_eq!(stas_3w.status, 200);
+        assert_eq!(stas_3w.json()["report"]["matched_hands"], 1);
+
+        // Tournament hash backfill endpoint smoke check
+        let bf = http_request(addr, "POST", "/api/databases/backfill-tournaments", None).await;
+        assert_eq!(bf.status, 200);
+        assert_eq!(bf.json()["ok"], true);
+
+        // Uncapped paginated hands endpoint: page 1 (limit=1) -> total_count=2, has_more=true; page 2 -> has_more=false; drill=way3_flop -> 1 hand!
+        let hands_p1 = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "sort": "won_desc",
+                "offset": 0,
+                "limit": 1
+            })),
+        )
+        .await;
+        assert_eq!(hands_p1.status, 200);
+        let hp1 = hands_p1.json();
+        assert_eq!(hp1["total_count"], 2);
+        assert_eq!(hp1["has_more"], true);
+        assert_eq!(hp1["items"].as_array().unwrap().len(), 1);
+        let uid1 = hp1["items"][0]["hand_uid"].as_u64().unwrap();
+
+        let hands_p2 = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "sort": "won_desc",
+                "offset": 1,
+                "limit": 1
+            })),
+        )
+        .await;
+        assert_eq!(hands_p2.status, 200);
+        let hp2 = hands_p2.json();
+        assert_eq!(hp2["total_count"], 2);
+        assert_eq!(hp2["has_more"], false);
+        assert_eq!(hp2["items"].as_array().unwrap().len(), 1);
+        assert_ne!(hp2["items"][0]["hand_uid"].as_u64().unwrap(), uid1);
+
+        let hands_drill = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "drill": { "kind": "stas_tag", "tag": "way3_flop" },
+                "sort": "pot_desc",
+                "offset": 0,
+                "limit": 50
+            })),
+        )
+        .await;
+        assert_eq!(hands_drill.status, 200);
+        assert_eq!(hands_drill.json()["total_count"], 1);
+        assert_eq!(hands_drill.json()["has_more"], false);
+
+        // 4. NESTED FOLDERS CRUD: create child, cascade rename, safe delete (moves items up!)
+        let cf = http_request(
+            addr,
+            "POST",
+            "/api/research/folders",
+            Some(&serde_json::json!({ "scope": "runs", "folder": "Postflop/Stas/Deep" })),
+        )
+        .await;
+        assert_eq!(cf.status, 200);
+
+        let rf = http_request(
+            addr,
+            "PUT",
+            "/api/research/folders",
+            Some(&serde_json::json!({
+                "scope": "runs",
+                "old_folder": "Postflop/Stas",
+                "new_folder": "Postflop/Renamed"
+            })),
+        )
+        .await;
+        assert_eq!(rf.status, 200);
+        let run_after_rename = http_request(addr, "GET", &format!("/api/research/{saved_run_id}"), None).await;
+        assert_eq!(run_after_rename.json()["folder"], "Postflop/Renamed");
+
+        let df = http_request(
+            addr,
+            "DELETE",
+            "/api/research/folders",
+            Some(&serde_json::json!({
+                "scope": "runs",
+                "folder": "Postflop/Renamed"
+            })),
+        )
+        .await;
+        assert_eq!(df.status, 200);
+        // Deleting "Postflop/Renamed" must move its saved report UP to "Postflop" (never delete it!)
+        let run_after_del = http_request(addr, "GET", &format!("/api/research/{saved_run_id}"), None).await;
+        assert_eq!(run_after_del.status, 200);
+        assert_eq!(run_after_del.json()["folder"], "Postflop");
+
+        // Move run to root ""
+        let mv = http_request(
+            addr,
+            "PATCH",
+            &format!("/api/research/{saved_run_id}/folder"),
+            Some(&serde_json::json!({ "folder": "" })),
+        )
+        .await;
+        assert_eq!(mv.status, 200);
+        assert_eq!(mv.json()["folder"], "");
+
+        // Export computed report (.pdreport.json) and import it into an empty second DB2!
+        let exp_rep = http_request(addr, "GET", &format!("/api/research/{saved_run_id}/export"), None).await;
+        assert_eq!(exp_rep.status, 200);
+        let rep_json = exp_rep.json();
+        assert_eq!(rep_json["format"], "hand2note5-research-report/v1");
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db2_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        // Also confirm target-DB isolation: auto-import bound to DB1 does NOT import into DB2!
+        let scan_db2 = http_request(
+            addr,
+            "POST",
+            "/api/auto-import/scan-now",
+            Some(&serde_json::json!({ "force_immediate": true })),
+        )
+        .await;
+        assert_eq!(scan_db2.status, 200);
+        assert_eq!(scan_db2.json()["hands_inserted"], 0);
+
+        let imp_rep = http_request(
+            addr,
+            "POST",
+            "/api/research/import",
+            Some(&serde_json::json!({
+                "report": rep_json,
+                "folder": "Shared/FromFriend"
+            })),
+        )
+        .await;
+        assert_eq!(imp_rep.status, 200);
+        assert_eq!(imp_rep.json()["folder"], "Shared/FromFriend");
+        assert_eq!(imp_rep.json()["title"], "Tyler Pots Audit");
+
+        // 5. OPEN CUSTOM POPUP CRUD (POST + PUT) + TRANSITIVE AUTO-BUNDLED CUSTOM STAT EXPORT
+        let create_cs1 = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "MY_TEST_EXPR",
+                "name": "My Test Expr",
+                "group": "Custom",
+                "kind": "expression",
+                "expression": { "formula": "Value(VPIP) + Value(PFR)" }
+            })),
+        )
+        .await;
+        assert_eq!(create_cs1.status, 200, "create_cs1: {}", String::from_utf8_lossy(&create_cs1.body));
+
+        let create_cs2 = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "MY_TEST_EXPR_DERIVED",
+                "name": "My Derived Expr",
+                "group": "Custom",
+                "kind": "expression",
+                "expression": { "formula": "Value(MY_TEST_EXPR) / 2" }
+            })),
+        )
+        .await;
+        assert_eq!(create_cs2.status, 200, "create_cs2: {}", String::from_utf8_lossy(&create_cs2.body));
+
+        let create_pop = http_request(
+            addr,
+            "POST",
+            "/api/popups",
+            Some(&serde_json::json!({
+                "name": "Agent Custom Popup",
+                "pages": [{
+                    "id": "p1",
+                    "title": "Main",
+                    "path": "Main",
+                    "tab_id": 1,
+                    "rows": 2,
+                    "cols": 2,
+                    "cells": [
+                        {
+                            "row": 0, "col": 0, "row_span": 1, "col_span": 2,
+                            "content": { "kind": "text", "text": "Header", "text_kind": "plain" },
+                            "style": {}
+                        },
+                        {
+                            "row": 1, "col": 0, "row_span": 1, "col_span": 1,
+                            "content": { "kind": "bound_stat", "stat_key": "MY_TEST_EXPR_DERIVED" },
+                            "style": {}
+                        },
+                        {
+                            "row": 1, "col": 1, "row_span": 1, "col_span": 1,
+                            "content": { "kind": "bound_stat", "stat_key": "UNKNOWN_STAT_XYZ" },
+                            "style": {}
+                        }
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(create_pop.status, 200);
+        let pop_id = create_pop.json()["popup"]["popup_id"].as_i64().unwrap();
+        assert_eq!(
+            create_pop.json()["warnings"].as_array().unwrap().len(),
+            1,
+            "unknown stat warning must be returned"
+        );
+
+        // Duplicate name on POST /api/popups MUST return 409 Conflict (never silently overwrite!)
+        let dup_pop = http_request(
+            addr,
+            "POST",
+            "/api/popups",
+            Some(&serde_json::json!({
+                "name": "Agent Custom Popup",
+                "pages": [{
+                    "id": "p1",
+                    "title": "Main",
+                    "path": "Main",
+                    "tab_id": 1,
+                    "rows": 1,
+                    "cols": 1,
+                    "cells": []
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(dup_pop.status, 409, "duplicate popup name on POST must return 409 Conflict");
+
+        // Update via PUT /api/popups/{id} removing the unknown stat
+        let upd_pop = http_request(
+            addr,
+            "PUT",
+            &format!("/api/popups/{pop_id}"),
+            Some(&serde_json::json!({
+                "name": "Agent Custom Popup v2",
+                "pages": [{
+                    "id": "p1",
+                    "title": "Main",
+                    "path": "Main",
+                    "tab_id": 1,
+                    "rows": 2,
+                    "cols": 2,
+                    "cells": [
+                        {
+                            "row": 0, "col": 0, "row_span": 1, "col_span": 2,
+                            "content": { "kind": "bound_stat", "stat_key": "MY_TEST_EXPR_DERIVED" },
+                            "style": {}
+                        }
+                    ]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(upd_pop.status, 200);
+        assert_eq!(upd_pop.json()["popup"]["name"], "Agent Custom Popup v2");
+        assert_eq!(upd_pop.json()["warnings"].as_array().unwrap().len(), 0);
+
+        // Export ONLY that popup with `include_custom_stats: false` -> BOTH MY_TEST_EXPR_DERIVED AND MY_TEST_EXPR MUST auto-bundle!
+        // Also export our saved foldered preset and verify its folder round-trips in `.pdpack.json`!
+        let exp_pack = http_request(
+            addr,
+            "POST",
+            "/api/config/export",
+            Some(&serde_json::json!({
+                "popup_ids": [pop_id],
+                "include_all_popups": false,
+                "include_custom_stats": false,
+                "include_sizing_buckets": false,
+                "include_research_presets": true,
+                "preset_ids": [saved_preset_id],
+                "include_aliases": false
+            })),
+        )
+        .await;
+        assert_eq!(exp_pack.status, 200);
+        let epj = exp_pack.json();
+        assert_eq!(epj["popups_count"], 1);
+        assert_eq!(
+            epj["custom_stats_count"], 2,
+            "referenced custom stat + its transitive expression dependency must auto-bundle on single-popup export!"
+        );
+        assert_eq!(epj["pack"]["research_presets"][0]["folder"], "Templates/Stas");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bulochka_cabinet_sync_school_dedup_and_missing_hand_import() {
+        let mark_pushed: Arc<std::sync::Mutex<Option<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let mark_pushed_srv = mark_pushed.clone();
+        let uploaded_zip_text: Arc<std::sync::Mutex<String>> =
+            Arc::new(std::sync::Mutex::new(String::new()));
+        let uploaded_zip_srv = uploaded_zip_text.clone();
+
+        let missing_cabinet_hand_raw = "\
+PokerStars Hand #9100009999: Tournament #777001, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/27 14:15:00 UTC [2026/11/27 14:15:00 UTC]
+Table '777001 1' 6-max Seat #1 is the button
+Seat 1: SchoolHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SchoolHero [Ah Kd]
+SchoolHero: raises 50 to 100
+VilA: folds
+VilB: calls 50
+*** FLOP *** [As 7d 2c]
+VilB: checks
+SchoolHero: checks
+*** TURN *** [As 7d 2c] [9h]
+VilB: checks
+SchoolHero: checks
+*** RIVER *** [As 7d 2c 9h] [3s]
+VilB: checks
+SchoolHero: checks
+*** SHOW DOWN ***
+VilB: shows [Qh Jc] (high card Ace)
+SchoolHero: shows [Ah Kd] (a pair of Aces)
+SchoolHero collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [As 7d 2c 9h 3s]
+Seat 1: SchoolHero (button) showed [Ah Kd] and won (225)
+Seat 2: VilA (small blind) folded before Flop
+Seat 3: VilB (big blind) showed [Qh Jc] and lost
+";
+        let missing_raw_srv = missing_cabinet_hand_raw.to_string();
+
+        // 2026-11-28 12:00:00 UTC = 15:00 MSK watermark
+        let last_hand_at_ms = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
+            .unwrap()
+            .timestamp()
+            * 1000;
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let mock_base_for_url = mock_base.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "7777",
+                        "hands_left": 150000,
+                        "hands_held": 0,
+                        "eval_left": null,
+                        "credits_balance": 20,
+                        "credits_held": 0,
+                        "plan": { "kind": "school", "name": "GTFO", "expires_at": "2026-12-31T00:00:00Z", "renews": true },
+                        "coach_mode": false,
+                        "trial": { "active": false, "ask_models_allowed": [] }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "role": "student",
+                        "target": "schoolhero",
+                        "label": "SchoolHero",
+                        "school_auto_upload": true,
+                        "total_hands": 12000,
+                        "first_day": "2026-11-27",
+                        "last_day": "2026-11-28",
+                        "last_hand_at": last_hand_at_ms,
+                        "days": { "2026-11-27": 800, "2026-11-28": 400 },
+                        "months": [
+                            { "month": "2026-11", "count_10": 2, "count_20": 0, "version_10": "sha:v1", "version_20": "" }
+                        ],
+                        "updated_at": last_hand_at_ms
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/mistakes",
+                get(move |axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let raw_m = missing_raw_srv.clone();
+                    async move {
+                        // Simulate bulochka.gg's 3.5 MB byte-cap pagination: return 1 item per page
+                        // with `has_more: true, next_offset: 1` even though client requested `limit=200`!
+                        // Also tag 9100001001 as `"GGPoker"` while local DB has `Room::PokerStars` to verify
+                        // room-agnostic dedup fallback for translated school auto-upload hands.
+                        let off: usize = params
+                            .get("offset")
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let (mistakes_arr, has_more, next_offset) = if off == 0 {
+                            (
+                                vec![serde_json::json!({
+                                    "hand_id": "9100001001",
+                                    "room": "GGPoker",
+                                    "nick": "SchoolHero",
+                                    "flag_key": "fk_1001",
+                                    "done": true,
+                                    "starred": true,
+                                    "zone": "<10%",
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.05,
+                                    "hero_dec_index": 1,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "tournament_type": "fz",
+                                    "bounty": false,
+                                    "spot": { "street": "flop", "pot_bb": 4.5, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.05, "call": 0.0, "raise": 0.95, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.1, 0.75, 0.1, 0.0, 0.0] }
+                                    ]
+                                })],
+                                true,
+                                serde_json::json!(1),
+                            )
+                        } else {
+                            (
+                                vec![serde_json::json!({
+                                    "hand_id": "9100009999",
+                                    "room": "PokerStars",
+                                    "nick": "SchoolHero",
+                                    "flag_key": "fk_9999",
+                                    "done": false,
+                                    "starred": false,
+                                    "zone": "<10%",
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.04,
+                                    "hero_dec_index": 1,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "tournament_type": "fz",
+                                    "bounty": false,
+                                    "spot": { "street": "flop", "pot_bb": 4.5, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.04, "call": 0.0, "raise": 0.96, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.1, 0.76, 0.1, 0.0, 0.0] }
+                                    ],
+                                    "hand_history": raw_m
+                                })],
+                                false,
+                                serde_json::Value::Null,
+                            )
+                        };
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "month": "2026-11",
+                            "threshold": "20",
+                            "total": 2,
+                            "offset": off,
+                            "returned": mistakes_arr.len(),
+                            "has_more": has_more,
+                            "next_offset": next_offset,
+                            "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                            "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                            "mistakes": mistakes_arr
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/marks",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let slot = mark_pushed_srv.clone();
+                    async move {
+                        *slot.lock().unwrap() = Some(body);
+                        axum::Json(serde_json::json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/url",
+                post(move || {
+                    let base = mock_base_for_url.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "up_school_1",
+                            "files": [{ "upload_url": format!("{base}/mock-school-put") }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mock-school-put",
+                axum::routing::put(move |body: axum::body::Bytes| {
+                    let slot = uploaded_zip_srv.clone();
+                    async move {
+                        let cursor = std::io::Cursor::new(body.to_vec());
+                        if let Ok(mut zr) = zip::ZipArchive::new(cursor) {
+                            if let Ok(mut f) = zr.by_index(0) {
+                                use std::io::Read as _;
+                                let mut s = String::new();
+                                let _ = f.read_to_string(&mut s);
+                                *slot.lock().unwrap() = s;
+                            }
+                        }
+                        axum::http::StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/start",
+                post(|| async { axum::Json(serde_json::json!({ "ok": true, "status": "queued" })) }),
+            );
+
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let tmp = TempDir::new("bulochka_cabinet_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("school_hero.pddb");
+        let hh_file = tmp.0.join("local_hands.txt");
+        // Local DB has:
+        // 1) Hand #9100001001 on 2026-11-27 (already analyzed by school auto-upload!)
+        // 2) Hand #9100001002 on 2026-11-28 10:00 UTC (before 12:00 UTC watermark -> already covered by cabinet!)
+        // 3) Hand #9100001003 on 2026-11-28 16:00 UTC (fresh evening hand AFTER watermark -> NEW!)
+        let local_hh = "\
+PokerStars Hand #9100001001: Tournament #777001, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/27 18:00:00 UTC [2026/11/27 18:00:00 UTC]
+Table '777001 1' 6-max Seat #1 is the button
+Seat 1: SchoolHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SchoolHero [As Ks]
+SchoolHero: raises 50 to 100
+VilA: folds
+VilB: calls 50
+*** FLOP *** [Ac 7d 2h]
+VilB: checks
+SchoolHero: checks
+*** TURN *** [Ac 7d 2h] [9c]
+VilB: checks
+SchoolHero: checks
+*** RIVER *** [Ac 7d 2h 9c] [3d]
+VilB: checks
+SchoolHero: checks
+*** SHOW DOWN ***
+VilB: shows [Qh Jc] (high card Ace)
+SchoolHero: shows [As Ks] (a pair of Aces)
+SchoolHero collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [Ac 7d 2h 9c 3d]
+
+PokerStars Hand #9100001002: Tournament #777002, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/28 10:00:00 UTC [2026/11/28 10:00:00 UTC]
+Table '777002 1' 6-max Seat #1 is the button
+Seat 1: SchoolHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SchoolHero [Qs Qd]
+SchoolHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to SchoolHero
+SchoolHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+
+PokerStars Hand #9100001003: Tournament #777003, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/28 16:00:00 UTC [2026/11/28 16:00:00 UTC]
+Table '777003 1' 6-max Seat #1 is the button
+Seat 1: SchoolHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SchoolHero [Js Jd]
+SchoolHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to SchoolHero
+SchoolHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+";
+        std::fs::write(&hh_file, local_hh).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+        let pl = http_request(addr, "GET", "/api/players?q=SchoolHero", None).await;
+        let hero_pid = pl.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // Connect school key against mock upstream
+        let conn = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/connect",
+            Some(&serde_json::json!({
+                "api_key": "vyk_school_test_key_0123456789abcdef",
+                "base_url": mock_base
+            })),
+        )
+        .await;
+        assert_eq!(conn.status, 200);
+
+        // 1. BEFORE cabinet sync: school account MUST block accidental re-upload!
+        let prev_before = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({ "subject": { "kind": "player", "player_id": hero_pid } })),
+        )
+        .await;
+        assert_eq!(prev_before.status, 200);
+        assert_eq!(prev_before.json()["cabinet_sync_required"], true);
+        assert_eq!(prev_before.json()["will_send"], 0);
+
+        // 2. Sync cabinet -> matches local 9100001001 AND auto-imports missing 9100009999!
+        let sync1 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/sync-cabinet",
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(sync1.status, 200);
+        let sj1 = sync1.json();
+        assert_eq!(sj1["supports_cabinet_api"], true);
+        assert_eq!(sj1["months_synced"], 1);
+        assert_eq!(sj1["mistakes_fetched"], 2);
+        assert_eq!(sj1["mistakes_matched_local"], 2);
+        assert_eq!(sj1["hands_imported"], 1);
+        assert_eq!(sj1["mistakes_unmatched"], 0);
+
+        // 3. Second sync is incremental -> 0 months re-downloaded!
+        let sync2 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/sync-cabinet",
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(sync2.status, 200);
+        assert_eq!(sync2.json()["months_synced"], 0);
+
+        // 4. Local mistakes now include BOTH synced hands, preserving done/starred!
+        let mistakes = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/vychitka/mistakes?hero_player_id={hero_pid}&zone=all"),
+            None,
+        )
+        .await;
+        assert_eq!(mistakes.status, 200);
+        let m_items = mistakes.json()["items"].as_array().unwrap().clone();
+        assert_eq!(m_items.len(), 2);
+        let m_1001 = m_items
+            .iter()
+            .find(|x| x["eval"]["hand_id"] == "9100001001")
+            .unwrap();
+        assert_eq!(m_1001["reviewed"], true);
+        assert_eq!(m_1001["starred"], true);
+        let uid_1001 = m_1001["hand_uid"].as_u64().unwrap();
+
+        // 5. AFTER cabinet sync: preview excludes 9100001001, 9100009999 (already_sent) AND 9100001002 (covered by cabinet day+watermark),
+        // leaving ONLY fresh evening hand 9100001003!
+        let prev_after = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({ "subject": { "kind": "player", "player_id": hero_pid } })),
+        )
+        .await;
+        assert_eq!(prev_after.status, 200);
+        let pa = prev_after.json();
+        assert_eq!(pa["cabinet_sync_required"], false);
+        assert_eq!(pa["already_in_cabinet"], 1, "9100001002 before watermark must be protected as already_in_cabinet");
+        assert_eq!(pa["new_to_send"], 1, "only fresh evening hand 9100001003 should be sent");
+        assert_eq!(pa["will_send"], 1);
+
+        // 6. Start upload -> MUST send ONLY 9100001003 with its REAL room_hand_id (never internal hand_uid)!
+        let start = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/start",
+            Some(&serde_json::json!({ "subject": { "kind": "player", "player_id": hero_pid } })),
+        )
+        .await;
+        assert_eq!(start.status, 200);
+        assert_eq!(start.json()["hands_sent_total"], 1);
+        let sent_hh = uploaded_zip_text.lock().unwrap().clone();
+        assert!(
+            sent_hh.contains("PokerStars Hand #9100001003:"),
+            "exported HH must preserve real room_hand_id 9100001003: {sent_hh}"
+        );
+
+        // 7. Marking reviewed/starred locally pushes flag_key back to /api/v1/cabinet/marks!
+        let mk = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/mark",
+            Some(&serde_json::json!({
+                "hand_uid": uid_1001,
+                "hero_player_id": hero_pid,
+                "reviewed": false,
+                "starred": true
+            })),
+        )
+        .await;
+        assert_eq!(mk.status, 200);
+        // Brief yield for background tokio::spawn POST /api/v1/cabinet/marks
+        for _ in 0..20 {
+            if mark_pushed.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let pushed = mark_pushed
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("expected background push to /api/v1/cabinet/marks");
+        assert_eq!(pushed["flag_key"], "fk_1001");
+        assert_eq!(pushed["done"], false);
+        assert_eq!(pushed["starred"], true);
+        assert_eq!(pushed["month"], "2026-11");
+
+        mock_handle.abort();
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bulochka_processing_status_foreign_cabinet_guard_and_study_set_e2e() {
+        use axum::routing::{get, post};
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let upload_polls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let upload_polls_srv = upload_polls.clone();
+        let eval_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let eval_calls_srv = eval_calls.clone();
+
+        let last_hand_at_ms = chrono::DateTime::parse_from_rfc3339("2026-11-28T12:00:00Z")
+            .unwrap()
+            .timestamp()
+            * 1000;
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let mock_base_for_url = mock_base.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "8888",
+                        "hands_left": 5000,
+                        "hands_held": 0,
+                        "eval_left": null,
+                        "credits_balance": 20,
+                        "credits_held": 0,
+                        "plan": { "kind": "school", "name": "GTFO", "expires_at": "2026-12-31T00:00:00Z", "renews": true },
+                        "coach_mode": false,
+                        "limits": {
+                            "upload_max_files": 50,
+                            "upload_max_file_bytes": 314572800,
+                            "upload_max_hands": 100000,
+                            "evaluate_price_hands": 20,
+                            "evaluate_min_age_minutes": 0,
+                            "evaluate_rate_per_minute": 60
+                        },
+                        "trial": { "active": false, "ask_models_allowed": [] }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "role": "student",
+                        "target": "schoolhero",
+                        "label": "SchoolHero",
+                        "school_auto_upload": true,
+                        "total_hands": 900,
+                        "first_day": "2026-11-27",
+                        "last_day": "2026-11-28",
+                        "last_hand_at": last_hand_at_ms,
+                        "days": { "2026-11-27": 500, "2026-11-28": 400 },
+                        "months": [
+                            { "month": "2026-11", "count_10": 1, "count_20": 0, "version_10": "v1", "version_20": "" }
+                        ],
+                        "updated_at": last_hand_at_ms
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/mistakes",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "total": 1,
+                        "has_more": false,
+                        "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                        "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                        "mistakes": [
+                            {
+                                "hand_id": "9200001001",
+                                "room": "PokerStars",
+                                "nick": "SchoolHero",
+                                "flag_key": "fk_9201",
+                                "zone": "<10%",
+                                "hero_action": "fold",
+                                "models_consensus": "raise",
+                                "hero_action_prob_avg": 0.04,
+                                "hero_dec_index": 0,
+                                "spot": { "street": "preflop", "pot_bb": 1.5, "to_call_bb": 1.0 },
+                                "models": [
+                                    { "model": "Glum", "fold": 0.04, "check": 0.0, "call": 0.06, "raise": 0.90, "allin": 0.0 }
+                                ]
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/url",
+                post(move || {
+                    let base = mock_base_for_url.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "up_proc_1",
+                            "files": [{ "upload_url": format!("{base}/mock-put-proc") }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mock-put-proc",
+                axum::routing::put(|| async { axum::http::StatusCode::OK }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/start",
+                post(|| async { axum::Json(serde_json::json!({ "ok": true, "status": "queued" })) }),
+            )
+            .route(
+                "/api/v1/uploads/{id}",
+                get(move || {
+                    let polls = upload_polls_srv.clone();
+                    async move {
+                        let n = polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n == 0 {
+                            axum::Json(serde_json::json!({
+                                "status": "processing",
+                                "hands_parsed": 0,
+                                "mistakes_count": 0,
+                                "charged_hands": 0
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "status": "done",
+                                "hands_parsed": 1,
+                                "mistakes_count": 0,
+                                "charged_hands": 1
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/mistakes",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "total": 0,
+                        "has_more": false,
+                        "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                        "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                        "mistakes": []
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/hands/evaluate",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let calls = eval_calls_srv.clone();
+                    async move {
+                        let idx = calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let hh = body["hand_history"].as_str().unwrap_or("");
+                        if hh.contains("9200002001") {
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "hand_id": "9200002001",
+                                "charged": 20,
+                                "hands_left": 4980u64.saturating_sub(u64::from(idx) * 20),
+                                "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                                "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                                "decisions": [
+                                    {
+                                        "street": "preflop",
+                                        "pot_bb": 1.5,
+                                        "to_call_bb": 1.0,
+                                        "hero_action": "raise",
+                                        "models_consensus": "raise",
+                                        "zone": "ok",
+                                        "hero_dec_index": 0,
+                                        "hero_action_prob_avg": 0.90,
+                                        "models": [
+                                            { "model": "Glum", "fold": 0.05, "check": 0.0, "call": 0.05, "raise": 0.90, "allin": 0.0, "raise_size_pot": 0.50 },
+                                            { "model": "TylerRM", "fold": 0.05, "check": 0.0, "call": 0.05, "raise": 0.90, "allin": 0.0, "raise_size_pot": 0.50 }
+                                        ]
+                                    },
+                                    {
+                                        "street": "river",
+                                        "pot_bb": 8.5,
+                                        "to_call_bb": 0.0,
+                                        "hero_action": "fold",
+                                        "models_consensus": "raise",
+                                        "zone": "<10%",
+                                        "hero_dec_index": 1,
+                                        "hero_action_prob_avg": 0.05,
+                                        "topic": "River CBet",
+                                        "models": [
+                                            { "model": "Glum", "fold": 0.10, "check": 0.20, "call": 0.0, "raise": 0.70, "allin": 0.0, "raise_size_pot": 0.50 },
+                                            { "model": "TylerRM", "fold": 0.10, "check": 0.20, "call": 0.0, "raise": 0.70, "allin": 0.0, "raise_size_pot": 0.50 }
+                                        ]
+                                    }
+                                ]
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "ok": true,
+                                "hand_id": "9200002002",
+                                "charged": 20,
+                                "hands_left": 4980u64.saturating_sub(u64::from(idx) * 20),
+                                "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                                "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                                "decisions": [
+                                    {
+                                        "street": "river",
+                                        "pot_bb": 10.0,
+                                        "to_call_bb": 3.0,
+                                        "hero_action": "fold",
+                                        "models_consensus": "fold",
+                                        "zone": "ok",
+                                        "hero_dec_index": 1,
+                                        "hero_action_prob_avg": 0.60,
+                                        "topic": "River Defend",
+                                        "models": [
+                                            { "model": "Glum", "fold": 0.60, "check": 0.0, "call": 0.40, "raise": 0.0, "allin": 0.0 },
+                                            { "model": "TylerRM", "fold": 0.60, "check": 0.0, "call": 0.40, "raise": 0.0, "allin": 0.0 }
+                                        ]
+                                    }
+                                ]
+                            }))
+                        }
+                    }
+                }),
+            );
+
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let tmp = TempDir::new("bulochka_study_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("mixed_players.pddb");
+        let hh_file = tmp.0.join("hands.txt");
+
+        let hands_txt = "\
+PokerStars Hand #9200001001: Tournament #888001, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/27 18:00:00 UTC [2026/11/27 18:00:00 UTC]
+Table '888001 1' 6-max Seat #1 is the button
+Seat 1: SchoolHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SchoolHero [As Ks]
+SchoolHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to SchoolHero
+SchoolHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+
+PokerStars Hand #9200001002: Tournament #888002, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/28 16:00:00 UTC [2026/11/28 16:00:00 UTC]
+Table '888002 1' 6-max Seat #1 is the button
+Seat 1: SchoolHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SchoolHero [Kd Kh]
+SchoolHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to SchoolHero
+SchoolHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+
+PokerStars Hand #9200002001: Tournament #888003, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/27 19:00:00 UTC [2026/11/27 19:00:00 UTC]
+Table '888003 1' 6-max Seat #1 is the button
+Seat 1: ForeignOp (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to ForeignOp [Ah Qd]
+ForeignOp: raises 50 to 100
+VilA: folds
+VilB: calls 50
+*** FLOP *** [Ac 7d 2h]
+VilB: checks
+ForeignOp: checks
+*** TURN *** [Ac 7d 2h] [9c]
+VilB: checks
+ForeignOp: checks
+*** RIVER *** [Ac 7d 2h 9c] [3d]
+VilB: checks
+ForeignOp: bets 100
+VilB: folds
+Uncalled bet (100) returned to ForeignOp
+ForeignOp collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [Ac 7d 2h 9c 3d]
+
+PokerStars Hand #9200002002: Tournament #888004, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/28 08:00:00 UTC [2026/11/28 08:00:00 UTC]
+Table '888004 1' 6-max Seat #1 is the button
+Seat 1: ForeignOp (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to ForeignOp [Th 9h]
+ForeignOp: raises 50 to 100
+VilA: folds
+VilB: calls 50
+*** FLOP *** [Ts 7s 2c]
+VilB: checks
+ForeignOp: checks
+*** TURN *** [Ts 7s 2c] [4d]
+VilB: checks
+ForeignOp: checks
+*** RIVER *** [Ts 7s 2c 4d] [Jd]
+VilB: bets 150
+ForeignOp: folds
+Uncalled bet (150) returned to VilB
+VilB collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [Ts 7s 2c 4d Jd]
+";
+        std::fs::write(&hh_file, hands_txt).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let pl_school = http_request(addr, "GET", "/api/players?q=SchoolHero", None).await;
+        let school_pid = pl_school.json()["players"][0]["player_id"].as_u64().unwrap();
+        let pl_foreign = http_request(addr, "GET", "/api/players?q=ForeignOp", None).await;
+        let foreign_pid = pl_foreign.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        let fh = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "VPIP",
+                "subject": { "kind": "player", "player_id": foreign_pid },
+                "hand_set": "opp",
+                "limit": 10,
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(fh.status, 200);
+        let f_items = fh.json()["hands"]["items"].as_array().unwrap().clone();
+        assert_eq!(f_items.len(), 2);
+        let foreign_uids: Vec<u64> = f_items
+            .iter()
+            .map(|x| x["hand_uid"].as_u64().unwrap())
+            .collect();
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({
+                    "api_key": "vyk_study_e2e_key_0123456789abcdef",
+                    "base_url": mock_base
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 1. Sync cabinet -> records SchoolHero identity on BulochkaCabinetState.
+        let sync_cab = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/sync-cabinet",
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(sync_cab.status, 200);
+
+        // 2. Foreign opponent on covered school dates (both full-player & explicit spot hand_uids)
+        //    must NEVER be suppressed as already_in_cabinet!
+        let fp_full = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": foreign_pid }
+            })),
+        )
+        .await;
+        assert_eq!(fp_full.status, 200);
+        assert_eq!(fp_full.json()["is_cabinet_owner"], false);
+        assert_eq!(fp_full.json()["already_in_cabinet"], 0);
+        assert_eq!(fp_full.json()["will_send"], 2);
+
+        let fp_spot = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": foreign_pid },
+                "hand_uids": [foreign_uids[0]]
+            })),
+        )
+        .await;
+        assert_eq!(fp_spot.status, 200);
+        assert_eq!(fp_spot.json()["is_cabinet_owner"], false);
+        assert_eq!(fp_spot.json()["already_in_cabinet"], 0);
+        assert_eq!(fp_spot.json()["will_send"], 1);
+
+        // 3. Start `mistakes` study set for SchoolHero -> poll `processing` (active) -> `done` syncs study set.
+        let m_start = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/study-sets/start",
+            Some(&serde_json::json!({
+                "name": "SchoolHero Mistakes Spot",
+                "mode": "mistakes",
+                "subject": { "kind": "player", "player_id": school_pid }
+            })),
+        )
+        .await;
+        assert_eq!(m_start.status, 200);
+        let m_set_id = m_start.json()["set"]["set_id"].as_str().unwrap().to_string();
+
+        let s_proc = http_request(addr, "POST", "/api/bulochka/vychitka/sync/up_proc_1", None).await;
+        assert_eq!(s_proc.status, 200);
+        assert_eq!(s_proc.json()["status"], "processing");
+
+        // While `"processing"`, preview must count it in `active_uploads_count` and `in_progress_hands`!
+        let p_during = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": school_pid }
+            })),
+        )
+        .await;
+        assert_eq!(p_during.status, 200);
+        assert_eq!(p_during.json()["active_uploads_count"], 1);
+        assert_eq!(p_during.json()["in_progress_hands"], 1);
+
+        let s_done = http_request(addr, "POST", "/api/bulochka/vychitka/sync/up_proc_1", None).await;
+        assert_eq!(s_done.status, 200);
+        assert_eq!(s_done.json()["status"], "done");
+        let m_detail = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/study-sets/{m_set_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(m_detail.status, 200);
+        assert_eq!(m_detail.json()["set"]["status"], "done");
+
+        // 4. Study-sets preview & start (`study_all`, focus_street = "river") on ForeignOp!
+        let sp = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/study-sets/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": foreign_pid },
+                "hand_uids": foreign_uids,
+                "focus_street": "river"
+            })),
+        )
+        .await;
+        assert_eq!(sp.status, 200);
+        assert_eq!(sp.json()["is_cabinet_owner"], false);
+        assert_eq!(sp.json()["recommended_mode"], "study_all");
+        assert_eq!(sp.json()["eligible_hands"], 2);
+        assert_eq!(sp.json()["to_evaluate_hands"], 2);
+        assert_eq!(sp.json()["study_all_cost_hands"], 40);
+
+        let st = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/study-sets/start",
+            Some(&serde_json::json!({
+                "name": "Foreign River Spot",
+                "mode": "study_all",
+                "subject": { "kind": "player", "player_id": foreign_pid },
+                "hand_uids": foreign_uids,
+                "focus_street": "river",
+                "stat_id": "river_cbet"
+            })),
+        )
+        .await;
+        assert_eq!(st.status, 200);
+        let study_set_id = st.json()["set"]["set_id"].as_str().unwrap().to_string();
+
+        // Wait for background paced /evaluate runner (10ms localhost pacing) to reach `done`.
+        let mut detail_json = serde_json::Value::Null;
+        for _ in 0..80 {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let d = http_request(
+                addr,
+                "GET",
+                &format!("/api/bulochka/study-sets/{study_set_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(d.status, 200);
+            detail_json = d.json();
+            if detail_json["set"]["status"] == "done" {
+                break;
+            }
+        }
+        assert_eq!(detail_json["set"]["status"], "done");
+        let sum = &detail_json["summary"];
+        assert_eq!(sum["evaluated_hands"], 2);
+        assert_eq!(sum["ok_hands"], 1);
+        assert_eq!(sum["zone_lt10_hands"], 1);
+        assert_eq!(sum["target_street_decisions"], 2);
+        assert_eq!(sum["decision_samples"], 2);
+        assert_eq!(sum["raise_size_samples"], 1);
+        assert!((sum["avg_raise_size_pot_pct"].as_f64().unwrap() - 50.0).abs() < 0.1);
+
+        let freqs = sum["action_frequencies"].as_array().unwrap();
+        let mean_of = |act: &str| -> f64 {
+            freqs
+                .iter()
+                .find(|x| x["action"] == act)
+                .unwrap()["mean_pct"]
+                .as_f64()
+                .unwrap()
+        };
+        assert!((mean_of("fold") - 35.0).abs() < 0.1);
+        assert!((mean_of("check") - 10.0).abs() < 0.1);
+        assert!((mean_of("call") - 20.0).abs() < 0.1);
+        assert!((mean_of("raise") - 35.0).abs() < 0.1);
+        assert!((mean_of("allin") - 0.0).abs() < 0.1);
+
+        // 5. Virtual `__single_evals__` lists both evaluated hands; DELETE removes study set without deleting evals!
+        let se_before = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/study-sets/__single_evals__?hero_player_id={foreign_pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(se_before.status, 200);
+        assert_eq!(se_before.json()["items"].as_array().unwrap().len(), 2);
+
+        let del = http_request(
+            addr,
+            "DELETE",
+            &format!("/api/bulochka/study-sets/{study_set_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(del.status, 200);
+        assert_eq!(del.json()["deleted"], true);
+
+        let ls = http_request(addr, "GET", "/api/bulochka/study-sets", None).await;
+        assert_eq!(ls.status, 200);
+        assert!(
+            !ls.json()["sets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["set_id"] == study_set_id),
+            "deleted study set must disappear from list"
+        );
+
+        let se_after = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/study-sets/__single_evals__?hero_player_id={foreign_pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(se_after.status, 200);
+        assert_eq!(se_after.json()["items"].as_array().unwrap().len(), 2);
+
+        mock_handle.abort();
+        srv_handle.abort();
+    }
+}

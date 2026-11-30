@@ -1,0 +1,642 @@
+//! PokerDesk AntiFraud, Dynamic Cohorts, and Research Run engine.
+//!
+//! Includes:
+//! - Declarative `Reduce -> Prove -> Veto` profile engine (PopupStudio JSON + free-axis rules),
+//! - 6-component pairwise player similarity + Pearson Chi-squared mixed-cell test + `thinning_null`,
+//! - Behavioral detectors (`coseat`, `account_change`, `chipdump` / `softplay`),
+//! - Dynamic Cohort rule evaluator + `meta.sqlite::cohorts` persistence,
+//! - Research Run builders (`spot_map`, `subjects_compare`) + `meta.sqlite::research_runs` persistence.
+//!
+//! Strictly NO medians anywhere (only Mean / Sum / n / Min..Max / sigma) and NO auto-labeling "bot".
+
+pub mod behavioral;
+pub mod cohorts;
+pub mod error;
+pub mod layers;
+pub mod research;
+pub mod similarity;
+pub mod stats_math;
+
+pub use behavioral::{
+    detect_account_changes, detect_chipdump_softplay, detect_coseat, AccountChangeCandidate,
+    AccountChangeConfig, AccountChangeReport, ChipdumpCandidate, ChipdumpSoftplayConfig,
+    ChipdumpSoftplayReport, CoseatComponent, CoseatConfig, CoseatEdge, CoseatReport,
+    SoftplayCandidate,
+};
+pub use cohorts::{
+    evaluate_and_save_dynamic_cohort, evaluate_dynamic_cohort, parse_cohort_rule_expr,
+    CohortEvalReport, CohortMemberSummary, CohortMetric, CohortRule,
+};
+pub use error::{AntiFraudError, Result};
+pub use layers::{
+    antifraud_registry, builtin_profiles, compile_profile, evaluate_layers,
+    evaluate_player_portrait, extract_profile_values, extract_value, load_or_builtin_profile,
+    run_profile, validate_profile, AntiFraudProfile, AntiFraudRunReport, CompiledProfile, LayerOp,
+    LayerRule, LayerVerdict, LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict, PlayerPortrait,
+    PortraitAxisValue, ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec, ValueSpec,
+    ValueSpecObj,
+};
+pub use research::{
+    build_spot_map, build_subjects_compare, save_research_run, CompareStatRowSpec,
+    CompareSubjectSpec, ResearchCell, SpotMapAxisItem, SpotMapBinding, SpotMapPayload, SpotMapSpec,
+    SubjectsComparePayload, SubjectsCompareRow, SubjectsCompareSpec,
+};
+pub use similarity::{
+    chi2_mixed_cells, compare_players, compare_players_in_db, extract_fingerprints_batch,
+    extract_player_fingerprint, thin_cells_to_match, thinning_null_test, ComponentSimilarity,
+    MixedCellTestResult, PairwiseSimilarityReport, PlayerFingerprint, SimilarityConfig,
+    ThinningConfig, ThinningModule, ThinningNullReport, POST_STAT_KEYS, PRE_STAT_KEYS,
+};
+pub use stats_math::{
+    chi2_sf, ln_gamma, normal_p_two_sided, round_opt, sample_hypergeometric,
+    sample_multivariate_hypergeometric, HonestSummary, SplitMix64,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, CanonicalHand, Card, Currency, GameFormat,
+        GameType, HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street,
+    };
+    use pd_stats::{default_registry, QueryFilter, Subject};
+    use pd_storage::Database;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDb(PathBuf);
+    impl TempDb {
+        fn new(tag: &str) -> Self {
+            let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "pd_af_test_{tag}_{}_{n}.pddb",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self(dir)
+        }
+    }
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn raise_ev(seat: u8, street: Street, to_amount: i64) -> RawEvent {
+        RawEvent {
+            actor_seat: seat,
+            street,
+            action: ActionKind::Raise,
+            amount: to_amount,
+            is_raise_to: true,
+            is_allin_marked: false,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        }
+    }
+
+    fn mk_hu_hand(
+        id: &str,
+        ts: i64,
+        p1: &str,
+        p1_cards: &str,
+        p2: &str,
+        p2_cards: &str,
+        p1_raises: bool,
+        p1_wins: bool,
+        p1_open_to: i64,
+        flop_bet: Option<i64>,
+    ) -> CanonicalHand {
+        let bb = 10_000i64;
+        let sb = 5_000i64;
+        let mut events = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, sb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+        ];
+        if p1_raises {
+            events.push(raise_ev(1, Street::Preflop, p1_open_to));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Call, p1_open_to - bb));
+            let pot_flop = p1_open_to * 2;
+            if let Some(bet) = flop_bet {
+                events.push(RawEvent::simple(2, Street::Flop, ActionKind::Check, 0));
+                events.push(RawEvent::simple(1, Street::Flop, ActionKind::Bet, bet));
+                if p1_wins {
+                    events.push(RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0));
+                    events.push(RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, bet));
+                    events.push(RawEvent::simple(1, Street::Flop, ActionKind::Collect, pot_flop));
+                } else {
+                    events.push(RawEvent::simple(2, Street::Flop, ActionKind::Call, bet));
+                    events.push(RawEvent::simple(2, Street::Turn, ActionKind::Check, 0));
+                    events.push(RawEvent::simple(1, Street::Turn, ActionKind::Check, 0));
+                    events.push(RawEvent::simple(2, Street::River, ActionKind::Check, 0));
+                    events.push(RawEvent::simple(1, Street::River, ActionKind::Check, 0));
+                    events.push(RawEvent::simple(
+                        2,
+                        Street::Showdown,
+                        ActionKind::Collect,
+                        pot_flop + bet * 2,
+                    ));
+                }
+            } else {
+                // Checked down to showdown
+                events.push(RawEvent::simple(2, Street::Flop, ActionKind::Check, 0));
+                events.push(RawEvent::simple(1, Street::Flop, ActionKind::Check, 0));
+                events.push(RawEvent::simple(2, Street::Turn, ActionKind::Check, 0));
+                events.push(RawEvent::simple(1, Street::Turn, ActionKind::Check, 0));
+                events.push(RawEvent::simple(2, Street::River, ActionKind::Check, 0));
+                events.push(RawEvent::simple(1, Street::River, ActionKind::Check, 0));
+                let winner = if p1_wins { 1 } else { 2 };
+                events.push(RawEvent::simple(
+                    winner,
+                    Street::Showdown,
+                    ActionKind::Collect,
+                    pot_flop,
+                ));
+            }
+        } else {
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, sb));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Collect, sb * 2));
+        }
+
+        let mut bs = BoardSet::EMPTY;
+        if p1_raises {
+            let cards: Vec<Card> = ["Jd", "8d", "4c", "9s", "3h"]
+                .iter()
+                .map(|c| Card::parse(c).unwrap())
+                .collect();
+            bs.set_board(0, &cards);
+        }
+
+        let raw = RawParsedHand {
+            room: Room::Poker888,
+            room_hand_id: id.into(),
+            tournament_id: None,
+            table_name: "T1".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 2,
+            button_seat: 1,
+            timestamp_utc: ts,
+            sb_units: sb,
+            bb_units: bb,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: p1.into(),
+                    starting_stack: 100 * bb,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(p1_cards),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: p1_raises,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: p2.into(),
+                    starting_stack: 100 * bb,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens(p2_cards),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: p1_raises,
+                    mucked_hand: false,
+                },
+            ],
+            events,
+            boards: bs,
+            raw_text: format!("Hand #{id}"),
+        };
+        canonicalize_and_verify(raw, 0, 0).expect("hand verifies")
+    }
+
+    #[test]
+    fn reduce_prove_veto_legacy_wpn_v2_v4_and_custom_json() {
+        let profiles = builtin_profiles();
+        assert!(profiles.len() >= 3);
+        let v4 = load_or_builtin_profile("wpn-mtt-v4").unwrap();
+        let compiled = compile_profile(&v4).unwrap();
+
+        // Case 1: Passes Reduce + ProveA + 0 Veto
+        let mut vals = BTreeMap::new();
+        vals.insert("dist".into(), Some(310.0));
+        vals.insert("rivgap".into(), Some(9.2));
+        vals.insert("ai".into(), Some(1.8));
+        vals.insert("r025".into(), Some(1.5));
+        vals.insert("hj".into(), Some(31.0));
+        vals.insert("delay".into(), Some(30.0));
+        vals.insert("probe".into(), Some(32.0));
+        vals.insert("limp".into(), Some(1.0));
+        let verdict = evaluate_layers(&vals, &compiled.layers);
+        assert!(verdict.reduce);
+        assert!(verdict.prove);
+        assert!(verdict.veto.is_empty());
+        assert!(verdict.passed_all_layers);
+        assert_eq!(verdict.why, "pass-reduce|pass-prove|pass-veto");
+
+        // Case 2: Vetoed by rivOver (r101 > 8 AND rOver > 20)
+        vals.insert("r101".into(), Some(11.0));
+        vals.insert("rOver".into(), Some(24.0));
+        let v2 = evaluate_layers(&vals, &compiled.layers);
+        assert!(!v2.passed_all_layers);
+        assert_eq!(v2.veto, vec!["rivOver".to_string()]);
+        assert_eq!(v2.why, "pass-reduce|pass-prove|fail-veto:rivOver");
+
+        // Case 3: Missing `dist` -> honest `no-dist`, NEVER passes reduce as 0!
+        vals.insert("dist".into(), None);
+        let v3 = evaluate_layers(&vals, &compiled.layers);
+        assert!(!v3.reduce);
+        assert!(v3.why.starts_with("no-dist|"));
+
+        // Case 4: Load real JSON profile if provided via PD_TEST_ANTIFRAUD_PROFILE
+        if let Ok(env_p) = std::env::var("PD_TEST_ANTIFRAUD_PROFILE") {
+            let real_v2 = std::path::Path::new(&env_p);
+            if real_v2.is_file() {
+                let loaded = AntiFraudProfile::load_file(real_v2).unwrap();
+                assert_eq!(loaded.id, "wpn-mtt-v2");
+                let c = compile_profile(&loaded).unwrap();
+                assert!(!c.axes.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn similarity_chi2_mixed_cells_and_thinning_null() {
+        let mut a = PlayerFingerprint {
+            player_id: 1,
+            player_name: "CloneA".into(),
+            room: "888poker".into(),
+            hands: 1000,
+            ..Default::default()
+        };
+        let mut b = PlayerFingerprint {
+            player_id: 2,
+            player_name: "CloneB".into(),
+            room: "888poker".into(),
+            hands: 1000,
+            ..Default::default()
+        };
+        let mut reg = PlayerFingerprint {
+            player_id: 3,
+            player_name: "HumanReg".into(),
+            room: "888poker".into(),
+            hands: 4000,
+            ..Default::default()
+        };
+
+        // 10 shared mixed cells: CloneA & CloneB follow identical 40/20/40 mix; HumanReg plays 75/15/10
+        for i in 0..10 {
+            let k = format!("RFI:9:{i}");
+            a.pre_ranges.insert(k.clone(), vec![20, 10, 20]);
+            b.pre_ranges.insert(k.clone(), vec![19, 11, 20]);
+            reg.pre_ranges.insert(k, vec![150, 30, 20]);
+        }
+        a.open_sizes.insert("ALL".into(), vec![0, 5, 45, 50, 0, 0, 0, 0]);
+        b.open_sizes.insert("ALL".into(), vec![0, 6, 44, 50, 0, 0, 0, 0]);
+        reg.open_sizes.insert("ALL".into(), vec![0, 80, 10, 10, 0, 0, 0, 0]);
+
+        let cfg = SimilarityConfig::default();
+        let rep_ab = compare_players(&a, &b, &cfg);
+        let rep_ar = compare_players(&a, &reg, &cfg);
+        assert!(
+            rep_ab.composite_similarity.unwrap() > 0.90,
+            "clones must have high similarity: {:?}",
+            rep_ab.composite_similarity
+        );
+        assert!(
+            rep_ab.composite_similarity.unwrap() > rep_ar.composite_similarity.unwrap(),
+            "clones must be far closer than human reg"
+        );
+
+        let pre_ab = rep_ab
+            .components
+            .iter()
+            .find(|c| c.component == "pre_ranges")
+            .unwrap();
+        assert_eq!(pre_ab.compatible, Some(true));
+        let pre_ar = rep_ar
+            .components
+            .iter()
+            .find(|c| c.component == "pre_ranges")
+            .unwrap();
+        assert_eq!(pre_ar.compatible, Some(false));
+
+        // Thinning null: HumanReg thinned down to CloneA's exact sample sizes should NOT match CloneB
+        let thin_cfg = ThinningConfig {
+            min_df: 10,
+            ..Default::default()
+        };
+        let tn = thinning_null_test(&a, &[&b], &[&reg], ThinningModule::PreRanges, &thin_cfg);
+        assert_eq!(tn.observed_links, 1);
+        assert_eq!(tn.controls_ge_observed, 0);
+        assert_eq!(tn.controls_tested, 1);
+    }
+
+    #[test]
+    fn behavioral_coseat_account_change_chipdump_cohorts_and_research_runs() {
+        let tmp = TempDb::new("behavioral");
+        let mut db = Database::open_or_create(&tmp.0).unwrap();
+
+        let mut hands = Vec::new();
+        // 1) OldAcc plays 30 hands at t=1_700_000_000..+3000 with consistent 2.5bb opens & 50% flop cbet
+        for i in 0..30 {
+            hands.push(mk_hu_hand(
+                &format!("old_{i}"),
+                1_700_000_000 + i * 100,
+                "OldAcc",
+                "Ah Kh",
+                "PoolA",
+                "Qs Js",
+                i % 5 != 0,
+                i % 2 == 0,
+                25_000,
+                Some(25_000),
+            ));
+        }
+        // 2) NewAcc plays 30 hands starting 10 days later with IDENTICAL strategy (account change!)
+        for i in 0..30 {
+            hands.push(mk_hu_hand(
+                &format!("new_{i}"),
+                1_700_900_000 + i * 100,
+                "NewAcc",
+                "Ah Kh",
+                "PoolB",
+                "Qs Js",
+                i % 5 != 0,
+                i % 2 == 0,
+                25_000,
+                Some(25_000),
+            ));
+        }
+        // 3) Donor dumps 20 consecutive H2H pots to Receiver (checked/folded flop every time -> extreme Z!)
+        for i in 0..20 {
+            hands.push(mk_hu_hand(
+                &format!("dump_{i}"),
+                1_700_500_000 + i * 60,
+                "Donor",
+                "7c 2d",
+                "Receiver",
+                "As Ac",
+                true,
+                false,
+                60_000,
+                Some(40_000),
+            ));
+        }
+
+        db.ingest_hands("behav", hands, vec![]).unwrap();
+
+        // Co-seat detection
+        let cs = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 15,
+                min_ratio: 1.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!cs.edges.is_empty());
+        assert!(cs
+            .edges
+            .iter()
+            .any(|e| (e.player_a_name == "Donor" && e.player_b_name == "Receiver")
+                || (e.player_b_name == "Donor" && e.player_a_name == "Receiver")));
+
+        // Account-change detection (OldAcc -> NewAcc)
+        let ac = detect_account_changes(
+            &db,
+            &AccountChangeConfig {
+                min_hands: 25,
+                min_similarity: 0.70,
+                min_available_components: 1,
+                similarity: SimilarityConfig {
+                    min_stat_opps: 5,
+                    min_cell_n: 3,
+                    min_df: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            ac.candidates
+                .iter()
+                .any(|c| c.old_player_name == "OldAcc" && c.new_player_name == "NewAcc"),
+            "expected OldAcc -> NewAcc candidate, got: {:?}",
+            ac.candidates
+        );
+
+        // Chipdump detection (Donor -> Receiver) — full DB scan AND focused mode exact parity!
+        let donor_id = db.resolve_player_id(Room::Poker888, "Donor").unwrap().unwrap();
+        let recv_id = db.resolve_player_id(Room::Poker888, "Receiver").unwrap().unwrap();
+
+        let cs_focus = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 15,
+                min_ratio: 1.0,
+                focus_player_ids: Some(vec![donor_id, recv_id]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cs_focus.edges.len(), 1);
+        let full_dr = cs
+            .edges
+            .iter()
+            .find(|e| {
+                (e.player_a_id == donor_id && e.player_b_id == recv_id)
+                    || (e.player_b_id == donor_id && e.player_a_id == recv_id)
+            })
+            .unwrap();
+        assert_eq!(cs_focus.edges[0].shared_hands, full_dr.shared_hands);
+        assert!(
+            (cs_focus.edges[0].expected_hands - full_dr.expected_hands).abs() < 1e-9,
+            "focus coseat expected_hands must match full scan exactly"
+        );
+
+        let cd = detect_chipdump_softplay(
+            &db,
+            &ChipdumpSoftplayConfig {
+                min_shared_hands: 10,
+                min_h2h_pots: 10,
+                min_chipdump_z: 2.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let cd_focus = detect_chipdump_softplay(
+            &db,
+            &ChipdumpSoftplayConfig {
+                min_shared_hands: 10,
+                min_h2h_pots: 10,
+                min_chipdump_z: 2.0,
+                focus_player_ids: Some(vec![donor_id, recv_id]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            cd.chipdump_candidates
+                .iter()
+                .any(|c| c.donor_player_name == "Donor" && c.receiver_player_name == "Receiver"),
+            "expected Donor -> Receiver chipdump, got: {:?}",
+            cd.chipdump_candidates
+        );
+        assert_eq!(cd_focus.chipdump_candidates.len(), 1);
+        let full_cd_dr = cd
+            .chipdump_candidates
+            .iter()
+            .find(|c| c.donor_player_id == donor_id && c.receiver_player_id == recv_id)
+            .unwrap();
+        assert_eq!(cd_focus.chipdump_candidates[0].h2h_pots, full_cd_dr.h2h_pots);
+        assert!(
+            (cd_focus.chipdump_candidates[0].net_transfer_bb - full_cd_dr.net_transfer_bb).abs()
+                < 1e-9,
+            "focus chipdump net_transfer_bb must match full scan exactly"
+        );
+
+        // Dynamic Cohort rule parser + evaluator + SQLite persistence
+        let rule = parse_cohort_rule_expr("hands >= 25 AND VPIP >= 70").unwrap();
+        let coh = evaluate_and_save_dynamic_cohort(&mut db, "active_loose", &rule, &QueryFilter::new(), None)
+            .unwrap();
+        assert!(coh.players_matched >= 2);
+        assert!(coh.saved_record.is_some());
+        assert_eq!(db.list_cohorts().unwrap().len(), 1);
+
+        // Spot map & Subjects compare research runs saved into meta.sqlite::research_runs
+        let reg = default_registry();
+        let old_id = db.resolve_player_id(Room::Poker888, "OldAcc").unwrap().unwrap();
+        let new_id = db.resolve_player_id(Room::Poker888, "NewAcc").unwrap().unwrap();
+
+        let sm = build_spot_map(
+            &db,
+            &reg,
+            &SpotMapSpec {
+                title: "HU Spot Map".into(),
+                subject: Subject::player(old_id),
+                subject_label: "OldAcc".into(),
+                base_filter: QueryFilter::new(),
+                rows: vec![SpotMapAxisItem {
+                    id: "all".into(),
+                    label: "All".into(),
+                    filter: None,
+                }],
+                cols: vec![
+                    SpotMapAxisItem { id: "vpip".into(), label: "VPIP".into(), filter: None },
+                    SpotMapAxisItem { id: "fivebet".into(), label: "5Bet".into(), filter: None },
+                ],
+                bindings: vec![
+                    SpotMapBinding {
+                        row_id: "all".into(),
+                        col_id: "vpip".into(),
+                        stat_id: "VPIP".into(),
+                        filter_override: None,
+                        min_sample: Some(10),
+                        decimals: 1,
+                    },
+                    SpotMapBinding {
+                        row_id: "all".into(),
+                        col_id: "fivebet".into(),
+                        stat_id: "FIVEBET".into(),
+                        filter_override: None,
+                        min_sample: Some(10),
+                        decimals: 1,
+                    },
+                ],
+                max_sample_hands: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(sm.cells["all::fivebet"].display, "--", "0 opps must render as --, never 0");
+        assert!(sm.cells["all::vpip"].value.is_some());
+
+        let sc = build_subjects_compare(
+            &db,
+            &reg,
+            &SubjectsCompareSpec {
+                title: "OldAcc vs NewAcc".into(),
+                base_filter: QueryFilter::new(),
+                subjects: vec![
+                    CompareSubjectSpec {
+                        id: "old".into(),
+                        label: "OldAcc".into(),
+                        subject: Subject::player(old_id),
+                        filter_override: None,
+                    },
+                    CompareSubjectSpec {
+                        id: "new".into(),
+                        label: "NewAcc".into(),
+                        subject: Subject::player(new_id),
+                        filter_override: None,
+                    },
+                ],
+                stats: vec![CompareStatRowSpec {
+                    stat_id: "VPIP".into(),
+                    label: "VPIP".into(),
+                    min_sample: Some(10),
+                    decimals: 1,
+                }],
+                reference_subject_id: Some("old".into()),
+                max_sample_hands: 5,
+            },
+        )
+        .unwrap();
+        assert_eq!(sc.rows.len(), 1);
+        assert_eq!(sc.rows[0].deltas_vs_reference["new"], Some(0.0));
+
+        let rec = save_research_run(
+            &mut db,
+            "HU Spot Map",
+            "spot_map",
+            "inline",
+            "abc123",
+            &serde_json::json!({"tag": "unit"}),
+            &sm,
+        )
+        .unwrap();
+        assert!(rec.run_id > 0);
+        assert_eq!(db.list_research_runs(Some("spot_map"), 10, 0).unwrap().len(), 1);
+
+        // Portrait cubes 102 axes test
+        let portrait = evaluate_player_portrait(&db, old_id, &QueryFilter::new()).unwrap();
+        assert_eq!(portrait.axes.len(), 102);
+
+        // Full profile run test (pd-core-screen)
+        let prof = load_or_builtin_profile("pd-core-screen").unwrap();
+        let af_rep = run_profile(
+            &db,
+            &prof,
+            None,
+            &RunProfileOptions {
+                min_hands: Some(20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(af_rep.players_meeting_min_hands >= 4);
+    }
+}

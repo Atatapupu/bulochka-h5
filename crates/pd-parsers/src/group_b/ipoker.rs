@@ -1,0 +1,1446 @@
+use crate::group_b::common::{
+    detect_currency, detect_game_type, parse_buyin_cents, parse_ps_like_hand, parse_timestamp_utc,
+    table_has_prefix, PsLikeOptions,
+};
+use crate::RoomParser;
+use pd_model::{
+    parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
+    QuarantineReason, RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
+};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use std::collections::{HashMap, HashSet};
+
+/// iPoker parser supporting:
+/// - Native iPoker XML (`<root>` or `<session>` or `<game gamecode="...">`) via `quick-xml`
+/// - H2N4 text format (`IPoker Hand #...`) & H2N3 converted (`PokerStars Hand #...` + `Table 'IP_...'`)
+///
+/// Key iPoker invariants handled:
+/// - Action codes `0` (fold), `1` (SB), `2` (BB), `3` (call), `4` (check), `5` (bet),
+///   `7` (all-in), `15` (ante), `23` (raise to), plus dead-blind codes `6`/`16`.
+/// - Suit-first card notation (`H9`, `C10`, `SA`) via `Card::parse`, skipping unknown `X X`.
+/// - Winner mucks hand (preserves hero hole cards and pot collection cleanly).
+/// - Missing `Uncalled bet` calculation (`top1_put - top2_put`), cash rake reconciliation.
+/// - Dead SB and HU BTN=SB.
+pub struct IPokerParser;
+
+impl RoomParser for IPokerParser {
+    fn room(&self) -> Room {
+        Room::IPoker
+    }
+
+    fn can_parse(&self, raw_hand: &str) -> bool {
+        let trimmed = raw_hand.trim_start_matches('\u{feff}').trim_start();
+        if trimmed.is_empty() {
+            return false;
+        }
+        // Native iPoker XML
+        if trimmed.starts_with('<')
+            && (trimmed.contains("<game ") || trimmed.contains("<session") || trimmed.contains("<root>"))
+        {
+            return true;
+        }
+        let first = trimmed.lines().next().unwrap_or("").trim();
+        if first.starts_with("IPoker Hand #")
+            || first.starts_with("iPoker Hand #")
+            || first.starts_with("GAME #")
+        {
+            return true;
+        }
+        if (first.starts_with("PokerStars Hand #")
+            || first.starts_with("PokerStars Game #")
+            || first.starts_with("Poker Hand #"))
+            && table_has_prefix(trimmed, "IP_")
+        {
+            return true;
+        }
+        false
+    }
+
+    fn parse_hand(&self, raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
+        let trimmed = raw_hand.trim_start_matches('\u{feff}').trim();
+        if trimmed.starts_with('<') {
+            let mut results = parse_xml_session(trimmed);
+            if results.is_empty() {
+                return Err(QuarantineReason::ParseError(
+                    "iPoker XML contained no <game> elements".into(),
+                ));
+            }
+            return results.remove(0);
+        }
+        let first = trimmed.lines().next().unwrap_or("").trim();
+        if first.starts_with("GAME #") {
+            return parse_hm3_ipoker_text(trimmed);
+        }
+        parse_ps_like_hand(
+            trimmed,
+            Room::IPoker,
+            PsLikeOptions {
+                normalize_hu_allin_raise: false,
+                infer_missing_uncalled: true,
+            },
+        )
+    }
+}
+
+#[derive(Default, Clone, Debug)]
+struct SessionMeta {
+    nickname: String,
+    tournament_code: String,
+    tournament_name: String,
+    table_name: String,
+    table_size: u8,
+    buyin: String,
+    currency: String,
+    game_type: String,
+}
+
+#[derive(Default, Clone, Debug)]
+struct XmlPlayer {
+    seat_no: u8,
+    name: String,
+    chips: Units,
+    bet: Units,
+    win: Units,
+    dealer: bool,
+}
+
+#[derive(Clone, Debug)]
+struct XmlAction {
+    no: u32,
+    player: String,
+    action_type: i32,
+    sum: Units,
+}
+
+#[derive(Clone, Debug)]
+struct XmlCards {
+    card_type: String,
+    player: String,
+    text: String,
+}
+
+#[derive(Default, Clone, Debug)]
+struct XmlRound {
+    no: u32,
+    cards: Vec<XmlCards>,
+    actions: Vec<XmlAction>,
+}
+
+#[derive(Default, Clone, Debug)]
+struct XmlGame {
+    gamecode: String,
+    startdate: String,
+    sb: Units,
+    bb: Units,
+    ante: Units,
+    rake: Units,
+    players: Vec<XmlPlayer>,
+    rounds: Vec<XmlRound>,
+    raw_snippet: String,
+}
+
+/// Parse an entire iPoker XML document (which may contain one or more `<root>`/`<session>` blocks,
+/// each with one or more `<game>` elements) into individual `RawParsedHand` results.
+pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReason>> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    reader.config_mut().check_end_names = false;
+
+    let mut results: Vec<Result<RawParsedHand, QuarantineReason>> = Vec::new();
+    let mut session = SessionMeta::default();
+    let mut in_session_general = false;
+    let mut in_game = false;
+    let mut in_game_general = false;
+    let mut cur_game = XmlGame::default();
+    let mut cur_round: Option<XmlRound> = None;
+    let mut cur_tag = String::new();
+    let mut pending_cards: Option<XmlCards> = None;
+    let mut game_start_byte: usize = 0;
+
+    let mut buf = Vec::new();
+    loop {
+        let pos_before = reader.buffer_position() as usize;
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                match name.as_str() {
+                    "root" | "session" => {
+                        session = SessionMeta::default();
+                    }
+                    "general" => {
+                        if in_game {
+                            in_game_general = true;
+                        } else {
+                            in_session_general = true;
+                        }
+                    }
+                    "game" => {
+                        in_game = true;
+                        in_game_general = false;
+                        cur_game = XmlGame::default();
+                        game_start_byte = pos_before;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"gamecode" {
+                                if let Ok(v) = attr.unescape_value() {
+                                    cur_game.gamecode = v.into_owned();
+                                }
+                            }
+                        }
+                    }
+                    "player" if in_game_general => {
+                        if let Some(p) = parse_xml_player_attrs(e) {
+                            cur_game.players.push(p);
+                        }
+                    }
+                    "round" if in_game => {
+                        let mut rno = 0u32;
+                        for attr in e.attributes().flatten() {
+                            if attr.key.as_ref() == b"no" {
+                                if let Ok(v) = attr.unescape_value() {
+                                    rno = v.trim().parse::<u32>().unwrap_or(0);
+                                }
+                            }
+                        }
+                        cur_round = Some(XmlRound {
+                            no: rno,
+                            cards: Vec::new(),
+                            actions: Vec::new(),
+                        });
+                    }
+                    "cards" if cur_round.is_some() => {
+                        let mut ctype = String::new();
+                        let mut player = String::new();
+                        for attr in e.attributes().flatten() {
+                            match attr.key.as_ref() {
+                                b"type" => {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        ctype = v.into_owned();
+                                    }
+                                }
+                                b"player" => {
+                                    if let Ok(v) = attr.unescape_value() {
+                                        player = v.into_owned();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        pending_cards = Some(XmlCards {
+                            card_type: ctype,
+                            player,
+                            text: String::new(),
+                        });
+                    }
+                    "action" if cur_round.is_some() => {
+                        if let Some(act) = parse_xml_action_attrs(e) {
+                            if let Some(ref mut r) = cur_round {
+                                r.actions.push(act);
+                            }
+                        }
+                    }
+                    _ => {
+                        cur_tag = name;
+                    }
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                if name == "player" && in_game_general {
+                    if let Some(p) = parse_xml_player_attrs(e) {
+                        cur_game.players.push(p);
+                    }
+                } else if name == "action" {
+                    if let Some(ref mut r) = cur_round {
+                        if let Some(act) = parse_xml_action_attrs(e) {
+                            r.actions.push(act);
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) => {
+                let txt = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                if let Some(ref mut pc) = pending_cards {
+                    pc.text.push_str(&txt);
+                } else if in_session_general {
+                    match cur_tag.as_str() {
+                        "nickname" => session.nickname = txt,
+                        "tournamentcode" => session.tournament_code = txt,
+                        "tournamentname" => session.tournament_name = txt,
+                        "tablename" => session.table_name = txt,
+                        "tablesize" => session.table_size = txt.trim().parse::<u8>().unwrap_or(0),
+                        "buyin" => session.buyin = txt,
+                        "currency" | "tournamentcurrency" => {
+                            if session.currency.is_empty() || cur_tag == "currency" {
+                                session.currency = txt;
+                            }
+                        }
+                        "gametype" => session.game_type = txt,
+                        _ => {}
+                    }
+                } else if in_game_general {
+                    match cur_tag.as_str() {
+                        "startdate" => cur_game.startdate = txt,
+                        "smallblind" => cur_game.sb = parse_units(&txt).unwrap_or(0),
+                        "bigblind" => cur_game.bb = parse_units(&txt).unwrap_or(0),
+                        "ante" => cur_game.ante = parse_units(&txt).unwrap_or(0),
+                        "rake" => cur_game.rake = parse_units(&txt).unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                match name.as_str() {
+                    "general" => {
+                        if in_game_general {
+                            in_game_general = false;
+                        } else {
+                            in_session_general = false;
+                        }
+                    }
+                    "cards" => {
+                        if let (Some(pc), Some(ref mut r)) = (pending_cards.take(), cur_round.as_mut()) {
+                            r.cards.push(pc);
+                        }
+                    }
+                    "round" => {
+                        if let Some(r) = cur_round.take() {
+                            cur_game.rounds.push(r);
+                        }
+                    }
+                    "game" => {
+                        if in_game {
+                            let end_byte = (reader.buffer_position() as usize).min(xml.len());
+                            if game_start_byte < end_byte {
+                                cur_game.raw_snippet = xml[game_start_byte..end_byte].to_string();
+                            }
+                            let built = build_ipoker_hand(&session, std::mem::take(&mut cur_game));
+                            results.push(built);
+                            in_game = false;
+                        }
+                    }
+                    _ => {}
+                }
+                cur_tag.clear();
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                results.push(Err(QuarantineReason::ParseError(format!(
+                    "iPoker XML error: {err}"
+                ))));
+                break;
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    results
+}
+
+fn parse_xml_player_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<XmlPlayer> {
+    let mut p = XmlPlayer::default();
+    for attr in e.attributes().flatten() {
+        let val = attr.unescape_value().ok()?;
+        match attr.key.as_ref() {
+            b"seat" => p.seat_no = val.trim().parse::<u8>().unwrap_or(0),
+            b"name" => p.name = val.trim().to_string(),
+            b"chips" => p.chips = parse_units(&val).unwrap_or(0),
+            b"bet" => p.bet = parse_units(&val).unwrap_or(0),
+            b"win" => p.win = parse_units(&val).unwrap_or(0),
+            b"dealer" => p.dealer = val.trim() == "1",
+            _ => {}
+        }
+    }
+    if p.seat_no == 0 {
+        return None;
+    }
+    if p.name.is_empty() {
+        p.name = format!("__EMPTY_SEAT_{}", p.seat_no);
+    }
+    Some(p)
+}
+
+fn parse_xml_action_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<XmlAction> {
+    let mut no = 0u32;
+    let mut player = String::new();
+    let mut action_type = -1i32;
+    let mut sum: Units = 0;
+    for attr in e.attributes().flatten() {
+        let val = attr.unescape_value().ok()?;
+        match attr.key.as_ref() {
+            b"no" => no = val.trim().parse::<u32>().unwrap_or(0),
+            b"player" => player = val.trim().to_string(),
+            b"type" => action_type = val.trim().parse::<i32>().unwrap_or(-1),
+            b"sum" => sum = parse_units(&val).unwrap_or(0),
+            _ => {}
+        }
+    }
+    if action_type < 0 {
+        return None;
+    }
+    Some(XmlAction {
+        no,
+        player,
+        action_type,
+        sum,
+    })
+}
+
+fn build_ipoker_hand(
+    session: &SessionMeta,
+    mut game: XmlGame,
+) -> Result<RawParsedHand, QuarantineReason> {
+    if game.bb <= 0 {
+        // Sometimes cash XML omits <bigblind> and only has blinds inside actions: recover from type=2
+        for r in &game.rounds {
+            for a in &r.actions {
+                if a.action_type == 2 && a.sum > game.bb {
+                    game.bb = a.sum;
+                }
+                if a.action_type == 1 && a.sum > game.sb {
+                    game.sb = a.sum;
+                }
+            }
+        }
+    }
+    if game.bb <= 0 {
+        return Err(QuarantineReason::InvalidBigBlind);
+    }
+    if game.players.len() < 2 {
+        return Err(QuarantineReason::TooFewSeats);
+    }
+
+    game.players.sort_by_key(|p| p.seat_no);
+    game.rounds.sort_by_key(|r| r.no);
+
+    let is_tournament = !session.tournament_code.is_empty() && session.tournament_code != "0";
+    let (buyin_cents, bounty_pool_cents) = parse_buyin_cents(&session.buyin);
+    let tname_lo = session.tournament_name.to_ascii_lowercase();
+    let format = if is_tournament {
+        if tname_lo.contains("mystery") {
+            GameFormat::MysteryBounty
+        } else if bounty_pool_cents > 0
+            || tname_lo.contains("knockout")
+            || tname_lo.contains("bounty")
+            || tname_lo.contains("pko")
+            || tname_lo.contains(" ko")
+        {
+            GameFormat::Pko
+        } else if tname_lo.contains("twister") || tname_lo.contains("spin") {
+            GameFormat::BlastSpin
+        } else if tname_lo.contains("sit & go") || tname_lo.contains("sng") {
+            GameFormat::Sng
+        } else {
+            GameFormat::Mtt
+        }
+    } else {
+        GameFormat::Cash
+    };
+
+    let game_type = if session.game_type.is_empty() {
+        GameType::Nlh
+    } else {
+        detect_game_type(&session.game_type)
+    };
+    let currency = if is_tournament {
+        Currency::Chips
+    } else if !session.currency.is_empty() {
+        detect_currency(&session.currency, false)
+    } else if !session.buyin.is_empty() {
+        detect_currency(&session.buyin, false)
+    } else {
+        Currency::Eur
+    };
+
+    let button_seat = game
+        .players
+        .iter()
+        .find(|p| p.dealer)
+        .map(|p| p.seat_no)
+        .unwrap_or(0);
+
+    let n = game.players.len();
+    let mut seats: Vec<RawSeat> = Vec::with_capacity(n);
+    let mut name_to_idx: HashMap<String, usize> = HashMap::with_capacity(n);
+    for (i, p) in game.players.iter().enumerate() {
+        name_to_idx.insert(p.name.clone(), i);
+        seats.push(RawSeat {
+            seat_no: p.seat_no,
+            player_name: p.name.clone(),
+            starting_stack: p.chips,
+            bounty: 0,
+            hole_cards: HoleCards::EMPTY,
+            is_hero: !session.nickname.is_empty()
+                && session.nickname != "N/A"
+                && p.name == session.nickname,
+            is_sitting_out: false,
+            showed_hand: false,
+            mucked_hand: false,
+        });
+    }
+
+    let mut stacks: Vec<Units> = seats.iter().map(|s| s.starting_stack.max(0)).collect();
+    let mut put: Vec<Units> = vec![0; n];
+    let mut street_put: Vec<Units> = vec![0; n];
+    let mut folded: Vec<bool> = vec![false; n];
+    let mut uncalled_by_seat: Vec<Units> = vec![0; n];
+    let mut uncalled_amt: Units = 0;
+    let mut max_bet: Units = 0;
+    let mut current_street = Street::Preflop;
+    let mut ante_units = game.ante;
+    let mut boards = BoardSet::EMPTY;
+    let mut events: Vec<RawEvent> = Vec::new();
+    let mut showed_other: HashSet<usize> = HashSet::new();
+
+    let flush_uncalled = |street: Street,
+                          seats: &[RawSeat],
+                          folded: &[bool],
+                          street_put: &mut [Units],
+                          stacks: &mut [Units],
+                          uncalled_by_seat: &mut [Units],
+                          uncalled_amt: &mut Units,
+                          events: &mut Vec<RawEvent>| {
+        if !street.is_betting_street() || street_put.is_empty() {
+            return;
+        }
+        let mut max1: Units = 0;
+        let mut max2: Units = 0;
+        let mut leader: Option<usize> = None;
+        for (i, &b) in street_put.iter().enumerate() {
+            if b > max1 {
+                max2 = max1;
+                max1 = b;
+                leader = Some(i);
+            } else if b > max2 {
+                max2 = b;
+            }
+        }
+        let excess = max1 - max2;
+        if excess > 0 {
+            if let Some(i) = leader {
+                if !folded[i] {
+                    stacks[i] += excess;
+                    street_put[i] -= excess;
+                    uncalled_by_seat[i] += excess;
+                    *uncalled_amt += excess;
+                    events.push(RawEvent::simple(
+                        seats[i].seat_no,
+                        street,
+                        ActionKind::UncalledReturn,
+                        excess,
+                    ));
+                }
+            }
+        }
+    };
+
+    for mut round in game.rounds {
+        // Parse cards for this round
+        for c in &round.cards {
+            let ct = c.card_type.as_str();
+            if ct.eq_ignore_ascii_case("Pocket") {
+                if !c.text.contains('X') && !c.text.trim().is_empty() {
+                    let parsed: Vec<Card> = c
+                        .text
+                        .split_whitespace()
+                        .filter_map(Card::parse)
+                        .collect();
+                    if !parsed.is_empty() {
+                        if let Some(&idx) = name_to_idx.get(c.player.trim()) {
+                            seats[idx].hole_cards = HoleCards::from_slice(&parsed);
+                            if !seats[idx].is_hero {
+                                showed_other.insert(idx);
+                            }
+                        }
+                    }
+                }
+            } else if ct.eq_ignore_ascii_case("Flop") {
+                flush_uncalled(
+                    current_street,
+                    &seats,
+                    &folded,
+                    &mut street_put,
+                    &mut stacks,
+                    &mut uncalled_by_seat,
+                    &mut uncalled_amt,
+                    &mut events,
+                );
+                current_street = Street::Flop;
+                street_put.fill(0);
+                max_bet = 0;
+                let parsed: Vec<Card> = c.text.split_whitespace().filter_map(Card::parse).collect();
+                if !parsed.is_empty() {
+                    boards.set_board(0, &parsed);
+                }
+            } else if ct.eq_ignore_ascii_case("Turn") {
+                flush_uncalled(
+                    current_street,
+                    &seats,
+                    &folded,
+                    &mut street_put,
+                    &mut stacks,
+                    &mut uncalled_by_seat,
+                    &mut uncalled_amt,
+                    &mut events,
+                );
+                current_street = Street::Turn;
+                street_put.fill(0);
+                max_bet = 0;
+                for card in c.text.split_whitespace().filter_map(Card::parse) {
+                    boards.push_card(0, card);
+                }
+            } else if ct.eq_ignore_ascii_case("River") {
+                flush_uncalled(
+                    current_street,
+                    &seats,
+                    &folded,
+                    &mut street_put,
+                    &mut stacks,
+                    &mut uncalled_by_seat,
+                    &mut uncalled_amt,
+                    &mut events,
+                );
+                current_street = Street::River;
+                street_put.fill(0);
+                max_bet = 0;
+                for card in c.text.split_whitespace().filter_map(Card::parse) {
+                    boards.push_card(0, card);
+                }
+            }
+        }
+
+        // Actions sorted by `no`
+        round.actions.sort_by_key(|a| a.no);
+        for a in round.actions {
+            let Some(&idx) = name_to_idx.get(a.player.as_str()) else {
+                continue;
+            };
+            let sno = seats[idx].seat_no;
+            match a.action_type {
+                15 => {
+                    // Ante
+                    if a.sum > 0 && ante_units == 0 {
+                        ante_units = a.sum;
+                    }
+                    let add = a.sum.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: Street::Preflop,
+                        action: ActionKind::PostAnte,
+                        amount: a.sum,
+                        is_raise_to: false,
+                        is_allin_marked: stacks[idx] == 0 && add > 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+                1 => {
+                    // Small blind
+                    let add = a.sum.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    if street_put[idx] > max_bet {
+                        max_bet = street_put[idx];
+                    }
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: Street::Preflop,
+                        action: ActionKind::PostSb,
+                        amount: a.sum,
+                        is_raise_to: false,
+                        is_allin_marked: stacks[idx] == 0 && add > 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+                2 => {
+                    // Big blind
+                    let add = a.sum.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    if street_put[idx] > max_bet {
+                        max_bet = street_put[idx];
+                    }
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: Street::Preflop,
+                        action: ActionKind::PostBb,
+                        amount: a.sum,
+                        is_raise_to: false,
+                        is_allin_marked: stacks[idx] == 0 && add > 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+                6 | 16 => {
+                    // Dead blind / live post out of turn
+                    let add = a.sum.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    events.push(RawEvent::simple(
+                        sno,
+                        Street::Preflop,
+                        ActionKind::PostDead,
+                        a.sum,
+                    ));
+                }
+                0 => {
+                    // Fold
+                    folded[idx] = true;
+                    events.push(RawEvent::simple(sno, current_street, ActionKind::Fold, 0));
+                }
+                4 => {
+                    // Check
+                    events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
+                }
+                3 => {
+                    // Call
+                    let add = a.sum.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: current_street,
+                        action: ActionKind::Call,
+                        amount: add,
+                        is_raise_to: false,
+                        is_allin_marked: stacks[idx] == 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+                5 | 23 | 7 => {
+                    // 5 = Bet (sum is chips added)
+                    // 23 = Raise (sum is target street total "to")
+                    // 7 = All-in (prefer explicit `sum` when > 0 because HisHands/iPoker XML
+                    //     can report `chips` inflated by BB while `sum` & `win` use exact chips added)
+                    let add = match a.action_type {
+                        23 => (a.sum - street_put[idx]).max(0).min(stacks[idx]),
+                        7 => {
+                            if a.sum > 0 {
+                                a.sum.min(stacks[idx])
+                            } else {
+                                stacks[idx]
+                            }
+                        }
+                        _ => a.sum.max(0).min(stacks[idx]),
+                    };
+                    let new_bet = street_put[idx] + add;
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] = new_bet;
+                    let is_ai = stacks[idx] == 0 || a.action_type == 7;
+
+                    if new_bet <= max_bet {
+                        events.push(RawEvent {
+                            actor_seat: sno,
+                            street: current_street,
+                            action: ActionKind::Call,
+                            amount: add,
+                            is_raise_to: false,
+                            is_allin_marked: is_ai,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        });
+                    } else if max_bet == 0 {
+                        max_bet = new_bet;
+                        events.push(RawEvent {
+                            actor_seat: sno,
+                            street: current_street,
+                            action: ActionKind::Bet,
+                            amount: add,
+                            is_raise_to: false,
+                            is_allin_marked: is_ai,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        });
+                    } else {
+                        max_bet = new_bet;
+                        events.push(RawEvent {
+                            actor_seat: sno,
+                            street: current_street,
+                            action: ActionKind::Raise,
+                            amount: new_bet,
+                            is_raise_to: true,
+                            is_allin_marked: is_ai,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        });
+                    }
+                }
+                // Sit out / sit in / disconnect / timeout / chat codes -> safe ignore
+                8 | 9 | 10 | 11 | 12 | 13 | 14 | 17 | 18 | 19 | 20 | 21 | 22 => {}
+                other => {
+                    return Err(QuarantineReason::InvalidAction(format!(
+                        "unknown iPoker XML action type={other} in game {}",
+                        game.gamecode
+                    )));
+                }
+            }
+        }
+    }
+
+    // Flush any remaining uncalled live bet on the final betting street (excludes PostDead & PostAnte!)
+    flush_uncalled(
+        current_street,
+        &seats,
+        &folded,
+        &mut street_put,
+        &mut stacks,
+        &mut uncalled_by_seat,
+        &mut uncalled_amt,
+        &mut events,
+    );
+
+    // Reconcile wins against skins that include uncalled bet inside `win`
+    let total_put: Units = put.iter().sum();
+    let mut wins: Vec<Units> = game.players.iter().map(|p| p.win.max(0)).collect();
+    let mut total_win: Units = wins.iter().sum();
+    if uncalled_amt > 0 {
+        let pot_after_uncalled = total_put - uncalled_amt;
+        if total_win > pot_after_uncalled {
+            let mut over = total_win - pot_after_uncalled;
+            for i in 0..n {
+                if over <= 0 {
+                    break;
+                }
+                if uncalled_by_seat[i] > 0 && wins[i] > 0 {
+                    let d = over.min(uncalled_by_seat[i]).min(wins[i]);
+                    wins[i] -= d;
+                    total_win -= d;
+                    over -= d;
+                }
+            }
+        }
+    }
+
+    // Reconcile cash rake if XML omitted explicit <rake>
+    let mut rake_units = game.rake;
+    let net_pot = total_put - uncalled_amt;
+    if !is_tournament && rake_units == 0 && net_pot > total_win && total_win > 0 {
+        let diff = net_pot - total_win;
+        if diff * 4 <= net_pot || diff <= 200 {
+            rake_units = diff;
+        }
+    }
+
+    // Emit Show events for non-folded players whose cards were revealed at showdown
+    let non_folded: usize = folded.iter().filter(|&&f| !f).count();
+    if non_folded >= 2 && boards.lens[0] == 5 {
+        for (i, s) in seats.iter_mut().enumerate() {
+            if !folded[i] && (!s.hole_cards.is_empty() || showed_other.contains(&i)) {
+                s.showed_hand = true;
+                events.push(RawEvent::simple(s.seat_no, Street::Showdown, ActionKind::Show, 0));
+            }
+        }
+    }
+
+    // Emit Collect events (handles winner-mucks-hand seamlessly!)
+    for (i, &w) in wins.iter().enumerate() {
+        if w > 0 {
+            events.push(RawEvent::simple(
+                seats[i].seat_no,
+                Street::Showdown,
+                ActionKind::Collect,
+                w,
+            ));
+        }
+    }
+
+    let table_max = session.table_size.max(seats.len() as u8);
+    let table_name = if !session.table_name.is_empty() {
+        session.table_name.clone()
+    } else {
+        session.tournament_name.clone()
+    };
+
+    Ok(RawParsedHand {
+        room: Room::IPoker,
+        room_hand_id: game.gamecode,
+        tournament_id: if is_tournament {
+            Some(session.tournament_code.clone())
+        } else {
+            None
+        },
+        table_name,
+        game_type,
+        format,
+        currency,
+        table_max,
+        button_seat,
+        timestamp_utc: parse_timestamp_utc(&game.startdate),
+        sb_units: game.sb,
+        bb_units: game.bb,
+        ante_units,
+        straddle_units: 0,
+        buyin_cents,
+        bounty_pool_cents,
+        tournament_level: 0,
+        rake_units,
+        splash_fee_units: 0,
+        splash_dropped_units: 0,
+        jackpot_units: 0,
+        cashout_fee_units: 0,
+        total_pot_reported: Some(net_pot),
+        is_rit: false,
+        is_two_boards: false,
+        is_bomb_pot: false,
+        fixed_short_bb: false,
+        seats,
+        events,
+        boards,
+        raw_text: game.raw_snippet,
+    })
+}
+
+/// Parse Hold'em Manager 3 (HM3) exported iPoker text hand history (`GAME #<id> Version:...`).
+fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
+    let lines: Vec<&str> = raw_hand.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let header = lines
+        .first()
+        .copied()
+        .map(str::trim)
+        .ok_or_else(|| QuarantineReason::ParseError("hm3-ipoker: empty hand".into()))?;
+
+    let after_hash = header
+        .strip_prefix("GAME #")
+        .ok_or_else(|| QuarantineReason::ParseError("hm3-ipoker: missing GAME #".into()))?;
+    let room_hand_id = after_hash
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_owned();
+    if room_hand_id.is_empty() {
+        return Err(QuarantineReason::ParseError("hm3-ipoker: empty hand id".into()));
+    }
+
+    let header_lo = header.to_ascii_lowercase();
+    let mut is_tournament = header_lo.contains("tournament");
+    let game_type = detect_game_type(header);
+    let timestamp_utc = parse_timestamp_utc(header);
+
+    let mut table_max: u8 = 0;
+    let mut table_name = String::new();
+    let mut tournament_id: Option<String> = None;
+    let mut buyin_cents: i32 = 0;
+    let mut bounty_pool_cents: i32 = 0;
+    let mut title_for_format = header.to_owned();
+    let mut currency = detect_currency(header, is_tournament);
+
+    let mut seats: Vec<RawSeat> = Vec::new();
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut button_seat: u8 = 0;
+    let mut body_start = 1usize;
+
+    for (idx, &raw_line) in lines.iter().enumerate().skip(1) {
+        let l = raw_line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("Table Size ") {
+            table_max = rest.trim().parse::<u8>().unwrap_or(0);
+            body_start = idx + 1;
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("Table ") {
+            if rest.contains("(Tournament:") {
+                is_tournament = true;
+                currency = Currency::Chips;
+            }
+            title_for_format = rest.to_owned();
+            if let Some(bi_pos) = rest.find("Buy-In:") {
+                let bi_part = rest[bi_pos + 7..].trim().trim_end_matches(')');
+                let (bi, bp) = parse_buyin_cents(bi_part);
+                buyin_cents = bi;
+                bounty_pool_cents = bp;
+                if currency == Currency::Chips || currency == Currency::Usd {
+                    currency = detect_currency(bi_part, is_tournament);
+                }
+            }
+            let before_paren = rest.split('(').next().unwrap_or(rest).trim();
+            table_name = before_paren.to_owned();
+            // Extract tournament id from comma-separated numbers like `Name, 1072823026, 1072184535`
+            let comma_parts: Vec<&str> = before_paren.split(',').map(str::trim).collect();
+            if is_tournament && comma_parts.len() >= 2 {
+                if let Some(tid) = comma_parts.iter().rev().find(|p| p.chars().all(|c| c.is_ascii_digit()) && p.len() >= 5) {
+                    tournament_id = Some((*tid).to_owned());
+                }
+            }
+            body_start = idx + 1;
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("Seat ") {
+            if let Some(colon) = rest.find(": ") {
+                if let Ok(seat_no) = rest[..colon].trim().parse::<u8>() {
+                    let after_colon = &rest[colon + 2..];
+                    if let Some(in_chips_pos) = after_colon.rfind(" in chips)") {
+                        if let Some(open_p) = after_colon[..in_chips_pos].rfind(" (") {
+                            let pname = after_colon[..open_p].trim().to_owned();
+                            let stack_str = &after_colon[open_p + 2..in_chips_pos];
+                            if let Some(stack_u) = parse_units(stack_str) {
+                                let tail = &after_colon[in_chips_pos + " in chips)".len()..];
+                                if tail.contains("DEALER") {
+                                    button_seat = seat_no;
+                                }
+                                if currency == Currency::Usd && (stack_str.contains('€') || stack_str.contains('£')) {
+                                    currency = detect_currency(stack_str, is_tournament);
+                                }
+                                let sidx = seats.len();
+                                name_to_idx.insert(pname.clone(), sidx);
+                                seats.push(RawSeat {
+                                    seat_no,
+                                    player_name: pname,
+                                    starting_stack: stack_u,
+                                    bounty: 0,
+                                    hole_cards: HoleCards::EMPTY,
+                                    is_hero: false,
+                                    is_sitting_out: false,
+                                    showed_hand: false,
+                                    mucked_hand: false,
+                                });
+                                body_start = idx + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        body_start = idx;
+        break;
+    }
+
+    if seats.len() < 2 {
+        return Err(QuarantineReason::TooFewSeats);
+    }
+
+    let n = seats.len();
+    let mut rem_stacks: Vec<Units> = seats.iter().map(|s| s.starting_stack.max(0)).collect();
+    let mut street_put: Vec<Units> = vec![0; n];
+    let mut total_put: Vec<Units> = vec![0; n];
+    let mut folded: Vec<bool> = vec![false; n];
+    let mut total_returned: Units = 0;
+    let mut total_collected: Units = 0;
+
+    let mut sb_units: Units = 0;
+    let mut bb_units: Units = 0;
+    let mut ante_units: Units = 0;
+    let mut rake_units: Units = 0;
+    let mut total_pot_reported: Option<Units> = None;
+    let mut boards = BoardSet::EMPTY;
+    let mut events: Vec<RawEvent> = Vec::new();
+    let mut current_street = Street::Preflop;
+    let mut in_summary = false;
+
+    let flush_uncalled = |street: Street,
+                          seats: &[RawSeat],
+                          street_put: &mut [Units],
+                          rem_stacks: &mut [Units],
+                          total_returned: &mut Units,
+                          events: &mut Vec<RawEvent>| {
+        if !street.is_betting_street() {
+            return;
+        }
+        let mut max1 = 0;
+        let mut max2 = 0;
+        let mut leader = None;
+        for (i, &b) in street_put.iter().enumerate() {
+            if b > max1 {
+                max2 = max1;
+                max1 = b;
+                leader = Some(i);
+            } else if b > max2 {
+                max2 = b;
+            }
+        }
+        let excess = max1 - max2;
+        if excess > 0 {
+            if let Some(i) = leader {
+                rem_stacks[i] += excess;
+                *total_returned += excess;
+                street_put[i] -= excess;
+                events.push(RawEvent::simple(
+                    seats[i].seat_no,
+                    street,
+                    ActionKind::UncalledReturn,
+                    excess,
+                ));
+            }
+        }
+    };
+
+    // Build descending-length actor lookup for `<name>: <action>`
+    let mut names_desc: Vec<(String, usize)> = seats
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.player_name.clone(), i))
+        .collect();
+    names_desc.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+    for &raw_line in &lines[body_start..] {
+        let l = raw_line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        if l.starts_with("*** ") {
+            if l.starts_with("*** HOLE CARDS ***") {
+                current_street = Street::Preflop;
+            } else if l.starts_with("*** FLOP ***") {
+                flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
+                street_put.fill(0);
+                current_street = Street::Flop;
+                let hc = HoleCards::parse_tokens(l);
+                if !hc.is_empty() {
+                    boards.set_board(0, hc.as_slice());
+                }
+            } else if l.starts_with("*** TURN ***") {
+                flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
+                street_put.fill(0);
+                current_street = Street::Turn;
+                let hc = HoleCards::parse_tokens(l);
+                for &c in hc.as_slice() {
+                    boards.push_card(0, c);
+                }
+            } else if l.starts_with("*** RIVER ***") {
+                flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
+                street_put.fill(0);
+                current_street = Street::River;
+                let hc = HoleCards::parse_tokens(l);
+                for &c in hc.as_slice() {
+                    boards.push_card(0, c);
+                }
+            } else if l.starts_with("*** SUMMARY ***") {
+                flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
+                in_summary = true;
+            }
+            continue;
+        }
+
+        if in_summary {
+            if let Some(rest) = l.strip_prefix("Total pot ") {
+                let mut toks = rest.split_whitespace();
+                if let Some(pt) = toks.next() {
+                    total_pot_reported = parse_units(pt);
+                }
+                if let Some(rpos) = rest.find("Rake ") {
+                    if let Some(rt) = rest[rpos + 5..].split_whitespace().next() {
+                        rake_units = parse_units(rt).unwrap_or(0);
+                    }
+                }
+                continue;
+            }
+            if let Some((sidx, act)) = split_hm3_actor(l, &names_desc) {
+                if let Some(rest) = act.strip_prefix("wins ") {
+                    if let Some(tok) = rest.split_whitespace().next() {
+                        if let Some(amt) = parse_units(tok) {
+                            total_collected += amt;
+                            events.push(RawEvent::simple(
+                                seats[sidx].seat_no,
+                                Street::Showdown,
+                                ActionKind::Collect,
+                                amt,
+                            ));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some(rest) = l.strip_prefix("Dealt to ") {
+            if let Some(open) = rest.rfind(" [") {
+                let pname = rest[..open].trim();
+                let hc = HoleCards::parse_tokens(&rest[open + 1..]);
+                if !hc.is_empty() {
+                    if let Some(&sidx) = name_to_idx.get(pname) {
+                        seats[sidx].hole_cards = hc;
+                        seats[sidx].is_hero = true;
+                    }
+                }
+            }
+            continue;
+        }
+
+        if let Some((sidx, act)) = split_hm3_actor(l, &names_desc) {
+            let sno = seats[sidx].seat_no;
+            if let Some(rest) = act.strip_prefix("Post Ante ") {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    if amt > 0 {
+                        ante_units = ante_units.max(amt);
+                        let add = amt.min(rem_stacks[sidx]);
+                        rem_stacks[sidx] -= add;
+                        total_put[sidx] += add;
+                        events.push(RawEvent {
+                            actor_seat: sno,
+                            street: Street::Preflop,
+                            action: ActionKind::PostAnte,
+                            amount: amt,
+                            is_raise_to: false,
+                            is_allin_marked: rem_stacks[sidx] == 0,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        });
+                    }
+                }
+            } else if let Some(rest) = act.strip_prefix("Post SB ") {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    sb_units = sb_units.max(amt);
+                    let add = amt.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    street_put[sidx] += add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: Street::Preflop,
+                        action: ActionKind::PostSb,
+                        amount: amt,
+                        is_raise_to: false,
+                        is_allin_marked: rem_stacks[sidx] == 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+            } else if let Some(rest) = act.strip_prefix("Post BB ") {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    bb_units = bb_units.max(amt);
+                    let add = amt.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    street_put[sidx] += add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: Street::Preflop,
+                        action: ActionKind::PostBb,
+                        amount: amt,
+                        is_raise_to: false,
+                        is_allin_marked: rem_stacks[sidx] == 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+            } else if let Some(rest) = act
+                .strip_prefix("Post Dead ")
+                .or_else(|| act.strip_prefix("Post "))
+            {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    let add = amt.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, amt));
+                }
+            } else if act == "Fold" || act.starts_with("Fold ") {
+                folded[sidx] = true;
+                events.push(RawEvent::simple(sno, current_street, ActionKind::Fold, 0));
+            } else if act == "Check" || act.starts_with("Check ") {
+                events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
+            } else if let Some(rest) = act.strip_prefix("Call ") {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    let add = amt.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    street_put[sidx] += add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: current_street,
+                        action: ActionKind::Call,
+                        amount: add,
+                        is_raise_to: false,
+                        is_allin_marked: rem_stacks[sidx] == 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+            } else if let Some(rest) = act.strip_prefix("Bet ") {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    let add = amt.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    street_put[sidx] += add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: current_street,
+                        action: ActionKind::Bet,
+                        amount: add,
+                        is_raise_to: false,
+                        is_allin_marked: rem_stacks[sidx] == 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+            } else if let Some(rest) = act
+                .strip_prefix("Raise (NF) ")
+                .or_else(|| act.strip_prefix("Raise "))
+            {
+                if let Some(to_amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    let desired_add = (to_amt - street_put[sidx]).max(0);
+                    let add = desired_add.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    street_put[sidx] += add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: current_street,
+                        action: ActionKind::Raise,
+                        amount: to_amt,
+                        is_raise_to: true,
+                        is_allin_marked: rem_stacks[sidx] == 0,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+            } else if let Some(rest) = act
+                .strip_prefix("Allin ")
+                .or_else(|| act.strip_prefix("All-in "))
+            {
+                if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
+                    let add = amt.min(rem_stacks[sidx]);
+                    rem_stacks[sidx] -= add;
+                    street_put[sidx] += add;
+                    total_put[sidx] += add;
+                    events.push(RawEvent {
+                        actor_seat: sno,
+                        street: current_street,
+                        action: ActionKind::AllIn,
+                        amount: add,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                }
+            } else if let Some(rest) = act.strip_prefix("Shows ") {
+                let hc = HoleCards::parse_tokens(rest);
+                if !hc.is_empty() && seats[sidx].hole_cards.is_empty() {
+                    seats[sidx].hole_cards = hc;
+                }
+                seats[sidx].showed_hand = true;
+                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Show, 0));
+            } else if act.starts_with("Mucks") {
+                seats[sidx].mucked_hand = true;
+                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0));
+            }
+        }
+    }
+
+    if bb_units <= 0 && sb_units > 0 {
+        bb_units = sb_units * 2;
+    }
+    if bb_units <= 0 {
+        return Err(QuarantineReason::InvalidBigBlind);
+    }
+
+    // Reconcile uncalled included inside `wins` if any
+    let sum_put: Units = total_put.iter().sum();
+    let net_pot = sum_put - total_returned;
+    if total_returned > 0 && total_collected > net_pot && total_collected <= sum_put {
+        let excess = total_collected - net_pot;
+        if let Some(last_ret_seat) = events
+            .iter()
+            .rev()
+            .find(|e| e.action == ActionKind::UncalledReturn)
+            .map(|e| e.actor_seat)
+        {
+            if let Some(col_ev) = events
+                .iter_mut()
+                .rev()
+                .find(|e| e.action == ActionKind::Collect && e.actor_seat == last_ret_seat && e.amount >= excess)
+            {
+                col_ev.amount -= excess;
+                total_collected -= excess;
+            }
+        }
+    }
+    if !is_tournament && rake_units == 0 && net_pot > total_collected && total_collected > 0 {
+        let diff = net_pot - total_collected;
+        if diff * 4 <= net_pot || diff <= 200 {
+            rake_units = diff;
+        }
+    }
+
+    let tname_lo = title_for_format.to_ascii_lowercase();
+    let format = if is_tournament {
+        if tname_lo.contains("mystery") {
+            GameFormat::MysteryBounty
+        } else if bounty_pool_cents > 0
+            || tname_lo.contains("bounty")
+            || tname_lo.contains("knockout")
+            || tname_lo.contains("pko")
+        {
+            GameFormat::Pko
+        } else if tname_lo.contains("twister") || tname_lo.contains("spin") {
+            GameFormat::BlastSpin
+        } else if tname_lo.contains("sit & go") || tname_lo.contains("sng") {
+            GameFormat::Sng
+        } else {
+            GameFormat::Mtt
+        }
+    } else {
+        GameFormat::Cash
+    };
+
+    Ok(RawParsedHand {
+        room: Room::IPoker,
+        room_hand_id,
+        tournament_id,
+        table_name,
+        game_type,
+        format,
+        currency,
+        table_max: table_max.max(seats.len() as u8),
+        button_seat,
+        timestamp_utc,
+        sb_units,
+        bb_units,
+        ante_units,
+        straddle_units: 0,
+        buyin_cents,
+        bounty_pool_cents,
+        tournament_level: 0,
+        rake_units,
+        splash_fee_units: 0,
+        splash_dropped_units: 0,
+        jackpot_units: 0,
+        cashout_fee_units: 0,
+        total_pot_reported,
+        is_rit: false,
+        is_two_boards: false,
+        is_bomb_pot: false,
+        fixed_short_bb: false,
+        seats,
+        events,
+        boards,
+        raw_text: raw_hand.to_owned(),
+    })
+}
+
+fn split_hm3_actor<'a>(line: &'a str, names_desc: &[(String, usize)]) -> Option<(usize, &'a str)> {
+    for (name, idx) in names_desc {
+        if let Some(rest) = line.strip_prefix(name.as_str()) {
+            if let Some(after) = rest.strip_prefix(": ") {
+                return Some((*idx, after.trim()));
+            }
+        }
+    }
+    None
+}

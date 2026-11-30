@@ -1,0 +1,607 @@
+//! Shared parsing helpers for PokerStars-derived hand histories (PokerStars, Zoom, ClawPoker,
+//! GGPoker PokerCraft/H2N4/H2N3, and CoinPoker native/H2N4/H2N3).
+
+use chrono::{NaiveDate, NaiveTime};
+use pd_model::{
+    parse_units, Card, Currency, GameFormat, GameType, HoleCards, RawSeat, Units, UNIT_SCALE,
+};
+
+/// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
+#[inline]
+pub fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    let hb = haystack.as_bytes();
+    let nl = needle_lower.len();
+    if nl == 0 || hb.len() < nl {
+        return false;
+    }
+    let first = needle_lower[0];
+    let mut i = 0;
+    let limit = hb.len() - nl;
+    while i <= limit {
+        if hb[i].to_ascii_lowercase() == first {
+            let mut ok = true;
+            let mut j = 1;
+            while j < nl {
+                if hb[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    ok = false;
+                    break;
+                }
+                j += 1;
+            }
+            if ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parse a timestamp `"YYYY/MM/DD H:MM:SS"` (or `"YYYY-MM-DD HH:MM:SS"`) with an optional timezone
+/// token (`UTC`, `GMT`, `ET`, `EDT`, `EST`, `MSK`, `CET`, `CEST`, `WET`, `BRT`, `+03`, `-05:00`, etc.)
+/// into UTC epoch seconds.
+pub fn parse_ymd_hms_tz(date_str: &str, tz_opt: Option<&str>) -> i64 {
+    let mut parts = date_str.split_whitespace();
+    let Some(d_part) = parts.next() else {
+        return 0;
+    };
+    let Some(t_part) = parts.next() else {
+        return 0;
+    };
+    let d_sep = if d_part.contains('/') { '/' } else { '-' };
+    let mut di = d_part.split(d_sep);
+    let (Some(ys), Some(ms), Some(ds)) = (di.next(), di.next(), di.next()) else {
+        return 0;
+    };
+    let mut ti = t_part.split(':');
+    let (Some(hs), Some(mis), Some(ss)) = (ti.next(), ti.next(), ti.next()) else {
+        return 0;
+    };
+    let (Ok(y), Ok(m), Ok(d), Ok(h), Ok(mi), Ok(s)) = (
+        ys.parse::<i32>(),
+        ms.parse::<u32>(),
+        ds.parse::<u32>(),
+        hs.parse::<u32>(),
+        mis.parse::<u32>(),
+        ss.parse::<u32>(),
+    ) else {
+        return 0;
+    };
+    let Some(date) = NaiveDate::from_ymd_opt(y, m, d) else {
+        return 0;
+    };
+    let Some(time) = NaiveTime::from_hms_opt(h, mi, s) else {
+        return 0;
+    };
+    let naive_epoch = date.and_time(time).and_utc().timestamp();
+    let offset_secs = tz_opt.and_then(parse_tz_offset_secs).unwrap_or(0);
+    naive_epoch - offset_secs
+}
+
+/// Parse `"DD MM YYYY HH:MM:SS"` (888poker format) into UTC epoch seconds.
+pub fn parse_dmy_hms_utc(s: &str) -> i64 {
+    let toks: Vec<&str> = s.split_whitespace().collect();
+    if toks.len() < 4 {
+        return 0;
+    }
+    let (Ok(d), Ok(m), Ok(y)) = (
+        toks[0].parse::<u32>(),
+        toks[1].parse::<u32>(),
+        toks[2].parse::<i32>(),
+    ) else {
+        return 0;
+    };
+    let mut ti = toks[3].split(':');
+    let (Some(hs), Some(mis), Some(ss)) = (ti.next(), ti.next(), ti.next()) else {
+        return 0;
+    };
+    let (Ok(h), Ok(mi), Ok(sec)) = (hs.parse::<u32>(), mis.parse::<u32>(), ss.parse::<u32>()) else {
+        return 0;
+    };
+    NaiveDate::from_ymd_opt(y, m, d)
+        .and_then(|dt| dt.and_hms_opt(h, mi, sec))
+        .map(|ndt| ndt.and_utc().timestamp())
+        .unwrap_or(0)
+}
+
+/// Parse timezone abbreviation or numeric offset (`+03`, `-04:00`, `MSK`, `ET`, `UTC`, ...) into seconds east of UTC.
+pub fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
+    let t = tz.trim().trim_end_matches(']');
+    match t {
+        "UTC" | "GMT" | "WET" | "Z" => Some(0),
+        "MSK" | "TRT" => Some(3 * 3600),
+        "CET" | "WEST" | "BST" => Some(3600),
+        "CEST" | "EET" => Some(2 * 3600),
+        "EEST" => Some(3 * 3600),
+        "ET" | "EDT" | "AST" => Some(-4 * 3600),
+        "EST" | "CDT" => Some(-5 * 3600),
+        "CST" | "MDT" => Some(-6 * 3600),
+        "MST" | "PDT" => Some(-7 * 3600),
+        "PST" => Some(-8 * 3600),
+        "BRT" | "ART" => Some(-3 * 3600),
+        _ => {
+            let bytes = t.as_bytes();
+            if bytes.len() >= 2 && (bytes[0] == b'+' || bytes[0] == b'-') {
+                let sign = if bytes[0] == b'-' { -1i64 } else { 1i64 };
+                let rest = &t[1..];
+                if let Some((hh, mm)) = rest.split_once(':') {
+                    let h = hh.parse::<i64>().ok()?;
+                    let m = mm.parse::<i64>().ok()?;
+                    return Some(sign * (h * 3600 + m * 60));
+                }
+                if rest.len() == 4 && rest.is_ascii() {
+                    let h = rest[..2].parse::<i64>().ok()?;
+                    let m = rest[2..].parse::<i64>().ok()?;
+                    return Some(sign * (h * 3600 + m * 60));
+                }
+                let h = rest.parse::<i64>().ok()?;
+                return Some(sign * h * 3600);
+            }
+            None
+        }
+    }
+}
+
+/// Find the first `YYYY/MM/DD H:MM:SS [TZ]` occurrence inside a header line and convert to UTC epoch seconds.
+pub fn extract_header_timestamp(line: &str) -> i64 {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 17 <= bytes.len() {
+        if bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3].is_ascii_digit()
+            && (bytes[i + 4] == b'/' || bytes[i + 4] == b'-')
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6].is_ascii_digit()
+            && (bytes[i + 7] == b'/' || bytes[i + 7] == b'-')
+            && bytes[i + 8].is_ascii_digit()
+            && bytes[i + 9].is_ascii_digit()
+            && bytes[i + 10] == b' '
+        {
+            let tail = &line[i..];
+            let mut toks = tail.split_whitespace();
+            let d = toks.next().unwrap_or("");
+            let t = toks.next().unwrap_or("");
+            let tz = toks.next().filter(|tok| !tok.starts_with('['));
+            let date_time = format!("{d} {t}");
+            let ts = parse_ymd_hms_tz(&date_time, tz);
+            if ts > 0 {
+                return ts;
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Parse Roman numeral or decimal tournament level string (e.g. `"I"` -> 1, `"XIV"` -> 14, `"22"` -> 22).
+pub fn parse_level(raw: &str) -> i16 {
+    let s = raw.trim();
+    if s.is_empty() {
+        return 0;
+    }
+    if let Ok(v) = s.parse::<i16>() {
+        return v;
+    }
+    let mut total = 0i16;
+    let mut prev = 0i16;
+    for b in s.bytes().rev() {
+        let val = match b.to_ascii_uppercase() {
+            b'I' => 1,
+            b'V' => 5,
+            b'X' => 10,
+            b'L' => 50,
+            b'C' => 100,
+            b'D' => 500,
+            b'M' => 1000,
+            _ => return 0,
+        };
+        if val < prev {
+            total -= val;
+        } else {
+            total += val;
+        }
+        prev = val;
+    }
+    total
+}
+
+/// Detect `Currency` from a stakes or buy-in string.
+pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
+    if is_tournament {
+        return Currency::Chips;
+    }
+    if s.contains('₮') || s.contains("CPCC") || s.contains("USDT") {
+        Currency::Usdt
+    } else if s.contains('€') || s.contains("EUR") {
+        Currency::Eur
+    } else if s.contains('£') || s.contains("GBP") {
+        Currency::Gbp
+    } else if s.contains('¥') || s.contains("CNY") || s.contains("JPY") {
+        Currency::Cny
+    } else if s.contains("CAD") {
+        Currency::Cad
+    } else if s.contains("BRL") || s.contains("R$") {
+        Currency::Brl
+    } else if s.contains('$') || s.contains("USD") {
+        Currency::Usd
+    } else {
+        Currency::Chips
+    }
+}
+
+/// Detect `GameType` from header text.
+pub fn detect_game_type(header: &str) -> GameType {
+    let lower = header.to_ascii_lowercase();
+    if lower.contains("plo6") || lower.contains("6 card omaha") || lower.contains("6-card omaha") {
+        GameType::Plo6
+    } else if lower.contains("plo5")
+        || lower.contains("5 card omaha")
+        || lower.contains("5-card omaha")
+    {
+        GameType::Plo5
+    } else if lower.contains("omaha") || lower.contains("plo") {
+        GameType::Plo4
+    } else if lower.contains("6+ hold") || lower.contains("short deck") || lower.contains("shortdeck")
+    {
+        GameType::ShortDeck
+    } else {
+        GameType::Nlh
+    }
+}
+
+/// Parse buy-in and optional PKO bounty component (in cents) from a tournament header slice like
+/// `"$4.90+$4.90+$1.20 USD"` or `"$500+$500+$50"` or `"$11.11 + $1.11"` or `"Bounty Hunters Special $1.08"`.
+pub fn parse_buyin_cents(text: &str) -> (i32, i32) {
+    // Look for currency-prefixed `+`-separated amounts first: "$A+$B[+$C]"
+    for tok in text.split_whitespace() {
+        let clean = tok.trim_matches(|c: char| c == ',' || c == ')' || c == '(');
+        if clean.contains('+')
+            && clean
+                .chars()
+                .any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮'))
+        {
+            let parts: Vec<Units> = clean.split('+').filter_map(parse_units).collect();
+            if parts.len() >= 3 {
+                let total_u = parts[0] + parts[1] + parts[2];
+                return ((total_u / 100) as i32, (parts[1] / 100) as i32);
+            } else if parts.len() == 2 {
+                let total_u = parts[0] + parts[1];
+                return ((total_u / 100) as i32, 0);
+            }
+        }
+    }
+    // Check spaced "$11.11 + $1.11"
+    if let Some(plus_idx) = text.find(" + ") {
+        let left = text[..plus_idx].split_whitespace().last().unwrap_or("");
+        let right = text[plus_idx + 3..]
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if let (Some(a), Some(b)) = (parse_units(left), parse_units(right)) {
+            return (((a + b) / 100) as i32, 0);
+        }
+    }
+    // Single currency token like "$1.08" or "$54" (ignoring "to $55" satellite targets)
+    let toks: Vec<&str> = text.split_whitespace().collect();
+    for (idx, tok) in toks.iter().enumerate() {
+        if idx > 0 && toks[idx - 1].eq_ignore_ascii_case("to") {
+            continue;
+        }
+        let clean = tok.trim_matches(|c: char| c == ',' || c == ')' || c == '(');
+        if clean
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮'))
+        {
+            if let Some(u) = parse_units(clean) {
+                return ((u / 100) as i32, 0);
+            }
+        }
+    }
+    (0, 0)
+}
+
+/// Detect tournament sub-format (PKO, Mystery Bounty, Spin&Gold, SNG, MTT) from title & bounty presence.
+pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_cents: i32) -> GameFormat {
+    let lower = title.to_ascii_lowercase();
+    if lower.contains("mystery") {
+        GameFormat::MysteryBounty
+    } else if lower.contains("spin&gold")
+        || lower.contains("spin & go")
+        || lower.contains("spin&go")
+        || lower.contains("blast")
+    {
+        GameFormat::BlastSpin
+    } else if has_seat_bounty
+        || bounty_pool_cents > 0
+        || lower.contains("bounty")
+        || lower.contains("knockout")
+        || lower.contains("pko")
+        || lower.contains(" ko")
+        || lower.contains("-ko")
+        || lower.contains("ko:")
+    {
+        GameFormat::Pko
+    } else if lower.contains("sit & go") || lower.contains("sit&go") || lower.contains("sng") {
+        GameFormat::Sng
+    } else {
+        GameFormat::Mtt
+    }
+}
+
+/// Parse a PokerStars/GG/CoinPoker table line:
+/// `Table '<name>' <N>-max Seat #<btn> is the button`
+/// Returns `(table_name, table_max, button_seat)`.
+pub fn parse_ps_table_line(line: &str) -> Option<(String, u8, u8)> {
+    let rest = line.strip_prefix("Table '")?;
+    let end_q = rest.rfind('\'')?;
+    let table_name = rest[..end_q].to_owned();
+    let after = &rest[end_q + 1..];
+    let table_max = extract_max_seats(after).unwrap_or(9);
+    let button_seat = extract_button_seat(after).unwrap_or(0);
+    Some((table_name, table_max, button_seat))
+}
+
+pub fn extract_max_seats(s: &str) -> Option<u8> {
+    if let Some(idx) = s.find("-max") {
+        let prefix = &s[..idx];
+        let num_str = prefix.rsplit(|c: char| !c.is_ascii_digit()).next()?;
+        return num_str.parse::<u8>().ok();
+    }
+    if let Some(idx) = s.find(" Max") {
+        let prefix = s[..idx].trim_end();
+        let num_str = prefix.rsplit(|c: char| !c.is_ascii_digit()).next()?;
+        return num_str.parse::<u8>().ok();
+    }
+    None
+}
+
+pub fn extract_button_seat(s: &str) -> Option<u8> {
+    if let Some(idx) = s.find("Seat #") {
+        let after = &s[idx + 6..];
+        let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return num_str.parse::<u8>().ok();
+    }
+    if let Some(idx) = s.find("Seat ") {
+        let after = &s[idx + 5..];
+        if after.contains("is the button") {
+            let num_str: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+            return num_str.parse::<u8>().ok();
+        }
+    }
+    None
+}
+
+/// Extract table name from line 2 (if `Table '...'`), useful for fast `can_parse` disambiguation.
+pub fn extract_table_name_fast(raw_hand: &str) -> Option<&str> {
+    let mut lines = raw_hand.lines();
+    let _first = lines.next()?;
+    let second = lines.next()?.trim_end();
+    let rest = second.strip_prefix("Table '")?;
+    let end_q = rest.rfind('\'')?;
+    Some(&rest[..end_q])
+}
+
+/// Parse a PokerStars/GG/CoinPoker seat line, preserving leading/trailing spaces and parentheses in nicknames:
+/// `Seat 3:  RFM 89 (10,000 in chips, $4.90 bounty) is sitting out`
+pub fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
+    let rest = line.strip_prefix("Seat ")?;
+    let colon = rest.find(": ")?;
+    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let after_colon = &rest[colon + 2..];
+
+    // Find the LAST " in chips" occurrence and walk back to its opening " ("
+    let in_chips_pos = after_colon.rfind(" in chips")?;
+    let paren_open = after_colon[..in_chips_pos].rfind(" (")?;
+    // Exact player name (DO NOT trim — PokerStars allows leading/trailing spaces like " RFM 89"!)
+    let player_name = after_colon[..paren_open].to_owned();
+    if player_name.is_empty() {
+        return None;
+    }
+
+    let stack_str = &after_colon[paren_open + 2..in_chips_pos];
+    let starting_stack = parse_units(stack_str)?;
+
+    let after_chips = &after_colon[in_chips_pos + " in chips".len()..];
+    let mut bounty: Units = 0;
+    if let Some(close_paren) = after_chips.find(')') {
+        let inside = &after_chips[..close_paren];
+        if inside.contains("bounty") {
+            if let Some(comma) = inside.find(',') {
+                let b_part = inside[comma + 1..].replace("bounty", "");
+                if let Some(bu) = parse_units(b_part.trim()) {
+                    bounty = bu;
+                }
+            }
+        }
+    }
+    let tail = after_chips;
+    let is_sitting_out = tail.contains("is sitting out") || tail.contains("out of hand");
+
+    Some(RawSeat {
+        seat_no,
+        player_name,
+        starting_stack,
+        bounty,
+        hole_cards: HoleCards::EMPTY,
+        is_hero: false,
+        is_sitting_out,
+        showed_hand: false,
+        mucked_hand: false,
+    })
+}
+
+/// Extract all valid cards from bracketed groups like `"[Jh 9h 6s] [9c]"` or `"[ 3h 2d 7s 7d 8c ]"`.
+pub fn parse_bracket_cards(s: &str) -> Vec<Card> {
+    let mut cards = Vec::with_capacity(5);
+    let mut rem = s;
+    while let Some(open) = rem.find('[') {
+        let after_open = &rem[open + 1..];
+        let Some(close) = after_open.find(']') else {
+            break;
+        };
+        let inside = &after_open[..close];
+        for tok in inside.split(|c: char| c.is_whitespace() || c == ',') {
+            if !tok.is_empty() {
+                if let Some(c) = Card::parse(tok) {
+                    cards.push(c);
+                }
+            }
+        }
+        rem = &after_open[close + 1..];
+    }
+    cards
+}
+
+/// Match a known seated player name at the beginning of a `"{name}: {action}"` line.
+/// Handles nicknames containing `": "` or leading/trailing spaces accurately by checking longest match first.
+pub fn split_actor_colon<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, s) in seats.iter().enumerate() {
+        let name = s.player_name.as_str();
+        if let Some(rest) = line.strip_prefix(name) {
+            if rest.starts_with(": ") {
+                if best.is_none_or(|(_, blen)| name.len() > blen) {
+                    best = Some((idx, name.len()));
+                }
+            }
+        }
+    }
+    best.map(|(idx, len)| (idx, &line[len + 2..]))
+}
+
+/// Match a known seated player name followed by a space (e.g. `"{name} collected ..."` or `"{name} cashed out ..."`).
+pub fn split_actor_space<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, s) in seats.iter().enumerate() {
+        let name = s.player_name.as_str();
+        if let Some(rest) = line.strip_prefix(name) {
+            if let Some(after_sp) = rest.strip_prefix(' ') {
+                if best.is_none_or(|(_, blen)| name.len() > blen) {
+                    best = Some((idx, name.len()));
+                }
+                let _ = after_sp;
+            }
+        }
+    }
+    best.map(|(idx, len)| (idx, &line[len + 1..]))
+}
+
+/// Find seat index by exact player name (falling back to trimmed comparison only if no exact match exists).
+pub fn find_seat_by_name(seats: &[RawSeat], name: &str) -> Option<usize> {
+    seats
+        .iter()
+        .position(|s| s.player_name == name)
+        .or_else(|| {
+            let t = name.trim();
+            seats.iter().position(|s| s.player_name.trim() == t)
+        })
+}
+
+/// Parse the first decimal/currency amount from the start of a token slice (e.g. `"₮24.62 | ..."` -> `246_200`).
+pub fn parse_leading_units(s: &str) -> Option<Units> {
+    let tok = s.split_whitespace().next()?;
+    let clean = tok.trim_matches(|c: char| c == '(' || c == ')' || c == ',' || c == '|' || c == ']');
+    parse_units(clean)
+}
+
+/// Parse stakes `(sb/bb[/ante])` or `(sb/bb(ante))` or `(sb/bb ante X ...)` from inside parentheses.
+/// Returns `(sb, bb, ante)`.
+pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
+    // Handle GG nested ante format: "1,500/3,000(350)"
+    let mut ante_units: Units = 0;
+    let main_part = if let Some(open) = inside.find('(') {
+        if let Some(close) = inside[open + 1..].find(')') {
+            let a_str = &inside[open + 1..open + 1 + close];
+            if let Some(a) = parse_units(a_str) {
+                ante_units = a;
+            }
+        }
+        &inside[..open]
+    } else {
+        inside
+    };
+
+    // Strip trailing currency code / "ante X" / "- Ante X"
+    let lower = main_part.to_ascii_lowercase();
+    let blinds_part = if let Some(ai) = lower.find("ante") {
+        let after_ante = main_part[ai + 4..].trim();
+        if let Some(a) = parse_leading_units(after_ante) {
+            ante_units = a;
+        }
+        main_part[..ai].trim().trim_end_matches('-').trim()
+    } else {
+        main_part.trim()
+    };
+
+    // First whitespace-delimited token should be "sb/bb" or "sb/bb/ante"
+    let ratio = blinds_part.split_whitespace().next()?;
+    let parts: Vec<&str> = ratio.split('/').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let sb = parse_units(parts[0])?;
+    let bb = parse_units(parts[1])?;
+    if parts.len() >= 3 && ante_units == 0 {
+        if let Some(a) = parse_units(parts[2]) {
+            ante_units = a;
+        }
+    }
+    Some((sb, bb, ante_units))
+}
+
+/// Parse `"Total pot X ... | Rake Y | ..."` summary line.
+/// Returns `(total_pot, rake, splash_fee, jackpot_plus_extras)`.
+pub fn parse_summary_pot_line(line: &str) -> (Option<Units>, Units, Units, Units) {
+    let mut total_pot = None;
+    let mut rake = 0;
+    let mut splash_fee = 0;
+    let mut jackpot = 0;
+
+    for seg in line.split('|') {
+        let s = seg.trim();
+        if let Some(rest) = s.strip_prefix("Total pot ") {
+            total_pot = parse_leading_units(rest);
+        } else if let Some(rest) = s.strip_prefix("Rake ") {
+            rake = parse_leading_units(rest).unwrap_or(0);
+        } else if let Some(rest) = s.strip_prefix("Splash Fee ") {
+            splash_fee = parse_leading_units(rest).unwrap_or(0);
+        } else if let Some(rest) = s
+            .strip_prefix("Jackpot ")
+            .or_else(|| s.strip_prefix("Bingo "))
+            .or_else(|| s.strip_prefix("Fortune "))
+            .or_else(|| s.strip_prefix("Tax "))
+        {
+            jackpot += parse_leading_units(rest).unwrap_or(0);
+        }
+    }
+    (total_pot, rake, splash_fee, jackpot)
+}
+
+/// Check if a `Table '...'` name prefix belongs to another room (non-PokerStars).
+pub fn is_foreign_ps_table_prefix(table_name: &str) -> bool {
+    table_name.starts_with("GG ")
+        || table_name.starts_with("CPR_")
+        || table_name.starts_with("WPN_")
+        || table_name.starts_with("IP_")
+        || table_name.starts_with("CHC_")
+        || table_name.starts_with("BON ")
+        || table_name.starts_with("WPT_")
+        || table_name.starts_with("PKNG_")
+        || table_name.starts_with("CGG_")
+        || table_name.starts_with("SPMA_")
+        || table_name.starts_with("PBRS_")
+}
+
+/// Helper to safely parse hole cards without overwriting an existing full hand with a shorter one.
+pub fn merge_hole_cards(dst: &mut HoleCards, src: HoleCards) {
+    if src.len > dst.len {
+        *dst = src;
+    }
+}
+
+/// Convert `UNIT_SCALE` sanity helper (unused warning guard if needed).
+#[allow(dead_code)]
+pub const ONE_UNIT: Units = UNIT_SCALE;

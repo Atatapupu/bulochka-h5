@@ -1,0 +1,18 @@
+[package]
+name = "pd-ffi"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "pokerdesk"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+pd-equity = { path = "../pd-equity" }
+pd-parsers = { path = "../pd-parsers" }
+pd-storage = { path = "../pd-storage" }
+pd-stats = { path = "../pd-stats" }
+pd-h2n = { path = "../pd-h2n" }
+pd-antifraud = { path = "../pd-antifraud" }
+serde_json.workspace = true

@@ -1,0 +1,1372 @@
+use crate::dto::{
+    currency_str, currency_symbol, format_utc_timestamp, game_format_str, game_type_display,
+    game_type_str, street_str,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::handlers_players::quick_stats_for_player;
+use crate::state::AppState;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::Json;
+use pd_equity::classify::board_bits;
+use pd_model::{
+    ev_flags, hand_flags, pf_flags, ratio_bp, units_to_f64, ActionKind, Card, Currency, GameFormat,
+    GameType, Position, Room, Street,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Deserialize)]
+pub struct GetHandQuery {
+    pub target_player_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct HandFlagsDto {
+    pub is_rit: bool,
+    pub is_two_boards: bool,
+    pub is_straddle: bool,
+    pub is_bomb_pot: bool,
+    pub is_pko: bool,
+    pub has_allin_equity: bool,
+    pub has_timings: bool,
+}
+
+#[derive(Serialize)]
+pub struct SeatLiveStatsDto {
+    pub hands: u64,
+    pub vpip_pct: Option<f64>,
+    pub pfr_pct: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct HandSeatDto {
+    pub seat_idx: u8,
+    pub seat_no: u8,
+    pub player_id: u64,
+    pub player_name: String,
+    pub position: String,
+    pub starting_stack: f64,
+    pub starting_stack_bb: f64,
+    pub bounty: f64,
+    pub hole_cards: Vec<String>,
+    pub net: f64,
+    pub net_bb: f64,
+    pub ev_net: f64,
+    pub ev_net_bb: f64,
+    pub ev_diff_bb: f64,
+    pub went_to_sd: bool,
+    pub won_at_sd: bool,
+    pub won_any_pot: bool,
+    pub is_hero: bool,
+    pub is_target: bool,
+    pub live_stats: SeatLiveStatsDto,
+}
+
+#[derive(Serialize)]
+pub struct HandStepDto {
+    pub step_index: usize,
+    pub street: &'static str,
+    pub actor_seat_idx: u8,
+    pub actor_seat_no: u8,
+    pub actor_name: String,
+    pub actor_position: String,
+    pub action: &'static str,
+    pub action_color_kind: &'static str,
+    pub action_num_on_street: u8,
+    pub amount: f64,
+    pub amount_bb: f64,
+    pub total_street_bet: f64,
+    pub total_street_bet_bb: f64,
+    pub effective_amount: f64,
+    pub pot_before: f64,
+    pub pot_before_bb: f64,
+    pub pot_after: f64,
+    pub pot_after_bb: f64,
+    pub street_initial_pot: f64,
+    pub pot_pct: Option<f64>,
+    pub own_stack_before: f64,
+    pub own_stack_before_bb: f64,
+    pub own_stack_after: f64,
+    pub own_stack_after_bb: f64,
+    pub eff_stack_at_decision: f64,
+    pub eff_stack_at_decision_bb: f64,
+    pub eff_stack_vpiped_bb: f64,
+    pub actor_invested_before_bb: f64,
+    pub time_ms: u32,
+    pub is_allin: bool,
+    pub is_strict_allin: bool,
+    pub is_h2n_allin: bool,
+    pub is_ip_all: bool,
+    pub is_oop_all: bool,
+    pub board_idx: u8,
+    pub active_players_with_chips: u8,
+    pub players_in_pot: u8,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PlainStreetItemDto {
+    CollapsedFolds {
+        count: usize,
+        positions: Vec<String>,
+    },
+    Action {
+        step_index: usize,
+        actor_position: String,
+        actor_name: String,
+        is_target: bool,
+        action: &'static str,
+        action_label: String,
+        action_color_kind: &'static str,
+        amount: f64,
+        amount_bb: f64,
+        pot_pct: Option<f64>,
+        is_allin: bool,
+    },
+}
+
+#[derive(Serialize)]
+pub struct PlainStreetDto {
+    pub street: &'static str,
+    pub title: &'static str,
+    pub players_count: u8,
+    pub initial_pot: f64,
+    pub initial_pot_bb: f64,
+    pub board_cards: Vec<String>,
+    pub items: Vec<PlainStreetItemDto>,
+}
+
+#[derive(Serialize)]
+pub struct PlainWinnerDto {
+    pub seat_no: u8,
+    pub position: String,
+    pub player_name: String,
+    pub collected: f64,
+    pub collected_bb: f64,
+    pub board_idx: u8,
+    pub hole_cards: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct PlainShowdownDto {
+    pub seat_no: u8,
+    pub position: String,
+    pub player_name: String,
+    pub hole_cards: Vec<String>,
+    pub won_at_sd: bool,
+    pub net: f64,
+    pub net_bb: f64,
+}
+
+#[derive(Serialize)]
+pub struct PlainAllinEvDto {
+    pub seat_no: u8,
+    pub position: String,
+    pub player_name: String,
+    pub net_bb: f64,
+    pub ev_net_bb: f64,
+    pub ev_diff_bb: f64,
+}
+
+#[derive(Serialize)]
+pub struct PlainResultDto {
+    pub total_pot: f64,
+    pub total_pot_bb: f64,
+    pub rake: f64,
+    pub splash: f64,
+    pub winners: Vec<PlainWinnerDto>,
+    pub showdown: Vec<PlainShowdownDto>,
+    pub allin_ev: Vec<PlainAllinEvDto>,
+}
+
+#[derive(Serialize)]
+pub struct PlainViewDto {
+    pub header_line: String,
+    pub streets: Vec<PlainStreetDto>,
+    pub result: PlainResultDto,
+    pub plain_text: String,
+}
+
+#[derive(Serialize)]
+pub struct HandDetailResponse {
+    pub hand_uid: u64,
+    pub room: String,
+    pub game_type: &'static str,
+    pub format: &'static str,
+    pub currency: &'static str,
+    pub currency_symbol: &'static str,
+    pub timestamp_utc: i64,
+    pub table_max: u8,
+    pub n_players: u8,
+    pub button_seat: u8,
+    pub sb: f64,
+    pub bb: f64,
+    pub ante: f64,
+    pub straddle: f64,
+    pub buyin_cents: i32,
+    pub bounty_pool_cents: i32,
+    pub rake: f64,
+    pub splash: f64,
+    pub total_pot: f64,
+    pub total_pot_bb: f64,
+    pub flags: HandFlagsDto,
+    pub boards: Vec<Vec<String>>,
+    pub board_texture_labels: Vec<&'static str>,
+    pub seats: Vec<HandSeatDto>,
+    pub steps: Vec<HandStepDto>,
+    pub plain_view: PlainViewDto,
+    pub has_raw_text: bool,
+    pub raw_text: Option<String>,
+}
+
+fn action_slug_and_color(action: ActionKind, is_allin: bool) -> (&'static str, &'static str) {
+    if is_allin && action.is_decision() {
+        let slug = match action {
+            ActionKind::Call => "call",
+            ActionKind::Bet => "bet",
+            ActionKind::Raise => "raise",
+            ActionKind::AllIn => "allin",
+            _ => "allin",
+        };
+        return (slug, "allin");
+    }
+    match action {
+        ActionKind::Fold => ("fold", "fold"),
+        ActionKind::Check => ("check", "check"),
+        ActionKind::Call => ("call", "call"),
+        ActionKind::Bet => ("bet", "bet_raise"),
+        ActionKind::Raise => ("raise", "bet_raise"),
+        ActionKind::AllIn => ("allin", "allin"),
+        ActionKind::PostAnte => ("post_ante", "neutral"),
+        ActionKind::PostSb => ("post_sb", "neutral"),
+        ActionKind::PostBb => ("post_bb", "neutral"),
+        ActionKind::PostDead => ("post_dead", "neutral"),
+        ActionKind::PostStraddle => ("post_straddle", "neutral"),
+        ActionKind::PostAutoAllin => ("post_auto_allin", "allin"),
+        ActionKind::UncalledReturn => ("uncalled_return", "neutral"),
+        ActionKind::Collect => ("collect", "neutral"),
+        ActionKind::Show => ("show", "neutral"),
+        ActionKind::Muck => ("muck", "neutral"),
+        ActionKind::CashOut => ("cash_out", "neutral"),
+        ActionKind::SplashDrop => ("splash_drop", "neutral"),
+        ActionKind::ObserverEnter => ("observer_enter", "neutral"),
+        ActionKind::ObserverSitDown => ("observer_sit_down", "neutral"),
+        ActionKind::ObserverBuyin => ("observer_buyin", "neutral"),
+        ActionKind::Unknown => ("unknown", "neutral"),
+    }
+}
+
+fn board_texture_labels(bits: u32) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if (bits & board_bits::HAS_FLOP) == 0 {
+        return out;
+    }
+    if (bits & board_bits::FLOP_MONOTONE) != 0 {
+        out.push("Monotone");
+    } else if (bits & board_bits::FLOP_TWO_TONE) != 0 {
+        out.push("Two-Tone");
+    } else if (bits & board_bits::FLOP_RAINBOW) != 0 {
+        out.push("Rainbow");
+    }
+    if (bits & board_bits::FLOP_TRIPS) != 0 {
+        out.push("Trips");
+    } else if (bits & board_bits::FLOP_PAIRED) != 0 {
+        out.push("Paired");
+    }
+    if (bits & board_bits::FLOP_ACE_HIGH) != 0 {
+        out.push("Ace-High");
+    } else if (bits & board_bits::FLOP_KING_HIGH) != 0 {
+        out.push("King-High");
+    } else if (bits & board_bits::FLOP_QUEEN_HIGH) != 0 {
+        out.push("Queen-High");
+    } else if (bits & board_bits::FLOP_JACK_TEN_HIGH) != 0 {
+        out.push("J/T-High");
+    } else if (bits & board_bits::FLOP_LOW) != 0 {
+        out.push("Low");
+    }
+    if (bits & board_bits::FLOP_CONNECTED) != 0 {
+        out.push("Connected");
+    } else if (bits & board_bits::FLOP_SCATTERED) != 0 {
+        out.push("Dry/Scattered");
+    }
+    if (bits & board_bits::TURN_FLUSH_COMPLETE) != 0 {
+        out.push("Turn Flush");
+    }
+    if (bits & board_bits::RIVER_FLUSH_COMPLETE) != 0 {
+        out.push("River Flush");
+    }
+    out
+}
+
+fn fmt_money(sym: &str, v: f64, is_chips: bool) -> String {
+    if is_chips {
+        if (v - v.round()).abs() < 1e-4 {
+            format!("{:.0}", v)
+        } else {
+            format!("{:.2}", v)
+        }
+    } else {
+        format!("{sym}{v:.2}")
+    }
+}
+
+pub async fn get_hand(
+    State(state): State<Arc<AppState>>,
+    AxumPath(hand_uid): AxumPath<u64>,
+    Query(query): Query<GetHandQuery>,
+) -> ApiResult<Json<HandDetailResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let target_pid = query.target_player_id;
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HandDetailResponse> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let stored = db
+            .get_hand_by_uid(hand_uid)?
+            .ok_or_else(|| ApiError::not_found(format!("hand {hand_uid} not found")))?;
+
+        let h = stored.hand;
+        let room = Room::from_u8(h.room_id);
+        let game_type = GameType::from_u8(h.game_type);
+        let format = GameFormat::from_u8(h.format);
+        let currency = Currency::from_u8(h.currency);
+        let sym = currency_symbol(currency);
+        let is_chips = currency == Currency::Chips || format.is_tournament();
+        let bb_units = h.bb_units.max(1);
+        let bb_f = bb_units as f64;
+        let sb = units_to_f64(h.sb_units);
+        let bb = units_to_f64(h.bb_units);
+        let ante = units_to_f64(h.ante_units);
+        let straddle = units_to_f64(h.straddle_units);
+        let rake = units_to_f64(h.rake_units);
+        let splash = units_to_f64(h.splash_units);
+
+        // Extract boards (1..3 for RIT / 2x BOARD)
+        let mut boards: Vec<Vec<String>> = Vec::new();
+        let n_boards = (h.num_boards as usize).min(3);
+        for b_idx in 0..n_boards {
+            let len = (h.board_lens[b_idx] as usize).min(5);
+            let mut cards = Vec::with_capacity(len);
+            for k in 0..len {
+                let c = Card(h.boards[b_idx * 5 + k]);
+                if c.is_valid() {
+                    cards.push(c.to_string());
+                }
+            }
+            if !cards.is_empty() {
+                boards.push(cards);
+            }
+        }
+
+        // Build seats with live VPIP/PFR from .pddb!
+        let mut sorted_players = stored.players.clone();
+        sorted_players.sort_by_key(|p| p.seat_idx);
+
+        let mut seat_by_idx: HashMap<u8, usize> = HashMap::new();
+        let mut seats: Vec<HandSeatDto> = Vec::with_capacity(sorted_players.len());
+        let mut has_explicit_target = false;
+
+        for p in &sorted_players {
+            let live = quick_stats_for_player(&db, p.player_id);
+            let name = db
+                .player_name(p.player_id)
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| format!("Seat {}", p.seat_no));
+            let pos = Position::from_u8(p.position);
+            let mut hole_cards = Vec::with_capacity(p.hole_len as usize);
+            for i in 0..(p.hole_len as usize).min(6) {
+                let c = Card(p.hole_cards[i]);
+                if c.is_valid() {
+                    hole_cards.push(c.to_string());
+                }
+            }
+            let is_hero = (p.preflop_flags & pf_flags::IS_HERO) != 0;
+            let is_target = target_pid.is_some_and(|tid| tid == p.player_id);
+            if is_target {
+                has_explicit_target = true;
+            }
+            let net_bb = (p.net_units as f64) / bb_f;
+            let ev_net_bb = (p.ev_net_units as f64) / bb_f;
+            let idx = seats.len();
+            seat_by_idx.insert(p.seat_idx, idx);
+            seats.push(HandSeatDto {
+                seat_idx: p.seat_idx,
+                seat_no: p.seat_no,
+                player_id: p.player_id,
+                player_name: name,
+                position: pos.as_str().to_string(),
+                starting_stack: units_to_f64(p.starting_stack),
+                starting_stack_bb: (p.starting_stack as f64) / bb_f,
+                bounty: units_to_f64(p.bounty_units),
+                hole_cards,
+                net: units_to_f64(p.net_units),
+                net_bb,
+                ev_net: units_to_f64(p.ev_net_units),
+                ev_net_bb,
+                ev_diff_bb: ev_net_bb - net_bb,
+                went_to_sd: (p.preflop_flags & pf_flags::WENT_TO_SD) != 0,
+                won_at_sd: (p.preflop_flags & pf_flags::WON_AT_SD) != 0,
+                won_any_pot: (p.preflop_flags & pf_flags::WON_ANY_POT) != 0,
+                is_hero,
+                is_target,
+                live_stats: SeatLiveStatsDto {
+                    hands: live.hands,
+                    vpip_pct: live.vpip_pct(),
+                    pfr_pct: live.pfr_pct(),
+                },
+            });
+        }
+        if !has_explicit_target {
+            if let Some(hero) = seats.iter_mut().find(|s| s.is_hero) {
+                hero.is_target = true;
+            }
+        }
+
+        // Build EventV2 replay steps with explicit street-deal frames (`deal_flop` / `deal_turn` / `deal_river`)
+        // BEFORE the first action of each postflop street so stepping Next reveals the new board card(s) first!
+        let mut steps: Vec<HandStepDto> = Vec::with_capacity(stored.events.len() + 3);
+        let mut total_collected_units: i64 = 0;
+        let mut max_pot_units: i64 = 0;
+        let mut winners: Vec<PlainWinnerDto> = Vec::new();
+        let primary_board_len = boards.first().map_or(0usize, Vec::len);
+        let mut emitted_deals = [false; 4]; // [_, flop, turn, river]
+        let mut running_pot_units: i64 = h.splash_units.max(0);
+        let mut last_players_in_pot: u8 = h.n_players;
+        let mut last_active_with_chips: u8 = h.n_players;
+
+        let push_deal_step = |steps: &mut Vec<HandStepDto>,
+                              st: Street,
+                              pot_units: i64,
+                              eff_stack_units: i64,
+                              active_chips: u8,
+                              players_in: u8| {
+            let deal_action = match st {
+                Street::Flop => "deal_flop",
+                Street::Turn => "deal_turn",
+                Street::River => "deal_river",
+                _ => return,
+            };
+            let idx = steps.len();
+            let pot_f = units_to_f64(pot_units);
+            let pot_bb_f = (pot_units as f64) / bb_f;
+            steps.push(HandStepDto {
+                step_index: idx,
+                street: street_str(st),
+                actor_seat_idx: 0xFF,
+                actor_seat_no: 0,
+                actor_name: String::new(),
+                actor_position: String::new(),
+                action: deal_action,
+                action_color_kind: "neutral",
+                action_num_on_street: 0,
+                amount: 0.0,
+                amount_bb: 0.0,
+                total_street_bet: 0.0,
+                total_street_bet_bb: 0.0,
+                effective_amount: 0.0,
+                pot_before: pot_f,
+                pot_before_bb: pot_bb_f,
+                pot_after: pot_f,
+                pot_after_bb: pot_bb_f,
+                street_initial_pot: pot_f,
+                pot_pct: None,
+                own_stack_before: 0.0,
+                own_stack_before_bb: 0.0,
+                own_stack_after: 0.0,
+                own_stack_after_bb: 0.0,
+                eff_stack_at_decision: units_to_f64(eff_stack_units),
+                eff_stack_at_decision_bb: (eff_stack_units as f64) / bb_f,
+                eff_stack_vpiped_bb: 0.0,
+                actor_invested_before_bb: 0.0,
+                time_ms: 0,
+                is_allin: false,
+                is_strict_allin: false,
+                is_h2n_allin: false,
+                is_ip_all: false,
+                is_oop_all: false,
+                board_idx: 0,
+                active_players_with_chips: active_chips,
+                players_in_pot: players_in,
+            });
+        };
+
+        for ev in &stored.events {
+            let street = Street::from_u8(ev.street);
+            let action = ActionKind::from_u8(ev.action);
+
+            // Emit any preceding postflop street-deal steps cleanly (handles normal streets AND all-in runouts!)
+            let target_deal_max: usize = match street {
+                Street::Flop => 1,
+                Street::Turn => 2,
+                Street::River => 3,
+                Street::Showdown => {
+                    if primary_board_len >= 5 {
+                        3
+                    } else if primary_board_len >= 4 {
+                        2
+                    } else if primary_board_len >= 3 {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                _ => 0,
+            };
+            for s_idx in 1..=target_deal_max {
+                let need_cards = match s_idx {
+                    1 => 3,
+                    2 => 4,
+                    _ => 5,
+                };
+                if !emitted_deals[s_idx] && primary_board_len >= need_cards {
+                    emitted_deals[s_idx] = true;
+                    let deal_st = match s_idx {
+                        1 => Street::Flop,
+                        2 => Street::Turn,
+                        _ => Street::River,
+                    };
+                    let is_this_street = deal_st == street;
+                    let deal_pot = if is_this_street && ev.street_initial_pot > 0 {
+                        ev.street_initial_pot
+                    } else if is_this_street && ev.pot_before > 0 {
+                        ev.pot_before
+                    } else {
+                        running_pot_units
+                    };
+                    let deal_eff = if is_this_street {
+                        ev.eff_stack_at_decision
+                    } else {
+                        0
+                    };
+                    let deal_active = if is_this_street {
+                        ev.active_players_with_chips
+                    } else {
+                        last_active_with_chips
+                    };
+                    let deal_players = if is_this_street {
+                        ev.players_in_pot
+                    } else {
+                        last_players_in_pot
+                    };
+                    push_deal_step(
+                        &mut steps,
+                        deal_st,
+                        deal_pot,
+                        deal_eff,
+                        deal_active,
+                        deal_players,
+                    );
+                }
+            }
+
+            let is_strict_allin = (ev.flags & ev_flags::STRICT_ALLIN) != 0;
+            let is_h2n_allin = (ev.flags & ev_flags::H2N_ALLIN_15BB) != 0;
+            let is_allin = is_strict_allin || action == ActionKind::AllIn;
+            let (action_slug, action_color_kind) = action_slug_and_color(action, is_allin);
+
+            let (actor_seat_no, actor_name, actor_position) = seat_by_idx
+                .get(&ev.actor_seat)
+                .map(|&idx| {
+                    let s = &seats[idx];
+                    (s.seat_no, s.player_name.clone(), s.position.clone())
+                })
+                .unwrap_or((ev.actor_seat, format!("Seat {}", ev.actor_seat), "UNK".into()));
+
+            let eff_board_idx = if boards.len() <= 1 { 0 } else { ev.board_idx };
+            let pot_after_units = match action {
+                ActionKind::UncalledReturn => (ev.pot_before - ev.amount).max(0),
+                ActionKind::Collect | ActionKind::CashOut => {
+                    total_collected_units += ev.amount;
+                    let col = units_to_f64(ev.amount);
+                    let col_bb = (ev.amount as f64) / bb_f;
+                    if let Some(existing) = winners
+                        .iter_mut()
+                        .find(|w| w.seat_no == actor_seat_no && w.board_idx == eff_board_idx)
+                    {
+                        existing.collected += col;
+                        existing.collected_bb += col_bb;
+                    } else {
+                        let hole_cards = seat_by_idx
+                            .get(&ev.actor_seat)
+                            .map(|&idx| seats[idx].hole_cards.clone())
+                            .unwrap_or_default();
+                        winners.push(PlainWinnerDto {
+                            seat_no: actor_seat_no,
+                            position: actor_position.clone(),
+                            player_name: actor_name.clone(),
+                            collected: col,
+                            collected_bb: col_bb,
+                            board_idx: eff_board_idx,
+                            hole_cards,
+                        });
+                    }
+                    ev.pot_before
+                }
+                ActionKind::Show
+                | ActionKind::Muck
+                | ActionKind::Fold
+                | ActionKind::Check
+                | ActionKind::SplashDrop
+                | ActionKind::ObserverEnter
+                | ActionKind::ObserverSitDown
+                | ActionKind::ObserverBuyin
+                | ActionKind::Unknown => ev.pot_before,
+                _ => ev.pot_before + ev.amount,
+            };
+            running_pot_units = pot_after_units;
+            if ev.players_in_pot > 0 {
+                last_players_in_pot = if action == ActionKind::Fold {
+                    ev.players_in_pot.saturating_sub(1)
+                } else {
+                    ev.players_in_pot
+                };
+            }
+            last_active_with_chips = if action == ActionKind::Fold {
+                ev.active_players_with_chips.saturating_sub(1)
+            } else {
+                ev.active_players_with_chips
+            };
+            if pot_after_units > max_pot_units {
+                max_pot_units = pot_after_units;
+            }
+
+            let own_stack_after_units = match action {
+                ActionKind::UncalledReturn | ActionKind::Collect | ActionKind::CashOut => {
+                    ev.own_stack_before + ev.amount
+                }
+                ActionKind::Fold
+                | ActionKind::Check
+                | ActionKind::Show
+                | ActionKind::Muck
+                | ActionKind::SplashDrop
+                | ActionKind::ObserverEnter
+                | ActionKind::ObserverSitDown
+                | ActionKind::ObserverBuyin
+                | ActionKind::Unknown => ev.own_stack_before,
+                _ => (ev.own_stack_before - ev.amount).max(0),
+            };
+
+            let pot_pct = if matches!(action, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn)
+                && ev.pot_before > 0
+            {
+                let eff = if ev.effective_amount > 0 {
+                    ev.effective_amount
+                } else {
+                    ev.amount
+                };
+                ratio_bp(eff, ev.pot_before).map(|bp| (bp as f64) / 100.0)
+            } else {
+                None
+            };
+
+            let step_index = steps.len();
+            steps.push(HandStepDto {
+                step_index,
+                street: street_str(street),
+                actor_seat_idx: ev.actor_seat,
+                actor_seat_no,
+                actor_name,
+                actor_position,
+                action: action_slug,
+                action_color_kind,
+                action_num_on_street: ev.action_num_on_street,
+                amount: units_to_f64(ev.amount),
+                amount_bb: (ev.amount as f64) / bb_f,
+                total_street_bet: units_to_f64(ev.total_street_bet),
+                total_street_bet_bb: (ev.total_street_bet as f64) / bb_f,
+                effective_amount: units_to_f64(ev.effective_amount),
+                pot_before: units_to_f64(ev.pot_before),
+                pot_before_bb: (ev.pot_before as f64) / bb_f,
+                pot_after: units_to_f64(pot_after_units),
+                pot_after_bb: (pot_after_units as f64) / bb_f,
+                street_initial_pot: units_to_f64(ev.street_initial_pot),
+                pot_pct,
+                own_stack_before: units_to_f64(ev.own_stack_before),
+                own_stack_before_bb: (ev.own_stack_before as f64) / bb_f,
+                own_stack_after: units_to_f64(own_stack_after_units),
+                own_stack_after_bb: (own_stack_after_units as f64) / bb_f,
+                eff_stack_at_decision: units_to_f64(ev.eff_stack_at_decision),
+                eff_stack_at_decision_bb: (ev.eff_stack_at_decision as f64) / bb_f,
+                eff_stack_vpiped_bb: (ev.eff_stack_vpiped as f64) / bb_f,
+                actor_invested_before_bb: (ev.actor_invested_before as f64) / bb_f,
+                time_ms: ev.time_ms,
+                is_allin,
+                is_strict_allin,
+                is_h2n_allin,
+                is_ip_all: (ev.flags & ev_flags::IS_IP_ALL) != 0,
+                is_oop_all: (ev.flags & ev_flags::IS_OOP_ALL) != 0,
+                board_idx: eff_board_idx,
+                active_players_with_chips: ev.active_players_with_chips,
+                players_in_pot: ev.players_in_pot,
+            });
+        }
+
+        let splash_fee_units = (-h.splash_units).max(0);
+        let settled_pot_units = total_collected_units + h.rake_units + splash_fee_units;
+        let total_pot_units = if settled_pot_units > 0 {
+            settled_pot_units
+        } else {
+            max_pot_units
+        };
+        let total_pot = units_to_f64(total_pot_units);
+        let total_pot_bb = (total_pot_units as f64) / bb_f;
+
+        // Build H2N Plain Hand View sections (collapsing non-target consecutive folds into "N folds")
+        let blinds_str = if h.ante_units > 0 {
+            format!(
+                "{}/{} (ante {})",
+                fmt_money(sym, sb, is_chips),
+                fmt_money(sym, bb, is_chips),
+                fmt_money(sym, ante, is_chips),
+            )
+        } else {
+            format!("{}/{}", fmt_money(sym, sb, is_chips), fmt_money(sym, bb, is_chips))
+        };
+        let header_line = format!(
+            "{} {} · {} Players · {} · {}",
+            blinds_str,
+            game_type_display(game_type),
+            h.n_players,
+            format_utc_timestamp(h.timestamp_utc),
+            room.as_str()
+        );
+
+        let primary_board = boards.first().cloned().unwrap_or_default();
+        let street_defs: [(Street, &'static str, usize); 4] = [
+            (Street::Preflop, "PREFLOP", 0),
+            (Street::Flop, "FLOP", 3),
+            (Street::Turn, "TURN", 4),
+            (Street::River, "RIVER", 5),
+        ];
+
+        let mut plain_streets: Vec<PlainStreetDto> = Vec::new();
+        for (st, title, board_n) in street_defs {
+            let st_slug = street_str(st);
+            let decision_steps: Vec<&HandStepDto> = steps
+                .iter()
+                .filter(|s| {
+                    s.street == st_slug
+                        && matches!(s.action, "fold" | "check" | "call" | "bet" | "raise" | "allin")
+                })
+                .collect();
+            let has_board = board_n > 0 && primary_board.len() >= board_n;
+            if decision_steps.is_empty() && !has_board {
+                continue;
+            }
+
+            let (players_count, init_pot, init_pot_bb) = decision_steps
+                .first()
+                .map(|first| {
+                    let ip = if st == Street::Preflop {
+                        first.pot_before
+                    } else {
+                        first.street_initial_pot
+                    };
+                    (first.players_in_pot.max(2), ip, ip / bb.max(1e-9))
+                })
+                .unwrap_or((last_players_in_pot.max(2), total_pot, total_pot_bb));
+
+            let board_cards = if board_n == 0 {
+                vec![]
+            } else {
+                primary_board.iter().take(board_n).cloned().collect()
+            };
+
+            let mut items: Vec<PlainStreetItemDto> = Vec::new();
+            let mut fold_run: Vec<String> = Vec::new();
+            let flush_folds = |fold_run: &mut Vec<String>, items: &mut Vec<PlainStreetItemDto>| {
+                if fold_run.is_empty() {
+                    return;
+                }
+                let positions = std::mem::take(fold_run);
+                let count = positions.len();
+                items.push(PlainStreetItemDto::CollapsedFolds { count, positions });
+            };
+
+            for s in decision_steps {
+                let is_target = seat_by_idx
+                    .get(&s.actor_seat_idx)
+                    .is_some_and(|&idx| seats[idx].is_target);
+                if s.action == "fold" && !is_target {
+                    fold_run.push(s.actor_position.clone());
+                    continue;
+                }
+                flush_folds(&mut fold_run, &mut items);
+
+                let action_label = match s.action {
+                    "fold" => "Folds".to_string(),
+                    "check" => "Checks".to_string(),
+                    "call" => format!(
+                        "Calls {} ({:.1}bb){}",
+                        fmt_money(sym, s.amount, is_chips),
+                        s.amount_bb,
+                        if s.is_allin { " [All-in]" } else { "" }
+                    ),
+                    "bet" => format!(
+                        "Bets {} ({:.1}bb){}{}",
+                        fmt_money(sym, s.amount, is_chips),
+                        s.amount_bb,
+                        s.pot_pct.map(|p| format!(" [{p:.0}%]")).unwrap_or_default(),
+                        if s.is_allin { " [All-in]" } else { "" }
+                    ),
+                    "raise" => format!(
+                        "Raises to {} ({:.1}bb){}{}",
+                        fmt_money(sym, s.total_street_bet, is_chips),
+                        s.total_street_bet_bb,
+                        s.pot_pct.map(|p| format!(" [{p:.0}%]")).unwrap_or_default(),
+                        if s.is_allin { " [All-in]" } else { "" }
+                    ),
+                    "allin" => format!(
+                        "All-in {} ({:.1}bb)",
+                        fmt_money(sym, s.total_street_bet.max(s.amount), is_chips),
+                        s.total_street_bet_bb.max(s.amount_bb)
+                    ),
+                    other => other.to_string(),
+                };
+
+                let (disp_amount, disp_amount_bb) =
+                    if matches!(s.action, "raise" | "allin") && s.total_street_bet > 0.0 {
+                        (s.total_street_bet, s.total_street_bet_bb)
+                    } else {
+                        (s.amount, s.amount_bb)
+                    };
+
+                items.push(PlainStreetItemDto::Action {
+                    step_index: s.step_index,
+                    actor_position: s.actor_position.clone(),
+                    actor_name: s.actor_name.clone(),
+                    is_target,
+                    action: s.action,
+                    action_label,
+                    action_color_kind: s.action_color_kind,
+                    amount: disp_amount,
+                    amount_bb: disp_amount_bb,
+                    pot_pct: s.pot_pct,
+                    is_allin: s.is_allin,
+                });
+            }
+            flush_folds(&mut fold_run, &mut items);
+
+            plain_streets.push(PlainStreetDto {
+                street: st_slug,
+                title,
+                players_count,
+                initial_pot: init_pot,
+                initial_pot_bb: init_pot_bb,
+                board_cards,
+                items,
+            });
+        }
+
+        let showdown: Vec<PlainShowdownDto> = seats
+            .iter()
+            .filter(|s| s.went_to_sd && !s.hole_cards.is_empty())
+            .map(|s| PlainShowdownDto {
+                seat_no: s.seat_no,
+                position: s.position.clone(),
+                player_name: s.player_name.clone(),
+                hole_cards: s.hole_cards.clone(),
+                won_at_sd: s.won_at_sd,
+                net: s.net,
+                net_bb: s.net_bb,
+            })
+            .collect();
+
+        let has_allin_ev = (h.flags & hand_flags::HAS_ALLIN_EQUITY) != 0;
+        let allin_ev: Vec<PlainAllinEvDto> = if has_allin_ev {
+            seats
+                .iter()
+                .filter(|s| (s.ev_diff_bb).abs() > 1e-4 || s.went_to_sd)
+                .map(|s| PlainAllinEvDto {
+                    seat_no: s.seat_no,
+                    position: s.position.clone(),
+                    player_name: s.player_name.clone(),
+                    net_bb: s.net_bb,
+                    ev_net_bb: s.ev_net_bb,
+                    ev_diff_bb: s.ev_diff_bb,
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+
+        // Compose clean copyable plain_text
+        let mut plain_lines: Vec<String> = Vec::new();
+        plain_lines.push(header_line.clone());
+        for s in &seats {
+            let vpip_s = s
+                .live_stats
+                .vpip_pct
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "--".into());
+            let pfr_s = s
+                .live_stats
+                .pfr_pct
+                .map(|v| format!("{v:.0}"))
+                .unwrap_or_else(|| "--".into());
+            let cards_s = if s.hole_cards.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", s.hole_cards.join(" "))
+            };
+            plain_lines.push(format!(
+                "{:<5} {:<16} {} ({:.1}bb) · {}/{}{}",
+                s.position,
+                s.player_name,
+                fmt_money(sym, s.starting_stack, is_chips),
+                s.starting_stack_bb,
+                vpip_s,
+                pfr_s,
+                cards_s
+            ));
+        }
+        for st in &plain_streets {
+            let b_str = if st.board_cards.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", st.board_cards.join(" "))
+            };
+            plain_lines.push(format!(
+                "\n--- {} ({}p, pot {} / {:.1}bb){} ---",
+                st.title,
+                st.players_count,
+                fmt_money(sym, st.initial_pot, is_chips),
+                st.initial_pot_bb,
+                b_str
+            ));
+            for item in &st.items {
+                match item {
+                    PlainStreetItemDto::CollapsedFolds { count, .. } => {
+                        plain_lines.push(format!("  {count} folds"));
+                    }
+                    PlainStreetItemDto::Action {
+                        actor_position,
+                        actor_name,
+                        action_label,
+                        ..
+                    } => {
+                        plain_lines.push(format!("  {actor_position} ({actor_name}): {action_label}"));
+                    }
+                }
+            }
+        }
+        plain_lines.push(format!(
+            "\nRESULT: Pot {} ({:.1}bb) | Rake {}",
+            fmt_money(sym, total_pot, is_chips),
+            total_pot_bb,
+            fmt_money(sym, rake, is_chips)
+        ));
+        for w in &winners {
+            let seat_net = if boards.len() <= 1 {
+                seats.iter().find(|s| s.seat_no == w.seat_no)
+            } else {
+                None
+            };
+            let (amt_str, bb_str) = if let Some(s) = seat_net {
+                let sign = if s.net > 0.0 { "+" } else if s.net < 0.0 { "-" } else { "" };
+                (
+                    format!("{sign}{}", fmt_money(sym, s.net.abs(), is_chips)),
+                    format!("{:+.2}bb", s.net_bb),
+                )
+            } else {
+                (
+                    fmt_money(sym, w.collected, is_chips),
+                    format!("{:.2}bb", w.collected_bb),
+                )
+            };
+            plain_lines.push(format!(
+                "  {} ({}) won {} ({}){}",
+                w.position,
+                w.player_name,
+                amt_str,
+                bb_str,
+                if w.hole_cards.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", w.hole_cards.join(" "))
+                }
+            ));
+        }
+
+        let plain_text = plain_lines.join("\n");
+
+        Ok(HandDetailResponse {
+            hand_uid: h.hand_uid,
+            room: room.as_str().to_string(),
+            game_type: game_type_str(game_type),
+            format: game_format_str(format),
+            currency: currency_str(currency),
+            currency_symbol: sym,
+            timestamp_utc: h.timestamp_utc,
+            table_max: h.table_max,
+            n_players: h.n_players,
+            button_seat: h.button_seat,
+            sb,
+            bb,
+            ante,
+            straddle,
+            buyin_cents: h.buyin_cents,
+            bounty_pool_cents: h.bounty_pool_cents,
+            rake,
+            splash,
+            total_pot,
+            total_pot_bb,
+            flags: HandFlagsDto {
+                is_rit: (h.flags & hand_flags::HAS_RIT) != 0,
+                is_two_boards: (h.flags & hand_flags::HAS_TWO_BOARDS) != 0,
+                is_straddle: (h.flags & hand_flags::HAS_STRADDLE) != 0,
+                is_bomb_pot: (h.flags & hand_flags::HAS_BOMB_POT) != 0,
+                is_pko: (h.flags & hand_flags::HAS_PKO) != 0,
+                has_allin_equity: has_allin_ev,
+                has_timings: (h.flags & hand_flags::HAS_TIMINGS) != 0,
+            },
+            boards,
+            board_texture_labels: board_texture_labels(h.board_texture_bits),
+            seats,
+            steps,
+            plain_view: PlainViewDto {
+                header_line,
+                streets: plain_streets,
+                result: PlainResultDto {
+                    total_pot,
+                    total_pot_bb,
+                    rake,
+                    splash,
+                    winners,
+                    showdown,
+                    allin_ev,
+                },
+                plain_text,
+            },
+            has_raw_text: !stored.raw_text.is_empty(),
+            raw_text: if stored.raw_text.is_empty() {
+                None
+            } else {
+                Some(stored.raw_text)
+            },
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// Batch Hand Previews (`POST /api/hands/summaries`) for Hand Viewer Rail
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct HandSummariesRequest {
+    pub hand_uids: Vec<u64>,
+    #[serde(default)]
+    pub target_player_id: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct HandPreviewItemDto {
+    pub hand_uid: u64,
+    pub room: String,
+    pub game_type: &'static str,
+    pub position: String,
+    pub player_name: String,
+    pub hole_cards: Vec<String>,
+    pub board_cards: Vec<String>,
+    pub pot_bb: f64,
+    pub net_bb: f64,
+    pub timestamp_utc: i64,
+}
+
+#[derive(Serialize)]
+pub struct HandSummariesResponse {
+    pub items: Vec<HandPreviewItemDto>,
+}
+
+pub async fn batch_hand_summaries(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HandSummariesRequest>,
+) -> ApiResult<Json<HandSummariesResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let uids: Vec<u64> = req.hand_uids.into_iter().take(500).collect();
+    let target_pid = req.target_player_id;
+
+    let items = tokio::task::spawn_blocking(move || -> ApiResult<Vec<HandPreviewItemDto>> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let mut out = Vec::with_capacity(uids.len());
+        for uid in uids {
+            let Some(stored) = db.get_hand_by_uid(uid)? else {
+                continue;
+            };
+            let h = stored.hand;
+            let bb_f = h.bb_units.max(1) as f64;
+            let room = Room::from_u8(h.room_id).as_str().to_string();
+            let game_type = game_type_str(GameType::from_u8(h.game_type));
+
+            let mut board_cards = Vec::new();
+            let blen = (h.board_lens[0] as usize).min(5);
+            for i in 0..blen {
+                let c = Card(h.boards[i]);
+                if c.is_valid() {
+                    board_cards.push(c.to_string());
+                }
+            }
+
+            // Pick target player -> hero -> winner -> first player with known cards -> first player
+            let focus = target_pid
+                .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
+                .or_else(|| {
+                    stored
+                        .players
+                        .iter()
+                        .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+                })
+                .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2))
+                .or_else(|| stored.players.first());
+
+            let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
+                let name = db
+                    .player_name(p.player_id)
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| format!("Seat {}", p.seat_no));
+                let mut hc = Vec::with_capacity(p.hole_len as usize);
+                for i in 0..(p.hole_len as usize).min(6) {
+                    let c = Card(p.hole_cards[i]);
+                    if c.is_valid() {
+                        hc.push(c.to_string());
+                    }
+                }
+                (
+                    Position::from_u8(p.position).as_str().to_string(),
+                    name,
+                    hc,
+                    (p.net_units as f64) / bb_f,
+                )
+            } else {
+                ("UNK".to_string(), String::new(), Vec::new(), 0.0)
+            };
+
+            let mut running_pot: i64 = h.splash_units.max(0);
+            let mut first_collect_pot: i64 = 0;
+            for ev in &stored.events {
+                let act = ActionKind::from_u8(ev.action);
+                if act.is_post()
+                    || matches!(
+                        act,
+                        ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
+                    )
+                {
+                    running_pot += ev.amount;
+                } else if act == ActionKind::UncalledReturn {
+                    running_pot = (running_pot - ev.amount).max(0);
+                } else if matches!(act, ActionKind::Collect | ActionKind::CashOut)
+                    && first_collect_pot == 0
+                    && ev.pot_before > 0
+                {
+                    first_collect_pot = ev.pot_before;
+                }
+            }
+            let final_pot = running_pot.max(first_collect_pot).max(0);
+
+            out.push(HandPreviewItemDto {
+                hand_uid: uid,
+                room,
+                game_type,
+                position,
+                player_name,
+                hole_cards,
+                board_cards,
+                pot_bb: (final_pot as f64) / bb_f,
+                net_bb,
+                timestamp_utc: h.timestamp_utc,
+            });
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(HandSummariesResponse { items }))
+}
+
+// ============================================================================
+// Detached Floating Native Hand Windows (`POST /api/windows/hand`, pin, resize)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct OpenHandWindowApiRequest {
+    pub hand_uid: u64,
+    #[serde(default)]
+    pub target_player_id: Option<u64>,
+    #[serde(default)]
+    pub hand_list: Vec<u64>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub mask: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct OpenHandWindowApiResponse {
+    pub ok: bool,
+    pub native: bool,
+    pub window_id: Option<u64>,
+    pub query: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub async fn open_hand_window(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OpenHandWindowApiRequest>,
+) -> ApiResult<Json<OpenHandWindowApiResponse>> {
+    let mode = match req.mode.as_deref().unwrap_or("plain") {
+        "table" => "table",
+        "both" => "both",
+        _ => "plain",
+    };
+    let unit = match req.unit.as_deref().unwrap_or("bb") {
+        "cash" => "cash",
+        _ => "bb",
+    };
+
+    let (width, height, min_width, min_height) = match mode {
+        "table" => (780u32, 620u32, 520u32, 460u32),
+        "both" => (1100u32, 680u32, 760u32, 480u32),
+        _ => (472u32, 780u32, 380u32, 400u32),
+    };
+
+    let mut q = format!(
+        "popout=hand&hand_uid={}&view={mode}&unit={unit}&mask={}",
+        req.hand_uid,
+        if req.mask { "1" } else { "0" }
+    );
+    if let Some(pid) = req.target_player_id {
+        q.push_str(&format!("&target={pid}"));
+    }
+    if req.hand_list.len() > 1 {
+        const WINDOW_MAX: usize = 120;
+        const HALF: usize = 60;
+        let len = req.hand_list.len();
+        let slice = if len <= WINDOW_MAX {
+            &req.hand_list[..]
+        } else if let Some(pos) = req.hand_list.iter().position(|&u| u == req.hand_uid) {
+            let mut start = pos.saturating_sub(HALF);
+            let end = (start + WINDOW_MAX).min(len);
+            if end - start < WINDOW_MAX {
+                start = end.saturating_sub(WINDOW_MAX);
+            }
+            &req.hand_list[start..end]
+        } else {
+            &req.hand_list[..WINDOW_MAX]
+        };
+        let csv: Vec<String> = slice.iter().map(|u| u.to_string()).collect();
+        q.push_str("&hands=");
+        q.push_str(&csv.join(","));
+    }
+
+    let title = req
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("Hand2Note 5 · #{}", req.hand_uid));
+
+    if let Some(host) = state.window_host() {
+        let win_id = host
+            .open_hand_window(crate::state::OpenHandWindowRequest {
+                url_query: q.clone(),
+                title,
+                mode: mode.to_string(),
+                width,
+                height,
+                min_width,
+                min_height,
+            })
+            .map_err(|e| ApiError::internal(format!("failed to open hand window: {e}")))?;
+        return Ok(Json(OpenHandWindowApiResponse {
+            ok: true,
+            native: true,
+            window_id: Some(win_id),
+            query: q,
+            width,
+            height,
+        }));
+    }
+
+    Ok(Json(OpenHandWindowApiResponse {
+        ok: true,
+        native: false,
+        window_id: None,
+        query: q,
+        width,
+        height,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct PinWindowRequest {
+    pub always_on_top: bool,
+}
+
+pub async fn pin_detached_window(
+    State(state): State<Arc<AppState>>,
+    AxumPath(window_id): AxumPath<u64>,
+    Json(req): Json<PinWindowRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(host) = state.window_host() {
+        host.set_window_always_on_top(window_id, req.always_on_top)
+            .map_err(|e| ApiError::internal(format!("pin window failed: {e}")))?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "window_id": window_id,
+            "always_on_top": req.always_on_top
+        })));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": false,
+        "native": false
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct ResizeWindowRequest {
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub auto_fit: bool,
+}
+
+pub async fn resize_detached_window(
+    State(state): State<Arc<AppState>>,
+    AxumPath(window_id): AxumPath<u64>,
+    Json(req): Json<ResizeWindowRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let w = req.width.clamp(340, 2000);
+    let h = req.height.clamp(360, 1400);
+    let sanitized_mode = req.mode.and_then(|m| match m.as_str() {
+        "plain" | "table" | "both" => Some(m),
+        _ => None,
+    });
+    if let Some(host) = state.window_host() {
+        host.resize_window(window_id, w, h, sanitized_mode, req.auto_fit)
+            .map_err(|e| ApiError::internal(format!("resize window failed: {e}")))?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "window_id": window_id,
+            "width": w,
+            "height": h
+        })));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": false,
+        "native": false
+    })))
+}

@@ -1,0 +1,403 @@
+//! Desktop CLI flags, path auto-discovery (`ui/dist`, `pokerdesk.dll`, H2N3 Config, `.pddb`),
+//! persistent user settings (`last_db_path`), and runtime status file management.
+
+use clap::Parser;
+use pd_server::{ServerConfig, DEFAULT_H2N_CONFIG_DIR};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+#[derive(Parser, Debug, Clone)]
+#[command(
+    name = "Hand2Note 5",
+    version = env!("H2N5_APP_VERSION"),
+    about = "Hand2Note 5 — Native Local Offline Poker Analytics Desktop App"
+)]
+pub struct DesktopCli {
+    /// Optional `.pddb` database path to open (or create) on startup.
+    #[arg(long = "db", value_name = "PATH")]
+    pub db: Option<PathBuf>,
+
+    /// Optional positional `.pddb` path (supports dragging a `.pddb` folder onto Hand2Note 5.exe).
+    #[arg(value_name = "DB_PATH")]
+    pub positional_db: Option<PathBuf>,
+
+    /// Optional explicit path to built UI assets (`ui/dist/`).
+    #[arg(long = "ui-dir", value_name = "DIR")]
+    pub ui_dir: Option<PathBuf>,
+
+    /// Optional explicit path to `pokerdesk.dll` for Python research scripts.
+    #[arg(long = "dll", value_name = "FILE")]
+    pub dll: Option<PathBuf>,
+
+    /// Optional Hand2Note 3 Config folder path (defaults to `C:\Program Files\Hand2Note\Config`).
+    #[arg(long = "h2n-config", value_name = "DIR")]
+    pub h2n_config: Option<PathBuf>,
+
+    /// Optional local HTTP port (default `0` = ephemeral `127.0.0.1:0`).
+    #[arg(long = "port", default_value_t = 0)]
+    pub port: u16,
+
+    /// Enable WebView2 developer tools even in Release builds.
+    #[arg(long = "devtools")]
+    pub devtools: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindowSize {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopSettings {
+    pub last_db_path: Option<String>,
+    #[serde(default)]
+    pub popout_sizes: HashMap<String, SavedWindowSize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeInfo {
+    pub version: String,
+    pub pid: u32,
+    pub host: String,
+    pub port: u16,
+    pub url: String,
+    pub ui_dist_dir: Option<String>,
+    pub dll_path: Option<String>,
+    pub initial_db: Option<String>,
+}
+
+pub struct ResolvedDesktopEnv {
+    pub server_config: ServerConfig,
+    pub webview_data_dir: PathBuf,
+    pub settings_path: PathBuf,
+    pub runtime_info_path: PathBuf,
+    pub ui_dist_found: bool,
+    pub devtools: bool,
+}
+
+/// Resolves all paths (`ui/dist`, `pokerdesk.dll`, H2N3 Config, active `.pddb`, WebView2 user data)
+/// relative to `PokerDesk.exe`, workspace ancestors, `%LOCALAPPDATA%\PokerDesk`, and CLI overrides.
+pub fn resolve_desktop_env(cli: &DesktopCli) -> ResolvedDesktopEnv {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let data_dir = resolve_app_data_dir(&exe_dir);
+    let _ = fs::create_dir_all(&data_dir);
+
+    let webview_data_dir = data_dir.join("WebView2");
+    let _ = fs::create_dir_all(&webview_data_dir);
+
+    let settings_path = data_dir.join("settings.json");
+    let runtime_info_path = data_dir.join("runtime.json");
+
+    let ui_dist_dir = discover_ui_dist(cli.ui_dir.as_deref(), &exe_dir);
+    let ui_dist_found = ui_dist_dir.is_some();
+    let dll_path = discover_dll(cli.dll.as_deref(), &exe_dir);
+    let default_h2n_config = resolve_h2n_config(cli.h2n_config.as_deref());
+
+    let explicit_db = cli.db.clone().or_else(|| cli.positional_db.clone());
+    let initial_db = resolve_initial_db(explicit_db, &exe_dir, &data_dir, &settings_path);
+
+    let server_config = ServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: cli.port,
+        initial_db: Some(initial_db),
+        ui_dist_dir,
+        default_h2n_config,
+        dll_path,
+    };
+
+    ResolvedDesktopEnv {
+        server_config,
+        webview_data_dir,
+        settings_path,
+        runtime_info_path,
+        ui_dist_found,
+        devtools: cfg!(debug_assertions) || cli.devtools,
+    }
+}
+
+/// Resolves `%LOCALAPPDATA%\Hand2Note 5\logs\crash.log` (creating `logs/` if needed).
+pub fn resolve_crash_log_path() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let logs_dir = resolve_app_data_dir(&exe_dir).join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    logs_dir.join("crash.log")
+}
+
+fn resolve_app_data_dir(exe_dir: &Path) -> PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join("Hand2Note 5");
+        if fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let p = PathBuf::from(xdg).join("hand2note5");
+        if fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    exe_dir.join(".hand2note5_data")
+}
+
+fn is_valid_ui_dist(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("index.html").is_file()
+}
+
+/// Auto-discovers `ui/dist/` relative to executable, ancestor workspace dirs, or CWD.
+pub fn discover_ui_dist(explicit: Option<&Path>, exe_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if is_valid_ui_dist(p) {
+            return Some(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = vec![
+        exe_dir.join("ui").join("dist"),
+        exe_dir.join("ui"),
+        exe_dir.join("dist"),
+    ];
+
+    // Walk up up to 4 parent directories from executable (covers `crates/pd-desktop/target/release` & `dist/`)
+    let mut cur = exe_dir.parent();
+    for _ in 0..4 {
+        if let Some(anc) = cur {
+            candidates.push(anc.join("ui").join("dist"));
+            cur = anc.parent();
+        } else {
+            break;
+        }
+    }
+
+    candidates.push(PathBuf::from("ui/dist"));
+    candidates.push(PathBuf::from("../ui/dist"));
+    candidates.push(PathBuf::from("../../ui/dist"));
+
+    for c in candidates {
+        if is_valid_ui_dist(&c) {
+            return Some(c.canonicalize().unwrap_or(c));
+        }
+    }
+    None
+}
+
+/// Auto-discovers `pokerdesk.dll` (or platform shared lib) for Python research scripts.
+pub fn discover_dll(explicit: Option<&Path>, exe_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.canonicalize().unwrap_or_else(|_| p.to_path_buf()));
+        }
+    }
+
+    let lib_names: &[&str] = if cfg!(windows) {
+        &["pokerdesk.dll", "pd_ffi.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libpokerdesk.dylib"]
+    } else {
+        &["libpokerdesk.so"]
+    };
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for name in lib_names {
+        candidates.push(exe_dir.join(name));
+        candidates.push(exe_dir.join("target").join("release").join(name));
+        candidates.push(exe_dir.join("target").join("debug").join(name));
+    }
+
+    let mut cur = exe_dir.parent();
+    for _ in 0..4 {
+        if let Some(anc) = cur {
+            for name in lib_names {
+                candidates.push(anc.join(name));
+                candidates.push(anc.join("target").join("release").join(name));
+                candidates.push(anc.join("target").join("debug").join(name));
+            }
+            cur = anc.parent();
+        } else {
+            break;
+        }
+    }
+
+    for name in lib_names {
+        candidates.push(PathBuf::from(name));
+        candidates.push(PathBuf::from("target/release").join(name));
+        candidates.push(PathBuf::from("target/debug").join(name));
+    }
+
+    for c in candidates {
+        if c.is_file() {
+            return Some(c.canonicalize().unwrap_or(c));
+        }
+    }
+    None
+}
+
+fn resolve_h2n_config(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    let default_dir = PathBuf::from(DEFAULT_H2N_CONFIG_DIR);
+    if default_dir.is_dir() {
+        return default_dir;
+    }
+    PathBuf::new()
+}
+
+pub fn load_settings(settings_path: &Path) -> DesktopSettings {
+    fs::read_to_string(settings_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DesktopSettings>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_file_atomic(target_path: &Path, bytes: &[u8]) {
+    if let Some(parent) = target_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = target_path.with_extension(format!("{}.json.tmp", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        let mut renamed = false;
+        for attempt in 0..3u32 {
+            if fs::rename(&tmp, target_path).is_ok() {
+                renamed = true;
+                break;
+            }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+        if !renamed {
+            let _ = fs::write(target_path, bytes);
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::write(target_path, bytes);
+    }
+}
+
+fn write_settings_atomic(settings_path: &Path, settings: &DesktopSettings) {
+    if let Ok(json) = serde_json::to_vec_pretty(settings) {
+        write_file_atomic(settings_path, &json);
+    }
+}
+
+pub fn save_last_db_path(settings_path: &Path, db_path: &Path) {
+    let mut settings = load_settings(settings_path);
+    let clean_str = strip_win_verbatim_prefix(db_path);
+    settings.last_db_path = Some(clean_str);
+    write_settings_atomic(settings_path, &settings);
+}
+
+pub fn save_popout_sizes(settings_path: &Path, sizes: &HashMap<String, SavedWindowSize>) {
+    if sizes.is_empty() {
+        return;
+    }
+    let mut settings = load_settings(settings_path);
+    settings.popout_sizes = sizes.clone();
+    write_settings_atomic(settings_path, &settings);
+}
+
+fn read_config_sqlite_last_db(data_dir: &Path) -> Option<PathBuf> {
+    let cfg_path = data_dir.join("config.sqlite");
+    if !cfg_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &cfg_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2000));
+    let val: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = 'last_db_path'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    val.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        p.join("manifest.json").is_file().then_some(p)
+    })
+}
+
+fn resolve_initial_db(
+    explicit_db: Option<PathBuf>,
+    exe_dir: &Path,
+    data_dir: &Path,
+    settings_path: &Path,
+) -> PathBuf {
+    if let Some(p) = explicit_db {
+        return p;
+    }
+
+    // 1. Live `config.sqlite::last_db_path` (updated immediately on every DB switch, survives reboots/crashes)
+    if let Some(p) = read_config_sqlite_last_db(data_dir) {
+        return p;
+    }
+
+    // 2. Fallback to `settings.json::last_db_path` if it still exists on disk
+    let settings = load_settings(settings_path);
+    if let Some(last) = settings.last_db_path {
+        let p = PathBuf::from(last);
+        if p.join("manifest.json").is_file() {
+            return p;
+        }
+    }
+
+    // 2. Existing portable `hand2note5.pddb` (or legacy `pokerdesk.pddb`) next to the executable
+    let app_local_db = exe_dir.join("hand2note5.pddb");
+    if app_local_db.join("manifest.json").is_file() {
+        return app_local_db;
+    }
+    let legacy_local_db = exe_dir.join("pokerdesk.pddb");
+    if legacy_local_db.join("manifest.json").is_file() {
+        return legacy_local_db;
+    }
+
+    // 3. Default to `%LOCALAPPDATA%\Hand2Note 5\databases\main.pddb` so installed app folders stay clean
+    let dbs_dir = data_dir.join("databases");
+    let _ = fs::create_dir_all(&dbs_dir);
+    dbs_dir.join("main.pddb")
+}
+
+pub fn write_runtime_info(path: &Path, bound_addr: SocketAddr, cfg: &ServerConfig) {
+    let info = RuntimeInfo {
+        version: env!("H2N5_APP_VERSION").to_string(),
+        pid: std::process::id(),
+        host: bound_addr.ip().to_string(),
+        port: bound_addr.port(),
+        url: format!("http://{bound_addr}"),
+        ui_dist_dir: cfg.ui_dist_dir.as_deref().map(strip_win_verbatim_prefix),
+        dll_path: cfg.dll_path.as_deref().map(strip_win_verbatim_prefix),
+        initial_db: cfg.initial_db.as_deref().map(strip_win_verbatim_prefix),
+    };
+    if let Ok(json) = serde_json::to_vec_pretty(&info) {
+        write_file_atomic(path, &json);
+    }
+}
+
+pub fn remove_runtime_info(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
+fn strip_win_verbatim_prefix(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}

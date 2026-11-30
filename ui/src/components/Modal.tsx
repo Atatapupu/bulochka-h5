@@ -1,0 +1,107 @@
+import React, { useEffect, useRef } from 'react';
+import { X } from 'lucide-react';
+import { useI18n } from '../i18n';
+import { registerEscapeHandler } from '../utils/escapeStack';
+
+interface ModalProps {
+  open: boolean;
+  onClose: () => void;
+  title?: React.ReactNode;
+  size?: 'normal' | 'wide' | 'xl';
+  headerExtra?: React.ReactNode;
+  footer?: React.ReactNode;
+  noBodyPadding?: boolean;
+  children: React.ReactNode;
+}
+
+export const Modal: React.FC<ModalProps> = ({
+  open,
+  onClose,
+  title,
+  size = 'normal',
+  headerExtra,
+  footer,
+  noBodyPadding = false,
+  children,
+}) => {
+  const { tr } = useI18n();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return;
+    return registerEscapeHandler(() => onCloseRef.current());
+  }, [open]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="pd-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className={`pd-modal ${size === 'wide' ? 'wide' : size === 'xl' ? 'xl' : ''}`}>
+        {title || headerExtra ? (
+          <div className="pd-modal-head">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+              {typeof title === 'string' ? <h3>{title}</h3> : title}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {headerExtra}
+              <button
+                type="button"
+                className="pd-btn sm ghost icon-only"
+                onClick={onClose}
+                aria-label={tr('Закрыть', 'Close')}
+              >
+                <X size={16} />
+              </button>
+            </div>
+          </div>
+        ) : null}
+        <div
+          className="pd-modal-body"
+          style={noBodyPadding ? { padding: 0, display: 'flex', flexDirection: 'column', overflow: 'hidden' } : undefined}
+        >
+          {children}
+        </div>
+        {footer ? <div className="pd-modal-foot">{footer}</div> : null}
+      </div>
+    </div>
+  );
+};
+
+export interface ToastMessage {
+  id: number;
+  tone: 'info' | 'good' | 'bad';
+  text: string;
+}
+
+export const ToastStack: React.FC<{
+  toasts: ToastMessage[];
+  onDismiss: (id: number) => void;
+}> = ({ toasts, onDismiss }) => {
+  const { tr } = useI18n();
+  if (toasts.length === 0) return null;
+  return (
+    <div className="pd-toast-stack" role="status" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} className={`pd-toast ${t.tone}`}>
+          <span>{t.text}</span>
+          <button
+            type="button"
+            className="pd-btn xs ghost icon-only"
+            onClick={() => onDismiss(t.id)}
+            aria-label={tr('Скрыть', 'Dismiss')}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+};

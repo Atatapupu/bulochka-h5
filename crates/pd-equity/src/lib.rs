@@ -1,0 +1,1738 @@
+pub mod allin_ev;
+pub mod classify;
+pub mod ffi;
+pub mod plo;
+
+pub use allin_ev::{
+    build_side_pot_layers, canonical_preflop_hu_key, compute_allin_ev, compute_allin_ev_in_place,
+    compute_allin_ev_with_config, eval_realized_payouts, last_decision_board_len, AllinEvConfig,
+    AllinEvOutcome, EvMethod, RakeDeductionMode, SidePotLayer,
+};
+pub use classify::{
+    board_bits, board_features, classify_flop, classify_hand, classify_nlh_hand,
+    classify_omaha_hand, compute_board_texture_bits, enrich_hand, flop_connectivity,
+    hand_class_bits, is_scattered, one_card_straights_from_mask, pack_hand_class,
+    straight_pairs_from_mask, unpack_draws, unpack_hand_class, unpack_postflop_category,
+    BoardFeatures, FlopClass, FlopClassification, HandClass, HandFeatures, PostflopCategory,
+    RankPattern,
+};
+pub use ffi::{
+    board_info_cards, board_info_r4s, combo_index_r4s, ensure_init, equity_exact_hu,
+    equity_exact_w7, equity_mc_hu, equity_mc_w7, eval7_w7, eval7_w7_batch, eval7_w7_batch_flat,
+    eval_cards, eval_r4s, hero_equity_cards, hero_equity_r4s, score_category, EqBoardInfo,
+    EqResult, EquityError, BOARD_INFO_FLAG_GUTSHOT, BOARD_INFO_FLAG_NUT_FD,
+    BOARD_INFO_FLAG_STRONG_DRAW, EQ_NUM_COMBOS,
+};
+pub use plo::{
+    eval_omaha_best_combo, eval_omaha_cards, eval_omaha_r4s, plo_board_showdown, plo_equity_exact,
+    plo_equity_mc, plo_multi_board_showdown, plo_two_board_equity, PloShowdownResult,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, hand_flags, units_from_f64, units_to_f64, ActionKind, BoardSet,
+        Card, Currency, GameFormat, GameType, HoleCards, RawEvent, RawParsedHand, RawSeat, Room,
+        Street,
+    };
+
+    fn parse_cards(s: &str) -> Vec<Card> {
+        s.split_whitespace()
+            .map(|tok| Card::parse(tok).unwrap_or_else(|| panic!("bad card {tok}")))
+            .collect()
+    }
+
+    fn parse_r4s(s: &str) -> Vec<u8> {
+        parse_cards(s).into_iter().map(|c| c.0).collect()
+    }
+
+    fn parse_w7_7(s: &str) -> [u8; 7] {
+        let cs = parse_cards(s);
+        assert_eq!(cs.len(), 7);
+        let mut out = [0u8; 7];
+        for (i, c) in cs.into_iter().enumerate() {
+            out[i] = c.to_w7();
+        }
+        out
+    }
+
+    // ========================================================================
+    // 1. C11 FFI Wrapper Tests
+    // ========================================================================
+
+    #[test]
+    fn ffi_eval7_w7_and_batch_and_r4s_parity() {
+        let royal = parse_w7_7("As Ks Qs Js Ts 2c 3d");
+        let wheel_sf = parse_w7_7("Ah 2h 3h 4h 5h Kc Kd");
+        let quads = parse_w7_7("As Ah Ad Ac Ks 2c 3d");
+        let fh = parse_w7_7("As Ah Ad Kc Ks 2c 3d");
+        let flush = parse_w7_7("Ah Kh 9h 5h 2h 3c 4d");
+        let straight = parse_w7_7("Ah Kd Qc Js Td 2c 3d");
+        let trips = parse_w7_7("As Ah Ad Kc Qc 2d 3h");
+        let two_pair = parse_w7_7("As Ah Kd Kc Qc 2d 3h");
+        let pair = parse_w7_7("As Ah Kd Qc Jc 2d 3h");
+        let high = parse_w7_7("As Kd Qc Jc 9h 2d 3h");
+
+        let hands = [royal, wheel_sf, quads, fh, flush, straight, trips, two_pair, pair, high];
+        let batch = eval7_w7_batch(&hands);
+        assert_eq!(batch.len(), hands.len());
+
+        let expected_cats = [8u8, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+        for (i, &h) in hands.iter().enumerate() {
+            let single = eval7_w7(&h);
+            assert_eq!(single, batch[i], "batch mismatch at {i}");
+            assert_eq!(score_category(single), expected_cats[i], "cat mismatch at {i}");
+        }
+        // Strictly descending strength order
+        for w in batch.windows(2) {
+            assert!(w[0] > w[1], "expected {} > {}", w[0], w[1]);
+        }
+
+        // Verify flat batch & R4S parity
+        let flat: Vec<u8> = hands.iter().flat_map(|h| h.iter().copied()).collect();
+        let mut flat_out = vec![0u32; hands.len()];
+        eval7_w7_batch_flat(&flat, &mut flat_out).unwrap();
+        assert_eq!(flat_out, batch);
+
+        let r4s_royal = parse_r4s("As Ks Qs Js Ts 2c 3d");
+        assert_eq!(eval_r4s(&r4s_royal), batch[0]);
+    }
+
+    #[test]
+    fn ffi_equity_exact_and_mc_deterministic() {
+        // AA vs KK preflop exact across all 3 suit-overlap cases (average = 81.946%):
+        // - 0 shared suits (Ah As vs Kc Kd): 81.2555%
+        // - 1 shared suit  (Ah As vs Kh Kd): 81.9461%
+        // - 2 shared suits (Ah As vs Kh Ks): 82.6366%
+        let aa = parse_cards("Ah As");
+        let kk0 = parse_cards("Kc Kd");
+        let kk1 = parse_cards("Kh Kd");
+        let kk2 = parse_cards("Kh Ks");
+        let exact0 = equity_exact_hu([aa[0], aa[1]], [kk0[0], kk0[1]], &[]).unwrap();
+        let exact1 = equity_exact_hu([aa[0], aa[1]], [kk1[0], kk1[1]], &[]).unwrap();
+        let exact2 = equity_exact_hu([aa[0], aa[1]], [kk2[0], kk2[1]], &[]).unwrap();
+        assert_eq!(exact0.n, 1_712_304);
+        assert_eq!(exact1.n, 1_712_304);
+        assert_eq!(exact2.n, 1_712_304);
+        assert!((exact0.equity - 0.812555).abs() < 0.0005, "0-shared eq = {}", exact0.equity);
+        assert!((exact1.equity - 0.819461).abs() < 0.0005, "1-shared eq = {}", exact1.equity);
+        assert!((exact2.equity - 0.826366).abs() < 0.0005, "2-shared eq = {}", exact2.equity);
+
+        // Verify static 47,008-orbit preflop HU LUT matches live exact C11 enumeration bit-for-bit!
+        for &(a0, a1, b0, b1) in &[
+            ("Ah", "As", "Kc", "Kd"),
+            ("Ah", "As", "Kh", "Kd"),
+            ("Ah", "As", "Kh", "Ks"),
+            ("As", "Ks", "Qh", "Qd"),
+            ("2c", "2d", "Ac", "Kh"),
+            ("7s", "6s", "Ah", "Kd"),
+        ] {
+            let c1a = Card::parse(a0).unwrap();
+            let c1b = Card::parse(a1).unwrap();
+            let c2a = Card::parse(b0).unwrap();
+            let c2b = Card::parse(b1).unwrap();
+            let exact = equity_exact_hu([c1a, c1b], [c2a, c2b], &[]).unwrap();
+            let (lut0, lut1) =
+                allin_ev::preflop_hu_exact_equity_cached(c1a.0, c1b.0, c2a.0, c2b.0).unwrap();
+            assert!((lut0 - exact.equity).abs() < 1e-12, "LUT mismatch for {a0}{a1} vs {b0}{b1}: {lut0} vs {}", exact.equity);
+            assert!((lut0 + lut1 - 1.0).abs() < 1e-12);
+            let (rev0, rev1) =
+                allin_ev::preflop_hu_exact_equity_cached(c2a.0, c2b.0, c1a.0, c1b.0).unwrap();
+            assert!((rev0 - lut1).abs() < 1e-12 && (rev1 - lut0).abs() < 1e-12);
+        }
+
+        // Deterministic MC with same seed is bit-identical
+        let mc1 = equity_mc_hu([aa[0], aa[1]], [kk1[0], kk1[1]], &[], 20_000, 12345).unwrap();
+        let mc2 = equity_mc_hu([aa[0], aa[1]], [kk1[0], kk1[1]], &[], 20_000, 12345).unwrap();
+        assert_eq!(mc1, mc2);
+        assert!((mc1.equity - exact1.equity).abs() < 0.015);
+
+        // Invalid duplicate card & invalid board length rejected cleanly
+        assert!(matches!(
+            equity_exact_hu([aa[0], aa[1]], [aa[0], kk0[1]], &[]),
+            Err(EquityError::DuplicateCard(_))
+        ));
+        assert!(matches!(
+            equity_exact_hu([aa[0], aa[1]], [kk0[0], kk0[1]], &parse_cards("2c 3d")),
+            Err(EquityError::InvalidBoardLength(2))
+        ));
+    }
+
+    #[test]
+    fn ffi_board_info_and_hero_equity_r4s() {
+        // Flop: Kh 8h 2c -> 49 remaining cards -> C(49, 2) = 1176 live combos
+        let board = parse_r4s("Kh 8h 2c");
+        let info = board_info_r4s(&board).unwrap();
+        assert_eq!(info.n_live, 1176);
+        assert_eq!(info.live_combos().len(), 1176);
+
+        // Ah Qh has nut flush draw (bit 0 + bit 2)
+        let ah = Card::parse("Ah").unwrap().0;
+        let qh = Card::parse("Qh").unwrap().0;
+        let flags = info.flags_of(ah, qh);
+        assert_ne!(flags & BOARD_INFO_FLAG_STRONG_DRAW, 0);
+        assert_ne!(flags & BOARD_INFO_FLAG_NUT_FD, 0);
+
+        // KK (top set) has percentile near 1.0
+        let ks = Card::parse("Ks").unwrap().0;
+        let kd = Card::parse("Kd").unwrap().0;
+        let kk_pct = info.pct_of(ks, kd).unwrap();
+        assert!(kk_pct > 0.99, "top set pct = {kk_pct}");
+
+        // Hero equity of KK vs uniform range on Kh 8h 2c should be > 95%
+        let uniform = [1.0f64; EQ_NUM_COMBOS];
+        let heq = hero_equity_r4s(&board, ks, kd, &uniform).unwrap();
+        assert!(heq > 0.95, "top set hero_equity = {heq}");
+    }
+
+    // ========================================================================
+    // 2. CoinPoker Real-Hand Parity & Multiway All-in EV Tests
+    // ========================================================================
+
+    #[test]
+    fn coinpoker_184455700143_preflop_rit2_exact_parity() {
+        // Real CoinPoker Hand #184455700143 from merged.txt / ev.log:
+        // Hero [Ah Ac] vs 6de8649f [As Kd], preflop all-in, RIT 2 boards
+        // Total pot 421.46 | Rake 6.00 | Splash Fee 0.20 => distributable 415.26
+        // ev.log: col = 207.63, ev = 384.43, diff = +176.80
+        let raw = RawParsedHand {
+            room: Room::CoinPoker,
+            room_hand_id: "184455700143".into(),
+            tournament_id: None,
+            table_name: "202116".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usdt,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_795_596_035,
+            sb_units: units_from_f64(1.0),
+            bb_units: units_from_f64(2.0),
+            ante_units: units_from_f64(0.50),
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: units_from_f64(6.0),
+            splash_fee_units: units_from_f64(0.20),
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(421.46)),
+            is_rit: true,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "1a7e869f".into(),
+                    starting_stack: units_from_f64(191.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Hero".into(),
+                    starting_stack: units_from_f64(309.56),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah Ac"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "41a5ede1".into(),
+                    starting_stack: units_from_f64(291.08),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "714cf69c".into(),
+                    starting_stack: units_from_f64(447.05),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 6,
+                    player_name: "6de8649f".into(),
+                    starting_stack: units_from_f64(208.98),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Kd"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 6,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(6.0),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(22.75),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 6,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(48.0),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(286.31),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 6,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(160.48),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, units_from_f64(100.58)),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(207.63)),
+                RawEvent::simple(6, Street::Showdown, ActionKind::Collect, units_from_f64(207.63)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("3d Jd 6s Js 7c"));
+                bs.set_board(1, &parse_cards("7d Qs Th Jc 4h"));
+                bs
+            },
+            raw_text: "coinpoker_184455700143".into(),
+        };
+
+        let mut hand = canonicalize_and_verify(raw, 184455700143, 1).expect("hand verifies");
+        assert_eq!(hand.accounting.imbalance_units, 0);
+
+        // Self-check realized RIT 2x payout equals collected (207.63 each)
+        let realized = eval_realized_payouts(&hand, &AllinEvConfig::default()).unwrap();
+        assert!((units_to_f64(realized[1].round() as i64) - 207.63).abs() < 0.01);
+        assert!((units_to_f64(realized[4].round() as i64) - 207.63).abs() < 0.01);
+
+        let res = compute_allin_ev(&mut hand);
+        assert!(res.applied);
+        assert_eq!(res.method, EvMethod::Exact);
+        assert_eq!(res.allin_board_len, 0);
+        assert_ne!(hand.hand_rec.flags & hand_flags::HAS_ALLIN_EQUITY, 0);
+
+        let hero_ev_col = units_to_f64(res.expected_collected[1]);
+        let hero_diff = units_to_f64(hand.players[1].rec.ev_net_units - hand.players[1].rec.net_units);
+        assert!((hero_ev_col - 384.43).abs() < 0.01, "expected 384.43, got {hero_ev_col}");
+        assert!((hero_diff - 176.80).abs() < 0.01, "expected diff 176.80, got {hero_diff}");
+    }
+
+    #[test]
+    fn coinpoker_184317700198_flop_rit3_exact_parity() {
+        // Real CoinPoker Hand #184317700198: flop [6h 4h 2s], Hero [Tc Td] vs e7861652 [Jd 6d], RIT 3x
+        // Total pot 493.72 | Rake 6.00 | Splash Fee 0.20 => distributable 487.52
+        // ev.log: col = 487.52, ev = 385.09, diff = -102.43
+        let raw = RawParsedHand {
+            room: Room::CoinPoker,
+            room_hand_id: "184317700198".into(),
+            tournament_id: None,
+            table_name: "202116".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usdt,
+            table_max: 6,
+            button_seat: 6,
+            timestamp_utc: 1_795_582_434,
+            sb_units: units_from_f64(1.0),
+            bb_units: units_from_f64(2.0),
+            ante_units: units_from_f64(0.50),
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: units_from_f64(6.0),
+            splash_fee_units: units_from_f64(0.20),
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(493.72)),
+            is_rit: true,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "f33f8e8b".into(),
+                    starting_stack: units_from_f64(200.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "e7861652".into(),
+                    starting_stack: units_from_f64(343.56),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Jd 6d"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "ddae3fe4".into(),
+                    starting_stack: units_from_f64(383.66),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "7ebc7f0e".into(),
+                    starting_stack: units_from_f64(279.88),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 5,
+                    player_name: "Hero".into(),
+                    starting_stack: units_from_f64(212.60),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Tc Td"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 6,
+                    player_name: "e37f50d4".into(),
+                    starting_stack: units_from_f64(613.83),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                RawEvent {
+                    actor_seat: 3,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(4.0),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, units_from_f64(4.0)),
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(15.88),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(13.88)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(11.88)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, units_from_f64(11.88)),
+                // Flop
+                RawEvent::simple(2, Street::Flop, ActionKind::Bet, units_from_f64(33.76)),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, units_from_f64(33.76)),
+                RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Flop,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(196.22),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Flop, ActionKind::Call, units_from_f64(162.46)),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Showdown, ActionKind::Collect, units_from_f64(162.52)),
+                RawEvent::simple(5, Street::Showdown, ActionKind::Collect, units_from_f64(162.50)),
+                RawEvent::simple(5, Street::Showdown, ActionKind::Collect, units_from_f64(162.50)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("6h 4h 2s 7c Qd"));
+                bs.set_board(1, &parse_cards("6h 4h 2s Ad 2h"));
+                bs.set_board(2, &parse_cards("6h 4h 2s 4s As"));
+                bs
+            },
+            raw_text: "coinpoker_184317700198".into(),
+        };
+
+        let mut hand = canonicalize_and_verify(raw, 184317700198, 1).expect("hand verifies");
+        assert_eq!(hand.accounting.imbalance_units, 0);
+
+        let realized = eval_realized_payouts(&hand, &AllinEvConfig::default()).unwrap();
+        assert!((units_to_f64(realized[4].round() as i64) - 487.52).abs() < 0.01);
+
+        let res = compute_allin_ev(&mut hand);
+        assert!(res.applied);
+        assert_eq!(res.method, EvMethod::Exact);
+        assert_eq!(res.allin_board_len, 3);
+        let hero_ev_col = units_to_f64(res.expected_collected[4]);
+        let hero_diff = units_to_f64(hand.players[4].rec.ev_net_units - hand.players[4].rec.net_units);
+        assert!((hero_ev_col - 385.09).abs() < 0.01, "expected 385.09, got {hero_ev_col}");
+        assert!((hero_diff - (-102.43)).abs() < 0.01, "expected diff -102.43, got {hero_diff}");
+    }
+
+    #[test]
+    fn multiway_sidepots_dead_money_turn_exact_and_preflop_deterministic_mc() {
+        // 4 players: Seat 4 folds on flop after putting in $10 dead money.
+        // Seat 1 (short): $50 all-in on turn with [Ah Kh] (flush draw + overcards)
+        // Seat 2 (mid):   $150 all-in on turn with [Qc Qd] (set of Queens)
+        // Seat 3 (deep):  $150 calls on turn with [9h 8h] (straight + flush draw)
+        // Turn board: [Qh 7h 6c 2d] -> River: [3s] (Seat 2 scoops all $360 minus $5 rake = $355)
+        let make_hand = |turn_action: bool| {
+            let mut events = vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(2.0)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, units_from_f64(2.0)),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, units_from_f64(1.0)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                // Flop: everyone puts $8, Seat 4 folds after putting $8 (total $10 dead)
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, units_from_f64(8.0)),
+                RawEvent::simple(2, Street::Flop, ActionKind::Call, units_from_f64(8.0)),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, units_from_f64(8.0)),
+                RawEvent::simple(4, Street::Flop, ActionKind::Call, units_from_f64(8.0)),
+            ];
+            if turn_action {
+                events.extend([
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Turn,
+                        action: ActionKind::AllIn,
+                        amount: units_from_f64(40.0),
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent {
+                        actor_seat: 2,
+                        street: Street::Turn,
+                        action: ActionKind::AllIn,
+                        amount: units_from_f64(140.0),
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(3, Street::Turn, ActionKind::Call, units_from_f64(140.0)),
+                    RawEvent::simple(4, Street::Turn, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(355.0)),
+                ]);
+            } else {
+                // Preflop 3-way all-in variant
+                events.clear();
+                events.extend([
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Call, units_from_f64(10.0)),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::AllIn,
+                        amount: units_from_f64(49.0),
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent {
+                        actor_seat: 2,
+                        street: Street::Preflop,
+                        action: ActionKind::AllIn,
+                        amount: units_from_f64(148.0),
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(150.0)),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(355.0)),
+                ]);
+            }
+
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: if turn_action { "mw_turn" } else { "mw_pre" }.into(),
+                tournament_id: None,
+                table_name: "T".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 4,
+                timestamp_utc: 1_700_000_000,
+                sb_units: units_from_f64(1.0),
+                bb_units: units_from_f64(2.0),
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: units_from_f64(5.0),
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(units_from_f64(360.0)),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Short".into(),
+                        starting_stack: units_from_f64(50.0),
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Kh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Mid".into(),
+                        starting_stack: units_from_f64(150.0),
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Qc Qd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "Deep".into(),
+                        starting_stack: units_from_f64(200.0),
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("9h 8h"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 4,
+                        player_name: "Folder".into(),
+                        starting_stack: units_from_f64(100.0),
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events,
+                boards: {
+                    let mut bs = BoardSet::EMPTY;
+                    bs.set_board(0, &parse_cards("Qh 7h 6c 2d 3s"));
+                    bs
+                },
+                raw_text: "mw".into(),
+            }
+        };
+
+        // 1) Turn 3-way sidepots: EXACT
+        let mut h_turn = canonicalize_and_verify(make_hand(true), 777, 1).unwrap();
+        let res = compute_allin_ev(&mut h_turn);
+        assert!(res.applied);
+        assert_eq!(res.method, EvMethod::Exact);
+        assert_eq!(res.layers.len(), 2);
+        // Main pot = 50*3 + 10 dead = 160; Side pot = 100*2 = 200
+        assert_eq!(res.layers[0].gross_units, units_from_f64(160.0));
+        assert_eq!(res.layers[0].eligible_seats, vec![0, 1, 2]);
+        assert_eq!(res.layers[1].gross_units, units_from_f64(200.0));
+        assert_eq!(res.layers[1].eligible_seats, vec![1, 2]);
+        // Sum of expected_collected across alive seats == 355.0 (within rounding)
+        let sum_exp: i64 = res.expected_collected.iter().sum();
+        assert!((sum_exp - units_from_f64(355.0)).abs() <= 2);
+        // Folder's ev_net == net == -10
+        assert_eq!(h_turn.players[3].rec.ev_net_units, units_from_f64(-10.0));
+
+        // 2) Preflop 3-way: deterministic MC with seed = dedup_key -> ZERO drift across hand_uids / reimports!
+        let mut h_pre1 = canonicalize_and_verify(make_hand(false), 999_123_456, 1).unwrap();
+        let mut h_pre2 = canonicalize_and_verify(make_hand(false), 111, 1).unwrap();
+        let exp_seed = h_pre1.hand_rec.dedup_key;
+        assert_ne!(exp_seed, 0);
+        assert_eq!(exp_seed, h_pre2.hand_rec.dedup_key);
+        let r1 = compute_allin_ev(&mut h_pre1);
+        let r2 = compute_allin_ev(&mut h_pre2);
+        assert!(matches!(r1.method, EvMethod::DeterministicMc { seed, .. } if seed == exp_seed));
+        assert_eq!(r1.expected_collected, r2.expected_collected);
+        for i in 0..4 {
+            assert_eq!(h_pre1.players[i].rec.ev_net_units, h_pre2.players[i].rec.ev_net_units);
+        }
+
+        // 3) Configurable rake mode: RakeDeductionMode::None increases distributable by $5
+        let mut h_gross = canonicalize_and_verify(make_hand(true), 777, 1).unwrap();
+        let r_gross = compute_allin_ev_with_config(
+            &mut h_gross,
+            &AllinEvConfig {
+                rake_mode: RakeDeductionMode::None,
+                ..AllinEvConfig::default()
+            },
+        );
+        let sum_gross: i64 = r_gross.expected_collected.iter().sum();
+        assert!((sum_gross - units_from_f64(360.0)).abs() <= 2);
+
+        // 4) CoinPoker cash rake schedule helper
+        let cp_cfg = AllinEvConfig {
+            rake_mode: RakeDeductionMode::coinpoker_cash(6, units_from_f64(2.0)),
+            ..AllinEvConfig::default()
+        };
+        let mut h_cp = canonicalize_and_verify(make_hand(true), 777, 1).unwrap();
+        let r_cp = compute_allin_ev_with_config(&mut h_cp, &cp_cfg);
+        // 5% of $360 = $18, capped at $6 + $0.20 splash = $6.20 => distributable = $353.80
+        let sum_cp: i64 = r_cp.expected_collected.iter().sum();
+        assert!((sum_cp - units_from_f64(353.80)).abs() <= 2);
+    }
+
+    // ========================================================================
+    // 3. PLO4 / PLO5 / PLO6 & ClubGG 2x BOARD Tests
+    // ========================================================================
+
+    #[test]
+    fn plo_exact_2_hole_3_board_rule_enforced() {
+        // Classic Omaha trap: 4 hearts on board [Ah Kh Qh Jh 2c], player holds ONLY ONE heart [Th 9s 8d 7c]
+        // In NLH this would be a Royal Flush; in Omaha, must use 2 hole cards -> CANNOT make a flush!
+        // Best Omaha hand is Straight A-K-Q-J-T using [Th 9s] + [Ah Kh Qh]? No, T-9 + A-K-Q isn't straight.
+        // Using [Th, X] + [Ah Kh Qh] doesn't have J! Using [Th, 9s] + [Kh Qh Jh] -> K-Q-J-T-9 Straight!
+        let hole_plo4 = parse_cards("Th 9s 8d 7c");
+        let board = parse_cards("Ah Kh Qh Jh 2c");
+        let (sc, h2, b3) = eval_omaha_best_combo(&hole_plo4, &board).unwrap();
+        assert_eq!(score_category(sc), 4, "must be Straight (4), NOT Flush/SF!");
+        let _ = (h2, b3);
+
+        // Board has quads [As Ah Ad Ac 2s], hero holds [Ks Qd Jc Ts 9h] (PLO5):
+        // Cannot play 4 board cards! Must use 2 hole + 3 board => Trips Aces (cat 3) or Full House if hero holds a pair!
+        let board_quads = parse_cards("As Ah Ad Ac 2s");
+        let plo5_unpaired = parse_cards("Ks Qd Jc Ts 9h");
+        let plo5_paired = parse_cards("Ks Kd Jc Ts 9h");
+        assert_eq!(score_category(eval_omaha_cards(&plo5_unpaired, &board_quads).unwrap()), 3);
+        assert_eq!(score_category(eval_omaha_cards(&plo5_paired, &board_quads).unwrap()), 6);
+
+        // PLO6: 6 hole cards, C(6,2)*C(5,3) = 150 combos; verify nut flush vs straight
+        let plo6_a = parse_r4s("As 9s 8d 7d 6c 2c");
+        let plo6_b = parse_r4s("Ks Qs Jc Td 5h 4h");
+        let b_flush = parse_r4s("Ts 5s 2s 9c 8h");
+        let sd = plo_board_showdown(&[&plo6_a, &plo6_b], &b_flush).unwrap();
+        assert_eq!(score_category(sd.scores[0]), 5); // Ace-high flush
+        assert_eq!(score_category(sd.scores[1]), 5); // King-high flush
+        assert_eq!(sd.winners, vec![0]);
+        assert_eq!(sd.shares, vec![1.0, 0.0]);
+    }
+
+    #[test]
+    fn clubgg_plo6_two_boards_allin_ev() {
+        // ClubGG 2x BOARD PLO6 flop all-in:
+        // Seat 1 wins Board 0, Seat 2 wins Board 1 => realized split $100 / $100 (no rake)
+        let raw = RawParsedHand {
+            room: Room::ClubGG,
+            room_hand_id: "1896059340".into(),
+            tournament_id: None,
+            table_name: "2x BOARD: 80-200".into(),
+            game_type: GameType::Plo6,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 5,
+            button_seat: 3,
+            timestamp_utc: 1_793_397_372,
+            sb_units: units_from_f64(1.0),
+            bb_units: units_from_f64(2.0),
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(200.0)),
+            is_rit: false,
+            is_two_boards: true,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "Rockfish555".into(),
+                    starting_stack: units_from_f64(100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ac Th 9h 3s 2h"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "Vernite_dol".into(),
+                    starting_stack: units_from_f64(100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kd Qd 8s 7h 6c 5c"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(1.0)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Check, 0),
+                // Flop all-in
+                RawEvent {
+                    actor_seat: 4,
+                    street: Street::Flop,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(98.0),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, units_from_f64(98.0)),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, units_from_f64(100.0)),
+                RawEvent::simple(4, Street::Showdown, ActionKind::Collect, units_from_f64(100.0)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                // Board 0: Seat 3 has top full house AAA TT!
+                bs.set_board(0, &parse_cards("Ts Td Ah 4d 3c"));
+                // Board 1: Seat 4 flops top set QQQ!
+                bs.set_board(1, &parse_cards("Qs Qh 5s 2d 8c"));
+                bs
+            },
+            raw_text: "clubgg_2x".into(),
+        };
+
+        let mut hand = canonicalize_and_verify(raw, 1896059340, 1).unwrap();
+        let res = compute_allin_ev(&mut hand);
+        assert!(res.applied);
+        assert_eq!(res.method, EvMethod::Exact);
+        assert_eq!(res.allin_board_len, 3);
+        // Verify cross-check with plo_two_board_equity
+        let h0 = parse_r4s("As Ac Th 9h 3s 2h");
+        let h1 = parse_r4s("Kd Qd 8s 7h 6c 5c");
+        let b0 = parse_r4s("Ts Td Ah");
+        let b1 = parse_r4s("Qs Qh 5s");
+        let eq = plo_two_board_equity(&[&h0, &h1], &b0, &b1, 10_000, 1).unwrap();
+        assert!((eq[0] + eq[1] - 1.0).abs() < 1e-9);
+        assert!(
+            (units_to_f64(res.expected_collected[0]) - eq[0] * 200.0).abs() < 0.01,
+            "2x board EV mismatch"
+        );
+    }
+
+    // ========================================================================
+    // 4. HandClass (16 levels + 6 categories) & BoardTexture Bitflags Tests
+    // ========================================================================
+
+    #[test]
+    fn classify_16_hand_classes_and_6_categories() {
+        let flop = parse_cards("Kh 9d 4c");
+
+        let cases: &[(&str, HandClass, PostflopCategory)] = &[
+            ("3s 2s", HandClass::Air, PostflopCategory::Air),
+            ("As 2s", HandClass::AirOneOver, PostflopCategory::Air),
+            ("Ah As", HandClass::Overpair, PostflopCategory::Strong),
+            ("3s 3d", HandClass::Underpair, PostflopCategory::Weak),
+            ("7s 7d", HandClass::ThirdPair, PostflopCategory::Weak),
+            ("4s 2d", HandClass::ThirdPair, PostflopCategory::Weak),
+            ("Js Jd", HandClass::SecondPair, PostflopCategory::Medium),
+            ("9s 8d", HandClass::SecondPair, PostflopCategory::Medium),
+            ("Ks 8d", HandClass::TopPairWeakKicker, PostflopCategory::Medium),
+            ("Ks Qd", HandClass::TopPairStrongKicker, PostflopCategory::Strong),
+            ("Ks 9s", HandClass::TwoPair, PostflopCategory::Monster),
+            ("9s 9c", HandClass::Set, PostflopCategory::Monster),
+        ];
+        for &(hole_str, exp_cls, exp_cat) in cases {
+            let h = parse_cards(hole_str);
+            let f = classify_nlh_hand([h[0], h[1]], &flop).unwrap();
+            assert_eq!(f.hand_class, exp_cls, "hole={hole_str}");
+            assert_eq!(f.category, exp_cat, "hole={hole_str}");
+            assert_eq!(unpack_hand_class(f.packed), Some(exp_cls));
+            assert_eq!(unpack_postflop_category(f.packed), Some(exp_cat));
+        }
+
+        // Draw category: Ah Qh on Kh 8h 2c -> Air + Nut Flush Draw -> PostflopCategory::Draw
+        let fd_board = parse_cards("Kh 8h 2c");
+        let nfd = parse_cards("Ah Qh");
+        let f_nfd = classify_nlh_hand([nfd[0], nfd[1]], &fd_board).unwrap();
+        assert_eq!(f_nfd.hand_class, HandClass::AirOneOver);
+        assert!(f_nfd.fd && f_nfd.nut_fd);
+        assert_eq!(f_nfd.category, PostflopCategory::Draw);
+        assert_eq!(unpack_draws(f_nfd.packed), (true, false, false));
+
+        // OESD: Jd Td on 9s 8c 2h -> AirTwoOver + 2 straight ranks (Q, 7) -> Draw
+        let oesd_board = parse_cards("9s 8c 2h");
+        let oesd = parse_cards("Jd Td");
+        let f_oesd = classify_nlh_hand([oesd[0], oesd[1]], &oesd_board).unwrap();
+        assert_eq!(f_oesd.hand_class, HandClass::AirTwoOver);
+        assert_eq!(f_oesd.straight_ranks, 2);
+        assert_eq!(f_oesd.category, PostflopCategory::Draw);
+        assert_eq!(unpack_draws(f_oesd.packed), (false, true, false));
+
+        // Trips on paired board: As 9s on Kh Kd 4c -> Air? No, Ks 9s on Kh Kd 4c -> Trips!
+        let paired_board = parse_cards("Kh Kd 4c");
+        let trips_hand = parse_cards("Ks 9s");
+        let f_trips = classify_nlh_hand([trips_hand[0], trips_hand[1]], &paired_board).unwrap();
+        assert_eq!(f_trips.hand_class, HandClass::Trips);
+        assert_eq!(f_trips.category, PostflopCategory::Monster);
+
+        // Unclassified byte 0 -> None (honest NO_DATA, never confused with Air!)
+        assert_eq!(unpack_hand_class(0), None);
+        assert_eq!(unpack_postflop_category(0), None);
+    }
+
+    #[test]
+    fn board_texture_flop_classes_and_enrich_hand() {
+        // Monotone flop -> sss
+        let mono = parse_cards("As 9s 4s");
+        let fc_mono = classify_flop(&[mono[0], mono[1], mono[2]]);
+        assert_eq!(fc_mono.flop_class, FlopClass::Monotone);
+        assert!(fc_mono.mono && !fc_mono.paired);
+
+        // High paired flop -> BBd P / P high
+        let pair_hi = parse_cards("Ks Kd 5c");
+        let fc_ph = classify_flop(&[pair_hi[0], pair_hi[1], pair_hi[2]]);
+        assert_eq!(fc_ph.flop_class, FlopClass::BbdPaired);
+        assert_eq!(fc_ph.rank_pattern, RankPattern::PHigh);
+
+        // Rainbow broadway -> BBB
+        let bbb = parse_cards("Kd Qc Js");
+        let fc_bbb = classify_flop(&[bbb[0], bbb[1], bbb[2]]);
+        assert_eq!(fc_bbb.flop_class, FlopClass::BBB);
+        assert_eq!(fc_bbb.connectivity, 3);
+
+        // Full 5-card board texture bits: [9h 7h 2c] [Ah] [Ad]
+        // Flop: two-tone, low (<=9), connected? 9-7-2 span 7 -> scattered
+        // Turn: Ah -> overcard, completes 3-flush!
+        // River: Ad -> pairs board!
+        let full_b = parse_cards("9h 7h 2c Ah Ad");
+        let bits = compute_board_texture_bits(&full_b);
+        assert_ne!(bits & board_bits::HAS_FLOP, 0);
+        assert_ne!(bits & board_bits::FLOP_TWO_TONE, 0);
+        assert_ne!(bits & board_bits::FLOP_LOW, 0);
+        assert_ne!(bits & board_bits::HAS_TURN, 0);
+        assert_ne!(bits & board_bits::TURN_OVERCARD, 0);
+        assert_ne!(bits & board_bits::TURN_FLUSH_COMPLETE, 0);
+        assert_ne!(bits & board_bits::HAS_RIVER, 0);
+        assert_ne!(bits & board_bits::RIVER_PAIRS_BOARD, 0);
+
+        // End-to-end enrich_hand
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "enrich_1".into(),
+            tournament_id: None,
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: units_from_f64(0.50),
+            bb_units: units_from_f64(1.0),
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(2.0)),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Hero".into(),
+                    starting_stack: units_from_f64(100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Kh Qh"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Villain".into(),
+                    starting_stack: units_from_f64(100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("9s 9c"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(0.50)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(1.0)),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, units_from_f64(0.50)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(2.0)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &full_b);
+                bs
+            },
+            raw_text: "enrich".into(),
+        };
+        let mut ch = canonicalize_and_verify(raw, 42, 1).unwrap();
+        enrich_hand(&mut ch);
+        assert_eq!(ch.hand_rec.board_texture_bits, bits);
+        // Hero Kh Qh on [9h 7h 2c] (AirTwoOver + FD -> Draw), Turn [Ah] (Flush -> Monster), River [Ad] (Flush -> Monster)
+        assert_eq!(unpack_hand_class(ch.players[0].rec.flop_hand_class), Some(HandClass::AirTwoOver));
+        assert_eq!(unpack_postflop_category(ch.players[0].rec.flop_hand_class), Some(PostflopCategory::Draw));
+        assert_eq!(unpack_hand_class(ch.players[0].rec.turn_hand_class), Some(HandClass::Flush));
+        assert_eq!(unpack_hand_class(ch.players[0].rec.river_hand_class), Some(HandClass::Flush));
+        // Villain 9s 9c: Flop Set, Turn Set, River FullHousePlus (999AA)
+        assert_eq!(unpack_hand_class(ch.players[1].rec.flop_hand_class), Some(HandClass::Set));
+        assert_eq!(unpack_hand_class(ch.players[1].rec.turn_hand_class), Some(HandClass::Set));
+        assert_eq!(unpack_hand_class(ch.players[1].rec.river_hand_class), Some(HandClass::FullHousePlus));
+    }
+
+    #[test]
+    fn coinpoker_182570700143_turn_rit2_and_splash_drop_and_plo_classify() {
+        // 1) Real CoinPoker #182570700143: Turn RIT 2x
+        // Board [Ad 8h Qc Ks] + rivers 8c / 4d, Hero [Js Th] vs Villain [As Ah]
+        // Total pot 400.92 | Rake 6.00 | Splash Fee 0.20 => distributable 394.72 (197.36 per run)
+        // ev.log: col = 197.36, ev = 305.01, diff = +107.65
+        let raw = RawParsedHand {
+            room: Room::CoinPoker,
+            room_hand_id: "182570700143".into(),
+            tournament_id: None,
+            table_name: "202116".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usdt,
+            table_max: 6,
+            button_seat: 5,
+            timestamp_utc: 1_795_346_653,
+            sb_units: units_from_f64(1.0),
+            bb_units: units_from_f64(2.0),
+            ante_units: units_from_f64(0.50),
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: units_from_f64(6.0),
+            splash_fee_units: units_from_f64(0.20),
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(400.92)),
+            is_rit: true,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Hero".into(),
+                    starting_stack: units_from_f64(328.82),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Js Th"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "p2".into(),
+                    starting_stack: units_from_f64(194.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "p3".into(),
+                    starting_stack: units_from_f64(200.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "p4".into(),
+                    starting_stack: units_from_f64(409.26),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 5,
+                    player_name: "feb6e3cf".into(),
+                    starting_stack: units_from_f64(198.96),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ah"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 6,
+                    player_name: "p6".into(),
+                    starting_stack: units_from_f64(277.89),
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostAnte, units_from_f64(0.50)),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(6.0),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, units_from_f64(4.0)),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(5, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(5, Street::Turn, ActionKind::Bet, units_from_f64(6.0)),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Turn,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(28.48),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Turn,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(60.96),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Turn,
+                    action: ActionKind::Raise,
+                    amount: units_from_f64(267.84),
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Turn,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(131.50),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Turn, ActionKind::UncalledReturn, units_from_f64(75.38)),
+                RawEvent::simple(5, Street::Showdown, ActionKind::Collect, units_from_f64(197.36)),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(197.36)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("Ad 8h Qc Ks 8c"));
+                bs.set_board(1, &parse_cards("Ad 8h Qc Ks 4d"));
+                bs
+            },
+            raw_text: "coinpoker_182570700143".into(),
+        };
+        let mut h = canonicalize_and_verify(raw, 182570700143, 1).unwrap();
+        let res = compute_allin_ev(&mut h);
+        assert!(res.applied);
+        assert_eq!(res.method, EvMethod::Exact);
+        assert_eq!(res.allin_board_len, 4);
+        let hero_ev_col = units_to_f64(res.expected_collected[0]);
+        let hero_diff = units_to_f64(h.players[0].rec.ev_net_units - h.players[0].rec.net_units);
+        assert!((hero_ev_col - 305.01).abs() < 0.01, "expected 305.01, got {hero_ev_col}");
+        assert!((hero_diff - 107.65).abs() < 0.01, "expected diff 107.65, got {hero_diff}");
+
+        // 2) SPLASH dropped unraked bonus added to main pot
+        let raw_splash = RawParsedHand {
+            room: Room::CoinPoker,
+            room_hand_id: "splash_allin".into(),
+            tournament_id: None,
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usdt,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: units_from_f64(1.0),
+            bb_units: units_from_f64(2.0),
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: units_from_f64(5.0),
+            splash_fee_units: units_from_f64(0.20),
+            splash_dropped_units: units_from_f64(20.0),
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(220.0)),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "A".into(),
+                    starting_stack: units_from_f64(100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah As"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "B".into(),
+                    starting_stack: units_from_f64(100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ac Ad"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(99.0),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(98.0)),
+                // Distributable = (200 - 5.20) + 20.00 = 214.80 (split 107.40 each on AA vs AA)
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(107.40)),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(107.40)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("2c 7d 9h Jc 4s"));
+                bs
+            },
+            raw_text: "splash".into(),
+        };
+        let mut hs = canonicalize_and_verify(raw_splash, 555, 1).unwrap();
+        let rs = compute_allin_ev(&mut hs);
+        assert!(rs.applied);
+        // Exact 50/50 AA vs AA on 214.80 => 107.40 each
+        assert!((units_to_f64(rs.expected_collected[0]) - 107.40).abs() < 0.01);
+        assert!((units_to_f64(rs.expected_collected[1]) - 107.40).abs() < 0.01);
+
+        // 3) PLO5 classification: nut flush draw requires 2 hole cards of suit
+        let plo_board = parse_cards("Kh 8h 2c");
+        let plo5_nfd = parse_cards("Ah Qh 7d 6s 3c"); // 2 hearts -> Nut FD + AirOneOver -> Draw
+        let f_plo_fd = classify_omaha_hand(&plo5_nfd, &plo_board).unwrap();
+        assert!(f_plo_fd.fd && f_plo_fd.nut_fd);
+        assert_eq!(f_plo_fd.category, PostflopCategory::Draw);
+
+        let plo5_one_heart = parse_cards("Ah Qd 7d 6s 3c"); // only 1 heart -> NOT a flush draw in Omaha!
+        let f_plo_no_fd = classify_omaha_hand(&plo5_one_heart, &plo_board).unwrap();
+        assert!(!f_plo_no_fd.fd);
+        assert_eq!(f_plo_no_fd.category, PostflopCategory::Air);
+    }
+
+    #[test]
+    fn bb_ante_mtt_allin_does_not_create_uncontested_sidepot() {
+        // SB puts 1000 (`PostSb + AllIn 950`), BB posts 100 `PostAnte` + 100 `PostBb` + Calls 900.
+        // Total put in: SB = 1000, BB = 1100, dead ante = 100.
+        // Both are all-in for the same live bet (1000) -> SINGLE layer gross 2100, eligible [0, 1].
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "mtt_bb_ante_1".into(),
+            tournament_id: Some("999".into()),
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Mtt,
+            currency: Currency::Chips,
+            table_max: 2,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: units_from_f64(50.0),
+            bb_units: units_from_f64(100.0),
+            ante_units: units_from_f64(100.0),
+            straddle_units: 0,
+            buyin_cents: 1000,
+            bounty_pool_cents: 0,
+            tournament_level: 1,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(units_from_f64(2100.0)),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "HeroSB".into(),
+                    starting_stack: units_from_f64(1000.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ah"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "VillainBB".into(),
+                    starting_stack: units_from_f64(1100.0),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ac Ad"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, units_from_f64(100.0)),
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, units_from_f64(50.0)),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, units_from_f64(100.0)),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: units_from_f64(950.0),
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(900.0)),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(1050.0)),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(1050.0)),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards("2c 7d 9h Js 4c"));
+                bs
+            },
+            raw_text: "mtt_bb_ante".into(),
+        };
+        let mut hs = canonicalize_and_verify(raw, 42, 1).unwrap();
+        let res = compute_allin_ev(&mut hs);
+        assert!(res.applied);
+        assert_eq!(res.layers.len(), 1, "BB-ante must merge into main pot");
+        assert_eq!(res.layers[0].gross_units, units_from_f64(2100.0));
+        assert_eq!(res.layers[0].eligible_seats, vec![0, 1]);
+        assert!((units_to_f64(res.expected_collected[0]) - 1050.0).abs() < 0.01);
+        assert!((units_to_f64(res.expected_collected[1]) - 1050.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn per_layer_street_closure_multiway_sidepots_and_non_allin_checkdown() {
+        let make_base_raw = |id: &str, stacks: [f64; 3], events: Vec<RawEvent>, board: &str| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: id.into(),
+            tournament_id: None,
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 3,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: units_from_f64(1.0),
+            bb_units: units_from_f64(2.0),
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "P0".into(),
+                    starting_stack: units_from_f64(stacks[0]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ah"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "P1".into(),
+                    starting_stack: units_from_f64(stacks[1]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ks Kh"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "P2".into(),
+                    starting_stack: units_from_f64(stacks[2]),
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("2c 3d"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+            ],
+            events,
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(0, &parse_cards(board));
+                bs
+            },
+            raw_text: id.into(),
+        };
+
+        // Scenario (b): 3-way P0 short PF all-in $20; P1 & P2 check Flop/Turn then bet/call $30 on River.
+        // Board gives P2 (2c3d) trips on flop/river (Kc ignored -> 2s 2d 9h 7c 4s => P2 wins pot on river).
+        // L0 ($60) closed at k=0 (PF EV); L1 ($60) closed at k=5 (realized to P2 = $60).
+        let ev_b = vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(20.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(19.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(2, Street::River, ActionKind::Bet, units_from_f64(30.0)),
+            RawEvent::simple(3, Street::River, ActionKind::Call, units_from_f64(30.0)),
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, units_from_f64(120.0)),
+        ];
+        let mut hb = canonicalize_and_verify(
+            make_base_raw("sc_b", [20.0, 200.0, 200.0], ev_b, "2s 2d 9h 7c 4s"),
+            101,
+            1,
+        )
+        .unwrap();
+        let rb = compute_allin_ev(&mut hb);
+        assert!(rb.applied, "L0 PF all-in must still receive EV despite River bet");
+        assert_eq!(rb.allin_board_len, 0);
+        assert_eq!(rb.layers.len(), 2);
+        // P2 (2c3d) gets L1 ($60 realized) + L0 PF share (~$8+) => strictly > $60, while P0 gets ~70% of $60
+        assert!(units_to_f64(rb.expected_collected[0]) > 35.0);
+        assert!(units_to_f64(rb.expected_collected[2]) > 60.0);
+        let sum_b: i64 = rb.expected_collected.iter().sum();
+        assert!((sum_b - units_from_f64(120.0)).abs() <= 2);
+
+        // Scenario (c): 3-way P0 short PF all-in $20; P1 & P2 check Flop, then P1 shoves $80 all-in on Turn and P2 calls.
+        // L0 ($60) closes at k=0 (PF), L1 ($160) closes at k=4 (Turn EV), method stays Exact? No, L0 is 3-way PF -> DeterministicMc, L1 is Turn Exact!
+        let ev_c = vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(20.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(19.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent {
+                actor_seat: 2,
+                street: Street::Turn,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(80.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(3, Street::Turn, ActionKind::Call, units_from_f64(80.0)),
+            // River brings 6d giving P2 a 6-high straight to scoop $220 realized, while KK was ~85.7% vs 23o on Turn!
+            RawEvent::simple(3, Street::Showdown, ActionKind::Collect, units_from_f64(220.0)),
+        ];
+        let mut hc = canonicalize_and_verify(
+            make_base_raw("sc_c", [20.0, 100.0, 200.0], ev_c, "9s 7d 5c 4s 6d"),
+            102,
+            1,
+        )
+        .unwrap();
+        let rc = compute_allin_ev(&mut hc);
+        assert!(rc.applied);
+        assert_eq!(rc.allin_board_len, 0);
+        // On Turn [9s 7d 5c 4s], KsKh beats 2c3d on 36/42 rivers of $160 L1 (~$137.14) + ~18% of $60 L0 (~$10.8) => ~$147.9!
+        // Realized at river is $0; PF 3-way KK equity would give lower L1 (~82% -> ~$131 + $11 = ~$142). Verify exact Turn+PF blend in (144..152).
+        let p1_ev_c = units_to_f64(rc.expected_collected[1]);
+        assert!(
+            p1_ev_c > 144.0 && p1_ev_c < 152.0,
+            "expected Turn L1 + PF L0 EV in (144..152), got {p1_ev_c}"
+        );
+        let sum_c: i64 = rc.expected_collected.iter().sum();
+        assert!((sum_c - units_from_f64(220.0)).abs() <= 2);
+
+        // Scenario (d): P0 short PF all-in $20, P1 & P2 call $20 PF, then P1 bets $10 Flop and P2 folds on Flop -> L0 closes at k=3 (Flop), NOT k=0!
+        let ev_d = vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::AllIn,
+                amount: units_from_f64(20.0),
+                is_raise_to: false,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(19.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, units_from_f64(18.0)),
+            RawEvent::simple(2, Street::Flop, ActionKind::Bet, units_from_f64(10.0)),
+            RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(2, Street::Flop, ActionKind::UncalledReturn, units_from_f64(10.0)),
+            RawEvent::simple(2, Street::Showdown, ActionKind::Collect, units_from_f64(60.0)),
+        ];
+        let mut hd = canonicalize_and_verify(
+            make_base_raw("sc_d", [20.0, 200.0, 200.0], ev_d, "Kd Kc 7s 2d 3c"),
+            103,
+            1,
+        )
+        .unwrap();
+        let rd = compute_allin_ev(&mut hd);
+        assert!(rd.applied);
+        assert_eq!(rd.allin_board_len, 3, "flop fold must push L0 closure to Flop (k=3)");
+        assert_eq!(rd.method, EvMethod::Exact);
+        // On Flop [Kd Kc 7s], KK holds quads/trips vs AA -> KK has > 90% of $60
+        assert!(units_to_f64(rd.expected_collected[1]) > 54.0);
+
+        // Scenario (e): 3-way deep check-down with NO all-in -> NotAllin (must NOT apply EV!)
+        let ev_e = vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, units_from_f64(1.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, units_from_f64(2.0)),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, units_from_f64(2.0)),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Call, units_from_f64(1.0)),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+            RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, units_from_f64(6.0)),
+        ];
+        let mut he = canonicalize_and_verify(
+            make_base_raw("sc_e", [200.0, 200.0, 200.0], ev_e, "Kd Qc 7s 2d 3c"),
+            104,
+            1,
+        )
+        .unwrap();
+        let re = compute_allin_ev(&mut he);
+        assert!(!re.applied);
+        assert_eq!(re.method, EvMethod::NotAllin);
+    }
+}

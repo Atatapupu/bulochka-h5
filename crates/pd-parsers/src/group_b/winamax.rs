@@ -1,0 +1,872 @@
+use crate::group_b::common::{
+    detect_currency, detect_game_type, extract_summary_won_amount, extract_table_name,
+    match_player_prefix, parse_blinds_paren, parse_button_seat, parse_buyin_cents,
+    parse_cards_in_brackets, parse_last_bracket_cards, parse_level, parse_table_max,
+    parse_timestamp_utc,
+};
+use crate::RoomParser;
+use pd_model::{
+    parse_units, ActionKind, BoardSet, Currency, GameFormat, HoleCards, QuarantineReason, RawEvent,
+    RawParsedHand, RawSeat, Room, Street, Units,
+};
+use std::collections::HashMap;
+
+/// Winamax parser supporting Cash, MTT, PKO (bounties in seat lines), Expresso, Go Fast.
+///
+/// Handles all Winamax quirks verified against real hand histories:
+/// - Quoted & unquoted Tournament headers, CashGame headers, negative tournament levels (`level: -1`).
+/// - `€` currency amounts and PKO bounties in seat lines (`(18350, 10€ bounty)` or `(18350, 18350 bounty)`).
+/// - Actions without colon, `][` without space on Turn/River (`[3c As 4s][Jd]`).
+/// - Missing `Uncalled bet`: computed from contributor difference and deducted from Winamax's
+///   gross `collected` payout so chip balance = 0 and net matches to the cent.
+/// - HU push over all-in written as raise (`winamax-raise-over-allin`): normalized cleanly to `Call`.
+/// - Dead SB hands.
+pub struct WinamaxParser;
+
+impl RoomParser for WinamaxParser {
+    fn room(&self) -> Room {
+        Room::Winamax
+    }
+
+    fn can_parse(&self, raw_hand: &str) -> bool {
+        let first = match raw_hand
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .find(|l| !l.trim().is_empty())
+        {
+            Some(l) => l.trim(),
+            None => return false,
+        };
+        first.starts_with("Winamax Poker")
+    }
+
+    fn parse_hand(&self, raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
+        let trimmed = raw_hand.trim_start_matches('\u{feff}');
+        let lines: Vec<&str> = trimmed.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let header_idx = lines
+            .iter()
+            .position(|l| !l.trim().is_empty())
+            .ok_or_else(|| QuarantineReason::ParseError("empty Winamax hand".into()))?;
+        let header = lines[header_idx].trim();
+
+        // Extract HandId: `#2199172320981942274-12-1641064861`
+        let hand_id = extract_winamax_hand_id(header).ok_or_else(|| {
+            QuarantineReason::ParseError(format!("missing Winamax HandId: {header}"))
+        })?;
+
+        let header_lo = header.to_ascii_lowercase();
+        let is_cash = header_lo.contains("cashgame")
+            || header_lo.contains("cash game")
+            || header_lo.contains("go fast");
+        let is_tournament = !is_cash;
+
+        let has_ko_word = header_lo
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "ko" | "pko"));
+        let format = if header_lo.contains("go fast") {
+            GameFormat::SnapZoom
+        } else if is_cash {
+            GameFormat::Cash
+        } else if header_lo.contains("expresso") {
+            GameFormat::BlastSpin
+        } else if header_lo.contains("sit&go") || header_lo.contains("sit & go") {
+            GameFormat::Sng
+        } else if header_lo.contains("mystery") {
+            GameFormat::MysteryBounty
+        } else if has_ko_word
+            || header_lo.contains("bounty")
+            || header_lo.contains("knockout")
+            || header_lo.contains("knock-out")
+            || header_lo.contains("kill the")
+            || header_lo.contains("space ko")
+        {
+            GameFormat::Pko
+        } else {
+            GameFormat::Mtt
+        };
+
+        let game_type = detect_game_type(header);
+        let currency = if is_tournament {
+            Currency::Chips
+        } else {
+            let c = detect_currency(header, false);
+            if c == Currency::Usd && !header.contains('$') {
+                Currency::Eur
+            } else {
+                c
+            }
+        };
+
+        // Blinds `(ante/sb/bb)` or `(sb/bb)`
+        let (sb_units, bb_units, mut ante_units) =
+            parse_blinds_paren(header).ok_or(QuarantineReason::InvalidBigBlind)?;
+
+        // Level (may be negative, e.g. `level: -1`!)
+        let tournament_level = if let Some(lpos) = header_lo.find("level:") {
+            let after = header[lpos + 6..].trim_start();
+            let tok = after.split_whitespace().next().unwrap_or("");
+            parse_level(tok)
+        } else {
+            0
+        };
+
+        // BuyIn (`buyIn: 18€ + 2€` or `buyIn: 9€ + 9€ + 2€`)
+        let (buyin_cents, bounty_pool_cents) = if let Some(bpos) = header_lo.find("buyin:") {
+            let after = &header[bpos + 6..];
+            let end = after
+                .to_ascii_lowercase()
+                .find("level:")
+                .or_else(|| after.find(" - "))
+                .unwrap_or(after.len());
+            parse_buyin_cents(&after[..end])
+        } else {
+            (0, 0)
+        };
+
+        let timestamp_utc = parse_timestamp_utc(header);
+
+        // Table line: `Table: 'AFTER WORK(512034707)#0001' 6-max (real money) Seat #5 is the button`
+        let mut table_name = String::new();
+        let mut table_max: u8 = 0;
+        let mut button_seat: u8 = 0;
+        let mut seats: Vec<RawSeat> = Vec::new();
+        let mut seat_map: HashMap<String, usize> = HashMap::new();
+        let mut names_desc: Vec<(String, u8)> = Vec::new();
+        let mut has_bounty_in_seats = false;
+        let mut body_start = header_idx + 1;
+        let mut saw_table = false;
+
+        for (idx, &raw_line) in lines.iter().enumerate().skip(header_idx + 1) {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if !saw_table && (line.starts_with("Table:") || line.starts_with("Table ")) {
+                saw_table = true;
+                if let Some(tn) = extract_table_name(line) {
+                    table_name = tn.to_string();
+                }
+                table_max = parse_table_max(line).unwrap_or(0);
+                button_seat = parse_button_seat(line).unwrap_or(0);
+                body_start = idx + 1;
+                continue;
+            }
+            if line.starts_with("Seat ") {
+                if let Some((seat, saw_bounty)) = parse_winamax_seat_line(line) {
+                    if saw_bounty {
+                        has_bounty_in_seats = true;
+                    }
+                    let sidx = seats.len();
+                    let sno = seat.seat_no;
+                    let sname = seat.player_name.clone();
+                    seat_map.insert(sname.clone(), sidx);
+                    names_desc.push((sname, sno));
+                    seats.push(seat);
+                }
+                body_start = idx + 1;
+                continue;
+            }
+            body_start = idx;
+            break;
+        }
+
+        if seats.len() < 2 {
+            return Err(QuarantineReason::TooFewSeats);
+        }
+        if table_max == 0 {
+            table_max = seats.len() as u8;
+        }
+
+        // Tournament ID from `(512034707)#0001` in table name, fallback to first segment of HandId
+        let tournament_id = if is_tournament {
+            extract_winamax_tour_id(&table_name)
+                .or_else(|| hand_id.split('-').next().map(|s| s.to_string()))
+        } else {
+            None
+        };
+
+        names_desc.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let n = seats.len();
+        let mut seat_to_idx = [0xFFu8; 32];
+        for (i, s) in seats.iter().enumerate() {
+            if (s.seat_no as usize) < seat_to_idx.len() {
+                seat_to_idx[s.seat_no as usize] = i as u8;
+            }
+        }
+
+        let mut events: Vec<RawEvent> = Vec::new();
+        let mut boards = BoardSet::EMPTY;
+        let mut current_street = Street::Preflop;
+        let mut in_summary = false;
+        let mut rake_units: Units = 0;
+        let mut total_pot_reported: Option<Units> = None;
+
+        // Live tracking to compute per-street Uncalled bet (excluding PostDead & PostAnte)
+        // AND normalize HU raise-over-allin
+        let mut stacks: Vec<Units> = seats.iter().map(|s| s.starting_stack.max(0)).collect();
+        let mut put: Vec<Units> = vec![0; n];
+        let mut street_put: Vec<Units> = vec![0; n];
+        let mut folded: Vec<bool> = vec![false; n];
+        let mut allin: Vec<bool> = vec![false; n];
+        let mut normalized_excess: Vec<Units> = vec![0; n];
+        let mut uncalled_by_seat: Vec<Units> = vec![0; n];
+        let mut total_returned: Units = 0;
+        let mut max_bet: Units = 0;
+
+        let flush_uncalled = |street: Street,
+                              seats: &[RawSeat],
+                              folded: &[bool],
+                              street_put: &mut [Units],
+                              stacks: &mut [Units],
+                              allin: &mut [bool],
+                              uncalled_by_seat: &mut [Units],
+                              total_returned: &mut Units,
+                              events: &mut Vec<RawEvent>| {
+            if !street.is_betting_street() || street_put.is_empty() {
+                return;
+            }
+            let mut max1: Units = 0;
+            let mut max2: Units = 0;
+            let mut leader: Option<usize> = None;
+            for (i, &b) in street_put.iter().enumerate() {
+                if b > max1 {
+                    max2 = max1;
+                    max1 = b;
+                    leader = Some(i);
+                } else if b > max2 {
+                    max2 = b;
+                }
+            }
+            let excess = max1 - max2;
+            if excess > 0 {
+                if let Some(i) = leader {
+                    if !folded[i] {
+                        stacks[i] += excess;
+                        if stacks[i] > 0 {
+                            allin[i] = false;
+                        }
+                        street_put[i] -= excess;
+                        uncalled_by_seat[i] += excess;
+                        *total_returned += excess;
+                        events.push(RawEvent::simple(
+                            seats[i].seat_no,
+                            street,
+                            ActionKind::UncalledReturn,
+                            excess,
+                        ));
+                    }
+                }
+            }
+        };
+
+        let mut collected_list: Vec<(usize, u8, Units)> = Vec::new(); // (seat_idx, board_idx, amt)
+        let mut summary_collects: Vec<(usize, Units)> = Vec::new();
+        let mut seat_had_activity = vec![false; n];
+
+        for &raw_line in &lines[body_start..] {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with("*** ") {
+                if line.starts_with("*** ANTE/BLINDS ***") || line.starts_with("*** PRE-FLOP ***") {
+                    current_street = Street::Preflop;
+                } else if line.starts_with("*** SUMMARY ***") {
+                    flush_uncalled(
+                        current_street,
+                        &seats,
+                        &folded,
+                        &mut street_put,
+                        &mut stacks,
+                        &mut allin,
+                        &mut uncalled_by_seat,
+                        &mut total_returned,
+                        &mut events,
+                    );
+                    in_summary = true;
+                } else if line.starts_with("*** SHOW DOWN ***") || line.starts_with("*** SHOWDOWN ***") {
+                    flush_uncalled(
+                        current_street,
+                        &seats,
+                        &folded,
+                        &mut street_put,
+                        &mut stacks,
+                        &mut allin,
+                        &mut uncalled_by_seat,
+                        &mut total_returned,
+                        &mut events,
+                    );
+                    current_street = Street::Showdown;
+                } else if line.starts_with("*** FLOP ***") {
+                    flush_uncalled(
+                        current_street,
+                        &seats,
+                        &folded,
+                        &mut street_put,
+                        &mut stacks,
+                        &mut allin,
+                        &mut uncalled_by_seat,
+                        &mut total_returned,
+                        &mut events,
+                    );
+                    current_street = Street::Flop;
+                    street_put.fill(0);
+                    max_bet = 0;
+                    let cards = parse_cards_in_brackets(line);
+                    if !cards.is_empty() {
+                        boards.set_board(0, &cards);
+                    }
+                } else if line.starts_with("*** TURN ***") {
+                    flush_uncalled(
+                        current_street,
+                        &seats,
+                        &folded,
+                        &mut street_put,
+                        &mut stacks,
+                        &mut allin,
+                        &mut uncalled_by_seat,
+                        &mut total_returned,
+                        &mut events,
+                    );
+                    current_street = Street::Turn;
+                    street_put.fill(0);
+                    max_bet = 0;
+                    let cards = parse_cards_in_brackets(line);
+                    if cards.len() >= 4 {
+                        boards.set_board(0, &cards);
+                    } else {
+                        for c in parse_last_bracket_cards(line) {
+                            boards.push_card(0, c);
+                        }
+                    }
+                } else if line.starts_with("*** RIVER ***") {
+                    flush_uncalled(
+                        current_street,
+                        &seats,
+                        &folded,
+                        &mut street_put,
+                        &mut stacks,
+                        &mut allin,
+                        &mut uncalled_by_seat,
+                        &mut total_returned,
+                        &mut events,
+                    );
+                    current_street = Street::River;
+                    street_put.fill(0);
+                    max_bet = 0;
+                    let cards = parse_cards_in_brackets(line);
+                    if cards.len() >= 5 {
+                        boards.set_board(0, &cards);
+                    } else {
+                        for c in parse_last_bracket_cards(line) {
+                            boards.push_card(0, c);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if in_summary {
+                if line.starts_with("Total pot ") {
+                    for part in line.split('|') {
+                        let p = part.trim();
+                        if let Some(rest) = p.strip_prefix("Total pot ") {
+                            if let Some(tok) = rest.split_whitespace().next() {
+                                if let Some(u) = parse_units(tok) {
+                                    total_pot_reported = Some(u);
+                                }
+                            }
+                        } else if let Some(rest) = p.strip_prefix("Rake ") {
+                            if let Some(tok) = rest.split_whitespace().next() {
+                                if let Some(u) = parse_units(tok) {
+                                    rake_units = u;
+                                }
+                            }
+                        }
+                    }
+                } else if line.starts_with("Board:") || line.starts_with("Board [") {
+                    if boards.lens[0] == 0 {
+                        let cards = parse_cards_in_brackets(line);
+                        if !cards.is_empty() {
+                            boards.set_board(0, &cards);
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("Seat ") {
+                    if let Some(colon) = rest.find(':') {
+                        if let Ok(sno) = rest[..colon].trim().parse::<u8>() {
+                            let tail = &rest[colon + 1..];
+                            if (sno as usize) < seat_to_idx.len() && seat_to_idx[sno as usize] != 0xFF {
+                                let idx = seat_to_idx[sno as usize] as usize;
+                                if tail.contains(" showed [") {
+                                    let cards = parse_cards_in_brackets(tail);
+                                    if !cards.is_empty() && seats[idx].hole_cards.is_empty() {
+                                        seats[idx].hole_cards = HoleCards::from_slice(&cards);
+                                    }
+                                    seats[idx].showed_hand = true;
+                                }
+                                if let Some(amt) = extract_summary_won_amount(tail) {
+                                    summary_collects.push((idx, amt));
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // `Dealt to <nick> [cards]`
+            if let Some(rest) = line.strip_prefix("Dealt to ") {
+                if let Some(open) = rest.rfind('[') {
+                    let nick = rest[..open].trim();
+                    let cards = parse_cards_in_brackets(&rest[open..]);
+                    if !cards.is_empty() {
+                        if let Some(&idx) = seat_map.get(nick) {
+                            seats[idx].hole_cards = HoleCards::from_slice(&cards);
+                            seats[idx].is_hero = true;
+                            seat_had_activity[idx] = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Match player prefix (longest name first)
+            let Some((sno, rest_after)) = match_player_prefix(line, &names_desc) else {
+                continue;
+            };
+            let idx = seat_to_idx[sno as usize] as usize;
+            let rest = rest_after.trim_start().trim_start_matches(':').trim();
+            let is_allin = rest.contains("and is all-in");
+            let clean = rest.trim_end_matches("and is all-in").trim();
+
+            if let Some(after) = clean.strip_prefix("posts ante ") {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    if amt > 0 && ante_units == 0 {
+                        ante_units = amt;
+                    }
+                    let add = amt.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    if stacks[idx] == 0 && add > 0 {
+                        allin[idx] = true;
+                    }
+                    seat_had_activity[idx] = true;
+                    let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostAnte, amt);
+                    ev.is_allin_marked = is_allin;
+                    events.push(ev);
+                }
+            } else if let Some(after) = clean.strip_prefix("posts small blind ") {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    let add = amt.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    if street_put[idx] > max_bet {
+                        max_bet = street_put[idx];
+                    }
+                    if stacks[idx] == 0 && add > 0 {
+                        allin[idx] = true;
+                    }
+                    seat_had_activity[idx] = true;
+                    let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostSb, amt);
+                    ev.is_allin_marked = is_allin;
+                    events.push(ev);
+                }
+            } else if let Some(after) = clean.strip_prefix("posts big blind ") {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    let add = amt.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    if street_put[idx] > max_bet {
+                        max_bet = street_put[idx];
+                    }
+                    if stacks[idx] == 0 && add > 0 {
+                        allin[idx] = true;
+                    }
+                    seat_had_activity[idx] = true;
+                    let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostBb, amt);
+                    ev.is_allin_marked = is_allin;
+                    events.push(ev);
+                }
+            } else if let Some(after) = clean
+                .strip_prefix("posts dead ")
+                .or_else(|| clean.strip_prefix("posts dead blind "))
+            {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    let add = amt.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    if stacks[idx] == 0 && add > 0 {
+                        allin[idx] = true;
+                    }
+                    seat_had_activity[idx] = true;
+                    events.push(RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, amt));
+                }
+            } else if clean == "folds" || clean.starts_with("folds ") {
+                folded[idx] = true;
+                seat_had_activity[idx] = true;
+                events.push(RawEvent::simple(sno, current_street, ActionKind::Fold, 0));
+            } else if clean == "checks" || clean.starts_with("checks ") {
+                seat_had_activity[idx] = true;
+                events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
+            } else if let Some(after) = clean.strip_prefix("calls ") {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    let add = amt.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    if stacks[idx] == 0 || is_allin {
+                        allin[idx] = true;
+                    }
+                    seat_had_activity[idx] = true;
+                    let mut ev = RawEvent::simple(sno, current_street, ActionKind::Call, amt);
+                    ev.is_allin_marked = is_allin;
+                    events.push(ev);
+                }
+            } else if let Some(after) = clean.strip_prefix("bets ") {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    let add = amt.max(0).min(stacks[idx]);
+                    stacks[idx] -= add;
+                    put[idx] += add;
+                    street_put[idx] += add;
+                    if street_put[idx] > max_bet {
+                        max_bet = street_put[idx];
+                    }
+                    if stacks[idx] == 0 || is_allin {
+                        allin[idx] = true;
+                    }
+                    seat_had_activity[idx] = true;
+                    let mut ev = RawEvent::simple(sno, current_street, ActionKind::Bet, amt);
+                    ev.is_allin_marked = is_allin;
+                    events.push(ev);
+                }
+            } else if let Some(after) = clean.strip_prefix("raises ") {
+                if let Some(to_pos) = after.find(" to ") {
+                    if let Some(to_amt) = parse_units(after[to_pos + 4..].split_whitespace().next().unwrap_or("")) {
+                        let desired_add = (to_amt - street_put[idx]).max(0).min(stacks[idx]);
+                        let new_bet = street_put[idx] + desired_add;
+
+                        // Normalize Winamax HU push over all-in written as raise:
+                        // If every other non-folded seat is ALREADY all-in (zero other live players with chips),
+                        // convert this raise into a Call for the exact amount needed to match `max_bet`!
+                        let other_live_with_chips = (0..n)
+                            .any(|j| j != idx && !folded[j] && !allin[j] && stacks[j] > 0);
+                        let any_other_allin = (0..n).any(|j| j != idx && !folded[j] && allin[j]);
+                        if !other_live_with_chips && any_other_allin && max_bet > 0 && new_bet > max_bet {
+                            let call_amt = (max_bet - street_put[idx]).max(0).min(stacks[idx]);
+                            let fake_excess = (desired_add - call_amt).max(0);
+                            normalized_excess[idx] += fake_excess;
+                            stacks[idx] -= call_amt;
+                            put[idx] += call_amt;
+                            street_put[idx] += call_amt;
+                            if stacks[idx] == 0 {
+                                allin[idx] = true;
+                            }
+                            seat_had_activity[idx] = true;
+                            events.push(RawEvent {
+                                actor_seat: sno,
+                                street: current_street,
+                                action: ActionKind::Call,
+                                amount: call_amt,
+                                is_raise_to: false,
+                                is_allin_marked: stacks[idx] == 0,
+                                board_idx: 0,
+                                time_ms: 0,
+                                synthesized: false,
+                            });
+                        } else {
+                            stacks[idx] -= desired_add;
+                            put[idx] += desired_add;
+                            street_put[idx] = new_bet;
+                            if new_bet > max_bet {
+                                max_bet = new_bet;
+                            }
+                            if stacks[idx] == 0 || is_allin {
+                                allin[idx] = true;
+                            }
+                            seat_had_activity[idx] = true;
+                            events.push(RawEvent {
+                                actor_seat: sno,
+                                street: current_street,
+                                action: ActionKind::Raise,
+                                amount: to_amt,
+                                is_raise_to: true,
+                                is_allin_marked: is_allin,
+                                board_idx: 0,
+                                time_ms: 0,
+                                synthesized: false,
+                            });
+                        }
+                    }
+                }
+            } else if clean.starts_with("shows [") {
+                flush_uncalled(
+                    current_street,
+                    &seats,
+                    &folded,
+                    &mut street_put,
+                    &mut stacks,
+                    &mut allin,
+                    &mut uncalled_by_seat,
+                    &mut total_returned,
+                    &mut events,
+                );
+                let cards = parse_cards_in_brackets(clean);
+                if !cards.is_empty() && seats[idx].hole_cards.is_empty() {
+                    seats[idx].hole_cards = HoleCards::from_slice(&cards);
+                }
+                seats[idx].showed_hand = true;
+                seat_had_activity[idx] = true;
+                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Show, 0));
+            } else if clean.starts_with("mucks") {
+                flush_uncalled(
+                    current_street,
+                    &seats,
+                    &folded,
+                    &mut street_put,
+                    &mut stacks,
+                    &mut allin,
+                    &mut uncalled_by_seat,
+                    &mut total_returned,
+                    &mut events,
+                );
+                seats[idx].mucked_hand = true;
+                seat_had_activity[idx] = true;
+                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0));
+            } else if let Some(after) = clean.strip_prefix("collected ") {
+                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    seat_had_activity[idx] = true;
+                    collected_list.push((idx, 0, amt));
+                }
+            }
+        }
+
+        // Flush any remaining uncalled live bet on the final betting street (when hand had no Summary/Showdown line)
+        flush_uncalled(
+            current_street,
+            &seats,
+            &folded,
+            &mut street_put,
+            &mut stacks,
+            &mut allin,
+            &mut uncalled_by_seat,
+            &mut total_returned,
+            &mut events,
+        );
+
+        // Fallback to summary collects if action section had none
+        if collected_list.is_empty() {
+            for (idx, amt) in summary_collects {
+                if amt > 0 {
+                    collected_list.push((idx, 0, amt));
+                }
+            }
+        }
+
+        // 1) Deduct any fake HU raise-over-allin excess that Winamax included in collected
+        let total_put: Units = put.iter().sum();
+        let mut total_col: Units = collected_list.iter().map(|(_, _, a)| *a).sum();
+        for idx in 0..n {
+            if normalized_excess[idx] > 0 && total_col > total_put - rake_units {
+                let mut rest = normalized_excess[idx].min(total_col - (total_put - rake_units));
+                for c in collected_list.iter_mut().rev() {
+                    if rest <= 0 {
+                        break;
+                    }
+                    if c.0 == idx && c.2 > 0 {
+                        let d = rest.min(c.2);
+                        c.2 -= d;
+                        total_col -= d;
+                        rest -= d;
+                    }
+                }
+            }
+        }
+
+        // 2) If Winamax included any per-street uncalled bet inside `collected`
+        //    (total_col ≈ total_put - rake), subtract it from that seat's collected payout!
+        if total_returned > 0 {
+            let expected_net_col = total_put - total_returned - rake_units;
+            let mut over_col = total_col - expected_net_col;
+            if over_col > 0 {
+                for idx in 0..n {
+                    if over_col <= 0 {
+                        break;
+                    }
+                    let seat_unc = uncalled_by_seat[idx];
+                    if seat_unc <= 0 {
+                        continue;
+                    }
+                    let mut rest = over_col.min(seat_unc);
+                    for c in collected_list.iter_mut().rev() {
+                        if rest <= 0 {
+                            break;
+                        }
+                        if c.0 == idx && c.2 > 0 {
+                            let d = rest.min(c.2);
+                            c.2 -= d;
+                            over_col -= d;
+                            rest -= d;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Emit remaining net Collect events
+        for (idx, bidx, amt) in collected_list {
+            if amt > 0 {
+                let mut ev = RawEvent::simple(
+                    seats[idx].seat_no,
+                    Street::Showdown,
+                    ActionKind::Collect,
+                    amt,
+                );
+                ev.board_idx = bidx;
+                events.push(ev);
+            }
+        }
+
+        // Drop completely inactive sitting-out seats (if any)
+        let seats: Vec<RawSeat> = seats
+            .into_iter()
+            .enumerate()
+            .filter(|(i, s)| !s.is_sitting_out || seat_had_activity[*i])
+            .map(|(_, mut s)| {
+                s.is_sitting_out = false;
+                s
+            })
+            .collect();
+        if seats.len() < 2 {
+            return Err(QuarantineReason::TooFewSeats);
+        }
+
+        let final_format = if format == GameFormat::Mtt && (has_bounty_in_seats || bounty_pool_cents > 0) {
+            GameFormat::Pko
+        } else {
+            format
+        };
+
+        Ok(RawParsedHand {
+            room: Room::Winamax,
+            room_hand_id: hand_id,
+            tournament_id,
+            table_name,
+            game_type,
+            format: final_format,
+            currency,
+            table_max,
+            button_seat,
+            timestamp_utc,
+            sb_units,
+            bb_units,
+            ante_units,
+            straddle_units: 0,
+            buyin_cents,
+            bounty_pool_cents,
+            tournament_level,
+            rake_units,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats,
+            events,
+            boards,
+            raw_text: raw_hand.to_string(),
+        })
+    }
+}
+
+fn extract_winamax_hand_id(header: &str) -> Option<String> {
+    let pos = header.find("HandId: #").or_else(|| header.find("HandId:#"))?;
+    let rest = header[pos..].split('#').nth(1)?;
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .unwrap_or(rest.len());
+    let id = &rest[..end];
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn extract_winamax_tour_id(table_name: &str) -> Option<String> {
+    // Scan all `(...)` groups from right to left and take the first purely numeric tournament ID
+    // (e.g. `'AFTER WORK(512034707)#0001 (6-max)'` -> `512034707`, ignoring `(6-max)` / `(KO)`).
+    let mut end = table_name.len();
+    while let Some(open) = table_name[..end].rfind('(') {
+        let after = &table_name[open + 1..end];
+        if let Some(close) = after.find(')') {
+            let id = after[..close].trim();
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(id.to_string());
+            }
+        }
+        end = open;
+    }
+    None
+}
+
+fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool)> {
+    let rest = line.strip_prefix("Seat ")?;
+    let colon = rest.find(':')?;
+    let seat_no = rest[..colon].trim().parse::<u8>().ok()?;
+    let after_colon = &rest[colon + 1..];
+    let open = after_colon.rfind('(')?;
+    let close = after_colon[open + 1..].find(')')? + open + 1;
+    let raw_name = after_colon[..open].trim();
+    let player_name = if raw_name.is_empty() {
+        format!("__EMPTY_SEAT_{seat_no}")
+    } else {
+        raw_name.to_string()
+    };
+    let inside = &after_colon[open + 1..close];
+    let mut parts = inside.split(',');
+    let stack_tok = parts.next()?.trim();
+    let starting_stack = parse_units(stack_tok)?;
+    let mut bounty: Units = 0;
+    let mut saw_bounty = false;
+    if let Some(b_part) = parts.next() {
+        let b_lo = b_part.to_ascii_lowercase();
+        if b_lo.contains("bounty") {
+            saw_bounty = true;
+            // Only store numeric bounty when currency symbol (€/$) is present;
+            // 2021 Winamax KO hands sometimes printed stack == bounty without €!
+            if b_part.contains('€') || b_part.contains('$') {
+                let tok = b_part
+                    .trim()
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                if let Some(u) = parse_units(tok) {
+                    bounty = u;
+                }
+            }
+        }
+    }
+    let tail_lo = after_colon[close + 1..].to_ascii_lowercase();
+    let is_sitting_out = tail_lo.contains("sitting out") || tail_lo.contains("out of hand");
+    Some((
+        RawSeat {
+            seat_no,
+            player_name,
+            starting_stack,
+            bounty,
+            hole_cards: HoleCards::EMPTY,
+            is_hero: false,
+            is_sitting_out,
+            showed_hand: false,
+            mucked_hand: false,
+        },
+        saw_bounty,
+    ))
+}

@@ -1,0 +1,369 @@
+pub mod binary;
+pub mod canonicalize;
+pub mod card;
+pub mod event;
+pub mod hand;
+pub mod room;
+
+pub use binary::{
+    EventV2Rec, HandRec, PlayerCsrEntry, PlayerHandRec, RawIndexEntry, SegmentHeader,
+    SEGMENT_MAGIC, SEGMENT_VERSION,
+};
+pub use canonicalize::{canonicalize_and_verify, CanonicalHand, CanonicalPlayer};
+pub use card::{BoardSet, Card, HoleCards, NO_CARD};
+pub use event::{ev_flags, ratio_bp, ActionKind, RawEvent, SizingBases, Street};
+pub use hand::{
+    compute_tournament_hash, hand_flags, pf_flags, HandAccounting, Position, QuarantineReason,
+    RawParsedHand, RawSeat,
+};
+pub use room::{
+    compute_hand_dedup_key, parse_units, units_from_f64, units_to_f64, Currency, GameFormat,
+    GameType, Room, Units, UNIT_SCALE,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_parse_and_w7_roundtrip() {
+        for r in 0..13u8 {
+            for s in 0..4u8 {
+                let c = Card::from_r4s(r, s).unwrap();
+                let w7 = c.to_w7();
+                assert_eq!(Card::from_w7(w7), c);
+                let parsed = Card::parse(&c.to_string()).unwrap();
+                assert_eq!(parsed, c);
+            }
+        }
+        // iPoker XML style
+        assert_eq!(Card::parse("H9"), Card::parse("9h"));
+        assert_eq!(Card::parse("C10"), Card::parse("Tc"));
+        assert_eq!(Card::parse("SA"), Card::parse("As"));
+        // 13x13 matrix
+        let ah = Card::parse("Ah").unwrap();
+        let as_ = Card::parse("As").unwrap();
+        let kh = Card::parse("Kh").unwrap();
+        let ks = Card::parse("Ks").unwrap();
+        assert_eq!(Card::matrix_169_index(ah, as_), Some(0)); // AA
+        assert_eq!(Card::matrix_169_index(ah, kh), Some(1)); // AKs
+        assert_eq!(Card::matrix_169_index(ah, ks), Some(13)); // AKo
+    }
+
+    #[test]
+    fn exact_units_and_ratio_bp_no_float_drift() {
+        assert_eq!(parse_units("$1,234.50"), Some(12_345_000));
+        assert_eq!(parse_units("₮0.05"), Some(500));
+        // Classic PokerLens float bug: 594 / 1080 = 55.00000000000001%
+        assert_eq!(ratio_bp(594 * UNIT_SCALE, 1080 * UNIT_SCALE), Some(5500));
+    }
+
+    #[test]
+    fn canonicalize_validates_accounting_and_ev_from_node() {
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "1001".into(),
+            tournament_id: None,
+            table_name: "T1".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: 5_000,  // $0.50
+            bb_units: 10_000, // $1.00
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 5_000, // $0.50
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: Some(100_000),
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "BtnHero".into(),
+                    starting_stack: 1_000_000, // $100
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Ah Kh"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "SbVillain".into(),
+                    starting_stack: 500_000, // $50
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "BbVillain".into(),
+                    starting_stack: 800_000, // $80
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 25_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                // Flop pot = 55_000 ($5.50). BB checks, BTN cbets 25_000 ($2.50), BB raises to 70_000 ($7.00), BTN folds!
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                RawEvent {
+                    actor_seat: 3,
+                    street: Street::Flop,
+                    action: ActionKind::Raise,
+                    amount: 70_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 45_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 100_000),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(
+                    0,
+                    &[
+                        Card::parse("7c").unwrap(),
+                        Card::parse("6d").unwrap(),
+                        Card::parse("2s").unwrap(),
+                    ],
+                );
+                bs
+            },
+            raw_text: "sample".into(),
+        };
+
+        let ch = canonicalize_and_verify(raw, 1, 1).expect("hand must verify");
+        assert_eq!(ch.accounting.imbalance_units, 0);
+        // BTN Hero net = -25_000 (pre) - 25_000 (flop cbet) = -50_000 (-5bb)
+        assert_eq!(ch.players[0].rec.net_units, -50_000);
+        // Check mid-street EV from node on BTN's fold facing check-raise:
+        // actor_invested_before = 50_000, net_units = -50_000 => ev_from_node = net + invested_before = 0!
+        let btn_fold = ch.events.iter().find(|e| e.actor_seat == 0 && e.action == ActionKind::Fold as u8).unwrap();
+        assert_eq!(btn_fold.actor_invested_before, 50_000);
+        assert_eq!(ch.players[0].rec.net_units + btn_fold.actor_invested_before, 0);
+    }
+
+    #[test]
+    fn canonicalize_opportunity_guards_donk_cbet_and_allin_3bet() {
+        // 1) BTN donk-bet guard: BTN opens PF, BB calls; on Flop BB donks, BTN folds -> NOT FOLD_TO_CBET_FLOP[_OPP]!
+        let raw_donk = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "donk_1".into(),
+            tournament_id: None,
+            table_name: "Escape Room 6".into(), // contains "cap" substring, must NOT trigger cap!
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Btn".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Sb".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "Bb".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 25_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 55_000),
+            ],
+            boards: {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(
+                    0,
+                    &[
+                        Card::parse("7c").unwrap(),
+                        Card::parse("6d").unwrap(),
+                        Card::parse("2s").unwrap(),
+                    ],
+                );
+                bs
+            },
+            raw_text: "donk".into(),
+        };
+        let ch_donk = canonicalize_and_verify(raw_donk, 1, 1).unwrap();
+        let btn_pf = ch_donk.players[0].rec.preflop_flags;
+        assert_eq!(btn_pf & pf_flags::FOLD_TO_CBET_FLOP_OPP, 0);
+        assert_eq!(btn_pf & pf_flags::FOLD_TO_CBET_FLOP, 0);
+
+        // 2) HU All-in open PF by BTN (stack 200_000): BB cannot re-raise (only Call/Fold) -> NO THREE_BET_OPP!
+        let raw_ai_open = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "ai_open".into(),
+            tournament_id: None,
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 2,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Btn".into(),
+                    starting_stack: 200_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Bb".into(),
+                    starting_stack: 200_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 195_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 190_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 20_000),
+            ],
+            boards: BoardSet::EMPTY,
+            raw_text: "ai_open".into(),
+        };
+        let ch_ai = canonicalize_and_verify(raw_ai_open, 2, 1).unwrap();
+        assert_eq!(ch_ai.players[1].rec.preflop_flags & pf_flags::THREE_BET_OPP, 0);
+    }
+}

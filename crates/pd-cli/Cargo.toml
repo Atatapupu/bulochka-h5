@@ -1,0 +1,24 @@
+[package]
+name = "pd-cli"
+version.workspace = true
+edition.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "pokerdesk"
+path = "src/main.rs"
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+pd-equity = { path = "../pd-equity" }
+pd-parsers = { path = "../pd-parsers" }
+pd-storage = { path = "../pd-storage" }
+pd-stats = { path = "../pd-stats" }
+pd-h2n = { path = "../pd-h2n" }
+pd-antifraud = { path = "../pd-antifraud" }
+pd-server = { path = "../pd-server" }
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+walkdir.workspace = true

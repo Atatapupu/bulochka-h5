@@ -1,0 +1,801 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, ExternalLink, Eye, EyeOff, PanelLeftClose, PanelLeftOpen, Sparkles, Star } from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  BulochkaHandStateResponse,
+  BulochkaStatusDto,
+  HandDetailResponse,
+  HandPreviewItemDto,
+} from '../../api/types';
+import { useI18n } from '../../i18n';
+import { actionColor, actionLabelRu, fmtInt, fmtSignedBb } from '../../utils/format';
+import {
+  BulochkaHandPanel,
+  buildHeroDecisionStepMap,
+  zoneCssClass,
+} from '../bulochka/BulochkaHandPanel';
+import { CardRow } from '../CardTile';
+import { Modal } from '../Modal';
+import { detachHandToWindow } from './DetachedHandWindow';
+import { PlainHandCard } from './PlainHandCard';
+import { VisualTableReplayer } from './VisualTableReplayer';
+import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
+
+export type HandViewerMode = 'plain' | 'table' | 'both';
+
+interface HandViewerModalProps {
+  handUid: number | null;
+  targetPlayerId?: number | null;
+  aliasId?: number | null;
+  handList?: number[];
+  handPreviews?: HandPreviewItemDto[];
+  baseOffset?: number;
+  totalCount?: number;
+  totalIsLowerBound?: boolean;
+  hasMoreHands?: boolean;
+  loadMoreBatchSize?: number;
+  loadingMoreHands?: boolean;
+  onLoadMoreHands?: (navigateToFirstNew?: boolean) => Promise<number | null>;
+  bulochkaStatus?: BulochkaStatusDto | null;
+  onBulochkaChanged?: () => void;
+  onOpenVychitka?: () => void;
+  onNavigateHand?: (uid: number) => void;
+  onClose: () => void;
+  onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+export const HandViewerModal: React.FC<HandViewerModalProps> = ({
+  handUid,
+  targetPlayerId,
+  aliasId,
+  handList = [],
+  handPreviews,
+  baseOffset = 0,
+  totalCount,
+  totalIsLowerBound = false,
+  hasMoreHands = false,
+  loadMoreBatchSize = 50,
+  loadingMoreHands = false,
+  onLoadMoreHands,
+  bulochkaStatus,
+  onBulochkaChanged,
+  onOpenVychitka,
+  onNavigateHand,
+  onClose,
+  onNotify,
+}) => {
+  const { lang, tr } = useI18n();
+  const [mode, setModeState] = useState<HandViewerMode>(() => {
+    const saved = getUiPref<string>('hand_viewer_mode', 'both');
+    return saved === 'plain' || saved === 'table' || saved === 'both' ? saved : 'both';
+  });
+  const [unitMode, setUnitModeState] = useState<'bb' | 'cash'>(() => {
+    const saved = getUiPref<string>('hand_viewer_unit', 'bb');
+    return saved === 'cash' ? 'cash' : 'bb';
+  });
+  const [maskNames, setMaskNamesState] = useState<boolean>(() =>
+    Boolean(getUiPref<boolean>('hand_viewer_mask', false))
+  );
+  const [railOpen, setRailOpenState] = useState<boolean>(() => {
+    const saved = getUiPref<boolean | null>('hand_viewer_rail', null);
+    if (typeof saved === 'boolean') return saved;
+    return typeof window !== 'undefined' ? window.innerWidth > 820 : true;
+  });
+
+  const setMode = useCallback((updater: HandViewerMode | ((m: HandViewerMode) => HandViewerMode)) => {
+    setModeState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setUiPref('hand_viewer_mode', next);
+      return next;
+    });
+  }, []);
+
+  const setUnitMode = useCallback((next: 'bb' | 'cash') => {
+    setUnitModeState(next);
+    setUiPref('hand_viewer_unit', next);
+  }, []);
+
+  const setMaskNames = useCallback((updater: boolean | ((v: boolean) => boolean)) => {
+    setMaskNamesState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setUiPref('hand_viewer_mask', next);
+      return next;
+    });
+  }, []);
+
+  const setRailOpen = useCallback((updater: boolean | ((v: boolean) => boolean)) => {
+    setRailOpenState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setUiPref('hand_viewer_rail', next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeUiPrefs(() => {
+      const m = getUiPref<string>('hand_viewer_mode', 'both');
+      if (m === 'plain' || m === 'table' || m === 'both') setModeState(m);
+      const u = getUiPref<string>('hand_viewer_unit', 'bb');
+      if (u === 'bb' || u === 'cash') setUnitModeState(u);
+      const mk = getUiPref<boolean | null>('hand_viewer_mask', null);
+      if (typeof mk === 'boolean') setMaskNamesState(mk);
+      const r = getUiPref<boolean | null>('hand_viewer_rail', null);
+      if (typeof r === 'boolean') setRailOpenState(r);
+    });
+  }, []);
+  const [hand, setHand] = useState<HandDetailResponse | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [stepIdx, setStepIdx] = useState(0);
+  const [rightTab, setRightTab] = useState<'hand' | 'bulochka'>('hand');
+  const [bulHandState, setBulHandState] = useState<BulochkaHandStateResponse | null>(null);
+  const [starred, setStarred] = useState<Set<number>>(() => new Set());
+  const [fetchedPreviews, setFetchedPreviews] = useState<Map<number, HandPreviewItemDto>>(() => new Map());
+  const activeRowRef = useRef<HTMLButtonElement | null>(null);
+
+  const uniqueHandList = useMemo(() => {
+    const seen = new Set<number>();
+    const out: number[] = [];
+    for (const uid of handList) {
+      if (!seen.has(uid)) {
+        seen.add(uid);
+        out.push(uid);
+      }
+    }
+    return out;
+  }, [handList]);
+
+  const isOpen = handUid != null;
+  const hasList = uniqueHandList.length > 1 || Boolean(hasMoreHands);
+
+  const inlinePreviewMap = useMemo(() => {
+    const m = new Map<number, HandPreviewItemDto>();
+    for (const p of handPreviews ?? []) m.set(p.hand_uid, p);
+    return m;
+  }, [handPreviews]);
+
+  // Reset fetched preview cache when modal closes or target player changes
+  useEffect(() => {
+    if (!isOpen) {
+      setFetchedPreviews(new Map());
+      return;
+    }
+    setFetchedPreviews(new Map());
+  }, [isOpen, targetPlayerId]);
+
+  const previewMap = useMemo(() => {
+    const m = new Map<number, HandPreviewItemDto>(fetchedPreviews);
+    for (const [uid, p] of inlinePreviewMap) m.set(uid, p);
+    return m;
+  }, [fetchedPreviews, inlinePreviewMap]);
+
+  const missingPreviewUids = useMemo(() => {
+    if (!isOpen || !hasList) return [];
+    const out: number[] = [];
+    for (const uid of uniqueHandList) {
+      if (!inlinePreviewMap.has(uid) && !fetchedPreviews.has(uid)) {
+        out.push(uid);
+      }
+    }
+    return out;
+  }, [isOpen, hasList, uniqueHandList, inlinePreviewMap, fetchedPreviews]);
+
+  const missingKey = useMemo(() => missingPreviewUids.join(','), [missingPreviewUids]);
+
+  // Incrementally hydrate ALL missing hand previews in 200-hand batches (zero 120-hand cap!)
+  useEffect(() => {
+    if (!isOpen || !hasList || missingPreviewUids.length === 0) return;
+    const ac = new AbortController();
+    const uidsToFetch = [...missingPreviewUids];
+    const CHUNK = 200;
+    (async () => {
+      for (let i = 0; i < uidsToFetch.length; i += CHUNK) {
+        if (ac.signal.aborted) return;
+        const chunk = uidsToFetch.slice(i, i + CHUNK);
+        try {
+          const res = await api.getHandSummaries(chunk, targetPlayerId, ac.signal);
+          if (ac.signal.aborted) return;
+          setFetchedPreviews((prev) => {
+            const next = new Map(prev);
+            for (const item of res.items) {
+              next.set(item.hand_uid, item);
+            }
+            // Mark any missing uids that the DB didn't return so we never spin in a retry loop
+            for (const uid of chunk) {
+              if (!next.has(uid)) {
+                next.set(uid, {
+                  hand_uid: uid,
+                  position: '',
+                  player_name: '',
+                  hole_cards: [],
+                  board_cards: [],
+                  net_bb: 0,
+                });
+              }
+            }
+            return next;
+          });
+        } catch {
+          if (ac.signal.aborted) return;
+          break;
+        }
+      }
+    })();
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, hasList, missingKey, targetPlayerId]);
+
+  useEffect(() => {
+    if (handUid == null) {
+      setHand(null);
+      setBulHandState(null);
+      setRightTab('hand');
+      return;
+    }
+    setRightTab('hand');
+    setBulHandState(null);
+    const ac = new AbortController();
+    setLoading(true);
+    setError(null);
+    api
+      .getHand(handUid, targetPlayerId, ac.signal)
+      .then((data) => {
+        if (ac.signal.aborted) return;
+        setHand(data);
+        const firstDec = data.steps.findIndex(
+          (s) =>
+            !s.action.startsWith('post_') &&
+            s.action !== 'observer_enter' &&
+            s.action !== 'observer_sit_down'
+        );
+        setStepIdx(firstDec > 0 ? firstDec - 1 : 0);
+      })
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        setError(err instanceof Error ? err.message : tr('Не удалось загрузить раздачу', 'Failed to load hand'));
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setLoading(false);
+      });
+    // Lightweight local SQLite check for cached Bulochka eval/asks & MTT eligibility
+    api
+      .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId)
+      .then((st) => {
+        if (!ac.signal.aborted) setBulHandState(st);
+      })
+      .catch(() => {
+        // ignore
+      });
+    return () => ac.abort();
+  }, [handUid, targetPlayerId, aliasId]);
+
+  const heroDecisionZones = useMemo(() => {
+    const map = new Map<number, string>();
+    if (!hand || !bulHandState?.eval?.decisions?.length) return map;
+    const stepMap = buildHeroDecisionStepMap(hand);
+    for (const d of bulHandState.eval.decisions) {
+      if (d.hero_dec_index != null && d.hero_dec_index < stepMap.length) {
+        map.set(stepMap[d.hero_dec_index], d.zone);
+      }
+    }
+    return map;
+  }, [hand, bulHandState?.eval]);
+
+  const isMttNlhWithCards = Boolean(
+    hand &&
+      hand.game_type === 'nlh' &&
+      !hand.flags.is_rit &&
+      !hand.flags.is_two_boards &&
+      (hand.format === 'mtt' ||
+        hand.format === 'pko' ||
+        hand.format === 'mystery_bounty' ||
+        hand.format === 'sng' ||
+        hand.format === 'blast_spin') &&
+      hand.seats.some((s) => s.hole_cards.length >= 2)
+  );
+  const bulConnected = Boolean(bulochkaStatus?.connected);
+  const hasBulCache = Boolean(bulHandState?.eval || (bulHandState?.asks?.length ?? 0) > 0);
+  const showRightTabs = bulConnected || hasBulCache || rightTab === 'bulochka';
+  const showPromoFooterBtn =
+    !bulConnected &&
+    !hasBulCache &&
+    isMttNlhWithCards &&
+    (bulochkaStatus?.show_promo_without_key ?? true);
+  const worstZoneDot = bulHandState?.eval_meta?.worst_zone
+    ? zoneCssClass(bulHandState.eval_meta.worst_zone)
+    : bulHandState?.eval?.decisions?.some((d) => d.zone === '<10%')
+      ? 'zone-red'
+      : bulHandState?.eval?.decisions?.some((d) => d.zone === '10-20%')
+        ? 'zone-warn'
+        : null;
+
+  useEffect(() => {
+    activeRowRef.current?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  }, [handUid, railOpen]);
+
+  const currentListIndex = handUid != null ? uniqueHandList.indexOf(handUid) : -1;
+  const effectiveTotal = Math.max(
+    baseOffset + uniqueHandList.length,
+    totalCount ?? uniqueHandList.length
+  );
+  const displayIndex = currentListIndex >= 0 ? baseOffset + currentListIndex + 1 : 0;
+  const hasPrev = currentListIndex > 0;
+  const hasNext =
+    currentListIndex >= 0 &&
+    (currentListIndex < uniqueHandList.length - 1 || Boolean(hasMoreHands && onLoadMoreHands));
+
+  const goPrevHand = useCallback(() => {
+    if (hasPrev && onNavigateHand) {
+      onNavigateHand(uniqueHandList[currentListIndex - 1]);
+    }
+  }, [hasPrev, uniqueHandList, currentListIndex, onNavigateHand]);
+
+  const goNextHand = useCallback(() => {
+    if (currentListIndex >= 0 && currentListIndex < uniqueHandList.length - 1 && onNavigateHand) {
+      onNavigateHand(uniqueHandList[currentListIndex + 1]);
+      return;
+    }
+    if (hasMoreHands && onLoadMoreHands && !loadingMoreHands) {
+      void onLoadMoreHands(true);
+    }
+  }, [
+    currentListIndex,
+    uniqueHandList,
+    onNavigateHand,
+    hasMoreHands,
+    onLoadMoreHands,
+    loadingMoreHands,
+  ]);
+
+  const toggleStar = useCallback(() => {
+    if (handUid == null) return;
+    const wasStarred = starred.has(handUid);
+    setStarred((prev) => {
+      const next = new Set(prev);
+      if (wasStarred) {
+        next.delete(handUid);
+      } else {
+        next.add(handUid);
+      }
+      return next;
+    });
+    onNotify?.(
+      wasStarred ? 'info' : 'good',
+      wasStarred
+        ? tr(`Раздача #${handUid} снята с избранного`, `Removed hand #${handUid} from favorites`)
+        : tr(`Раздача #${handUid} отмечена ★`, `Starred hand #${handUid} ★`)
+    );
+  }, [handUid, starred, onNotify, tr]);
+
+  // Keyboard shortcuts: ←/→ steps, ↑/↓ hands, P switch mode, M star
+  useEffect(() => {
+    if (handUid == null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setStepIdx((i) => Math.max(0, i - 1));
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setStepIdx((i) => Math.min((hand?.steps.length ?? 1) - 1, i + 1));
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        goPrevHand();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        goNextHand();
+      } else if (e.key === 'p' || e.key === 'P' || e.key === 'з' || e.key === 'З') {
+        e.preventDefault();
+        setMode((m) => (m === 'both' ? 'plain' : m === 'plain' ? 'table' : 'both'));
+      } else if (e.key === 'm' || e.key === 'M' || e.key === 'ь' || e.key === 'Ь') {
+        e.preventDefault();
+        toggleStar();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [handUid, hand, goPrevHand, goNextHand, toggleStar]);
+
+  const isStarred = handUid != null && starred.has(handUid);
+  const showRail = hasList && railOpen;
+
+  return (
+    <Modal
+      open={handUid != null}
+      onClose={onClose}
+      size="xl"
+      noBodyPadding
+      title={
+        <div className="hv-title">
+          {hasList ? (
+            <button
+              type="button"
+              className={`pd-btn xs ${railOpen ? 'active' : 'ghost'}`}
+              onClick={() => setRailOpen((v) => !v)}
+              title={railOpen ? tr('Скрыть список раздач', 'Hide hand list') : tr('Показать список раздач', 'Show hand list')}
+            >
+              {railOpen ? <PanelLeftClose size={14} /> : <PanelLeftOpen size={14} />}
+            </button>
+          ) : null}
+          <span>{tr('Просмотр раздачи', 'Hand Viewer')}</span>
+          {handUid != null ? <span className="pd-badge gold">#{handUid}</span> : null}
+          {loading && hand != null ? <span className="pop-eval-dot" aria-label={tr('Загрузка…', 'Loading…')} /> : null}
+          {hasList && currentListIndex >= 0 ? (
+            <span className="dim num" style={{ fontSize: 12.5, fontWeight: 500 }}>
+              {fmtInt(displayIndex)} / {fmtInt(effectiveTotal)}
+              {totalIsLowerBound ? '+' : ''}
+            </span>
+          ) : null}
+        </div>
+      }
+      headerExtra={
+        <>
+          {hasList ? (
+            <div style={{ display: 'inline-flex', gap: 4 }}>
+              <button
+                type="button"
+                className="pd-btn sm"
+                disabled={!hasPrev}
+                onClick={goPrevHand}
+                title={tr('Предыдущая раздача (↑)', 'Previous hand (↑)')}
+              >
+                <ArrowUp size={14} />
+              </button>
+              <button
+                type="button"
+                className="pd-btn sm"
+                disabled={!hasNext}
+                onClick={goNextHand}
+                title={tr('Следующая раздача (↓)', 'Next hand (↓)')}
+              >
+                <ArrowDown size={14} />
+              </button>
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            className={`pd-btn sm ${isStarred ? 'active' : ''}`}
+            aria-pressed={isStarred}
+            onClick={toggleStar}
+            title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
+          >
+            <Star size={14} fill={isStarred ? 'currentColor' : 'none'} />
+          </button>
+
+          {mode === 'plain' ? (
+            <>
+              <div className="pd-seg" role="group" aria-label={tr('Единицы стеков', 'Stack units')}>
+                <button type="button" aria-pressed={unitMode === 'bb'} onClick={() => setUnitMode('bb')}>
+                  bb
+                </button>
+                <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
+                  {hand?.currency_symbol || '$'}
+                </button>
+              </div>
+              <button
+                type="button"
+                className={`pd-btn sm ${maskNames ? 'active' : ''}`}
+                aria-pressed={maskNames}
+                onClick={() => setMaskNames((v) => !v)}
+                title={tr('Скрыть ники игроков', 'Mask player names')}
+              >
+                {maskNames ? <EyeOff size={13} /> : <Eye size={13} />}
+                {tr('Ники', 'Names')}
+              </button>
+            </>
+          ) : null}
+
+          <div className="pd-seg" role="group" aria-label={tr('Режим просмотра раздачи', 'Hand view mode')}>
+            <button
+              type="button"
+              aria-pressed={mode === 'plain'}
+              onClick={() => setMode('plain')}
+            >
+              {tr('Текст', 'Text')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'table'}
+              onClick={() => setMode('table')}
+            >
+              {tr('Стол', 'Table')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={mode === 'both'}
+              onClick={() => setMode('both')}
+            >
+              {tr('Оба рядом', 'Split')}
+            </button>
+          </div>
+
+          {handUid != null ? (
+            <button
+              type="button"
+              className="pd-btn sm"
+              onClick={() =>
+                void detachHandToWindow({
+                  handUid,
+                  targetPlayerId,
+                  handList: uniqueHandList,
+                  mode: mode === 'table' ? 'table' : 'plain',
+                  unitMode,
+                  maskNames,
+                  onNotify,
+                })
+              }
+              title={tr(
+                'Отсоединить в отдельное окно (можно открыть несколько раздач по экрану)',
+                'Pop out into a separate floating window (open multiple hands side-by-side)'
+              )}
+            >
+              <ExternalLink size={13} />
+              {tr('В окно', 'Pop out')}
+            </button>
+          ) : null}
+        </>
+      }
+    >
+      <div className={`hv-shell ${showRail ? 'with-rail' : ''}`}>
+        {/* Visible Clickable Hand Browser Rail (see exact cards, board & EV before clicking!) */}
+        {showRail ? (
+          <aside className="hv-rail" aria-label={tr('Список раздач', 'Hand list')}>
+            <div className="hv-rail-head">
+              <b>
+                {tr('Раздачи', 'Hands')} (
+                {effectiveTotal > uniqueHandList.length || totalIsLowerBound
+                  ? `${fmtInt(uniqueHandList.length)} ${tr('из', 'of')} ${fmtInt(effectiveTotal)}${totalIsLowerBound ? '+' : ''}`
+                  : fmtInt(uniqueHandList.length)}
+                )
+              </b>
+              <span className="faint">↑ ↓</span>
+            </div>
+            <div className="hv-rail-list">
+              {uniqueHandList.map((uid) => {
+                const p = previewMap.get(uid);
+                const active = uid === handUid;
+                const star = starred.has(uid);
+                return (
+                  <div key={uid} className={`hv-rail-row ${active ? 'active' : ''}`}>
+                    <button
+                      ref={active ? activeRowRef : undefined}
+                      type="button"
+                      className={`hv-rail-item ${active ? 'active' : ''}`}
+                      onClick={() => onNavigateHand?.(uid)}
+                    >
+                      <div className="hv-rail-top">
+                        {p == null ? (
+                          <span className="faint mono" style={{ fontSize: 11 }}>
+                            …
+                          </span>
+                        ) : p.hole_cards.length > 0 ? (
+                          <CardRow cards={p.hole_cards} width={20} flat tight />
+                        ) : (
+                          <span className="hv-rail-hidden" title={tr('Карты скрыты (не дошли до шоудауна)', 'Cards hidden (no showdown)')}>
+                            <i />
+                            <i />
+                          </span>
+                        )}
+                        <span
+                          className="hv-rail-net num"
+                          style={{
+                            color:
+                              p == null
+                                ? 'var(--faint)'
+                                : p.net_bb >= 0
+                                  ? 'var(--hero)'
+                                  : 'var(--a-allin)',
+                          }}
+                        >
+                          {p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
+                        </span>
+                      </div>
+                      <div className="hv-rail-bottom">
+                        <span className="hv-rail-meta">
+                          {star ? '★ ' : ''}
+                          {p?.position ? <b>{p.position}</b> : `#${uid}`}
+                          {p?.action ? (
+                            <>
+                              {' '}
+                              <span style={{ color: actionColor(p.action) }}>
+                                {actionLabelRu(p.action, lang)}
+                              </span>
+                            </>
+                          ) : p?.player_name ? (
+                            ` · ${p.player_name}`
+                          ) : null}
+                        </span>
+                        {p && p.board_cards.length > 0 ? (
+                          <CardRow cards={p.board_cards.slice(0, 5)} width={15} flat tight />
+                        ) : null}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      className="hv-rail-popout"
+                      title={tr('Открыть раздачу в отдельном окне', 'Pop out hand in separate window')}
+                      onClick={() =>
+                        void detachHandToWindow({
+                          handUid: uid,
+                          targetPlayerId,
+                          handList: uniqueHandList,
+                          mode: 'plain',
+                          unitMode,
+                          maskNames,
+                          onNotify,
+                        })
+                      }
+                    >
+                      <ExternalLink size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+              {hasMoreHands && onLoadMoreHands ? (
+                <button
+                  type="button"
+                  className="pd-btn sm hv-rail-loadmore"
+                  disabled={loadingMoreHands}
+                  onClick={() => void onLoadMoreHands()}
+                >
+                  {loadingMoreHands
+                    ? tr('Загрузка…', 'Loading…')
+                    : tr(
+                        `Загрузить ещё (+${loadMoreBatchSize})`,
+                        `Load more (+${loadMoreBatchSize})`
+                      )}
+                </button>
+              ) : null}
+            </div>
+          </aside>
+        ) : null}
+
+        <div className="hv-stage">
+          {loading && hand != null ? (
+            <div
+              className="imp-progress-bar"
+              role="status"
+              aria-label={tr('Загрузка раздачи…', 'Loading hand…')}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                right: 0,
+                height: 2,
+                borderRadius: 0,
+                zIndex: 15,
+              }}
+            >
+              <div className="imp-progress-fill indeterminate" />
+            </div>
+          ) : null}
+          {loading && !hand ? (
+            <div className="pd-empty" style={{ margin: 'auto' }}>
+              {tr(`Загрузка раздачи #${handUid}...`, `Loading hand #${handUid}...`)}
+            </div>
+          ) : error ? (
+            <div className="pd-empty" style={{ margin: 'auto', color: 'var(--a-allin)' }}>
+              {error}
+            </div>
+          ) : hand ? (
+            <div className={`hv-body mode-${mode}`}>
+              {(mode === 'table' || mode === 'both') && (
+                <VisualTableReplayer
+                  hand={hand}
+                  stepIdx={stepIdx}
+                  onStepChange={setStepIdx}
+                  unitMode={unitMode}
+                  onUnitModeChange={setUnitMode}
+                  maskNames={maskNames}
+                  onMaskNamesChange={setMaskNames}
+                  showTableMeta={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
+                  handNav={
+                    hasList && currentListIndex >= 0
+                      ? {
+                          index: displayIndex,
+                          total: effectiveTotal,
+                          totalIsLowerBound,
+                          hasPrev,
+                          hasNext,
+                          onPrev: goPrevHand,
+                          onNext: goNextHand,
+                        }
+                      : null
+                  }
+                />
+              )}
+              {(mode === 'plain' || mode === 'both') && (
+                <div className="hv-right-col">
+                  {showRightTabs ? (
+                    <div className="hv-right-tabs">
+                      <div className="pd-seg" role="tablist" aria-label={tr('Панель раздачи', 'Hand panel')}>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={rightTab === 'hand'}
+                          aria-pressed={rightTab === 'hand'}
+                          onClick={() => setRightTab('hand')}
+                        >
+                          {tr('Раздача', 'Hand')}
+                        </button>
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={rightTab === 'bulochka'}
+                          aria-pressed={rightTab === 'bulochka'}
+                          onClick={() => setRightTab('bulochka')}
+                        >
+                          <Sparkles
+                            size={11}
+                            style={{
+                              marginRight: 4,
+                              color: rightTab === 'bulochka' ? 'currentColor' : 'var(--accent)',
+                              verticalAlign: -1,
+                            }}
+                          />
+                          {tr('Разбор', 'Review')}
+                          {worstZoneDot ? (
+                            <span className={`hv-right-tab-dot ${worstZoneDot}`} />
+                          ) : null}
+                        </button>
+                      </div>
+                      {bulConnected && bulochkaStatus?.account?.hands_left != null ? (
+                        <a
+                          href="https://bulochka.gg"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="pd-ext-link mono"
+                          style={{ fontSize: 10.5 }}
+                          title={tr('Открыть bulochka.gg в браузере', 'Open bulochka.gg in browser')}
+                        >
+                          Bulochka.gg
+                        </a>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {rightTab === 'bulochka' ? (
+                    <BulochkaHandPanel
+                      hand={hand}
+                      targetPlayerId={targetPlayerId}
+                      aliasId={aliasId}
+                      currentStepIdx={stepIdx}
+                      onSelectStep={(idx) => setStepIdx(idx)}
+                      bulochkaStatus={bulochkaStatus ?? null}
+                      onBulochkaChanged={onBulochkaChanged}
+                      onOpenVychitka={
+                        onOpenVychitka
+                          ? () => {
+                              onClose();
+                              onOpenVychitka();
+                            }
+                          : undefined
+                      }
+                      onHandStateLoaded={setBulHandState}
+                      onNotify={onNotify}
+                    />
+                  ) : (
+                    <PlainHandCard
+                      hand={hand}
+                      unitMode={unitMode}
+                      maskNames={maskNames}
+                      currentStepIdx={stepIdx}
+                      onSelectStep={(idx) => setStepIdx(idx)}
+                      heroDecisionZones={heroDecisionZones}
+                      showBulochkaPromoBtn={showPromoFooterBtn}
+                      onOpenBulochka={() => setRightTab('bulochka')}
+                      onNotify={onNotify}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </Modal>
+  );
+};

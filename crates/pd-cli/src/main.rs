@@ -1,0 +1,1636 @@
+//! PokerDesk CLI (`pokerdesk.exe`) — local offline poker analytics, streaming chunked 100 GB+
+//! import, money verification, stats & hand drilldown, Hand2Note 3 Config import (into shared
+//! GlobalConfigStore), AntiFraud runner, Python script runner, and local HTTP/UI server launcher.
+//!
+//! Strictly enforces PokerDesk honesty rules:
+//! - Missing / zero-opportunity values render as `"--"`, NEVER `0`.
+//! - Strictly NO medians anywhere (only Mean / Sum / n / Min..Max / sigma).
+//! - Never auto-labels any player as `"bot"`.
+//! - All-in EV is ALWAYS ON during import.
+
+use anyhow::{bail, Context, Result};
+use clap::{Parser, Subcommand, ValueEnum};
+use pd_antifraud::{
+    load_or_builtin_profile, run_profile, save_research_run, AntiFraudProfile, RunProfileOptions,
+};
+use pd_h2n::{import_popup_from_config, scan_h2n3_config};
+use pd_model::{
+    canonicalize_and_verify, ActionKind, Card, Currency, GameFormat, GameType, Position,
+    QuarantineReason, Room, Street, UNIT_SCALE,
+};
+use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path};
+use pd_server::handlers_antifraud::discover_real_antifraud_profiles;
+use pd_server::importer::{
+    clamp_import_threads, dir_size_bytes, stream_process_paths_with_dedup_in_dir, DbImportTmpGuard,
+    ImportLiveObserver, StreamProgress, IMPORT_CHUNK_HANDS,
+};
+use pd_server::{start_server, start_server_with_config_path, ServerConfig};
+use pd_stats::{
+    canonical_pack, default_registry, portrait_cubes_pack, query_stat_hands, DrilldownFilter,
+    HandSet, QueryFilter, StatEngine, Subject,
+};
+use pd_storage::{
+    default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
+    StoredHand,
+};
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "pokerdesk",
+    version = env!("H2N5_APP_VERSION"),
+    about = "PokerDesk — High-performance local offline poker analytics platform"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum StatPackArg {
+    #[value(name = "888")]
+    Pack888,
+    #[value(name = "hud102")]
+    Hud102,
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
+enum HandSetArg {
+    Act,
+    Miss,
+    Opp,
+}
+
+impl From<HandSetArg> for HandSet {
+    fn from(v: HandSetArg) -> Self {
+        match v {
+            HandSetArg::Act => HandSet::Action,
+            HandSetArg::Miss => HandSet::Miss,
+            HandSetArg::Opp => HandSet::Opportunity,
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Stream-import raw hand histories (files, folders, .gz, .zip) into a .pddb v2 database
+    /// in bounded 50k-hand chunks with All-in EV ALWAYS ON (< 500 MB RAM even on 100 GB+).
+    Import {
+        /// Target .pddb directory (created if missing).
+        db: PathBuf,
+        /// One or more input files, directories, or archives.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Skip storing duplicate raw `.txt` blocks inside `.pddb` (recommended for 100 GB+ mining archives).
+        #[arg(long)]
+        no_raw: bool,
+        /// Worker threads (clamped to 1..=6, default 4).
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        /// Output JSON summary.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print honest summary metrics for a .pddb database.
+    Info {
+        db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// List players stored in a .pddb database (fast O(log N) read from meta.sqlite::player_summary).
+    Players {
+        db: PathBuf,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Inspect a single hand by hand_uid (H2N Plain view, verbatim raw text, or structured JSON).
+    Hand {
+        db: PathBuf,
+        uid: u64,
+        /// Print H2N-style plain text hand view (default).
+        #[arg(long, conflicts_with_all = ["raw", "json"])]
+        plain: bool,
+        /// Print verbatim original raw hand text (if stored during import).
+        #[arg(long, conflicts_with_all = ["plain", "json"])]
+        raw: bool,
+        /// Print full structured canonical JSON.
+        #[arg(long, conflicts_with_all = ["plain", "raw"])]
+        json: bool,
+    },
+
+    /// Instant O(1) rollback of an upload_id (tombstones upload without rewriting segments).
+    Rollback {
+        db: PathBuf,
+        upload_id: u32,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compact active segments, physically purging tombstoned uploads and stale overlays.
+    Compact {
+        db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Parse & verify chip/rake/splash conservation to the cent on raw hand paths (zero silent drops).
+    VerifyMoney {
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        threads: usize,
+        #[arg(long, default_value_t = 10)]
+        show_errors: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Compute stats for a player (or built-in 73-stat 888 pack / 102 HUD portrait cubes).
+    Stats {
+        db: PathBuf,
+        #[arg(long)]
+        player: String,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long, value_enum)]
+        pack: Option<StatPackArg>,
+        /// Comma-separated list of specific stat IDs (overrides default list).
+        #[arg(long)]
+        stat_ids: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Drill down into exact hands for a stat (Action / Miss / Opp, optional A minus B).
+    Hands {
+        db: PathBuf,
+        #[arg(long)]
+        player: String,
+        #[arg(long)]
+        room: Option<String>,
+        #[arg(long)]
+        stat: String,
+        #[arg(long, value_enum, default_value_t = HandSetArg::Act)]
+        set: HandSetArg,
+        /// Optional stat ID to subtract (`A minus B`).
+        #[arg(long)]
+        minus: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Scan a Hand2Note 3 Config folder and report all popups, HUDs, filters, expressions & aliases.
+    H2nScan {
+        config_dir: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Import one or all Hand2Note 3 popups from Config into shared GlobalConfigStore (`config.sqlite`).
+    H2nImport {
+        /// Hand2Note 3 Config folder (e.g. `C:\Program Files\Hand2Note\Config`).
+        config_dir: PathBuf,
+        /// Popup profile name, numeric ID, or `all`.
+        popup_name_or_all: String,
+        /// Optional custom GlobalConfigStore path or directory (defaults to `%LOCALAPPDATA%\Hand2Note 5\config.sqlite`).
+        #[arg(long)]
+        config_path: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Run a declarative AntiFraud Reduce -> Prove -> Veto JSON profile over .pddb (no auto "bot" labels).
+    Antifraud {
+        db: PathBuf,
+        /// Real JSON profile ID (e.g. `wpn-mtt-v2`, `wpn-mtt-v4`, `wpn-cash-v5-main`) or explicit path to JSON profile.
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        min_hands: Option<u64>,
+        #[arg(long)]
+        room: Option<String>,
+        /// Persist the run into meta.sqlite::research_runs (kind="antifraud_run").
+        #[arg(long)]
+        save: bool,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Execute a Python research script against .pddb (injects POKERDESK_DB & POKERDESK_DLL).
+    ScriptRun {
+        db: PathBuf,
+        script: PathBuf,
+        /// Optional explicit path to pokerdesk.dll.
+        #[arg(long)]
+        dll: Option<PathBuf>,
+        /// Extra arguments forwarded verbatim to the Python script.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        script_args: Vec<String>,
+    },
+
+    /// Start the local Axum HTTP/WS server & bulochka.gg-styled PokerDesk UI.
+    Serve {
+        /// Optional initial .pddb database directory (or folder containing .pddb directories).
+        db_dir: Option<PathBuf>,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8787)]
+        port: u16,
+        #[arg(long, default_value = "ui/dist")]
+        ui_dir: PathBuf,
+        /// Optional custom shared config directory or `config.sqlite` path.
+        #[arg(long)]
+        config_dir: Option<PathBuf>,
+        #[arg(long)]
+        dll: Option<PathBuf>,
+    },
+}
+
+fn parse_room_opt(raw: Option<&str>) -> Result<Option<Room>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let r = match s.trim().to_ascii_lowercase().as_str() {
+        "888" | "888poker" | "poker888" => Room::Poker888,
+        "coin" | "coinpoker" => Room::CoinPoker,
+        "ps" | "stars" | "pokerstars" => Room::PokerStars,
+        "gg" | "ggpoker" => Room::GGPoker,
+        "wpn" | "acr" => Room::Wpn,
+        "winamax" | "wmx" => Room::Winamax,
+        "ipoker" => Room::IPoker,
+        "wpt" | "wptglobal" => Room::WptGlobal,
+        "chico" | "betonline" => Room::Chico,
+        "clubgg" => Room::ClubGG,
+        "suprema" => Room::Suprema,
+        "clawpoker" | "claw" => Room::ClawPoker,
+        other => bail!("unknown room '{other}'"),
+    };
+    Ok(Some(r))
+}
+
+fn resolve_config_sqlite_path(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sqlite") || e.eq_ignore_ascii_case("db"))
+        {
+            return p.to_path_buf();
+        }
+        return p.join("config.sqlite");
+    }
+    default_global_config_path()
+}
+
+fn resolve_player_subject(db: &Database, player: &str, room: Option<Room>) -> Result<(u64, String)> {
+    if let Ok(pid) = player.trim().parse::<u64>() {
+        if let Some(info) = db.get_player(pid)? {
+            return Ok((info.player_id, info.name));
+        }
+    }
+    if let Some(r) = room {
+        if let Some(pid) = db.resolve_player_id(r, player)? {
+            return Ok((pid, player.to_string()));
+        }
+    }
+    let matches = db.list_players(room, Some(player), 100, 0)?;
+    if let Some(exact) = matches
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(player))
+    {
+        return Ok((exact.player_id, exact.name.clone()));
+    }
+    if matches.len() == 1 {
+        return Ok((matches[0].player_id, matches[0].name.clone()));
+    }
+    bail!("player '{player}' not found in database")
+}
+
+fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
+    let h = &stored.hand;
+    let bb = h.bb_units.max(1) as f64;
+    let scale = UNIT_SCALE as f64;
+    let mut out = String::new();
+
+    out.push_str(&format!(
+        "Hand #{} | {} | {:?} {:?} | {:.2}/{:.2} ({:?}) | {} players\n",
+        h.hand_uid,
+        Room::from_u8(h.room_id).as_str(),
+        GameType::from_u8(h.game_type),
+        GameFormat::from_u8(h.format),
+        h.sb_units as f64 / scale,
+        h.bb_units as f64 / scale,
+        Currency::from_u8(h.currency),
+        h.n_players
+    ));
+
+    // Boards
+    for b in 0..(h.num_boards as usize).min(3) {
+        let len = (h.board_lens[b] as usize).min(5);
+        if len > 0 {
+            let cards: Vec<String> = (0..len)
+                .map(|i| Card(h.boards[b * 5 + i]).to_string())
+                .collect();
+            let prefix = if h.num_boards > 1 {
+                format!("Board {}: ", b + 1)
+            } else {
+                "Board: ".to_string()
+            };
+            out.push_str(&format!("{prefix}[{}]\n", cards.join(" ")));
+        }
+    }
+
+    // Seats
+    let mut seat_labels: BTreeMap<u8, String> = BTreeMap::new();
+    out.push_str("\nSeats:\n");
+    for p in &stored.players {
+        let name = db
+            .player_name(p.player_id)
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_else(|| format!("player_{}", p.player_id));
+        let pos = Position::from_u8(p.position).as_str();
+        seat_labels.insert(p.seat_idx, format!("{pos} {name}"));
+        let cards_str = if p.hole_len > 0 {
+            let cs: Vec<String> = (0..(p.hole_len as usize).min(6))
+                .map(|i| Card(p.hole_cards[i]).to_string())
+                .collect();
+            format!(" [{}]", cs.join(" "))
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "  Seat {} ({:<5}) {:<18} stack={:.1}bb  net={:+.2}bb  ev={:+.2}bb{}\n",
+            p.seat_no,
+            pos,
+            name,
+            p.starting_stack as f64 / bb,
+            p.net_units as f64 / bb,
+            p.ev_net_units as f64 / bb,
+            cards_str
+        ));
+    }
+
+    // Actions grouped by street
+    let mut cur_street: Option<Street> = None;
+    for ev in &stored.events {
+        let st = Street::from_u8(ev.street);
+        if cur_street != Some(st) {
+            cur_street = Some(st);
+            let st_title = match st {
+                Street::Preflop => "PREFLOP",
+                Street::Flop => "FLOP",
+                Street::Turn => "TURN",
+                Street::River => "RIVER",
+                Street::Showdown => "SHOWDOWN",
+                Street::Meta => "META",
+            };
+            out.push_str(&format!("\n*** {st_title} ***\n"));
+        }
+        let actor = seat_labels
+            .get(&ev.actor_seat)
+            .cloned()
+            .unwrap_or_else(|| format!("Seat#{}", ev.actor_seat));
+        let act = ActionKind::from_u8(ev.action);
+        if ev.amount > 0 {
+            let pot_pct_str = if ev.pot_before > 0
+                && matches!(act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn)
+            {
+                let eff = if ev.effective_amount > 0 {
+                    ev.effective_amount
+                } else {
+                    ev.amount
+                };
+                format!(" ({:.1}% pot)", (eff as f64) * 100.0 / (ev.pot_before as f64))
+            } else {
+                String::new()
+            };
+            let disp_units = if matches!(act, ActionKind::Raise | ActionKind::AllIn)
+                && ev.total_street_bet > 0
+            {
+                ev.total_street_bet
+            } else {
+                ev.amount
+            };
+            let act_verb = match act {
+                ActionKind::Raise => "Raise to".to_string(),
+                _ => format!("{act:?}"),
+            };
+            out.push_str(&format!(
+                "  {:<24} {} {:.2}bb{} [pot={:.1}bb eff={:.1}bb]\n",
+                actor,
+                act_verb,
+                disp_units as f64 / bb,
+                pot_pct_str,
+                ev.pot_before as f64 / bb,
+                ev.eff_stack_at_decision as f64 / bb
+            ));
+        } else {
+            out.push_str(&format!("  {:<24} {:?}\n", actor, act));
+        }
+    }
+
+    out
+}
+
+fn find_dll_near_exe(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    let lib_name = if cfg!(windows) {
+        "pokerdesk.dll"
+    } else if cfg!(target_os = "macos") {
+        "libpokerdesk.dylib"
+    } else {
+        "libpokerdesk.so"
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(lib_name);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    for rel in [
+        format!("target/release/{lib_name}"),
+        format!("target/debug/{lib_name}"),
+    ] {
+        let p = PathBuf::from(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_initial_db_dir(db_dir: &Path) -> Option<PathBuf> {
+    if db_dir.join("manifest.json").is_file() {
+        return Some(db_dir.to_path_buf());
+    }
+    if db_dir
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pddb"))
+    {
+        return Some(db_dir.to_path_buf());
+    }
+    if db_dir.is_dir() {
+        for entry in walkdir::WalkDir::new(db_dir)
+            .max_depth(2)
+            .into_iter()
+            .flatten()
+        {
+            if entry.file_type().is_dir() && entry.path().join("manifest.json").is_file() {
+                return Some(entry.into_path());
+            }
+        }
+    }
+    Some(db_dir.to_path_buf())
+}
+
+fn cmd_import(
+    db_path: &Path,
+    paths: &[PathBuf],
+    no_raw: bool,
+    threads: usize,
+    as_json: bool,
+) -> Result<()> {
+    for p in paths {
+        if !p.exists() {
+            bail!("import path not found: {}", p.display());
+        }
+    }
+
+    let store_raw_text = !no_raw;
+    let worker_threads = clamp_import_threads(Some(threads));
+    let mut db = Database::open_or_create(db_path)?;
+
+    let source_label = if paths.len() == 1 {
+        paths[0].display().to_string()
+    } else {
+        format!("{} (+{} more)", paths[0].display(), paths.len() - 1)
+    };
+
+    let t0 = Instant::now();
+    let upload_id = db.begin_streaming_upload(source_label.clone(), IngestOptions { store_raw_text })?;
+    let dedup_handle = match db.prepare_dedup_prefilter() {
+        Ok(pf) => Arc::new(pf),
+        Err(e) => {
+            let _ = db.cancel_streaming_upload(upload_id, false);
+            return Err(e.into());
+        }
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let bytes_read_counter = Arc::new(AtomicU64::new(0));
+    let fast_deduped_counter = Arc::new(AtomicU64::new(0));
+
+    let mut chunk_idx = 0u64;
+    let mut cum_parsed = 0u64;
+    let mut cum_inserted = 0u64;
+    let mut cum_deduped = 0u64;
+    let mut cum_merged = 0u64;
+    let mut cum_quarantined = 0u64;
+
+    if !as_json {
+        println!(
+            "Streaming import -> {} (upload #{upload_id}, chunk={IMPORT_CHUNK_HANDS}, threads={worker_threads}, allin_ev=ON, store_raw_text={store_raw_text})",
+            db_path.display()
+        );
+    }
+
+    struct CliNoopObs;
+    impl ImportLiveObserver for CliNoopObs {
+        fn on_phase(&self, _: &str, _: Option<&str>) {}
+        fn on_discovered(&self, _: u64, _: u64) {}
+        fn on_file_started(&self, _: &str) {}
+        fn on_file_finished(&self, _: u64) {}
+        fn on_warning(&self, msg: String) {
+            eprintln!("  [warn] {msg}");
+        }
+    }
+
+    type ParsedChunkMsg = (
+        Vec<pd_model::CanonicalHand>,
+        Vec<(String, String, QuarantineReason)>,
+        StreamProgress,
+    );
+    let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<ParsedChunkMsg>(0);
+    let tmp_guard = DbImportTmpGuard::for_db(db_path);
+    let tmp_extract_path = tmp_guard.path().to_path_buf();
+    let obs = CliNoopObs;
+
+    let stream_res: Result<(bool, u64, Vec<String>)> = std::thread::scope(|s| {
+        let cancel_prod = cancel.clone();
+        let bytes_prod = bytes_read_counter.clone();
+        let fd_prod = fast_deduped_counter.clone();
+        let dedup_prod = dedup_handle.clone();
+        let obs_ref = &obs;
+
+        let prod = std::thread::Builder::new()
+            .name("pd-cli-import-prod".to_string())
+            .stack_size(4 * 1024 * 1024)
+            .spawn_scoped(s, move || {
+                let res = stream_process_paths_with_dedup_in_dir(
+                    paths,
+                    store_raw_text,
+                    worker_threads,
+                    Some(&tmp_extract_path),
+                    cancel_prod,
+                    bytes_prod,
+                    None,
+                    Some(fd_prod),
+                    Some(dedup_prod),
+                    obs_ref,
+                    |_prog| {},
+                    |canonical, quarantined, prog| {
+                        chunk_tx
+                            .send((canonical, quarantined, prog.clone()))
+                            .map_err(|_| anyhow::anyhow!("import writer stopped early"))?;
+                        Ok(())
+                    },
+                );
+                drop(chunk_tx);
+                res
+            })
+            .context("spawn pd-cli import producer thread")?;
+
+        let mut write_err: Option<anyhow::Error> = None;
+        while let Ok((canonical, quarantined, prog)) = chunk_rx.recv() {
+            chunk_idx += 1;
+            match db.append_upload_chunk(upload_id, canonical, quarantined) {
+                Ok(rec) => {
+                    cum_parsed += rec.hands_parsed;
+                    cum_inserted += rec.hands_inserted;
+                    cum_deduped += rec.hands_deduped;
+                    cum_merged += rec.cards_merged;
+                    cum_quarantined += rec.hands_quarantined;
+
+                    if !as_json {
+                        let fd_now = fast_deduped_counter.load(Ordering::Relaxed);
+                        let disp_parsed = cum_parsed + fd_now;
+                        let disp_deduped = cum_deduped + fd_now;
+                        let elapsed = t0.elapsed().as_secs_f64();
+                        let hps = if elapsed > 0.0 {
+                            (disp_parsed as f64) / elapsed
+                        } else {
+                            0.0
+                        };
+                        let pct = if prog.bytes_total > 0 {
+                            (prog.bytes_read as f64) * 100.0 / (prog.bytes_total as f64)
+                        } else {
+                            100.0
+                        };
+                        println!(
+                            "  Chunk #{chunk_idx:>4} | {pct:5.1}% ({}/{}) | parsed={disp_parsed} inserted={cum_inserted} deduped={disp_deduped} merged={cum_merged} quar={cum_quarantined} | {hps:.0} h/s",
+                            prog.files_done, prog.files_total
+                        );
+                        let _ = io::stdout().flush();
+                    }
+                }
+                Err(e) => {
+                    cancel.store(true, Ordering::Relaxed);
+                    write_err = Some(e.into());
+                    break;
+                }
+            }
+        }
+        drop(chunk_rx);
+
+        let prod_res = prod
+            .join()
+            .map_err(|_| anyhow::anyhow!("import producer thread panicked"))?;
+        if let Some(e) = write_err {
+            return Err(e);
+        }
+        prod_res
+    });
+
+    let receipt = match stream_res {
+        Ok((_, fast_deduped, fast_rooms)) => {
+            if fast_deduped > 0 {
+                db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)?;
+            }
+            db.finish_streaming_upload(upload_id)?
+        }
+        Err(err) => {
+            let _ = db.cancel_streaming_upload(upload_id, false);
+            return Err(err);
+        }
+    };
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let hps = if elapsed_secs > 0.0 {
+        (receipt.hands_parsed as f64) / elapsed_secs
+    } else {
+        0.0
+    };
+    let db_size_bytes = dir_size_bytes(db_path);
+    let db_size_mb = db_size_bytes as f64 / (1024.0 * 1024.0);
+    let summary = db.stats_summary()?;
+    let bytes_per_hand = if summary.total_hands > 0 {
+        Some(db_size_bytes as f64 / summary.total_hands as f64)
+    } else {
+        None
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "db": db_path.display().to_string(),
+                "source": source_label,
+                "store_raw_text": store_raw_text,
+                "allin_ev": true,
+                "threads": worker_threads,
+                "chunks": chunk_idx,
+                "elapsed_ms": elapsed_secs * 1000.0,
+                "hands_per_sec": hps,
+                "db_size_bytes": db_size_bytes,
+                "db_size_mb": db_size_mb,
+                "live_hands_total": summary.total_hands,
+                "bytes_per_hand": bytes_per_hand,
+                "receipt": receipt,
+            }))?
+        );
+    } else {
+        let bph_str = bytes_per_hand
+            .map(|v| format!("{v:.1} B/hand"))
+            .unwrap_or_else(|| "--".to_string());
+        println!(
+            "Done upload #{}: parsed={} inserted={} deduped={} cards_merged={} quarantined={} | {:.2}s ({:.0} h/s) | DB={:.2} MB ({}, {} live hands)",
+            receipt.upload_id,
+            receipt.hands_parsed,
+            receipt.hands_inserted,
+            receipt.hands_deduped,
+            receipt.cards_merged,
+            receipt.hands_quarantined,
+            elapsed_secs,
+            hps,
+            db_size_mb,
+            bph_str,
+            summary.total_hands
+        );
+    }
+    Ok(())
+}
+
+fn cmd_verify_money(
+    paths: &[PathBuf],
+    threads: usize,
+    show_errors: usize,
+    as_json: bool,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let mut raw_blocks = Vec::new();
+    for p in paths {
+        if !p.exists() {
+            bail!("verify-money path not found: {}", p.display());
+        }
+        stream_hands_from_path(p, |_src, raw| raw_blocks.push(raw))
+            .with_context(|| format!("streaming {}", p.display()))?;
+    }
+    let total = raw_blocks.len() as u64;
+    let parsed = parse_hands_parallel(&raw_blocks, clamp_import_threads(Some(threads)));
+
+    let mut verified_ok = 0u64;
+    let mut parse_errors = 0u64;
+    let mut chip_imbalances = 0u64;
+    let mut other_quarantine = 0u64;
+    let mut by_room: BTreeMap<String, u64> = BTreeMap::new();
+    let mut sample_issues: Vec<serde_json::Value> = Vec::new();
+
+    for (idx, (raw_text, res)) in raw_blocks.into_iter().zip(parsed.into_iter()).enumerate() {
+        match res {
+            Ok(raw_hand) => {
+                let room = raw_hand.room.as_str().to_string();
+                let hid = raw_hand.room_hand_id.clone();
+                match canonicalize_and_verify(raw_hand, 0, 0) {
+                    Ok(_) => {
+                        verified_ok += 1;
+                        *by_room.entry(room).or_insert(0) += 1;
+                    }
+                    Err(reason) => {
+                        match &reason {
+                            QuarantineReason::ChipImbalance { .. } => chip_imbalances += 1,
+                            _ => other_quarantine += 1,
+                        }
+                        if sample_issues.len() < show_errors {
+                            sample_issues.push(serde_json::json!({
+                                "index": idx,
+                                "room": room,
+                                "hand_id": hid,
+                                "reason": reason.to_string(),
+                                "snippet": raw_text.lines().take(3).collect::<Vec<_>>().join(" | "),
+                            }));
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                parse_errors += 1;
+                if sample_issues.len() < show_errors {
+                    sample_issues.push(serde_json::json!({
+                        "index": idx,
+                        "room": "unknown",
+                        "reason": reason.to_string(),
+                        "snippet": raw_text.lines().take(3).collect::<Vec<_>>().join(" | "),
+                    }));
+                }
+            }
+        }
+    }
+
+    let elapsed = t0.elapsed().as_secs_f64();
+    let hps = if elapsed > 0.0 {
+        (total as f64) / elapsed
+    } else {
+        0.0
+    };
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "total_hands": total,
+                "verified_ok": verified_ok,
+                "parse_errors": parse_errors,
+                "chip_imbalances": chip_imbalances,
+                "other_quarantine": other_quarantine,
+                "by_room": by_room,
+                "duration_ms": elapsed * 1000.0,
+                "hands_per_sec": hps,
+                "sample_issues": sample_issues,
+            }))?
+        );
+    } else {
+        println!(
+            "Verified {verified_ok}/{total} hands ({:.1} ms, {:.0} h/s) | chip_imbalances={chip_imbalances} parse_errors={parse_errors} other={other_quarantine}",
+            elapsed * 1000.0,
+            hps
+        );
+        for (room, cnt) in &by_room {
+            println!("  {room:<12} {cnt}");
+        }
+        for issue in &sample_issues {
+            println!(
+                "  ISSUE #{}: [{}] {}",
+                issue["index"], issue["room"], issue["reason"]
+            );
+        }
+    }
+    Ok(())
+}
+
+fn resolve_cli_antifraud_profile(spec: &str) -> Result<AntiFraudProfile> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("pd-core-screen") {
+        bail!(
+            "synthetic profile 'pd-core-screen' has been removed; pass a real JSON profile ID or path"
+        );
+    }
+    let as_path = Path::new(trimmed);
+    if as_path.is_file() {
+        return AntiFraudProfile::load_file(as_path)
+            .with_context(|| format!("failed to load AntiFraud JSON profile {}", as_path.display()));
+    }
+    let discovered = discover_real_antifraud_profiles(&[]);
+    if let Some(found) = discovered.into_iter().find(|d| {
+        d.profile.id.eq_ignore_ascii_case(trimmed)
+            || d.source_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+    }) {
+        return Ok(found.profile);
+    }
+    Ok(load_or_builtin_profile(trimmed)?)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Import {
+            db,
+            paths,
+            no_raw,
+            threads,
+            json,
+        } => cmd_import(&db, &paths, no_raw, threads, json),
+
+        Commands::Info { db, json } => {
+            let db_h = Database::open_read_only(&db)?;
+            let sum = db_h.stats_summary()?;
+            let sig = db_h.db_snapshot_sig();
+            let bph = if sum.total_hands > 0 {
+                Some(sum.disk_bytes as f64 / sum.total_hands as f64)
+            } else {
+                None
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "summary": sum,
+                        "bytes_per_hand": bph,
+                        "db_snapshot_sig": sig,
+                    }))?
+                );
+            } else {
+                let bph_str = bph
+                    .map(|v| format!("{v:.1} B/hand"))
+                    .unwrap_or_else(|| "--".to_string());
+                println!("Database: {}", sum.path);
+                println!("  Snapshot Sig:     {sig}");
+                println!(
+                    "  Live Hands:       {} (tombstoned: {})",
+                    sum.total_hands, sum.tombstoned_hands
+                );
+                println!("  Events:           {}", sum.total_events);
+                println!("  Player-Hands:     {}", sum.total_player_hands);
+                println!("  Unique Players:   {}", sum.unique_players);
+                println!("  Active Segments:  {}", sum.active_segments);
+                println!(
+                    "  Uploads:          {} (tombstoned: {})",
+                    sum.uploads_count, sum.tombstoned_uploads_count
+                );
+                println!("  Quarantined:      {}", sum.quarantined_hands);
+                println!("  Card Overlays:    {}", sum.card_overlays_live);
+                println!(
+                    "  Disk Size:        {:.2} MB ({bph_str})",
+                    sum.disk_bytes as f64 / (1024.0 * 1024.0)
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Players {
+            db,
+            room,
+            query,
+            limit,
+            offset,
+            json,
+        } => {
+            let db_h = Database::open_read_only(&db)?;
+            let room_opt = parse_room_opt(room.as_deref())?;
+            let page = db_h.query_player_summaries(&PlayerSummaryQuery {
+                room_id: room_opt.map(|r| r as u8),
+                name_contains: query.as_deref(),
+                min_hands: None,
+                sort_by: "hands",
+                limit,
+                offset,
+            })?;
+
+            let rows: Vec<serde_json::Value> = if page.total > 0 || db_h.stats_summary()?.total_hands == 0 {
+                page.rows
+                    .into_iter()
+                    .map(|r| {
+                        let s = &r.summary;
+                        let vpip_pct = if s.vpip_opps > 0 {
+                            Some((s.vpip_count as f64) * 100.0 / (s.vpip_opps as f64))
+                        } else {
+                            None
+                        };
+                        let pfr_pct = if s.vpip_opps > 0 {
+                            Some((s.pfr_count as f64) * 100.0 / (s.vpip_opps as f64))
+                        } else {
+                            None
+                        };
+                        let bb_per_100 = if s.hands > 0 {
+                            Some(s.net_bb_sum * 100.0 / (s.hands as f64))
+                        } else {
+                            None
+                        };
+                        serde_json::json!({
+                            "player_id": s.player_id,
+                            "room": Room::from_u8(r.room_id).as_str(),
+                            "name": r.name,
+                            "hands": s.hands,
+                            "vpip_pct": vpip_pct,
+                            "pfr_pct": pfr_pct,
+                            "net_bb": s.net_bb_sum,
+                            "ev_net_bb": s.ev_bb_sum,
+                            "bb_per_100": bb_per_100,
+                        })
+                    })
+                    .collect()
+            } else {
+                // Fallback for legacy read-only v1 databases without player_summary rows
+                let list = db_h.list_players(room_opt, query.as_deref(), limit, offset)?;
+                list.into_iter()
+                    .map(|p| {
+                        let hc = db_h.player_hand_count(p.player_id);
+                        serde_json::json!({
+                            "player_id": p.player_id,
+                            "room": Room::from_u8(p.room_id).as_str(),
+                            "name": p.name,
+                            "hands": hc,
+                            "vpip_pct": serde_json::Value::Null,
+                            "pfr_pct": serde_json::Value::Null,
+                            "net_bb": serde_json::Value::Null,
+                            "ev_net_bb": serde_json::Value::Null,
+                            "bb_per_100": serde_json::Value::Null,
+                        })
+                    })
+                    .collect()
+            };
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!(
+                    "{:<8} {:<12} {:<24} {:>10} {:>8} {:>8} {:>10}",
+                    "ID", "Room", "Player", "Hands", "VPIP%", "PFR%", "bb/100"
+                );
+                for r in &rows {
+                    let vpip_s = r["vpip_pct"]
+                        .as_f64()
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "--".to_string());
+                    let pfr_s = r["pfr_pct"]
+                        .as_f64()
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "--".to_string());
+                    let bb100_s = r["bb_per_100"]
+                        .as_f64()
+                        .map(|v| format!("{v:+.2}"))
+                        .unwrap_or_else(|| "--".to_string());
+                    println!(
+                        "{:<8} {:<12} {:<24} {:>10} {:>8} {:>8} {:>10}",
+                        r["player_id"],
+                        r["room"].as_str().unwrap_or(""),
+                        r["name"].as_str().unwrap_or(""),
+                        r["hands"],
+                        vpip_s,
+                        pfr_s,
+                        bb100_s
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Hand {
+            db,
+            uid,
+            plain: _,
+            raw,
+            json,
+        } => {
+            let db_h = Database::open_read_only(&db)?;
+            let Some(stored) = db_h.get_hand_by_uid(uid)? else {
+                bail!("hand_uid {uid} not found or tombstoned");
+            };
+            let has_raw_text = !stored.raw_text.is_empty();
+            if raw {
+                if has_raw_text {
+                    println!("{}", stored.raw_text);
+                } else {
+                    eprintln!(
+                        "Note: raw hand text was not stored for hand #{uid} (imported with --no-raw). Use --plain for H2N plain hand view."
+                    );
+                }
+            } else if json {
+                let h = &stored.hand;
+                let bb = h.bb_units.max(1) as f64;
+                let seats: Vec<_> = stored
+                    .players
+                    .iter()
+                    .map(|p| {
+                        let name = db_h
+                            .player_name(p.player_id)
+                            .map(|(_, n)| n.to_string())
+                            .unwrap_or_else(|| format!("player_{}", p.player_id));
+                        serde_json::json!({
+                            "player_id": p.player_id,
+                            "name": name,
+                            "seat_no": p.seat_no,
+                            "position": Position::from_u8(p.position).as_str(),
+                            "net_bb": p.net_units as f64 / bb,
+                            "ev_net_bb": p.ev_net_units as f64 / bb,
+                        })
+                    })
+                    .collect();
+                let raw_val = if has_raw_text {
+                    serde_json::Value::String(stored.raw_text.clone())
+                } else {
+                    serde_json::Value::Null
+                };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "hand_uid": h.hand_uid,
+                        "room": Room::from_u8(h.room_id).as_str(),
+                        "bb_units": h.bb_units,
+                        "n_players": h.n_players,
+                        "event_count": stored.events.len(),
+                        "seats": seats,
+                        "has_raw_text": has_raw_text,
+                        "raw_text": raw_val,
+                    }))?
+                );
+            } else {
+                print!("{}", format_plain_hand(&db_h, &stored));
+            }
+            Ok(())
+        }
+
+        Commands::Rollback {
+            db,
+            upload_id,
+            json,
+        } => {
+            let mut db_h = Database::open_or_create(&db)?;
+            let updated = db_h.rollback_upload(upload_id)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "upload_id": upload_id,
+                        "rolled_back": updated,
+                    }))?
+                );
+            } else if updated {
+                println!("Upload #{upload_id} tombstoned (O(1) rollback complete).");
+            } else {
+                println!("Upload #{upload_id} was not found or already tombstoned.");
+            }
+            Ok(())
+        }
+
+        Commands::Compact { db, json } => {
+            let mut db_h = Database::open_or_create(&db)?;
+            let rep = db_h.compact_segments()?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                println!(
+                    "Compacted segments {} -> {} | hands_kept={} hands_purged={} overlays_kept={} overlays_purged={}",
+                    rep.segments_before,
+                    rep.segments_after,
+                    rep.hands_kept,
+                    rep.hands_purged,
+                    rep.overlays_kept,
+                    rep.overlays_purged
+                );
+            }
+            Ok(())
+        }
+
+        Commands::VerifyMoney {
+            paths,
+            threads,
+            show_errors,
+            json,
+        } => cmd_verify_money(&paths, threads, show_errors, json),
+
+        Commands::Stats {
+            db,
+            player,
+            room,
+            pack,
+            stat_ids,
+            json,
+        } => {
+            let db_h = Database::open_read_only(&db)?;
+            let room_opt = parse_room_opt(room.as_deref())?;
+            let (pid, pname) = resolve_player_subject(&db_h, &player, room_opt)?;
+
+            let (reg, ids): (pd_stats::StatRegistry, Vec<String>) = if let Some(csv) = stat_ids {
+                let list: Vec<String> = csv
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                (default_registry(), list)
+            } else {
+                match pack {
+                    Some(StatPackArg::Pack888) => {
+                        let r = canonical_pack();
+                        let list = r.all_ids().into_iter().map(String::from).collect();
+                        (r, list)
+                    }
+                    Some(StatPackArg::Hud102) => {
+                        let p = portrait_cubes_pack();
+                        (p.registry, p.stat_keys)
+                    }
+                    None => {
+                        let r = default_registry();
+                        let list = vec![
+                            "HANDS",
+                            "VPIP",
+                            "PFR",
+                            "RFI",
+                            "THREEBET",
+                            "FOLD_TO_3BET",
+                            "CBET_FLOP",
+                            "FOLD_TO_CBET_FLOP",
+                            "WTSD",
+                            "WSD",
+                            "WWSF",
+                            "BB_PER_100",
+                            "EV_BB_PER_100",
+                        ]
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                        (r, list)
+                    }
+                }
+            };
+
+            let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            let t0 = Instant::now();
+            let res = StatEngine::compute(
+                &db_h,
+                &reg,
+                &Subject::player(pid),
+                &QueryFilter::new(),
+                &id_refs,
+            )?;
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "player_id": pid,
+                        "player_name": pname,
+                        "elapsed_ms": elapsed_ms,
+                        "stats": res,
+                    }))?
+                );
+            } else {
+                println!("Stats for {pname} (id={pid}) — computed in {elapsed_ms:.2} ms:");
+                println!(
+                    "{:<28} {:>10} {:>10} {:>10} {:>12}",
+                    "Stat", "Value", "Actions", "Opps", "EV/Node(bb)"
+                );
+                for id in &ids {
+                    if let Some(r) = res.get(id) {
+                        let val_s = r.display_value(2);
+                        let ev_s = if r.actions > 0 {
+                            format!("{:+.2}", r.ev_from_node_bb_total / r.actions as f64)
+                        } else {
+                            "--".to_string()
+                        };
+                        println!(
+                            "{:<28} {:>10} {:>10} {:>10} {:>12}",
+                            id, val_s, r.actions, r.opps, ev_s
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Hands {
+            db,
+            player,
+            room,
+            stat,
+            set,
+            minus,
+            limit,
+            offset,
+            json,
+        } => {
+            let db_h = Database::open_read_only(&db)?;
+            let room_opt = parse_room_opt(room.as_deref())?;
+            let (pid, pname) = resolve_player_subject(&db_h, &player, room_opt)?;
+            let reg = default_registry();
+            let dd = query_stat_hands(
+                &db_h,
+                &reg,
+                &Subject::player(pid),
+                &QueryFilter::new(),
+                &stat,
+                set.into(),
+                minus.as_deref(),
+                &DrilldownFilter::none(),
+                limit,
+                offset,
+            )?;
+
+            if json {
+                println!("{}", serde_json::to_string_pretty(&dd)?);
+            } else {
+                println!(
+                    "Hands for {pname} | stat={} set={:?} minus={:?} | total={} (showing {}..{})",
+                    dd.stat_id,
+                    dd.set,
+                    dd.minus_stat_id,
+                    dd.total_count,
+                    dd.offset,
+                    dd.offset + dd.hands.len()
+                );
+                println!(
+                    "{:<12} {:<6} {:<10} {:>10} {:>12}",
+                    "hand_uid", "Pos", "Action", "Net(bb)", "EV/Node(bb)"
+                );
+                for e in &dd.hands {
+                    println!(
+                        "{:<12} {:<6} {:<10} {:>+10.2} {:>+12.2}",
+                        e.hand_uid,
+                        e.position.as_str(),
+                        e.action.map_or("--".to_string(), |a| format!("{a:?}")),
+                        e.net_bb,
+                        e.ev_from_node_bb
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Commands::H2nScan { config_dir, json } => {
+            let t0 = Instant::now();
+            let cat = scan_h2n3_config(&config_dir)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if json {
+                let popups: Vec<_> = cat
+                    .list_popups()
+                    .into_iter()
+                    .map(|(id, name, locked, path)| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": name,
+                            "locked": locked,
+                            "path": path.display().to_string(),
+                        })
+                    })
+                    .collect();
+                let huds: Vec<_> = cat
+                    .list_huds()
+                    .into_iter()
+                    .map(|(id, name, locked, path)| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": name,
+                            "locked": locked,
+                            "path": path.display().to_string(),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "root_dir": cat.root_dir.display().to_string(),
+                        "scan_ms": ms,
+                        "stats": cat.stats,
+                        "popups": popups,
+                        "huds": huds,
+                        "failures": cat.failures,
+                    }))?
+                );
+            } else {
+                println!(
+                    "H2N3 Config Scan ({:.1} ms): files={} popups={} huds={} filters={} expressions={} aliases={} failures={}",
+                    ms,
+                    cat.stats.total_files_seen,
+                    cat.stats.popup_profiles,
+                    cat.stats.hud_profiles,
+                    cat.stats.filter_files,
+                    cat.stats.expression_files,
+                    cat.stats.aliases,
+                    cat.stats.failures
+                );
+                for (id, name, locked, _) in cat.list_popups() {
+                    let lock_tag = if locked { " [LOCKED]" } else { "" };
+                    println!("  POPUP {id:>11}  {name}{lock_tag}");
+                }
+            }
+            Ok(())
+        }
+
+        Commands::H2nImport {
+            config_dir,
+            popup_name_or_all,
+            config_path,
+            json,
+        } => {
+            let cfg_sqlite = resolve_config_sqlite_path(config_path.as_deref());
+            let mut store = GlobalConfigStore::open_or_create(&cfg_sqlite)?;
+            let cat = scan_h2n3_config(&config_dir)?;
+            let targets: Vec<String> = if popup_name_or_all.eq_ignore_ascii_case("all")
+                || popup_name_or_all == "*"
+            {
+                cat.popups
+                    .iter()
+                    .map(|e| e.profile.header.id.to_string())
+                    .collect()
+            } else {
+                vec![popup_name_or_all]
+            };
+
+            let mut imported = Vec::new();
+            for t in targets {
+                let popup = import_popup_from_config(&cat, &t)?;
+                let layout_json = serde_json::to_string(&popup)?;
+                let rec = store.upsert_popup(&popup.name, "h2n3", &layout_json, "{}")?;
+                if !json {
+                    println!(
+                        "Imported popup #{}: '{}' -> {} (pages={}, filters={}, exprs={}, locked={})",
+                        rec.popup_id,
+                        rec.name,
+                        cfg_sqlite.display(),
+                        popup.pages.len(),
+                        popup.filters.len(),
+                        popup.expressions.len(),
+                        popup.was_encrypted
+                    );
+                }
+                imported.push(serde_json::json!({
+                    "popup_id": rec.popup_id,
+                    "name": rec.name,
+                    "pages": popup.pages.len(),
+                    "filters": popup.filters.len(),
+                    "expressions": popup.expressions.len(),
+                    "was_encrypted": popup.was_encrypted,
+                }));
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "config_path": cfg_sqlite.display().to_string(),
+                        "imported_count": imported.len(),
+                        "imported": imported,
+                    }))?
+                );
+            }
+            Ok(())
+        }
+
+        Commands::Antifraud {
+            db,
+            profile,
+            min_hands,
+            room,
+            save,
+            json,
+        } => {
+            let room_opt = parse_room_opt(room.as_deref())?;
+            let prof = resolve_cli_antifraud_profile(&profile)?;
+            let opts = RunProfileOptions {
+                min_hands,
+                room_filter: room_opt,
+                save_to_db: save,
+                ..Default::default()
+            };
+
+            let mut db_h = if save {
+                Database::open_or_create(&db)?
+            } else {
+                Database::open_read_only(&db)?
+            };
+            let report = run_profile(&db_h, &prof, None, &opts)?;
+            let mut saved_run_id = None;
+            if save {
+                let rec = save_research_run(
+                    &mut db_h,
+                    &format!("AntiFraud: {}", report.profile_label),
+                    "antifraud_run",
+                    "pokerdesk-cli",
+                    &report.profile_id,
+                    &serde_json::json!({
+                        "profile_id": report.profile_id,
+                        "min_hands": report.min_hands,
+                    }),
+                    &report,
+                )?;
+                saved_run_id = Some(rec.run_id);
+            }
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "saved_run_id": saved_run_id,
+                        "report": report,
+                    }))?
+                );
+            } else {
+                println!(
+                    "AntiFraud Profile '{}' (min_hands={}): scanned={} eligible={} reduce={} passed_all={} vetoed={}",
+                    report.profile_label,
+                    report.min_hands,
+                    report.players_scanned,
+                    report.players_meeting_min_hands,
+                    report.passed_reduce_count,
+                    report.passed_all_layers_count,
+                    report.vetoed_count
+                );
+                if let Some(rid) = saved_run_id {
+                    println!("Saved to meta.sqlite::research_runs as run #{rid}");
+                }
+                println!(
+                    "{:<22} {:<10} {:>8} {:>6} {:<38} {}",
+                    "Player", "Room", "Hands", "Pass", "Why", "Mark"
+                );
+                for row in report.rows.iter().take(50) {
+                    println!(
+                        "{:<22} {:<10} {:>8} {:>6} {:<38} {}",
+                        row.player_name,
+                        row.room,
+                        row.hands,
+                        if row.passed_all_layers { "YES" } else { "no" },
+                        row.why,
+                        row.human_mark.as_deref().unwrap_or("--")
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Commands::ScriptRun {
+            db,
+            script,
+            dll,
+            script_args,
+        } => {
+            if !script.is_file() {
+                bail!("script file not found: {}", script.display());
+            }
+            let db_abs = std::fs::canonicalize(&db).unwrap_or_else(|_| db.clone());
+            let before_max_run = Database::open_read_only(&db_abs)
+                .ok()
+                .and_then(|d| d.list_research_runs(None, 1, 0).ok())
+                .and_then(|v| v.first().map(|r| r.run_id))
+                .unwrap_or(0);
+
+            let mut cmd = Command::new("python");
+            cmd.arg(&script)
+                .args(&script_args)
+                .env("POKERDESK_DB", &db_abs);
+            if let Some(dll_p) = find_dll_near_exe(dll.as_deref()) {
+                let abs_dll = std::fs::canonicalize(&dll_p).unwrap_or(dll_p);
+                cmd.env("POKERDESK_DLL", abs_dll);
+            }
+
+            let status = cmd
+                .status()
+                .with_context(|| format!("failed to launch python for {}", script.display()))?;
+            if !status.success() {
+                bail!("script exited with status {status}");
+            }
+
+            if let Ok(d) = Database::open_read_only(&db_abs) {
+                if let Ok(runs) = d.list_research_runs(None, 20, 0) {
+                    let new_runs: Vec<_> = runs
+                        .into_iter()
+                        .filter(|r| r.run_id > before_max_run)
+                        .collect();
+                    if !new_runs.is_empty() {
+                        println!("New research_runs persisted to meta.sqlite:");
+                        for r in new_runs {
+                            println!("  run #{} [{}] {}", r.run_id, r.kind, r.title);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        Commands::Serve {
+            db_dir,
+            host,
+            port,
+            ui_dir,
+            config_dir,
+            dll,
+        } => {
+            let initial_db = db_dir.as_deref().and_then(resolve_initial_db_dir);
+            let dll_path = find_dll_near_exe(dll.as_deref());
+            let cfg = ServerConfig {
+                host,
+                port,
+                initial_db,
+                ui_dist_dir: Some(ui_dir),
+                dll_path,
+                ..Default::default()
+            };
+            if let Some(ref cdir) = config_dir {
+                let cfg_path = resolve_config_sqlite_path(Some(cdir));
+                start_server_with_config_path(cfg, cfg_path).await
+            } else {
+                start_server(cfg).await
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_all_required_subcommands() {
+        let cases: &[&[&str]] = &[
+            &["pokerdesk", "import", "db.pddb", "hands.txt", "more.zip"],
+            &["pokerdesk", "import", "db.pddb", "hands.txt", "--no-raw", "--threads", "4"],
+            &["pokerdesk", "info", "db.pddb"],
+            &["pokerdesk", "players", "db.pddb", "--limit", "50"],
+            &["pokerdesk", "hand", "db.pddb", "42", "--plain"],
+            &["pokerdesk", "hand", "db.pddb", "42", "--raw"],
+            &["pokerdesk", "hand", "db.pddb", "42", "--json"],
+            &["pokerdesk", "rollback", "db.pddb", "3"],
+            &["pokerdesk", "compact", "db.pddb"],
+            &["pokerdesk", "verify-money", "hands.txt"],
+            &["pokerdesk", "stats", "db.pddb", "--player", "Hero", "--pack", "888"],
+            &["pokerdesk", "stats", "db.pddb", "--player", "Hero", "--pack", "hud102"],
+            &[
+                "pokerdesk",
+                "hands",
+                "db.pddb",
+                "--player",
+                "Hero",
+                "--stat",
+                "CBET_FLOP",
+                "--set",
+                "act",
+                "--minus",
+                "FOLD_TO_XR_FLOP",
+            ],
+            &["pokerdesk", "h2n-scan", "C:\\Program Files\\Hand2Note\\Config"],
+            &["pokerdesk", "h2n-import", "C:\\Config", "all"],
+            &["pokerdesk", "antifraud", "db.pddb", "--profile", "wpn-mtt-v2"],
+            &["pokerdesk", "script-run", "db.pddb", "script.py"],
+            &["pokerdesk", "serve", "db.pddb", "--port", "8787", "--ui-dir", "ui/dist"],
+            &["pokerdesk", "serve", "--port", "8787", "--config-dir", "C:\\Temp\\cfg"],
+        ];
+        for argv in cases {
+            Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {:?}: {e}", argv));
+        }
+
+        // Verify --no-ev was removed (All-in EV is ALWAYS ON)
+        assert!(
+            Cli::try_parse_from(["pokerdesk", "import", "db.pddb", "hands.txt", "--no-ev"]).is_err(),
+            "--no-ev flag MUST NOT exist; All-in EV is always ON"
+        );
+    }
+}

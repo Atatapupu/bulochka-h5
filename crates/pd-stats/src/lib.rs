@@ -1,0 +1,2328 @@
+pub mod builtin_pack;
+pub mod distributions;
+pub mod drilldown;
+pub mod error;
+pub mod pot_report;
+pub mod query;
+pub mod vm;
+
+pub use builtin_pack::{
+    canonical_pack, default_registry, portrait_cubes_pack, PortraitCubesPack, PortraitGroup,
+};
+pub use distributions::{
+    buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges, combo_169_label,
+    compute_cell_distribution, compute_cell_distribution_with_hands,
+    compute_plain_cell_distribution, compute_plain_cell_distribution_with_hands,
+    compute_stats_and_distribution, default_buckets_for_basis, default_postflop_pot_buckets,
+    default_preflop_bb_buckets, default_raise_multiple_buckets, find_bucket_index,
+    h2n_postflop_pot_buckets, is_identity_value_expr, is_weak_strength_slot,
+    parse_combo_169_label, resolve_postflop_strength_slot, BxCounts, CategoryBucket, Cell169,
+    CellDistribution, CellDistributionRequest, ExtendedStatSummary, FcrCounts,
+    HandStrengthClassBucket, HistogramSpec, InlineDrilldownSpec, Matrix13x13,
+    PostflopCategoryBreakdown, PostflopDiagram19, SizingBasis, SizingBucket, SizingBucketDef,
+    SizingHistogram, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
+};
+pub use drilldown::{
+    audit_branch_closure_hands, collect_stat_sample_uids_batch, query_stat_hands,
+    query_stat_hands_with_minus_set, validate_branch_closure, BranchClosureAudit,
+    BranchClosureReport, BranchSummary, DrilldownEntry, DrilldownFilter, HandDrilldownResult,
+    HandSet,
+};
+pub use error::{Result, StatsError};
+pub use pot_report::{
+    compute_pot_report, pot_report_to_dashboard_json, query_pot_report_hands, FlopPlayersFilter,
+    NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult, PotHandsSort,
+    PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis, PotTopHand,
+    PotTypeFilter, StasFilterTag, TriFilter,
+};
+pub use query::{
+    canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, StackBasis,
+    StackFilter, Subject,
+};
+pub use vm::{
+    evaluate_expression_formula, parse_expression, pos_bit, ActionMask, ArithExpr, CmpOp,
+    EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef, HeroPrevMatch, LineAction, LineActor,
+    LineAnchor, LinePattern, LineStep, NumericField, PlainStatDef, PotType, Pred, StatAccumulator,
+    StatDef, StatEngine, StatRegistry, StatResult, StatScope, StatValueMode, StreetLineMatch,
+    StreetRole, BLINDS_POS_MASK, STEAL_POS_MASK,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pd_equity::classify::{enrich_hand, PostflopCategory};
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, CanonicalHand, Card, Currency, GameFormat,
+        GameType, HoleCards, Position, RawEvent, RawParsedHand, RawSeat, Room, Street, UNIT_SCALE,
+    };
+    use pd_storage::Database;
+    use std::path::PathBuf;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    fn temp_db_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "pd_stats_test_{tag}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn raise_ev(seat: u8, street: Street, to_amount: i64) -> RawEvent {
+        RawEvent {
+            actor_seat: seat,
+            street,
+            action: ActionKind::Raise,
+            amount: to_amount,
+            is_raise_to: true,
+            is_allin_marked: false,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        }
+    }
+
+    fn mk_hand(
+        hand_id: &str,
+        ts: i64,
+        room: Room,
+        format: GameFormat,
+        bb: i64,
+        seats: Vec<RawSeat>,
+        events: Vec<RawEvent>,
+        board_str: &str,
+        rake: i64,
+    ) -> CanonicalHand {
+        let mut bs = BoardSet::EMPTY;
+        if !board_str.is_empty() {
+            let cards: Vec<Card> = board_str
+                .split_whitespace()
+                .map(|s| Card::parse(s).unwrap())
+                .collect();
+            bs.set_board(0, &cards);
+        }
+        let raw = RawParsedHand {
+            room,
+            room_hand_id: hand_id.to_string(),
+            tournament_id: None,
+            table_name: "T1".into(),
+            game_type: GameType::Nlh,
+            format,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: seats[0].seat_no,
+            timestamp_utc: ts,
+            sb_units: bb / 2,
+            bb_units: bb,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: if format.is_tournament() { 10_900 } else { 0 },
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: rake,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats,
+            events,
+            boards: bs,
+            raw_text: format!("Hand #{hand_id}"),
+        };
+        let mut ch = canonicalize_and_verify(raw, 1, 1).expect("synthetic hand must verify");
+        enrich_hand(&mut ch);
+        ch
+    }
+
+    fn seat(no: u8, name: &str, stack: i64, cards: &str) -> RawSeat {
+        RawSeat {
+            seat_no: no,
+            player_name: name.into(),
+            starting_stack: stack,
+            bounty: 0,
+            hole_cards: if cards.is_empty() {
+                HoleCards::EMPTY
+            } else {
+                HoleCards::parse_tokens(cards)
+            },
+            is_hero: name == "Hero",
+            is_sitting_out: false,
+            showed_hand: !cards.is_empty(),
+            mucked_hand: false,
+        }
+    }
+
+    #[test]
+    fn ev_from_node_zero_on_fold_to_check_raise_and_exact_on_call() {
+        let dir = temp_db_dir("ev_node");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000; // $1.00
+
+        // Hand 1: BTN Hero opens 2.5bb, BB calls. Flop pot = 5.5bb ($5.50).
+        // BB checks, Hero cbets 2.5bb, BB check-raises to 7bb, Hero FOLDS!
+        // Hero full-hand net = -5.00 bb, EV from flop start = -2.50 bb, EV from decision node = 0.00 bb!
+        let h_fold_xr = mk_hand(
+            "xr_fold",
+            1_700_000_100,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Ah Kh"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                raise_ev(3, Street::Flop, 70_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 45_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 105_000),
+            ],
+            "7c 6d 2s",
+            0,
+        );
+
+        // Hand 2: Same check-raise spot, Hero CALLS 4.5bb and WINS at showdown (pot 19.5bb)!
+        // Hero put in 2.5 (pre) + 2.5 (cbet) + 4.5 (call XR) = 9.5bb; collects 19.5bb -> full-hand net = +10.00 bb!
+        // invested_before = 5.00 bb => ev_from_node = +10.00 + 5.00 = +15.00 bb (19.5bb won - 4.5bb call)!
+        let h_call_xr = mk_hand(
+            "xr_call",
+            1_700_000_200,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "As Ac"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, "Ks Qd"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                raise_ev(3, Street::Flop, 70_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Call, 45_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 195_000),
+            ],
+            "7c 6d 2s 9h 3c",
+            0,
+        );
+
+        db.ingest_hands("ev_node", vec![h_fold_xr, h_call_xr], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "Hero")
+            .unwrap()
+            .unwrap();
+
+        let mut reg = canonical_pack();
+        reg.register_plain(PlainStatDef::freq(
+            "CALL_XR_FLOP",
+            StatScope::Flop,
+            Pred::line("O1.x H.b O1.r").unwrap(),
+            Pred::ActionIs(ActionMask::CALL),
+            "Called flop check-raise",
+        ));
+        reg.register_expression(
+            ExpressionStatDef::parse("EV_FOLD_XR_NODE", "EVFromNodeBB(FOLD_TO_XR_FLOP)").unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse("EV_FOLD_XR_FLOP_START", "EVTotalNetBB(FOLD_TO_XR_FLOP, \"flop\")")
+                .unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse("EV_FOLD_XR_HAND", "EVTotalNetBB(FOLD_TO_XR_FLOP)").unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse("EV_CALL_XR_NODE", "EVFromNodeBB(CALL_XR_FLOP)").unwrap(),
+        );
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &[
+                "FOLD_TO_XR_FLOP",
+                "CALL_XR_FLOP",
+                "EV_FOLD_XR_NODE",
+                "EV_FOLD_XR_FLOP_START",
+                "EV_FOLD_XR_HAND",
+                "EV_CALL_XR_NODE",
+            ],
+        )
+        .unwrap();
+
+        let fold_xr = &res["FOLD_TO_XR_FLOP"];
+        assert_eq!(fold_xr.actions, 1);
+        assert_eq!(fold_xr.opps, 2);
+        assert_eq!(fold_xr.ev_from_node_bb_total, 0.0, "fold to XR must be EXACT 0.00 bb from node!");
+        assert!((fold_xr.net_bb_total - (-5.0)).abs() < 1e-9);
+        assert_eq!(res["EV_FOLD_XR_NODE"].value, Some(0.0));
+        assert!((res["EV_FOLD_XR_FLOP_START"].value.unwrap() - (-2.5)).abs() < 1e-9);
+        assert!((res["EV_FOLD_XR_HAND"].value.unwrap() - (-5.0)).abs() < 1e-9);
+        assert!((res["EV_CALL_XR_NODE"].value.unwrap() - 15.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sizing_histogram_55pct_exact_bp_13x13_and_6_categories() {
+        let dir = temp_db_dir("dist_55");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 100 * UNIT_SCALE; // 100 chips per BB
+
+        // Pot before flop bet = 1080 chips (10.80 bb):
+        // BTN opens to 540 (5.4 bb), SB folds (0? Let's post SB=50, BB=100, BTN raises to 515, SB folds, BB calls 415 => pot = 50 + 515 + 515 = 1080!).
+        // Flop: BB checks, BTN bets EXACTLY 594 chips => 594 / 1080 = 55.00% = 5500 bp!
+        // In IEEE 754 float: 594.0 / 1080.0 * 100.0 = 55.00000000000001 (classic PokerLens bug!).
+        // With integer ratio_bp: EXACT 5500 bp -> NOT in [45%, 55%), IN [55%, 67%)!
+        let h1 = mk_hand(
+            "exact55_monster",
+            1_700_001_000,
+            Room::GGPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "7s 7h"), // Set on 7c 6d 2s -> Monster!
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 515 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 415 * UNIT_SCALE),
+                // Flop pot = 1080 * UNIT_SCALE
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 594 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 594 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 1_080 * UNIT_SCALE),
+            ],
+            "7c 6d 2s",
+            0,
+        );
+
+        // Hand 2: Hero has As Ks on Qs 8s 2d -> Flush Draw (Draw category!), checks flop (miss on CBET_FLOP)
+        let h2 = mk_hand(
+            "draw_check",
+            1_700_001_100,
+            Room::GGPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "As Ks"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, "Qd Jc"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 550 * UNIT_SCALE),
+            ],
+            "Qs 8s 2d 4c 9h",
+            0,
+        );
+
+        // Hand 3: Hero has Ac Kd on Ah 9c 3d -> Top Pair Strong Kicker (Strong category!), cbets 33% pot
+        let h3 = mk_hand(
+            "strong_33",
+            1_700_001_200,
+            Room::GGPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "Ac Kd"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 275 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 175 * UNIT_SCALE),
+                // Flop pot = 600 * UNIT_SCALE, bet 198 = 33.00% (3300 bp -> [25%, 35%))
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 198 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 198 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 600 * UNIT_SCALE),
+            ],
+            "Ah 9c 3d",
+            0,
+        );
+
+        db.ingest_hands("dist_test", vec![h1, h2, h3], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::GGPoker, "Hero")
+            .unwrap()
+            .unwrap();
+        let reg = canonical_pack();
+
+        let dist = compute_cell_distribution(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            &CellDistributionRequest::default(),
+        )
+        .unwrap();
+
+        assert_eq!(dist.stat.opps, 3);
+        assert_eq!(dist.stat.actions, 2);
+
+        // Verify exact [lo, hi) sizing histogram on 594/1080 = 5500 bp!
+        let pot_hist = dist.histogram(SizingBasis::AmountToPot).unwrap();
+        assert_eq!(pot_hist.total_sized_actions, 2);
+        let b_25_35 = pot_hist.buckets.iter().find(|b| b.lo_bp == 2500).unwrap();
+        let b_45_55 = pot_hist.buckets.iter().find(|b| b.lo_bp == 4500).unwrap();
+        let b_55_67 = pot_hist.buckets.iter().find(|b| b.lo_bp == 5500).unwrap();
+        assert_eq!(b_25_35.count, 1, "198/600 = 3300 bp must land in [25%, 35%)");
+        assert_eq!(b_45_55.count, 0, "594/1080 = 5500 bp must NOT land in [45%, 55%)");
+        assert_eq!(b_55_67.count, 1, "594/1080 = 5500 bp MUST land in [55%, 67%)");
+        assert_eq!(b_55_67.min_size_bp, Some(5500));
+        assert_eq!(b_55_67.max_size_bp, Some(5500));
+        assert!((b_55_67.share_of_street.unwrap() - 50.0).abs() < 1e-9);
+
+        // Verify 13x13 matrix accumulation
+        assert_eq!(dist.matrix.known_hands, 3);
+        assert_eq!(dist.matrix.unknown_hands, 0);
+        let idx_77 = parse_combo_169_label("77").unwrap();
+        let idx_aks = parse_combo_169_label("AKs").unwrap();
+        let idx_ako = parse_combo_169_label("AKo").unwrap();
+        assert_eq!(dist.matrix.cell(idx_77).bet_raise, 1);
+        assert_eq!(dist.matrix.cell(idx_77).opps, 1);
+        assert_eq!(dist.matrix.cell(idx_aks).check, 1);
+        assert_eq!(dist.matrix.cell(idx_aks).actions, 0);
+        assert_eq!(dist.matrix.cell(idx_ako).bet_raise, 1);
+
+        // Verify 6 postflop categories
+        assert_eq!(dist.categories.classified_count, 3);
+        assert_eq!(dist.categories.get(PostflopCategory::Monster).count, 1);
+        assert_eq!(dist.categories.get(PostflopCategory::Monster).bet_raise, 1);
+        assert_eq!(dist.categories.get(PostflopCategory::Draw).count, 1);
+        assert_eq!(dist.categories.get(PostflopCategory::Draw).check, 1);
+        assert_eq!(dist.categories.get(PostflopCategory::Strong).count, 1);
+        assert_eq!(dist.categories.get(PostflopCategory::Strong).bet_raise, 1);
+
+        // Verify 1-click drilldown by sizing bucket, combo169, and category + Action/Miss/Opp + A minus B
+        let dd_bucket = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::bucket(SizingBasis::AmountToPot, b_55_67.index),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dd_bucket.total_count, 1);
+        assert_eq!(dd_bucket.hands[0].sizing_bp, Some(5500));
+
+        let dd_miss = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Miss,
+            None,
+            &DrilldownFilter::none(),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dd_miss.total_count, 1);
+        assert_eq!(dd_miss.hands[0].combo_169, Some(idx_aks));
+        assert_eq!(dd_miss.hands[0].postflop_category, Some(PostflopCategory::Draw));
+
+        let dd_cat = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Opportunity,
+            None,
+            &DrilldownFilter::category(PostflopCategory::Monster),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dd_cat.total_count, 1);
+        assert_eq!(dd_cat.hands[0].combo_169, Some(idx_77));
+
+        // Multi-combo 13x13 selection (union of 77 + AKs, excluding AKo)
+        let dd_multi = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Opportunity,
+            None,
+            &DrilldownFilter::combos(&[idx_77, idx_aks]),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dd_multi.total_count, 2);
+        let multi_combos: std::collections::BTreeSet<Option<u8>> =
+            dd_multi.hands.iter().map(|h| h.combo_169).collect();
+        assert!(multi_combos.contains(&Some(idx_77)));
+        assert!(multi_combos.contains(&Some(idx_aks)));
+        assert!(!multi_combos.contains(&Some(idx_ako)));
+
+        // Pagination zero-duplicate test across pages of size 1
+        let p0 = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Opportunity,
+            None,
+            &DrilldownFilter::none(),
+            1,
+            0,
+        )
+        .unwrap();
+        let p1 = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Opportunity,
+            None,
+            &DrilldownFilter::none(),
+            1,
+            1,
+        )
+        .unwrap();
+        let p2 = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Opportunity,
+            None,
+            &DrilldownFilter::none(),
+            1,
+            2,
+        )
+        .unwrap();
+        assert_eq!(p0.total_count, 3);
+        let uids: std::collections::HashSet<u64> = [
+            p0.hands[0].hand_uid,
+            p1.hands[0].hand_uid,
+            p2.hands[0].hand_uid,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(uids.len(), 3, "pagination must have ZERO duplicate hands");
+
+        // A minus B test: CBET_FLOP Opportunity minus CBET_FLOP Action == CBET_FLOP Miss!
+        let a_minus_b = query_stat_hands_with_minus_set(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Opportunity,
+            Some(("CBET_FLOP", HandSet::Action)),
+            &DrilldownFilter::none(),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(a_minus_b.total_count, 1);
+        assert_eq!(a_minus_b.hands[0].hand_uid, dd_miss.hands[0].hand_uid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expression_engine_all_functions_unrounded_nodata_and_drilldown() {
+        let dir = temp_db_dir("expr");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 3 hands:
+        // H1: Hero BTN raises 2.5bb, SB folds, BB folds -> won without SD (+1.5bb)
+        // H2: Hero BTN raises 2.5bb, SB folds, BB calls, checked down, Hero wins SD (+3.0bb)
+        // H3: Hero BTN folds (0bb)
+        let h1 = mk_hand(
+            "e1",
+            1_700_002_000,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Ah Qh"),
+                seat(2, "Sb", 100 * bb, ""),
+                seat(3, "Bb", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+        let h2 = mk_hand(
+            "e2",
+            1_700_002_100,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "As Ks"),
+                seat(2, "Sb", 100 * bb, ""),
+                seat(3, "Bb", 100 * bb, "9c 8c"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 55_000),
+            ],
+            "Ad 7d 2c 4h 3s",
+            0,
+        );
+        let h3 = mk_hand(
+            "e3",
+            1_700_002_200,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "7c 2d"),
+                seat(2, "Sb", 100 * bb, ""),
+                seat(3, "Bb", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 10_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands("expr", vec![h1, h2, h3], vec![]).unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::Poker888, "Hero")
+            .unwrap()
+            .unwrap();
+
+        let mut reg = default_registry();
+        // Register stat with dots and special characters!
+        reg.register_plain(PlainStatDef::freq(
+            "CL.RFI.BTN-v1",
+            StatScope::Preflop,
+            Pred::and(vec![Pred::Unopened, Pred::HeroPosIn(pos_bit(Position::Btn))]),
+            Pred::ActionIs(ActionMask::BET_OR_RAISE),
+            "dotted test stat",
+        ));
+        reg.register_expression(
+            ExpressionStatDef::parse(
+                "EXPR_EXACT_UNROUNDED",
+                "value(cl.rfi.btn-v1) * 3.0",
+            )
+            .unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse(
+                "EXPR_COMBO",
+                "if(Opps(VPIP) >= 3, Cases(VPIP) + WonAnyPotCases(HANDS) + WentToSDCases(HANDS) + WonAtSDCases(HANDS) + LostAtSDCases(HANDS), 0)",
+            )
+            .unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse(
+                "EXPR_ARGMIN",
+                "ArgMinIndex(Value(VPIP), 12.5, max(Value(W$SD), 50), min(99, 100))",
+            )
+            .unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse(
+                "EXPR_MONEY",
+                "AmountWon(HANDS) + AmountWonCurrency(HANDS)",
+            )
+            .unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse("EXPR_DIV_ZERO", "Cases(VPIP) / Opps(FIVEBET)").unwrap(),
+        );
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &[
+                "CL.RFI.BTN-v1",
+                "FIVEBET",
+                "EXPR_EXACT_UNROUNDED",
+                "EXPR_COMBO",
+                "EXPR_ARGMIN",
+                "EXPR_MONEY",
+                "EXPR_DIV_ZERO",
+            ],
+        )
+        .unwrap();
+
+        // 2/3 = 66.66666666666667% -> * 3.0 MUST be exact 200.0 (proves NO intermediate rounding!)
+        assert!((res["EXPR_EXACT_UNROUNDED"].value.unwrap() - 200.0).abs() < 1e-12);
+        // VPIP cases=2 + WonAnyPot=2 + WentToSD=1 + WonAtSD=1 + LostAtSD=0 => 6
+        assert_eq!(res["EXPR_COMBO"].value, Some(6.0));
+        // ArgMinIndex(66.667, 12.5, 100.0, 99.0) => index 1!
+        assert_eq!(res["EXPR_ARGMIN"].value, Some(1.0));
+        // Net BB = +1.5 + +3.0 + 0 = +4.5 bb; Net Currency = +$4.50 => sum = 9.0
+        assert!((res["EXPR_MONEY"].value.unwrap() - 9.0).abs() < 1e-9);
+        // Honest NO_DATA rule: FIVEBET has 0 opps -> pct=None, display="--", div-by-zero=None!
+        assert_eq!(res["FIVEBET"].opps, 0);
+        assert_eq!(res["FIVEBET"].pct, None);
+        assert_eq!(res["FIVEBET"].display_value(1), "--");
+        assert_eq!(res["EXPR_DIV_ZERO"].value, None);
+
+        // Identity wrapper expression drilldown resolves dependency plain stat `CL.RFI.BTN-v1` and returns its hands,
+        // while transformed/inverted expressions (`* 3.0`, `100 - Value(X)`) report dependencies without dumping misleading hands!
+        reg.register_expression(
+            ExpressionStatDef::parse("EXPR_IDENTITY_WRAPPER", "Value(CL.RFI.BTN-v1)").unwrap(),
+        );
+        reg.register_expression(
+            ExpressionStatDef::parse("EXPR_INVERTED", "100 - Value(CL.RFI.BTN-v1)").unwrap(),
+        );
+        let id_dd = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "EXPR_IDENTITY_WRAPPER",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::none(),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(id_dd.resolved_dependency_stats, vec!["CL.RFI.BTN-v1".to_string()]);
+        assert_eq!(id_dd.total_count, 2);
+
+        let expr_dd = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "EXPR_EXACT_UNROUNDED",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::none(),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(expr_dd.resolved_dependency_stats, vec!["CL.RFI.BTN-v1".to_string()]);
+        assert_eq!(expr_dd.total_count, 0);
+
+        let inv_dd = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "EXPR_INVERTED",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::none(),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(inv_dd.resolved_dependency_stats, vec!["CL.RFI.BTN-v1".to_string()]);
+        assert_eq!(inv_dd.total_count, 0);
+
+        // Cycle detection check
+        reg.register_expression(ExpressionStatDef::parse("CYC_A", "Value(CYC_B) + 1").unwrap());
+        reg.register_expression(ExpressionStatDef::parse("CYC_B", "Value(CYC_A) + 1").unwrap());
+        let cyc_err = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &["CYC_A"],
+        );
+        assert!(matches!(cyc_err, Err(StatsError::CyclicExpression(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn field_vs_field_predicates_unlimited_cross_street_line_and_allin_modes() {
+        let dir = temp_db_dir("advanced_vm");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // Deep 16-step multi-street hand (ZERO 12-step limit!) with exact cross-street actor_seat binding
+        // AND Hero facing an open with `2*open - bb <= 0.5*eff_stack`!
+        // Open = 3bb, eff_stack = 100bb -> 2*3 - 1 = 5 <= 50 (TRUE!).
+        // 16 non-fold steps across Preflop(4) + Flop(4) + Turn(4) + River(4) = 16 steps!
+        let h_long = mk_hand(
+            "long16",
+            1_700_003_000,
+            Room::CoinPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Ah Kh"),
+                seat(2, "Villain1", 100 * bb, "Qd Qc"),
+                seat(3, "BbPass", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                // Pre (4 non-fold steps): H raises 3bb, O1 raises 9bb, Bb folds, H raises 20bb, O1 calls 11bb
+                raise_ev(1, Street::Preflop, 30_000),
+                raise_ev(2, Street::Preflop, 90_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(1, Street::Preflop, 200_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 110_000),
+                // Flop (4 non-fold steps): O1 checks, H bets 5bb, O1 raises 12bb, H calls 7bb
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 50_000),
+                raise_ev(2, Street::Flop, 120_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Call, 70_000),
+                // Turn (4 non-fold steps): O1 checks, H bets 5bb, O1 raises 12bb, H calls 7bb
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Bet, 50_000),
+                raise_ev(2, Street::Turn, 120_000),
+                RawEvent::simple(1, Street::Turn, ActionKind::Call, 70_000),
+                // River (4 non-fold steps): O1 checks, H bets 5bb, O1 raises 12bb, H calls 7bb
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Bet, 50_000),
+                raise_ev(2, Street::River, 120_000),
+                RawEvent::simple(1, Street::River, ActionKind::Call, 70_000),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 1_130_000),
+            ],
+            "As 7c 2d 9h 3s",
+            0,
+        );
+
+        // Hand 2: H2N 1.5bb all-in toggle test: Hero has 11.0bb, opens to 10.0bb (leaves 1.0bb <= 1.5bb!)
+        // Under AllInMode::Strict => NOT all-in; under AllInMode::H2n15Bb => IS all-in!
+        let h_15bb = mk_hand(
+            "h2n_15bb",
+            1_700_003_100,
+            Room::CoinPoker,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "Hero", 110_000, "Ad Kd"), // 11.0 bb
+                seat(2, "Sb", 100 * bb, ""),
+                seat(3, "Bb", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 100_000), // leaves 1.0 bb behind!
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 90_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands("adv", vec![h_long, h_15bb], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::CoinPoker, "Hero")
+            .unwrap()
+            .unwrap();
+
+        let mut reg = canonical_pack();
+        // 15-step cross-street pattern before Hero's final river call (16th step!), binding O1 across all 4 streets!
+        let pat15 = LinePattern::parse_dsl(
+            "pre:H.r O1.r H.r O1.c flop:O1.x H.b O1.r H.c turn:O1.x H.b O1.r H.c river:O1.x H.b O1.r",
+            None,
+            LineAnchor::Exact,
+        )
+        .unwrap();
+        assert_eq!(pat15.steps.len(), 15, "must allow > 12 steps with zero cap");
+        reg.register_plain(PlainStatDef::freq(
+            "CROSS_STREET_15",
+            StatScope::River,
+            Pred::LineMatch(pat15),
+            Pred::ActionIs(ActionMask::CALL),
+            "15-step cross-street bound actor line",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "FIELD_VS_FIELD_4BET",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::cmp_expr("2*open - bb <= 0.5*eff_stack").unwrap(),
+                Pred::cmp_expr("spr >= 1.0").unwrap(),
+                Pred::cmp_field(NumericField::NBets, CmpOp::Eq, 2.0),
+            ]),
+            Pred::ActionIs(ActionMask::BET_OR_RAISE),
+            "Field-vs-field arithmetic predicate",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "OPEN_AI_MODE",
+            StatScope::Preflop,
+            Pred::Unopened,
+            Pred::and(vec![Pred::ActionIs(ActionMask::BET_OR_RAISE), Pred::IsModeAllIn]),
+            "Open all-in respecting AllInMode toggle",
+        ));
+
+        let strict_res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new().with_allin_mode(AllInMode::Strict),
+            &["CROSS_STREET_15", "FIELD_VS_FIELD_4BET", "OPEN_AI_MODE"],
+        )
+        .unwrap();
+        assert_eq!(strict_res["CROSS_STREET_15"].opps, 1);
+        assert_eq!(strict_res["CROSS_STREET_15"].actions, 1);
+        assert_eq!(strict_res["FIELD_VS_FIELD_4BET"].opps, 1);
+        assert_eq!(strict_res["FIELD_VS_FIELD_4BET"].actions, 1);
+        assert_eq!(strict_res["OPEN_AI_MODE"].opps, 2);
+        assert_eq!(strict_res["OPEN_AI_MODE"].actions, 0, "1bb remaining is NOT strict all-in");
+
+        let h2n_res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new().with_allin_mode(AllInMode::H2n15Bb),
+            &["OPEN_AI_MODE"],
+        )
+        .unwrap();
+        assert_eq!(h2n_res["OPEN_AI_MODE"].actions, 1, "1bb remaining IS H2N <=1.5bb all-in");
+
+        // Stack filter test: OwnStack in [10, 15] bb should match ONLY h_15bb
+        let stack_res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new().with_stack_filter(StackFilter::between(
+                StackBasis::OwnStack,
+                Some(10.0),
+                Some(15.0),
+            )),
+            &["HANDS"],
+        )
+        .unwrap();
+        assert_eq!(stack_res["HANDS"].opps, 1);
+
+        // Alias with date window test
+        let alias = Subject::alias(
+            "HeroAlias",
+            vec![AliasMember::with_range(
+                hero_id,
+                Some(1_700_003_050),
+                Some(1_700_003_200),
+            )],
+        );
+        let alias_res = StatEngine::compute(&db, &reg, &alias, &QueryFilter::new(), &["HANDS"]).unwrap();
+        assert_eq!(alias_res["HANDS"].opps, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_packs_counts_and_branch_closure_invariant() {
+        let canon = canonical_pack();
+        assert!(
+            canon.len() >= 73,
+            "canonical pack must have >= 73 stats, got {}",
+            canon.len()
+        );
+        for required in [
+            "HANDS",
+            "HANDS_NO_WALK",
+            "VPIP",
+            "PFR",
+            "VPIP_H2N",
+            "WTSD",
+            "WTSD_ALL_FLOPS",
+            "WSD",
+            "WSD_ALL",
+            "WWSF",
+            "BB_PER_100",
+            "BB_PER_100_NO_WALK",
+            "EV_BB_PER_100",
+            "RFI",
+            "RFI_UTG",
+            "RFI_BTN",
+            "RFI_SB",
+            "OPEN_LIMP",
+            "LIMP",
+            "LIMP_H2N",
+            "STEAL",
+            "ISO_RAISE",
+            "COLD_CALL",
+            "THREEBET",
+            "SQUEEZE",
+            "FOLD_TO_3BET",
+            "CALL_3BET",
+            "FOURBET",
+            "FOLD_TO_4BET_OF_OPENER",
+            "FIVEBET",
+            "CBET_FLOP",
+            "CBET_TURN",
+            "CBET_RIVER",
+            "DELAYED_CBET_TURN",
+            "FOLD_TO_CBET_FLOP",
+            "RAISE_CBET_FLOP",
+            "DONK_FLOP",
+            "PROBE_TURN",
+            "BET_VS_MISSED_CBET_FLOP",
+            "CHECK_RAISE_FLOP",
+            "AFQ",
+        ] {
+            assert!(canon.get(required).is_some(), "missing canonical stat {required}");
+        }
+
+        let cubes = portrait_cubes_pack();
+        assert_eq!(cubes.axis_count(), 102, "portrait-cubes must contain all 102 HUD axes");
+        assert_eq!(cubes.groups.len(), 7);
+        for key in &cubes.stat_keys {
+            assert!(
+                cubes.registry.get(key).is_some(),
+                "portrait-cubes axis '{key}' missing from registry"
+            );
+        }
+
+        // Verify branch closure invariant on Fold + Call + Raise vs CBet Flop (and HU outcomes WS+LS+WN+LN)
+        let dir = temp_db_dir("closure");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 3 hands facing CBet Flop (Hero in BB called BTN open):
+        // Hand 1: Hero folds to cbet -> LN HU
+        // Hand 2: Hero calls cbet and wins SD -> WS HU
+        // Hand 3: Hero raises cbet, BTN folds -> WN HU
+        let h_fold = mk_hand(
+            "cl1",
+            1_700_004_000,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "Jh Td"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 55_000),
+            ],
+            "As 8c 3d",
+            0,
+        );
+        let h_call = mk_hand(
+            "cl2",
+            1_700_004_100,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, "Kd Jc"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "Ah 8h"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 95_000),
+            ],
+            "As 8c 3d 5s 2c",
+            0,
+        );
+        let h_raise = mk_hand(
+            "cl3",
+            1_700_004_200,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "3h 3c"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                raise_ev(3, Street::Flop, 65_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 45_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 95_000),
+            ],
+            "As 8c 3d",
+            0,
+        );
+
+        db.ingest_hands("closure", vec![h_fold, h_call, h_raise], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "Hero")
+            .unwrap()
+            .unwrap();
+
+        let reg = default_registry();
+        let audit_cbet = audit_branch_closure_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &["FOLD_TO_CBET_FLOP", "CALL_CBET_FLOP", "RAISE_CBET_FLOP"],
+        )
+        .unwrap();
+        assert!(audit_cbet.report.is_closed);
+        assert!(audit_cbet.report.shared_denominator);
+        assert_eq!(audit_cbet.report.sum_actions, 3);
+        assert_eq!(audit_cbet.report.expected_opps, 3);
+        assert!((audit_cbet.report.sum_pct.unwrap() - 100.0).abs() < 1e-9);
+        assert!(audit_cbet.uncovered_hand_uids.is_empty());
+        assert!(audit_cbet.overlapped_hand_uids.is_empty());
+
+        let audit_hu = audit_branch_closure_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &["WS HU", "LS HU", "WN HU", "LN HU"],
+        )
+        .unwrap();
+        assert!(audit_hu.report.is_closed);
+        assert_eq!(audit_hu.report.sum_actions, 3);
+        assert!(audit_hu.uncovered_hand_uids.is_empty());
+        assert!(audit_hu.overlapped_hand_uids.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_100k_hands_single_player_under_50ms() {
+        let dir = temp_db_dir("bench100k");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // Build 4 realistic hand templates (preflop fold, RFI steal, SRP flop cbet fold, SRP flop cbet->call->SD)
+        // and clone into 100,000 unique hands for a single player!
+        let tpl_fold = mk_hand(
+            "t0",
+            1_700_100_000,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "7c 2d"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 10_000),
+            ],
+            "",
+            0,
+        );
+        let tpl_steal = mk_hand(
+            "t1",
+            1_700_100_001,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "As Jd"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+        let tpl_cbet = mk_hand(
+            "t2",
+            1_700_100_002,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Kh Qh"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 18_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 18_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 55_000),
+            ],
+            "Ks 7d 2c",
+            0,
+        );
+        let tpl_sd = mk_hand(
+            "t3",
+            1_700_100_003,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Ac Kc"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, "Qs Jd"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 95_000),
+            ],
+            "Ah 9c 4d 2s 6h",
+            0,
+        );
+        let templates = [tpl_fold, tpl_steal, tpl_cbet, tpl_sd];
+
+        let total_hands: usize = 100_000;
+        let mut batch: Vec<CanonicalHand> = Vec::with_capacity(total_hands);
+        for i in 0..total_hands {
+            let mut ch = templates[i & 3].clone();
+            ch.hand_rec.dedup_key = (i as u64).wrapping_add(1);
+            ch.hand_rec.timestamp_utc = 1_700_100_000 + i as i64;
+            ch.room_hand_id.clear();
+            ch.raw_text.clear();
+            batch.push(ch);
+        }
+        db.ingest_hands("bench100k", batch, vec![]).unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::Poker888, "Hero")
+            .unwrap()
+            .unwrap();
+
+        let reg = canonical_pack();
+        let core_stats = [
+            "HANDS",
+            "VPIP",
+            "PFR",
+            "RFI",
+            "RFI_BTN",
+            "STEAL",
+            "THREEBET",
+            "FOLD_TO_3BET",
+            "CBET_FLOP",
+            "CBET_FLOP_SRP_HU_IP",
+            "CBET_TURN",
+            "WTSD",
+            "WSD",
+            "WWSF",
+            "AFQ",
+            "BB_PER_100",
+            "EV_BB_PER_100",
+        ];
+
+        // Warm up thread pool once
+        let warmup = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &core_stats,
+        )
+        .unwrap();
+        assert_eq!(warmup["HANDS"].opps, 100_000);
+        assert_eq!(warmup["VPIP"].actions, 75_000);
+        assert_eq!(warmup["RFI_BTN"].actions, 75_000);
+        assert_eq!(warmup["CBET_FLOP"].opps, 50_000);
+        assert_eq!(warmup["CBET_FLOP"].actions, 50_000);
+        assert_eq!(warmup["WTSD"].actions, 25_000);
+        assert_eq!(warmup["WSD"].actions, 25_000);
+
+        let n_runs = 5usize;
+        let mut times_ms = Vec::with_capacity(n_runs);
+        for _ in 0..n_runs {
+            let t0 = Instant::now();
+            let r = StatEngine::compute(
+                &db,
+                &reg,
+                &Subject::player(hero_id),
+                &QueryFilter::new(),
+                &core_stats,
+            )
+            .unwrap();
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(r["HANDS"].opps, 100_000);
+            times_ms.push(elapsed_ms);
+        }
+        let mean_ms = times_ms.iter().sum::<f64>() / (n_runs as f64);
+        let min_ms = times_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_ms = times_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        eprintln!(
+            "[pd-stats bench 100k hands x {} core stats] n={n_runs}, mean={mean_ms:.2} ms, min..max={min_ms:.2}..{max_ms:.2} ms",
+            core_stats.len()
+        );
+        assert!(
+            mean_ms < 50.0,
+            "100k single-player scan exceeded 50ms target: mean={mean_ms:.2}ms (min..max={min_ms:.2}..{max_ms:.2}ms)"
+        );
+
+        // Also benchmark all 102 portrait-cubes HUD axes + single-pass cell distribution (histograms + 13x13 + 6 categories)!
+        let cubes = portrait_cubes_pack();
+        let cube_refs: Vec<&str> = cubes.stat_keys.iter().map(|s| s.as_str()).collect();
+        let mut cube_times = Vec::with_capacity(n_runs);
+        for _ in 0..n_runs {
+            let t0 = Instant::now();
+            let r = StatEngine::compute(
+                &db,
+                &cubes.registry,
+                &Subject::player(hero_id),
+                &QueryFilter::new(),
+                &cube_refs,
+            )
+            .unwrap();
+            assert_eq!(r["VPIP"].opps, 100_000);
+            cube_times.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        let cube_mean = cube_times.iter().sum::<f64>() / (n_runs as f64);
+        let cube_min = cube_times.iter().copied().fold(f64::INFINITY, f64::min);
+        let cube_max = cube_times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        eprintln!(
+            "[pd-stats bench 100k hands x {} portrait-cubes] n={n_runs}, mean={cube_mean:.2} ms, min..max={cube_min:.2}..{cube_max:.2} ms",
+            cube_refs.len()
+        );
+
+        let mut dist_times = Vec::with_capacity(n_runs);
+        for _ in 0..n_runs {
+            let t0 = Instant::now();
+            let d = compute_cell_distribution(
+                &db,
+                &reg,
+                &Subject::player(hero_id),
+                &QueryFilter::new(),
+                "CBET_FLOP",
+                &CellDistributionRequest::default(),
+            )
+            .unwrap();
+            assert_eq!(d.stat.opps, 50_000);
+            assert_eq!(d.matrix.known_hands, 50_000);
+            assert_eq!(d.categories.classified_count, 50_000);
+            dist_times.push(t0.elapsed().as_secs_f64() * 1_000.0);
+        }
+        let dist_mean = dist_times.iter().sum::<f64>() / (n_runs as f64);
+        let dist_min = dist_times.iter().copied().fold(f64::INFINITY, f64::min);
+        let dist_max = dist_times.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        eprintln!(
+            "[pd-stats bench 100k hands cell-dist (5 hists + 13x13 + 6 cats)] n={n_runs}, mean={dist_mean:.2} ms, min..max={dist_min:.2}..{dist_max:.2} ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vpip_preflop_only_wtsd_all_flops_preflop_allin_and_hh888_position_parity() {
+        let dir = temp_db_dir("wave2_regressions");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 1. BB checks preflop, calls flop bet -> VPIP MUST be FALSE (postflop call must NOT leak into VPIP!)
+        let h_bb_check_call_flop = mk_hand(
+            "reg_vpip",
+            1_700_200_000,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "9h 8h"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 10_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Bet, 25_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::UncalledReturn, 25_000),
+                RawEvent::simple(1, Street::Turn, ActionKind::Collect, 55_000),
+            ],
+            "As 8d 2c Kd",
+            0,
+        );
+
+        // 2. Preflop all-in with 0 Street::Flop events but full 5-card board -> WTSD_ALL_FLOPS MUST be 1/1!
+        let h_preflop_allin_sd = mk_hand(
+            "reg_allin_sd",
+            1_700_200_100,
+            Room::Poker888,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 20 * bb, "As Ac"),
+                seat(2, "BbV", 20 * bb, "Ks Kc"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 195_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 190_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 400_000),
+            ],
+            "7c 6d 2s 9h 3c",
+            0,
+        );
+
+        // 3. 7-max hand where Hero is first to act (m=4 non-blinds -> UTG+2 under hh888 canon!)
+        let h_7max = mk_hand(
+            "reg_7max",
+            1_700_200_200,
+            Room::Poker888,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "Hero", 100 * bb, "Ah Kh"),
+                seat(5, "LjV", 100 * bb, ""),
+                seat(6, "HjV", 100 * bb, ""),
+                seat(7, "CoV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(4, Street::Preflop, 25_000),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(7, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands(
+            "wave2_reg",
+            vec![h_bb_check_call_flop, h_preflop_allin_sd, h_7max],
+            vec![],
+        )
+        .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::Poker888, "Hero")
+            .unwrap()
+            .unwrap();
+
+        let reg = canonical_pack();
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &[
+                "VPIP",
+                "WTSD",
+                "WTSD_ALL_FLOPS",
+                "RFI_SB",
+                "RFI_BTN",
+                "RFI_UTG",
+                "RFI_UTG+2",
+            ],
+        )
+        .unwrap();
+
+        // H1 (BB check + flop call) is NOT VPIP; H2 & H3 are VPIP => 2/3!
+        assert_eq!(res["VPIP"].opps, 3);
+        assert_eq!(res["VPIP"].actions, 2, "postflop call after BB check must NOT count as VPIP");
+        // H1 saw flop + acted flop (folded turn -> not wtsd); H2 all-in preflop -> saw_flop=true & wtsd=true, acted_flop=false!
+        assert_eq!(res["WTSD"].opps, 1);
+        assert_eq!(res["WTSD"].actions, 0);
+        assert_eq!(res["WTSD_ALL_FLOPS"].opps, 2, "preflop all-in with board must count in WTSD_ALL_FLOPS");
+        assert_eq!(res["WTSD_ALL_FLOPS"].actions, 1);
+        // HU button in H2 maps to RFI_SB (NOT RFI_BTN); 7-max first seat in H3 maps to RFI_UTG+2 (NOT RFI_UTG)!
+        assert_eq!(res["RFI_SB"].actions, 1);
+        assert_eq!(res["RFI_BTN"].opps, 0);
+        assert_eq!(res["RFI_UTG+2"].actions, 1);
+        assert_eq!(res["RFI_UTG"].opps, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_per_player_matches_single_player_and_known_cards_filter() {
+        let dir = temp_db_dir("per_player_known");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // H1: Hero has known cards [Ah Kh], opens BTN, BB calls & checks, Hero cbets, BB folds
+        let h1 = mk_hand(
+            "pp1",
+            1_700_050_100,
+            Room::CoinPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Ah Kh"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 55_000),
+            ],
+            "As 7d 2c",
+            0,
+        );
+        // H2: Hero has NO known hole cards (mucked / observer database!), still opens BTN and cbets
+        let h2 = mk_hand(
+            "pp2",
+            1_700_050_200,
+            Room::CoinPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 55_000),
+            ],
+            "Ks 8d 3c",
+            0,
+        );
+
+        db.ingest_hands("pp_test", vec![h1, h2], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::CoinPoker, "Hero").unwrap().unwrap();
+        let bb_id = db.resolve_player_id(Room::CoinPoker, "BbV").unwrap().unwrap();
+
+        let mut reg = canonical_pack();
+        reg.register_expression(
+            ExpressionStatDef::parse("PFR_X_2", "Value(PFR) * 2.0").unwrap(),
+        );
+
+        let all_by_player = StatEngine::compute_per_player(
+            &db,
+            &reg,
+            &QueryFilter::new(),
+            &["VPIP", "PFR", "CBET_FLOP", "PFR_X_2"],
+            2,
+            None,
+        )
+        .unwrap();
+
+        assert!(all_by_player.contains_key(&hero_id));
+        assert!(all_by_player.contains_key(&bb_id));
+
+        for pid in [hero_id, bb_id] {
+            let single = StatEngine::compute(
+                &db,
+                &reg,
+                &Subject::player(pid),
+                &QueryFilter::new(),
+                &["VPIP", "PFR", "CBET_FLOP", "PFR_X_2"],
+            )
+            .unwrap();
+            let batch = &all_by_player[&pid];
+            for k in ["VPIP", "PFR", "CBET_FLOP", "PFR_X_2"] {
+                assert_eq!(batch[k].actions, single[k].actions, "mismatch actions for {k}");
+                assert_eq!(batch[k].opps, single[k].opps, "mismatch opps for {k}");
+                assert_eq!(batch[k].value, single[k].value, "mismatch value for {k}");
+            }
+        }
+
+        // Known hole cards filter: all action hands = 2, known-cards-only = 1 (H1 with Ah Kh!)
+        let dd_all = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::none(),
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dd_all.total_count, 2);
+
+        let mut known_only = DrilldownFilter::none();
+        known_only.only_with_hole_cards = true;
+        let dd_known = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &known_only,
+            10,
+            0,
+        )
+        .unwrap();
+        assert_eq!(dd_known.total_count, 1);
+        assert_eq!(dd_known.hands[0].hole_len, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disjoint_room_filter_and_own_vs_facing_sizing_consistency() {
+        let dir = temp_db_dir("disjoint_and_sizing_v507");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // CoinPoker hand where Hero (50bb) opens BTN and checks back flop (0 cbet actions, 1 cbet opp!)
+        let h1 = mk_hand(
+            "ds1",
+            1_700_060_100,
+            Room::CoinPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 50 * bb, "Ah Kh"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Bet, 30_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::UncalledReturn, 30_000),
+                RawEvent::simple(1, Street::Turn, ActionKind::Collect, 55_000),
+            ],
+            "As 7d 2c 4h",
+            0,
+        );
+        db.ingest_hands("ds_test", vec![h1], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::CoinPoker, "Hero").unwrap().unwrap();
+        let reg = canonical_pack();
+
+        // 1) Disjoint Subject::RoomFilter(PokerStars) + QueryFilter.rooms=[CoinPoker] MUST return 0 opps!
+        let mut qf_coin = QueryFilter::new();
+        qf_coin.rooms = vec![Room::CoinPoker];
+        let res_disjoint = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::RoomFilter(vec![Room::PokerStars]),
+            &qf_coin,
+            &["VPIP", "PFR"],
+        )
+        .unwrap();
+        assert_eq!(res_disjoint["VPIP"].opps, 0);
+        assert_eq!(res_disjoint["PFR"].opps, 0);
+
+        // 2) Own-bet stat CBET_FLOP with 0 actions MUST keep is_facing_bet == false (never flip to facing!)
+        let dist = compute_cell_distribution(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            &CellDistributionRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(dist.stat.opps, 1);
+        assert_eq!(dist.stat.actions, 0);
+        assert!(
+            dist.histograms.iter().all(|h| !h.is_facing_bet),
+            "own-bet stat CBET_FLOP must never flip to facing-bet histogram on 0 actions"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h2n3_parity_vm_invariants() {
+        let dir = temp_db_dir("h2n3_parity_vm_w3");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // Hand 1: Unpaired broadway flop Ks Qs Ts; Flop B -> O:R -> H:3B -> O:4B -> H:Call!
+        // Tests: (a) distinct board ranks (Flop_bbb matches Ks Qs Ts), (b) once-per-hand any_opp/any_act
+        // on `O:Raise -> H:Call` across compute, drilldown, and distributions, (c) HeroLastActionOnStreet (p4).
+        let h1 = mk_hand(
+            "w3_h1",
+            1_700_070_001,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "As Js"),
+                seat(2, "Villain", 100 * bb, "Kc Qh"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                raise_ev(2, Street::Flop, 60_000),
+                raise_ev(1, Street::Flop, 120_000),
+                raise_ev(2, Street::Flop, 240_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Call, 120_000),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 530_000),
+            ],
+            "Ks Qs Ts 2d 3c",
+            0,
+        );
+
+        // Hand 2: Paired broadway flop Ks Kd Js (only 2 distinct ranks -> MUST NOT match Flop_bbb ThirdCard Q..T!)
+        // Also tests CallIsAllIn: Hero (50bb) faces 45bb shove from SB? Wait: 3-player hand where
+        // UTG (45bb) shoves, Hero on BTN (50bb) calls, BB (30bb) folds -> eff_stack_at_decision == 45bb <= to_call (45bb)!
+        let h2 = mk_hand(
+            "w3_h2",
+            1_700_070_002,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "Hero", 50 * bb, "Ad Ac"),
+                seat(2, "UtgShover", 45 * bb, "Kh Qd"),
+                seat(3, "BbShort", 30 * bb, "7c 2d"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                // Seat 1 is BTN (acts first preflop in 3-handed!), let's make Seat 1 BB? Wait:
+                // Let's keep standard order: BTN=1 (50bb), SB=2 (45bb), BB=3 (30bb).
+                // BTN limps? No: make 4-handed or let SB=2 shove after BTN folds? Wait: Hero must face the shove with BB behind!
+                // In 3-handed: BTN acts 1st, SB acts 2nd, BB acts 3rd. So if BTN=2 shoves 45bb, SB=1 (Hero, 50bb) calls, BB=3 (30bb) folds!
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 20_000),
+            ],
+            "Ks Kd Js 4d 5c",
+            0,
+        );
+
+        // Hand 3: Exact 3-player effective all-in Call test:
+        // Seat 1 = BTN (45bb, shoves 45bb), Seat 2 = SB (Hero, 50bb, calls 44.5bb), Seat 3 = BB (30bb, folds).
+        // At Hero's decision, BB is still live (other_active_opps == 1), Hero has 49.5bb > 44.5bb,
+        // YET eff_stack_at_decision = 44.5bb <= to_call (44.5bb) => CallIsAllIn MUST be true!
+        let h3 = mk_hand(
+            "w3_h3",
+            1_700_070_003,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "BtnShover", 45 * bb, "Kh Qd"),
+                seat(2, "Hero", 50 * bb, "Ad Ac"),
+                seat(3, "BbShort", 30 * bb, "7c 2d"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 45 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 445_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 910_000),
+            ],
+            "Ks Kd Js 4d 5c",
+            0,
+        );
+
+        // Hand 4: Short Hero (3.5bb) facing non-allin 2bb open (leaving 1.5bb behind) with deep BB (50bb):
+        // Even in H2n15Bb mode, CallIsAllIn MUST be false (villain did NOT shove!).
+        let h4 = mk_hand(
+            "w3_h4",
+            1_700_070_004,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "BtnOpen", 50 * bb, "Qh Jh"),
+                seat(2, "Hero", 35_000, "9s 9c"),
+                seat(3, "BbDeep", 50 * bb, "2c 3d"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 20_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands("w3_test", vec![h1, h2, h3, h4], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+
+        let mut reg = StatRegistry::new();
+        // 1) Flop_bbb: HighCard A..T (bits 11..=15) & SecondCard K..T (bits 19..=22) & ThirdCard Q..T (bits 26..=28)
+        let bbb_mask = (0b11111u64 << 11) | (0b1111u64 << 19) | (0b111u64 << 26);
+        reg.register_plain(PlainStatDef::freq(
+            "FLOP_BBB",
+            StatScope::Hand,
+            Pred::True,
+            Pred::H2nFlopBoardMask(bbb_mask),
+            "Unpaired 3-broadway flop",
+        ));
+        // 2) Flop Call vs Raise (once-per-hand, no p3)
+        reg.register_plain(PlainStatDef::freq(
+            "FLOP_CALL_VS_RAISE",
+            StatScope::Flop,
+            Pred::and(vec![
+                Pred::line_on(Street::Flop, "O.r", LineAnchor::Suffix).unwrap(),
+                Pred::cmp_field(NumericField::ToCallBb, CmpOp::Gt, 0.0),
+            ]),
+            Pred::ActionIs(ActionMask::CALL),
+            "Flop call vs raise (once-per-hand any_act)",
+        ));
+        // 3) Flop Bet with HeroLastActionOnStreet (p4) — Hero bet flop then 3-bet then called, so Bet is NOT last!
+        reg.register_plain(PlainStatDef::freq(
+            "FLOP_BET_LAST",
+            StatScope::Flop,
+            Pred::cmp_field(NumericField::ToCallBb, CmpOp::Eq, 0.0),
+            Pred::and(vec![
+                Pred::ActionIs(ActionMask::BET),
+                Pred::HeroLastActionOnStreet,
+            ]),
+            "Flop bet that is Hero's last action on flop",
+        ));
+        // 4) Call vs Push (p34 CallIsAllIn)
+        reg.register_plain(PlainStatDef::freq(
+            "CV_PUSH",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::cmp_field(NumericField::ToCallBb, CmpOp::Gt, 0.0),
+                Pred::CallIsAllIn,
+            ]),
+            Pred::ActionIs(ActionMask::CALL),
+            "Call vs push (effective all-in)",
+        ));
+        // 5) Zero-action stat used inside compound EV formula (must evaluate to 0.0, not NO_DATA!)
+        reg.register_plain(PlainStatDef::freq(
+            "ZERO_ACT_STAT",
+            StatScope::Preflop,
+            Pred::True,
+            Pred::False,
+            "Always 0 actions",
+        ));
+        reg.register_expression(
+            ExpressionStatDef::parse(
+                "COMPOUND_EV_ZERO",
+                "EVFromNodeBB(ZERO_ACT_STAT) / (Cases(ZERO_ACT_STAT) + 0.0001) + AmountWon(ZERO_ACT_STAT) + 42.0",
+            )
+            .unwrap(),
+        );
+
+        let mut qf_h2n = QueryFilter::new();
+        qf_h2n.allin_mode = AllInMode::H2n15Bb;
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &qf_h2n,
+            &[
+                "FLOP_BBB",
+                "FLOP_CALL_VS_RAISE",
+                "FLOP_BET_LAST",
+                "CV_PUSH",
+                "ZERO_ACT_STAT",
+                "COMPOUND_EV_ZERO",
+            ],
+        )
+        .unwrap();
+
+        // Only h1 (Ks Qs Ts) matches Flop_bbb; h2 & h3 (Ks Kd Js) are paired and MUST NOT match!
+        assert_eq!(res["FLOP_BBB"].actions, 1, "paired Ks Kd Js must not match Flop_bbb");
+        // h1 had B -> O:R -> H:3B -> O:4B -> H:Call => 1 opp, 1 action!
+        assert_eq!(res["FLOP_CALL_VS_RAISE"].opps, 1);
+        assert_eq!(res["FLOP_CALL_VS_RAISE"].actions, 1);
+        // h1 Hero bet flop then acted twice more => HeroLastActionOnStreet is false on that Bet!
+        assert_eq!(res["FLOP_BET_LAST"].opps, 1);
+        assert_eq!(res["FLOP_BET_LAST"].actions, 0);
+        // Only h3 (45bb shove with 30bb BB behind) is CallIsAllIn; h4 (3.5bb vs 2bb non-allin open) is NOT!
+        assert_eq!(res["CV_PUSH"].opps, 1);
+        assert_eq!(res["CV_PUSH"].actions, 1);
+        // 0-action ActionProfit/AmountWon must return 0.0 instead of NO_DATA poisoning compound formulas!
+        assert_eq!(res["COMPOUND_EV_ZERO"].value, Some(42.0));
+
+        // Verify drilldown & distributions agree 100% with StatEngine::compute on FLOP_CALL_VS_RAISE!
+        let drill_act = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &qf_h2n,
+            "FLOP_CALL_VS_RAISE",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::default(),
+            50,
+            0,
+        )
+        .unwrap();
+        let drill_miss = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &qf_h2n,
+            "FLOP_CALL_VS_RAISE",
+            HandSet::Miss,
+            None,
+            &DrilldownFilter::default(),
+            50,
+            0,
+        )
+        .unwrap();
+        assert_eq!(drill_act.total_count, 1, "drilldown Action must find the 2nd-raise Call hand");
+        assert_eq!(drill_miss.total_count, 0, "drilldown Miss must NOT include a hand that called the 2nd raise");
+
+        let dist = compute_cell_distribution(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &qf_h2n,
+            "FLOP_CALL_VS_RAISE",
+            &CellDistributionRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(dist.stat.opps, 1);
+        assert_eq!(dist.stat.actions, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_drilldown_and_cached_3d_dispatch_parity() {
+        let dir = temp_db_dir("inline_dd_3d_parity_v5025");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // Build 6 segments (triggers segment-parallel streaming paths!) with varied Preflop/Flop/Turn/River lines
+        for seg_i in 0..6u32 {
+            let mut seg_hands = Vec::new();
+            for j in 0..8u32 {
+                let idx = seg_i * 8 + j;
+                let ts = 1_700_800_000 + (idx as i64) * 30;
+                let hero_cards = if idx % 2 == 0 { "Ah Kh" } else { "" };
+                let hero_raises_river = idx % 3 == 0;
+                let mut evs = vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    raise_ev(1, Street::Preflop, 25_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                    RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::River, ActionKind::Bet, 40_000),
+                ];
+                if hero_raises_river {
+                    evs.push(raise_ev(1, Street::River, 120_000));
+                    evs.push(RawEvent::simple(3, Street::River, ActionKind::Fold, 0));
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::UncalledReturn, 80_000));
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::Collect, 175_000));
+                } else {
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::Call, 40_000));
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::Show, 0));
+                    evs.push(RawEvent::simple(3, Street::River, ActionKind::Show, 0));
+                    evs.push(RawEvent::simple(1, Street::River, ActionKind::Collect, 175_000));
+                }
+                seg_hands.push(mk_hand(
+                    &format!("par_{idx}"),
+                    ts,
+                    Room::PokerStars,
+                    GameFormat::Cash,
+                    bb,
+                    vec![
+                        seat(1, if idx % 2 == 0 { "HeroA" } else { "HeroB" }, 100 * bb, hero_cards),
+                        seat(2, "SbV", 100 * bb, ""),
+                        seat(3, "BbV", 100 * bb, "Qs Js"),
+                    ],
+                    evs,
+                    "As 7d 2c 9h 4s",
+                    0,
+                ));
+            }
+            db.ingest_hands(&format!("seg_{seg_i}.txt"), seg_hands, vec![]).unwrap();
+        }
+        assert_eq!(db.segments().len(), 6);
+
+        let hero_a = db.resolve_player_id(Room::PokerStars, "HeroA").unwrap().unwrap();
+        let hero_b = db.resolve_player_id(Room::PokerStars, "HeroB").unwrap().unwrap();
+        let alias = Subject::Alias {
+            name: "TwoHeroes".into(),
+            members: vec![AliasMember::unbounded(hero_a), AliasMember::unbounded(hero_b)],
+        };
+
+        let mut reg = canonical_pack();
+        // Add H2N-style positional + Exact/Contiguous LineMatch stats across Preflop, Flop, Turn, River!
+        let pf_open_btn = LinePattern {
+            street: Some(Street::Preflop),
+            cross_street: false,
+            anchor: LineAnchor::Exact,
+            steps: vec![],
+        };
+        let pf_r_vs_bb = LinePattern {
+            street: Some(Street::Preflop),
+            cross_street: false,
+            anchor: LineAnchor::Contiguous,
+            steps: vec![
+                LineStep::simple(LineActor::Hero, LineAction::Raise),
+                LineStep::simple(LineActor::AnyOpp, LineAction::Call),
+            ],
+        };
+        let flop_x_b_c = LinePattern {
+            street: Some(Street::Flop),
+            cross_street: false,
+            anchor: LineAnchor::Contiguous,
+            steps: vec![
+                LineStep::simple(LineActor::AnyOpp, LineAction::Check),
+                LineStep::simple(LineActor::Hero, LineAction::Bet),
+                LineStep::simple(LineActor::AnyOpp, LineAction::Call),
+            ],
+        };
+        reg.register_plain(PlainStatDef::freq(
+            "H2N_BTN_RFI_EXACT",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::LineMatch(pf_open_btn),
+            ]),
+            Pred::ActionIs(ActionMask::RAISE),
+            "Exact unopened BTN preflop line",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "H2N_RIVER_RAISE_VS_PROBE_BTN",
+            StatScope::River,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::cmp_field(NumericField::ToCallBb, CmpOp::Gt, 0.0),
+                Pred::RaiseAvail,
+                Pred::LineMatch(pf_r_vs_bb.clone()),
+                Pred::LineMatch(flop_x_b_c.clone()),
+            ]),
+            Pred::ActionIs(ActionMask::RAISE),
+            "River raise vs probe after RvsBB + Flop x-b-c",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "H2N_RIVER_CALL_VS_PROBE_BTN",
+            StatScope::River,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::cmp_field(NumericField::ToCallBb, CmpOp::Gt, 0.0),
+                Pred::LineMatch(pf_r_vs_bb),
+                Pred::LineMatch(flop_x_b_c),
+            ]),
+            Pred::ActionIs(ActionMask::CALL),
+            "River call vs probe after RvsBB + Flop x-b-c",
+        ));
+
+        let qf = QueryFilter::new();
+        let dist_req = CellDistributionRequest::default();
+
+        // 1. Verify single-pass `compute_cell_distribution_with_hands` matches `query_stat_hands_with_minus_set`
+        //    AND `StatEngine::compute` 100% across Alias & AllPlayers, Hand & Decision scopes, Action/Miss/Opp & only_with_hole_cards!
+        for subject in [&alias, &Subject::AllPlayers] {
+            let batch_res = StatEngine::compute(
+                &db,
+                &reg,
+                subject,
+                &qf,
+                &[
+                    "HANDS",
+                    "VPIP",
+                    "CBET_FLOP",
+                    "H2N_BTN_RFI_EXACT",
+                    "H2N_RIVER_RAISE_VS_PROBE_BTN",
+                    "H2N_RIVER_CALL_VS_PROBE_BTN",
+                ],
+            )
+            .unwrap();
+            assert_eq!(batch_res["H2N_BTN_RFI_EXACT"].actions, 48);
+            assert_eq!(batch_res["H2N_RIVER_RAISE_VS_PROBE_BTN"].opps, 48);
+            assert_eq!(batch_res["H2N_RIVER_RAISE_VS_PROBE_BTN"].actions, 16);
+            assert_eq!(batch_res["H2N_RIVER_CALL_VS_PROBE_BTN"].actions, 32);
+
+            for stat_id in ["VPIP", "CBET_FLOP", "H2N_RIVER_RAISE_VS_PROBE_BTN"] {
+                for set in [HandSet::Action, HandSet::Miss, HandSet::Opportunity] {
+                    for only_cards in [false, true] {
+                        let spec = InlineDrilldownSpec {
+                            set,
+                            only_with_hole_cards: only_cards,
+                            sizing_basis: SizingBasis::AmountToPot,
+                            is_facing_bet: None,
+                            limit: 20,
+                            offset: 5,
+                        };
+                        let (dist, dd_inline_opt) = compute_cell_distribution_with_hands(
+                            &db,
+                            &reg,
+                            subject,
+                            &qf,
+                            stat_id,
+                            &dist_req,
+                            Some(&spec),
+                        )
+                        .unwrap();
+                        let dd_inline = dd_inline_opt.unwrap();
+                        assert_eq!(dist.stat.actions, batch_res[stat_id].actions);
+                        assert_eq!(dist.stat.opps, batch_res[stat_id].opps);
+
+                        let use_facing = dist
+                            .histograms
+                            .iter()
+                            .find(|h| h.basis == SizingBasis::AmountToPot)
+                            .or_else(|| dist.histograms.first())
+                            .map(|h| h.is_facing_bet);
+                        let dd_filter = DrilldownFilter {
+                            sizing_basis: Some(SizingBasis::AmountToPot),
+                            only_with_hole_cards: only_cards,
+                            is_facing_bet: use_facing,
+                            ..Default::default()
+                        };
+                        let dd_ref = query_stat_hands_with_minus_set(
+                            &db,
+                            &reg,
+                            subject,
+                            &qf,
+                            stat_id,
+                            set,
+                            None,
+                            &dd_filter,
+                            20,
+                            5,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            dd_inline.total_count, dd_ref.total_count,
+                            "total_count mismatch stat={stat_id} set={set:?} cards={only_cards}"
+                        );
+                        assert_eq!(dd_inline.hands.len(), dd_ref.hands.len());
+                        for (a, b) in dd_inline.hands.iter().zip(dd_ref.hands.iter()) {
+                            assert_eq!(a.hand_uid, b.hand_uid);
+                            assert_eq!(a.player_id, b.player_id);
+                            assert_eq!(a.seat_idx, b.seat_idx);
+                            assert_eq!(a.sizing_bp, b.sizing_bp);
+                            assert_eq!(a.is_action, b.is_action);
+                            assert_eq!(a.postflop_category, b.postflop_category);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Verify `CompiledBatch` with `enable_line_cache = true` vs `false` produces 100% identical results!
+        let plain_defs: Vec<PlainStatDef> = [
+            "H2N_BTN_RFI_EXACT",
+            "H2N_RIVER_RAISE_VS_PROBE_BTN",
+            "H2N_RIVER_CALL_VS_PROBE_BTN",
+        ]
+        .iter()
+        .map(|id| reg.get_plain(id).unwrap().clone())
+        .collect();
+        let b_cached = vm::CompiledBatch::compile_with_options(&plain_defs, 0, true);
+        let b_plain = vm::CompiledBatch::compile_with_options(&plain_defs, 0, false);
+        let cf = qf.compile(&Subject::AllPlayers);
+        let mut acc_c = vec![vm::StatAccumulator::default(); plain_defs.len()];
+        let mut acc_p = vec![vm::StatAccumulator::default(); plain_defs.len()];
+        let mut sc_c = vm::HandScratch::new();
+        let mut sc_p = vm::HandScratch::new();
+        let mut f_c = vec![0u32; plain_defs.len()];
+        let mut f_p = vec![0u32; plain_defs.len()];
+        let mut lc = vec![0u32; b_cached.cached_lines.len()];
+        let mut ep = 0u32;
+        for seg in db.segments() {
+            let hands = seg.hands();
+            for rec in seg.read_all_player_hands_ephemeral().unwrap() {
+                let h = &hands[rec.hand_local_idx as usize];
+                let evs = seg.read_hand_events(h).unwrap();
+                ep += 1;
+                b_cached.eval_hand_into_cached(h, &rec, &evs, &cf, &mut sc_c, &mut f_c, &mut lc, ep, &mut acc_c);
+                b_plain.eval_hand_into(h, &rec, &evs, &cf, &mut sc_p, &mut f_p, ep, &mut acc_p);
+            }
+        }
+        for i in 0..plain_defs.len() {
+            assert_eq!(acc_c[i].actions, acc_p[i].actions);
+            assert_eq!(acc_c[i].opps, acc_p[i].opps);
+            assert!((acc_c[i].ev_from_node_bb_total - acc_p[i].ev_from_node_bb_total).abs() < 1e-9);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

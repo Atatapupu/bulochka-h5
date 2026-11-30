@@ -1,0 +1,1718 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, FolderOpen, GitCompare, Play, Save, Search } from 'lucide-react';
+import { api } from '../api/client';
+import type {
+  AntiFraudPortraitResponse,
+  AntiFraudProfileSummary,
+  AntiFraudReason,
+  AntiFraudRosterItem,
+  AntiFraudRunResponse,
+  AntiFraudSimilarityResponse,
+  FilterSpec,
+  PlayerDto,
+  PlayerMarkKind,
+  SimilarityPair,
+} from '../api/types';
+import { useI18n } from '../i18n';
+import { cleanPath, fmtInt, fmtNum, fmtPct, fmtSigned, roomLabel } from '../utils/format';
+import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
+import { PdSelect } from '../components/PdSelect';
+
+const ROW_H = 44;
+
+function isSyntheticMetaReason(r: AntiFraudReason): boolean {
+  const id = (r.rule_id || r.label || '').toLowerCase();
+  const thr = (r.threshold || '').toLowerCase();
+  return (
+    id === 'pass-reduce' ||
+    id === 'pass-prove' ||
+    id === 'pass-veto' ||
+    thr.includes('pass-reduce|pass-prove')
+  );
+}
+
+function layerLabel(layer: string, lang: 'ru' | 'en'): string {
+  const en = lang === 'en';
+  switch ((layer || '').toLowerCase()) {
+    case 'reduce':
+      return en ? 'Reduce' : 'Отбор';
+    case 'prove':
+      return en ? 'Prove' : 'Подтверждение';
+    case 'veto':
+      return en ? 'Veto' : 'Вето';
+    default:
+      return layer;
+  }
+}
+
+function thresholdLabel(thr: string, lang: 'ru' | 'en'): string {
+  const en = lang === 'en';
+  const low = (thr || '').trim().toLowerCase();
+  if (low === 'info') return en ? 'info' : 'справочно';
+  if (low === 'prove') return en ? 'prove rule' : 'критерий подтверждения';
+  if (low === 'veto') return en ? 'veto rule' : 'критерий вето';
+  if (low === 'reduce') return en ? 'reduce rule' : 'критерий отбора';
+  return thr;
+}
+
+/** Clarifies backend veto wording so "cleared by veto rule" never reads backwards. */
+function normalizeWhyText(why?: string | null): string {
+  if (!why) return '';
+  return why.replace(/^Снято вето:/i, 'Снят вето-правилом:');
+}
+
+function markBadge(mark: string | null | undefined, lang: 'ru' | 'en'): { cls: string; label: string } | null {
+  const en = lang === 'en';
+  switch ((mark || '').toLowerCase()) {
+    case 'review':
+      return { cls: 'gold', label: en ? 'Review' : 'На проверке' };
+    case 'flagged':
+      return { cls: 'red', label: en ? 'Flagged' : 'Подозрение' };
+    case 'false':
+      return { cls: '', label: en ? 'Cleared' : 'Снято' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Unified honest screening status palette (veto = cleared by human-like veto rule -> muted grey, NEVER red!).
+ */
+function verdictBadge(verdict: AntiFraudRosterItem['verdict'], lang: 'ru' | 'en') {
+  const en = lang === 'en';
+  switch (verdict) {
+    case 'review':
+      return { cls: 'gold', label: en ? 'Review' : 'На разбор' };
+    case 'watch':
+      return { cls: 'blue', label: en ? 'Watch' : 'Наблюдение' };
+    case 'vetoed':
+      return { cls: '', label: en ? 'Vetoed' : 'Снят (вето)' };
+    default:
+      return { cls: 'green', label: en ? 'Clear' : 'Чисто' };
+  }
+}
+
+function similarityFlagRu(flag: string, lang: 'ru' | 'en' = 'ru'): string {
+  const en = lang === 'en';
+  switch (flag) {
+    case 'high_similarity':
+      return en ? 'High Similarity' : 'Высокое сходство';
+    case 'coseat':
+    case 'elevated_coseat':
+      return en ? 'Shared Tables' : 'Общие столы';
+    case 'account_change':
+    case 'temporal_handoff':
+      return en ? 'Account Handoff' : 'Смена аккаунта';
+    case 'chipdump':
+    case 'h2h_transfer_anomaly':
+      return en ? 'H2H Anomaly' : 'Аномалия H2H';
+    case 'softplay_signal':
+      return en ? 'Low H2H Aggression' : 'Низкая агрессия H2H';
+    default:
+      return flag;
+  }
+}
+
+function profileMinHands(p?: AntiFraudProfileSummary | null): number {
+  if (!p) return 0;
+  const alt = (p as AntiFraudProfileSummary & { minHands?: number }).minHands;
+  return p.min_hands_default || alt || 0;
+}
+
+function countCoveredComponents(c: SimilarityPair['components']): number {
+  let n = 0;
+  if (c.pre_stats != null) n++;
+  if (c.pre_ranges != null) n++;
+  if (c.open_sizes != null) n++;
+  if (c.post_stats != null) n++;
+  if (c.post_sizes != null) n++;
+  if (c.post_by_hand != null) n++;
+  return n;
+}
+
+/* ============================================================================
+ * 1. Field Screening Panel (Real JSON Profiles: Отбор → Подтверждение → Вето)
+ * ============================================================================ */
+
+export interface FieldScreeningPanelProps {
+  dbKey: string;
+  filter: FilterSpec | null;
+  onOpenHand: (handUid: number, handList: number[]) => void;
+  onInspectSimilarity: (playerId: number, playerName: string) => void;
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
+  dbKey,
+  filter,
+  onOpenHand,
+  onInspectSimilarity,
+  onNotify,
+}) => {
+  const { lang, tr } = useI18n();
+  const [profiles, setProfiles] = useState<AntiFraudProfileSummary[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = useState(false);
+  const [profileId, setProfileId] = useState<string>('');
+  const [customJsonPath, setCustomJsonPath] = useState('');
+  const [pickingJson, setPickingJson] = useState(false);
+  const [minHands, setMinHands] = useState(500);
+
+  const [runData, setRunData] = useState<AntiFraudRunResponse | null>(null);
+  const [running, setRunning] = useState(false);
+
+  const [search, setSearch] = useState('');
+  const [verdictFilter, setVerdictFilter] = useState<string>('all');
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportH, setViewportH] = useState(460);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+
+  const [selectedPlayer, setSelectedPlayer] = useState<AntiFraudRosterItem | null>(null);
+  const [markDraft, setMarkDraft] = useState<PlayerMarkKind>('review');
+  const [noteDraft, setNoteDraft] = useState('');
+  const [showAllEvidence, setShowAllEvidence] = useState(false);
+  const [savingMark, setSavingMark] = useState(false);
+
+  useEffect(() => {
+    setShowAllEvidence(false);
+  }, [selectedPlayer?.player_id]);
+
+  const runAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    runAbortRef.current?.abort();
+    setRunData(null);
+    setSelectedPlayer(null);
+    setRunning(false);
+    setSearch('');
+    setVerdictFilter('all');
+    setMarkDraft('review');
+    setNoteDraft('');
+    setProfilesLoaded(false);
+    const ac = new AbortController();
+    api
+      .listAntifraudProfiles()
+      .then((res) => {
+        if (ac.signal.aborted) return;
+        setProfiles(res.profiles);
+        if (res.profiles.length > 0) {
+          const picked = res.profiles.find((p) => p.id === profileId) ?? res.profiles[0];
+          setProfileId(picked.id);
+          const defMin = profileMinHands(picked);
+          if (defMin > 0) {
+            setMinHands(defMin);
+          }
+        } else {
+          setProfileId('');
+        }
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setProfiles([]);
+      })
+      .finally(() => {
+        if (!ac.signal.aborted) setProfilesLoaded(true);
+      });
+    return () => {
+      ac.abort();
+      runAbortRef.current?.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbKey]);
+
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const update = () => setViewportH(el.clientHeight || 460);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [Boolean(runData)]);
+
+  const activeProfile = profiles.find((p) => p.id === profileId);
+
+  const handleRunScreening = async () => {
+    const pathArg = customJsonPath.trim();
+    if (!profileId && !pathArg) {
+      onNotify('bad', tr('Выберите JSON-профиль или укажите путь к файлу профиля', 'Select a JSON profile or enter a profile path'));
+      return;
+    }
+    runAbortRef.current?.abort();
+    const ac = new AbortController();
+    runAbortRef.current = ac;
+    setRunning(true);
+    try {
+      const res = await api.runAntifraud(
+        {
+          profile_id: pathArg ? undefined : profileId || undefined,
+          profile_path: pathArg || null,
+          min_hands: minHands,
+          filter,
+        },
+        ac.signal
+      );
+      if (ac.signal.aborted) return;
+      setRunData(res);
+      if (res.roster.length > 0) {
+        const first = res.roster[0];
+        setSelectedPlayer(first);
+        setMarkDraft((first.mark as PlayerMarkKind) || 'review');
+        setNoteDraft(first.note || '');
+      } else {
+        setSelectedPlayer(null);
+      }
+      const reviewCnt = res.roster.filter((r) => r.verdict === 'review').length;
+      onNotify(
+        'good',
+        tr(
+          `Скрининг завершён за ${Math.round(res.run_ms)} мс: проверено ${res.evaluated_players}, на разбор ${reviewCnt}`,
+          `Screening completed in ${Math.round(res.run_ms)} ms: evaluated ${res.evaluated_players}, for review ${reviewCnt}`
+        )
+      );
+    } catch (err: unknown) {
+      if (ac.signal.aborted) return;
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска скрининга', 'Screening failed'));
+    } finally {
+      if (!ac.signal.aborted) setRunning(false);
+    }
+  };
+
+  const handleSaveMark = async () => {
+    if (!selectedPlayer) return;
+    setSavingMark(true);
+    try {
+      await api.saveMark({
+        room: selectedPlayer.room,
+        player_name: selectedPlayer.player_name,
+        mark: markDraft,
+        note: noteDraft,
+      });
+      setRunData((prev) =>
+        prev
+          ? {
+              ...prev,
+              roster: prev.roster.map((r) =>
+                r.player_id === selectedPlayer.player_id
+                  ? { ...r, mark: markDraft === 'clear' ? null : markDraft, note: noteDraft }
+                  : r
+              ),
+            }
+          : prev
+      );
+      setSelectedPlayer((p) =>
+        p ? { ...p, mark: markDraft === 'clear' ? null : markDraft, note: noteDraft } : p
+      );
+      onNotify('good', `Пометка для ${selectedPlayer.player_name} сохранена`);
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : 'Ошибка сохранения пометки');
+    } finally {
+      setSavingMark(false);
+    }
+  };
+
+  const verdictCounts = useMemo(() => {
+    const counts = { all: 0, review: 0, watch: 0, vetoed: 0, clear: 0 };
+    if (!runData) return counts;
+    counts.all = runData.roster.length;
+    for (const r of runData.roster) {
+      counts[r.verdict] = (counts[r.verdict] || 0) + 1;
+    }
+    return counts;
+  }, [runData]);
+
+  // Honest calibration warning banner when room mismatches OR sample < profile.min_hands_default
+  const calibrationWarning = useMemo(() => {
+    if (!activeProfile) return null;
+    const profRoom = (activeProfile.room || '').toLowerCase();
+    const profMin = profileMinHands(activeProfile);
+
+    if (!runData) {
+      if (profMin > 0 && minHands < profMin) {
+        return `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; задан порог ${fmtInt(minHands)} рук.`;
+      }
+      return null;
+    }
+
+    const rosterRooms = Array.from(new Set(runData.roster.map((r) => r.room.toLowerCase())));
+    const roomMismatch = Boolean(
+      profRoom && rosterRooms.length > 0 && !rosterRooms.includes(profRoom)
+    );
+    const minObserved = runData.pool_summary.min_hands;
+    const maxObserved = runData.pool_summary.max_hands;
+    const belowMin = profMin > 0 && ((minObserved != null && minObserved < profMin) || minHands < profMin);
+
+    if (!roomMismatch && !belowMin) return null;
+    const roomsStr = rosterRooms.map(roomLabel).join(', ') || 'нет игроков';
+    const rangeStr =
+      minObserved != null && maxObserved != null
+        ? `${fmtInt(minObserved)}–${fmtInt(maxObserved)} рук`
+        : `порог ${fmtInt(minHands)} рук`;
+    return `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; текущая выборка: ${roomsStr}, ${rangeStr}.`;
+  }, [activeProfile, minHands, runData]);
+
+  const filteredRoster = useMemo(() => {
+    if (!runData) return [];
+    const q = search.trim().toLowerCase();
+    return runData.roster.filter((r) => {
+      if (verdictFilter !== 'all' && r.verdict !== verdictFilter) return false;
+      if (q && !r.player_name.toLowerCase().includes(q) && !r.room.toLowerCase().includes(q)) {
+        return false;
+      }
+      return true;
+    });
+  }, [runData, search, verdictFilter]);
+
+  const totalH = filteredRoster.length * ROW_H;
+  const startIdx = Math.max(0, Math.floor(scrollTop / ROW_H) - 6);
+  const visibleCount = Math.ceil(viewportH / ROW_H) + 12;
+  const endIdx = Math.min(filteredRoster.length, startIdx + visibleCount);
+  const visibleSlice = filteredRoster.slice(startIdx, endIdx);
+
+  // Deduplicate reasons sharing identical label (combine layer badges so the same stat never repeats twice!)
+  const selectedMergedReasons = useMemo(() => {
+    if (!selectedPlayer) return [];
+    const real = selectedPlayer.reasons.filter((r) => !isSyntheticMetaReason(r));
+    const grouped = new Map<
+      string,
+      {
+        label: string;
+        layers: string[];
+        observed: number | null;
+        thresholds: string[];
+        sample: number;
+        triggered: boolean;
+      }
+    >();
+
+    for (const rs of real) {
+      const key = rs.label.trim().toLowerCase();
+      const layerRu = layerLabel(rs.layer, lang);
+      const thrRu = thresholdLabel(rs.threshold, lang);
+      const isTriggered =
+        rs.passed === true ||
+        rs.status === 'matched' ||
+        rs.status === 'veto' ||
+        /сработало|совпадение/i.test(rs.threshold);
+
+      const existing = grouped.get(key);
+      if (existing) {
+        if (!existing.layers.includes(layerRu)) existing.layers.push(layerRu);
+        if (thrRu && !existing.thresholds.includes(thrRu)) existing.thresholds.push(thrRu);
+        if (existing.observed == null && rs.observed != null) existing.observed = rs.observed;
+        existing.sample = Math.max(existing.sample, rs.sample);
+        if (isTriggered) existing.triggered = true;
+      } else {
+        grouped.set(key, {
+          label: rs.label,
+          layers: [layerRu],
+          observed: rs.observed,
+          thresholds: thrRu ? [thrRu] : [],
+          sample: rs.sample,
+          triggered: isTriggered,
+        });
+      }
+    }
+
+    return Array.from(grouped.values()).sort((a, b) => Number(b.triggered) - Number(a.triggered));
+  }, [selectedPlayer]);
+
+  const profileMinDefault = profileMinHands(activeProfile);
+
+  return (
+    <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {/* Compact Profile Runner Bar */}
+      <div className="pd-panel" style={{ padding: '9px 12px', display: 'grid', gap: 8 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+          {profiles.length > 0 ? (
+            <PdSelect
+              size="sm"
+              ariaLabel="JSON-профиль скрининга"
+              style={{ minWidth: 220 }}
+              value={profileId}
+              options={profiles.map((p) => ({
+                value: p.id,
+                label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
+              }))}
+              onChange={(val) => {
+                setProfileId(val);
+                setCustomJsonPath('');
+                const found = profiles.find((p) => p.id === val);
+                const defMin = profileMinHands(found);
+                if (defMin > 0) setMinHands(defMin);
+              }}
+            />
+          ) : (
+            <span className="dim" style={{ fontSize: 12.5 }}>
+              {profilesLoaded
+                ? tr('JSON-профили не найдены — укажите файл профиля:', 'No JSON profiles found — choose a profile file:')
+                : tr('Поиск профилей...', 'Loading profiles...')}
+            </span>
+          )}
+
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--dim)' }}>
+            {tr('Мин. рук:', 'Min hands:')}
+            <input
+              className="pd-input"
+              type="number"
+              style={{ width: 84, height: 29 }}
+              value={minHands}
+              onChange={(e) => setMinHands(Math.max(1, Number(e.target.value) || 100))}
+            />
+          </label>
+
+          <button
+            type="button"
+            className={`pd-btn sm ${customJsonPath.trim() ? 'active' : 'ghost'}`}
+            disabled={pickingJson}
+            onClick={async () => {
+              setPickingJson(true);
+              try {
+                const res = await api.pickFiles({
+                  title: tr('Выбрать JSON-профиль скрининга', 'Select JSON Screening Profile'),
+                  multiple: false,
+                  filters: [{ name: tr('JSON профили', 'JSON Profiles'), extensions: ['json'] }],
+                });
+                if (!res.cancelled && res.paths.length > 0) {
+                  setCustomJsonPath(cleanPath(res.paths[0]));
+                }
+              } catch (err: unknown) {
+                onNotify('bad', err instanceof Error ? err.message : tr('Не удалось открыть диалог выбора JSON', 'Failed to open JSON picker'));
+              } finally {
+                setPickingJson(false);
+              }
+            }}
+            title={tr('Выбрать свой JSON-профиль в Проводнике Windows', 'Select a JSON profile file')}
+          >
+            <FolderOpen size={13} />
+            {pickingJson ? tr('Выбор...', 'Picking...') : tr('Файл JSON…', 'JSON File…')}
+          </button>
+
+          <button
+            type="button"
+            className="pd-btn sm gold"
+            disabled={running || (!profileId && !customJsonPath.trim())}
+            onClick={() => void handleRunScreening()}
+            style={{ marginLeft: 'auto' }}
+          >
+            <Play size={13} />
+            {running ? tr('Проверка...', 'Running...') : tr('Запустить профиль', 'Run Profile')}
+          </button>
+        </div>
+
+        {customJsonPath.trim() || profiles.length === 0 ? (
+          <div className="form-inline">
+            <input
+              className="pd-input mono"
+              style={{ flex: '1 1 320px', fontSize: 12 }}
+              value={customJsonPath}
+              onChange={(e) => setCustomJsonPath(e.target.value)}
+              placeholder={tr('Выберите JSON-профиль кнопкой «Файл JSON…» или вставьте путь', 'Choose a JSON profile or paste a path')}
+            />
+            {customJsonPath.trim() ? (
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                onClick={() => setCustomJsonPath('')}
+              >
+                {tr('Сбросить', 'Clear')}
+              </button>
+            ) : null}
+          </div>
+        ) : activeProfile?.source_path ? (
+          <div className="faint" style={{ fontSize: 11.5 }}>
+            {tr('Отбор → Подтверждение → Вето', 'Reduce → Prove → Veto')} · {cleanPath(activeProfile.source_path)}
+          </div>
+        ) : null}
+      </div>
+
+      {/* Honest Calibration Warning Banner (when room or sample < profile calibration) */}
+      {calibrationWarning ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            padding: '7px 12px',
+            borderRadius: 9,
+            border: '1px solid var(--accent-border)',
+            background: 'var(--accent-bg)',
+            color: 'var(--accent)',
+            fontSize: 12.5,
+            fontWeight: 550,
+          }}
+        >
+          <AlertTriangle size={14} style={{ flex: 'none' }} />
+          <span>{calibrationWarning}</span>
+        </div>
+      ) : null}
+
+      {/* Virtualized Roster + Player Evidence Drawer (NO duplicate summary chip bar!) */}
+      <div className={`af-split ${selectedPlayer ? 'with-detail' : ''}`}>
+        <div className="pd-panel scroll-col">
+          <div style={{ padding: '7px 10px', borderBottom: '1px solid var(--line)', display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+            <div style={{ position: 'relative', flex: '1 1 170px', display: 'flex', alignItems: 'center' }}>
+              <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)' }} />
+              <input
+                className="pd-input"
+                style={{ width: '100%', paddingLeft: 28, height: 28 }}
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={tr('Поиск игрока...', 'Search player...')}
+              />
+            </div>
+            <div className="pd-seg">
+              {(['all', 'review', 'watch', 'vetoed', 'clear'] as const).map((vf) => (
+                <button
+                  key={vf}
+                  type="button"
+                  aria-pressed={verdictFilter === vf}
+                  onClick={() => setVerdictFilter(vf)}
+                >
+                  {vf === 'all'
+                    ? `${tr('Все', 'All')} (${verdictCounts.all})`
+                    : vf === 'review'
+                      ? `${tr('На разбор', 'Review')} (${verdictCounts.review})`
+                      : vf === 'watch'
+                        ? `${tr('Наблюд.', 'Watch')} (${verdictCounts.watch})`
+                        : vf === 'vetoed'
+                          ? `${tr('Снят вето', 'Vetoed')} (${verdictCounts.vetoed})`
+                          : `${tr('Чисто', 'Clear')} (${verdictCounts.clear})`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="af-virt-head">
+            <span>{tr('Игрок / Рум', 'Player / Room')}</span>
+            <span className="num">{tr('Рук', 'Hands')}</span>
+            <span className="num">VPIP / PFR</span>
+            <span className="num">EV bb/100</span>
+            <span>{tr('Сигналы слоёв', 'Layer Signals')}</span>
+            <span className="num">{tr('Статус', 'Status')}</span>
+          </div>
+
+          {!runData ? (
+            <div className="pd-empty" style={{ margin: 'auto' }}>
+              {profiles.length > 0
+                ? tr('Выберите JSON-профиль и нажмите «Запустить профиль» для скрининга поля.', 'Choose a JSON profile and click "Run Profile" to screen the field.')
+                : tr('Укажите путь к JSON-профилю и нажмите «Запустить профиль».', 'Select a JSON profile file and click "Run Profile".')}
+            </div>
+          ) : filteredRoster.length === 0 ? (
+            <div className="pd-empty" style={{ margin: 'auto' }}>
+              {tr('Нет игроков под выбранный фильтр.', 'No players match this filter.')}
+            </div>
+          ) : (
+            <div
+              ref={viewportRef}
+              className="af-virt-viewport"
+              onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+            >
+              <div style={{ height: totalH, position: 'relative' }}>
+                {visibleSlice.map((row, i) => {
+                  const realIdx = startIdx + i;
+                  const vb = verdictBadge(row.verdict, lang);
+                  const mb = markBadge(row.mark, lang);
+                  const isSel = selectedPlayer?.player_id === row.player_id;
+                  const isBelowCalib = profileMinDefault > 0 && row.hands < profileMinDefault;
+                  const realReasons = row.reasons.filter((rs) => !isSyntheticMetaReason(rs));
+                  const leadReason = realReasons[0];
+                  const whyText = normalizeWhyText(row.why);
+                  return (
+                    <div
+                      key={row.player_id}
+                      className={`af-virt-row ${isSel ? 'selected' : ''}`}
+                      style={{
+                        top: realIdx * ROW_H,
+                        opacity: isBelowCalib && !isSel ? 0.5 : 1,
+                      }}
+                      onClick={() => {
+                        setSelectedPlayer(row);
+                        setMarkDraft((row.mark as PlayerMarkKind) || 'review');
+                        setNoteDraft(row.note || '');
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontWeight: 650, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {row.player_name}
+                        </div>
+                        <div className="faint" style={{ fontSize: 11 }}>{roomLabel(row.room)}</div>
+                      </div>
+                      <span
+                        className="num"
+                        style={isBelowCalib ? { color: 'var(--faint)' } : undefined}
+                        title={
+                          isBelowCalib
+                            ? `Ниже порога калибровки профиля (${fmtInt(profileMinDefault)} рук)`
+                            : undefined
+                        }
+                      >
+                        {fmtInt(row.hands)}
+                      </span>
+                      <span className="num" style={{ color: 'var(--text)' }}>
+                        {fmtPct(row.vpip_pct, 0)} / {fmtPct(row.pfr_pct, 0)}
+                      </span>
+                      <span
+                        className="num"
+                        style={{
+                          color:
+                            row.ev_bb_per_100 == null
+                              ? 'var(--faint)'
+                              : row.ev_bb_per_100 >= 0
+                                ? 'var(--hero)'
+                                : 'var(--a-allin)',
+                        }}
+                      >
+                        {fmtSigned(row.ev_bb_per_100, 1)}
+                      </span>
+                      <span
+                        style={{ fontSize: 12.5, color: 'var(--dim)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+                        title={whyText || undefined}
+                      >
+                        {whyText
+                          ? whyText
+                          : leadReason
+                            ? `${leadReason.label}: ${fmtNum(leadReason.observed, 1)}`
+                            : row.prove_hits > 0
+                              ? `Подтверждений: ${row.prove_hits}`
+                              : 'Без аномалий'}
+                      </span>
+                      <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                        {mb ? (
+                          <span
+                            className={`pd-badge ${mb.cls}`}
+                            style={{ fontSize: 10.5 }}
+                            title={`Пометка аналитика · профиль: ${vb.label}`}
+                          >
+                            {mb.label}
+                          </span>
+                        ) : (
+                          <span className={`pd-badge ${vb.cls}`} style={{ fontSize: 10.5 }}>
+                            {vb.label}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Compact honest pool footer */}
+          {runData ? (
+            <div style={{ padding: '6px 12px', borderTop: '1px solid var(--line)', display: 'flex', flexWrap: 'wrap', gap: 10, fontSize: 11.5, color: 'var(--faint)' }}>
+              <span className="keep-case">
+                {lang === 'en'
+                  ? `Mean: ${fmtNum(runData.pool_summary.mean_hands, 0)} hands (σ = ${fmtNum(runData.pool_summary.sigma_hands, 0)}, ${fmtInt(runData.pool_summary.min_hands)}..${fmtInt(runData.pool_summary.max_hands)})`
+                  : `Среднее: ${fmtNum(runData.pool_summary.mean_hands, 0)} рук (σ = ${fmtNum(runData.pool_summary.sigma_hands, 0)}, ${fmtInt(runData.pool_summary.min_hands)}..${fmtInt(runData.pool_summary.max_hands)})`}
+              </span>
+              <span style={{ marginLeft: 'auto' }}>
+                {tr('Решение по игроку всегда принимает аналитик.', 'Final verdict always belongs to the human analyst.')}
+              </span>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Right Player Evidence & Marks Panel */}
+        {selectedPlayer ? (
+          <aside className="pd-panel scroll-col">
+            <div className="pd-panel-head">
+              <div style={{ minWidth: 0 }}>
+                <h3 className="pd-panel-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {selectedPlayer.player_name}
+                </h3>
+                <div className="dim" style={{ fontSize: 12 }}>
+                  {roomLabel(selectedPlayer.room)} · {fmtInt(selectedPlayer.hands)} {tr('рук', 'hands')} · {tr('Подтверждений:', 'Prove hits:')} {selectedPlayer.prove_hits}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="pd-btn xs"
+                onClick={() => onInspectSimilarity(selectedPlayer.player_id, selectedPlayer.player_name)}
+              >
+                <GitCompare size={12} />
+                {tr('Сходство / 102 →', 'Clones / 102 →')}
+              </button>
+            </div>
+
+            <div className="scroll-body form-grid" style={{ paddingBottom: 28 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                <span className={`pd-badge ${selectedPlayer.reduce_passed ? 'gold' : ''}`}>
+                  {tr('Отбор:', 'Reduce:')} {selectedPlayer.reduce_passed ? tr('пройден', 'passed') : tr('нет', 'no')}
+                </span>
+                <span className={`pd-badge ${selectedPlayer.prove_hits > 0 ? 'gold' : ''}`}>
+                  {tr('Подтверждение:', 'Prove:')} {selectedPlayer.prove_hits}
+                </span>
+                <span className="pd-badge">
+                  {tr('Вето:', 'Veto:')} {selectedPlayer.veto_triggered ? tr('снят', 'cleared') : tr('нет', 'no')}
+                </span>
+              </div>
+
+              {selectedPlayer.why ? (
+                <div style={{ fontSize: 12.5, color: 'var(--text)', lineHeight: 1.45, background: 'var(--panel-2)', padding: '8px 10px', borderRadius: 8 }}>
+                  {normalizeWhyText(selectedPlayer.why)}
+                </div>
+              ) : null}
+
+              <div className="ins-section" style={{ borderTop: 0, paddingTop: 4 }}>
+                <div className="ins-sec-title">{tr('Сигналы по показателям', 'Rule Signals')}</div>
+                {selectedMergedReasons.length === 0 ? (
+                  <div className="dim" style={{ fontSize: 12.5 }}>{tr('Нет сработавших показателей.', 'No triggered signals.')}</div>
+                ) : (
+                  selectedMergedReasons.map((rs, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        padding: '7px 9px',
+                        borderRadius: 8,
+                        background: 'var(--panel-2)',
+                        fontSize: 12.5,
+                        display: 'grid',
+                        gap: 2,
+                        opacity: rs.triggered ? 1 : 0.72,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                        <b>{rs.label}</b>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                          {rs.layers.join(' · ')}
+                        </span>
+                      </div>
+                      <div className="dim">
+                        {tr('Значение:', 'Value:')} <b style={{ color: 'var(--text)' }}>{fmtNum(rs.observed, 1)}</b> ·{' '}
+                        {rs.thresholds.join(' / ')} · n={fmtInt(rs.sample)}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="ins-section">
+                <div className="ins-sec-title">
+                  {tr('Доказательные раздачи', 'Evidence Hands')} ({selectedPlayer.evidence_hand_uids.length})
+                </div>
+                {selectedPlayer.evidence_hand_uids.length === 0 ? (
+                  <div className="dim" style={{ fontSize: 12.5 }}>{tr('Нет привязанных раздач.', 'No linked hands.')}</div>
+                ) : (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                    {(showAllEvidence
+                      ? selectedPlayer.evidence_hand_uids
+                      : selectedPlayer.evidence_hand_uids.slice(0, 30)
+                    ).map((uid) => (
+                      <button
+                        key={uid}
+                        type="button"
+                        className="pd-btn xs"
+                        onClick={() => onOpenHand(uid, selectedPlayer.evidence_hand_uids)}
+                      >
+                        #{uid}
+                      </button>
+                    ))}
+                    {!showAllEvidence && selectedPlayer.evidence_hand_uids.length > 30 ? (
+                      <button
+                        type="button"
+                        className="pd-btn xs gold"
+                        onClick={() => setShowAllEvidence(true)}
+                      >
+                        +{selectedPlayer.evidence_hand_uids.length - 30} {tr('ещё', 'more')}
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+
+              <div className="ins-section">
+                <div className="ins-sec-title">{tr('Пометка аналитика', 'Analyst Mark')}</div>
+                <div className="pd-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)' }}>
+                  {(['review', 'flagged', 'false', 'clear'] as const).map((mk) => (
+                    <button
+                      key={mk}
+                      type="button"
+                      aria-pressed={markDraft === mk}
+                      onClick={() => setMarkDraft(mk)}
+                    >
+                      {mk === 'review'
+                        ? tr('Проверка', 'Review')
+                        : mk === 'flagged'
+                          ? tr('Подозр.', 'Flagged')
+                          : mk === 'false'
+                            ? tr('Снято', 'Cleared')
+                            : tr('Убрать', 'Clear')}
+                    </button>
+                  ))}
+                </div>
+                <textarea
+                  className="pd-textarea"
+                  rows={2}
+                  value={noteDraft}
+                  onChange={(e) => setNoteDraft(e.target.value)}
+                  placeholder={tr('Комментарий по разбору игрока...', 'Analyst review note...')}
+                />
+                <button
+                  type="button"
+                  className="pd-btn gold sm"
+                  disabled={savingMark}
+                  onClick={() => void handleSaveMark()}
+                >
+                  <Save size={13} />
+                  {savingMark ? tr('Сохранение...', 'Saving...') : tr('Сохранить пометку', 'Save Mark')}
+                </button>
+              </div>
+            </div>
+          </aside>
+        ) : null}
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 2. Clone & Pair Similarity Finder (Clear 2-Mode UX + Visual Score Card + 2-Col 102 Portrait)
+ * ============================================================================ */
+
+function similarityLevel(
+  score: number | null | undefined,
+  covered: number,
+  lang: 'ru' | 'en'
+): { label: string; tone: string } {
+  const en = lang === 'en';
+  if (score == null || !Number.isFinite(score) || covered < 3) {
+    return { label: en ? 'Low data' : 'Мало данных', tone: 'var(--faint)' };
+  }
+  if (score >= 0.8) return { label: en ? 'Very high similarity' : 'Очень высокое сходство', tone: 'var(--a-allin)' };
+  if (score >= 0.65) return { label: en ? 'Elevated similarity' : 'Повышенное сходство', tone: 'var(--accent)' };
+  if (score >= 0.45) return { label: en ? 'Moderate similarity' : 'Среднее сходство', tone: 'var(--text)' };
+  return { label: en ? 'Distinct profiles' : 'Разные профили', tone: 'var(--dim)' };
+}
+
+function portraitGroupLabel(group: string, lang: 'ru' | 'en'): string {
+  if (lang !== 'en') return group;
+  switch (group.trim().toLowerCase()) {
+    case 'префлоп':
+      return 'Preflop';
+    case 'агрессор':
+      return 'Aggressor';
+    case 'защита':
+      return 'Defense';
+    case 'против рейза':
+      return 'Facing Raise';
+    case 'линии':
+      return 'Lines';
+    case 'колл-линии':
+      return 'Call Lines';
+    case 'итог':
+      return 'Showdown & Summary';
+    default:
+      return group;
+  }
+}
+
+function fmtSimPct(v: number | null | undefined): string {
+  if (v == null || !Number.isFinite(v)) return '--';
+  return `${Math.round(v * 100)}%`;
+}
+
+function stripPctSign(s: string): string {
+  return s.endsWith('%') ? s.slice(0, -1) : s;
+}
+
+export interface PlayerSimilarityPanelProps {
+  dbKey: string;
+  filter: FilterSpec | null;
+  initialPlayerId?: number | null;
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
+  dbKey,
+  filter,
+  initialPlayerId = null,
+  onNotify,
+}) => {
+  const { lang, tr } = useI18n();
+  const [mode, setMode] = useState<'pair' | 'scan'>('pair');
+  const [players, setPlayers] = useState<PlayerDto[]>([]);
+  const [playerAId, setPlayerAId] = useState<string>(initialPlayerId ? String(initialPlayerId) : '');
+  const [playerBId, setPlayerBId] = useState<string>('');
+  const [scanTargetId, setScanTargetId] = useState<string>('');
+  const [minHands, setMinHands] = useState(100);
+
+  const [pairSim, setPairSim] = useState<SimilarityPair | null>(null);
+  const [pairSimMs, setPairSimMs] = useState<number | null>(null);
+  const [runningPair, setRunningPair] = useState(false);
+
+  const [scanRes, setScanRes] = useState<AntiFraudSimilarityResponse | null>(null);
+  const [runningScan, setRunningScan] = useState(false);
+  const [showExtraCols, setShowExtraCols] = useState(false);
+  const [selectedScanPair, setSelectedScanPair] = useState<SimilarityPair | null>(null);
+
+  // Draggable vertical splitter between "Найденные пары" and "Портрет 102 статов"
+  const splitBoxRef = useRef<HTMLDivElement | null>(null);
+  const [draggingSplit, setDraggingSplit] = useState(false);
+  const [scanTopPct, setScanTopPct] = useState<number>(() => {
+    const pref = Number(getUiPref<unknown>('antifraud_sim_split_pct', NaN));
+    if (Number.isFinite(pref) && pref >= 20 && pref <= 78) return pref;
+    try {
+      const saved = Number(window.localStorage.getItem('h2n5:sim-scan-split-pct'));
+      if (Number.isFinite(saved) && saved >= 20 && saved <= 78) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 46;
+  });
+
+  useEffect(() => {
+    return subscribeUiPrefs(() => {
+      const pref = Number(getUiPref<unknown>('antifraud_sim_split_pct', NaN));
+      if (Number.isFinite(pref) && pref >= 20 && pref <= 78) setScanTopPct(pref);
+    });
+  }, []);
+
+  const startDragSplit = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const box = splitBoxRef.current;
+    if (!box) return;
+    setDraggingSplit(true);
+    const updateFromY = (clientY: number) => {
+      const rect = box.getBoundingClientRect();
+      if (rect.height <= 80) return;
+      const rawPct = ((clientY - rect.top) / rect.height) * 100;
+      const clamped = Math.max(20, Math.min(78, Math.round(rawPct * 10) / 10));
+      setScanTopPct(clamped);
+    };
+    updateFromY(e.clientY);
+    const onMove = (ev: PointerEvent) => updateFromY(ev.clientY);
+    const onUp = () => {
+      setDraggingSplit(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  useEffect(() => {
+    setUiPref('antifraud_sim_split_pct', scanTopPct);
+    try {
+      window.localStorage.setItem('h2n5:sim-scan-split-pct', String(scanTopPct));
+    } catch {
+      // ignore storage errors
+    }
+  }, [scanTopPct]);
+
+  const [portraitA, setPortraitA] = useState<AntiFraudPortraitResponse | null>(null);
+  const [portraitB, setPortraitB] = useState<AntiFraudPortraitResponse | null>(null);
+  const [loadingPortraits, setLoadingPortraits] = useState(false);
+  const [onlyDivergent, setOnlyDivergent] = useState(false);
+  const [playerQuery, setPlayerQuery] = useState('');
+  const scanAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    scanAbortRef.current?.abort();
+    setScanRes(null);
+    setSelectedScanPair(null);
+    setRunningScan(false);
+    setPlayerQuery('');
+    return () => {
+      scanAbortRef.current?.abort();
+    };
+  }, [dbKey]);
+
+  // Live server-side player search across ALL players in DB (no 150-player blind spot!)
+  useEffect(() => {
+    const ac = new AbortController();
+    const id = window.setTimeout(() => {
+      api
+        .listPlayers({ q: playerQuery.trim() || undefined, limit: 150, sort: 'hands' }, ac.signal)
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          setPlayers((prev) => {
+            // Preserve currently selected Player A / B options even while filtering by query
+            const keep = prev.filter(
+              (p) => String(p.player_id) === playerAId || String(p.player_id) === playerBId
+            );
+            const seen = new Set(res.players.map((p) => p.player_id));
+            return [...res.players, ...keep.filter((p) => !seen.has(p.player_id))];
+          });
+          if (!playerQuery.trim() && res.players.length >= 2) {
+            setPlayerAId((prev) =>
+              prev && res.players.some((p) => String(p.player_id) === prev)
+                ? prev
+                : String(initialPlayerId || res.players[0].player_id)
+            );
+            setPlayerBId((prev) => {
+              const curA = initialPlayerId ? String(initialPlayerId) : String(res.players[0].player_id);
+              if (prev && prev !== curA && res.players.some((p) => String(p.player_id) === prev)) {
+                return prev;
+              }
+              const other = res.players.find((p) => String(p.player_id) !== curA);
+              return other ? String(other.player_id) : '';
+            });
+          }
+        })
+        .catch(() => {
+          if (!ac.signal.aborted && !playerQuery.trim()) setPlayers([]);
+        });
+    }, playerQuery.trim() ? 160 : 0);
+    return () => {
+      window.clearTimeout(id);
+      ac.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbKey, initialPlayerId, playerQuery]);
+
+  useEffect(() => {
+    if (initialPlayerId) {
+      setMode('pair');
+      setPlayerAId(String(initialPlayerId));
+    }
+  }, [initialPlayerId]);
+
+  // Active pair IDs depending on mode
+  const activeIdA = mode === 'pair' ? Number(playerAId) || null : selectedScanPair?.player_a_id ?? null;
+  const activeIdB = mode === 'pair' ? Number(playerBId) || null : selectedScanPair?.player_b_id ?? null;
+
+  // Auto-compute 6-component pair similarity whenever Player A & B change in Pair mode
+  useEffect(() => {
+    if (mode !== 'pair') return;
+    const idA = Number(playerAId) || null;
+    const idB = Number(playerBId) || null;
+    if (!idA || !idB || idA === idB) {
+      setPairSim(null);
+      return;
+    }
+    let cancelled = false;
+    setRunningPair(true);
+    api
+      .runSimilarity({
+        player_ids: [idA, idB],
+        min_hands: 1,
+        top_pairs: 5,
+        include_detectors: true,
+        filter,
+      })
+      .then((res) => {
+        if (cancelled) return;
+        setPairSim(res.pairs[0] ?? null);
+        setPairSimMs(res.run_ms);
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          onNotify('bad', err instanceof Error ? err.message : 'Ошибка сравнения пары');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setRunningPair(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, playerAId, playerBId, filter, dbKey, onNotify]);
+
+  // Auto-load 102-stat portraits for the currently active pair (works in BOTH Pair & Scan modes!)
+  useEffect(() => {
+    if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
+      setPortraitA(null);
+      setPortraitB(null);
+      return;
+    }
+    let cancelled = false;
+    setLoadingPortraits(true);
+    Promise.all([
+      api.getAntifraudPortrait(activeIdA).catch(() => null),
+      api.getAntifraudPortrait(activeIdB).catch(() => null),
+    ])
+      .then(([pA, pB]) => {
+        if (!cancelled) {
+          setPortraitA(pA);
+          setPortraitB(pB);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingPortraits(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeIdA, activeIdB, dbKey]);
+
+  const handleScanClones = async () => {
+    scanAbortRef.current?.abort();
+    const ac = new AbortController();
+    scanAbortRef.current = ac;
+    setRunningScan(true);
+    try {
+      const targetId = Number(scanTargetId) || null;
+      // Fetch unfiltered top-60 players by hands so Pair-mode search query NEVER silently truncates Clone Scan!
+      const topRes = await api
+        .listPlayers({ limit: 60, sort: 'hands' }, ac.signal)
+        .catch(() => ({ players: players.slice(0, 60), total: players.length }));
+      if (ac.signal.aborted) return;
+      const topPool = topRes.players.map((p) => p.player_id);
+      if (targetId && !topPool.includes(targetId)) topPool.unshift(targetId);
+      const res = await api.runSimilarity(
+        {
+          player_ids: topPool.length ? topPool : undefined,
+          min_hands: minHands,
+          top_pairs: 200,
+          include_detectors: true,
+          filter,
+        },
+        ac.signal
+      );
+      if (ac.signal.aborted) return;
+      setScanRes(res);
+      const filtered = (targetId
+        ? res.pairs.filter((p) => p.player_a_id === targetId || p.player_b_id === targetId)
+        : [...res.pairs]
+      ).sort((a, b) => {
+        const relA = countCoveredComponents(a.components) >= 3 ? 1 : 0;
+        const relB = countCoveredComponents(b.components) >= 3 ? 1 : 0;
+        if (relA !== relB) return relB - relA;
+        return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
+      });
+      setSelectedScanPair(filtered[0] ?? null);
+      onNotify(
+        'good',
+        tr(
+          `Найдено пар: ${filtered.length} за ${Math.round(res.run_ms)} мс`,
+          `Found ${filtered.length} pairs in ${Math.round(res.run_ms)} ms`
+        )
+      );
+    } catch (err: unknown) {
+      if (ac.signal.aborted) return;
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка поиска двойников', 'Failed to scan clones'));
+    } finally {
+      if (!ac.signal.aborted) setRunningScan(false);
+    }
+  };
+
+  // Auto-run clone scan once when user switches to "Найти двойников" and hasn't scanned yet
+  useEffect(() => {
+    if (mode === 'scan' && !scanRes && !runningScan && players.length >= 2) {
+      void handleScanClones();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, players.length]);
+
+  const playerOptions = useMemo(
+    () =>
+      players.map((p) => ({
+        value: String(p.player_id),
+        label: `${p.name} (${roomLabel(p.room)}, ${fmtInt(p.hands)})`,
+      })),
+    [players]
+  );
+
+  const scanTargetOptions = useMemo(
+    () => [{ value: '', label: tr('Все пары в базе', 'All Pairs in DB') }, ...playerOptions],
+    [playerOptions, tr]
+  );
+
+  const visibleScanPairs = useMemo(() => {
+    if (!scanRes) return [];
+    const targetId = Number(scanTargetId) || null;
+    const base = targetId
+      ? scanRes.pairs.filter((p) => p.player_a_id === targetId || p.player_b_id === targetId)
+      : [...scanRes.pairs];
+    // Always rank reliable pairs (covered >= 3 axes) above low-coverage 1/6 noise!
+    return base.sort((a, b) => {
+      const relA = countCoveredComponents(a.components) >= 3 ? 1 : 0;
+      const relB = countCoveredComponents(b.components) >= 3 ? 1 : 0;
+      if (relA !== relB) return relB - relA;
+      return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
+    });
+  }, [scanRes, scanTargetId]);
+
+  // Keep selectedScanPair strictly in sync with visibleScanPairs (never show a stale portrait!)
+  useEffect(() => {
+    if (mode !== 'scan') return;
+    if (visibleScanPairs.length === 0) {
+      if (selectedScanPair !== null) setSelectedScanPair(null);
+      return;
+    }
+    const stillExists =
+      selectedScanPair != null &&
+      visibleScanPairs.some(
+        (p) =>
+          p.player_a_id === selectedScanPair.player_a_id &&
+          p.player_b_id === selectedScanPair.player_b_id
+      );
+    if (!stillExists) {
+      setSelectedScanPair(visibleScanPairs[0]);
+    }
+  }, [mode, visibleScanPairs, selectedScanPair]);
+
+  const comparisonGroups = useMemo(() => {
+    if (!portraitA || !portraitB) return [];
+    const mapB = new Map<string, AntiFraudPortraitResponse['groups'][number]['cubes'][number]>();
+    for (const g of portraitB.groups) {
+      for (const c of g.cubes) mapB.set(c.stat_id, c);
+    }
+    return portraitA.groups
+      .map((grp) => {
+        const rows = grp.cubes
+          .map((cA) => {
+            const cB = mapB.get(cA.stat_id) ?? null;
+            const delta = cA.value != null && cB?.value != null ? cA.value - cB.value : null;
+            const lowSampleA = cA.opps < 15;
+            const lowSampleB = (cB?.opps ?? 0) < 15;
+            const lowSampleEither = lowSampleA || lowSampleB;
+            return { cA, cB, delta, lowSampleA, lowSampleB, lowSampleEither };
+          })
+          .filter((row) => row.cA.opps > 0 || (row.cB?.opps ?? 0) > 0)
+          // Exclude low-sample noise (n < 15 on either player) from "Различия (|Δ| ≥ 5)"!
+          .filter((row) =>
+            !onlyDivergent
+              ? true
+              : !row.lowSampleEither && row.delta != null && Math.abs(row.delta) >= 5
+          );
+        return { group: grp.group, rows };
+      })
+      .filter((g) => g.rows.length > 0);
+  }, [portraitA, portraitB, onlyDivergent]);
+
+  const activeSimCard = mode === 'pair' ? pairSim : selectedScanPair;
+  const activeCovered = activeSimCard ? countCoveredComponents(activeSimCard.components) : 0;
+  const simVerdict = similarityLevel(activeSimCard?.overall_similarity, activeCovered, lang);
+
+  const componentBars = activeSimCard
+    ? [
+        { key: 'pre_stats', label: tr('Префлоп статы', 'Preflop stats'), val: activeSimCard.components.pre_stats },
+        { key: 'pre_ranges', label: tr('Спектры рук', 'Hand ranges'), val: activeSimCard.components.pre_ranges },
+        { key: 'open_sizes', label: tr('Сайзинги опена', 'Open sizings'), val: activeSimCard.components.open_sizes },
+        { key: 'post_stats', label: tr('Постфлоп статы', 'Postflop stats'), val: activeSimCard.components.post_stats },
+        { key: 'post_sizes', label: tr('Сайзинги постфлоп', 'Postflop sizings'), val: activeSimCard.components.post_sizes },
+        { key: 'post_by_hand', label: tr('Сила рук постфлоп', 'Postflop hand strength'), val: activeSimCard.components.post_by_hand },
+      ]
+    : [];
+
+  return (
+    <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      {/* Crystal-Clear Single-Purpose Top Bar (ONE explicit mode switch, ZERO competing buttons!) */}
+      <div className="pd-panel" style={{ padding: '9px 12px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+        <div className="pd-seg" role="group" aria-label={tr('Режим анализа сходства', 'Similarity analysis mode')}>
+          <button type="button" aria-pressed={mode === 'pair'} onClick={() => setMode('pair')}>
+            {tr('Сравнить 2 игроков', 'Compare 2 Players')}
+          </button>
+          <button type="button" aria-pressed={mode === 'scan'} onClick={() => setMode('scan')}>
+            {tr('Найти двойников в базе', 'Scan Clones in DB')}
+          </button>
+        </div>
+
+        {mode === 'pair' ? (
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: '1 1 auto' }}>
+            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 170 }}>
+              <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+              <input
+                className="pd-input"
+                style={{ width: '100%', paddingLeft: 28, height: 29 }}
+                value={playerQuery}
+                onChange={(e) => setPlayerQuery(e.target.value)}
+                placeholder={tr('Найти ник в базе...', 'Find nick in DB...')}
+              />
+            </div>
+            <PdSelect
+              size="sm"
+              ariaLabel={tr('Игрок A', 'Player A')}
+              style={{ width: 230 }}
+              value={playerAId}
+              options={playerOptions.length ? playerOptions : [{ value: '', label: tr('Нет игроков', 'No players') }]}
+              onChange={setPlayerAId}
+            />
+            <span className="dim" style={{ fontWeight: 700, fontSize: 12 }}>vs</span>
+            <PdSelect
+              size="sm"
+              ariaLabel={tr('Игрок B', 'Player B')}
+              style={{ width: 230 }}
+              value={playerBId}
+              options={playerOptions.length ? playerOptions : [{ value: '', label: tr('Нет игроков', 'No players') }]}
+              onChange={setPlayerBId}
+            />
+            {runningPair ? <span className="pop-eval-dot" title={tr('Расчёт сходства...', 'Computing similarity...')} /> : null}
+            {pairSimMs != null && !runningPair ? (
+              <span className="faint" style={{ fontSize: 11.5, marginLeft: 'auto' }}>
+                {tr('Обновляется автоматически', 'Auto-updates')} · {Math.round(pairSimMs)} {tr('мс', 'ms')}
+              </span>
+            ) : null}
+          </div>
+        ) : (
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: '1 1 auto' }}>
+            <PdSelect
+              size="sm"
+              ariaLabel={tr('Область поиска', 'Scan scope')}
+              style={{ width: 235 }}
+              value={scanTargetId}
+              options={scanTargetOptions}
+              onChange={setScanTargetId}
+            />
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--dim)' }}>
+              {tr('Мин. рук:', 'Min hands:')}
+              <input
+                className="pd-input"
+                type="number"
+                style={{ width: 76, height: 29 }}
+                value={minHands}
+                onChange={(e) => setMinHands(Math.max(1, Number(e.target.value) || 100))}
+              />
+            </label>
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              style={{ marginLeft: 'auto' }}
+              disabled={runningScan}
+              onClick={() => void handleScanClones()}
+            >
+              <Play size={13} />
+              {runningScan ? tr('Поиск...', 'Scanning...') : tr('Запустить скан', 'Run Scan')}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* MODE 1: Compact Visual 6-Axis Similarity Score Card (replaces 1-row empty void!) */}
+      {mode === 'pair' && activeSimCard ? (
+        <div className="pd-panel sim-score-card">
+          <div className="sim-score-left">
+            <span className="sim-score-kicker">{tr('Индекс сходства', 'Similarity Index')}</span>
+            <div className="sim-score-big" style={{ color: simVerdict.tone }}>
+              {fmtSimPct(activeSimCard.overall_similarity)}
+            </div>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+              <span className="sim-score-verdict" style={{ color: simVerdict.tone }}>
+                {simVerdict.label}
+              </span>
+              <span className={`pd-badge ${activeCovered >= 4 ? 'green' : activeCovered >= 3 ? 'gold' : ''}`}>
+                {activeCovered} {tr('из 6 осей', 'of 6 axes')}
+              </span>
+            </div>
+          </div>
+
+          <div className="sim-axes-grid">
+            {componentBars.map((b) => {
+              const pct = b.val != null && Number.isFinite(b.val) ? Math.round(b.val * 100) : null;
+              return (
+                <div key={b.key} className="sim-axis-row">
+                  <span className="sim-axis-lbl">{b.label}</span>
+                  <div className="sim-axis-track">
+                    {pct != null ? (
+                      <div
+                        className="sim-axis-fill"
+                        style={{
+                          width: `${Math.max(4, Math.min(100, pct))}%`,
+                          background:
+                            pct >= 80
+                              ? 'var(--a-allin)'
+                              : pct >= 60
+                                ? 'var(--accent)'
+                                : 'rgba(138, 179, 255, 0.72)',
+                        }}
+                      />
+                    ) : null}
+                  </div>
+                  <span className="sim-axis-val num">{pct != null ? `${pct}%` : '--'}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="sim-meta-col">
+            <div className="sim-meta-line">
+              <span className="faint">{tr('Общие столы', 'Shared tables')}</span>
+              <b>{fmtInt(activeSimCard.shared_tables)}</b>
+            </div>
+            <div className="sim-meta-line">
+              <span className="faint">{tr('Пересечение дат', 'Date overlap')}</span>
+              <b>{fmtPct(activeSimCard.temporal_overlap_pct, 0)}</b>
+            </div>
+            <div className="sim-meta-line">
+              <span className="faint">H2H (A → B)</span>
+              <b>{fmtSigned(activeSimCard.h2h_net_a_to_b_bb, 1)} bb</b>
+            </div>
+            {activeSimCard.flags.length > 0 ? (
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 2 }}>
+                {activeSimCard.flags.map((f) => (
+                  <span key={f} className="pd-badge gold" style={{ fontSize: 10 }}>
+                    {similarityFlagRu(f, lang)}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {/* MODE 2: Resizable Split (Ranked Clone Pairs + Full-Width 102-Stat Portrait) */}
+      <div
+        ref={splitBoxRef}
+        className={`sim-scan-split ${draggingSplit ? 'dragging' : ''}`}
+      >
+      {mode === 'scan' ? (
+        <>
+        <section
+          className="pd-panel scroll-col sim-scan-top"
+          style={{ flex: `0 0 ${scanTopPct}%`, minHeight: 140 }}
+        >
+          <div className="pd-panel-head">
+            <h3 className="pd-panel-title">
+              {tr('Найденные пары', 'Found Pairs')} ({visibleScanPairs.length})
+              <span className="faint" style={{ fontSize: 11.5, fontWeight: 400, marginLeft: 8 }}>
+                {tr('кликните строку для разбора 102 статов ниже', 'click a row to inspect 102 stats below')}
+              </span>
+            </h3>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              <button
+                type="button"
+                className={`pd-btn xs ${showExtraCols ? 'active' : 'ghost'}`}
+                aria-pressed={showExtraCols}
+                onClick={() => setShowExtraCols((v) => !v)}
+              >
+                {tr('Детали', 'Details')}
+              </button>
+              {scanRes ? (
+                <span className="dim" style={{ fontSize: 11.5 }}>{Math.round(scanRes.run_ms)} {tr('мс', 'ms')}</span>
+              ) : null}
+            </div>
+          </div>
+          <div className="scroll-body" style={{ padding: 0 }}>
+            {runningScan ? (
+              <div className="pd-empty">{tr('Поиск похожих профилей по базе...', 'Scanning database for similar profiles...')}</div>
+            ) : visibleScanPairs.length === 0 ? (
+              <div className="pd-empty">
+                {tr(
+                  `Нет пар, прошедших порог ${fmtInt(minHands)} рук. Снизьте «Мин. рук» и нажмите «Запустить скан».`,
+                  `No pairs met the ${fmtInt(minHands)} hands threshold. Lower Min hands and click Run Scan.`
+                )}
+              </div>
+            ) : (
+              <div className="pd-table-wrap">
+                <table className="pd-table sim-pairs-table">
+                  <thead>
+                    <tr>
+                      <th>{tr('Игрок A ↔ Игрок B', 'Player A ↔ Player B')}</th>
+                      <th className="num">{tr('Сходство', 'Similarity')}</th>
+                      <th className="num">{tr('Оси', 'Axes')}</th>
+                      <th className="num">{tr('Префлоп', 'Preflop')}</th>
+                      <th className="num">{tr('Спектры', 'Ranges')}</th>
+                      <th className="num">{tr('Опен', 'Open')}</th>
+                      <th className="num">{tr('Постфлоп', 'Postflop')}</th>
+                      <th className="num">{tr('Сайз. пост', 'Post Size')}</th>
+                      {showExtraCols ? (
+                        <>
+                          <th className="num">{tr('Хэнд-пост', 'Hand-Post')}</th>
+                          <th className="num">χ² p</th>
+                          <th className="num">{tr('Столы', 'Tables')}</th>
+                          <th className="num">{tr('Даты', 'Dates')}</th>
+                          <th className="num">H2H bb</th>
+                        </>
+                      ) : null}
+                      <th>{tr('Сигналы', 'Signals')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {visibleScanPairs.map((pair, idx) => {
+                      const cov = countCoveredComponents(pair.components);
+                      const isSel =
+                        selectedScanPair?.player_a_id === pair.player_a_id &&
+                        selectedScanPair?.player_b_id === pair.player_b_id;
+                      const lowCov = cov < 3;
+                      return (
+                        <tr
+                          key={idx}
+                          className={`clickable ${isSel ? 'selected' : ''}`}
+                          onClick={() => setSelectedScanPair(pair)}
+                        >
+                          <td style={{ fontWeight: 650, whiteSpace: 'nowrap' }}>
+                            {pair.player_a_name} <span className="faint">↔</span> {pair.player_b_name}
+                          </td>
+                          <td
+                            className="num"
+                            style={{
+                              fontWeight: 750,
+                              color: lowCov
+                                ? 'var(--faint)'
+                                : (pair.overall_similarity ?? 0) >= 0.8
+                                  ? 'var(--a-allin)'
+                                  : 'var(--accent)',
+                            }}
+                          >
+                            {fmtSimPct(pair.overall_similarity)}
+                          </td>
+                          <td className="num">
+                            <span className={`pd-badge ${cov >= 4 ? 'green' : cov >= 3 ? 'gold' : ''}`} style={{ fontSize: 10.5 }}>
+                              {cov}/6
+                            </span>
+                          </td>
+                          <td className="num">{fmtSimPct(pair.components.pre_stats)}</td>
+                          <td className="num">{fmtSimPct(pair.components.pre_ranges)}</td>
+                          <td className="num">{fmtSimPct(pair.components.open_sizes)}</td>
+                          <td className="num">{fmtSimPct(pair.components.post_stats)}</td>
+                          <td className="num">{fmtSimPct(pair.components.post_sizes)}</td>
+                          {showExtraCols ? (
+                            <>
+                              <td className="num">{fmtSimPct(pair.components.post_by_hand)}</td>
+                              <td className="num">{fmtNum(pair.chi2_p_value, 2)}</td>
+                              <td className="num">{fmtInt(pair.shared_tables)}</td>
+                              <td className="num">{fmtPct(pair.temporal_overlap_pct, 0)}</td>
+                              <td className="num">{fmtSigned(pair.h2h_net_a_to_b_bb, 1)}</td>
+                            </>
+                          ) : null}
+                          <td>
+                            {(() => {
+                              const honestFlags = pair.flags.filter(
+                                (f) => !(lowCov && f === 'high_similarity')
+                              );
+                              if (honestFlags.length > 0) {
+                                return honestFlags.map((f) => (
+                                  <span key={f} className="pd-badge gold" style={{ fontSize: 10, marginRight: 4 }}>
+                                    {similarityFlagRu(f, lang)}
+                                  </span>
+                                ));
+                              }
+                              return (
+                                <span className="faint" style={{ fontSize: 11 }}>
+                                  {lowCov ? tr('мало данных', 'low data') : '--'}
+                                </span>
+                              );
+                            })()}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+
+        <div
+          className={`sim-splitter ${draggingSplit ? 'active' : ''}`}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label={tr('Изменить высоту списка пар и портрета', 'Resize pairs list and portrait panels')}
+          title={tr('Потяните вверх или вниз, чтобы изменить пропорцию панелей (двойной клик — сброс)', 'Drag up or down to resize panels (double-click to reset)')}
+          onPointerDown={startDragSplit}
+          onDoubleClick={() => setScanTopPct(46)}
+        >
+          <span className="sim-splitter-grip" aria-hidden="true" />
+        </div>
+        </>
+      ) : null}
+
+      {/* Full-Width 2-Column 102-Stat Portrait Comparison (ZERO empty right half!) */}
+      <section className="pd-panel scroll-col" style={{ flex: '1 1 0', minHeight: 150 }}>
+        <div className="pd-panel-head">
+          <h3 className="pd-panel-title">
+            {portraitA && portraitB
+              ? `${tr('Портрет 102 статов', '102-Stat Portrait')}: ${portraitA.player_name} (${fmtInt(portraitA.hands)}) vs ${portraitB.player_name} (${fmtInt(portraitB.hands)})`
+              : tr('Детальный разбор 102 статов', 'Detailed 102-Stat Portrait')}
+          </h3>
+          {portraitA && portraitB ? (
+            <div className="pd-seg">
+              <button
+                type="button"
+                aria-pressed={onlyDivergent}
+                onClick={() => setOnlyDivergent(true)}
+              >
+                {tr('Различия (|Δ| ≥ 5)', 'Differences (|Δ| ≥ 5)')}
+              </button>
+              <button
+                type="button"
+                aria-pressed={!onlyDivergent}
+                onClick={() => setOnlyDivergent(false)}
+              >
+                {tr('Все с данными', 'All with Data')}
+              </button>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="scroll-body">
+          {loadingPortraits ? (
+            <div className="pd-empty">{tr('Загрузка портрета 102 статов...', 'Loading 102-stat portrait...')}</div>
+          ) : !portraitA || !portraitB ? (
+            <div className="pd-empty">
+              {mode === 'pair'
+                ? tr('Выберите двух разных игроков сверху — сравнение рассчитается автоматически.', 'Pick two different players above — comparison updates automatically.')
+                : tr('Выберите пару из списка выше, чтобы сравнить их 102 показателя.', 'Click a pair above to inspect all 102 stats.')}
+            </div>
+          ) : comparisonGroups.length === 0 ? (
+            <div className="pd-empty">{tr('Нет различий ≥ 5 — переключите на «Все с данными».', 'No differences ≥ 5 — switch to "All with Data".')}</div>
+          ) : (
+            <div className="sim-portrait-grid">
+              {comparisonGroups.map((grp) => (
+                <div key={grp.group} className="sim-group-card">
+                  <div className="sim-group-title">{portraitGroupLabel(grp.group, lang)}</div>
+                  <div className="pd-table-wrap">
+                    <table className="pd-table">
+                      <thead>
+                        <tr>
+                          <th>{tr('Показатель', 'Stat')}</th>
+                          <th className="num">{portraitA.player_name}</th>
+                          <th className="num">{portraitB.player_name}</th>
+                          <th className="num">Δ</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {grp.rows.map(({ cA, cB, delta, lowSampleA, lowSampleB, lowSampleEither }) => (
+                          <tr key={cA.stat_id}>
+                            <td style={{ fontWeight: 560 }}>{cA.label}</td>
+                            <td
+                              className="num"
+                              style={{ opacity: lowSampleA ? 0.48 : 1 }}
+                              title={lowSampleA ? `${tr('Малая выборка:', 'Small sample:')} n=${cA.opps}` : undefined}
+                            >
+                              <span className={cA.no_data ? 'no-data' : undefined} style={{ fontWeight: 650 }}>
+                                {stripPctSign(cA.display)}
+                              </span>{' '}
+                              <span className="faint" style={{ fontSize: 10.5 }}>({fmtInt(cA.opps)})</span>
+                            </td>
+                            <td
+                              className="num"
+                              style={{ opacity: lowSampleB ? 0.48 : 1 }}
+                              title={lowSampleB && cB ? `${tr('Малая выборка:', 'Small sample:')} n=${cB.opps}` : undefined}
+                            >
+                              <span className={!cB || cB.no_data ? 'no-data' : undefined} style={{ fontWeight: 650 }}>
+                                {cB ? stripPctSign(cB.display) : '--'}
+                              </span>{' '}
+                              {cB ? <span className="faint" style={{ fontSize: 10.5 }}>({fmtInt(cB.opps)})</span> : null}
+                            </td>
+                            <td
+                              className="num"
+                              style={{
+                                fontWeight: lowSampleEither ? 500 : 700,
+                                opacity: lowSampleEither ? 0.48 : 1,
+                                color:
+                                  delta == null || lowSampleEither
+                                    ? 'var(--faint)'
+                                    : Math.abs(delta) >= 12
+                                      ? 'var(--a-allin)'
+                                      : Math.abs(delta) >= 5
+                                        ? 'var(--accent)'
+                                        : 'var(--dim)',
+                              }}
+                              title={
+                                lowSampleEither
+                                  ? tr('Малая выборка (n < 15) — расхождение справочное', 'Small sample (n < 15) — informational only')
+                                  : undefined
+                              }
+                            >
+                              {fmtSigned(delta, 1)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+      </div>
+    </div>
+  );
+};

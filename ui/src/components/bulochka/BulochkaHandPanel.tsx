@@ -1,0 +1,1450 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ExternalLink,
+  Gift,
+  KeyRound,
+  Lock,
+  MessageSquare,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Star,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  BulochkaDecisionDto,
+  BulochkaEvalPayload,
+  BulochkaHandAskRecord,
+  BulochkaHandStateResponse,
+  BulochkaModelVoteDto,
+  BulochkaStatusDto,
+  HandDetailResponse,
+} from '../../api/types';
+import { useI18n } from '../../i18n';
+import { fmtInt } from '../../utils/format';
+import {
+  DEFAULT_BULOCHKA_MODELS,
+  getBulochkaModelButtonLabel,
+  getBulochkaModelTooltip,
+} from './bulochkaModels';
+
+/** Map hero decision index (0-based across hero's fold/check/call/bet/raise) to HandDetail step_index */
+export function buildHeroDecisionStepMap(hand: HandDetailResponse): number[] {
+  const focusSeat =
+    hand.seats.find((s) => s.is_target) ??
+    hand.seats.find((s) => s.is_hero) ??
+    hand.seats.find((s) => s.hole_cards.length >= 2);
+  if (!focusSeat) return [];
+  const stepIndices: number[] = [];
+  for (const st of hand.steps) {
+    if (st.actor_seat_idx !== focusSeat.seat_idx) continue;
+    const act = st.action.toLowerCase();
+    if (
+      act === 'fold' ||
+      act === 'check' ||
+      act === 'call' ||
+      act === 'bet' ||
+      act === 'raise' ||
+      act === 'allin' ||
+      act === 'all_in'
+    ) {
+      stepIndices.push(st.step_index);
+    }
+  }
+  return stepIndices;
+}
+
+export function bulochkaActionLabel(action: string, lang: 'ru' | 'en'): string {
+  const k = action.toLowerCase();
+  if (lang === 'en') {
+    if (k === 'fold') return 'Fold';
+    if (k === 'check') return 'Check';
+    if (k === 'call') return 'Call';
+    if (k === 'raise' || k === 'bet') return 'Bet / Raise';
+    if (k === 'allin' || k === 'all_in') return 'All-in';
+    return action;
+  }
+  if (k === 'fold') return 'Пас';
+  if (k === 'check') return 'Чек';
+  if (k === 'call') return 'Колл';
+  if (k === 'raise' || k === 'bet') return 'Ставка / Рейз';
+  if (k === 'allin' || k === 'all_in') return 'Олл-ин';
+  return action;
+}
+
+export function bulochkaStreetLabel(street: string, lang: 'ru' | 'en'): string {
+  const k = street.toLowerCase();
+  if (lang === 'en') {
+    if (k === 'preflop') return 'Preflop';
+    if (k === 'flop') return 'Flop';
+    if (k === 'turn') return 'Turn';
+    if (k === 'river') return 'River';
+    return street;
+  }
+  if (k === 'preflop') return 'Префлоп';
+  if (k === 'flop') return 'Флоп';
+  if (k === 'turn') return 'Тёрн';
+  if (k === 'river') return 'Ривер';
+  return street;
+}
+
+export function zoneCssClass(zone?: string | null): 'zone-red' | 'zone-warn' | 'zone-ok' {
+  if (zone === '<10%') return 'zone-red';
+  if (zone === '10-20%') return 'zone-warn';
+  return 'zone-ok';
+}
+
+function modelProbForAction(m: BulochkaModelVoteDto, act: string): number {
+  const k = act.toLowerCase();
+  if (k === 'fold') return m.fold;
+  if (k === 'check') return m.check;
+  if (k === 'call') return m.call;
+  if (k === 'raise' || k === 'bet') return m.raise;
+  if (k === 'allin' || k === 'all_in') return m.allin;
+  return 0;
+}
+
+/** Lightweight safe Markdown + 4-color poker suit renderer (♠ ♥ ♦ ♣) */
+function renderInlineWithSuits(text: string): React.ReactNode[] {
+  // Split bold **...**, inline code `...`, and suit glyphs
+  const tokens = text.split(/(\*\*[^*]+\*\*|`[^`]+`|[♠♥♦♣])/g);
+  return tokens.map((tok, idx) => {
+    if (!tok) return null;
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      return <strong key={idx}>{renderInlineWithSuits(tok.slice(2, -2))}</strong>;
+    }
+    if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      return <code key={idx}>{tok.slice(1, -1)}</code>;
+    }
+    if (tok === '♥') return <span key={idx} className="bul-suit-h">♥</span>;
+    if (tok === '♦') return <span key={idx} className="bul-suit-d">♦</span>;
+    if (tok === '♣') return <span key={idx} className="bul-suit-c">♣</span>;
+    if (tok === '♠') return <span key={idx} className="bul-suit-s">♠</span>;
+    return <React.Fragment key={idx}>{tok}</React.Fragment>;
+  });
+}
+
+export const BulochkaMarkdown: React.FC<{ text: string }> = ({ text }) => {
+  const blocks = useMemo(() => {
+    const lines = text.replace(/\r\n/g, '\n').split('\n');
+    const out: React.ReactNode[] = [];
+    let listItems: string[] = [];
+    let para: string[] = [];
+
+    const flushPara = (key: string) => {
+      if (para.length === 0) return;
+      out.push(<p key={key}>{renderInlineWithSuits(para.join(' '))}</p>);
+      para = [];
+    };
+    const flushList = (key: string) => {
+      if (listItems.length === 0) return;
+      out.push(
+        <ul key={key}>
+          {listItems.map((it, i) => (
+            <li key={i}>{renderInlineWithSuits(it)}</li>
+          ))}
+        </ul>
+      );
+      listItems = [];
+    };
+
+    lines.forEach((raw, i) => {
+      const line = raw.trim();
+      if (!line) {
+        flushPara(`p-${i}`);
+        flushList(`l-${i}`);
+        return;
+      }
+      if (line.startsWith('### ')) {
+        flushPara(`p-${i}`);
+        flushList(`l-${i}`);
+        out.push(<h4 key={`h-${i}`}>{renderInlineWithSuits(line.slice(4))}</h4>);
+      } else if (line.startsWith('## ')) {
+        flushPara(`p-${i}`);
+        flushList(`l-${i}`);
+        out.push(<h3 key={`h-${i}`}>{renderInlineWithSuits(line.slice(3))}</h3>);
+      } else if (/^[-*•]\s+/.test(line)) {
+        flushPara(`p-${i}`);
+        listItems.push(line.replace(/^[-*•]\s+/, ''));
+      } else if (/^\d+\.\s+/.test(line)) {
+        flushPara(`p-${i}`);
+        listItems.push(line.replace(/^\d+\.\s+/, ''));
+      } else {
+        flushList(`l-${i}`);
+        para.push(line);
+      }
+    });
+    flushPara('p-end');
+    flushList('l-end');
+    return out;
+  }, [text]);
+
+  return <div className="bul-ask-md">{blocks}</div>;
+};
+
+const VY_SIZE_GROUPS = [
+  { ruBet: 'Очень мал.', ruRaise: 'Очень мал.', en: 'Very small', lo: 0, hi: 0.308 },
+  { ruBet: 'Маленькая', ruRaise: 'Маленький', en: 'Small', lo: 0.308, hi: 0.444 },
+  { ruBet: 'Средняя', ruRaise: 'Средний', en: 'Medium', lo: 0.444, hi: 0.767 },
+  { ruBet: 'Крупная', ruRaise: 'Крупный', en: 'Large', lo: 0.767, hi: 1.104 },
+  { ruBet: 'Овербет', ruRaise: 'Очень крупн.', en: 'Overbet', lo: 1.104, hi: Infinity },
+] as const;
+
+interface DecisionSizingCtx {
+  isRaise: boolean;
+  isPotPct: boolean;
+  potBb: number;
+  toCallBb: number;
+  selfPutBb: number;
+  minRaiseBb: number;
+  effBb: number;
+}
+
+function fmtBbCompact(v: number): string {
+  if (!Number.isFinite(v)) return '∞';
+  if (v >= 10) return String(Math.round(v));
+  const r = Math.round(v * 10) / 10;
+  return Number.isInteger(r) ? String(r) : r.toFixed(1);
+}
+
+/** Extract the 34 raise-sizing bins from Bulochka's 38-bin output (`[0]=fold, [1]=check, [2]=call, [3..36]=34 sizes, [37]=allin`). */
+function extractRaiseBins(bins: number[] | null | undefined, sizeCount: number): number[] {
+  if (!Array.isArray(bins) || bins.length === 0 || sizeCount <= 0) return [];
+  if (bins.length >= sizeCount + 4) {
+    return bins.slice(3, 3 + sizeCount);
+  }
+  if (bins.length === sizeCount) {
+    return bins;
+  }
+  return [];
+}
+
+/** Compute exact effective stack, hero street investment, and min-raise at the decision step (matches Vychitka canon). */
+function computeDecisionSizingCtx(
+  hand: HandDetailResponse | undefined,
+  decision: BulochkaDecisionDto,
+  heroStepMap?: number[]
+): DecisionSizingCtx {
+  const streetLower = (decision.street || '').toLowerCase();
+  const isPreflop = streetLower === 'preflop';
+  const potBb = Math.max(0, decision.pot_bb || 0);
+  const toCallBb = Math.max(0, decision.to_call_bb || 0);
+  const isRaise = toCallBb > 1e-6;
+  const isPotPct = !isRaise && !isPreflop;
+
+  let selfPutBb = 0;
+  let minRaiseBb = 1;
+  let effBb = Infinity;
+
+  if (hand && hand.seats.length > 0) {
+    const focusSeat =
+      hand.seats.find((s) => s.is_target) ??
+      hand.seats.find((s) => s.is_hero) ??
+      hand.seats.find((s) => s.hole_cards.length >= 2);
+    const targetStepIdx =
+      decision.hero_dec_index != null &&
+      heroStepMap &&
+      decision.hero_dec_index >= 0 &&
+      decision.hero_dec_index < heroStepMap.length
+        ? heroStepMap[decision.hero_dec_index]
+        : -1;
+
+    if (focusSeat && targetStepIdx >= 0) {
+      const stacks = new Map<number, number>();
+      const streetPut = new Map<number, number>();
+      const folded = new Set<number>();
+      for (const s of hand.seats) {
+        stacks.set(s.seat_idx, Math.max(0, s.starting_stack_bb));
+        streetPut.set(s.seat_idx, 0);
+      }
+      let curStreet = '';
+      let lv = 0;
+      let inc = 1;
+
+      for (const st of hand.steps) {
+        if (st.step_index >= targetStepIdx) break;
+        const act = (st.action || '').toLowerCase();
+        if (st.street !== curStreet) {
+          curStreet = st.street;
+          streetPut.clear();
+          for (const s of hand.seats) streetPut.set(s.seat_idx, 0);
+          lv = 0;
+          inc = 1;
+        }
+        const seat = st.actor_seat_idx;
+        if (seat < 0) continue;
+        if (act === 'fold') {
+          folded.add(seat);
+          continue;
+        }
+        if (act === 'uncalled_return') {
+          const ret = Math.max(0, st.amount_bb || 0);
+          stacks.set(seat, (stacks.get(seat) ?? 0) + ret);
+          streetPut.set(seat, Math.max(0, (streetPut.get(seat) ?? 0) - ret));
+          continue;
+        }
+        if (act === 'post_ante') {
+          const amt = Math.max(0, st.amount_bb || 0);
+          stacks.set(seat, Math.max(0, (stacks.get(seat) ?? 0) - amt));
+          continue;
+        }
+        if (
+          act === 'post_sb' ||
+          act === 'post_bb' ||
+          act === 'post_straddle' ||
+          act === 'post_dead' ||
+          act === 'call' ||
+          act === 'bet' ||
+          act === 'raise' ||
+          act === 'allin' ||
+          act === 'all_in'
+        ) {
+          const prevPut = streetPut.get(seat) ?? 0;
+          const nextPut =
+            st.total_street_bet_bb > 0
+              ? st.total_street_bet_bb
+              : prevPut + Math.max(0, st.amount_bb || 0);
+          const delta = Math.max(0, nextPut - prevPut);
+          stacks.set(seat, Math.max(0, (stacks.get(seat) ?? 0) - delta));
+          streetPut.set(seat, nextPut);
+          if (nextPut > lv) {
+            if (act !== 'post_sb') {
+              inc = Math.max(inc, nextPut - lv);
+            }
+            lv = nextPut;
+          }
+        }
+      }
+
+      selfPutBb = streetPut.get(focusSeat.seat_idx) ?? 0;
+      minRaiseBb = Math.max(1, lv + inc);
+      const myCap = (stacks.get(focusSeat.seat_idx) ?? 0) + selfPutBb;
+      const villCaps: number[] = [];
+      for (const s of hand.seats) {
+        if (s.seat_idx === focusSeat.seat_idx || folded.has(s.seat_idx)) continue;
+        villCaps.push((stacks.get(s.seat_idx) ?? 0) + (streetPut.get(s.seat_idx) ?? 0));
+      }
+      if (villCaps.length > 0 && myCap > 0) {
+        effBb = Math.min(myCap, Math.max(...villCaps));
+      }
+    }
+  }
+
+  return { isRaise, isPotPct, potBb, toCallBb, selfPutBb, minRaiseBb, effBb };
+}
+
+/** Reusable 3-model stacked probability bars + Vychitka-canonical 5-bucket sizing table (smallest -> largest) */
+export const ModelBarsBlock: React.FC<{
+  decision: BulochkaDecisionDto;
+  sizeLo?: number[];
+  sizeHi?: number[];
+  hand?: HandDetailResponse;
+  heroStepMap?: number[];
+  lang: 'ru' | 'en';
+}> = ({ decision, sizeLo = [], sizeHi = [], hand, heroStepMap, lang }) => {
+  const { tr } = useI18n();
+  const consProbs = decision.models.map((m) => modelProbForAction(m, decision.models_consensus));
+  const minP = consProbs.length ? Math.round(Math.min(...consProbs) * 100) : 0;
+  const maxP = consProbs.length ? Math.round(Math.max(...consProbs) * 100) : 0;
+
+  const szCtx = useMemo(
+    () => computeDecisionSizingCtx(hand, decision, heroStepMap),
+    [hand, decision, heroStepMap]
+  );
+
+  // Vychitka-canonical 5 sizing buckets strictly ordered smallest -> largest,
+  // normalized across raise/bet bins only (`bins.slice(3, -1)` — NEVER mixes Check/Call/Fold!).
+  const sizingTable = useMemo(() => {
+    const n = Math.min(sizeLo.length, sizeHi.length);
+    if (n === 0) return null;
+
+    // Show sizing table whenever at least one model actively bets/raises (>=15% or top action) and has raise bins
+    const perModelRaiseBins = decision.models.map((m) => extractRaiseBins(m.bins, n));
+    const hasBins = perModelRaiseBins.some((r) => r.reduce((a, b) => a + b, 0) > 1e-4);
+    if (!hasBins) return null;
+
+    const anyBet = decision.models.some((m) => {
+      const top = Math.max(m.fold, m.check, m.call, m.raise, m.allin);
+      return m.raise >= 0.15 || (m.raise > 0.05 && m.raise >= top - 1e-6);
+    });
+    if (!anyBet) return null;
+
+    const toRawBb = (f: number) =>
+      szCtx.toCallBb > 1e-6 || (decision.street || '').toLowerCase() === 'preflop'
+        ? Math.max(szCtx.minRaiseBb, szCtx.selfPutBb + szCtx.toCallBb + f * (szCtx.potBb + szCtx.toCallBb))
+        : f * szCtx.potBb;
+    const toBb = (f: number) => Math.min(toRawBb(f), szCtx.effBb);
+
+    // Clip groups above effective stack (exact `sizeCols` rule from Vychitka)
+    let cutIdx = VY_SIZE_GROUPS.length - 1;
+    if (Number.isFinite(szCtx.effBb) && szCtx.potBb > 1e-6) {
+      const found = VY_SIZE_GROUPS.findIndex(
+        (g) => g.hi === Infinity || toRawBb(g.hi) >= szCtx.effBb - 1e-9
+      );
+      if (found >= 0) cutIdx = found;
+    }
+
+    const cols = VY_SIZE_GROUPS.slice(0, cutIdx + 1).map((g, j) => ({
+      ...g,
+      hi: j === cutIdx && cutIdx < VY_SIZE_GROUPS.length - 1 ? Infinity : g.hi,
+      clipped: j === cutIdx && cutIdx < VY_SIZE_GROUPS.length - 1,
+    }));
+
+    const mids: number[] = new Array(n);
+    for (let i = 0; i < n; i++) {
+      mids[i] = Math.sqrt(Math.max(sizeLo[i], 1e-3) * Math.max(sizeHi[i], 1e-3));
+    }
+
+    // For each model, compute conditional share (%) in each of the ordered buckets
+    const modelBuckets: number[][] = perModelRaiseBins.map((r) => {
+      const tot = r.reduce((a, b) => a + b, 0);
+      return cols.map((col) => {
+        if (tot <= 0) return 0;
+        let sum = 0;
+        for (let i = 0; i < r.length; i++) {
+          if (mids[i] >= col.lo && mids[i] < col.hi) sum += r[i];
+        }
+        return (sum / tot) * 100;
+      });
+    });
+
+    const modelPeakIdx = modelBuckets.map((bk) => {
+      let bestIdx = -1;
+      let bestVal = 0;
+      bk.forEach((v, idx) => {
+        if (v > bestVal) {
+          bestVal = v;
+          bestIdx = idx;
+        }
+      });
+      return bestVal >= 1 ? bestIdx : -1;
+    });
+
+    const showBb = !szCtx.isPotPct && szCtx.potBb > 1e-6;
+    const rows = cols.map((col, j) => {
+      const name =
+        lang === 'en' ? col.en : szCtx.isRaise ? col.ruRaise : col.ruBet;
+      let rangeLabel: string;
+      if (!showBb) {
+        const loPct = Math.round(col.lo * 100);
+        const topFrac = col.clipped && szCtx.potBb > 1e-6 ? szCtx.effBb / szCtx.potBb : col.hi;
+        const hiPct = Number.isFinite(topFrac) ? Math.round(topFrac * 100) : Infinity;
+        rangeLabel =
+          col.hi === Infinity && !col.clipped
+            ? tr(`от ${loPct}%`, `${loPct}%+`)
+            : col.lo === 0
+              ? tr(`до ${hiPct}%`, `≤${hiPct}%`)
+              : loPct === hiPct
+                ? `${loPct}%`
+                : `${loPct}–${hiPct}%`;
+      } else {
+        const a = fmtBbCompact(toBb(col.lo));
+        const b = col.clipped
+          ? fmtBbCompact(szCtx.effBb)
+          : Number.isFinite(col.hi)
+            ? fmtBbCompact(toBb(col.hi))
+            : '∞';
+        rangeLabel =
+          col.hi === Infinity && !col.clipped
+            ? tr(`от ${a} bb`, `${a} bb+`)
+            : col.lo === 0
+              ? tr(`до ${b} bb`, `≤${b} bb`)
+              : a === b
+                ? `${a} bb`
+                : `${a}–${b} bb`;
+      }
+      return {
+        idx: j,
+        name,
+        rangeLabel,
+        vals: modelBuckets.map((bk) => bk[j]),
+        isPeak: modelPeakIdx.map((pIdx) => pIdx === j),
+      };
+    });
+
+    const title = szCtx.isRaise
+      ? showBb
+        ? tr('Если рейзит — до скольких', 'If raising — raise to')
+        : tr('Если рейзит — размер (% банка)', 'If raising — size (% pot)')
+      : szCtx.isPotPct
+        ? tr('Если ставит — размер (% банка)', 'If betting — size (% pot)')
+        : showBb
+          ? tr('Если ставит — какой размер', 'If betting — bet size')
+          : tr('Если ставит — размер (% банка)', 'If betting — size (% pot)');
+
+    return { title, rows };
+  }, [decision.models, decision.street, sizeLo, sizeHi, szCtx, lang, tr]);
+
+  const segmentsFor = (m: BulochkaModelVoteDto) => [
+    { key: 'fold', label: tr('Пас', 'Fold'), pct: m.fold * 100 },
+    { key: 'check', label: tr('Чек', 'Check'), pct: m.check * 100 },
+    { key: 'call', label: tr('Колл', 'Call'), pct: m.call * 100 },
+    { key: 'raise', label: tr('Ставка', 'Raise'), pct: m.raise * 100 },
+    { key: 'allin', label: tr('Олл-ин', 'All-in'), pct: m.allin * 100 },
+  ];
+
+  return (
+    <div style={{ display: 'grid', gap: 9 }}>
+      <div className="bul-verdict">
+        <div>
+          <span className="faint">{tr('Ты:', 'You:')} </span>
+          <b>{bulochkaActionLabel(decision.hero_action, lang)}</b>
+          <span className="faint"> · {tr('Модели за', 'Models prefer')} </span>
+          <b style={{ color: 'var(--accent)' }}>
+            {bulochkaActionLabel(decision.models_consensus, lang)}
+          </b>{' '}
+          <span className="dim">
+            ({minP === maxP ? `${maxP}%` : `${minP}–${maxP}%`})
+          </span>
+        </div>
+        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          {decision.topic ? <span className="pd-badge">{decision.topic}</span> : null}
+          <span className={`bul-zone-pill ${zoneCssClass(decision.zone)}`}>
+            {decision.zone === 'ok' ? tr('В линии', 'In line') : decision.zone}
+          </span>
+        </div>
+      </div>
+
+      <div className="bul-models-grid">
+        {decision.models.map((m) => {
+          const segs = segmentsFor(m).filter((s) => s.pct >= 0.5);
+          const tip = segs.map((s) => `${s.label}: ${Math.round(s.pct)}%`).join(' · ');
+          return (
+            <div key={m.model} className="bul-model-row" title={tip}>
+              <span className="bul-model-name">{m.model}</span>
+              <div className="bul-stacked-bar">
+                {segs.map((s) => (
+                  <div
+                    key={s.key}
+                    className={`bul-seg ${s.key}`}
+                    style={{ width: `${s.pct}%` }}
+                  >
+                    {s.pct >= 13 ? `${Math.round(s.pct)}%` : ''}
+                  </div>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="bul-legend">
+        <span className="bul-legend-item">
+          <i className="bul-legend-swatch" style={{ background: 'var(--a-fold)' }} />
+          {tr('Пас', 'Fold')}
+        </span>
+        <span className="bul-legend-item">
+          <i className="bul-legend-swatch" style={{ background: 'var(--a-check)' }} />
+          {tr('Чек', 'Check')}
+        </span>
+        <span className="bul-legend-item">
+          <i className="bul-legend-swatch" style={{ background: 'var(--a-call)' }} />
+          {tr('Колл', 'Call')}
+        </span>
+        <span className="bul-legend-item">
+          <i className="bul-legend-swatch" style={{ background: 'var(--a-raise)' }} />
+          {tr('Бет/Рейз', 'Bet/Raise')}
+        </span>
+        <span className="bul-legend-item">
+          <i className="bul-legend-swatch" style={{ background: 'var(--a-allin)' }} />
+          {tr('Олл-ин', 'All-in')}
+        </span>
+      </div>
+
+      {sizingTable && sizingTable.rows.length > 0 ? (
+        <div className="bul-szt-wrap">
+          <div className="bul-szt-title">{sizingTable.title}</div>
+          <table className="bul-szt-table">
+            <thead>
+              <tr>
+                <th>{tr('Сайзинг', 'Size')}</th>
+                {decision.models.map((m) => (
+                  <th key={m.model}>{m.model}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {sizingTable.rows.map((row) => (
+                <tr key={row.idx}>
+                  <td>
+                    <span className="bul-szt-name">{row.name}</span>
+                    <span className="bul-szt-range">{row.rangeLabel}</span>
+                  </td>
+                  {row.vals.map((v, mi) => (
+                    <td key={mi} className={row.isPeak[mi] ? 'bul-szt-cell-peak' : undefined}>
+                      {v >= 0.5 ? `${Math.round(v)}%` : '·'}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : decision.models.some((m) => m.raise_size_pot != null && m.raise > 0.1) ? (
+        <div className="faint" style={{ fontSize: 11.5 }}>
+          {tr('Типовой сайзинг моделей:', 'Typical model sizing:')}{' '}
+          {decision.models
+            .filter((m) => m.raise_size_pot != null)
+            .map((m) => `${m.model} ${Math.round((m.raise_size_pot ?? 0) * 100)}%`)
+            .join(' · ')}
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
+const SAMPLE_SHOWCASE_DECISION: BulochkaDecisionDto = {
+  street: 'flop',
+  pot_bb: 6.5,
+  to_call_bb: 0,
+  hero_action: 'check',
+  models_consensus: 'raise',
+  zone: '<10%',
+  hero_dec_index: 1,
+  hero_action_prob_avg: 0.06,
+  topic: 'RvBB',
+  decision: 'cbet_ip',
+  tournament_type: 'mtt',
+  bounty: false,
+  models: [
+    { model: 'Glum', fold: 0, check: 0.05, call: 0, raise: 0.95, allin: 0, raise_size_pot: 0.33, bins: null },
+    { model: 'Arkadij-2y', fold: 0, check: 0.07, call: 0, raise: 0.93, allin: 0, raise_size_pot: 0.33, bins: null },
+    { model: 'TylerRM', fold: 0, check: 0.06, call: 0, raise: 0.94, allin: 0, raise_size_pot: 0.33, bins: null },
+  ],
+};
+
+interface BulochkaHandPanelProps {
+  hand: HandDetailResponse;
+  targetPlayerId?: number | null;
+  aliasId?: number | null;
+  currentStepIdx: number;
+  onSelectStep?: (stepIdx: number) => void;
+  bulochkaStatus: BulochkaStatusDto | null;
+  onBulochkaChanged?: () => void;
+  onMarkMetaChanged?: (handUid: number, patch: { reviewed?: boolean; starred?: boolean }) => void;
+  onOpenVychitka?: () => void;
+  onHandStateLoaded?: (state: BulochkaHandStateResponse | null) => void;
+  onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}
+
+function decisionStreetRank(street: string): number {
+  switch ((street || '').toLowerCase()) {
+    case 'preflop':
+      return 0;
+    case 'flop':
+      return 1;
+    case 'turn':
+      return 2;
+    case 'river':
+      return 3;
+    default:
+      return 4;
+  }
+}
+
+function decisionZoneRank(zone: string): number {
+  if (zone === '<10%') return 0;
+  if (zone === '10-20%') return 1;
+  return 2;
+}
+
+function normalizeEvalPayload(evalData: BulochkaEvalPayload | null): BulochkaEvalPayload | null {
+  if (!evalData) return null;
+  const deduped: BulochkaDecisionDto[] = [];
+  for (const d of evalData.decisions) {
+    const idx = deduped.findIndex((c) => {
+      if (c.hero_dec_index != null && d.hero_dec_index != null) {
+        return c.hero_dec_index === d.hero_dec_index;
+      }
+      return (
+        c.street.toLowerCase() === d.street.toLowerCase() &&
+        c.hero_action.toLowerCase() === d.hero_action.toLowerCase() &&
+        Math.abs((c.pot_bb || 0) - (d.pot_bb || 0)) < 0.15 &&
+        Math.abs((c.to_call_bb || 0) - (d.to_call_bb || 0)) < 0.15
+      );
+    });
+    if (idx >= 0) {
+      const cur = deduped[idx];
+      if (
+        decisionZoneRank(d.zone) < decisionZoneRank(cur.zone) ||
+        (decisionZoneRank(d.zone) === decisionZoneRank(cur.zone) && Boolean(d.topic) && !cur.topic)
+      ) {
+        deduped[idx] = d;
+      }
+    } else {
+      deduped.push(d);
+    }
+  }
+  deduped.sort((a, b) => {
+    if (a.hero_dec_index != null && b.hero_dec_index != null) {
+      return a.hero_dec_index - b.hero_dec_index;
+    }
+    const sDiff = decisionStreetRank(a.street) - decisionStreetRank(b.street);
+    if (sDiff !== 0) return sDiff;
+    const pDiff = (a.pot_bb || 0) - (b.pot_bb || 0);
+    if (Math.abs(pDiff) > 1e-4) return pDiff;
+    return (a.to_call_bb || 0) - (b.to_call_bb || 0);
+  });
+  return { ...evalData, decisions: deduped };
+}
+
+export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
+  hand,
+  targetPlayerId,
+  aliasId,
+  currentStepIdx,
+  onSelectStep,
+  bulochkaStatus,
+  onBulochkaChanged,
+  onMarkMetaChanged,
+  onOpenVychitka,
+  onHandStateLoaded,
+  onNotify,
+}) => {
+  const { lang, tr } = useI18n();
+  const [handState, setHandState] = useState<BulochkaHandStateResponse | null>(null);
+  const [loadingState, setLoadingState] = useState(false);
+  const [evaluating, setEvaluating] = useState(false);
+  const [selectedDecIdx, setSelectedDecIdx] = useState<number>(0);
+
+  // Ask Bulochka state
+  const [askModel, setAskModel] = useState<string>(bulochkaStatus?.ask_model || 'neon');
+  const [question, setQuestion] = useState('');
+  const [followupText, setFollowupText] = useState('');
+  const [asking, setAsking] = useState(false);
+
+  // Inline connect state (used in disconnected native showcase)
+  const [inlineKey, setInlineKey] = useState('');
+  const [connecting, setConnecting] = useState(false);
+  const [startingBrowser, setStartingBrowser] = useState(false);
+
+  const pollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (bulochkaStatus?.ask_model) {
+      setAskModel(bulochkaStatus.ask_model);
+    }
+  }, [bulochkaStatus?.ask_model]);
+
+  const heroStepMap = useMemo(() => buildHeroDecisionStepMap(hand), [hand]);
+
+  const loadHandState = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoadingState(true);
+      try {
+        const res = await api.bulochkaHandState(hand.hand_uid, targetPlayerId, signal, aliasId);
+        if (signal?.aborted) return;
+        const normalizedEval = normalizeEvalPayload(res.eval);
+        const normalizedRes = { ...res, eval: normalizedEval };
+        setHandState(normalizedRes);
+        onHandStateLoaded?.(normalizedRes);
+        if (normalizedEval && normalizedEval.decisions.length > 0) {
+          const worstIdx = normalizedEval.decisions.findIndex((d) => d.zone === '<10%');
+          const warnIdx = normalizedEval.decisions.findIndex((d) => d.zone === '10-20%');
+          setSelectedDecIdx(worstIdx >= 0 ? worstIdx : warnIdx >= 0 ? warnIdx : 0);
+        } else {
+          setSelectedDecIdx(0);
+        }
+      } catch {
+        if (!signal?.aborted) {
+          setHandState(null);
+          onHandStateLoaded?.(null);
+        }
+      } finally {
+        if (!signal?.aborted) setLoadingState(false);
+      }
+    },
+    [hand.hand_uid, targetPlayerId, aliasId, onHandStateLoaded]
+  );
+
+  useEffect(() => {
+    const ac = new AbortController();
+    void loadHandState(ac.signal);
+    return () => ac.abort();
+  }, [loadHandState]);
+
+  // Sync highlighted decision when user steps through the table replayer
+  useEffect(() => {
+    const decs = handState?.eval?.decisions;
+    if (!decs || decs.length <= 1) return;
+    const decOrderIdx = heroStepMap.indexOf(currentStepIdx);
+    if (decOrderIdx < 0) return;
+    const matched = decs.findIndex((d) => d.hero_dec_index === decOrderIdx);
+    if (matched >= 0) {
+      setSelectedDecIdx(matched);
+    }
+  }, [currentStepIdx, heroStepMap, handState?.eval?.decisions]);
+
+  // Poll any running Ask Bulochka record until done/error
+  const runningAskIds = useMemo(
+    () => (handState?.asks ?? []).filter((a) => a.status === 'running').map((a) => a.ask_id),
+    [handState?.asks]
+  );
+  const runningAskKey = runningAskIds.join(',');
+
+  useEffect(() => {
+    if (!runningAskKey) return;
+    let cancelled = false;
+    const tick = async () => {
+      for (const id of runningAskKey.split(',')) {
+        try {
+          const updated = await api.bulochkaGetAsk(id);
+          if (cancelled) return;
+          setHandState((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  asks: prev.asks.map((a) => (a.ask_id === updated.ask_id ? updated : a)),
+                }
+              : prev
+          );
+          if (updated.status !== 'running') {
+            onBulochkaChanged?.();
+          }
+        } catch {
+          // retry next tick
+        }
+      }
+      if (!cancelled) {
+        pollTimerRef.current = window.setTimeout(() => void tick(), 2500);
+      }
+    };
+    pollTimerRef.current = window.setTimeout(() => void tick(), 2000);
+    return () => {
+      cancelled = true;
+      if (pollTimerRef.current != null) window.clearTimeout(pollTimerRef.current);
+    };
+  }, [runningAskKey, onBulochkaChanged]);
+
+  const handleConnectInline = async () => {
+    const k = inlineKey.trim();
+    if (!k) return;
+    setConnecting(true);
+    try {
+      await api.bulochkaConnect({ api_key: k });
+      setInlineKey('');
+      onBulochkaChanged?.();
+      onNotify?.('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+    } catch (err: unknown) {
+      onNotify?.('bad', err instanceof Error ? err.message : tr('Не удалось подключить ключ', 'Failed to connect key'));
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleStartBrowserConnect = async () => {
+    setStartingBrowser(true);
+    try {
+      const res = await api.bulochkaStartBrowserConnect();
+      const url = res.auth_url || res.open_url;
+      if (url) window.open(url, '_blank', 'noopener');
+      onNotify?.(
+        'info',
+        tr(
+          'Открыли bulochka.gg — войдите по коду на почту, и ключ привяжется автоматически.',
+          'Opened bulochka.gg — sign in with your email code and your key will link automatically.'
+        )
+      );
+      // Light check after user completes browser step
+      let tries = 0;
+      const check = window.setInterval(async () => {
+        tries += 1;
+        if (tries > 45) {
+          window.clearInterval(check);
+          return;
+        }
+        try {
+          const st = await api.bulochkaStatus(true);
+          if (st.connected) {
+            window.clearInterval(check);
+            onBulochkaChanged?.();
+            onNotify?.('good', tr('Bulochka.gg успешно подключена!', 'Bulochka.gg connected!'));
+          }
+        } catch {
+          // ignore
+        }
+      }, 2500);
+    } catch (err: unknown) {
+      onNotify?.('bad', err instanceof Error ? err.message : tr('Не удалось открыть вход', 'Failed to open sign-in'));
+    } finally {
+      setStartingBrowser(false);
+    }
+  };
+
+  const handleHidePromo = async () => {
+    try {
+      await api.bulochkaPreferences({ show_promo_without_key: false });
+      onBulochkaChanged?.();
+      onNotify?.(
+        'info',
+        tr('Кнопка Bulochka.gg скрыта (можно вернуть в Настройках)', 'Bulochka.gg button hidden (re-enable in Settings)')
+      );
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleEvaluate = async (force = false) => {
+    setEvaluating(true);
+    try {
+      const res = await api.bulochkaEvaluateHand(hand.hand_uid, {
+        target_player_id: targetPlayerId,
+        alias_id: aliasId,
+        force,
+      });
+      const normalizedEval = normalizeEvalPayload(res.eval) ?? res.eval;
+      setHandState((prev) =>
+        prev
+          ? { ...prev, eval: normalizedEval }
+          : {
+              hand_uid: hand.hand_uid,
+              eligibility: {
+                is_mtt_nlh: true,
+                has_hero_cards: true,
+                has_hero_decisions: true,
+                hero_player_id: targetPlayerId ?? null,
+                hero_nick: null,
+                age_minutes: 999,
+                min_age_minutes: 120,
+                too_fresh_rta: false,
+                can_evaluate: true,
+                can_ask: true,
+                reason: null,
+              },
+              eval: normalizedEval,
+              eval_meta: null,
+              asks: [],
+            }
+      );
+      const worstIdx = normalizedEval.decisions.findIndex((d) => d.zone === '<10%');
+      const warnIdx = normalizedEval.decisions.findIndex((d) => d.zone === '10-20%');
+      setSelectedDecIdx(worstIdx >= 0 ? worstIdx : warnIdx >= 0 ? warnIdx : 0);
+      onBulochkaChanged?.();
+      if (!res.cached_locally) {
+        onNotify?.(
+          'good',
+          tr(
+            `Разбор моделей готов${res.charged > 0 ? ` (−${res.charged} разд.)` : ''}`,
+            `Model evaluation ready${res.charged > 0 ? ` (−${res.charged} hands)` : ''}`
+          )
+        );
+      }
+    } catch (err: unknown) {
+      onNotify?.('bad', err instanceof Error ? err.message : tr('Ошибка разбора моделей', 'Model evaluation failed'));
+    } finally {
+      setEvaluating(false);
+    }
+  };
+
+  const handleAsk = async (threadId?: string | null, customText?: string) => {
+    const q = (customText ?? question).trim();
+    if (threadId && !q) return;
+    setAsking(true);
+    try {
+      const activeDec = handState?.eval?.decisions[selectedDecIdx];
+      const rec = await api.bulochkaAskHand(hand.hand_uid, {
+        target_player_id: targetPlayerId,
+        alias_id: aliasId,
+        question: q || null,
+        model: askModel,
+        effort: bulochkaStatus?.ask_effort || 'high',
+        lang,
+        thread_id: threadId ?? null,
+        focus_dec_index: activeDec?.hero_dec_index ?? null,
+      });
+      setHandState((prev) =>
+        prev ? { ...prev, asks: [...prev.asks, rec] } : prev
+      );
+      if (threadId) setFollowupText('');
+      else setQuestion('');
+      onNotify?.('info', tr('Вопрос отправлен Булочке — ответ придёт сюда автоматически', 'Sent to Bulochka — answer will appear here'));
+    } catch (err: unknown) {
+      onNotify?.('bad', err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka'));
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  const handleMarkMeta = async (patch: { reviewed?: boolean; starred?: boolean }) => {
+    try {
+      await api.bulochkaVychitkaMark({
+        hand_uid: hand.hand_uid,
+        hero_player_id: handState?.eligibility.hero_player_id ?? targetPlayerId ?? null,
+        ...patch,
+      });
+      setHandState((prev) =>
+        prev && prev.eval_meta
+          ? {
+              ...prev,
+              eval_meta: {
+                ...prev.eval_meta,
+                reviewed: patch.reviewed ?? prev.eval_meta.reviewed,
+                starred: patch.starred ?? prev.eval_meta.starred,
+              },
+            }
+          : prev
+      );
+      onMarkMetaChanged?.(hand.hand_uid, patch);
+    } catch {
+      // ignore
+    }
+  };
+
+  const connected = Boolean(bulochkaStatus?.connected);
+  const acc = bulochkaStatus?.account ?? null;
+  const trial = acc?.trial ?? null;
+  const evalData: BulochkaEvalPayload | null = handState?.eval ?? null;
+  const elig = handState?.eligibility ?? null;
+  const asks: BulochkaHandAskRecord[] = handState?.asks ?? [];
+  const lastThreadId = asks.length > 0 ? asks[asks.length - 1].thread_id : '';
+  const activeDecision = evalData?.decisions[selectedDecIdx] ?? evalData?.decisions[0] ?? null;
+
+  // Disconnected & no local cached eval -> tasteful native showcase
+  if (!connected && !evalData) {
+    return (
+      <div className="bul-panel">
+        <div className="bul-card gold">
+          <div className="bul-card-head">
+            <span className="bul-brand-pill">
+              <Sparkles size={11} />
+              Bulochka.gg
+            </span>
+            <span className="pd-badge">{tr('Пример разбора', 'Sample preview')}</span>
+          </div>
+          <div style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.35 }}>
+            {tr(
+              'Сверьте ход с 3 MTT-моделями и спросите Булочку прямо здесь',
+              'Compare your line against 3 MTT models & ask Bulochka right here'
+            )}
+          </div>
+          <div className="dim" style={{ fontSize: 12, lineHeight: 1.45 }}>
+            {tr(
+              'Все модели работают на серверах bulochka.gg через ваш API-ключ. Вход по коду на почту — без Google OAuth и привязки карты.',
+              'Models run on bulochka.gg servers via your API key. Sign in with an email code — no Google OAuth or card required.'
+            )}
+          </div>
+
+          {/* Live visual sample of 3-model bars */}
+          <ModelBarsBlock decision={SAMPLE_SHOWCASE_DECISION} lang={lang} />
+
+          <div className="bul-ask-item" style={{ marginTop: 2 }}>
+            <div className="faint" style={{ fontSize: 10.5, fontWeight: 650 }}>
+              {tr('Пример ответа Булочки · Gemini 4 Neon', 'Sample Bulochka note · Gemini 4 Neon')}
+            </div>
+            <BulochkaMarkdown
+              text={tr(
+                'На **A♣ 7♦ 2♠** у BTN сильный перевес по натсам: чек с топ-парой упускает вэлью и даёт BB бесплатную реализацию. **Контбет 33%** — базовая линия всех трёх моделей.',
+                'On **A♣ 7♦ 2♠** BTN holds a clear nut advantage: checking top pair gives BB free equity realization. **33% c-bet** is the baseline line across all 3 models.'
+              )}
+            />
+          </div>
+
+          <div className="bul-reward-box">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, color: 'var(--accent)' }}>
+              <Gift size={13} />
+              {tr('Бесплатный триал для Hand2Note 5', 'Free Trial for Hand2Note 5')}
+            </div>
+            <div className="dim">
+              {tr(
+                'Сразу: 10 000 раздач на 30 дней в едином счёте с bulochka.gg (Вычитка ×1, точечный разбор ×20). Потратьте 5 000 раздач — и автоматически откроются +5 кредитов Булочки на любые модели.',
+                'Instant: 10,000 hands for 30 days in your unified bulochka.gg account (Vychitka ×1, single-hand eval ×20). Spend 5,000 hands to unlock +5 Bulochka credits for any model.'
+              )}
+            </div>
+          </div>
+
+          <div style={{ display: 'grid', gap: 7 }}>
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              disabled={startingBrowser}
+              onClick={() => void handleStartBrowserConnect()}
+              style={{ width: '100%', justifyContent: 'center' }}
+            >
+              <ExternalLink size={13} />
+              {startingBrowser
+                ? tr('Открываем bulochka.gg…', 'Opening bulochka.gg…')
+                : tr('Подключить Bulochka.gg (1 клик)', 'Connect Bulochka.gg (1 click)')}
+            </button>
+
+            <div style={{ display: 'flex', gap: 5 }}>
+              <input
+                type="password"
+                className="pd-input mono"
+                style={{ flex: '1 1 0', fontSize: 12 }}
+                value={inlineKey}
+                onChange={(e) => setInlineKey(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') void handleConnectInline();
+                }}
+                placeholder={tr('Или вставьте API-ключ vyk_…', 'Or paste API key vyk_…')}
+              />
+              <button
+                type="button"
+                className="pd-btn sm"
+                disabled={connecting || !inlineKey.trim()}
+                onClick={() => void handleConnectInline()}
+              >
+                <KeyRound size={12} />
+                {connecting ? '…' : tr('Ок', 'Link')}
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+            <a
+              href={bulochkaStatus?.keys_url || 'https://bulochka.gg/account#keys'}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="pd-ext-link"
+              style={{ fontSize: 11 }}
+            >
+              {tr('Где взять ключ vyk_?', 'Where to get vyk_ key?')}
+            </a>
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              style={{ fontSize: 11, color: 'var(--faint)' }}
+              onClick={() => void handleHidePromo()}
+            >
+              {tr('Скрыть кнопку без ключа', 'Hide button without key')}
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const modelsList = acc?.ask_models?.length ? acc.ask_models : DEFAULT_BULOCHKA_MODELS;
+  const trialAllowed =
+    trial?.active && trial.ask_models_allowed.length > 0
+      ? new Set(trial.ask_models_allowed)
+      : null;
+  const selectedModelObj = modelsList.find((m) => m.id === askModel) ?? modelsList[0];
+  const evalPriceText =
+    acc?.eval_left != null && acc.eval_left > 0
+      ? tr(`1 из ${fmtInt(acc.eval_left)} разборов`, `1 of ${fmtInt(acc.eval_left)} evals`)
+      : `${acc?.limits.evaluate_price_hands ?? 20} ${tr('разд.', 'hands')}`;
+
+  return (
+    <div className="bul-panel">
+      {/* 1. 3-Model V7 Probabilities Card */}
+      <div className="bul-card">
+        <div className="bul-card-head">
+          <span className="bul-card-title">
+            <Sparkles size={13} style={{ color: 'var(--accent)' }} />
+            {tr('Вероятности 3 моделей', '3-Model Probabilities')}
+          </span>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            {handState?.eval_meta ? (
+              <>
+                <button
+                  type="button"
+                  className={`pd-btn xs ${handState.eval_meta.starred ? 'active' : 'ghost'} icon-only`}
+                  title={tr('Отметить звёздочкой', 'Star mistake')}
+                  onClick={() => void handleMarkMeta({ starred: !handState.eval_meta?.starred })}
+                >
+                  <Star size={12} fill={handState.eval_meta.starred ? 'currentColor' : 'none'} />
+                </button>
+                <button
+                  type="button"
+                  className={`pd-btn xs ${handState.eval_meta.reviewed ? 'active' : 'ghost'}`}
+                  title={tr('Отметить как разобранную', 'Mark as reviewed')}
+                  onClick={() => void handleMarkMeta({ reviewed: !handState.eval_meta?.reviewed })}
+                >
+                  <Check size={12} />
+                  {handState.eval_meta.reviewed ? tr('Разобрана', 'Reviewed') : tr('Готово', 'Mark')}
+                </button>
+              </>
+            ) : null}
+            {evalData && evalData.source === 'vychitka' ? (
+              <span className="pd-badge" style={{ fontSize: 10 }}>
+                {tr('Вычитка', 'Vychitka')}
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        {loadingState && !evalData ? (
+          <div className="faint" style={{ fontSize: 12 }}>
+            {tr('Проверка кэша раздачи…', 'Checking hand cache…')}
+          </div>
+        ) : evalData && activeDecision ? (
+          <>
+            {evalData.decisions.length > 1 ? (
+              <div className="bul-dec-chips">
+                {evalData.decisions.map((d, idx) => {
+                  const isSel = idx === selectedDecIdx;
+                  const sameStreetCount = evalData.decisions.filter(
+                    (x) => x.street.toLowerCase() === d.street.toLowerCase()
+                  ).length;
+                  const sameStreetOrder =
+                    sameStreetCount > 1
+                      ? evalData.decisions
+                          .slice(0, idx + 1)
+                          .filter((x) => x.street.toLowerCase() === d.street.toLowerCase()).length
+                      : 0;
+                  const suffix =
+                    d.topic && sameStreetCount > 1
+                      ? ` (${d.topic})`
+                      : sameStreetCount > 1
+                        ? ` #${sameStreetOrder}`
+                        : '';
+                  return (
+                    <button
+                      key={`${d.street}-${d.hero_dec_index ?? idx}-${idx}`}
+                      type="button"
+                      className={`bul-dec-chip ${isSel ? 'active' : ''}`}
+                      onClick={() => {
+                        setSelectedDecIdx(idx);
+                        if (d.hero_dec_index != null && d.hero_dec_index < heroStepMap.length) {
+                          onSelectStep?.(heroStepMap[d.hero_dec_index]);
+                        }
+                      }}
+                    >
+                      <span>
+                        {bulochkaStreetLabel(d.street, lang)} · {bulochkaActionLabel(d.hero_action, lang)}
+                        {suffix}
+                      </span>
+                      <span className={`h2n-dec-dot ${zoneCssClass(d.zone)}`} />
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            <ModelBarsBlock
+              decision={activeDecision}
+              sizeLo={evalData.size_lo}
+              sizeHi={evalData.size_hi}
+              hand={hand}
+              heroStepMap={heroStepMap}
+              lang={lang}
+            />
+
+            {connected && evalData.source === 'vychitka' && elig?.can_evaluate ? (
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                disabled={evaluating}
+                onClick={() => void handleEvaluate(true)}
+                style={{ justifySelf: 'start' }}
+                title={tr('Запросить все решения и полные сайзинги по этой раздаче', 'Fetch all hero decisions and full sizing bins for this hand')}
+              >
+                <RefreshCw size={11} />
+                {evaluating
+                  ? tr('Запрос к моделям…', 'Evaluating…')
+                  : tr(`Все улицы раздачи (${evalPriceText})`, `Evaluate all streets (${evalPriceText})`)}
+              </button>
+            ) : null}
+          </>
+        ) : elig && !elig.can_evaluate ? (
+          <div className="faint" style={{ fontSize: 12, lineHeight: 1.45 }}>
+            {elig.reason}
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="pd-btn sm gold"
+            disabled={evaluating || !connected}
+            onClick={() => void handleEvaluate(false)}
+            style={{ justifyContent: 'center' }}
+          >
+            <Sparkles size={13} />
+            {evaluating
+              ? tr('Считаем модели…', 'Running models…')
+              : tr(`Запросить вероятности (${evalPriceText})`, `Get model probabilities (${evalPriceText})`)}
+          </button>
+        )}
+      </div>
+
+      {/* 2. Ask Bulochka (LLM discussion + follow-up thread) */}
+      <div className="bul-card">
+        <div className="bul-card-head">
+          <span className="bul-card-title">
+            <MessageSquare size={13} style={{ color: 'var(--accent)' }} />
+            {tr('Спросить Булочку', 'Ask Bulochka')}
+          </span>
+          {acc?.credits_balance != null ? (
+            <span className="faint" style={{ fontSize: 11.5 }}>
+              {tr('Кредиты:', 'Credits:')} <b style={{ color: 'var(--text)' }}>{fmtInt(acc.credits_balance)}</b>
+            </span>
+          ) : null}
+        </div>
+
+        {/* Reward Ladder status for Trial accounts */}
+        {trial?.active && trial.neon_reward_status === 'locked_need_hands' && (acc?.credits_balance ?? 0) === 0 ? (
+          <div className="bul-reward-box">
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+              <span style={{ fontWeight: 700, color: 'var(--accent)', display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <Gift size={13} />
+                {tr(
+                  `Награда: +${trial.neon_reward_credits ?? 5} разборов Булочки`,
+                  `Reward: +${trial.neon_reward_credits ?? 5} Bulochka reviews`
+                )}
+              </span>
+              <span className="mono dim" style={{ fontSize: 11 }}>
+                {fmtInt(trial.neon_reward_hands_done ?? 0)} / {fmtInt(trial.neon_reward_hands_need ?? 5000)}
+              </span>
+            </div>
+            <div className="bul-progress-track">
+              <div
+                className="bul-progress-fill"
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      ((trial.neon_reward_hands_done ?? 0) / Math.max(1, trial.neon_reward_hands_need ?? 5000)) * 100
+                    )
+                  )}%`,
+                }}
+              />
+            </div>
+            <div className="dim">
+              {tr(
+                `Потратьте ${fmtInt(trial.neon_reward_hands_need ?? 5000)} раздач в Вычитке или разборах — и +${trial.neon_reward_credits ?? 5} кредитов Булочки на любые модели начислятся автоматически.`,
+                `Spend ${fmtInt(trial.neon_reward_hands_need ?? 5000)} hands in Vychitka or hand evals to unlock +${trial.neon_reward_credits ?? 5} Bulochka credits for any model automatically.`
+              )}
+            </div>
+            {onOpenVychitka ? (
+              <button
+                type="button"
+                className="pd-btn xs gold"
+                style={{ justifySelf: 'start' }}
+                onClick={onOpenVychitka}
+              >
+                {tr('Перейти в Вычитку →', 'Open Vychitka →')}
+              </button>
+            ) : null}
+          </div>
+        ) : trial?.active && trial.neon_reward_status === 'paused_budget' ? (
+          <div className="faint" style={{ fontSize: 11.5, lineHeight: 1.4 }}>
+            {tr(
+              'Триальные кредиты Булочки на паузе из-за суточного лимита — разборы моделей работают без ограничений.',
+              'Free trial LLM credits are temporarily paused by daily cap — model evaluations continue uninterrupted.'
+            )}
+          </div>
+        ) : null}
+
+        {/* All available Bulochka models */}
+        <div className="bul-model-pills">
+          {modelsList.map((m) => {
+            const locked = Boolean(trialAllowed && !trialAllowed.has(m.id));
+            const active = askModel === m.id;
+            const lbl = getBulochkaModelButtonLabel(m, lang);
+            return (
+              <button
+                key={m.id}
+                type="button"
+                disabled={locked}
+                className={`bul-dec-chip bul-model-pill ${active ? 'active' : ''}`}
+                style={locked ? { opacity: 0.48, cursor: 'not-allowed' } : undefined}
+                onClick={() => setAskModel(m.id)}
+                title={
+                  locked
+                    ? tr('Доступно на платном тарифе bulochka.gg', 'Available on paid bulochka.gg plans')
+                    : getBulochkaModelTooltip(m, lang)
+                }
+              >
+                {locked ? <Lock size={10} /> : null}
+                <span>{lbl}</span>
+                <span className="faint" style={{ fontSize: 10 }}>
+                  {m.credits} {tr('кр.', 'cr.')}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Existing Ask Bulochka thread */}
+        {asks.length > 0 ? (
+          <div className="bul-ask-list">
+            {asks.map((a) => (
+              <div key={a.ask_id} className="bul-ask-item">
+                <div className="bul-ask-q">
+                  <b style={{ color: 'var(--text)' }}>{tr('Вопрос:', 'Q:')}</b> {a.prompt_text}
+                </div>
+                {a.status === 'running' ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: 'var(--accent)' }}>
+                    <span className="pop-eval-dot" />
+                    <span>{tr('Булочка разбирает раздачу…', 'Bulochka is analyzing the hand…')}</span>
+                  </div>
+                ) : a.status === 'error' ? (
+                  <div style={{ fontSize: 12, color: 'var(--a-allin)' }}>
+                    {a.error_text || tr('Ошибка при получении ответа', 'Failed to get answer')}
+                  </div>
+                ) : (
+                  <>
+                    <BulochkaMarkdown text={a.answer_md} />
+                    {a.answered_by ? (
+                      <div className="faint" style={{ fontSize: 10.5, textAlign: 'right' }}>
+                        {a.answered_by}
+                      </div>
+                    ) : null}
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {/* Ask / Follow-up form */}
+        {asks.length === 0 ? (
+          <div style={{ display: 'grid', gap: 6 }}>
+            <input
+              className="pd-input"
+              style={{ fontSize: 12 }}
+              value={question}
+              onChange={(e) => setQuestion(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !asking) void handleAsk(null);
+              }}
+              placeholder={tr(
+                'Уточнение (необязательно): например, «а если опп — нит?»',
+                'Optional note: e.g. "what if villain is a nit?"'
+              )}
+            />
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              disabled={asking || !connected || (elig != null && !elig.can_ask)}
+              onClick={() => void handleAsk(null)}
+              style={{ justifyContent: 'center' }}
+            >
+              <Send size={12} />
+              {asking
+                ? tr('Отправка…', 'Sending…')
+                : tr(
+                    `Спросить Булочку (${selectedModelObj.credits} кр.)`,
+                    `Ask Bulochka (${selectedModelObj.credits} cr.)`
+                  )}
+            </button>
+          </div>
+        ) : lastThreadId ? (
+          <div style={{ display: 'flex', gap: 5 }}>
+            <input
+              className="pd-input"
+              style={{ flex: '1 1 0', fontSize: 12 }}
+              value={followupText}
+              onChange={(e) => setFollowupText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && followupText.trim() && !asking) {
+                  void handleAsk(lastThreadId, followupText);
+                }
+              }}
+              placeholder={tr('Уточнить в этой ветке…', 'Ask a follow-up in this thread…')}
+            />
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              disabled={asking || !followupText.trim() || !connected}
+              onClick={() => void handleAsk(lastThreadId, followupText)}
+            >
+              <Send size={12} />
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+};

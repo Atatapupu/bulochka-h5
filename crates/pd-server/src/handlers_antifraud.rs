@@ -1,0 +1,1344 @@
+use crate::dto::{build_query_filter, parse_room, strip_windows_unc_prefix_str, FilterSpec};
+use crate::error::{ApiError, ApiResult};
+use crate::handlers_players::aggregate_all_player_quick_stats;
+use crate::state::AppState;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::Json;
+use pd_antifraud::{
+    compare_players, compile_profile, detect_chipdump_softplay, detect_coseat,
+    evaluate_player_portrait, extract_fingerprints_batch, run_profile, AntiFraudProfile,
+    ChipdumpSoftplayConfig, CompiledProfile, CoseatConfig, HonestSummary, LayerOp, LayerRule,
+    RunProfileOptions, SimilarityConfig,
+};
+use pd_model::Room;
+use pd_stats::QueryFilter;
+use pd_storage::PlayerSummaryQuery;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// User-scoped AntiFraud JSON profile directories checked during auto-discovery.
+/// Clean OSS builds never hardcode personal machine paths.
+pub const DEFAULT_ANTIFRAUD_PROFILE_DIRS: &[&str] = &[];
+
+#[derive(Clone, Debug)]
+pub struct DiscoveredAntiFraudProfile {
+    pub profile: AntiFraudProfile,
+    pub source_path: PathBuf,
+}
+
+/// Auto-discovers real user AntiFraud JSON profiles from configured/known profile directories.
+/// Never invents synthetic `"pd-core-screen"` / `"Hand2Note 5 Core Screen"` profiles.
+pub fn discover_real_antifraud_profiles(extra_dirs: &[PathBuf]) -> Vec<DiscoveredAntiFraudProfile> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in extra_dirs {
+        if !d.as_os_str().is_empty() && !dirs.iter().any(|x| x == d) {
+            dirs.push(d.clone());
+        }
+    }
+    if let Ok(env_dir) = std::env::var("HAND2NOTE5_ANTIFRAUD_PROFILES_DIR") {
+        let p = PathBuf::from(env_dir.trim());
+        if !p.as_os_str().is_empty() && !dirs.iter().any(|x| x == &p) {
+            dirs.push(p);
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(local).join("Hand2Note 5").join("antifraud-profiles");
+        if !dirs.iter().any(|x| x == &p) {
+            dirs.push(p);
+        }
+    }
+    for raw in DEFAULT_ANTIFRAUD_PROFILE_DIRS {
+        let p = PathBuf::from(raw);
+        if !dirs.iter().any(|x| x == &p) {
+            dirs.push(p);
+        }
+    }
+
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut out: Vec<DiscoveredAntiFraudProfile> = Vec::new();
+
+    for dir in dirs {
+        if !dir.is_dir() {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = rd
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        files.sort();
+
+        for path in files {
+            let Ok(profile) = AntiFraudProfile::load_file(&path) else {
+                continue;
+            };
+            let id_key = profile.id.trim().to_ascii_lowercase();
+            if id_key.is_empty() || id_key == "pd-core-screen" || seen_ids.contains(&id_key) {
+                continue;
+            }
+            if compile_profile(&profile).is_err() {
+                continue;
+            }
+            seen_ids.insert(id_key);
+            out.push(DiscoveredAntiFraudProfile {
+                profile,
+                source_path: path,
+            });
+        }
+    }
+
+    out
+}
+
+// ============================================================================
+// Human-Readable Russian AntiFraud Layer & Threshold Formatters
+// ============================================================================
+
+fn friendly_profile_name(_id: &str, raw_label: &str) -> String {
+    raw_label.to_string()
+}
+
+fn friendly_profile_description(id: &str, raw_desc: Option<String>) -> String {
+    match id.to_ascii_lowercase().as_str() {
+        "wpn-mtt-v2" => {
+            "Профиль WPN MTT V2 (дистанция до MTT-ядра, ривер IP−OOP, сайзинги): слои Отбор → Подтверждение → Вето."
+                .to_string()
+        }
+        "wpn-mtt-v4" => {
+            "Профиль WPN MTT V4 (расширенный с Delay, фолдом на 3-Bet с HJ и XXB): слои Отбор → Подтверждение → Вето."
+                .to_string()
+        }
+        _ => raw_desc.unwrap_or_else(|| {
+            "Декларативный JSON-профиль Отбор → Подтверждение → Вето (метрики и доказательные раздачи; вердикт ставит аналитик)."
+                .to_string()
+        }),
+    }
+}
+
+fn axis_unit(key: &str) -> &'static str {
+    match key {
+        "dist" => "",
+        _ => "%",
+    }
+}
+
+fn friendly_axis_label(key: &str, fallback: &str) -> String {
+    match key {
+        "vpip" => "VPIP".to_string(),
+        "pfr" => "PFR".to_string(),
+        "gap" => "Разрыв VPIP − PFR".to_string(),
+        "threebet" => "3-Bet".to_string(),
+        "limp" => "Лимп".to_string(),
+        "cbet" => "Контбет флопа".to_string(),
+        "wtsd" => "WTSD".to_string(),
+        "dist" => "Дистанция до MTT-ядра".to_string(),
+        "rivgap" => "Разница бета ривера IP − OOP".to_string(),
+        "ai" => "3-Bet олл-ин".to_string(),
+        "r025" => "Доля ривера 0–25%".to_string(),
+        "r5175" => "Доля ривера 51–75%".to_string(),
+        "r101" => "Доля ривера 101–150%".to_string(),
+        "rOver" => "Доля ривера 101%+".to_string(),
+        "t025" => "Доля тёрна 0–25%".to_string(),
+        "t101" => "Доля тёрна 101–150%".to_string(),
+        "delay" => "Отложенный контбет".to_string(),
+        "probe" => "Проб-бет тёрна".to_string(),
+        "hj" => "RFI с HJ".to_string(),
+        "xr" => "Чек-рейз флопа".to_string(),
+        "delayRx" => "Чек ривера OOP после Delay".to_string(),
+        "fv3hj" => "Фолд на 3-Bet с HJ".to_string(),
+        "xxb" => "Бет ривера OOP после чек-чек".to_string(),
+        _ => fallback.to_string(),
+    }
+}
+
+fn fmt_threshold_num(v: f64, unit: &str) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}{unit}", v)
+    } else {
+        format!("{:.1}{unit}", v)
+    }
+}
+
+fn fmt_op(op: LayerOp) -> &'static str {
+    match op {
+        LayerOp::Le => "≤",
+        LayerOp::Lt => "<",
+        LayerOp::Ge => "≥",
+        LayerOp::Gt => ">",
+        LayerOp::Eq => "=",
+        LayerOp::Ne => "≠",
+    }
+}
+
+fn eval_layer_rule(rule: &LayerRule, values: &BTreeMap<String, Option<f64>>) -> Option<bool> {
+    if let Some(children) = &rule.all {
+        let mut all_true = true;
+        for c in children {
+            match eval_layer_rule(c, values) {
+                None => return None,
+                Some(false) => all_true = false,
+                Some(true) => {}
+            }
+        }
+        return Some(all_true);
+    }
+    let vk = rule.value_key.as_ref()?;
+    let op = rule.op?;
+    let threshold = rule.value?;
+    let actual = values.get(vk).copied().flatten()?;
+    op.eval(actual, threshold)
+}
+
+fn collect_rule_atoms<'a>(
+    rule: &'a LayerRule,
+    group_prefix: Option<&str>,
+    out: &mut Vec<(String, &'a str, LayerOp, f64)>,
+) {
+    if let Some(children) = &rule.all {
+        let next_prefix = rule.id.as_deref().or(group_prefix);
+        for c in children {
+            collect_rule_atoms(c, next_prefix, out);
+        }
+        return;
+    }
+    if let (Some(vk), Some(op), Some(val)) = (rule.value_key.as_deref(), rule.op, rule.value) {
+        let rid = match (group_prefix, rule.id.as_deref()) {
+            (Some(p), Some(id)) => format!("{p}:{id}"),
+            (Some(p), None) => format!("{p}:{vk}"),
+            (None, Some(id)) => id.to_string(),
+            (None, None) => vk.to_string(),
+        };
+        out.push((rid, vk, op, val));
+    }
+}
+
+fn build_structured_reasons_and_why(
+    compiled: &CompiledProfile,
+    values: &BTreeMap<String, Option<f64>>,
+    hands: u64,
+    verdict: &str,
+) -> (Vec<ReasonItemDto>, String, usize) {
+    let axis_labels: HashMap<&str, &str> = compiled
+        .axes
+        .iter()
+        .map(|a| (a.key.as_str(), a.label.as_str()))
+        .collect();
+    let label_for = |vk: &str| -> String {
+        let fb = axis_labels.get(vk).copied().unwrap_or(vk);
+        friendly_axis_label(vk, fb)
+    };
+
+    // 1. Reduce layer (combine lower+upper atomic bounds on the same key into a clean range, e.g. 15–40%)
+    let mut reduce_matched = Vec::new();
+    let mut reduce_failed = Vec::new();
+    let mut reduce_atoms = Vec::new();
+    for rule in &compiled.layers.reduce {
+        collect_rule_atoms(rule, None, &mut reduce_atoms);
+    }
+
+    let mut consumed = vec![false; reduce_atoms.len()];
+    for i in 0..reduce_atoms.len() {
+        if consumed[i] {
+            continue;
+        }
+        let (ref rid, vk, op, val) = reduce_atoms[i];
+        let unit = axis_unit(vk);
+        let actual = values.get(vk).copied().flatten();
+
+        // Look for a paired upper/lower bound on the exact same value_key
+        let pair_idx = ((i + 1)..reduce_atoms.len()).find(|&j| {
+            !consumed[j]
+                && reduce_atoms[j].1 == vk
+                && matches!(
+                    (op, reduce_atoms[j].2),
+                    (LayerOp::Ge | LayerOp::Gt, LayerOp::Le | LayerOp::Lt)
+                        | (LayerOp::Le | LayerOp::Lt, LayerOp::Ge | LayerOp::Gt)
+                )
+        });
+
+        if let Some(j) = pair_idx {
+            consumed[i] = true;
+            consumed[j] = true;
+            let (lo, lo_op, hi, hi_op) = if matches!(op, LayerOp::Ge | LayerOp::Gt) {
+                (val, op, reduce_atoms[j].3, reduce_atoms[j].2)
+            } else {
+                (reduce_atoms[j].3, reduce_atoms[j].2, val, op)
+            };
+            let range_txt = format!(
+                "{}–{}",
+                fmt_threshold_num(lo, ""),
+                fmt_threshold_num(hi, unit)
+            );
+            let eval_res = actual.and_then(|a| {
+                Some(lo_op.eval(a, lo)? && hi_op.eval(a, hi)?)
+            });
+            let (passed, status, status_ru) = match eval_res {
+                Some(true) => (true, "matched", "пройден"),
+                Some(false) => (false, "failed", "вне диапазона"),
+                None => (false, "no_data", "нет данных"),
+            };
+            let item = ReasonItemDto {
+                layer: "reduce",
+                rule_id: format!("{vk}_range"),
+                label: label_for(vk),
+                observed: actual,
+                threshold: format!("{range_txt} ({status_ru})"),
+                sample: hands,
+                passed,
+                status,
+            };
+            if passed {
+                reduce_matched.push(item);
+            } else {
+                reduce_failed.push(item);
+            }
+        } else {
+            consumed[i] = true;
+            let cond_txt = format!("{} {}", fmt_op(op), fmt_threshold_num(val, unit));
+            let eval_res = actual.and_then(|a| op.eval(a, val));
+            let (passed, status, status_ru) = match eval_res {
+                Some(true) => (true, "matched", "пройден"),
+                Some(false) => (false, "failed", "не пройден"),
+                None => (false, "no_data", "нет данных"),
+            };
+            let item = ReasonItemDto {
+                layer: "reduce",
+                rule_id: rid.clone(),
+                label: label_for(vk),
+                observed: actual,
+                threshold: format!("{cond_txt} ({status_ru})"),
+                sample: hands,
+                passed,
+                status,
+            };
+            if passed {
+                reduce_matched.push(item);
+            } else {
+                reduce_failed.push(item);
+            }
+        }
+    }
+
+    // 2. Prove layer (OR across groups; AND inside each group)
+    let mut prove_hits = 0usize;
+    let mut matched_group_idxs = Vec::new();
+    for (idx, grp) in compiled.layers.prove.iter().enumerate() {
+        if eval_layer_rule(grp, values) == Some(true) {
+            prove_hits += 1;
+            matched_group_idxs.push(idx);
+        }
+    }
+
+    let prove_groups_to_show: Vec<usize> = if !matched_group_idxs.is_empty() {
+        matched_group_idxs.into_iter().take(2).collect()
+    } else if !compiled.layers.prove.is_empty() {
+        vec![0]
+    } else {
+        vec![]
+    };
+
+    let mut prove_matched = Vec::new();
+    let mut prove_failed = Vec::new();
+    for gidx in prove_groups_to_show {
+        let mut atoms = Vec::new();
+        collect_rule_atoms(&compiled.layers.prove[gidx], None, &mut atoms);
+        let mut p_consumed = vec![false; atoms.len()];
+        for i in 0..atoms.len() {
+            if p_consumed[i] {
+                continue;
+            }
+            let (ref rid, vk, op, val) = atoms[i];
+            let unit = axis_unit(vk);
+            let actual = values.get(vk).copied().flatten();
+            let pair_idx = ((i + 1)..atoms.len()).find(|&j| {
+                !p_consumed[j]
+                    && atoms[j].1 == vk
+                    && matches!(
+                        (op, atoms[j].2),
+                        (LayerOp::Ge | LayerOp::Gt, LayerOp::Le | LayerOp::Lt)
+                            | (LayerOp::Le | LayerOp::Lt, LayerOp::Ge | LayerOp::Gt)
+                    )
+            });
+
+            if let Some(j) = pair_idx {
+                p_consumed[i] = true;
+                p_consumed[j] = true;
+                let (lo, lo_op, hi, hi_op) = if matches!(op, LayerOp::Ge | LayerOp::Gt) {
+                    (val, op, atoms[j].3, atoms[j].2)
+                } else {
+                    (atoms[j].3, atoms[j].2, val, op)
+                };
+                let range_txt = format!(
+                    "{}–{}",
+                    fmt_threshold_num(lo, ""),
+                    fmt_threshold_num(hi, unit)
+                );
+                let eval_res = actual.and_then(|a| {
+                    Some(lo_op.eval(a, lo)? && hi_op.eval(a, hi)?)
+                });
+                let (passed, status, status_ru) = match eval_res {
+                    Some(true) => (true, "matched", "совпадение"),
+                    Some(false) => (false, "failed", "не совпало"),
+                    None => (false, "no_data", "нет данных"),
+                };
+                let item = ReasonItemDto {
+                    layer: "prove",
+                    rule_id: format!("{rid}_range"),
+                    label: label_for(vk),
+                    observed: actual,
+                    threshold: format!("{range_txt} ({status_ru})"),
+                    sample: hands,
+                    passed,
+                    status,
+                };
+                if passed {
+                    prove_matched.push(item);
+                } else {
+                    prove_failed.push(item);
+                }
+            } else {
+                p_consumed[i] = true;
+                let cond_txt = format!("{} {}", fmt_op(op), fmt_threshold_num(val, unit));
+                let eval_res = actual.and_then(|a| op.eval(a, val));
+                let (passed, status, status_ru) = match eval_res {
+                    Some(true) => (true, "matched", "совпадение"),
+                    Some(false) => (false, "failed", "не совпало"),
+                    None => (false, "no_data", "нет данных"),
+                };
+                let item = ReasonItemDto {
+                    layer: "prove",
+                    rule_id: rid.clone(),
+                    label: label_for(vk),
+                    observed: actual,
+                    threshold: format!("{cond_txt} ({status_ru})"),
+                    sample: hands,
+                    passed,
+                    status,
+                };
+                if passed {
+                    prove_matched.push(item);
+                } else {
+                    prove_failed.push(item);
+                }
+            }
+        }
+    }
+
+    // 3. Veto layer (ANY triggered rule vetoes the player)
+    let mut veto_triggered_items = Vec::new();
+    let mut veto_ok_items = Vec::new();
+    for rule in &compiled.layers.veto {
+        let rule_hit = eval_layer_rule(rule, values) == Some(true);
+        let mut atoms = Vec::new();
+        collect_rule_atoms(rule, None, &mut atoms);
+        for (rid, vk, op, val) in atoms {
+            let unit = axis_unit(vk);
+            let actual = values.get(vk).copied().flatten();
+            let cond_txt = format!("{} {}", fmt_op(op), fmt_threshold_num(val, unit));
+            if rule_hit {
+                veto_triggered_items.push(ReasonItemDto {
+                    layer: "veto",
+                    rule_id: rid,
+                    label: label_for(vk),
+                    observed: actual,
+                    threshold: format!("{cond_txt} (вето сработало)"),
+                    sample: hands,
+                    passed: false,
+                    status: "vetoed",
+                });
+            } else if actual.is_some() {
+                veto_ok_items.push(ReasonItemDto {
+                    layer: "veto",
+                    rule_id: rid,
+                    label: label_for(vk),
+                    observed: actual,
+                    threshold: format!("{cond_txt} (в норме)"),
+                    sample: hands,
+                    passed: true,
+                    status: "ok",
+                });
+            }
+        }
+    }
+
+    let brief_item = |it: &ReasonItemDto| -> String {
+        let vk_guess = it.rule_id.rsplit(':').next().unwrap_or(&it.rule_id);
+        let unit = if vk_guess == "dist" { "" } else { "%" };
+        match it.observed {
+            Some(v) => format!("{} {:.1}{unit}", it.label, v),
+            None => format!("{}: нет данных", it.label),
+        }
+    };
+
+    // Build concise human-readable Russian summary (`why`)
+    let why = match verdict {
+        "vetoed" => {
+            let parts: Vec<String> = veto_triggered_items.iter().take(3).map(brief_item).collect();
+            if parts.is_empty() {
+                "Снято правилом вето".to_string()
+            } else {
+                format!("Снято вето: {}", parts.join(", "))
+            }
+        }
+        "review" => {
+            let parts: Vec<String> = prove_matched
+                .iter()
+                .chain(reduce_matched.iter())
+                .take(3)
+                .map(brief_item)
+                .collect();
+            if parts.is_empty() {
+                "Отбор и подтверждение пройдены, вето нет".to_string()
+            } else {
+                format!("Отбор и подтверждение пройдены: {}", parts.join(", "))
+            }
+        }
+        "watch" => {
+            let parts: Vec<String> = prove_failed.iter().take(2).map(brief_item).collect();
+            if parts.is_empty() {
+                "Отбор пройден, подтверждение не сработало".to_string()
+            } else {
+                format!("Отбор пройден, без подтверждения: {}", parts.join(", "))
+            }
+        }
+        _ => {
+            let parts: Vec<String> = reduce_failed.iter().take(2).map(brief_item).collect();
+            if parts.is_empty() {
+                "Не прошёл слой отбора".to_string()
+            } else {
+                format!("Не прошёл отбор: {}", parts.join(", "))
+            }
+        }
+    };
+
+    // Order reasons so `reasons[0]` is always the primary actionable signal for this row
+    let mut reasons = Vec::new();
+    match verdict {
+        "vetoed" => {
+            reasons.extend(veto_triggered_items);
+            reasons.extend(prove_matched);
+            reasons.extend(prove_failed);
+            reasons.extend(reduce_matched);
+            reasons.extend(reduce_failed);
+            reasons.extend(veto_ok_items);
+        }
+        "review" => {
+            reasons.extend(prove_matched);
+            reasons.extend(reduce_matched);
+            reasons.extend(veto_ok_items);
+        }
+        "watch" => {
+            reasons.extend(prove_failed);
+            reasons.extend(prove_matched);
+            reasons.extend(reduce_matched);
+            reasons.extend(veto_ok_items);
+        }
+        _ => {
+            reasons.extend(reduce_failed);
+            reasons.extend(reduce_matched);
+            reasons.extend(prove_failed);
+            reasons.extend(prove_matched);
+            reasons.extend(veto_triggered_items);
+            reasons.extend(veto_ok_items);
+        }
+    }
+
+    (reasons, why, prove_hits)
+}
+
+// ============================================================================
+// GET /api/antifraud/profiles
+// ============================================================================
+
+#[derive(Serialize)]
+pub struct AntiFraudProfileSummaryDto {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub min_hands_default: u64,
+    pub room: Option<String>,
+    pub source_path: String,
+    pub layers: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+pub struct ListProfilesResponse {
+    pub profiles: Vec<AntiFraudProfileSummaryDto>,
+}
+
+pub async fn list_antifraud_profiles(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<ListProfilesResponse>> {
+    let extra_dirs = state.antifraud_profile_dirs();
+    let profiles = tokio::task::spawn_blocking(move || {
+        discover_real_antifraud_profiles(&extra_dirs)
+            .into_iter()
+            .map(|d| {
+                let p = d.profile;
+                let name = friendly_profile_name(&p.id, &p.label);
+                let description = friendly_profile_description(&p.id, p.description);
+                AntiFraudProfileSummaryDto {
+                    id: p.id,
+                    name,
+                    description,
+                    min_hands_default: p.min_hands,
+                    room: p.room,
+                    source_path: strip_windows_unc_prefix_str(&d.source_path.display().to_string()),
+                    layers: vec!["reduce", "prove", "veto"],
+                }
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
+
+    Ok(Json(ListProfilesResponse { profiles }))
+}
+
+// ============================================================================
+// POST /api/antifraud/run (`Reduce -> Prove -> Veto`)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct RunAntiFraudRequest {
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub profile_path: Option<String>,
+    #[serde(default)]
+    pub min_hands: Option<u64>,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub custom_profile_json: Option<serde_json::Value>,
+}
+
+#[derive(Serialize)]
+pub struct PoolSummaryDto {
+    pub n_players: u64,
+    pub mean_hands: Option<f64>,
+    pub min_hands: Option<u64>,
+    pub max_hands: Option<u64>,
+    pub sigma_hands: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct ReasonItemDto {
+    pub layer: &'static str,
+    pub rule_id: String,
+    pub label: String,
+    pub observed: Option<f64>,
+    pub threshold: String,
+    pub sample: u64,
+    pub passed: bool,
+    pub status: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct AntiFraudRosterRowDto {
+    pub player_id: u64,
+    pub room: String,
+    pub player_name: String,
+    pub hands: u64,
+    pub vpip_pct: Option<f64>,
+    pub pfr_pct: Option<f64>,
+    pub bb_per_100: Option<f64>,
+    pub ev_bb_per_100: Option<f64>,
+    /// Honest review status: `"review" | "watch" | "vetoed" | "clear"` (NEVER `"bot"`!).
+    pub verdict: &'static str,
+    /// True iff `verdict == "review"` (all screening layers passed without veto).
+    pub needs_review: bool,
+    pub reduce_passed: bool,
+    pub prove_hits: usize,
+    pub veto_triggered: bool,
+    pub score: f64,
+    pub why: String,
+    pub values: BTreeMap<String, Option<f64>>,
+    pub reasons: Vec<ReasonItemDto>,
+    pub evidence_hand_uids: Vec<u64>,
+    pub mark: Option<String>,
+    pub note: String,
+}
+
+#[derive(Serialize)]
+pub struct RunAntiFraudResponse {
+    pub profile_id: String,
+    pub profile_name: String,
+    pub run_ms: f64,
+    pub evaluated_players: usize,
+    pub flagged_for_review: usize,
+    pub needs_review: usize,
+    pub pool_summary: PoolSummaryDto,
+    pub roster: Vec<AntiFraudRosterRowDto>,
+}
+
+fn resolve_requested_profile(
+    req: &RunAntiFraudRequest,
+    extra_dirs: &[PathBuf],
+) -> ApiResult<AntiFraudProfile> {
+    if let Some(ref custom_val) = req.custom_profile_json {
+        match custom_val {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(s) if !s.trim().is_empty() => {
+                return Ok(AntiFraudProfile::from_json_str(s)?);
+            }
+            serde_json::Value::String(_) => {}
+            other => {
+                let s = serde_json::to_string(other)?;
+                return Ok(AntiFraudProfile::from_json_str(&s)?);
+            }
+        }
+    }
+
+    if let Some(ref path_str) = req.profile_path {
+        let trimmed = path_str.trim();
+        if !trimmed.is_empty() {
+            let p = Path::new(trimmed);
+            if !p.is_file() {
+                return Err(ApiError::not_found(format!(
+                    "AntiFraud profile JSON file not found: {trimmed}"
+                )));
+            }
+            return Ok(AntiFraudProfile::load_file(p)?);
+        }
+    }
+
+    if let Some(ref pid_raw) = req.profile_id {
+        let pid = pid_raw.trim();
+        if !pid.is_empty() {
+            for disc in discover_real_antifraud_profiles(extra_dirs) {
+                if disc.profile.id.eq_ignore_ascii_case(pid) {
+                    return Ok(disc.profile);
+                }
+            }
+            let as_path = Path::new(pid);
+            if as_path.is_file() {
+                return Ok(AntiFraudProfile::load_file(as_path)?);
+            }
+            return Err(ApiError::not_found(format!(
+                "AntiFraud profile '{pid}' not found in real JSON profile folders. Provide a valid profile_id, profile_path, or custom_profile_json."
+            )));
+        }
+    }
+
+    Err(ApiError::bad_request(
+        "Specify a real AntiFraud profile_id, profile_path, or custom_profile_json",
+    ))
+}
+
+pub async fn run_antifraud(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<RunAntiFraudRequest>>,
+) -> ApiResult<Json<RunAntiFraudResponse>> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (_p, db_arc) = state.active_db()?;
+    let extra_dirs = state.antifraud_profile_dirs();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<RunAntiFraudResponse> {
+        let t0 = Instant::now();
+        let profile = resolve_requested_profile(&req, &extra_dirs)?;
+        let compiled = compile_profile(&profile)?;
+        let qf = build_query_filter(req.filter.as_ref())?;
+        let opts = RunProfileOptions {
+            min_hands: req.min_hands,
+            query: qf,
+            ..Default::default()
+        };
+
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let quick = aggregate_all_player_quick_stats(&db);
+        let report = run_profile(&db, &profile, None, &opts)?;
+
+        let hand_counts_f: Vec<f64> = report.rows.iter().map(|r| r.hands as f64).collect();
+        let hand_sum = HonestSummary::from_slice(&hand_counts_f);
+
+        let mut roster = Vec::with_capacity(report.rows.len());
+
+        for row in report.rows {
+            let qs = quick.get(&row.player_id).copied().unwrap_or_default();
+            let veto_triggered = !row.veto.is_empty();
+            let needs_review = row.passed_all_layers;
+            let verdict = if needs_review {
+                "review"
+            } else if veto_triggered {
+                "vetoed"
+            } else if row.reduce {
+                "watch"
+            } else {
+                "clear"
+            };
+            let (reasons, why, prove_hits) =
+                build_structured_reasons_and_why(&compiled, &row.values, row.hands, verdict);
+            let score = if needs_review {
+                1.0
+            } else if row.reduce && row.prove && veto_triggered {
+                0.5
+            } else if row.reduce {
+                0.4
+            } else if row.prove {
+                0.25
+            } else {
+                0.0
+            };
+
+            roster.push(AntiFraudRosterRowDto {
+                player_id: row.player_id,
+                room: row.room,
+                player_name: row.player_name,
+                hands: row.hands,
+                vpip_pct: qs.vpip_pct(),
+                pfr_pct: qs.pfr_pct(),
+                bb_per_100: qs.bb_per_100(),
+                ev_bb_per_100: qs.ev_bb_per_100(),
+                verdict,
+                needs_review,
+                reduce_passed: row.reduce,
+                prove_hits,
+                veto_triggered,
+                score,
+                why,
+                values: row.values,
+                reasons,
+                evidence_hand_uids: row.evidence_hand_uids,
+                mark: row.human_mark,
+                note: row.human_note.unwrap_or_default(),
+            });
+        }
+
+        let evaluated_players = roster.len();
+        let flagged_for_review = roster.iter().filter(|r| r.needs_review).count();
+        let profile_name = friendly_profile_name(&report.profile_id, &report.profile_label);
+
+        Ok(RunAntiFraudResponse {
+            profile_id: report.profile_id,
+            profile_name,
+            run_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            evaluated_players,
+            flagged_for_review,
+            needs_review: flagged_for_review,
+            pool_summary: PoolSummaryDto {
+                n_players: hand_sum.n,
+                mean_hands: hand_sum.mean,
+                min_hands: hand_sum.min.map(|v| v.round() as u64),
+                max_hands: hand_sum.max.map(|v| v.round() as u64),
+                sigma_hands: hand_sum.std_dev,
+            },
+            roster,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// GET /api/antifraud/portrait/{player_id} (102 Portrait Cubes)
+// ============================================================================
+
+#[derive(Serialize)]
+pub struct PortraitCubeDto {
+    pub stat_id: String,
+    pub label: String,
+    pub actions: u64,
+    pub opps: u64,
+    pub value: Option<f64>,
+    pub display: String,
+    pub no_data: bool,
+    pub pool_mean: Option<f64>,
+    pub z_score: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct PortraitGroupDto {
+    pub group: String,
+    pub cubes: Vec<PortraitCubeDto>,
+}
+
+#[derive(Serialize)]
+pub struct PortraitResponse {
+    pub player_id: u64,
+    pub room: String,
+    pub player_name: String,
+    pub hands: u64,
+    pub groups: Vec<PortraitGroupDto>,
+}
+
+pub async fn get_player_portrait(
+    State(state): State<Arc<AppState>>,
+    AxumPath(player_id): AxumPath<u64>,
+) -> ApiResult<Json<PortraitResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<PortraitResponse> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let portrait = evaluate_player_portrait(&db, player_id, &QueryFilter::new())?;
+
+        let by_key: HashMap<&str, &pd_antifraud::PortraitAxisValue> = portrait
+            .axes
+            .iter()
+            .map(|a| (a.stat_key.as_str(), a))
+            .collect();
+
+        let mut groups = Vec::with_capacity(portrait.groups.len());
+        for g in &portrait.groups {
+            let mut cubes = Vec::with_capacity(g.stat_keys.len());
+            for key in &g.stat_keys {
+                let ax = by_key.get(key.as_str()).copied();
+                let (actions, opps, value) = match ax {
+                    Some(a) => (a.actions, a.opps, a.pct),
+                    None => (0, 0, None),
+                };
+                let no_data = opps == 0 || value.is_none();
+                let display = match value {
+                    Some(v) if !no_data => format!("{v:.1}%"),
+                    _ => "--".to_string(),
+                };
+                cubes.push(PortraitCubeDto {
+                    stat_id: key.clone(),
+                    label: key.clone(),
+                    actions,
+                    opps,
+                    value: if no_data { None } else { value },
+                    display,
+                    no_data,
+                    pool_mean: None,
+                    z_score: None,
+                });
+            }
+            groups.push(PortraitGroupDto {
+                group: g.label.clone(),
+                cubes,
+            });
+        }
+
+        Ok(PortraitResponse {
+            player_id: portrait.player_id,
+            room: portrait.room,
+            player_name: portrait.player_name,
+            hands: portrait.hands,
+            groups,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// POST /api/antifraud/similarity (6-Component Similarity + Behavioral Detectors)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct SimilarityRequest {
+    #[serde(default)]
+    pub player_ids: Vec<u64>,
+    #[serde(default)]
+    pub min_hands: Option<u64>,
+    #[serde(default)]
+    pub top_pairs: Option<usize>,
+    #[serde(default = "default_true")]
+    pub include_detectors: bool,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Serialize)]
+pub struct SimilarityComponentsDto {
+    pub pre_stats: Option<f64>,
+    pub pre_ranges: Option<f64>,
+    pub open_sizes: Option<f64>,
+    pub post_stats: Option<f64>,
+    pub post_sizes: Option<f64>,
+    pub post_by_hand: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct SimilarityPairDto {
+    pub player_a_id: u64,
+    pub player_a_name: String,
+    pub player_b_id: u64,
+    pub player_b_name: String,
+    pub overall_similarity: Option<f64>,
+    pub components: SimilarityComponentsDto,
+    pub chi2_stat: Option<f64>,
+    pub chi2_p_value: Option<f64>,
+    pub thinning_null_z: Option<f64>,
+    pub shared_tables: u64,
+    pub temporal_overlap_pct: Option<f64>,
+    pub h2h_hands: u64,
+    pub h2h_net_a_to_b_bb: f64,
+    pub flags: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct SimilarityResponse {
+    pub run_ms: f64,
+    pub players_compared: usize,
+    pub pairs: Vec<SimilarityPairDto>,
+}
+
+fn compute_temporal_overlap_pct(
+    a_first: Option<i64>,
+    a_last: Option<i64>,
+    b_first: Option<i64>,
+    b_last: Option<i64>,
+) -> Option<f64> {
+    let (af, al, bf, bl) = (a_first?, a_last?, b_first?, b_last?);
+    let span_a = (al - af).max(0) as f64;
+    let span_b = (bl - bf).max(0) as f64;
+    let min_span = span_a.min(span_b);
+    let ov = (al.min(bl) - af.max(bf)).max(0) as f64;
+    if min_span <= 0.0 {
+        return Some(if af == bf { 100.0 } else { 0.0 });
+    }
+    Some((ov / min_span * 100.0).clamp(0.0, 100.0))
+}
+
+fn ordered_pair(a: u64, b: u64) -> (u64, u64) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
+pub async fn compute_similarity(
+    State(state): State<Arc<AppState>>,
+    body: Option<Json<SimilarityRequest>>,
+) -> ApiResult<Json<SimilarityResponse>> {
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let (_p, db_arc) = state.active_db()?;
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<SimilarityResponse> {
+        let t0 = Instant::now();
+        let qf = build_query_filter(req.filter.as_ref())?;
+        let min_hands = req.min_hands.unwrap_or(50);
+        let top_pairs = req.top_pairs.unwrap_or(30).clamp(1, 500);
+
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+
+        // Choose target players: explicit player_ids or top 40 active players via O(1) indexed `player_summary` query
+        let target_ids: Vec<u64> = if !req.player_ids.is_empty() {
+            let mut ids = req.player_ids;
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        } else {
+            let indexed_ids: Vec<u64> = db
+                .query_player_summaries(&PlayerSummaryQuery {
+                    room_id: None,
+                    name_contains: None,
+                    min_hands: Some(min_hands),
+                    sort_by: "hands",
+                    limit: 40,
+                    offset: 0,
+                })
+                .map(|p| p.rows.into_iter().map(|r| r.player_id).collect())
+                .unwrap_or_default();
+            if !indexed_ids.is_empty() || db.count_player_summaries().unwrap_or(0) > 0 {
+                indexed_ids
+            } else {
+                let quick = aggregate_all_player_quick_stats(&db);
+                let mut eligible: Vec<(u64, u64)> = quick
+                    .into_iter()
+                    .filter(|(_, st)| st.hands >= min_hands)
+                    .map(|(pid, st)| (pid, st.hands))
+                    .collect();
+                eligible.sort_by(|a, b| b.1.cmp(&a.1));
+                eligible.into_iter().take(40).map(|(pid, _)| pid).collect()
+            }
+        };
+
+        let fps = extract_fingerprints_batch(&db, &target_ids, &qf)?;
+        let players_compared = fps.len();
+
+        // Optional behavioral detectors for shared tables + H2H transfer enrichment
+        // Strictly focused on `target_ids` (0 OnceLock RAM retention, O(focus hands) speed!).
+        let mut coseat_map: HashMap<(u64, u64), (u64, Option<f64>)> = HashMap::new();
+        let mut h2h_map: HashMap<(u64, u64), (u64, f64, bool)> = HashMap::new();
+        if req.include_detectors && players_compared >= 2 {
+            if let Ok(cs) = detect_coseat(
+                &db,
+                &CoseatConfig {
+                    min_shared_hands: 1,
+                    min_ratio: 0.0,
+                    focus_player_ids: Some(target_ids.clone()),
+                    query: qf.clone(),
+                    ..Default::default()
+                },
+            ) {
+                for edge in cs.edges {
+                    coseat_map.insert(
+                        ordered_pair(edge.player_a_id, edge.player_b_id),
+                        (edge.shared_hands, edge.ratio_o_over_e),
+                    );
+                }
+            }
+            if let Ok(cd) = detect_chipdump_softplay(
+                &db,
+                &ChipdumpSoftplayConfig {
+                    min_shared_hands: 1,
+                    min_h2h_pots: 1,
+                    min_chipdump_z: 0.0,
+                    focus_player_ids: Some(target_ids.clone()),
+                    query: qf.clone(),
+                    ..Default::default()
+                },
+            ) {
+                for cand in cd.chipdump_candidates {
+                    let key = ordered_pair(cand.donor_player_id, cand.receiver_player_id);
+                    let signed = if cand.donor_player_id == key.0 {
+                        -cand.net_transfer_bb
+                    } else {
+                        cand.net_transfer_bb
+                    };
+                    let flagged = cand.z_score.is_some_and(|z| z.abs() >= 2.5);
+                    h2h_map.insert(key, (cand.h2h_pots, signed, flagged));
+                }
+            }
+        }
+
+        let sim_cfg = SimilarityConfig {
+            min_stat_opps: 5,
+            min_cell_n: 3,
+            min_df: 2,
+            ..Default::default()
+        };
+
+        let mut pairs: Vec<SimilarityPairDto> = Vec::new();
+        for i in 0..fps.len() {
+            for j in (i + 1)..fps.len() {
+                let a = &fps[i];
+                let b = &fps[j];
+                let rep = compare_players(a, b, &sim_cfg);
+
+                let comp_val = |name: &str| -> Option<f64> {
+                    rep.components
+                        .iter()
+                        .find(|c| c.component == name)
+                        .and_then(|c| c.similarity)
+                };
+
+                let mut chi2_sum = 0.0f64;
+                let mut chi2_any = false;
+                let mut min_p: Option<f64> = None;
+                for c in &rep.components {
+                    if let Some(x2) = c.chi2 {
+                        chi2_sum += x2;
+                        chi2_any = true;
+                    }
+                    if let Some(p) = c.p_value {
+                        min_p = Some(min_p.map_or(p, |cur| cur.min(p)));
+                    }
+                }
+
+                let key = ordered_pair(a.player_id, b.player_id);
+                let (shared_tables, coseat_ratio) =
+                    coseat_map.get(&key).copied().unwrap_or((0, None));
+                let (h2h_hands, h2h_signed, chipdump_flag) =
+                    h2h_map.get(&key).copied().unwrap_or((0, 0.0, false));
+                let h2h_net_a_to_b_bb = if a.player_id == key.0 {
+                    h2h_signed
+                } else {
+                    -h2h_signed
+                };
+                let overlap = compute_temporal_overlap_pct(
+                    a.first_timestamp_utc,
+                    a.last_timestamp_utc,
+                    b.first_timestamp_utc,
+                    b.last_timestamp_utc,
+                );
+
+                let mut flags = Vec::new();
+                if rep.composite_similarity.is_some_and(|s| s >= 0.85) {
+                    flags.push("high_similarity".to_string());
+                }
+                if coseat_ratio.is_some_and(|r| r >= 2.0) && shared_tables >= 15 {
+                    flags.push("elevated_coseat".to_string());
+                }
+                if overlap.is_some_and(|o| o <= 5.0)
+                    && rep.composite_similarity.is_some_and(|s| s >= 0.80)
+                {
+                    flags.push("account_change_candidate".to_string());
+                }
+                if chipdump_flag {
+                    flags.push("h2h_transfer_anomaly".to_string());
+                }
+
+                pairs.push(SimilarityPairDto {
+                    player_a_id: a.player_id,
+                    player_a_name: a.player_name.clone(),
+                    player_b_id: b.player_id,
+                    player_b_name: b.player_name.clone(),
+                    overall_similarity: rep.composite_similarity,
+                    components: SimilarityComponentsDto {
+                        pre_stats: comp_val("pre_stats"),
+                        pre_ranges: comp_val("pre_ranges"),
+                        open_sizes: comp_val("open_sizes"),
+                        post_stats: comp_val("post_stats"),
+                        post_sizes: comp_val("post_sizes"),
+                        post_by_hand: comp_val("post_by_hand"),
+                    },
+                    chi2_stat: if chi2_any { Some(chi2_sum) } else { None },
+                    chi2_p_value: min_p,
+                    thinning_null_z: None,
+                    shared_tables,
+                    temporal_overlap_pct: overlap,
+                    h2h_hands,
+                    h2h_net_a_to_b_bb,
+                    flags,
+                });
+            }
+        }
+
+        pairs.sort_by(|a, b| {
+            let sa = a.overall_similarity.unwrap_or(-1.0);
+            let sb = b.overall_similarity.unwrap_or(-1.0);
+            sb.total_cmp(&sa)
+                .then_with(|| b.shared_tables.cmp(&a.shared_tables))
+        });
+        pairs.truncate(top_pairs);
+
+        Ok(SimilarityResponse {
+            run_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            players_compared,
+            pairs,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// Player Marks (`GET/POST /api/marks`)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct ListMarksQuery {
+    pub room: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct PlayerMarkDto {
+    pub room: String,
+    pub room_id: u8,
+    pub player_name: String,
+    pub mark: String,
+    pub note: String,
+    pub updated_at: i64,
+}
+
+#[derive(Serialize)]
+pub struct ListMarksResponse {
+    pub marks: Vec<PlayerMarkDto>,
+}
+
+pub async fn list_marks(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ListMarksQuery>,
+) -> ApiResult<Json<ListMarksResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let room_opt = match q.room.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(r) => Some(parse_room(r)?),
+        None => None,
+    };
+
+    let marks = tokio::task::spawn_blocking(move || -> ApiResult<Vec<PlayerMarkDto>> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        Ok(db
+            .list_player_marks(room_opt)?
+            .into_iter()
+            .map(|m| PlayerMarkDto {
+                room: Room::from_u8(m.room_id).as_str().to_string(),
+                room_id: m.room_id,
+                player_name: m.player_name,
+                mark: m.mark,
+                note: m.note,
+                updated_at: m.updated_at,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(ListMarksResponse { marks }))
+}
+
+#[derive(Deserialize)]
+pub struct UpsertMarkRequest {
+    pub room: String,
+    pub player_name: String,
+    pub mark: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+pub async fn upsert_mark(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<UpsertMarkRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let room = parse_room(&req.room)?;
+    let player_name = req.player_name.trim().to_string();
+    if player_name.is_empty() {
+        return Err(ApiError::bad_request("player_name cannot be empty"));
+    }
+    let mark = req.mark.trim().to_ascii_lowercase();
+    if !matches!(mark.as_str(), "review" | "false" | "flagged" | "clear") {
+        return Err(ApiError::bad_request(
+            "mark must be one of: 'review', 'false', 'flagged', 'clear'",
+        ));
+    }
+    let note = req.note;
+    let (_p, db_arc) = state.active_db()?;
+
+    let val = tokio::task::spawn_blocking(move || -> ApiResult<serde_json::Value> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        if mark == "clear" {
+            let deleted = db.delete_player_mark(room, &player_name)?;
+            Ok(serde_json::json!({
+                "deleted": deleted,
+                "room": room.as_str(),
+                "player_name": player_name
+            }))
+        } else {
+            let rec = db.upsert_player_mark(room, &player_name, &mark, &note)?;
+            Ok(serde_json::to_value(PlayerMarkDto {
+                room: Room::from_u8(rec.room_id).as_str().to_string(),
+                room_id: rec.room_id,
+                player_name: rec.player_name,
+                mark: rec.mark,
+                note: rec.note,
+                updated_at: rec.updated_at,
+            })?)
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(val))
+}

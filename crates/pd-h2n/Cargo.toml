@@ -1,0 +1,17 @@
+[package]
+name = "pd-h2n"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pd-model = { path = "../pd-model" }
+pd-stats = { path = "../pd-stats" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+rust_xlsxwriter.workspace = true
+aes.workspace = true
+cbc.workspace = true
+walkdir.workspace = true
+rayon.workspace = true

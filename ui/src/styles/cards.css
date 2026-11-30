@@ -1,0 +1,105 @@
+/* ============================================================================
+ * 4-Color Flat Bold Poker Card Tiles (Archivo 800, bulochka.gg standard)
+ * ============================================================================ */
+
+.pc {
+  --w: 28px;
+  width: var(--w);
+  height: calc(var(--w) * 1.3);
+  border-radius: calc(var(--w) * 0.13);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  flex: none;
+  color: #ffffff;
+  font-family: var(--font-card);
+  font-weight: 800;
+  font-size: calc(var(--w) * 0.9);
+  line-height: 1;
+  letter-spacing: -0.03em;
+  user-select: none;
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+}
+
+.pc.s {
+  background: var(--s-s);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+.pc.h {
+  background: var(--s-h);
+}
+.pc.d {
+  background: var(--s-d);
+}
+.pc.c {
+  background: var(--s-c);
+}
+
+/* Flat variant (for H2N Plain Hand View — crisp matte like reference screenshot) */
+.pc.flat {
+  box-shadow: none;
+}
+.pc.flat.s {
+  background: var(--s-s-card);
+  box-shadow: none;
+}
+
+/* Sleek bulochka.gg woven card back (never looks like red dice) */
+.pc.back {
+  background:
+    repeating-linear-gradient(135deg, #2d3d64 0 4px, #212e52 4px 8px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.48), inset 0 0 0 1.5px rgba(255, 255, 255, 0.24);
+}
+
+.pc.back-red {
+  background:
+    repeating-linear-gradient(135deg, #2c3c60 0 4px, #202d4c 4px 8px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.48), inset 0 0 0 1.5px rgba(255, 255, 255, 0.24);
+}
+
+.pc.unknown {
+  background: var(--panel-3);
+  color: var(--faint);
+  font-size: calc(var(--w) * 0.56);
+  box-shadow: inset 0 0 0 1px var(--line-2);
+}
+
+.pc-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: middle;
+}
+
+.pc-row.tight {
+  gap: 2px;
+}
+
+/* Crisp hole-card pair/fan with slight gap (matches bulochka.gg clean legibility) */
+.pc-fan {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+/* Action pill tags using 5 unified action colors */
+.act-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.act-fold { color: var(--a-fold); }
+.act-check { color: var(--a-check); }
+.act-call { color: var(--a-call); }
+.act-raise { color: var(--a-raise); }
+.act-allin { color: var(--a-allin); }
+
+.bg-fold { background: var(--a-fold); }
+.bg-check { background: var(--a-check); }
+.bg-call { background: var(--a-call); }
+.bg-raise { background: var(--a-raise); }
+.bg-allin { background: var(--a-allin); }
