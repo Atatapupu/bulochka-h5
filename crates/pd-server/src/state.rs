@@ -10,8 +10,10 @@ use pd_h2n::{
     compile_h2n_popup, CompiledPopupBundle, H2nConfigCatalog, ImportedCellKind, ImportedPopup,
 };
 use pd_stats::{
-    default_registry, portrait_cubes_pack, PortraitCubesPack, SizingBucketDef, StatRegistry,
+    default_registry, portrait_cubes_pack, CachedPotHandIndex, PortraitCubesPack, SizingBucketDef,
+    StatRegistry,
 };
+use pd_stats::pot_report::MttEntriesSummary;
 use pd_storage::{
     default_global_config_path, Database, GlobalConfigStore, PopupRecord, SETTING_H2N_CONFIG_DIR,
     SETTING_SIZING_BUCKETS, SETTING_UI_LANGUAGE, SETTING_UI_THEME,
@@ -296,6 +298,79 @@ impl PopupEvalCache {
     }
 }
 
+/// Bounded generic LRU cache keyed by serialized JSON arrays starting with `[db_path_str, ...]`.
+pub struct LruDbCache<V> {
+    cap: usize,
+    map: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V: Clone> LruDbCache<V> {
+    pub fn with_cap(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn get(&mut self, key: &str) -> Option<V> {
+        let val = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            if let Some(k) = self.order.remove(pos) {
+                self.order.push_back(k);
+            }
+        }
+        Some(val)
+    }
+
+    pub fn insert(&mut self, key: String, val: V) {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, val);
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    pub fn invalidate_db(&mut self, db_path_str: &str) {
+        let prefix = format!(
+            "[{},",
+            serde_json::to_string(db_path_str).unwrap_or_default()
+        );
+        let mut keep = VecDeque::with_capacity(self.order.len());
+        while let Some(k) = self.order.pop_front() {
+            let matches = {
+                #[cfg(windows)]
+                {
+                    k.get(..prefix.len())
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&prefix))
+                }
+                #[cfg(not(windows))]
+                {
+                    k.starts_with(&prefix)
+                }
+            };
+            if matches {
+                self.map.remove(&k);
+            } else {
+                keep.push_back(k);
+            }
+        }
+        self.order = keep;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CachedPopupListMeta {
     pub popup_id: i64,
@@ -459,6 +534,8 @@ pub struct AppState {
     pub popup_meta_cache: Mutex<HashMap<(i64, i64), CachedPopupListMeta>>,
     pub popup_eval_cache: Mutex<PopupEvalCache>,
     pub inspect_stat_cache: Mutex<InspectStatCache>,
+    pub pots_report_index_cache: Mutex<LruDbCache<Arc<CachedPotHandIndex>>>,
+    pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
     /// Monotonic generation counter for cooperative cancellation of superseded popup evaluations.
     pub popup_eval_gen: AtomicU64,
     /// Cached summary DTOs for inactive saved databases (`recent_dbs`) keyed by canonical path
@@ -536,6 +613,8 @@ impl AppState {
             popup_meta_cache: Mutex::new(HashMap::new()),
             popup_eval_cache: Mutex::new(PopupEvalCache::default()),
             inspect_stat_cache: Mutex::new(InspectStatCache::default()),
+            pots_report_index_cache: Mutex::new(LruDbCache::with_cap(2)),
+            mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
             popup_eval_gen: AtomicU64::new(0),
             inactive_db_cache: Mutex::new(HashMap::new()),
             window_host: RwLock::new(None),
@@ -1125,12 +1204,7 @@ impl AppState {
         if let Ok(mut c) = self.cached_db_sigs.write() {
             c.retain(|k, _| !same_path(k));
         }
-        if let Ok(mut c) = self.popup_eval_cache.lock() {
-            c.invalidate_db(&norm_clean);
-        }
-        if let Ok(mut c) = self.inspect_stat_cache.lock() {
-            c.invalidate_db(&norm_clean);
-        }
+        self.invalidate_db_caches(&norm_clean);
         if let Ok(mut cfg) = self.global_config.lock() {
             let _ = cfg.remove_recent_db(&norm_clean);
             if raw_clean != norm_clean {
@@ -1491,6 +1565,22 @@ impl AppState {
         Ok(cfg.get_alias(alias_id)?)
     }
 
+    pub fn invalidate_db_caches(&self, db_path_str: &str) {
+        let clean = strip_windows_unc_prefix_str(db_path_str);
+        if let Ok(mut c) = self.popup_eval_cache.lock() {
+            c.invalidate_db(&clean);
+        }
+        if let Ok(mut c) = self.inspect_stat_cache.lock() {
+            c.invalidate_db(&clean);
+        }
+        if let Ok(mut c) = self.pots_report_index_cache.lock() {
+            c.invalidate_db(&clean);
+        }
+        if let Ok(mut c) = self.mtt_entries_cache.lock() {
+            c.invalidate_db(&clean);
+        }
+    }
+
     pub fn invalidate_popup_caches(&self) {
         if let Ok(mut c) = self.popup_cache.lock() {
             c.clear();
@@ -1503,6 +1593,12 @@ impl AppState {
         }
         if let Ok(mut ic) = self.inspect_stat_cache.lock() {
             ic.clear();
+        }
+        if let Ok(mut pc) = self.pots_report_index_cache.lock() {
+            pc.clear();
+        }
+        if let Ok(mut mc) = self.mtt_entries_cache.lock() {
+            mc.clear();
         }
     }
 

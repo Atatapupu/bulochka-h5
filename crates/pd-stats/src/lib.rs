@@ -30,10 +30,11 @@ pub use drilldown::{
 };
 pub use error::{Result, StatsError};
 pub use pot_report::{
-    compute_pot_report, pot_report_to_dashboard_json, query_pot_report_hands, FlopPlayersFilter,
-    NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult, PotHandsSort,
-    PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis, PotTopHand,
-    PotTypeFilter, StasFilterTag, TriFilter,
+    compute_pot_report, compute_pot_report_with_index, pot_report_to_dashboard_json,
+    query_cached_pot_hands, query_pot_report_hands, CachedPotHand, CachedPotHandIndex,
+    FlopPlayersFilter, NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult,
+    PotHandsSort, PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis,
+    PotTopHand, PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };
 pub use query::{
     canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, StackBasis,

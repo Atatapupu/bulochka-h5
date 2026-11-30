@@ -4709,13 +4709,8 @@ pub async fn sync_vychitka_cabinet(
             });
 
             if hands_imported > 0 {
-                let db_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
-                if let Ok(mut c) = state.popup_eval_cache.lock() {
-                    c.invalidate_db(&db_str);
-                }
-                if let Ok(mut c) = state.inspect_stat_cache.lock() {
-                    c.invalidate_db(&db_str);
-                }
+                let db_str = db_path.display().to_string();
+                state.invalidate_db_caches(&db_str);
                 if let Ok(mut ic) = state.inactive_db_cache.lock() {
                     ic.remove(&db_path);
                 }

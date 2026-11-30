@@ -254,6 +254,19 @@ function toneColor(v: number | null | undefined): string | undefined {
   return v > 0 ? 'var(--good)' : 'var(--bad)';
 }
 
+function fmtBucketNetMoney(row: PotBucketRow): string {
+  if (!row.is_cash || row.net_money == null || !Number.isFinite(row.net_money)) return '--';
+  const sign = row.net_money > 0 ? '+' : row.net_money < 0 ? '−' : '';
+  return `${sign}${fmtMoney(Math.abs(row.net_money), row.currency || 'USD')}`;
+}
+
+function nsdBb100(row: PotBucketRow): number | null {
+  if (row.nsd_bb_per_100 != null && Number.isFinite(row.nsd_bb_per_100)) {
+    return row.nsd_bb_per_100;
+  }
+  return row.hands > 0 ? (row.nsd_bb * 100) / row.hands : null;
+}
+
 function topHandToPreview(h: PotTopHand, subjectLabel: string): HandPreviewItemDto {
   return {
     hand_uid: h.hand_uid,
@@ -334,9 +347,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [result, setResult] = useState<PotReportResult | null>(null);
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
+  const reportSeqRef = useRef(0);
+  const handsSeqRef = useRef(0);
+  const loadingRef = useRef(false);
+  loadingRef.current = loading;
 
   // Uncapped paginated hands list state (zero 50-hand truncation!)
   const [activeDrill, setActiveDrill] = useState<ActiveDrill | null>(null);
+  const activeDrillRef = useRef<ActiveDrill | null>(null);
+  activeDrillRef.current = activeDrill;
   const [handsSort, setHandsSortState] = useState<PotHandsSort>(() => {
     const saved = getUiPref<string>('pots_hands_sort', 'won_desc') as PotHandsSort;
     return VALID_POT_SORTS.has(saved) ? saved : 'won_desc';
@@ -515,12 +534,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   );
 
   const abortAllRequests = useCallback(() => {
+    reportSeqRef.current += 1;
+    handsSeqRef.current += 1;
     reportAbortRef.current?.abort();
     reportAbortRef.current = null;
     handsAbortRef.current?.abort();
     handsAbortRef.current = null;
     appendAbortRef.current?.abort();
     appendAbortRef.current = null;
+    setHandsLoading(false);
+    setHandsLoadingMore(false);
   }, []);
 
   const fetchHandsPage = useCallback(
@@ -538,6 +561,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       } else {
         appendAbortRef.current?.abort();
       }
+      const seq = ++handsSeqRef.current;
       const ac = new AbortController();
       if (!append) {
         handsAbortRef.current = ac;
@@ -558,7 +582,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           },
           ac.signal
         );
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || seq !== handsSeqRef.current) return;
         setHandsTotal(page.total_count);
         setHandsHasMore(page.has_more);
         setHandsRawOffset(offset + page.items.length);
@@ -579,17 +603,21 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           setHandsItems(page.items);
         }
       } catch (err: unknown) {
-        if (!ac.signal.aborted) {
+        if (!ac.signal.aborted && seq === handsSeqRef.current) {
           onNotify(
             'bad',
             err instanceof Error ? err.message : tr('Ошибка загрузки раздач', 'Failed to load hands')
           );
         }
       } finally {
-        if (!append) {
-          if (handsAbortRef.current === ac) setHandsLoading(false);
-        } else {
-          if (appendAbortRef.current === ac) setHandsLoadingMore(false);
+        if (seq === handsSeqRef.current) {
+          if (!append) {
+            handsAbortRef.current = null;
+            setHandsLoading(false);
+          } else {
+            appendAbortRef.current = null;
+            setHandsLoadingMore(false);
+          }
         }
       }
     },
@@ -645,31 +673,56 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   );
 
   const runReport = useCallback(
-    async (explicitPayload?: PotsReportRequest, nextSort?: PotHandsSort) => {
+    async (explicitPayload?: PotsReportRequest, nextSort?: PotHandsSort, preserveDrill = false) => {
       if (!dbKey) return;
+      const keepDrill = preserveDrill ? activeDrillRef.current : null;
       abortAllRequests();
+      const seq = ++reportSeqRef.current;
       const ac = new AbortController();
       reportAbortRef.current = ac;
       setLoading(true);
       setError(null);
-      setActiveDrill(null);
+      if (!preserveDrill) {
+        setActiveDrill(null);
+        setHandsItems([]);
+        setHandsRawOffset(0);
+        setHandsTotal(0);
+        setHandsHasMore(false);
+      }
       const req = explicitPayload ?? buildRequestPayload();
       lastAppliedReqRef.current = req;
       const effSort = nextSort ?? handsSort;
       try {
-        const res = await api.computePotsReport(req, ac.signal);
-        if (ac.signal.aborted) return;
+        const res = await api.computePotsReport(
+          {
+            ...req,
+            initial_hands_sort: effSort,
+            initial_hands_limit: HANDS_PAGE_SIZE,
+            initial_hands_drill: keepDrill?.drill ?? null,
+          },
+          ac.signal
+        );
+        if (ac.signal.aborted || seq !== reportSeqRef.current) return;
         setResult(res.report);
-        await fetchHandsPage(req, null, effSort, 0, false);
+        if (res.initial_hands) {
+          setHandsItems(res.initial_hands.items);
+          setHandsTotal(res.initial_hands.total_count);
+          setHandsHasMore(res.initial_hands.has_more);
+          setHandsRawOffset(res.initial_hands.items.length);
+          setHandsLoading(false);
+        } else {
+          await fetchHandsPage(req, keepDrill, effSort, 0, false);
+        }
       } catch (err: unknown) {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || seq !== reportSeqRef.current) return;
         setError(
           err instanceof Error
             ? err.message
             : tr('Ошибка расчёта отчёта', 'Failed to compute report')
         );
       } finally {
-        if (reportAbortRef.current === ac) {
+        if (seq === reportSeqRef.current) {
+          reportAbortRef.current = null;
           setLoading(false);
         }
       }
@@ -907,13 +960,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         setHandsSort('lost_asc');
         void runReport({ ...base, saw_flop: 'only', allin_preflop: 'exclude', min_lost_bb: 20 }, 'lost_asc');
         return;
-      case 'hm2_swing20':
-        setSawFlop('only');
-        setAllinPreflop('exclude');
-        setMinAbsNet('20');
-        setHandsSort('pot_desc');
-        void runReport({ ...base, saw_flop: 'only', allin_preflop: 'exclude', min_abs_net_bb: 20 }, 'pot_desc');
-        return;
       case 'mw_flop':
         setSawFlop('only');
         setAllinPreflop('exclude');
@@ -981,7 +1027,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   };
 
   const handleSelectBucketRow = (tab: BreakdownTab, row: PotBucketRow, idx: number) => {
-    if (tab === 'mtt_entries' || row.hands === 0 || !result) return;
+    if (loadingRef.current || tab === 'mtt_entries' || row.hands === 0 || !result) return;
     const key = `${tab}:${row.key}`;
     if (activeDrill?.key === key) {
       // Toggle off drill -> back to all matched hands
@@ -1020,6 +1066,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   };
 
   const handleToggleSortPair = (primary: PotHandsSort, reverse: PotHandsSort) => {
+    if (loadingRef.current) return;
     const nextSort: PotHandsSort = handsSort === primary ? reverse : primary;
     setHandsSort(nextSort);
     const req = lastAppliedReqRef.current ?? buildRequestPayload();
@@ -1184,8 +1231,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     }
   }, [result, breakdownTab]);
 
-  const maxAbsNet = useMemo(
-    () => Math.max(1, ...activeRows.map((r) => Math.abs(r.net_bb))),
+  const maxAbsBb100 = useMemo(
+    () => Math.max(1, ...activeRows.map((r) => Math.abs(r.bb_per_100 ?? 0))),
     [activeRows]
   );
 
@@ -1225,7 +1272,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 type="button"
                 className="pd-btn xs gold"
                 disabled={loading}
-                onClick={() => void runReport()}
+                onClick={() => void runReport(undefined, undefined, true)}
               >
                 <Play size={12} />
                 {loading ? tr('Считаю…', 'Running…') : tr('Обновить', 'Run')}
@@ -1270,12 +1317,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <span className="pots-quick-label">{tr('Быстрые:', 'Quick:')}</span>
             {[
               { id: 'default', label: tr('Все раздачи', 'All Hands') },
-              { id: 'hm2_won20', label: tr('Выигр. ≥20 bb (флоп)', 'Won ≥20 bb (Flop)') },
-              { id: 'hm2_lost20', label: tr('Проигр. ≥20 bb (флоп)', 'Lost ≥20 bb (Flop)') },
-              { id: 'hm2_swing20', label: tr('Свинг |±20 bb|', 'Swing |±20 bb|') },
-              { id: 'mw_flop', label: tr('Мультивей 3+', 'Multiway 3+') },
+              { id: 'hm2_won20', label: tr('Выиграл ≥20 bb', 'Won ≥20 bb') },
+              { id: 'hm2_lost20', label: tr('Проиграл ≥20 bb', 'Lost ≥20 bb') },
               { id: '3bp', label: tr('3-Bet+ банки', '3-Bet+ Pots') },
-              { id: 'allin_pf', label: tr('All-in Preflop', 'All-in Preflop') },
+              { id: 'mw_flop', label: tr('Мультивей 3+', 'Multiway 3+') },
             ].map((p) => (
               <button
                 key={p.id}
@@ -1711,58 +1756,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           </div>
         ) : null}
 
-        {/* 2. Single Even 8-Metric KPI Row (zero orphans!) */}
-        {result ? (
-          <div className="pots-kpi-grid">
-            {[
-              { label: tr('Раздач', 'Hands'), val: fmtInt(result.summary.hands), tone: undefined },
-              {
-                label: 'Net bb',
-                val: result.summary.hands > 0 ? fmtSigned(result.summary.net_bb, 1) : '--',
-                tone: toneColor(result.summary.hands > 0 ? result.summary.net_bb : null),
-              },
-              {
-                label: 'bb/100',
-                val: fmtSigned(result.summary.bb_per_100, 1),
-                tone: toneColor(result.summary.bb_per_100),
-              },
-              {
-                label: 'EV bb/100',
-                val: fmtSigned(result.summary.ev_bb_per_100, 1),
-                tone: toneColor(result.summary.ev_bb_per_100),
-              },
-              {
-                label: 'Showdown',
-                val: result.summary.hands > 0 ? fmtSigned(result.summary.sd_bb, 1) : '--',
-                tone: toneColor(result.summary.hands > 0 ? result.summary.sd_bb : null),
-              },
-              {
-                label: 'Non-SD',
-                val: result.summary.hands > 0 ? fmtSigned(result.summary.nsd_bb, 1) : '--',
-                tone: toneColor(result.summary.hands > 0 ? result.summary.nsd_bb : null),
-              },
-              {
-                label: tr('Ср. банк', 'Avg Pot'),
-                val: fmtNum(result.summary.mean_pot_bb, 1, ' bb'),
-                tone: undefined,
-              },
-              {
-                label: tr('Разброс σ', 'Std Dev σ'),
-                val: fmtNum(result.summary.std_dev_bb, 1, ' bb'),
-                tone: undefined,
-              },
-            ].map((k) => (
-              <div key={k.label} className="pots-kpi-card">
-                <div className="pots-kpi-label">{k.label}</div>
-                <div className="pots-kpi-val" style={{ color: k.tone }}>
-                  {k.val}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : null}
-
-        {/* 3. Single Clean Tabbed Breakdown Table (switch dimension cleanly, click row to filter hands below!) */}
+        {/* 2. Single Clean Tabbed Breakdown Table (switch dimension cleanly, click row to filter hands below!) */}
         {result ? (
           <div className="pd-panel pots-section-card">
             <div className="pots-section-head">
@@ -1856,7 +1850,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 const entryRows: Array<{ key: string; label: string; slice: MttEntrySlice }> = [
                   {
                     key: 'initial',
-                    label: tr('Первый вход (лейтрег)', 'Initial Entry (Late Reg)'),
+                    label: tr('Первый вход', 'Initial Entry'),
                     slice: mtt.initial_entries,
                   },
                   {
@@ -1864,12 +1858,34 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     label: tr('Реентри', 'Re-entries'),
                     slice: mtt.reentries,
                   },
-                  {
-                    key: 'all',
-                    label: tr('Все входы', 'All Entries'),
-                    slice: mtt.all_entries,
-                  },
                 ];
+
+                const renderMttEntryCells = (slice: MttEntrySlice) => {
+                  const handsCnt = slice.hands ?? 0;
+                  return (
+                    <>
+                      <td className="num">{fmtInt(slice.n)}</td>
+                      <td className="num">{fmtInt(handsCnt)}</td>
+                      <td className="num" style={{ color: toneColor(handsCnt > 0 ? slice.bb_per_100 : null), fontWeight: 600 }}>
+                        {handsCnt > 0 ? fmtSigned(slice.bb_per_100, 1) : '--'}
+                      </td>
+                      <td className="num" style={{ color: toneColor(handsCnt > 0 ? slice.ev_bb_per_100 : null) }}>
+                        {handsCnt > 0 ? fmtSigned(slice.ev_bb_per_100, 1) : '--'}
+                      </td>
+                      <td className="num" style={{ color: toneColor(handsCnt > 0 ? slice.nsd_bb_per_100 : null) }}>
+                        {handsCnt > 0 ? fmtSigned(slice.nsd_bb_per_100, 1) : '--'}
+                      </td>
+                      <td className="num" style={{ fontWeight: 600 }}>
+                        {fmtNum(slice.mean_start_stack_bb, 1)}
+                      </td>
+                      <td className="num">
+                        {slice.late_reg_pct != null
+                          ? `${slice.late_reg_pct.toFixed(1)}% (${fmtInt(slice.late_reg_count)})`
+                          : '--'}
+                      </td>
+                    </>
+                  );
+                };
 
                 return (
                   <>
@@ -1907,11 +1923,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                       </span>
                     </div>
                     <div className="pots-table-wrap">
-                      <table className="pots-table">
+                      <table className={`pots-table ${loading ? 'pots-table-loading' : ''}`}>
                         <thead>
                           <tr>
                             <th>{tr('Тип входа', 'Entry Type')}</th>
-                            <th className="num">n</th>
+                            <th className="num">{tr('Входы', 'Entries')}</th>
+                            <th className="num">{tr('Руки', 'Hands')}</th>
+                            <th className="num">bb/100</th>
+                            <th className="num">EV bb/100</th>
+                            <th className="num">Non-SD bb/100</th>
                             <th className="num">{tr('Ср. стек (bb)', 'Avg Stack (bb)')}</th>
                             <th className="num">
                               {tr(
@@ -1919,17 +1939,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                 `Late Reg <${mtt.late_reg_threshold_bb}bb`
                               )}
                             </th>
-                            <th className="num">{tr('Мин..Макс', 'Min..Max')}</th>
-                            <th className="num">σ bb</th>
                           </tr>
                         </thead>
                         <tbody>
                           {entryRows.map(({ key, label, slice }) => {
                             const clickable = slice.sample_hand_uids.length > 0;
-                            const minMax =
-                              slice.min_start_stack_bb != null && slice.max_start_stack_bb != null
-                                ? `${slice.min_start_stack_bb.toFixed(0)}..${slice.max_start_stack_bb.toFixed(0)}`
-                                : '--';
                             return (
                               <tr
                                 key={key}
@@ -1937,114 +1951,145 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                 onClick={() => clickable && handleOpenMttEntrySlice(slice)}
                               >
                                 <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>{label}</td>
-                                <td className="num">{fmtInt(slice.n)}</td>
-                                <td className="num" style={{ fontWeight: 600 }}>
-                                  {fmtNum(slice.mean_start_stack_bb, 1)}
-                                </td>
-                                <td className="num">
-                                  {slice.late_reg_pct != null
-                                    ? `${slice.late_reg_pct.toFixed(1)}% (${fmtInt(slice.late_reg_count)})`
-                                    : '--'}
-                                </td>
-                                <td className="num dim">{minMax}</td>
-                                <td className="num dim">{fmtNum(slice.std_dev_bb, 1)}</td>
+                                {renderMttEntryCells(slice)}
                               </tr>
                             );
                           })}
                         </tbody>
+                        <tfoot>
+                          <tr
+                            className={`pots-total-row ${mtt.all_entries.sample_hand_uids.length > 0 ? 'pots-row-click' : ''}`}
+                            onClick={() => mtt.all_entries.sample_hand_uids.length > 0 && handleOpenMttEntrySlice(mtt.all_entries)}
+                          >
+                            <td style={{ whiteSpace: 'nowrap' }}>{tr('Итого', 'Total')}</td>
+                            {renderMttEntryCells(mtt.all_entries)}
+                          </tr>
+                        </tfoot>
                       </table>
                     </div>
                   </>
                 );
               })()
             ) : (
-            <div className="pots-table-wrap">
-              <table className="pots-table">
-                <thead>
-                  <tr>
-                    <th>{tr('Группа', 'Group')}</th>
-                    <th className="num">{tr('Руки', 'Hands')}</th>
-                    <th className="num">Net bb</th>
-                    <th className="num">bb/100</th>
-                    <th className="num">EV bb/100</th>
-                    <th className="num">SD bb</th>
-                    <th className="num">Non-SD</th>
-                    <th className="num">{tr('Ср. банк', 'Avg Pot')}</th>
-                    <th className="num">{tr('Ср. влож.', 'Avg Inv')}</th>
-                    <th className="num">Win %</th>
-                    <th className="num">σ bb</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {activeRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={11} className="faint" style={{ textAlign: 'center', padding: 14 }}>
-                        {tr('Нет данных под выбранные фильтры', 'No hands matching filters')}
+            (() => {
+              const showCashCol = Boolean(result.summary.is_cash);
+              const emptyColSpan = showCashCol ? 9 : 8;
+              const renderBucketCells = (r: PotBucketRow, isTotal = false) => {
+                const nsd100 = nsdBb100(r);
+                return (
+                  <>
+                    <td className="num">{fmtInt(r.hands)}</td>
+                    {showCashCol ? (
+                      <td className="num" style={{ color: toneColor(r.hands > 0 ? r.net_money : null), fontWeight: 600 }}>
+                        {r.hands > 0 ? fmtBucketNetMoney(r) : '--'}
                       </td>
+                    ) : null}
+                    <td className="num" style={{ color: toneColor(r.bb_per_100), fontWeight: isTotal ? 700 : 600 }}>
+                      {fmtSigned(r.bb_per_100, 1)}
+                    </td>
+                    <td className="num" style={{ color: toneColor(r.ev_bb_per_100) }}>
+                      {fmtSigned(r.ev_bb_per_100, 1)}
+                    </td>
+                    <td className="num" style={{ color: toneColor(nsd100) }}>
+                      {fmtSigned(nsd100, 1)}
+                    </td>
+                    <td className="num">{fmtNum(r.mean_pot_bb, 1)}</td>
+                    <td className="num">{fmtNum(r.mean_invested_bb, 1)}</td>
+                    <td className="num">{fmtNum(r.win_pct, 1, '%')}</td>
+                  </>
+                );
+              };
+              return (
+              <div className="pots-table-wrap">
+                <table className={`pots-table ${loading ? 'pots-table-loading' : ''}`}>
+                  <thead>
+                    <tr>
+                      <th>{tr('Группа', 'Group')}</th>
+                      <th className="num">{tr('Руки', 'Hands')}</th>
+                      {showCashCol ? <th className="num">Net $</th> : null}
+                      <th className="num">bb/100</th>
+                      <th className="num">EV bb/100</th>
+                      <th className="num">Non-SD bb/100</th>
+                      <th className="num">{tr('Ср. банк', 'Avg Pot')}</th>
+                      <th className="num">{tr('Ср. влож.', 'Avg Inv')}</th>
+                      <th className="num">Win %</th>
                     </tr>
-                  ) : (
-                    activeRows.map((r, idx) => {
-                      const rowKey = `${breakdownTab}:${r.key}`;
-                      const isSelected = activeDrill?.key === rowKey;
-                      const barW = r.hands > 0 ? Math.min(44, (Math.abs(r.net_bb) / maxAbsNet) * 44) : 0;
-                      return (
-                        <tr
-                          key={r.key}
-                          className={`${r.hands > 0 ? 'pots-row-click' : 'pots-row-empty'} ${isSelected ? 'pots-row-active' : ''}`}
-                          onClick={() => handleSelectBucketRow(breakdownTab, r, idx)}
-                        >
-                          <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
-                            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                              <span>{r.label}</span>
-                              {r.hands > 0 ? (
-                                <span
-                                  className="pots-mini-bar"
-                                  style={{
-                                    width: `${Math.max(4, barW)}px`,
-                                    background: r.net_bb >= 0 ? 'var(--good)' : 'var(--bad)',
-                                  }}
-                                />
-                              ) : null}
-                            </div>
-                          </td>
-                          <td className="num">{fmtInt(r.hands)}</td>
-                          <td className="num" style={{ color: toneColor(r.hands > 0 ? r.net_bb : null), fontWeight: 600 }}>
-                            {r.hands > 0 ? fmtSigned(r.net_bb, 1) : '--'}
-                          </td>
-                          <td className="num" style={{ color: toneColor(r.bb_per_100), fontWeight: 600 }}>
-                            {fmtSigned(r.bb_per_100, 1)}
-                          </td>
-                          <td className="num" style={{ color: toneColor(r.ev_bb_per_100) }}>
-                            {fmtSigned(r.ev_bb_per_100, 1)}
-                          </td>
-                          <td className="num" style={{ color: toneColor(r.hands > 0 ? r.sd_bb : null) }}>
-                            {r.hands > 0 ? fmtSigned(r.sd_bb, 1) : '--'}
-                          </td>
-                          <td className="num" style={{ color: toneColor(r.hands > 0 ? r.nsd_bb : null) }}>
-                            {r.hands > 0 ? fmtSigned(r.nsd_bb, 1) : '--'}
-                          </td>
-                          <td className="num">{fmtNum(r.mean_pot_bb, 1)}</td>
-                          <td className="num">{fmtNum(r.mean_invested_bb, 1)}</td>
-                          <td className="num">{fmtNum(r.win_pct, 1, '%')}</td>
-                          <td className="num dim">{fmtNum(r.std_dev_bb, 1)}</td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {activeRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={emptyColSpan} className="faint" style={{ textAlign: 'center', padding: 14 }}>
+                          {tr('Нет данных под выбранные фильтры', 'No hands matching filters')}
+                        </td>
+                      </tr>
+                    ) : (
+                      activeRows.map((r, idx) => {
+                        const rowKey = `${breakdownTab}:${r.key}`;
+                        const isSelected = activeDrill?.key === rowKey;
+                        const wr = r.bb_per_100 ?? 0;
+                        const barW = r.hands > 0 ? Math.min(44, (Math.abs(wr) / maxAbsBb100) * 44) : 0;
+                        return (
+                          <tr
+                            key={r.key}
+                            className={`${r.hands > 0 ? 'pots-row-click' : 'pots-row-empty'} ${isSelected ? 'pots-row-active' : ''}`}
+                            onClick={() => handleSelectBucketRow(breakdownTab, r, idx)}
+                          >
+                            <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
+                                <span>{r.label}</span>
+                                {r.hands > 0 ? (
+                                  <span
+                                    className="pots-mini-bar"
+                                    style={{
+                                      width: `${Math.max(4, barW)}px`,
+                                      background: wr >= 0 ? 'var(--good)' : 'var(--bad)',
+                                    }}
+                                  />
+                                ) : null}
+                              </div>
+                            </td>
+                            {renderBucketCells(r, false)}
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                  {activeRows.length > 0 ? (
+                    <tfoot>
+                      <tr
+                        className={`pots-total-row ${activeDrill ? 'pots-row-click' : ''}`}
+                        onClick={() => {
+                          if (!activeDrill || loadingRef.current) return;
+                          setActiveDrill(null);
+                          const req = lastAppliedReqRef.current ?? buildRequestPayload();
+                          void fetchHandsPage(req, null, handsSort, 0, false);
+                        }}
+                        title={
+                          activeDrill
+                            ? tr('Показать все раздачи (сбросить выбранный срез)', 'Show all matched hands (clear slice)')
+                            : undefined
+                        }
+                      >
+                        <td style={{ whiteSpace: 'nowrap' }}>{tr('Итого', 'Total')}</td>
+                        {renderBucketCells(result.summary, true)}
+                      </tr>
+                    </tfoot>
+                  ) : null}
+                </table>
+              </div>
+              );
+            })()
             )}
           </div>
         ) : null}
 
-        {/* 4. Full Uncapped Paginated Hands Table (ALL matching hands, zero 50-hand truncation!) */}
+        {/* 3. Full Uncapped Paginated Hands Table (ALL matching hands, zero 50-hand truncation!) */}
         {result ? (
           <div className="pd-panel pots-section-card">
             <div className="pots-section-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <b style={{ fontSize: 13 }}>{tr('Раздачи', 'Hands')}</b>
-                <span className="pd-badge" style={{ fontSize: 11 }}>{fmtInt(handsTotal)}</span>
+                <span className="pd-badge" style={{ fontSize: 11 }}>{loading ? '…' : fmtInt(handsTotal)}</span>
                 {activeDrill ? (
                   <button
                     type="button"

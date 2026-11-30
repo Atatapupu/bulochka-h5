@@ -853,12 +853,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
     if total_inserted > 0 || total_merged > 0 {
         // Invalidate stale popup/inspect caches for this DB so fresh hands show up immediately
         let db_str = active_db_path.display().to_string();
-        if let Ok(mut c) = state.popup_eval_cache.lock() {
-            c.invalidate_db(&db_str);
-        }
-        if let Ok(mut c) = state.inspect_stat_cache.lock() {
-            c.invalidate_db(&db_str);
-        }
+        state.invalidate_db_caches(&db_str);
         if let Ok(mut ic) = state.inactive_db_cache.lock() {
             ic.remove(&active_db_path);
         }

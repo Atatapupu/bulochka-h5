@@ -1418,6 +1418,9 @@ export interface PotsReportRequest {
   save_preset_name?: string;
   save_preset_folder?: string;
   save_preset_description?: string;
+  initial_hands_sort?: PotHandsSort;
+  initial_hands_limit?: number;
+  initial_hands_drill?: PotBucketDrill | null;
 }
 
 export interface PotBucketRow {
@@ -1430,6 +1433,11 @@ export interface PotBucketRow {
   ev_bb_per_100: number | null;
   sd_bb: number;
   nsd_bb: number;
+  sd_bb_per_100?: number | null;
+  nsd_bb_per_100?: number | null;
+  is_cash?: boolean;
+  net_money?: number | null;
+  currency?: string | null;
   mean_pot_bb: number | null;
   max_pot_bb: number | null;
   mean_invested_bb: number | null;
@@ -1478,6 +1486,10 @@ export interface PotTopHand {
 
 export interface MttEntrySlice {
   n: number;
+  hands?: number;
+  bb_per_100?: number | null;
+  ev_bb_per_100?: number | null;
+  nsd_bb_per_100?: number | null;
   mean_start_stack_bb: number | null;
   late_reg_pct: number | null;
   late_reg_count: number;
@@ -1593,6 +1605,7 @@ export interface PotsReportResponse {
   saved_run_id?: number | null;
   saved_preset?: ResearchPresetDto | null;
   report: PotReportResult;
+  initial_hands?: PotHandsPageResult | null;
 }
 
 export interface ScriptRunResponse {

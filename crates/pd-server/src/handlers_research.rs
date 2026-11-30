@@ -9,10 +9,10 @@ use pd_antifraud::{
     SubjectsCompareSpec,
 };
 use pd_stats::{
-    compute_pot_report, pot_report_to_dashboard_json, query_pot_report_hands, FlopPlayersFilter,
-    NetThresholdScope, PotBucketDrill, PotHandsPageResult, PotHandsSort, PotReportResult,
-    PotReportSections, PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef,
-    StatRegistry, TriFilter,
+    compute_pot_report_with_index, pot_report_to_dashboard_json, query_cached_pot_hands,
+    query_pot_report_hands, FlopPlayersFilter, NetThresholdScope, PotBucketDrill,
+    PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections, PotReportSpec,
+    PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry, TriFilter,
 };
 use pd_storage::{normalize_folder_path, ResearchRunRecord, ScriptPresetRecord};
 use serde::{Deserialize, Serialize};
@@ -1412,6 +1412,13 @@ pub struct PotsReportRequest {
     pub save_preset_folder: Option<String>,
     #[serde(default)]
     pub save_preset_description: Option<String>,
+    /// Optional: inline initial hands page in the same `/api/research/pots-report` response.
+    #[serde(default)]
+    pub initial_hands_sort: Option<PotHandsSort>,
+    #[serde(default)]
+    pub initial_hands_limit: Option<usize>,
+    #[serde(default)]
+    pub initial_hands_drill: Option<PotBucketDrill>,
 }
 
 #[derive(Serialize)]
@@ -1422,13 +1429,65 @@ pub struct PotsReportResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub saved_preset: Option<ResearchPresetDto>,
     pub report: PotReportResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initial_hands: Option<PotHandsPageResult>,
+}
+
+fn pots_report_cache_key(
+    db_path_str: &str,
+    db_sig: &str,
+    subject: &pd_stats::Subject,
+    spec: &PotReportSpec,
+) -> String {
+    serde_json::to_string(&(
+        db_path_str,
+        db_sig,
+        subject,
+        &spec.filter,
+        (
+            spec.stack_basis,
+            spec.min_stack_bb,
+            spec.max_stack_bb,
+            spec.min_pot_bb,
+            spec.max_pot_bb,
+        ),
+        (
+            spec.net_scope,
+            spec.min_won_bb,
+            spec.min_lost_bb,
+            spec.min_abs_net_bb,
+            spec.min_invested_bb,
+            spec.max_invested_bb,
+        ),
+        (
+            &spec.pot_types,
+            spec.flop_players,
+            spec.allin_preflop,
+            spec.saw_flop,
+            spec.went_to_sd,
+            spec.vpip_only,
+            spec.busted_only,
+            &spec.stas_tags,
+        ),
+    ))
+    .unwrap_or_default()
+}
+
+fn mtt_entries_cache_key(
+    db_path_str: &str,
+    db_sig: &str,
+    subject: &pd_stats::Subject,
+    filter: &pd_stats::QueryFilter,
+) -> String {
+    serde_json::to_string(&(db_path_str, db_sig, subject, filter)).unwrap_or_default()
 }
 
 pub async fn compute_pots_report(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PotsReportRequest>,
 ) -> ApiResult<Json<PotsReportResponse>> {
-    let (_p, db_arc) = state.active_db()?;
+    let (db_path, db_arc) = state.active_db()?;
+    let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
     let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PotsReportResponse> {
@@ -1469,12 +1528,56 @@ pub async fn compute_pots_report(
             }
         }
 
-        let report = {
+        let (report, initial_hands) = {
             let db = db_arc
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let db_sig = db.db_snapshot_sig();
+            state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
             let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-            compute_pot_report(&db, &subject, &subject_label, &spec)?
+            let mtt_key = mtt_entries_cache_key(&db_path_str, &db_sig, &subject, &spec.filter);
+            let cached_mtt = state_cl
+                .mtt_entries_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&mtt_key));
+            let had_cached_mtt = cached_mtt.is_some();
+
+            let (report, opt_index) = compute_pot_report_with_index(
+                &db,
+                &subject,
+                &subject_label,
+                &spec,
+                cached_mtt,
+            )?;
+
+            if !had_cached_mtt {
+                if let Ok(mut mc) = state_cl.mtt_entries_cache.lock() {
+                    mc.insert(mtt_key, report.mtt_entries.clone());
+                }
+            }
+
+            let arc_idx = opt_index.map(Arc::new);
+            if let Some(ref idx) = arc_idx {
+                let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
+                if let Ok(mut pc) = state_cl.pots_report_index_cache.lock() {
+                    pc.insert(pots_key, Arc::clone(idx));
+                }
+            }
+
+            let init_hands = if let Some(limit) = req.initial_hands_limit.filter(|&l| l > 0) {
+                let sort = req.initial_hands_sort.unwrap_or_default();
+                let drill = req.initial_hands_drill.as_ref();
+                Some(if let Some(ref idx) = arc_idx {
+                    query_cached_pot_hands(&db, idx, drill, sort, 0, limit)?
+                } else {
+                    query_pot_report_hands(&db, &subject, &spec, drill, sort, 0, limit)?
+                })
+            } else {
+                None
+            };
+
+            (report, init_hands)
         };
 
         let eval_ms = report.eval_ms;
@@ -1574,6 +1677,7 @@ pub async fn compute_pots_report(
             saved_run_id,
             saved_preset,
             report,
+            initial_hands,
         })
     })
     .await
@@ -1604,7 +1708,8 @@ pub async fn query_pots_report_hands(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PotsReportHandsRequest>,
 ) -> ApiResult<Json<PotHandsPageResult>> {
-    let (_p, db_arc) = state.active_db()?;
+    let (db_path, db_arc) = state.active_db()?;
+    let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
     let state_cl = state.clone();
 
     let page = tokio::task::spawn_blocking(move || -> ApiResult<PotHandsPageResult> {
@@ -1635,7 +1740,25 @@ pub async fn query_pots_report_hands(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_sig = db.db_snapshot_sig();
+        state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &r.subject)?;
+        let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
+        let cached_idx = state_cl
+            .pots_report_index_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&pots_key));
+        if let Some(idx) = cached_idx {
+            return Ok(query_cached_pot_hands(
+                &db,
+                &idx,
+                req.drill.as_ref(),
+                req.sort,
+                req.offset,
+                req.limit,
+            )?);
+        }
         Ok(query_pot_report_hands(
             &db,
             &subject,

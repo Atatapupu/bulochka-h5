@@ -3153,6 +3153,24 @@
   border-bottom: 0;
 }
 
+.pots-table tfoot tr.pots-total-row td {
+  font-weight: 700;
+  border-top: 1px solid var(--accent-border);
+  border-bottom: 0;
+  background: var(--surface-sub);
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+.pots-table tfoot tr.pots-total-row.pots-row-click:hover td {
+  background: var(--accent-soft);
+}
+
+.pots-table-loading {
+  opacity: 0.65;
+  pointer-events: none;
+}
+
 .pots-table th.num,
 .pots-table td.num {
   text-align: right;
