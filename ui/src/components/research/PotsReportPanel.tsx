@@ -2345,7 +2345,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               </div>
             </div>
 
-            {handsLoading ? (
+            {loading || handsLoading ? (
               <div className="faint" style={{ padding: 16, fontSize: 12.5 }}>
                 {tr('Загрузка раздач…', 'Loading hands…')}
               </div>

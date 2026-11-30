@@ -538,6 +538,8 @@ pub struct AppState {
     pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
     /// Monotonic generation counter for cooperative cancellation of superseded popup evaluations.
     pub popup_eval_gen: AtomicU64,
+    /// Monotonic generation counter for cooperative cancellation of superseded Pots Report scans.
+    pub pots_report_gen: AtomicU64,
     /// Cached summary DTOs for inactive saved databases (`recent_dbs`) keyed by canonical path
     /// and `(manifest_stamp, meta_stamp)` so `GET /api/databases` is < 1ms with ZERO file locks.
     pub inactive_db_cache: Mutex<HashMap<PathBuf, (u64, crate::handlers_db::DatabaseInfoDto)>>,
@@ -616,6 +618,7 @@ impl AppState {
             pots_report_index_cache: Mutex::new(LruDbCache::with_cap(2)),
             mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
             popup_eval_gen: AtomicU64::new(0),
+            pots_report_gen: AtomicU64::new(0),
             inactive_db_cache: Mutex::new(HashMap::new()),
             window_host: RwLock::new(None),
             bulochka_http: reqwest::Client::builder()

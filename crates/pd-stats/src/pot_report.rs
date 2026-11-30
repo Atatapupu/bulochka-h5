@@ -1393,11 +1393,11 @@ struct ReportState {
     index_overflowed: bool,
     cached_hands: Vec<CachedPotHand>,
     summary: BucketAcc,
-    by_pos: [BucketAcc; 10], // indexed by Position as u8 (0..=9)
+    by_pos: Vec<BucketAcc>,      // len 10, indexed by Position as u8 (0..=9)
     by_stack: Vec<BucketAcc>,
     by_pot: Vec<BucketAcc>,
-    by_pot_type: [BucketAcc; 9],
-    by_stas: [BucketAcc; 6],
+    by_pot_type: Vec<BucketAcc>, // len 9
+    by_stas: Vec<BucketAcc>,     // len 6
     top_won: TopHandBuf,
     top_lost: TopHandBuf,
     largest_pots: TopHandBuf,
@@ -1405,27 +1405,47 @@ struct ReportState {
 }
 
 impl ReportState {
-    fn new(n_stack_buckets: usize, n_pot_buckets: usize, collect_index: bool) -> Self {
-        Self {
+    fn new_boxed(n_stack_buckets: usize, n_pot_buckets: usize, collect_index: bool) -> Box<Self> {
+        let mut by_pos = Vec::with_capacity(10);
+        for _ in 0..10 {
+            by_pos.push(BucketAcc::new());
+        }
+        let mut by_stack = Vec::with_capacity(n_stack_buckets);
+        for _ in 0..n_stack_buckets {
+            by_stack.push(BucketAcc::new());
+        }
+        let mut by_pot = Vec::with_capacity(n_pot_buckets);
+        for _ in 0..n_pot_buckets {
+            by_pot.push(BucketAcc::new());
+        }
+        let mut by_pot_type = Vec::with_capacity(9);
+        for _ in 0..9 {
+            by_pot_type.push(BucketAcc::new());
+        }
+        let mut by_stas = Vec::with_capacity(6);
+        for _ in 0..6 {
+            by_stas.push(BucketAcc::new());
+        }
+        Box::new(Self {
             scanned: 0,
             matched: 0,
             collect_index,
             index_overflowed: false,
             cached_hands: Vec::new(),
             summary: BucketAcc::new(),
-            by_pos: std::array::from_fn(|_| BucketAcc::new()),
-            by_stack: (0..n_stack_buckets).map(|_| BucketAcc::new()).collect(),
-            by_pot: (0..n_pot_buckets).map(|_| BucketAcc::new()).collect(),
-            by_pot_type: std::array::from_fn(|_| BucketAcc::new()),
-            by_stas: std::array::from_fn(|_| BucketAcc::new()),
+            by_pos,
+            by_stack,
+            by_pot,
+            by_pot_type,
+            by_stas,
             top_won: TopHandBuf::new(),
             top_lost: TopHandBuf::new(),
             largest_pots: TopHandBuf::new(),
             biggest_ev_diff: TopHandBuf::new(),
-        }
+        })
     }
 
-    fn merge(&mut self, mut other: Self, sample_cap: usize, top_cap: usize) {
+    fn merge(&mut self, mut other: Box<Self>, sample_cap: usize, top_cap: usize) {
         self.scanned += other.scanned;
         self.matched += other.matched;
         if self.collect_index {
@@ -1931,7 +1951,8 @@ pub fn compute_pot_report(
     subject_label: &str,
     spec: &PotReportSpec,
 ) -> Result<PotReportResult> {
-    compute_pot_report_inner(db, subject, subject_label, spec, false, None).map(|(res, _)| res)
+    compute_pot_report_inner(db, subject, subject_label, spec, false, None, None)
+        .map(|(res, _)| res)
 }
 
 /// Compute the report AND (when `matched <= MAX_CACHED_POT_HANDS`) capture a compact in-RAM
@@ -1944,9 +1965,39 @@ pub fn compute_pot_report_with_index(
     spec: &PotReportSpec,
     precomputed_mtt_entries: Option<Option<MttEntriesSummary>>,
 ) -> Result<(PotReportResult, Option<CachedPotHandIndex>)> {
-    compute_pot_report_inner(db, subject, subject_label, spec, true, precomputed_mtt_entries)
+    compute_pot_report_inner(
+        db,
+        subject,
+        subject_label,
+        spec,
+        true,
+        precomputed_mtt_entries,
+        None,
+    )
 }
 
+/// Cooperative-cancellation variant of [`compute_pot_report_with_index`], allowing superseded
+/// UI/server requests (rapid quick-filter clicks) to abort cleanly before spawning extra work.
+pub fn compute_pot_report_with_index_cancellable<F: Fn() -> bool + Sync>(
+    db: &Database,
+    subject: &Subject,
+    subject_label: &str,
+    spec: &PotReportSpec,
+    precomputed_mtt_entries: Option<Option<MttEntriesSummary>>,
+    is_cancelled: F,
+) -> Result<(PotReportResult, Option<CachedPotHandIndex>)> {
+    compute_pot_report_inner(
+        db,
+        subject,
+        subject_label,
+        spec,
+        true,
+        precomputed_mtt_entries,
+        Some(&is_cancelled),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_pot_report_inner(
     db: &Database,
     subject: &Subject,
@@ -1954,6 +2005,7 @@ fn compute_pot_report_inner(
     spec: &PotReportSpec,
     collect_index: bool,
     precomputed_mtt_entries: Option<Option<MttEntriesSummary>>,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<(PotReportResult, Option<CachedPotHandIndex>)> {
     let t0 = Instant::now();
     let stack_edges = sanitize_edges(&spec.stack_edges_bb, &default_stack_edges_bb());
@@ -1969,6 +2021,9 @@ fn compute_pot_report_inner(
     }
 
     let compiled_filter = spec.filter.compile(subject);
+    if cancel.is_some_and(|c| c()) {
+        return Err(crate::error::StatsError::Cancelled);
+    }
     if compiled_filter.impossible {
         let mtt = precomputed_mtt_entries.unwrap_or(None);
         let empty_idx = if collect_index {
@@ -1980,7 +2035,7 @@ fn compute_pot_report_inner(
             finalize_report(
                 subject_label,
                 t0.elapsed().as_secs_f64() * 1000.0,
-                ReportState::new(n_stack_buckets, n_pot_buckets, false),
+                ReportState::new_boxed(n_stack_buckets, n_pot_buckets, false),
                 stack_edges,
                 pot_edges,
                 sample_cap,
@@ -2010,9 +2065,9 @@ fn compute_pot_report_inner(
 
     let allin_mode = spec.filter.allin_mode;
 
-    let mut final_state = match subject.explicit_members() {
+    let mut final_state: Box<ReportState> = match subject.explicit_members() {
         Some(members) if members.is_empty() => {
-            ReportState::new(n_stack_buckets, n_pot_buckets, collect_index)
+            ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index)
         }
         Some(members) => {
             let mut seg_groups = Vec::new();
@@ -2042,9 +2097,12 @@ fn compute_pot_report_inner(
                 }
             }
 
-            let mut total = ReportState::new(n_stack_buckets, n_pot_buckets, collect_index);
+            let mut total = ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index);
             if seg_groups.len() <= 8 {
                 for (seg_idx, seg, seg_members) in seg_groups {
+                    if cancel.is_some_and(|c| c()) {
+                        return Err(crate::error::StatsError::Cancelled);
+                    }
                     let hands = seg.hands();
                     let mut recs = seg.read_multi_player_hands_ephemeral(
                         &seg_members,
@@ -2114,7 +2172,7 @@ fn compute_pot_report_inner(
                                 .try_fold(
                                     || {
                                         (
-                                            ReportState::new(
+                                            ReportState::new_boxed(
                                                 n_stack_buckets,
                                                 n_pot_buckets,
                                                 collect_index,
@@ -2123,6 +2181,9 @@ fn compute_pot_report_inner(
                                         )
                                     },
                                     |(mut st, mut ev_buf), (rs, re)| -> Result<_> {
+                                        if cancel.is_some_and(|c| c()) {
+                                            return Err(crate::error::StatsError::Cancelled);
+                                        }
                                         let mut cur_blk: Option<(usize, u64, usize)> = None;
                                         for &raw_rec in &recs[rs..re] {
                                             let Some(hand) =
@@ -2171,23 +2232,20 @@ fn compute_pot_report_inner(
                                         Ok((st, ev_buf))
                                     },
                                 )
+                                .map(|res| res.map(|(st, _)| st))
                                 .try_reduce(
                                     || {
-                                        (
-                                            ReportState::new(
-                                                n_stack_buckets,
-                                                n_pot_buckets,
-                                                collect_index,
-                                            ),
-                                            Vec::new(),
+                                        ReportState::new_boxed(
+                                            n_stack_buckets,
+                                            n_pot_buckets,
+                                            collect_index,
                                         )
                                     },
-                                    |(mut a, ev_a), (b, _)| {
+                                    |mut a, b| {
                                         a.merge(b, sample_cap, top_cap);
-                                        Ok((a, ev_a))
+                                        Ok(a)
                                     },
                                 )
-                                .map(|(st, _)| st)
                         })?;
                         total.merge(seg_st, sample_cap, top_cap);
                     } else {
@@ -2239,7 +2297,7 @@ fn compute_pot_report_inner(
                         .try_fold(
                             || {
                                 (
-                                    ReportState::new(
+                                    ReportState::new_boxed(
                                         n_stack_buckets,
                                         n_pot_buckets,
                                         collect_index,
@@ -2248,6 +2306,9 @@ fn compute_pot_report_inner(
                                 )
                             },
                             |(mut st, mut ev_buf), (seg_idx, seg, seg_members)| -> Result<_> {
+                                if cancel.is_some_and(|c| c()) {
+                                    return Err(crate::error::StatsError::Cancelled);
+                                }
                                 let hands = seg.hands();
                                 let mut recs = seg.read_multi_player_hands_ephemeral(
                                     &seg_members,
@@ -2339,23 +2400,20 @@ fn compute_pot_report_inner(
                                 Ok((st, ev_buf))
                             },
                         )
+                        .map(|res| res.map(|(st, _)| st))
                         .try_reduce(
                             || {
-                                (
-                                    ReportState::new(
-                                        n_stack_buckets,
-                                        n_pot_buckets,
-                                        collect_index,
-                                    ),
-                                    Vec::new(),
+                                ReportState::new_boxed(
+                                    n_stack_buckets,
+                                    n_pot_buckets,
+                                    collect_index,
                                 )
                             },
-                            |(mut a, ev_a), (b, _)| {
+                            |mut a, b| {
                                 a.merge(b, sample_cap, top_cap);
-                                Ok((a, ev_a))
+                                Ok(a)
                             },
                         )
-                        .map(|(st, _)| st)
                 })?;
             }
             total
@@ -2380,13 +2438,16 @@ fn compute_pot_report_inner(
                     .try_fold(
                         || {
                             (
-                                ReportState::new(n_stack_buckets, n_pot_buckets, collect_index),
+                                ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
                                 Vec::<PlayerHandRec>::with_capacity(4096),
                                 Vec::<PlayerHandRec>::new(),
                                 Vec::<EventV2Rec>::new(),
                             )
                         },
                         |(mut st, mut blk_buf, mut pending, mut ev_buf), (seg_idx, seg)| -> Result<_> {
+                            if cancel.is_some_and(|c| c()) {
+                                return Err(crate::error::StatsError::Cancelled);
+                            }
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
                             let mut cur_blk: Option<(usize, u64, usize)> = None;
@@ -2449,6 +2510,10 @@ fn compute_pot_report_inner(
 
                             seg.for_each_player_block_into(&mut blk_buf, |blk| {
                                 if flush_err.is_some() {
+                                    return;
+                                }
+                                if cancel.is_some_and(|c| c()) {
+                                    flush_err = Some(crate::error::StatsError::Cancelled);
                                     return;
                                 }
                                 for &raw_rec in blk {
@@ -2528,28 +2593,25 @@ fn compute_pot_report_inner(
                             Ok((st, blk_buf, pending, ev_buf))
                         },
                     )
+                    .map(|res| res.map(|(st, _, _, _)| st))
                     .try_reduce(
-                        || {
-                            (
-                                ReportState::new(n_stack_buckets, n_pot_buckets, collect_index),
-                                Vec::new(),
-                                Vec::new(),
-                                Vec::new(),
-                            )
-                        },
-                        |(mut a, b1, b2, b3), (b, _, _, _)| {
+                        || ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
+                        |mut a, b| {
                             a.merge(b, sample_cap, top_cap);
-                            Ok((a, b1, b2, b3))
+                            Ok(a)
                         },
                     )
-                    .map(|(st, _, _, _)| st)
             })?
         }
     };
 
+    if cancel.is_some_and(|c| c()) {
+        return Err(crate::error::StatsError::Cancelled);
+    }
+
     let mtt_entries = match precomputed_mtt_entries {
         Some(cached) => cached,
-        None => compute_mtt_entries_with_tombstones(db, subject, &spec.filter, &tombstoned)?,
+        None => compute_mtt_entries_with_tombstones(db, subject, &spec.filter, &tombstoned, cancel)?,
     };
 
     let cached_index = if final_state.collect_index && !final_state.index_overflowed {
@@ -2949,7 +3011,7 @@ pub fn compute_mtt_entries(
     filter: &QueryFilter,
 ) -> Result<Option<MttEntriesSummary>> {
     let tombstoned = load_tombstoned_set(db)?;
-    compute_mtt_entries_with_tombstones(db, subject, filter, &tombstoned)
+    compute_mtt_entries_with_tombstones(db, subject, filter, &tombstoned, None)
 }
 
 fn compute_mtt_entries_with_tombstones(
@@ -2957,6 +3019,7 @@ fn compute_mtt_entries_with_tombstones(
     subject: &Subject,
     filter: &QueryFilter,
     tombstoned: &std::collections::HashSet<u32>,
+    cancel: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Result<Option<MttEntriesSummary>> {
     let Some(members) = subject.explicit_members() else {
         return Ok(None);
@@ -3149,6 +3212,9 @@ fn compute_mtt_entries_with_tombstones(
     let all_stubs: Vec<MttHandStub> = if seg_groups.len() <= 8 {
         let mut stubs = Vec::new();
         for (seg, seg_members) in seg_groups {
+            if cancel.is_some_and(|c| c()) {
+                return Err(crate::error::StatsError::Cancelled);
+            }
             stubs.extend(collect_seg(seg, &seg_members, true)?);
         }
         stubs
@@ -3157,6 +3223,9 @@ fn compute_mtt_entries_with_tombstones(
             seg_groups
                 .into_par_iter()
                 .try_fold(Vec::<MttHandStub>::new, |mut acc, (seg, seg_members)| -> Result<_> {
+                    if cancel.is_some_and(|c| c()) {
+                        return Err(crate::error::StatsError::Cancelled);
+                    }
                     acc.extend(collect_seg(seg, &seg_members, false)?);
                     Ok(acc)
                 })
@@ -3174,7 +3243,7 @@ fn compute_mtt_entries_with_tombstones(
 fn finalize_report(
     subject_label: &str,
     eval_ms: f64,
-    st: ReportState,
+    st: Box<ReportState>,
     stack_edges: Vec<f64>,
     pot_edges: Vec<f64>,
     sample_cap: usize,
@@ -5094,5 +5163,91 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&cash_dir);
+    }
+
+    #[test]
+    fn report_state_is_small_and_concurrent_deep_rayon_never_overflows_stack() {
+        use std::sync::Arc;
+        assert!(
+            std::mem::size_of::<ReportState>() <= 1024,
+            "ReportState must remain compact on the stack, got {} B",
+            std::mem::size_of::<ReportState>()
+        );
+        assert_eq!(
+            std::mem::size_of::<Box<ReportState>>(),
+            std::mem::size_of::<usize>()
+        );
+
+        let pool = Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .stack_size(2 * 1024 * 1024)
+                .build()
+                .unwrap(),
+        );
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let pool_cl = Arc::clone(&pool);
+                std::thread::Builder::new()
+                    .stack_size(2 * 1024 * 1024)
+                    .spawn(move || {
+                        let res = pool_cl.install(|| {
+                            (0u64..6_000)
+                                .into_par_iter()
+                                .try_fold(
+                                    || (ReportState::new_boxed(6, 5, false), Vec::<EventV2Rec>::new()),
+                                    |(mut st, mut ev_buf), idx| -> Result<_> {
+                                        ev_buf.clear();
+                                        st.scanned += 1;
+                                        st.matched += 1;
+                                        st.summary.hands += 1;
+                                        st.summary.net_bb_sum += (idx % 7) as f64;
+                                        st.by_pos[(idx % 9) as usize].hands += 1;
+                                        st.by_stack[(idx % 6) as usize].hands += 1;
+                                        st.by_pot[(idx % 5) as usize].hands += 1;
+                                        st.by_pot_type[(idx % 9) as usize].hands += 1;
+                                        st.by_stas[(idx % 6) as usize].hands += 1;
+                                        Ok((st, ev_buf))
+                                    },
+                                )
+                                .map(|r| r.map(|(st, _)| st))
+                                .try_reduce(
+                                    || ReportState::new_boxed(6, 5, false),
+                                    |mut a, b| {
+                                        a.merge(b, 0, 0);
+                                        Ok(a)
+                                    },
+                                )
+                        })
+                        .unwrap();
+                        assert_eq!(res.scanned, 6_000);
+                        assert_eq!(res.matched, 6_000);
+                        assert_eq!(res.summary.hands, 6_000);
+                    })
+                    .unwrap()
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn compute_pot_report_cancellable_stops_immediately() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "pd_pots_cancel_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let db = Database::open_or_create(&dir).unwrap();
+        let subj = Subject::AllPlayers;
+        let spec = PotReportSpec::default();
+        let res = compute_pot_report_with_index_cancellable(&db, &subj, "All", &spec, None, || true);
+        assert!(matches!(res, Err(crate::error::StatsError::Cancelled)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

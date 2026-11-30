@@ -182,6 +182,7 @@ fn compression_pool() -> &'static rayon::ThreadPool {
             .unwrap_or(4);
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
+            .stack_size(4 * 1024 * 1024)
             .thread_name(|i| format!("pddb-zstd-{i}"))
             .build()
             .expect("failed to build pd-storage compression thread pool")

@@ -105,6 +105,7 @@ impl EmbeddedServer {
     fn start(env: &ResolvedDesktopEnv) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
+            .thread_stack_size(8 * 1024 * 1024)
             .thread_name("pd-desktop-srv")
             .enable_all()
             .build()

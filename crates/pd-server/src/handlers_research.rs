@@ -9,7 +9,7 @@ use pd_antifraud::{
     SubjectsCompareSpec,
 };
 use pd_stats::{
-    compute_pot_report_with_index, pot_report_to_dashboard_json, query_cached_pot_hands,
+    compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json, query_cached_pot_hands,
     query_pot_report_hands, FlopPlayersFilter, NetThresholdScope, PotBucketDrill,
     PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections, PotReportSpec,
     PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry, TriFilter,
@@ -1489,6 +1489,7 @@ pub async fn compute_pots_report(
     let (db_path, db_arc) = state.active_db()?;
     let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
     let state_cl = state.clone();
+    let my_gen = state.pots_report_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PotsReportResponse> {
         let mut spec = PotReportSpec {
@@ -1543,12 +1544,13 @@ pub async fn compute_pots_report(
                 .and_then(|mut c| c.get(&mtt_key));
             let had_cached_mtt = cached_mtt.is_some();
 
-            let (report, opt_index) = compute_pot_report_with_index(
+            let (report, opt_index) = compute_pot_report_with_index_cancellable(
                 &db,
                 &subject,
                 &subject_label,
                 &spec,
                 cached_mtt,
+                || state_cl.pots_report_gen.load(std::sync::atomic::Ordering::Relaxed) != my_gen,
             )?;
 
             if !had_cached_mtt {

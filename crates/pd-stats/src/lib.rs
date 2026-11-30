@@ -30,7 +30,8 @@ pub use drilldown::{
 };
 pub use error::{Result, StatsError};
 pub use pot_report::{
-    compute_pot_report, compute_pot_report_with_index, pot_report_to_dashboard_json,
+    compute_pot_report, compute_pot_report_with_index, compute_pot_report_with_index_cancellable,
+    pot_report_to_dashboard_json,
     query_cached_pot_hands, query_pot_report_hands, CachedPotHand, CachedPotHandIndex,
     FlopPlayersFilter, NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult,
     PotHandsSort, PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis,

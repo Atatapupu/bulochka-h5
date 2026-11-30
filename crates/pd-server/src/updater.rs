@@ -469,9 +469,12 @@ pub async fn check_updates(State(state): State<Arc<AppState>>) -> ApiResult<Json
     }
 
     let client = build_update_http_client(15)?;
-    let raw = match fetch_manifest_text(&client, PRIMARY_MANIFEST_URL).await {
+    let ts = Utc::now().timestamp();
+    let primary_url = format!("{PRIMARY_MANIFEST_URL}?t={ts}");
+    let fallback_url = format!("{FALLBACK_MANIFEST_URL}?t={ts}");
+    let raw = match fetch_manifest_text(&client, &primary_url).await {
         Ok(txt) => Ok(txt),
-        Err(primary_err) => match fetch_manifest_text(&client, FALLBACK_MANIFEST_URL).await {
+        Err(primary_err) => match fetch_manifest_text(&client, &fallback_url).await {
             Ok(txt) => Ok(txt),
             Err(fallback_err) => Err(format!("{primary_err}; fallback failed: {fallback_err}")),
         },

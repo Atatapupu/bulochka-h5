@@ -324,7 +324,7 @@ try {
 }
 Write-Host "MSI_AUDIT_OK=True"
 
-Write-Host "=== 7. Clean Silent MSI Install / Repair / Uninstall QA ==="
+Write-Host "=== 7. Clean Silent MSI QA ==="
 $existingInstallDir = Join-Path $env:LOCALAPPDATA "Programs\Hand2Note 5"
 $existingExe = Join-Path $existingInstallDir "Hand2Note 5.exe"
 $existingDirBefore = Test-Path $existingInstallDir
@@ -334,62 +334,104 @@ $smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Hand2Note
 $deskExistedBefore = Test-Path $deskLnk
 $smExistedBefore = Test-Path $smDir
 
+$upgradeCode = "{C7E6A3D2-4F9B-48C1-9D3A-7E2B51F08A45}"
+$installedRelated = @()
+$wiCheck = $null
+try {
+    $wiCheck = New-Object -ComObject WindowsInstaller.Installer
+    $relEnum = $wiCheck.RelatedProducts($upgradeCode)
+    foreach ($pc in $relEnum) { $installedRelated += [string]$pc }
+} catch {
+    $installedRelated = @()
+} finally {
+    if ($null -ne $wiCheck) { [Runtime.InteropServices.Marshal]::ReleaseComObject($wiCheck) | Out-Null }
+}
+
 $qaDir = Join-Path $env:TEMP "h2n5_msi_qa_$ver"
 $qaInstallLog = Join-Path $env:TEMP "h2n5_msi_install_$ver.log"
 $qaRepairLog = Join-Path $env:TEMP "h2n5_msi_repair_$ver.log"
 $qaUninstallLog = Join-Path $env:TEMP "h2n5_msi_uninstall_$ver.log"
 if (Test-Path $qaDir) { Remove-Item $qaDir -Recurse -Force }
 
-$pInst = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiOut`"", "INSTALLFOLDER=`"$qaDir`"", "CREATE_DESKTOP_SHORTCUT=0", "CREATE_STARTMENU_SHORTCUT=0", "/qn", "/l*v", "`"$qaInstallLog`"" -Wait -PassThru
-Write-Host "MSI_INSTALL_EXIT=$($pInst.ExitCode)"
-if ($pInst.ExitCode -ne 0) { throw "msiexec install failed ($($pInst.ExitCode)); see $qaInstallLog" }
+if ($installedRelated.Count -gt 0) {
+    Write-Host "MSI_QA_MODE=AdminExtract (preserved live MSI install: $($installedRelated -join ','))"
+    $pAdmin = Start-Process -FilePath "msiexec.exe" -ArgumentList "/a", "`"$msiOut`"", "TARGETDIR=`"$qaDir`"", "/qn", "/l*v", "`"$qaInstallLog`"" -Wait -PassThru
+    Write-Host "MSI_ADMIN_EXTRACT_EXIT=$($pAdmin.ExitCode)"
+    if ($pAdmin.ExitCode -ne 0) { throw "msiexec admin extract failed ($($pAdmin.ExitCode)); see $qaInstallLog" }
 
-foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py")) {
-    $fp = Join-Path $qaDir $rel
-    if (-not (Test-Path $fp)) {
-        throw "MSI install verification failed: missing $fp"
+    $extractedExe = Get-ChildItem $qaDir -Recurse -Filter "Hand2Note 5.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $extractedExe) {
+        throw "MSI admin extract verification failed: Hand2Note 5.exe missing under $qaDir"
+    }
+    $extractedRoot = $extractedExe.DirectoryName
+    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py")) {
+        $fp = Join-Path $extractedRoot $rel
+        if (-not (Test-Path $fp)) {
+            throw "MSI admin extract verification failed: missing $fp"
+        }
+    }
+    $qaExeVer = $extractedExe.VersionInfo.ProductVersion
+    if ($qaExeVer -ne $ver) {
+        throw "Extracted QA Hand2Note 5.exe ProductVersion='$qaExeVer' != '$ver'"
+    }
+    Remove-Item $qaDir -Recurse -Force
+    if (Test-Path $qaDir) {
+        throw "Clean QA cleanup failed: leftover files remained in $qaDir"
+    }
+} else {
+    Write-Host "MSI_QA_MODE=FullInstallRepairUninstall"
+    $pInst = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiOut`"", "INSTALLFOLDER=`"$qaDir`"", "CREATE_DESKTOP_SHORTCUT=0", "CREATE_STARTMENU_SHORTCUT=0", "/qn", "/l*v", "`"$qaInstallLog`"" -Wait -PassThru
+    Write-Host "MSI_INSTALL_EXIT=$($pInst.ExitCode)"
+    if ($pInst.ExitCode -ne 0) { throw "msiexec install failed ($($pInst.ExitCode)); see $qaInstallLog" }
+
+    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py")) {
+        $fp = Join-Path $qaDir $rel
+        if (-not (Test-Path $fp)) {
+            throw "MSI install verification failed: missing $fp"
+        }
+    }
+    $qaExeVer = (Get-Item (Join-Path $qaDir "Hand2Note 5.exe")).VersionInfo.ProductVersion
+    if ($qaExeVer -ne $ver) {
+        throw "Installed QA Hand2Note 5.exe ProductVersion='$qaExeVer' != '$ver'"
+    }
+    if ((-not $deskExistedBefore) -and (Test-Path $deskLnk)) {
+        throw "Desktop shortcut was created despite CREATE_DESKTOP_SHORTCUT=0"
+    }
+    if ((-not $smExistedBefore) -and (Test-Path $smDir)) {
+        throw "Start Menu folder was created despite CREATE_STARTMENU_SHORTCUT=0"
+    }
+
+    $pRep = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiOut`"", "REINSTALL=ALL", "REINSTALLMODE=vomus", "INSTALLFOLDER=`"$qaDir`"", "CREATE_DESKTOP_SHORTCUT=0", "CREATE_STARTMENU_SHORTCUT=0", "/qn", "/l*v", "`"$qaRepairLog`"" -Wait -PassThru
+    Write-Host "MSI_REPAIR_EXIT=$($pRep.ExitCode)"
+    if ($pRep.ExitCode -ne 0) { throw "msiexec repair failed ($($pRep.ExitCode)); see $qaRepairLog" }
+    if (-not (Test-Path (Join-Path $qaDir "Hand2Note 5.exe"))) {
+        throw "Hand2Note 5.exe missing after MSI repair"
+    }
+
+    $pUn = Start-Process -FilePath "msiexec.exe" -ArgumentList "/x", "`"$msiOut`"", "/qn", "/l*v", "`"$qaUninstallLog`"" -Wait -PassThru
+    Write-Host "MSI_UNINSTALL_EXIT=$($pUn.ExitCode)"
+    if ($pUn.ExitCode -ne 0) { throw "msiexec uninstall failed ($($pUn.ExitCode)); see $qaUninstallLog" }
+
+    if (Test-Path $qaDir) {
+        throw "Clean MSI uninstall failed: leftover files remained in $qaDir"
+    }
+    $savedFolderVal = (Get-ItemProperty "HKCU:\Software\Hand2Note5\Installer" -Name "InstallFolder" -ErrorAction SilentlyContinue).InstallFolder
+    if ($savedFolderVal -and $savedFolderVal.TrimEnd('\') -eq $qaDir.TrimEnd('\')) {
+        throw "HKCU InstallFolder still points at QA directory '$savedFolderVal' after uninstall"
     }
 }
-$qaExeVer = (Get-Item (Join-Path $qaDir "Hand2Note 5.exe")).VersionInfo.ProductVersion
-if ($qaExeVer -ne $ver) {
-    throw "Installed QA Hand2Note 5.exe ProductVersion='$qaExeVer' != '$ver'"
-}
-if ((-not $deskExistedBefore) -and (Test-Path $deskLnk)) {
-    throw "Desktop shortcut was created despite CREATE_DESKTOP_SHORTCUT=0"
-}
-if ((-not $smExistedBefore) -and (Test-Path $smDir)) {
-    throw "Start Menu folder was created despite CREATE_STARTMENU_SHORTCUT=0"
-}
 
-$pRep = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiOut`"", "REINSTALL=ALL", "REINSTALLMODE=vomus", "INSTALLFOLDER=`"$qaDir`"", "CREATE_DESKTOP_SHORTCUT=0", "CREATE_STARTMENU_SHORTCUT=0", "/qn", "/l*v", "`"$qaRepairLog`"" -Wait -PassThru
-Write-Host "MSI_REPAIR_EXIT=$($pRep.ExitCode)"
-if ($pRep.ExitCode -ne 0) { throw "msiexec repair failed ($($pRep.ExitCode)); see $qaRepairLog" }
-if (-not (Test-Path (Join-Path $qaDir "Hand2Note 5.exe"))) {
-    throw "Hand2Note 5.exe missing after MSI repair"
-}
-
-$pUn = Start-Process -FilePath "msiexec.exe" -ArgumentList "/x", "`"$msiOut`"", "/qn", "/l*v", "`"$qaUninstallLog`"" -Wait -PassThru
-Write-Host "MSI_UNINSTALL_EXIT=$($pUn.ExitCode)"
-if ($pUn.ExitCode -ne 0) { throw "msiexec uninstall failed ($($pUn.ExitCode)); see $qaUninstallLog" }
-
-if (Test-Path $qaDir) {
-    throw "Clean MSI uninstall failed: leftover files remained in $qaDir"
-}
 if ($existingDirBefore -and (-not (Test-Path $existingInstallDir))) {
-    throw "QA uninstall unexpectedly removed existing $existingInstallDir"
+    throw "QA unexpectedly removed existing $existingInstallDir"
 }
 if ($null -ne $existingExeInfoBefore) {
     if (-not (Test-Path $existingExe)) {
-        throw "QA uninstall removed existing $existingExe"
+        throw "QA removed existing $existingExe"
     }
     $existingExeAfter = Get-Item $existingExe
     if ($existingExeAfter.Length -ne $existingExeInfoBefore.Length -or $existingExeAfter.LastWriteTimeUtc -ne $existingExeInfoBefore.LastWriteTimeUtc) {
-        throw "QA uninstall modified existing $existingExe"
+        throw "QA modified existing $existingExe"
     }
-}
-$savedFolderVal = (Get-ItemProperty "HKCU:\Software\Hand2Note5\Installer" -Name "InstallFolder" -ErrorAction SilentlyContinue).InstallFolder
-if ($savedFolderVal -and $savedFolderVal.TrimEnd('\') -eq $qaDir.TrimEnd('\')) {
-    throw "HKCU InstallFolder still points at QA directory '$savedFolderVal' after uninstall"
 }
 Write-Host "MSI_QA_LEFT_NO_RESIDUE=True"
 Write-Host "RELEASE_DONE=True VERSION=$ver"

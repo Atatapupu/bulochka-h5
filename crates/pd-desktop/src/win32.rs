@@ -26,9 +26,13 @@ mod imp {
         GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        CreateMutexW, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+        QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+
+    unsafe extern "system" {
+        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
+    }
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
     };
@@ -398,9 +402,12 @@ mod imp {
         let label = exception_code_label(code);
         let mem = system_memory_summary();
         let pid = std::process::id();
+        let tid = unsafe { GetCurrentThreadId() };
+        let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
+        let rva = addr.saturating_sub(base);
         let ver = env!("H2N5_APP_VERSION");
         let entry = format!(
-            "\n=== FATAL OS CRASH (v{ver}, pid={pid}) ===\nException: 0x{code:08X} ({label})\nAddress:   0x{addr:016X}\nMemory:    {mem}\n===========================================\n"
+            "\n=== FATAL OS CRASH (v{ver}, pid={pid}) ===\nException:  0x{code:08X} ({label})\nThread:     {tid}\nAddress:    0x{addr:016X}\nModuleBase: 0x{base:016X} (RVA +0x{rva:X})\nMemory:     {mem}\n===========================================\n"
         );
 
         if let Some(path_w) = CRASH_LOG_PATH_W.get() {
