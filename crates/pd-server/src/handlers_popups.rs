@@ -10,12 +10,13 @@ use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use pd_h2n::{
-    evaluate_derived_cell, export_popup_xlsx_bytes, h2n_expr_stat_id, h2n_filter_stat_id,
-    import_hud_from_config, import_popup_from_config, import_popupstudio_project,
-    load_popupstudio_project, popup_eval_context_from_results, HandStage, ImportedCell,
-    ImportedCellKind, ImportedPage, ImportedPageLayout, ImportedPopup, MetricKind, Popup,
-    PopupEvalContext, ResolvedCellStyle, ResolvedColorBand, StatEvalValue, StatPageItemContent,
-    TextCellKind,
+    apply_stat_to_popup, default_metric_for_stat, evaluate_derived_cell, export_popup_xlsx_bytes,
+    h2n_expr_stat_id, h2n_filter_stat_id, import_hud_from_config, import_popup_from_config,
+    import_popupstudio_project, load_popupstudio_project, new_empty_custom_popup,
+    normalize_and_validate_custom_popup, popup_eval_context_from_results, starter_stat,
+    starter_text, HandStage, ImportedCell, ImportedCellKind, ImportedPage, ImportedPageLayout,
+    ImportedPopup, MetricKind, Popup, PopupEvalContext, ResolvedCellStyle, ResolvedColorBand,
+    StatEvalValue, StatPageItemContent, TextCellKind,
 };
 use pd_stats::{StatEngine, StatRegistry, StatResult};
 use serde::{Deserialize, Serialize};
@@ -399,6 +400,7 @@ pub async fn list_popups(
     let state_cl = state.clone();
 
     let popups = tokio::task::spawn_blocking(move || -> ApiResult<Vec<PopupListItemDto>> {
+        state_cl.sync_external_config_changes();
         // Popups live in global `config.sqlite`; legacy DB migration runs once in `open_or_create_db`.
         let summaries = {
             let cfg = state_cl
@@ -518,71 +520,6 @@ pub async fn delete_popup(
 // Opt-in Open-Source Starter Popup (`POST /api/popups/starter`)
 // Built strictly from canonical open-source stats — NEVER auto-seeded!
 // ============================================================================
-
-fn starter_text(row: u32, col: u32, col_span: u32, text: &str, header: bool) -> ImportedCell {
-    ImportedCell {
-        panel_idx: 0,
-        row,
-        col,
-        row_span: 1,
-        col_span,
-        label: Some(text.to_string()),
-        content: ImportedCellKind::Text {
-            text: text.to_string(),
-            text_kind: TextCellKind::Plain,
-        },
-        style: ResolvedCellStyle {
-            bg: None,
-            fg: None,
-            bold: header,
-            align: Some(if header && col_span > 1 {
-                pd_h2n::HAlign::Center
-            } else if col == 0 {
-                pd_h2n::HAlign::Left
-            } else {
-                pd_h2n::HAlign::Center
-            }),
-            border_color: None,
-            border_sides: Some("trbl".to_string()),
-            border_width: Some(1.0),
-            ..ResolvedCellStyle::default()
-        },
-        color_ranges_dependency_id: None,
-        assigned_popup_id: None,
-        display_options: None,
-    }
-}
-
-fn starter_stat(row: u32, col: u32, stat_key: &str, metric: Option<&str>) -> ImportedCell {
-    ImportedCell {
-        panel_idx: 0,
-        row,
-        col,
-        row_span: 1,
-        col_span: 1,
-        label: Some(stat_key.to_string()),
-        content: ImportedCellKind::BoundStat {
-            stat_key: stat_key.to_string(),
-            display: None,
-            display_metric: metric.map(String::from),
-            ev_street: None,
-            omit_unit: true,
-        },
-        style: ResolvedCellStyle {
-            bg: None,
-            fg: None,
-            align: Some(pd_h2n::HAlign::Center),
-            border_color: None,
-            border_sides: Some("trbl".to_string()),
-            border_width: Some(1.0),
-            decimals: Some(if metric == Some("count") { 0 } else { 1 }),
-            ..ResolvedCellStyle::default()
-        },
-        color_ranges_dependency_id: None,
-        assigned_popup_id: None,
-        display_options: None,
-    }
-}
 
 fn build_open_source_starter_popup() -> ImportedPopup {
     // Page 1: General & Preflop (compact, scannable, 100% canonical built-in stats)
@@ -787,181 +724,6 @@ pub struct UpsertCustomPopupResponse {
     pub warnings: Vec<String>,
 }
 
-fn normalize_and_validate_custom_popup(
-    popup: &mut ImportedPopup,
-    name_override: Option<&str>,
-    reg: &StatRegistry,
-) -> ApiResult<Vec<String>> {
-    if let Some(ov) = name_override.map(str::trim).filter(|s| !s.is_empty()) {
-        popup.name = ov.to_string();
-    }
-    popup.name = strip_nul(popup.name.trim());
-    if popup.name.is_empty() {
-        return Err(ApiError::bad_request("popup name cannot be empty"));
-    }
-    if popup.pages.is_empty() {
-        return Err(ApiError::bad_request(
-            "popup must contain at least one page",
-        ));
-    }
-    if popup.pages.len() > 200 {
-        return Err(ApiError::bad_request(
-            "popup exceeds maximum limit of 200 pages",
-        ));
-    }
-    if popup.source_format.trim().is_empty() {
-        popup.source_format = "custom_api".to_string();
-    }
-    if popup.id.trim().is_empty() {
-        let mut slug = String::new();
-        let mut prev_dash = false;
-        for c in popup.name.chars() {
-            if c.is_ascii_alphanumeric() {
-                slug.push(c.to_ascii_lowercase());
-                prev_dash = false;
-            } else if !prev_dash && !slug.is_empty() {
-                slug.push('-');
-                prev_dash = true;
-            }
-            if slug.len() >= 40 {
-                break;
-            }
-        }
-        let clean_slug = slug.trim_matches('-');
-        let needs_hash = clean_slug.is_empty() || !popup.name.is_ascii();
-        if needs_hash {
-            use sha2::{Digest, Sha256};
-            let digest = Sha256::digest(popup.name.as_bytes());
-            let short_hash = format!(
-                "{:02x}{:02x}{:02x}{:02x}",
-                digest[0], digest[1], digest[2], digest[3]
-            );
-            popup.id = if clean_slug.is_empty() {
-                format!("custom-{short_hash}")
-            } else {
-                format!("custom-{clean_slug}-{short_hash}")
-            };
-        } else {
-            popup.id = format!("custom-{clean_slug}");
-        }
-    }
-    popup.layout_version = pd_h2n::CURRENT_POPUP_LAYOUT_VERSION;
-
-    const MAX_GRID_DIM: u32 = 200;
-    let mut warnings: Vec<String> = Vec::new();
-    let mut warned_keys: HashSet<String> = HashSet::new();
-
-    for (idx, page) in popup.pages.iter_mut().enumerate() {
-        if page.title.trim().is_empty() {
-            page.title = format!("Tab {}", idx + 1);
-        }
-        if page.id.trim().is_empty() {
-            page.id = format!("page_{}", idx + 1);
-        }
-        if page.path.trim().is_empty() {
-            page.path = page.title.clone();
-        }
-        if page.tab_id == 0 {
-            page.tab_id = (idx + 1) as i32;
-        }
-        if page.rows > MAX_GRID_DIM || page.cols > MAX_GRID_DIM {
-            return Err(ApiError::bad_request(format!(
-                "page '{}' dimensions ({}x{}) exceed maximum {}x{} grid limit",
-                page.title, page.rows, page.cols, MAX_GRID_DIM, MAX_GRID_DIM
-            )));
-        }
-        let mut max_r = page.rows;
-        let mut max_c = page.cols;
-        let page_title = page.title.clone();
-        let mut check_stat_key = |raw_key: &str| {
-            let k = raw_key.trim();
-            if !k.is_empty()
-                && crate::handlers_stats::resolve_stat_id_in_registry(reg, k).is_none()
-                && warned_keys.insert(k.to_ascii_lowercase())
-            {
-                warnings.push(format!(
-                    "stat '{k}' on page '{page_title}' is not in built-in or custom stats registry"
-                ));
-            }
-        };
-        for cell in &mut page.cells {
-            if cell.row_span == 0 {
-                cell.row_span = 1;
-            }
-            if cell.col_span == 0 {
-                cell.col_span = 1;
-            }
-            if cell.row >= MAX_GRID_DIM
-                || cell.col >= MAX_GRID_DIM
-                || cell.row.saturating_add(cell.row_span) > MAX_GRID_DIM
-                || cell.col.saturating_add(cell.col_span) > MAX_GRID_DIM
-            {
-                return Err(ApiError::bad_request(format!(
-                    "cell at ({},{}) span ({}x{}) on page '{}' exceeds {}x{} grid limit",
-                    cell.row, cell.col, cell.row_span, cell.col_span, page_title, MAX_GRID_DIM, MAX_GRID_DIM
-                )));
-            }
-            max_r = max_r.max(cell.row.saturating_add(cell.row_span));
-            max_c = max_c.max(cell.col.saturating_add(cell.col_span));
-            match &cell.content {
-                ImportedCellKind::BoundStat { stat_key, .. } => {
-                    check_stat_key(stat_key);
-                }
-                ImportedCellKind::Derived { spec } => match spec {
-                    pd_h2n::DerivedCellSpec::Argmin { binds, tie_order } => {
-                        if binds.is_empty() {
-                            return Err(ApiError::bad_request(format!(
-                                "derived argmin cell on page '{page_title}' requires non-empty binds"
-                            )));
-                        }
-                        if tie_order.len() != binds.len()
-                            || tie_order.iter().any(|&ti| ti >= binds.len())
-                        {
-                            return Err(ApiError::bad_request(format!(
-                                "derived argmin cell on page '{page_title}' has invalid tieOrder"
-                            )));
-                        }
-                        for b in binds {
-                            check_stat_key(b);
-                        }
-                    }
-                    pd_h2n::DerivedCellSpec::Sum { binds } => {
-                        if binds.is_empty() {
-                            return Err(ApiError::bad_request(format!(
-                                "derived sum cell on page '{page_title}' requires non-empty binds"
-                            )));
-                        }
-                        for b in binds {
-                            check_stat_key(b);
-                        }
-                    }
-                    pd_h2n::DerivedCellSpec::Score { scale, terms } => {
-                        if !scale.is_finite() || *scale <= 0.0 || terms.is_empty() {
-                            return Err(ApiError::bad_request(format!(
-                                "derived score cell on page '{page_title}' requires positive scale and non-empty terms"
-                            )));
-                        }
-                        for t in terms {
-                            for b in &t.binds {
-                                check_stat_key(b);
-                            }
-                            if let Some(ref p) = t.presence {
-                                check_stat_key(p);
-                            }
-                        }
-                    }
-                },
-                _ => {}
-            }
-        }
-        page.rows = max_r.max(1);
-        page.cols = max_c.max(1);
-    }
-
-    sanitize_imported_popup(popup);
-    Ok(warnings)
-}
-
 pub async fn create_custom_popup(
     State(state): State<Arc<AppState>>,
     Json(body): Json<UpsertCustomPopupPayload>,
@@ -982,7 +744,8 @@ pub async fn create_custom_popup(
             &mut popup,
             name_override.as_deref(),
             &reg,
-        )?;
+        )
+        .map_err(ApiError::bad_request)?;
         let page_count = popup.pages.len();
         let is_hud = popup.is_hud;
         let was_encrypted = popup.was_encrypted;
@@ -1059,79 +822,6 @@ pub struct AddStatToPopupResponse {
     pub already_present: bool,
 }
 
-fn upsert_stat_cell_on_page(
-    page: &mut ImportedPage,
-    stat_id: &str,
-    label: &str,
-    metric: Option<&str>,
-) -> ApiResult<(u32, bool)> {
-    let existing = page.cells.iter().position(|c| match &c.content {
-        ImportedCellKind::BoundStat { stat_key, .. } => stat_key.eq_ignore_ascii_case(stat_id),
-        _ => false,
-    });
-    if let Some(idx) = existing {
-        let (row, col, panel_idx) = {
-            let cell = &mut page.cells[idx];
-            cell.label = Some(label.to_string());
-            if let ImportedCellKind::BoundStat { display_metric, .. } = &mut cell.content {
-                *display_metric = metric.map(String::from);
-            }
-            (cell.row, cell.col, cell.panel_idx)
-        };
-        if col > 0 {
-            if let Some(lbl_cell) = page.cells.iter_mut().find(|c| {
-                c.panel_idx == panel_idx
-                    && c.row == row
-                    && c.col + c.col_span == col
-                    && matches!(c.content, ImportedCellKind::Text { .. })
-            }) {
-                lbl_cell.label = Some(label.to_string());
-                if let ImportedCellKind::Text { text, .. } = &mut lbl_cell.content {
-                    *text = label.to_string();
-                }
-            }
-        }
-        return Ok((row, true));
-    }
-
-    let target_row = if page.cells.is_empty() {
-        page.cells.push(starter_text(0, 0, 1, "Стат", true));
-        page.cells.push(starter_text(0, 1, 1, "Значение", true));
-        1
-    } else {
-        page.cells
-            .iter()
-            .filter(|c| c.panel_idx == 0)
-            .map(|c| c.row.saturating_add(c.row_span.max(1)))
-            .max()
-            .unwrap_or(0)
-    };
-    if target_row >= 200 {
-        return Err(ApiError::bad_request(
-            "popup page exceeds maximum 200 rows limit",
-        ));
-    }
-
-    page.cells.push(starter_text(target_row, 0, 1, label, false));
-    page.cells.push(starter_stat(target_row, 1, stat_id, metric));
-    page.rows = page.rows.max(target_row + 1);
-    page.cols = page.cols.max(2);
-    if let Some(ref mut layout) = page.layout {
-        if !layout.row_heights.is_empty() {
-            while layout.row_heights.len() < page.rows as usize {
-                let h = *layout.row_heights.last().unwrap_or(&24);
-                layout.row_heights.push(h);
-            }
-        }
-        if !layout.col_widths.is_empty() {
-            while layout.col_widths.len() < page.cols as usize {
-                layout.col_widths.push(96);
-            }
-        }
-    }
-    Ok((target_row, false))
-}
-
 pub async fn add_stat_to_popup(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddStatToPopupRequest>,
@@ -1147,15 +837,7 @@ pub async fn add_stat_to_popup(
         let canonical_id = crate::handlers_stats::resolve_stat_id_in_registry(&reg, &raw_stat_id)
             .ok_or_else(|| ApiError::bad_request(format!("unknown stat '{raw_stat_id}'")))?;
 
-        let default_metric: Option<&str> = match reg.get(&canonical_id) {
-            Some(pd_stats::StatDef::Expression(_)) => Some("raw_number"),
-            Some(pd_stats::StatDef::Plain(p)) => match p.value_mode {
-                pd_stats::StatValueMode::Frequency => None,
-                pd_stats::StatValueMode::Mean { .. } => Some("raw_number"),
-                pd_stats::StatValueMode::Count => Some("count"),
-            },
-            None => None,
-        };
+        let default_metric = default_metric_for_stat(&reg, &canonical_id);
         let metric_opt: Option<String> = req
             .metric
             .as_deref()
@@ -1196,72 +878,21 @@ pub async fn add_stat_to_popup(
                 let pop: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
                 (Some(rec), pop)
             } else {
-                let pop = ImportedPopup {
-                    source_format: "custom".to_string(),
-                    id: String::new(),
-                    name: pop_name.to_string(),
-                    layout_version: pd_h2n::CURRENT_POPUP_LAYOUT_VERSION,
-                    tabs_placement: pd_h2n::PopupTabsPlacement::TopLeft,
-                    ..ImportedPopup::default()
-                };
-                (None, pop)
+                (None, new_empty_custom_popup(pop_name))
             }
         };
 
-        let page_idx = if let Some(req_pid) = req
-            .page_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            popup
-                .pages
-                .iter()
-                .position(|p| p.id == req_pid)
-                .ok_or_else(|| ApiError::bad_request(format!("page '{req_pid}' not found in popup")))?
-        } else {
-            let page_title = req
-                .new_page_title
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Мои статы");
-            if let Some(idx) = popup
-                .pages
-                .iter()
-                .position(|p| p.title.eq_ignore_ascii_case(page_title))
-            {
-                idx
-            } else {
-                let next_tab_id = popup.pages.iter().map(|p| p.tab_id).max().unwrap_or(0) + 1;
-                let pid_str = format!("custom_tab_{next_tab_id}");
-                popup.pages.push(ImportedPage {
-                    id: pid_str,
-                    title: page_title.to_string(),
-                    path: page_title.to_string(),
-                    tab_id: next_tab_id,
-                    rows: 2,
-                    cols: 2,
-                    ..ImportedPage::default()
-                });
-                popup.pages.len() - 1
-            }
-        };
-
-        let (row, already_present) = upsert_stat_cell_on_page(
-            &mut popup.pages[page_idx],
+        let (out_page_id, out_page_title, row, already_present) = apply_stat_to_popup(
+            &mut popup,
+            existing_rec.is_none(),
+            req.page_id.as_deref(),
+            req.new_page_title.as_deref(),
             &canonical_id,
             &label,
             metric_opt.as_deref(),
-        )?;
-        let out_page_id = popup.pages[page_idx].id.clone();
-        let out_page_title = popup.pages[page_idx].title.clone();
-
-        if existing_rec.is_none() {
-            let _ = normalize_and_validate_custom_popup(&mut popup, None, &reg)?;
-        } else {
-            sanitize_imported_popup(&mut popup);
-        }
+            &reg,
+        )
+        .map_err(ApiError::bad_request)?;
         let layout_json = serde_json::to_string(&popup)?;
 
         let saved_rec = if let Some(old_rec) = existing_rec.take() {
@@ -1316,7 +947,8 @@ pub async fn update_custom_popup(
             &mut popup,
             name_override.as_deref(),
             &reg,
-        )?;
+        )
+        .map_err(ApiError::bad_request)?;
         let page_count = popup.pages.len();
         let is_hud = popup.is_hud;
         let was_encrypted = popup.was_encrypted;

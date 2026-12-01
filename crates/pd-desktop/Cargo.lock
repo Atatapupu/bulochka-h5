@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "pd-desktop"
-version = "5.0.37"
+version = "5.0.38"
 dependencies = [
  "anyhow",
  "axum",
@@ -2692,6 +2692,7 @@ dependencies = [
  "rust_xlsxwriter",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "walkdir",
 ]

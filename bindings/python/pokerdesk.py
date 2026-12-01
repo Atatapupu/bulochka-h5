@@ -252,6 +252,9 @@ def find_pokerdesk_dll(dll_path: Optional[str | Path] = None) -> Path:
         Path.cwd() / "target" / "debug" / lib_name,
         here / lib_name,
     ]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Hand2Note 5" / lib_name)
     for cand in candidates:
         if cand.is_file():
             return cand
@@ -346,6 +349,26 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pd_detect_behavioral_json.argtypes = [c_p, c_cp, c_cp]
     lib.pd_detect_behavioral_json.restype = c_p
 
+    for fn_name in (
+        "pd_stats_catalog_json",
+        "pd_list_custom_stats_json",
+        "pd_save_custom_stat_json",
+        "pd_delete_custom_stat_json",
+        "pd_list_popups_json",
+        "pd_get_popup_json",
+        "pd_save_popup_json",
+        "pd_add_stat_to_popup_json",
+        "pd_delete_popup_json",
+    ):
+        if hasattr(lib, fn_name):
+            fn = getattr(lib, fn_name)
+            fn.argtypes = [c_cp]
+            fn.restype = c_p
+
+    if hasattr(lib, "pd_preview_stat_json"):
+        lib.pd_preview_stat_json.argtypes = [c_p, c_cp]
+        lib.pd_preview_stat_json.restype = c_p
+
     return lib
 
 
@@ -424,10 +447,12 @@ class PokerDesk:
         *,
         read_only: bool = False,
         dll_path: Optional[str | Path] = None,
+        config_path: Optional[str | Path] = None,
     ) -> None:
         self._lib = load_library(dll_path)
         self.db_path = Path(db_path)
         self.read_only = read_only
+        self.config_path = Path(config_path) if config_path is not None else None
         handle = self._lib.pd_open_db(
             str(self.db_path).encode("utf-8"),
             1 if read_only else 0,
@@ -456,6 +481,43 @@ class PokerDesk:
         if not self._handle:
             raise PokerDeskError("PokerDesk database handle is closed")
         return self._handle
+
+    def _effective_config_path(self, config_path: Optional[str | Path]) -> Optional[str | Path]:
+        return config_path if config_path is not None else self.config_path
+
+    def _fill_subject_and_context(
+        self,
+        req: Dict[str, Any],
+        *,
+        player_id: Optional[int] = None,
+        player_name: Optional[str] = None,
+        room: Optional[str] = None,
+        alias_name: Optional[str] = None,
+        cohort_name: Optional[str] = None,
+        query: Optional[Dict[str, Any]] = None,
+        config_path: Optional[str | Path] = None,
+        popup_id: Optional[int] = None,
+        popup_name: Optional[str] = None,
+    ) -> None:
+        if player_id is not None:
+            req["player_id"] = int(player_id)
+        if player_name is not None:
+            req["player_name"] = player_name
+        if room is not None:
+            req["room"] = room
+        if alias_name is not None:
+            req["alias_name"] = alias_name
+        if cohort_name is not None:
+            req["cohort_name"] = cohort_name
+        if query is not None:
+            req["query"] = query
+        eff_cfg = self._effective_config_path(config_path)
+        if eff_cfg is not None:
+            req["config_path"] = str(eff_cfg)
+        if popup_id is not None:
+            req["popup_id"] = int(popup_id)
+        if popup_name is not None:
+            req["popup_name"] = popup_name
 
     @property
     def abi_version(self) -> int:
@@ -631,25 +693,28 @@ class PokerDesk:
         cohort_name: Optional[str] = None,
         pack: Optional[str] = None,
         query: Optional[Dict[str, Any]] = None,
+        config_path: Optional[str | Path] = None,
+        popup_id: Optional[int] = None,
+        popup_name: Optional[str] = None,
     ) -> Dict[str, Dict[str, Any]]:
         h = self._require_open()
         req: Dict[str, Any] = {}
-        if player_id is not None:
-            req["player_id"] = int(player_id)
-        if player_name is not None:
-            req["player_name"] = player_name
-        if room is not None:
-            req["room"] = room
-        if alias_name is not None:
-            req["alias_name"] = alias_name
-        if cohort_name is not None:
-            req["cohort_name"] = cohort_name
+        self._fill_subject_and_context(
+            req,
+            player_id=player_id,
+            player_name=player_name,
+            room=room,
+            alias_name=alias_name,
+            cohort_name=cohort_name,
+            query=query,
+            config_path=config_path,
+            popup_id=popup_id,
+            popup_name=popup_name,
+        )
         if stat_ids is not None:
             req["stat_ids"] = list(stat_ids)
         if pack is not None:
             req["pack"] = pack
-        if query is not None:
-            req["query"] = query
         res = _consume_json(
             self._lib,
             self._lib.pd_eval_stats_json(h, json.dumps(req).encode("utf-8")),
@@ -671,6 +736,9 @@ class PokerDesk:
         minus_stat_id: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        config_path: Optional[str | Path] = None,
+        popup_id: Optional[int] = None,
+        popup_name: Optional[str] = None,
     ) -> Dict[str, Any]:
         h = self._require_open()
         req: Dict[str, Any] = {
@@ -680,23 +748,216 @@ class PokerDesk:
             "limit": limit,
             "offset": offset,
         }
-        if player_id is not None:
-            req["player_id"] = int(player_id)
-        if player_name is not None:
-            req["player_name"] = player_name
-        if room is not None:
-            req["room"] = room
-        if alias_name is not None:
-            req["alias_name"] = alias_name
-        if cohort_name is not None:
-            req["cohort_name"] = cohort_name
-        if query is not None:
-            req["query"] = query
+        self._fill_subject_and_context(
+            req,
+            player_id=player_id,
+            player_name=player_name,
+            room=room,
+            alias_name=alias_name,
+            cohort_name=cohort_name,
+            query=query,
+            config_path=config_path,
+            popup_id=popup_id,
+            popup_name=popup_name,
+        )
         if minus_stat_id is not None:
             req["minus_stat_id"] = minus_stat_id
         return _consume_json(
             self._lib,
             self._lib.pd_inspect_cell_json(h, json.dumps(req).encode("utf-8")),
+        )
+
+    def preview_stat(
+        self,
+        *,
+        mode: str = "plain",
+        kind: Optional[str] = None,
+        plain: Optional[Dict[str, Any]] = None,
+        expression: Optional[Dict[str, Any]] = None,
+        player_id: Optional[int] = None,
+        player_name: Optional[str] = None,
+        room: Optional[str] = None,
+        alias_name: Optional[str] = None,
+        cohort_name: Optional[str] = None,
+        query: Optional[Dict[str, Any]] = None,
+        sample_limit: int = 10,
+        config_path: Optional[str | Path] = None,
+        popup_id: Optional[int] = None,
+        popup_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compile and evaluate a draft Plain or Expression stat directly against `.pddb`."""
+        h = self._require_open()
+        if not hasattr(self._lib, "pd_preview_stat_json"):
+            raise PokerDeskError("Loaded pokerdesk library does not export pd_preview_stat_json")
+        req: Dict[str, Any] = {
+            "mode": kind or mode,
+            "sample_limit": int(sample_limit),
+        }
+        if plain is not None:
+            req["plain"] = plain
+        if expression is not None:
+            req["expression"] = expression
+        self._fill_subject_and_context(
+            req,
+            player_id=player_id,
+            player_name=player_name,
+            room=room,
+            alias_name=alias_name,
+            cohort_name=cohort_name,
+            query=query,
+            config_path=config_path,
+            popup_id=popup_id,
+            popup_name=popup_name,
+        )
+        return _consume_json(
+            self._lib,
+            self._lib.pd_preview_stat_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
+        )
+
+    def stats_catalog(
+        self,
+        *,
+        config_path: Optional[str | Path] = None,
+        popup_id: Optional[int] = None,
+        popup_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return _stats_catalog_impl(
+            self._lib,
+            config_path=self._effective_config_path(config_path),
+            popup_id=popup_id,
+            popup_name=popup_name,
+        )
+
+    def list_custom_stats(
+        self,
+        *,
+        category: Optional[str] = None,
+        group: Optional[str] = None,
+        config_path: Optional[str | Path] = None,
+    ) -> List[Dict[str, Any]]:
+        return _list_custom_stats_impl(
+            self._lib,
+            category=category,
+            group=group,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def save_custom_stat(
+        self,
+        stat_id: str,
+        *,
+        name: Optional[str] = None,
+        kind: str = "plain",
+        group: str = "Custom",
+        plain: Optional[Dict[str, Any]] = None,
+        expression: Optional[Dict[str, Any]] = None,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        return _save_custom_stat_impl(
+            self._lib,
+            stat_id,
+            name=name,
+            kind=kind,
+            group=group,
+            plain=plain,
+            expression=expression,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def delete_custom_stat(
+        self,
+        stat_id: str,
+        *,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        return _delete_custom_stat_impl(
+            self._lib,
+            stat_id,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def list_popups(
+        self,
+        *,
+        config_path: Optional[str | Path] = None,
+    ) -> List[Dict[str, Any]]:
+        return _list_popups_impl(
+            self._lib,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def get_popup(
+        self,
+        popup_id: Optional[int] = None,
+        *,
+        name: Optional[str] = None,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        return _get_popup_impl(
+            self._lib,
+            popup_id=popup_id,
+            name=name,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def save_popup(
+        self,
+        popup: Dict[str, Any],
+        *,
+        popup_id: Optional[int] = None,
+        name: Optional[str] = None,
+        source: Optional[str] = None,
+        theme: Optional[Dict[str, Any]] = None,
+        overwrite: bool = False,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        return _save_popup_impl(
+            self._lib,
+            popup,
+            popup_id=popup_id,
+            name=name,
+            source=source,
+            theme=theme,
+            overwrite=overwrite,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def add_stat_to_popup(
+        self,
+        stat_id: str,
+        *,
+        popup_id: Optional[int] = None,
+        new_popup_name: Optional[str] = None,
+        page_id: Optional[str] = None,
+        new_page_title: Optional[str] = None,
+        label: Optional[str] = None,
+        metric: Optional[str] = None,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        return _add_stat_to_popup_impl(
+            self._lib,
+            stat_id,
+            popup_id=popup_id,
+            new_popup_name=new_popup_name,
+            page_id=page_id,
+            new_page_title=new_page_title,
+            label=label,
+            metric=metric,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def delete_popup(
+        self,
+        popup_id: Optional[int] = None,
+        *,
+        name: Optional[str] = None,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        return _delete_popup_impl(
+            self._lib,
+            popup_id=popup_id,
+            name=name,
+            config_path=self._effective_config_path(config_path),
         )
 
     def get_hand(self, hand_uid: int) -> Dict[str, Any]:
@@ -857,6 +1118,344 @@ class PokerDesk:
         return dict(res["report"])
 
 
+def _call_config_json(lib: ctypes.CDLL, fn_name: str, req: Dict[str, Any]) -> Dict[str, Any]:
+    if not hasattr(lib, fn_name):
+        raise PokerDeskError(f"Loaded pokerdesk library does not export {fn_name}")
+    payload = json.dumps(req, ensure_ascii=False).encode("utf-8")
+    return _consume_json(lib, getattr(lib, fn_name)(payload))
+
+
+def _with_config_path(req: Dict[str, Any], config_path: Optional[str | Path]) -> Dict[str, Any]:
+    if config_path is not None:
+        req["config_path"] = str(config_path)
+    return req
+
+
+def _stats_catalog_impl(
+    lib: ctypes.CDLL,
+    *,
+    config_path: Optional[str | Path] = None,
+    popup_id: Optional[int] = None,
+    popup_name: Optional[str] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {}
+    if popup_id is not None:
+        req["popup_id"] = int(popup_id)
+    if popup_name is not None:
+        req["popup_name"] = popup_name
+    res = _call_config_json(lib, "pd_stats_catalog_json", _with_config_path(req, config_path))
+    return {
+        "stats": list(res.get("stats", [])),
+        "numeric_fields": list(res.get("numeric_fields", [])),
+    }
+
+
+def _list_custom_stats_impl(
+    lib: ctypes.CDLL,
+    *,
+    category: Optional[str] = None,
+    group: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    req: Dict[str, Any] = {}
+    cat = category if category is not None else group
+    if cat is not None:
+        req["category"] = cat
+    res = _call_config_json(lib, "pd_list_custom_stats_json", _with_config_path(req, config_path))
+    return list(res.get("stats", []))
+
+
+def _save_custom_stat_impl(
+    lib: ctypes.CDLL,
+    stat_id: str,
+    *,
+    name: Optional[str] = None,
+    kind: str = "plain",
+    group: str = "Custom",
+    plain: Optional[Dict[str, Any]] = None,
+    expression: Optional[Dict[str, Any]] = None,
+    config_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {
+        "stat_id": stat_id,
+        "kind": kind,
+        "group": group,
+    }
+    if name is not None:
+        req["name"] = name
+    if plain is not None:
+        req["plain"] = plain
+    if expression is not None:
+        req["expression"] = expression
+    res = _call_config_json(lib, "pd_save_custom_stat_json", _with_config_path(req, config_path))
+    return dict(res["stat"])
+
+
+def _delete_custom_stat_impl(
+    lib: ctypes.CDLL,
+    stat_id: str,
+    *,
+    config_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {"stat_id": stat_id}
+    return _call_config_json(lib, "pd_delete_custom_stat_json", _with_config_path(req, config_path))
+
+
+def _list_popups_impl(
+    lib: ctypes.CDLL,
+    *,
+    config_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    res = _call_config_json(lib, "pd_list_popups_json", _with_config_path({}, config_path))
+    return list(res.get("popups", []))
+
+
+def _get_popup_impl(
+    lib: ctypes.CDLL,
+    *,
+    popup_id: Optional[int] = None,
+    name: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {}
+    if popup_id is not None:
+        req["popup_id"] = int(popup_id)
+    if name is not None:
+        req["name"] = name
+    res = _call_config_json(lib, "pd_get_popup_json", _with_config_path(req, config_path))
+    return dict(res["popup"])
+
+
+def _save_popup_impl(
+    lib: ctypes.CDLL,
+    popup: Dict[str, Any],
+    *,
+    popup_id: Optional[int] = None,
+    name: Optional[str] = None,
+    source: Optional[str] = None,
+    theme: Optional[Dict[str, Any]] = None,
+    overwrite: bool = False,
+    config_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {
+        "popup": popup,
+        "overwrite": bool(overwrite),
+    }
+    if popup_id is not None:
+        req["popup_id"] = int(popup_id)
+    if name is not None:
+        req["name"] = name
+    if source is not None:
+        req["source"] = source
+    if theme is not None:
+        req["theme"] = theme
+    return _call_config_json(lib, "pd_save_popup_json", _with_config_path(req, config_path))
+
+
+def _add_stat_to_popup_impl(
+    lib: ctypes.CDLL,
+    stat_id: str,
+    *,
+    popup_id: Optional[int] = None,
+    new_popup_name: Optional[str] = None,
+    page_id: Optional[str] = None,
+    new_page_title: Optional[str] = None,
+    label: Optional[str] = None,
+    metric: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {"stat_id": stat_id}
+    if popup_id is not None:
+        req["popup_id"] = int(popup_id)
+    if new_popup_name is not None:
+        req["new_popup_name"] = new_popup_name
+    if page_id is not None:
+        req["page_id"] = page_id
+    if new_page_title is not None:
+        req["new_page_title"] = new_page_title
+    if label is not None:
+        req["label"] = label
+    if metric is not None:
+        req["metric"] = metric
+    return _call_config_json(lib, "pd_add_stat_to_popup_json", _with_config_path(req, config_path))
+
+
+def _delete_popup_impl(
+    lib: ctypes.CDLL,
+    *,
+    popup_id: Optional[int] = None,
+    name: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    req: Dict[str, Any] = {}
+    if popup_id is not None:
+        req["popup_id"] = int(popup_id)
+    if name is not None:
+        req["name"] = name
+    return _call_config_json(lib, "pd_delete_popup_json", _with_config_path(req, config_path))
+
+
+def stats_catalog(
+    *,
+    config_path: Optional[str | Path] = None,
+    popup_id: Optional[int] = None,
+    popup_name: Optional[str] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Return built-in + custom stat definitions and numeric filter fields without an open `.pddb`."""
+    return _stats_catalog_impl(
+        load_library(dll_path),
+        config_path=config_path,
+        popup_id=popup_id,
+        popup_name=popup_name,
+    )
+
+
+def list_custom_stats(
+    *,
+    category: Optional[str] = None,
+    group: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    """List custom stats saved in `config.sqlite` without opening HTTP or a `.pddb`."""
+    return _list_custom_stats_impl(
+        load_library(dll_path),
+        category=category,
+        group=group,
+        config_path=config_path,
+    )
+
+
+def save_custom_stat(
+    stat_id: str,
+    *,
+    name: Optional[str] = None,
+    kind: str = "plain",
+    group: str = "Custom",
+    plain: Optional[Dict[str, Any]] = None,
+    expression: Optional[Dict[str, Any]] = None,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Validate and save a custom stat directly to `config.sqlite` (auto-reloaded by live UI)."""
+    return _save_custom_stat_impl(
+        load_library(dll_path),
+        stat_id,
+        name=name,
+        kind=kind,
+        group=group,
+        plain=plain,
+        expression=expression,
+        config_path=config_path,
+    )
+
+
+def delete_custom_stat(
+    stat_id: str,
+    *,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Delete a custom stat from `config.sqlite`."""
+    return _delete_custom_stat_impl(
+        load_library(dll_path),
+        stat_id,
+        config_path=config_path,
+    )
+
+
+def list_popups(
+    *,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    """List all popups stored in `config.sqlite` without opening HTTP."""
+    return _list_popups_impl(load_library(dll_path), config_path=config_path)
+
+
+def get_popup(
+    popup_id: Optional[int] = None,
+    *,
+    name: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Load full layout & theme of a popup by ID or name directly from `config.sqlite`."""
+    return _get_popup_impl(
+        load_library(dll_path),
+        popup_id=popup_id,
+        name=name,
+        config_path=config_path,
+    )
+
+
+def save_popup(
+    popup: Dict[str, Any],
+    *,
+    popup_id: Optional[int] = None,
+    name: Optional[str] = None,
+    source: Optional[str] = None,
+    theme: Optional[Dict[str, Any]] = None,
+    overwrite: bool = False,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Validate and save (create or update) a custom/imported popup in `config.sqlite`."""
+    return _save_popup_impl(
+        load_library(dll_path),
+        popup,
+        popup_id=popup_id,
+        name=name,
+        source=source,
+        theme=theme,
+        overwrite=overwrite,
+        config_path=config_path,
+    )
+
+
+def add_stat_to_popup(
+    stat_id: str,
+    *,
+    popup_id: Optional[int] = None,
+    new_popup_name: Optional[str] = None,
+    page_id: Optional[str] = None,
+    new_page_title: Optional[str] = None,
+    label: Optional[str] = None,
+    metric: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Insert or update a stat cell on a popup page directly in `config.sqlite`."""
+    return _add_stat_to_popup_impl(
+        load_library(dll_path),
+        stat_id,
+        popup_id=popup_id,
+        new_popup_name=new_popup_name,
+        page_id=page_id,
+        new_page_title=new_page_title,
+        label=label,
+        metric=metric,
+        config_path=config_path,
+    )
+
+
+def delete_popup(
+    popup_id: Optional[int] = None,
+    *,
+    name: Optional[str] = None,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> Dict[str, Any]:
+    """Delete a popup by ID or name from `config.sqlite`."""
+    return _delete_popup_impl(
+        load_library(dll_path),
+        popup_id=popup_id,
+        name=name,
+        config_path=config_path,
+    )
+
+
 __all__ = [
     "ACTION_ALLIN",
     "ACTION_BET",
@@ -876,6 +1475,15 @@ __all__ = [
     "STREET_RIVER",
     "STREET_TURN",
     "UNIT_SCALE",
+    "add_stat_to_popup",
+    "delete_custom_stat",
+    "delete_popup",
     "find_pokerdesk_dll",
+    "get_popup",
     "honest_summary",
+    "list_custom_stats",
+    "list_popups",
+    "save_custom_stat",
+    "save_popup",
+    "stats_catalog",
 ]

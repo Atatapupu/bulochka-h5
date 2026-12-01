@@ -58,6 +58,7 @@ interface ResearchViewProps {
   subjectReady?: boolean;
   dbKey: string;
   totalHands?: number;
+  agentGuidePath?: string | null;
   presetsRev?: number;
   subjectsRev?: number;
   sizingRev?: number;
@@ -112,6 +113,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   subjectReady = true,
   dbKey,
   totalHands = 0,
+  agentGuidePath = null,
   presetsRev = 0,
   subjectsRev = 0,
   sizingRev = 0,
@@ -723,9 +725,11 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     onOpenHand(uids[0], uids);
   };
 
+  const displayGuidePath = agentGuidePath?.trim() || AGENT_GUIDE_REL_PATH;
+
   const copyGuidePath = () => {
-    void navigator.clipboard?.writeText(AGENT_GUIDE_REL_PATH);
-    onNotify('good', `Путь скопирован: ${AGENT_GUIDE_REL_PATH}`);
+    void navigator.clipboard?.writeText(displayGuidePath);
+    onNotify('good', tr(`Путь скопирован: ${displayGuidePath}`, `Path copied: ${displayGuidePath}`));
   };
 
   return (
@@ -1735,17 +1739,23 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             {tr('и кастомизация антифрода:', 'and anti-fraud customization:')}
           </div>
           <div className="res-guide-path">
-            <span>{AGENT_GUIDE_REL_PATH}</span>
+            <span>{displayGuidePath}</span>
             <button type="button" className="pd-btn xs" onClick={copyGuidePath}>
               <Copy size={12} />
               {tr('Копировать', 'Copy')}
             </button>
           </div>
           <div>
-            <b>{tr('1. Новые статы:', '1. Custom Stats:')}</b>{' '}
-            {tr('в UI —', 'in UI —')} <span className="mono">{tr('Попапы → ⋯ → Новый стат', 'Popups → ⋯ → New Stat')}</span>.{' '}
-            {tr('Агент проверяет стат через', 'Agent verifies via')} <span className="mono">POST /api/stats/preview</span>{' '}
-            {tr('и сохраняет в общий config.sqlite через', 'and saves globally via')} <span className="mono">POST /api/stats/custom</span>.
+            <b>{tr('1. Новые статы и попапы (HTTP + оффлайн SDK):', '1. Custom Stats & Popups (HTTP + Offline SDK):')}</b>{' '}
+            {tr('в UI —', 'in UI —')} <span className="mono">{tr('Попапы → + Стат / ⋯ → Новый стат', 'Popups → + Stat / ⋯ → New Stat')}</span>.{' '}
+            {tr('В песочнице / Codex Work Mode без', 'In sandboxed / Codex Work Mode without')} <span className="mono">127.0.0.1</span>{' '}
+            {tr('агент работает полностью оффлайн через', 'the agent works completely offline via')}{' '}
+            <span className="mono">bindings/python/pokerdesk.py</span> (<span className="mono">preview_stat</span>,{' '}
+            <span className="mono">save_custom_stat</span>, <span className="mono">add_stat_to_popup</span>,{' '}
+            <span className="mono">save_popup</span>){' '}
+            {tr('напрямую с', 'directly against')} <span className="mono">config.sqlite</span> (
+            {tr('открытый UI сам подхватит изменения). При доступном HTTP:', 'the open UI hot-reloads automatically). When HTTP is reachable:')}{' '}
+            <span className="mono">POST /api/stats/preview</span> / <span className="mono">POST /api/stats/custom</span>.
           </div>
           <div>
             <b>{tr('2. Python-ресерчи (вкладка «Отчёты и скрипты»):', '2. Python Research ("Reports & Scripts"):')}</b>{' '}

@@ -651,20 +651,7 @@ pub fn strip_windows_unc_prefix(path: &Path) -> std::path::PathBuf {
 }
 
 /// Strip stray NUL (`\0`) bytes that occasionally appear in H2N3 XML/binary labels.
-pub fn strip_nul(s: &str) -> String {
-    if s.contains('\0') {
-        s.replace('\0', "")
-    } else {
-        s.to_string()
-    }
-}
-
-/// Strip stray NUL (`\0`) bytes in-place.
-pub fn strip_nul_in_place(s: &mut String) {
-    if s.contains('\0') {
-        s.retain(|c| c != '\0');
-    }
-}
+pub use pd_h2n::{strip_nul, strip_nul_in_place};
 
 pub fn db_display_name(path: &Path) -> String {
     let cleaned = strip_windows_unc_prefix(path);

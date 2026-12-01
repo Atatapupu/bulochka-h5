@@ -7,7 +7,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
-use pd_h2n::{h2n_expr_stat_id, h2n_filter_stat_id};
+pub use pd_h2n::resolve_stat_id_in_registry;
 use pd_model::{ev_flags, ActionKind, Card, Street};
 pub use pd_stats::{
     build_plain_stat_from_spec, compile_custom_stat_spec_into_registry,
@@ -788,59 +788,6 @@ pub struct InspectStatResponse {
     pub expression_components: Vec<ExpressionComponentDto>,
 }
 
-/// Resolves canonical, custom, AND H2N3 stat identifiers (`h2n_f_<id>`, `h2n_e_<id>`,
-/// `h2n:<id>`, `h2n:f:<id>`, `h2n:e:<id>`, or raw integer `<id>`) against `registry`.
-pub fn resolve_stat_id_in_registry(registry: &StatRegistry, raw_id: &str) -> Option<String> {
-    let trimmed = raw_id.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(def) = registry.get(trimmed) {
-        return Some(match def {
-            StatDef::Plain(p) => p.id.clone(),
-            StatDef::Expression(e) => e.id.clone(),
-        });
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("h2n:") {
-        if let Some(fid_s) = rest.strip_prefix("f:") {
-            if let Ok(fid) = fid_s.parse::<i32>() {
-                let cand = h2n_filter_stat_id(fid);
-                if registry.get(&cand).is_some() {
-                    return Some(cand);
-                }
-            }
-        } else if let Some(eid_s) = rest.strip_prefix("e:") {
-            if let Ok(eid) = eid_s.parse::<i32>() {
-                let cand = h2n_expr_stat_id(eid);
-                if registry.get(&cand).is_some() {
-                    return Some(cand);
-                }
-            }
-        } else if let Ok(num) = rest.parse::<i32>() {
-            let f_cand = h2n_filter_stat_id(num);
-            if registry.get(&f_cand).is_some() {
-                return Some(f_cand);
-            }
-            let e_cand = h2n_expr_stat_id(num);
-            if registry.get(&e_cand).is_some() {
-                return Some(e_cand);
-            }
-        }
-    }
-    if let Ok(num) = trimmed.parse::<i32>() {
-        let f_cand = h2n_filter_stat_id(num);
-        if registry.get(&f_cand).is_some() {
-            return Some(f_cand);
-        }
-        let e_cand = h2n_expr_stat_id(num);
-        if registry.get(&e_cand).is_some() {
-            return Some(e_cand);
-        }
-    }
-    None
-}
-
 pub fn looks_like_h2n_stat_id(raw_id: &str) -> bool {
     let lower = raw_id.trim().to_ascii_lowercase();
     lower.starts_with("h2n_f_")
@@ -1039,6 +986,7 @@ pub async fn inspect_stat(
     let offset = req.offset.unwrap_or(0);
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<InspectStatResponse> {
+        state_cl.sync_external_config_changes();
         // Resolve the compiled popup registry (supports ALL H2N3 popup filters & expressions,
         // canonical stats, and saved custom stats — even if caller omitted `popup_id` for an H2N3 stat!).
         let cached_popup = match req.popup_id {
@@ -1826,6 +1774,7 @@ pub async fn list_custom_stats(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<ListCustomStatsResponse>> {
     let stats = tokio::task::spawn_blocking(move || -> ApiResult<Vec<CustomStatDto>> {
+        state.sync_external_config_changes();
         let cfg = state
             .global_config
             .lock()

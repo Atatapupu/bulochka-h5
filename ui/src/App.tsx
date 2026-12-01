@@ -157,6 +157,7 @@ export const App: React.FC = () => {
   const { lang, setLang, tr } = useI18n();
   const [nav, setNav] = useState<NavTab>('popups');
   const [appVersion, setAppVersion] = useState<string>('');
+  const [agentGuidePath, setAgentGuidePath] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [popupsRev, setPopupsRev] = useState(0);
@@ -700,6 +701,7 @@ export const App: React.FC = () => {
           setAppVersion(h.version);
           document.title = `Hand2Note 5 · v${h.version}`;
         }
+        setAgentGuidePath(h.agent_guide_path ?? null);
         if (h.opening_db_path || h.opening_db_error) {
           setOpeningDb({
             path: h.opening_db_path ?? null,
@@ -1968,6 +1970,7 @@ export const App: React.FC = () => {
             subjectReady={subjectReady}
             dbKey={dbKey}
             totalHands={activeDb?.total_hands ?? 0}
+            agentGuidePath={agentGuidePath}
             subjectsRev={subjectsRev}
             presetsRev={presetsRev}
             sizingRev={sizingRev}

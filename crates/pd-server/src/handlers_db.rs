@@ -30,6 +30,9 @@ pub struct HealthResponse {
     pub opening_segments_done: usize,
     pub opening_segments_total: usize,
     pub opening_db_error: Option<String>,
+    pub agent_guide_path: Option<String>,
+    pub python_sdk_dir: Option<String>,
+    pub dll_path: Option<String>,
 }
 
 pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
@@ -76,6 +79,16 @@ pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
         })
         .unwrap_or((None, 0, 0, None));
 
+    let agent_guide_path = state
+        .resolve_agent_guide_path()
+        .map(|p| strip_windows_unc_prefix_str(&p.display().to_string()));
+    let python_sdk_dir = state
+        .resolve_python_sdk_dir()
+        .map(|p| strip_windows_unc_prefix_str(&p.display().to_string()));
+    let dll_path = state
+        .resolve_dll_path()
+        .map(|p| strip_windows_unc_prefix_str(&p.display().to_string()));
+
     Ok(Json(HealthResponse {
         status: "ok",
         version: env!("H2N5_APP_VERSION"),
@@ -86,6 +99,9 @@ pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
         opening_segments_done,
         opening_segments_total,
         opening_db_error,
+        agent_guide_path,
+        python_sdk_dir,
+        dll_path,
     }))
 }
 

@@ -3196,4 +3196,164 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn custom_spec_action_kinds_allin_is_or_union_not_and() {
+        let bb = 10_000;
+        let allin_ev = |seat_no: u8, amount: i64| RawEvent {
+            actor_seat: seat_no,
+            street: Street::Preflop,
+            action: ActionKind::AllIn,
+            amount,
+            is_raise_to: false,
+            is_allin_marked: true,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        };
+
+        // Hand 1: Hero non-all-in 3-bet raise preflop
+        let h_raise = mk_hand(
+            "ak_r",
+            1_700_000_010,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroAk", 100 * bb, "Ah Kh"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                raise_ev(2, Street::Preflop, 80_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 55_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, 50_000),
+            ],
+            "",
+            0,
+        );
+
+        // Hand 2: Hero calls an open all-in shove (short 15bb stack -> AllIn call!)
+        let h_allin_call = mk_hand(
+            "ak_aic",
+            1_700_000_020,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 20 * bb, "As Kd"),
+                seat(2, "HeroAk", 15 * bb, "Qh Qc"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                allin_ev(1, 195_000),
+                allin_ev(2, 140_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 50_000),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 300_000),
+            ],
+            "2c 5d 9s Jh 4c",
+            0,
+        );
+
+        // Hand 3: Hero raises all-in (shove)
+        let h_allin_raise = mk_hand(
+            "ak_air",
+            1_700_000_030,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 20 * bb, "Ac Qd"),
+                seat(2, "HeroAk", 20 * bb, "Ad As"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                allin_ev(2, 190_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 175_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, 50_000),
+            ],
+            "",
+            0,
+        );
+
+        // Hand 4: Hero just calls non-all-in
+        let h_call = mk_hand(
+            "ak_c",
+            1_700_000_040,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroAk", 100 * bb, "Jc Tc"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 25_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 50_000),
+            ],
+            "2s 7d 9h",
+            0,
+        );
+
+        let dir = temp_db_dir("action_kinds_allin_union");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands(
+            "ak.txt",
+            vec![h_raise, h_allin_call, h_allin_raise, h_call],
+            vec![],
+        )
+        .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "HeroAk").unwrap().unwrap();
+
+        let union_spec = PlainBuilderSpec {
+            id: Some("PF_RAISE_OR_ALLIN".into()),
+            scope: Some("Preflop".into()),
+            action_kinds: vec!["raise".into(), "allin".into()],
+            ..Default::default()
+        };
+        let only_allin_raise_spec = PlainBuilderSpec {
+            id: Some("PF_ALLIN_RAISE_ONLY".into()),
+            scope: Some("Preflop".into()),
+            action_kinds: vec!["raise".into()],
+            only_allin: true,
+            ..Default::default()
+        };
+
+        let mut reg = default_registry();
+        reg.register_plain(build_plain_stat_from_spec(&union_spec).unwrap());
+        reg.register_plain(build_plain_stat_from_spec(&only_allin_raise_spec).unwrap());
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["PF_RAISE_OR_ALLIN", "PF_ALLIN_RAISE_ONLY"],
+        )
+        .unwrap();
+
+        // Raise OR All-in: matches h_raise (non-all-in raise) + h_allin_call (all-in call) + h_allin_raise (all-in raise) = 3 / 4!
+        assert_eq!(res["PF_RAISE_OR_ALLIN"].actions, 3);
+        assert_eq!(res["PF_RAISE_OR_ALLIN"].opps, 4);
+
+        // Raise + only_allin: matches ONLY h_allin_raise (not h_raise and not h_allin_call) = 1 / 4!
+        assert_eq!(res["PF_ALLIN_RAISE_ONLY"].actions, 1);
+        assert_eq!(res["PF_ALLIN_RAISE_ONLY"].opps, 4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

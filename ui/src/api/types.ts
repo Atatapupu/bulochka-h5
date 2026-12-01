@@ -112,6 +112,9 @@ export interface HealthResponse {
   opening_segments_done?: number;
   opening_segments_total?: number;
   opening_db_error?: string | null;
+  agent_guide_path?: string | null;
+  python_sdk_dir?: string | null;
+  dll_path?: string | null;
 }
 
 export interface BackfillTournamentsResponse {

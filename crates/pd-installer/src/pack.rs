@@ -208,6 +208,10 @@ fn collect_clean_app_files(root: &Path, uninstaller: Option<&Path>) -> Vec<(Stri
         "bindings/python/pokerdesk.py".to_string(),
         root.join("bindings").join("python").join("pokerdesk.py"),
     ));
+    files.push((
+        "docs/AGENT-RESEARCH-AND-STATS-GUIDE.md".to_string(),
+        root.join("docs").join("AGENT-RESEARCH-AND-STATS-GUIDE.md"),
+    ));
 
     let ui_dist = dist.join("ui").join("dist");
     if !ui_dist.join("index.html").is_file() {

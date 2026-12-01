@@ -1,11 +1,10 @@
-use crate::dto::{strip_nul, strip_nul_in_place, strip_windows_unc_prefix, strip_windows_unc_prefix_str};
+use crate::dto::{strip_nul, strip_windows_unc_prefix, strip_windows_unc_prefix_str};
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_popups::EvaluatePopupResponse;
 use crate::handlers_stats::{looks_like_h2n_stat_id, resolve_stat_id_in_registry, InspectStatResponse};
 use crate::importer::ImportJobManager;
-use pd_h2n::{
-    compile_h2n_popup, CompiledPopupBundle, H2nConfigCatalog, ImportedCellKind, ImportedPopup,
-};
+use pd_h2n::{compile_h2n_popup, CompiledPopupBundle, H2nConfigCatalog, ImportedPopup};
+pub use pd_h2n::sanitize_imported_popup;
 use pd_stats::{
     default_registry, portrait_cubes_pack, CachedPotHandIndex, PortraitCubesPack, SizingBucketDef,
     StatRegistry,
@@ -18,7 +17,7 @@ use pd_storage::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -550,6 +549,8 @@ pub struct AppState {
     pub auto_import: Arc<crate::handlers_auto_import::AutoImportRuntime>,
     /// Verified signed updates cache (`GET/POST /api/updates/*`).
     pub updater: Mutex<crate::updater::UpdaterState>,
+    /// Last observed SQLite `PRAGMA data_version` on `global_config` (detects external writes from `pokerdesk.dll`).
+    pub last_config_data_version: AtomicI64,
 }
 
 impl AppState {
@@ -565,6 +566,7 @@ impl AppState {
         // Best-effort cleanup of stale temp extraction dirs from prior crashed sessions (>1 hour old).
         crate::importer::cleanup_orphaned_extract_temps();
         let store = GlobalConfigStore::open_or_create(&config_path)?;
+        let initial_config_data_version = store.data_version().unwrap_or(1);
         {
             let mut dirs: Vec<PathBuf> = Vec::new();
             let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
@@ -627,6 +629,7 @@ impl AppState {
             bulochka_account_cache: Mutex::new(None),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),
+            last_config_data_version: AtomicI64::new(initial_config_data_version),
         });
 
         if let Some(ref db_path) = config.initial_db {
@@ -1407,6 +1410,34 @@ impl AppState {
         None
     }
 
+    /// Resolves `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` next to the running binary or workspace root.
+    pub fn resolve_agent_guide_path(&self) -> Option<PathBuf> {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            let mut cur = exe.parent();
+            for _ in 0..5 {
+                if let Some(dir) = cur {
+                    candidates.push(dir.join("docs").join("AGENT-RESEARCH-AND-STATS-GUIDE.md"));
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        candidates.extend([
+            PathBuf::from("docs/AGENT-RESEARCH-AND-STATS-GUIDE.md"),
+            PathBuf::from("../docs/AGENT-RESEARCH-AND-STATS-GUIDE.md"),
+            PathBuf::from("../../docs/AGENT-RESEARCH-AND-STATS-GUIDE.md"),
+        ]);
+        for c in candidates {
+            if c.is_file() {
+                let resolved = c.canonicalize().unwrap_or(c);
+                return Some(strip_windows_unc_prefix(&resolved));
+            }
+        }
+        None
+    }
+
     /// Directory next to `config.sqlite` where embedded script code from portable research presets
     /// is materialized when the original local `.py` path is absent (e.g. on another PC).
     pub fn preset_scripts_dir(&self) -> PathBuf {
@@ -1602,7 +1633,24 @@ impl AppState {
         }
     }
 
+    /// Checks SQLite `PRAGMA data_version` on `global_config` and invalidates popup/stat caches
+    /// immediately whenever an external connection (such as offline `pokerdesk.dll`) commits edits.
+    pub fn sync_external_config_changes(&self) {
+        let ver_opt = self
+            .global_config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.data_version().ok());
+        if let Some(ver) = ver_opt {
+            let prev = self.last_config_data_version.swap(ver, Ordering::AcqRel);
+            if prev != ver {
+                self.invalidate_popup_caches();
+            }
+        }
+    }
+
     pub fn build_registry_with_custom_stats(&self) -> StatRegistry {
+        self.sync_external_config_changes();
         let mut reg = (*self.default_registry).clone();
         if let Ok(cfg) = self.global_config.lock() {
             if let Ok(customs) = cfg.list_custom_stats(None) {
@@ -1727,6 +1775,7 @@ impl AppState {
 
     /// Loads & compiles a popup from shared `GlobalConfigStore` (fast timestamp-only cache hit!).
     pub fn load_cached_popup(&self, popup_id: i64) -> ApiResult<Arc<CachedPopup>> {
+        self.sync_external_config_changes();
         // Fast path: check `updated_at` (8 bytes) before reading & decompressing 12+ MB `layout_json_zst`!
         let updated_at = {
             let cfg = self
@@ -1755,6 +1804,7 @@ impl AppState {
 
     /// Finds the popup owning an H2N3 stat ID when a caller invokes `/api/stats/inspect` without `popup_id`.
     pub fn find_popup_for_stat(&self, raw_stat_id: &str) -> ApiResult<Option<Arc<CachedPopup>>> {
+        self.sync_external_config_changes();
         if !looks_like_h2n_stat_id(raw_stat_id) {
             return Ok(None);
         }
@@ -1781,102 +1831,6 @@ impl AppState {
             }
         }
         Ok(None)
-    }
-}
-
-/// Recursively strips stray NUL (`\0`) bytes from all user-visible strings inside an `ImportedPopup`.
-pub fn sanitize_imported_popup(popup: &mut ImportedPopup) {
-    strip_nul_in_place(&mut popup.id);
-    strip_nul_in_place(&mut popup.name);
-    if let Some(ref mut d) = popup.description {
-        strip_nul_in_place(d);
-    }
-    for sub in popup.sub_popups.values_mut() {
-        strip_nul_in_place(&mut sub.name);
-    }
-    for page in &mut popup.pages {
-        strip_nul_in_place(&mut page.id);
-        strip_nul_in_place(&mut page.title);
-        strip_nul_in_place(&mut page.path);
-        if let Some(ref mut bg) = page.background {
-            strip_nul_in_place(bg);
-        }
-        for cell in &mut page.cells {
-            if let Some(ref mut lbl) = cell.label {
-                strip_nul_in_place(lbl);
-            }
-            if let Some(ref mut s) = cell.style.bg {
-                strip_nul_in_place(s);
-            }
-            if let Some(ref mut s) = cell.style.fg {
-                strip_nul_in_place(s);
-            }
-            if let Some(ref mut s) = cell.style.font_family {
-                strip_nul_in_place(s);
-            }
-            if let Some(ref mut s) = cell.style.border_color {
-                strip_nul_in_place(s);
-            }
-            if let Some(ref mut s) = cell.style.border_sides {
-                strip_nul_in_place(s);
-            }
-            match &mut cell.content {
-                ImportedCellKind::Text { text, .. } => strip_nul_in_place(text),
-                ImportedCellKind::FilterStat { filter_name, .. } => {
-                    if let Some(n) = filter_name {
-                        strip_nul_in_place(n);
-                    }
-                }
-                ImportedCellKind::ExpressionStat {
-                    expression_name,
-                    formula,
-                    ..
-                } => {
-                    if let Some(n) = expression_name {
-                        strip_nul_in_place(n);
-                    }
-                    if let Some(f) = formula {
-                        strip_nul_in_place(f);
-                    }
-                }
-                ImportedCellKind::BoundStat {
-                    stat_key,
-                    display,
-                    display_metric,
-                    ev_street,
-                    ..
-                } => {
-                    strip_nul_in_place(stat_key);
-                    if let Some(d) = display {
-                        strip_nul_in_place(d);
-                    }
-                    if let Some(m) = display_metric {
-                        strip_nul_in_place(m);
-                    }
-                    if let Some(s) = ev_street {
-                        strip_nul_in_place(s);
-                    }
-                }
-                ImportedCellKind::Badge {
-                    name,
-                    text,
-                    image_file_name,
-                    formula,
-                } => {
-                    strip_nul_in_place(name);
-                    if let Some(t) = text {
-                        strip_nul_in_place(t);
-                    }
-                    if let Some(img) = image_file_name {
-                        strip_nul_in_place(img);
-                    }
-                    if let Some(f) = formula {
-                        strip_nul_in_place(f);
-                    }
-                }
-                _ => {}
-            }
-        }
     }
 }
 

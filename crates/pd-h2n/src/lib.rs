@@ -5,6 +5,7 @@
 pub mod compiler;
 pub mod config_importer;
 pub mod crypto;
+pub mod custom_popup;
 pub mod decoder;
 pub mod popupstudio;
 pub mod proto;
@@ -27,6 +28,11 @@ pub use config_importer::{
 pub use crypto::{
     decrypt_h2n_bytes, is_locked_extension, is_valid_protobuf, resolve_h2n_payload, CryptoError,
     DecodedPayload, H2N_AES_IV, H2N_AES_KEY,
+};
+pub use custom_popup::{
+    apply_stat_to_popup, default_metric_for_stat, new_empty_custom_popup,
+    normalize_and_validate_custom_popup, resolve_stat_id_in_registry, sanitize_imported_popup,
+    starter_stat, starter_text, strip_nul, strip_nul_in_place, upsert_stat_cell_on_page,
 };
 pub use decoder::{
     decode_background_template, decode_bet_sizing_config, decode_border_template,

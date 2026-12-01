@@ -5813,4 +5813,179 @@ Board [Ts 7s 2c 4d Jd]
 
         srv_handle.abort();
     }
+
+    #[tokio::test]
+    async fn external_config_sqlite_writes_auto_sync_into_running_server_caches() {
+        let tmp = TempDir::new("ext_cfg_sync");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("sync_test.pddb");
+        let hh_file = tmp.0.join("sample_ps.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+        let create_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(create_db.status, 200);
+
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+
+        // Warm caches (`list_popups`, `list_custom_stats`, `evaluate_popup`, `inspect_stat`)
+        let pop_res = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "new_popup_name": "Sync Target",
+                "new_page_title": "Main",
+                "stat_id": "VPIP"
+            })),
+        )
+        .await;
+        assert_eq!(pop_res.status, 200);
+        let pop_id = pop_res.json()["popup_id"].as_i64().unwrap();
+
+        assert_eq!(http_request(addr, "GET", "/api/popups", None).await.status, 200);
+        assert_eq!(http_request(addr, "GET", "/api/stats/custom", None).await.status, 200);
+        let eval1 = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{pop_id}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+        )
+        .await;
+        assert_eq!(eval1.status, 200);
+
+        // External process (e.g. offline `pokerdesk.dll`) mutates `config.sqlite` directly!
+        {
+            let mut ext_cfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            let spec_json = serde_json::json!({
+                "kind": "plain",
+                "plain": {
+                    "scope": "Flop",
+                    "pot_types": ["Srp"],
+                    "players_mode": "hu",
+                    "line_dsl": "pre:H.r -> pre:O1.c",
+                    "line_anchor": "Suffix",
+                    "action_kinds": ["bet"]
+                }
+            })
+            .to_string();
+            ext_cfg
+                .upsert_custom_stat("EXT_OFFLINE_CBET", "External Offline CBet", "Custom", &spec_json)
+                .unwrap();
+
+            let mut reg = pd_stats::default_registry();
+            pd_stats::compile_custom_stats_two_pass(&mut reg, &[("EXT_OFFLINE_CBET", &spec_json)]);
+
+            let rec = ext_cfg.get_popup(pop_id).unwrap().unwrap();
+            let mut pop: pd_h2n::ImportedPopup = serde_json::from_str(&rec.layout_json).unwrap();
+            pd_h2n::apply_stat_to_popup(
+                &mut pop,
+                false,
+                None,
+                Some("Main"),
+                "EXT_OFFLINE_CBET",
+                "External CBet",
+                None,
+                &reg,
+            )
+            .unwrap();
+            let new_layout = serde_json::to_string(&pop).unwrap();
+            ext_cfg
+                .update_popup_by_id(pop_id, &pop.name, &rec.source, &new_layout, &rec.theme_json)
+                .unwrap();
+
+            let mut pop2 = pd_h2n::new_empty_custom_popup("Offline Created Popup");
+            pd_h2n::apply_stat_to_popup(
+                &mut pop2,
+                true,
+                None,
+                Some("Page 1"),
+                "EXT_OFFLINE_CBET",
+                "External CBet",
+                None,
+                &reg,
+            )
+            .unwrap();
+            ext_cfg
+                .create_popup("Offline Created Popup", "custom", &serde_json::to_string(&pop2).unwrap(), "{}")
+                .unwrap();
+        }
+
+        // Running server immediately sees external edits with ZERO restart:
+        let custom_list = http_request(addr, "GET", "/api/stats/custom", None).await;
+        assert_eq!(custom_list.status, 200);
+        assert!(
+            custom_list.json()["stats"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["stat_id"] == "EXT_OFFLINE_CBET"),
+            "external custom stat must appear immediately via GET /api/stats/custom"
+        );
+
+        let popups_list = http_request(addr, "GET", "/api/popups", None).await;
+        assert_eq!(popups_list.status, 200);
+        assert!(
+            popups_list.json()["popups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "Offline Created Popup"),
+            "external popup must appear immediately via GET /api/popups"
+        );
+
+        let eval2 = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{pop_id}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+        )
+        .await;
+        assert_eq!(eval2.status, 200);
+        let cells2 = eval2.json()["cells"].as_object().unwrap().clone();
+        assert!(
+            cells2
+                .values()
+                .any(|c| c["stat_id"] == "EXT_OFFLINE_CBET" && c["no_data"] == false),
+            "warmed popup_eval_cache must invalidate on external SQLite write: {cells2:?}"
+        );
+
+        let insp = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "EXT_OFFLINE_CBET",
+                "subject": { "kind": "all" },
+                "hand_set": "action"
+            })),
+        )
+        .await;
+        assert_eq!(insp.status, 200);
+        assert!(insp.json()["stat"]["opps"].as_u64().unwrap() > 0);
+
+        srv_handle.abort();
+    }
 }

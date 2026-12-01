@@ -308,6 +308,15 @@ impl GlobalConfigStore {
         Ok(mode)
     }
 
+    /// Returns SQLite's per-connection change counter (`PRAGMA data_version`), which advances
+    /// whenever another process or connection (e.g. offline `pokerdesk.dll`) commits to `config.sqlite`.
+    pub fn data_version(&self) -> Result<i64> {
+        let ver: i64 = self
+            .conn
+            .query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+        Ok(ver)
+    }
+
     pub fn disk_bytes(&self) -> u64 {
         let mut total = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
         let wal = PathBuf::from(format!("{}-wal", self.path.display()));
@@ -1118,4 +1127,38 @@ fn map_alias_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AliasRecord> {
         members_json: r.get(2)?,
         created_at: r.get(3)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_version_advances_on_external_connection_commit() {
+        let dir = std::env::temp_dir().join(format!("pd_cfg_dv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+
+        let store_a = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+        let v0 = store_a.data_version().unwrap();
+        assert_eq!(store_a.data_version().unwrap(), v0);
+
+        // External connection (simulates offline `pokerdesk.dll` write)
+        let mut store_b = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+        store_b
+            .upsert_custom_stat(
+                "EXT_TEST",
+                "External Test",
+                "Custom",
+                r#"{"kind":"plain","plain":{"scope":"Flop"}}"#,
+            )
+            .unwrap();
+
+        let v1 = store_a.data_version().unwrap();
+        assert_ne!(v1, v0, "PRAGMA data_version must advance after external commit");
+        assert!(store_a.get_custom_stat("EXT_TEST").unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

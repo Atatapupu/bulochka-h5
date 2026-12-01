@@ -302,7 +302,7 @@ try {
         $longName = if ($rawName.Contains("|")) { $rawName.Split("|", 2)[1] } else { $rawName }
         $fileNames += $longName
     }
-    foreach ($req in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "index.html", "pokerdesk.py", "__init__.py")) {
+    foreach ($req in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "index.html", "pokerdesk.py", "__init__.py", "AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
         if ($fileNames -notcontains $req) {
             throw "Required file '$req' missing from MSI File table"
         }
@@ -364,7 +364,7 @@ if ($installedRelated.Count -gt 0) {
         throw "MSI admin extract verification failed: Hand2Note 5.exe missing under $qaDir"
     }
     $extractedRoot = $extractedExe.DirectoryName
-    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py")) {
+    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py", "docs\AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
         $fp = Join-Path $extractedRoot $rel
         if (-not (Test-Path $fp)) {
             throw "MSI admin extract verification failed: missing $fp"
@@ -384,7 +384,7 @@ if ($installedRelated.Count -gt 0) {
     Write-Host "MSI_INSTALL_EXIT=$($pInst.ExitCode)"
     if ($pInst.ExitCode -ne 0) { throw "msiexec install failed ($($pInst.ExitCode)); see $qaInstallLog" }
 
-    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py")) {
+    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py", "docs\AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
         $fp = Join-Path $qaDir $rel
         if (-not (Test-Path $fp)) {
             throw "MSI install verification failed: missing $fp"

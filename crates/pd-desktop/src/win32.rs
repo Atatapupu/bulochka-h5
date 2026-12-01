@@ -39,18 +39,15 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, SetForegroundWindow, SetTimer,
-        ShowWindow, MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY,
-        WM_SIZE, WM_TIMER,
+        IsWindowVisible, KillTimer, MessageBoxW, SetForegroundWindow, SetTimer, ShowWindow,
+        MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_ENTERSIZEMOVE,
+        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SIZE, WM_TIMER,
     };
 
     const RESTART_NO_CRASH: u32 = 1;
     const RESTART_NO_HANG: u32 = 2;
     const RESTART_NO_REBOOT: u32 = 8;
-    const WM_CLOSE: u32 = 0x0010;
     const WM_QUERYENDSESSION: u32 = 0x0011;
-    const WM_ENDSESSION: u32 = 0x0016;
     const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
 
     static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
@@ -244,14 +241,9 @@ mod imp {
             }
             WM_QUERYENDSESSION if (lparam as u32 & ENDSESSION_CLOSEAPP) != 0 => {
                 // Tell Windows Restart Manager it is safe to shut down for MSI in-use upgrades.
+                // Do NOT intercept WM_ENDSESSION here: `tao`'s thread_msg_target already invokes
+                // `loop_destroyed()` -> `Event::LoopDestroyed` and exits cleanly without re-entrancy.
                 return 1;
-            }
-            WM_ENDSESSION if wparam != 0 && (lparam as u32 & ENDSESSION_CLOSEAPP) != 0 => {
-                // Trigger clean WindowEvent::CloseRequested shutdown so SQLite WAL flushes & mutex releases.
-                unsafe {
-                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                }
-                return 0;
             }
             WM_NCDESTROY => {
                 if state.timer_active {

@@ -464,6 +464,7 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
     let mut act_preds: Vec<Pred> = Vec::new();
     if !spec.action_kinds.is_empty() {
         let mut mask = ActionMask(0);
+        let mut include_allin = false;
         for ak in &spec.action_kinds {
             let m = match ak.trim().to_ascii_lowercase().as_str() {
                 "fold" | "f" => ActionMask::FOLD,
@@ -473,8 +474,8 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
                 "raise" | "r" => ActionMask::RAISE,
                 "bet_or_raise" | "aggr" => ActionMask::BET_OR_RAISE,
                 "allin" | "all_in" => {
-                    act_preds.push(Pred::IsModeAllIn);
-                    ActionMask::ANY
+                    include_allin = true;
+                    ActionMask(0)
                 }
                 other => {
                     return Err(StatsError::ParseError(format!(
@@ -484,8 +485,12 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
             };
             mask = mask.union(m);
         }
-        if mask.0 != 0 {
+        if mask.0 != 0 && include_allin {
+            act_preds.push(Pred::Or(vec![Pred::ActionIs(mask), Pred::IsModeAllIn]));
+        } else if mask.0 != 0 {
             act_preds.push(Pred::ActionIs(mask));
+        } else if include_allin {
+            act_preds.push(Pred::IsModeAllIn);
         }
     }
     if spec.only_allin {

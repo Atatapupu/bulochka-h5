@@ -29,6 +29,7 @@ use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -474,7 +475,7 @@ fn run() -> Result<()> {
     {
         event_loop_builder.with_theme(Some(Theme::Dark));
     }
-    let event_loop = event_loop_builder.build();
+    let mut event_loop = event_loop_builder.build();
 
     let proxy = event_loop.create_proxy();
     server.state.set_window_host(Arc::new(TaoWindowHost {
@@ -573,7 +574,7 @@ fn run() -> Result<()> {
     let mut server_slot = Some(server);
     let mut single_guard_slot = _single_guard;
 
-    event_loop.run(move |event, target, control_flow| {
+    let exit_code = event_loop.run_return(|event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -820,15 +821,12 @@ fn run() -> Result<()> {
                     popout_sizes_dirty = false;
                 }
                 window.set_visible(false);
-                // Tear down all detached floating windows first, then main WebView2 & local server
-                app_id_to_wid.clear();
-                detached_windows.clear();
-                let _ = webview_slot.take();
-                let _ = context_slot.take();
-                if let Some(srv) = server_slot.take() {
-                    srv.shutdown();
+                for entry in detached_windows.values() {
+                    entry.window.set_visible(false);
                 }
-                let _ = single_guard_slot.take();
+                // Do NOT drop WebView2 controllers inside `CloseRequested` (COM `Close()` pumps Win32
+                // messages and would re-enter `tao` if `WM_ENDSESSION` arrives mid-teardown).
+                // Full WebView2 teardown runs cleanly after `run_return` returns.
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
@@ -836,10 +834,12 @@ fn run() -> Result<()> {
                     save_popout_sizes(&settings_path, &saved_popout_sizes);
                     popout_sizes_dirty = false;
                 }
-                app_id_to_wid.clear();
-                detached_windows.clear();
-                let _ = webview_slot.take();
-                let _ = context_slot.take();
+                window.set_visible(false);
+                for entry in detached_windows.values() {
+                    entry.window.set_visible(false);
+                }
+                // Pure-Rust server shutdown (flushes SQLite WAL, persists `last_db_path`, removes
+                // `runtime.json`) and mutex release with ZERO Win32 COM message pumping.
                 if let Some(srv) = server_slot.take() {
                     srv.shutdown();
                 }
@@ -848,6 +848,23 @@ fn run() -> Result<()> {
             _ => {}
         }
     });
+
+    // Clean WebView2 teardown strictly outside `tao`'s event handler (on Restart Manager
+    // `WM_ENDSESSION`, `tao` calls `std::process::exit(0)` right after `Event::LoopDestroyed`).
+    app_id_to_wid.clear();
+    detached_windows.clear();
+    let _ = webview_slot.take();
+    let _ = context_slot.take();
+    if let Some(srv) = server_slot.take() {
+        srv.shutdown();
+    }
+    let _ = single_guard_slot.take();
+    drop(window);
+
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
+    Ok(())
 }
 
 fn install_crash_diagnostics(crash_log_path: PathBuf) {

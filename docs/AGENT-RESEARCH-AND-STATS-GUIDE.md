@@ -1,0 +1,578 @@
+# Hand2Note 5 — Инструкция для AI-агентов и аналитиков: статы, ресерчи и антифрод
+
+Это рабочее руководство для создания **новых статов**, **пользовательских Python-ресерчей** и **JSON-профилей антифрода** в Hand2Note 5 (`poker-desk`).
+
+---
+
+## 1. Где лежат файлы и движок
+
+| Компонент | Путь | Назначение |
+|---|---|---|
+| Настольное приложение | `Hand2Note 5.exe` (и `dist/Hand2Note 5.exe`) | Нативное окно Windows (WebView2 + локальный HTTP-сервер) |
+| CLI-движок | `target/release/pokerdesk.exe` | Импорт, статы, раздачи, H2N3-конвертер, антифрод, запуск скриптов |
+| Нативная библиотека (FFI) | `dist/pokerdesk.dll` (или `target/release/pokerdesk.dll`, либо рядом с `Hand2Note 5.exe`) | Zero-copy доступ к `.pddb` и прямой оффлайн-доступ к `config.sqlite` из Python |
+| Python SDK | `bindings/python/pokerdesk.py` | Тонкая обёртка `ctypes` над `pokerdesk.dll` (работает даже без `127.0.0.1`) |
+| Инструкция для AI-агентов | `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` | Лежит рядом с `Hand2Note 5.exe` (путь отдаёт `GET /api/health` -> `agent_guide_path`) |
+| Общие конфиги (попапы и кастомные статы) | `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` | Живёт независимо от баз `.pddb` (можно переопределить через `HAND2NOTE5_CONFIG_DIR` / `POKERDESK_CONFIG_DIR`) |
+| Текущий порт запущенного UI | `%LOCALAPPDATA%\Hand2Note 5\runtime.json` | Содержит `port`, `pid`, `version` — агент может автоматически подключиться к открытому окну H2N5 |
+| База рук | `D:\Hand2Note5\my_base.pddb\` | Сегментное `mmap`-хранилище v2 + `meta.sqlite` (алиасы, когорты, `research_runs`, карантин) |
+
+**Важно:** сырые папки с руками (`C:\Poker\HandHistory`) и конфиги Hand2Note 3 (`C:\Program Files\Hand2Note\Config`) всегда открываются **строго read-only**.
+
+---
+
+## 2. Неприкосновенные покерные и математические правила
+
+Каждый стат, скрипт и отчёт обязан соблюдать 5 правил:
+
+1. **Никогда не смешивать дисциплины.** Всегда фильтруй `hand.game_type` (`0 = NLH`, `1 = PLO4`, `2 = PLO5`, `3 = PLO6`, `4 = Short Deck`). По умолчанию для Холдем-ресерчей ставь `game_type == 0`.
+2. **Никаких медиан.** В таблицах, сводках и скрининге используй только `n`, `sum`, среднее арифметическое (`mean`), `min..max` и `std_dev` (`σ`). В SDK для этого есть `honest_summary(values)`.
+3. **Взвешенные итоги вместо среднего по строкам.** Общий EV по бакетам — это `sum(ev_sum) / sum(n)`, а не среднее арифметическое шести средних.
+4. **Нет выборки → `None` / `--`.** Никогда не подставляй `0` при `n == 0`.
+5. **EV от точки решения (`ev_from_node`).** Формула:
+   ```python
+   ev_node_bb = (player.ev_net_units + ev.actor_invested_before) / float(hand.bb_units)
+   ```
+   Фолд в точке решения даёт ровно `0.00 bb`, а не потерю уже вложенных ранее фишек.
+
+---
+
+## 3. Как создавать новые статы
+
+Есть три равноценных пути: **визуальный конструктор в UI**, **полностью оффлайн Python SDK (`pokerdesk.dll`)** и **локальный HTTP API**.
+
+### 3.1 Через интерфейс
+`Попапы` → кнопка **`+ Стат`** на панели (или `⋯` → **`Новый стат`**) → конструктор с живым предпросмотром `Action / Miss`, сохранением в каталог и кнопкой **«Добавить в попап»**.
+
+### 3.2 Полностью оффлайн через Python SDK (`pokerdesk.dll`) — работает в Codex Work Mode и песочницах без `127.0.0.1`
+
+Если песочница или Codex Work Mode блокирует локальный HTTP (`127.0.0.1`), агент работает **полностью оффлайн** напрямую через `bindings/python/pokerdesk.py` (`pokerdesk.dll`). Все изменения пишутся в `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (или в переданный `config_path`). Запущенный `Hand2Note 5.exe` автоматически отслеживает внешние записи в `config.sqlite` через SQLite `PRAGMA data_version` и сам сбрасывает кеши без перезапуска окна.
+
+- **Методы `PokerDesk` (с открытой базой `.pddb`):**
+  - `db.preview_stat(mode="plain"|"expression", plain=..., expression=..., player_id=..., query=..., sample_limit=10)` — компилирует черновик стата, считает по `.pddb` и возвращает `stat`, `action_hands`, `miss_hands`, `eval_ms`.
+  - `db.stats_catalog(config_path=..., popup_id=...)`, `db.eval_stats(stat_ids, ..., config_path=..., popup_id=...)`, `db.inspect_cell(stat_id, ..., config_path=..., popup_id=...)` — учитывают кастомные статы и статы H2N3-попапов (`h2n_f_*` / `h2n_e_*` / `h2n:123`).
+- **Standalone-функции (работают даже БЕЗ открытой базы `.pddb`, есть и как методы `db.*`):**
+  - `stats_catalog(config_path=...)` — полный каталог встроенных и кастомных статов + `numeric_fields`.
+  - `list_custom_stats(category=..., config_path=...)`, `save_custom_stat(stat_id, name=..., kind=..., group=..., plain=..., expression=..., config_path=...)`, `delete_custom_stat(stat_id, config_path=...)`.
+  - `list_popups(config_path=...)`, `get_popup(popup_id=..., name=..., config_path=...)`, `save_popup(popup, popup_id=..., overwrite=..., config_path=...)`, `add_stat_to_popup(stat_id, popup_id=..., new_popup_name=..., page_id=..., new_page_title=..., label=..., metric=..., config_path=...)`, `delete_popup(popup_id=..., name=..., config_path=...)`.
+
+> **Важно про `action_kinds`:** список `["raise", "allin"]` работает как объединение (`OR`) — попадает и рейз, и олл-ин; для фильтра «только олл-ин рейз» используйте `"action_kinds": ["raise"]` + `"only_allin": true`.
+
+```python
+from bindings.python import PokerDesk, save_custom_stat, add_stat_to_popup
+
+with PokerDesk(r"D:\Hand2Note5\my_base.pddb", read_only=True) as db:
+    prev = db.preview_stat(
+        mode="plain",
+        plain={"scope": "Flop", "is_pfa": True, "action_kinds": ["bet", "allin"]},
+    )
+    print("Preview:", prev["stat"]["actions"], "/", prev["stat"]["opps"])
+
+save_custom_stat(
+    "OFFLINE_CBET_F",
+    name="Offline Flop CBet",
+    kind="plain",
+    plain={"scope": "Flop", "is_pfa": True, "action_kinds": ["bet", "allin"]},
+)
+add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page_title="Flop")
+```
+
+### 3.3 Через локальный HTTP API
+
+Пока запущен `Hand2Note 5.exe` (порт берётся из `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
+
+- `GET /api/stats/catalog` — список всех встроенных и кастомных статов + список числовых полей `numeric_fields`.
+- `GET /api/stats/custom` — список сохранённых кастомных статов из `config.sqlite`.
+- `GET /api/popups` и `GET /api/popups/{id}/stats?q=&page_id=&limit=200` — поиск любых статов и формул внутри импортированных H2N3-попапов (`MyPopup` и др., 7k–100k+ статов).
+- `POST /api/stats/by-player` — **массовый расчёт любых статов/формул из каталога или H2N3-попапа по ВСЕМ игрокам базы за один проход** (`{ "popup_id": 1, "stat_ids": ["h2n_e_360860919"], "min_hands": 500 }`, ~3–5 с на 10 млн рук, плоские ~50 МБ RAM!). Идеально для сегментации игроков по кластерам (`CL_6max` и т.п.) и последующего создания когорт через `POST /api/cohorts`.
+- `POST /api/research/compare` — расчёт и сохранение матрицы сравнения когорт/игроков с поддержкой `popup_id` для статов из H2N3-попапов (`save: true`).
+- `POST /api/stats/preview` — **проверка стата на живой базе** без сохранения (возвращает значение, `actions / opportunities`, `ev_from_node` и реальные примеры `action_hands` и `miss_hands`).
+- `POST /api/stats/custom` — валидация и сохранение стата в общий `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (сразу становится доступен во всех базах, попапах и в `pokerdesk.dll`).
+- `POST /api/popups/add-stat` — вставка сохранённого стата в новый попап (`new_popup_name`, по умолчанию `«Мои статы»`) или на выбранную/новую вкладку существующего попапа (`popup_id`, `page_id` / `new_page_title`, `stat_id`, `label`, `metric`).
+- `DELETE /api/stats/custom/{stat_id}` — удаление кастомного стата.
+
+> **Совместимость с `pokerdesk.dll` (Python FFI):** функции `pd_eval_stats_json` и `pd_inspect_cell_json` автоматически подхватывают кастомные статы из `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (строго read-only). Для нестандартного расположения конфига можно передать `"config_path": "<path/to/config.sqlite>"` прямо в JSON-запросе.
+
+#### Пример A: обычный стат (`kind: "plain"`) — Флоп CBet в 3BP IP сайзингом 25–40%
+```json
+POST /api/stats/custom
+{
+  "stat_id": "CUSTOM_CBET_F_3BP_IP_SMALL",
+  "name": "CBet Flop 3BP IP (25-40%)",
+  "kind": "plain",
+  "group": "Custom",
+  "plain": {
+    "description": "CBet Flop 3BP IP (25-40%)",
+    "scope": "Flop",
+    "pot_types": ["3bp"],
+    "ip_mode": "ip",
+    "players_mode": "hu",
+    "is_pfa": true,
+    "line_dsl": "O1.x",
+    "line_anchor": "Suffix",
+    "cross_street": false,
+    "field_comparisons": ["eff_stack >= 40"],
+    "action_kinds": ["bet"],
+    "sizing_basis": "amount_to_pot",
+    "min_size_bp": 2500,
+    "max_size_bp": 4000,
+    "only_allin": false,
+    "exclude_allin": false
+  }
+}
+```
+
+**Допустимые поля `plain`:**
+- `scope`: `"Hand"`, `"Preflop"`, `"Flop"`, `"Turn"`, `"River"`, `"Postflop"`, `"AnyStreet"` (или `"AnyDecision"`).
+- `positions` / `villain_positions` / `opener_positions` / `aggressor_positions`: массивы позиций (`"UTG"`, `"UTG+1"`, `"UTG+2"`, `"LJ"`, `"HJ"`, `"CO"`, `"BTN"`, `"SB"`, `"BB"`).
+- `pot_types`: `"Limp"`, `"Srp"`, `"Iso"`, `"3bp"`, `"4bp"`.
+- `ip_mode`: `"any"`, `"ip"`, `"oop"`, `"mid"`.
+- `players_mode`: `"any"`, `"hu"`, `"multiway"`.
+- `is_pfa` / `facing_allin` / `raise_available`: `true` / `false` / `null`.
+- `game_format`: `"any"`, `"cash"`, `"mtt"`, `"pko"`.
+- `line_dsl`: последовательность шагов до решения, разделённых пробелом (допустимо `->`). Актёры: `H` (Hero), `O1`, `O2`, `O` (любой оппонент), `*`/`ANY` (любой), `PFA`. Действия: `x` (чек), `b` (бет), `c` (колл), `r` (рейз), `a` (ставка или рейз), `a[!]`/`allin` (олл-ин), `f` (фолд). Например: `"O1.x"`, `"O1.r H.c"`, или сквозная линия по нескольким улицам `"pre:O1.r pre:H.c flop:H.x flop:O1.b"` при `cross_street: true`.
+- `line_street`: `"pre"`, `"flop"`, `"turn"`, `"river"` — если вся линия целиком относится к одной предыдущей улице (например, `"line_street": "pre"` с `line_dsl: "H.r O1.c"` для стата на флопе).
+- `line_anchor`: `"Suffix"` (по умолчанию — прямо перед решением), `"Contains"` (подряд в линии), `"Prefix"` (начало улицы), `"Exact"` (вся линия), `"Subsequence"` (с пропусками), `"ExactThenOppCalls"`.
+- `board_textures`: текстуры доски (например `"monotone"`, `"two_tone"`, `"rainbow"`, `"paired"`, `"trips"`, `"ace_high"`, `"king_high"`, `"queen_high"`, `"jt_high"`, `"low"`, `"broadway_2plus"`, `"connected"`, `"scattered"`, `"turn_overcard"`, `"turn_flush_complete"`, `"river_flush_complete"`).
+- `hand_classes`: классы рук и дро на постфлопе (`"air"`, `"weak_pair"`, `"top_pair"`, `"overpair"`, `"two_pair"`, `"set"`, `"straight"`, `"flush"`, `"full_house"`, `"flush_draw"`, `"oesd"`, `"gutshot"`).
+- `field_comparisons`: массив условий вида `"<field> <op> <value>"` с операторами `>=`, `<=`, `>`, `<`, `==`, `!=`. Доступные поля:
+  `eff_stack`, `own_stack`, `eff_stack_vpiped`, `pairwise_stack`, `starting_stack`, `pot_before_bb`, `street_initial_pot_bb`, `spr`, `to_call_bb`, `amount_bb`, `effective_amount_bb`, `open_to_bb`, `size_to_pot_pct`, `size_to_pot_bp`, `raise_x`, `facing_bet_bb`, `n_bets`, `n_callers`, `n_players`, `n_flop`, `n_active`, `time_ms`, `net_bb`, `ev_net_bb`, `ev_from_node_bb`.
+- `action_kinds`: `"fold"`, `"check"`, `"call"`, `"bet"`, `"raise"`, `"bet_or_raise"`, `"allin"`.
+- `sizing_basis`: `"amount_to_pot"` (10 000 bp = 100% пота), `"amount_to_initial_pot"`, `"amount_to_prev_action"`, `"pl_pot_pct"`, `"in_bb"`.
+- `min_size_bp` / `max_size_bp`: полуоткрытый интервал `[min, max)` в базисных пунктах (без float-ошибок на границах).
+
+#### Пример B: формульный стат (`kind: "expression"`)
+```json
+POST /api/stats/custom
+{
+  "stat_id": "CUSTOM_AGGR_RATIO",
+  "name": "PFR / VPIP Ratio",
+  "kind": "expression",
+  "group": "Custom",
+  "expression": {
+    "formula": "100 * value(PFR) / value(VPIP)"
+  }
+}
+```
+
+#### Обязательная верификация нового стата перед сдачей
+1. Вызови `POST /api/stats/preview` на реальной базе.
+2. Проверь 5–10 рук из `action_hands` и 5–10 рук из `miss_hands` (нет ли ложных срабатываний на олл-инах, сайдпотах или чужой игре).
+3. Только после проверки сохраняй через `POST /api/stats/custom`.
+
+---
+
+## 4. Как писать и сохранять Python-ресерчи
+
+Любой Python-скрипт читает `.pddb` напрямую через `pokerdesk.dll` (zero-copy `mmap`, десятки–сотни тысяч рук/с) и сохраняет отчёт через `db.save_research_run(...)` прямо в `meta.sqlite::research_runs`. Сохранённый отчёт **мгновенно появляется во вкладке `Ресерчи → Скрипты и отчёты`** с графиками и 1-кликом до списка раздач в реплеере.
+
+### 4.1 Минимальный шаблон скрипта
+
+```python
+#!/usr/bin/env python3
+import argparse, os, sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # путь к bindings/python
+from pokerdesk import ACTION_BET, STREET_FLOP, PokerDesk, honest_summary
+
+GAME_NLH = 0  # 0=NLH, 1=PLO4, 2=PLO5, 3=PLO6, 4=ShortDeck
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db", default=os.environ.get("POKERDESK_DB", ""))
+    ap.add_argument("--dll", default=os.environ.get("POKERDESK_DLL"))
+    args = ap.parse_args()
+
+    with PokerDesk(args.db, read_only=False, dll_path=args.dll) as db:
+        # 1A) Быстрый bounded-RAM проход по ЦЕЛЫМ раздачам (hand + ВСЕ игроки за столом + events)
+        #     Идеален для ресерчей «кластер SB vs кластер BB», 3BP по текстурам, мультивей-спотов!
+        def on_hands(items_ptr, count):
+            for i in range(count):
+                it = items_ptr[i]
+                hand = it.hand.contents
+                # it.players[0..it.player_count] (отсортированы по seat_idx), it.events[0..it.event_count]
+            return False  # True = досрочная остановка
+
+        db.scan_hands_raw(on_hands, game_type=GAME_NLH, min_players=3, batch_size=256)
+
+        # 1B) Либо по записям «игрок-рука» (player_id=0 — все игроки, либо конкретный player_id):
+        # db.scan_player_hands_raw(0, on_batch, batch_size=1024)
+
+        # 2) Также доступны встроенные вызовы без ручного скана:
+        # stats = db.eval_stats(["VPIP", "PFR", "RFI"], player_name="Hero")
+        # portrait = db.player_portrait(player_id)
+        # sim = db.compare_players(pid_a, pid_b)
+        # cohort = db.eval_dynamic_cohort("Regs", rule_expr="hands >= 500 AND VPIP >= 20 AND VPIP <= 30", save=True)
+
+        # 3) Собрать payload (см. схемы в разделе 4.3) и сохранить результат в UI Hand2Note 5
+        payload = {
+            "rows": [
+                {"name": "Пример спота", "count": 100, "ev_from_node_bb_mean": 1.25, "sample_hand_uids": []}
+            ]
+        }
+        db.save_research_run(
+            title="Мой ресерч · NLH",
+            kind="table",  # "distribution" | "spot_map" | "subjects_compare" | "table"
+            payload=payload,
+            params={"game": "nlh"},
+            script_path=__file__,
+        )
+```
+
+### 4.2 Как запускать скрипт
+
+- **Из терминала (CLI):**
+  ```powershell
+  .\target\release\pokerdesk.exe script-run D:\Hand2Note5\my_base.pddb my_research.py -- --game nlh
+  ```
+  (`pokerdesk.exe` сам передаёт `POKERDESK_DB` и `POKERDESK_DLL` в окружение скрипта.)
+- **Напрямую Python:**
+  ```powershell
+  python my_research.py --db D:\Hand2Note5\my_base.pddb --dll dist/pokerdesk.dll --game nlh
+  ```
+- **Из интерфейса:** `Ресерчи` → `Скрипты и отчёты` → кнопка **`Скрипт`** → **`Выбрать .py…`** → **`Запустить`**.
+
+### 4.3 Контракты `payload` для всех 5 визуализаторов UI
+
+#### 0) `kind="dashboard"` — Свободная модульная 12-колоночная сетка (РЕКОМЕНДУЕТСЯ ДЛЯ ВСЕХ СЛОЖНЫХ РЕСЕРЧЕЙ!)
+
+Позволяет класть в один отчёт **сколько угодно отдельных блоков рядом друг с другом** в 12-колоночной сетке (`span: 3..12` — например, таблицу `4×5` с `span: 5` рядом с матрицей `6×9` с `span: 7`, или `6+6`, или `4+4+4`, или `12`), опционально разбивать отчёт на внутренние вкладки `tabs`, и у каждого блока есть 1-клик разворот на всю ширину.
+
+**7 доступных типов блоков (`block.type`):**
+- `kpi` — полоса KPI-карточек (`items: [{ label, value, sub, tone, segments?, sample_hand_uids? }]`).
+- `matrix` (или `spot_map`) — компактная покерная таблица/матрица с группами колонок `col_groups`, выделенной базовой строкой `baseline_row_id` (`kind: "baseline"`), вынесенным столбцом `n` на строках, умной подсветкой (`heat: "delta" | "ev" | "rate" | "fold" | "call" | "raise" | "check" | "allin" | "none"`), и 1-кликом в раздачи.
+- `stacked_bars` — 100% покерные стековые полосы (`RFI / Limp / Fold` или `Fold / Call / Raise`), где **каждый цветной сегмент кликабелен в свои раздачи**.
+- `bars` — горизонтальные сравнительные бары с пунктирной линией эталона `baseline_value`.
+- `distribution` — dual-metric график (`Доля выборки` + `EV от нуля`).
+- `callout` — блок выводов и методологии (`tone: "gold" | "info" | "warn"`, `items: [{ label, text, tone? }]`).
+- `range_13x13` — встроенная матрица карманных рук `13×13`.
+
+**Тона (`tone` — строго из единой палитры Hand2Note 5):** `"gold"`, `"good"`, `"bad"`, `"info"`, `"warn"`, `"fold"`, `"check"`, `"call"`, `"raise"`, `"allin"`, `"neutral"`.
+
+```json
+{
+  "subtitle": "Короткий срез: дисциплина, выборка и фильтры",
+  "meta_tags": ["NLH 3-max+", "n = 27 917", "Ветки 100%"],
+  "blocks": [
+    {
+      "id": "kpi", "type": "kpi", "span": 12,
+      "items": [
+        {
+          "label": "База (F / C / R)", "value": "45.5 / 42.4 / 12.1%", "tone": "gold",
+          "segments": [
+            { "label": "Fold", "pct": 45.5, "tone": "fold" },
+            { "label": "Call", "pct": 42.4, "tone": "call" },
+            { "label": "Raise", "pct": 12.1, "tone": "raise" }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "tbl_left", "type": "matrix", "title": "Блок 4×5 слева", "span": 5, "compact": true,
+      "row_header": "Срез", "baseline_row_id": "total",
+      "rows": [{ "id": "total", "label": "ВСЕГО", "n": 1000, "kind": "baseline" }],
+      "cols": [
+        { "id": "fold", "label": "Fold %", "format": "pct", "heat": "delta", "heat_invert": true },
+        { "id": "ev", "label": "EV Call", "format": "ev", "heat": "ev", "group_start": true }
+      ],
+      "cells": {
+        "total::fold": { "actions": 455, "opps": 1000, "value": 45.5, "display": "45.5%", "sample_hand_uids": [101] },
+        "total::ev": { "actions": 424, "opps": 424, "value": 11.87, "display": "+11.87 bb", "sample_hand_uids": [101] }
+      }
+    },
+    {
+      "id": "tbl_right", "type": "matrix", "title": "Блок 6×9 рядом справа", "span": 7, "compact": true,
+      "col_groups": [
+        { "label": "Группа A", "span": 3, "tone": "raise" },
+        { "label": "Группа B", "span": 2, "tone": "good" }
+      ],
+      "rows": [], "cols": [], "cells": {}
+    }
+  ]
+}
+```
+> Совет: используйте схему `kind="dashboard"` с `span: 3..12` и `sample_hand_uids` (до 30–50 `hand_uid` на ячейку) — в UI каждая строка и сегмент открывают список раздач в 1 клик.
+
+#### 1) `kind="distribution"` (KPI + горизонтальный график Доля / EV от нуля + компактная таблица)
+```json
+{
+  "game_type": "nlh",
+  "game_label": "NLH",
+  "hands_scanned": 40218,
+  "total_flop_bets": 1364,
+  "summary": {
+    "total_events": 1364,
+    "hands_scanned": 40218,
+    "game_label": "NLH",
+    "weighted_ev_from_node_bb": 4.56,
+    "ev_from_node_bb_sum": 6220.4,
+    "weighted_mean_size_pct": 54.2,
+    "best_bucket_label": "60–90%",
+    "best_bucket_ev_bb": 6.42,
+    "best_bucket_n": 245
+  },
+  "buckets": [
+    {
+      "label": "25–40%",
+      "count": 480,
+      "share_pct": 35.2,
+      "share_display": "35.2%",
+      "mean_size_pct": 32.8,
+      "ev_from_node_bb_mean": 3.85,
+      "ev_from_node_bb_sum": 1848.0,
+      "ev_from_node_bb_min": -100.0,
+      "ev_from_node_bb_max": 120.5,
+      "ev_from_node_bb_sigma": 14.2,
+      "net_bb_mean": 1.12,
+      "net_bb_sum": 537.6,
+      "sample_hand_uids": [101, 205, 318]
+    }
+  ]
+}
+```
+> Привязка `sample_hand_uids` (до 30–50 реальных `hand_uid`) делает каждую строку графика и таблицы кликабельной прямо в просмотрщик раздач со списком рук.
+
+#### 2) `kind="spot_map"` (матрица Спот × Метрика с итогами по строкам и столбцам)
+```json
+{
+  "rows": [{ "id": "btn_vs_bb", "label": "BTN vs BB" }],
+  "cols": [{ "id": "cbet_f", "label": "CBet F" }],
+  "cells": {
+    "btn_vs_bb::cbet_f": {
+      "stat_id": "CBET_F",
+      "actions": 120,
+      "opps": 180,
+      "value": 66.7,
+      "display": "66.7",
+      "ev_from_node_bb_mean": 3.4,
+      "sample_hand_uids": [101, 205]
+    }
+  },
+  "row_summaries": { "btn_vs_bb": { "n": 1, "mean": 66.7, "std_dev": 0.0 } },
+  "col_summaries": { "cbet_f": { "n": 1, "mean": 66.7, "min": 66.7, "max": 66.7, "std_dev": 0.0 } }
+}
+```
+
+#### 3) `kind="subjects_compare"` (сравнение игроков / когорт / алиасов против эталона)
+```json
+{
+  "reference_subject_id": "pool",
+  "subjects": [["pool", "Пул NLH"], ["regs", "Реги VPIP 20–30"]],
+  "rows": [
+    {
+      "stat_id": "CBET_F_IP",
+      "label": "CBet Flop IP",
+      "by_subject": {
+        "pool": { "actions": 500, "opps": 800, "value": 62.5, "display": "62.5", "sample_hand_uids": [101] },
+        "regs": { "actions": 210, "opps": 300, "value": 70.0, "display": "70.0", "sample_hand_uids": [205] }
+      },
+      "deltas_vs_reference": { "regs": 7.5 },
+      "summary": { "n": 2, "mean": 66.25, "min": 62.5, "max": 70.0, "std_dev": 3.75 }
+    }
+  ]
+}
+```
+
+#### 4) `kind="table"` (произвольная таблица)
+```json
+{
+  "rows": [
+    { "name": "CO vs BTN 3BP", "count": 412, "ev_from_node_bb_mean": -1.42, "sample_hand_uids": [55, 89] }
+  ]
+}
+```
+
+---
+
+## 5. Антифрод: кастомизация JSON-профилей и детекторов клонов
+
+Вкладка **`Ресерчи → Антифрод`** содержит два связанных инструмента безопасности:
+1. **`Скрининг по профилю (JSON)`** — **100 % настраиваемый** декларативный движок (`Отбор → Подтверждение → Вето`) + пометки аналитика (`Подозрение / На проверке / Снято`).
+2. **`Клоны и связи (6 осей)`** — встроенный детектор двойников/мультиакков/софтплея со стартовым набором осей и весов.
+
+> **Важно о прозрачности:** встроенные 6 осей «Клонов и связей» — это базовый пресет для NLH, а не догма. Всё, что нужно заточить под свой рум, лимит, формат (PLO / Spin / PKO / MTT / Cash) или специфическую бот-сетку, настраивается либо через **свой JSON-профиль (5.1)**, либо через **кастомный Python-детектор поверх `pokerdesk.dll` (5.2)**. Ни один инструмент **никогда не ставит авто-ярлык «бот»** — только слои, причины `why` и доказательные руки.
+
+### 5.1 Декларативный JSON-профиль для «Скрининга по профилю»
+
+Агент может собрать любой собственный `.json`-профиль под конкретную гипотезу, рум и дисциплину. Подключается кнопкой **`Файл JSON…`** в `Ресерчи → Антифрод → Скрининг по профилю`.
+
+**Точная схема `AntiFraudProfile` (`crates/pd-antifraud/src/layers.rs`):**
+```json
+{
+  "id": "my-room-rta-v1",
+  "label": "Мой профиль: перекос сайзингов и фолдов на ривере",
+  "description": "Калиброван под 8-max MTT NLH от 1500 рук",
+  "room": "wpn",
+  "minHands": 1500,
+  "values": {
+    "vpip": "VPIP",
+    "pfrGap": { "sub": ["VPIP", "PFR"], "label": "VPIP − PFR gap" },
+    "rivSmallShare": {
+      "share": {
+        "bins": ["BF_MTT_RIVSZ_0_25", "BF_MTT_RIVSZ_26_33", "BF_MTT_RIVSZ_34_50", "BF_MTT_RIVSZ_51_75", "BF_MTT_RIVSZ_76_100", "BF_MTT_RIVSZ_101_150", "BF_MTT_RIVSZ_151p"],
+        "indices": [0, 1]
+      },
+      "label": "Доля мелких ставок ривера ≤33%"
+    },
+    "delayCbet": { "statKey": "Delay CBet", "label": "Delay CBet Turn" },
+    "limp": { "statKey": "Limp", "label": "Limp %" }
+  },
+  "layers": {
+    "reduce": [
+      { "id": "narrow_gap", "valueKey": "pfrGap", "op": "<=", "value": 8.0 }
+    ],
+    "prove": [
+      {
+        "id": "rta_river_signature",
+        "all": [
+          { "valueKey": "rivSmallShare", "op": ">=", "value": 42.0 },
+          { "valueKey": "delayCbet", "op": ">=", "value": 55.0 }
+        ]
+      }
+    ],
+    "veto": [
+      { "id": "human_limper", "valueKey": "limp", "op": ">=", "value": 6.0 }
+    ]
+  }
+}
+```
+
+**Что настраивается в JSON-профиле:**
+- `values`: словарь любых вычисляемых осей:
+  - `"ключ": "STAT_ID"` или `{ "statKey": "STAT_ID", "label": "..." }` — любой стат из каталога (`GET /api/stats/catalog`) или 102 портретных кубов (`portrait-cubes`);
+  - `{ "sub": ["STAT_A", "STAT_B"], "label": "..." }` — разница двух статов;
+  - `{ "share": { "bins": [...], "indices": [0, 1] }, "label": "..." }` — доля выбранных корзин от суммы всех корзин (`0..100%`).
+- `layers`:
+  - `reduce` — **И (AND)**: все обязательные условия должны пройти для отбора кандидата;
+  - `prove` — **ИЛИ (OR)** из правил или связок `{ "all": [...] }`: срабатывание хотя бы одной ветки переводит игрока в `На разбор`;
+  - `veto` — **ЛЮБОЕ (ANY)**: человеческий контрсигнал снимает кандидата в `Снят вето` (с указанием точного правила).
+- Операторы `op`: `"<="`, `"<"`, `">="`, `">"`, `"=="`, `"!="`. Опциональное `"required": false` позволяет правилу не блокировать игрока при отсутствии выборки.
+- CLI-прогон и сохранение:
+```powershell
+.\target\release\pokerdesk.exe antifraud tests\my.pddb --profile path\to\my-profile.json --min-hands 1500 --save
+```
+
+### 5.2 Что внутри встроенных 6 осей «Клонов и связей» и как сделать свои
+
+Встроенный движок `crates/pd-antifraud/src/similarity.rs` сравнивает игроков по **6 фиксированным осям** и **4 поведенческим детекторам**:
+1. **`pre_stats`** (12 статов): `VPIP`, `PFR`, `RFI`, `3Bet`, `4Bet`, `Fold to 3Bet`, `Call 3Bet`, `Cold Call`, `Limp`, `Squeeze`, `Fold BB to Open`, `Fold SB to Open`.
+2. **`pre_ranges`**: частоты действий по матрице 169 стартовых рук `(позиция, комбо)`.
+3. **`open_sizes`**: распределение сайзингов опенов по точным целым границам BB (`2.0 / 2.25 / 2.5 / 3.0 / 3.5 / 4.5 / 6.0 bb`).
+4. **`post_stats`** (15 статов): `CBet Flop`, `Double Barrel`, `Triple Barrel`, `Fold/Call/Raise vs CBet`, `XR Flop/Turn`, `Donk Flop`, `Delay CBet`, `Probe Turn`, `WTSD`, `W$SD`, `WWSF`, `AFQ`.
+5. **`post_sizes`**: распределение постфлоп-сайзингов по точным границам `% пота` (`25 / 35 / 45 / 55 / 67 / 80 / 100 / 130 / 200%`).
+6. **`post_by_hand`**: распределение действий × сайзингов по 6 категориям силы руки (`Air / Draw / Weak / Medium / Strong / Monster`).
+- **4 детектора связей:** общие столы (`coseat`), смена аккаунта по времени (`temporal_handoff`), перелив H2H (`h2h_transfer_anomaly`), заниженная агрессия H2H (`softplay_signal`).
+
+**Если дефолтные 6 осей не подходят под вашу задачу** (например, нужен поиск клонов в PLO4/5, учёт таймингов `ev.time_ms`, свои корзины сайзингов, узкие 3BP/ICM-споты или нестандартные веса осей):
+- Агент пишет **Python-скрипт** поверх `bindings/python/pokerdesk.py` (`scan_hands_raw` + `eval_stats` / `player_portrait`), считает любую свою метрику сходства без медиан и сохраняет результат через `db.save_research_run(kind="dashboard", ...)` (с таблицей пар, графиками и `sample_hand_uids` для клика в раздачи).
+- Готовый отчёт сразу появляется в **`Ресерчи → Отчёты и скрипты`** и может быть сохранён как общий шаблон (`★ В шаблоны`) для запуска на любой базе.
+
+### 5.3 Готовые формулировки задач для AI-агента (что скопировать агенту)
+
+- **Свой JSON-профиль антифрода:**
+  > *«Прочитай `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` (раздел 5.1). Собери JSON-профиль антифрода для базы `<путь.pddb>` под `<рум / формат>`, опираясь на `<твои критерии>`. Проверь профиль через `pokerdesk.exe antifraud` на реальных игроках базы и покажи, кто попал в `review`, а кого сняли `veto`-правила.»*
+- **Кастомный поиск клонов / ферм со своими осями:**
+  > *«Прочитай `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` (разделы 4 и 5.2). Напиши Python-скрипт поверх `pokerdesk.dll`, который ищет похожих игроков в `<путь.pddb>` по моим осям: `<список спотов, сайзингов, таймингов и весов>`. Сохрани результат через `db.save_research_run(kind="dashboard", ...)` с кликабельными примерами раздач.»*
+
+---
+
+## 6. Быстрая шпаргалка по CLI (`pokerdesk.exe`)
+
+```powershell
+# Потоковый импорт (All-in EV всегда включён; --no-raw для экономии диска на 100 ГБ+)
+.\target\release\pokerdesk.exe import D:\Hand2Note5\my_base.pddb C:\Poker\HandHistory --threads 4 --no-raw
+
+# Проверка баланса фишек/рейка до цента до импорта
+.\target\release\pokerdesk.exe verify-money C:\Poker\HandHistory --threads 4
+
+# Сводка базы и список игроков
+.\target\release\pokerdesk.exe info D:\Hand2Note5\my_base.pddb
+.\target\release\pokerdesk.exe players D:\Hand2Note5\my_base.pddb --query Hero
+
+# Просмотр раздачи (Plain / Raw / JSON)
+.\target\release\pokerdesk.exe hand D:\Hand2Note5\my_base.pddb 110 --plain
+
+# Посчитать 73 эталонных стата или 102 портретных куба по игроку
+.\target\release\pokerdesk.exe stats D:\Hand2Note5\my_base.pddb --player Hero --pack 888
+
+# Разница двух статов (A minus B) для аудита формул
+.\target\release\pokerdesk.exe hands D:\Hand2Note5\my_base.pddb --player Hero --stat CBET_F --minus CBET_F_IP
+
+# Импорт попапа из Hand2Note 3 Config в общий config.sqlite
+.\target\release\pokerdesk.exe h2n-import "C:\Program Files\Hand2Note\Config" MyPopup
+```
+
+---
+
+## 7. Кастомные попапы, папки ресерчей, отчёт по банкам и автоимпорт (v5.0.26+)
+
+### 7.1 Создание и правка кастомных попапов через HTTP API (`POST /api/popups`, `PUT /api/popups/{id}`)
+
+Агент может собрать попап любого дизайна (объединение ячеек `row_span` / `col_span`, несколько независимых таблиц `panels` с координатами `(x, y)` на одной странице, рамки по каждой стороне, `color_ranges`, вложенные вкладки через `"Группа / Подвкладка"`, встроенные, кастомные и `derived` статы) и записать прямо в общий `config.sqlite`:
+
+```json
+POST /api/popups
+{
+  "name": "My Custom River Popup",
+  "pages": [
+    {
+      "id": "overview",
+      "title": "Overview",
+      "path": "Postflop / Overview",
+      "tab_id": 1,
+      "rows": 4,
+      "cols": 3,
+      "background": "#16191c",
+      "cells": [
+        {
+          "row": 0, "col": 0, "row_span": 1, "col_span": 3,
+          "content": { "kind": "text", "text": "Core Summary" },
+          "style": { "bg": "#202427", "fg": "#e8b873", "bold": true }
+        },
+        {
+          "row": 1, "col": 0, "row_span": 1, "col_span": 1,
+          "content": { "kind": "text", "text": "VPIP" },
+          "style": { "bg": "#1a1d20", "fg": "#efebe4" }
+        },
+        {
+          "row": 1, "col": 1, "row_span": 1, "col_span": 2,
+          "content": { "kind": "bound_stat", "stat_key": "VPIP" },
+          "style": { "bg": "#1a1d20", "fg": "#efebe4" }
+        }
+      ]
+    }
+  ]
+}
+```
+
+- `PUT /api/popups/{id}` обновляет попап на месте и автоматически сбрасывает кеши оценки.
+- Ответ содержит `{ "popup": ..., "warnings": [...] }` — если в `bound_stat.stat_key` опечатка или стат ещё не зарегистрирован, предупреждение вернётся сразу.
+- При экспорте одного попапа (`POST /api/config/export` с `popup_ids: [id]`) все кастомные статы (и их зависимости по формулам), на которые ссылается этот попап, **включаются автоматически** (`auto_include_popup_custom_stats: true` по умолчанию).
+
+### 7.2 Вложенные папки и перенос отчётов (`.pdreport.json`)
+
+- `GET /api/research/folders?scope=presets|runs` — список папок (пути через `/`, корень = `""`).
+- `POST /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер" }` — создать папку/подпапку.
+- `PUT /api/research/folders` `{ "scope": "runs", "old_folder": "Постфлоп/Ривер", "new_folder": "Постфлоп/Овербеты" }` — каскадное переименование.
+- `DELETE /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер" }` — безопасное удаление папки (вложенные отчёты и подпапки поднимаются на уровень выше, ничего не удаляется).
+- `PATCH /api/research/{run_id}/folder` и `PATCH /api/research/presets/{preset_id}/folder` `{ "folder": "Постфлоп" }` — переместить элемент в папку или в корень (`""`).
+- `GET /api/research/{run_id}/export` и `POST /api/research/import` — выгрузка/загрузка отдельного готового отчёта (`.pdreport.json`), который открывается на другой машине даже без исходной `.pddb`.
+
+### 7.3 Нативный отчёт «Банки, позиции и стеки» + «Фильтры Стаса» (`POST /api/research/pots-report`)
+
+Поддерживает кастомные границы стеков (`stack_edges_bb`), банков (`pot_edges_bb`), пороги выигрыша/проигрыша (`min_won_bb`, `min_lost_bb`, `min_abs_net_bb`, `net_scope: "whole_hand" | "postflop"`), вложения без анте (`min_invested_bb`, `max_invested_bb`), мультивей (`flop_players: "hu" | "three_way" | "multiway"`), `allin_preflop`, `pot_types`, канонические «Фильтры Стаса» (`stas_tags`: `inv_2_to_13`, `inv_13_to_24`, `inv_gt_30`, `way3_flop`, `allin_pf`, `bust`), выбор секций (`sections`), сохранение в папку (`save: true, folder: "..."`) и сохранение настроек в общий шаблон (`save_preset_name`).
+
+### 7.4 Фоновый автоимпорт из папок (`GET/POST /api/auto-import/*`)
+
+- `GET /api/auto-import/discover` — read-only поиск стандартных папок румов и Hand2Note 3 на ПК.
+- `POST /api/auto-import/folders` — подключить папку рума, архив H2N или кастомную папку для оригиналов GG / CoinPoker (с `rename_hero_to` и привязкой к конкретной `target_db_path`).
+- `POST /api/auto-import/scan-now` — принудительно просканировать новые/изменившиеся файлы прямо сейчас без дублей.
+
+### 7.5 Портативный конфиг-пак (`.pdpack.json`, `hand2note5-pack-v1`)
+
+Для переноса готовых наборов попапов и статов между машинами или генерации оффлайн используйте формат `.pdpack.json`:
+
+- Поля верхнего уровня: `format: "hand2note5-pack-v1"`, `exported_at` (unix sec), опционально `pack_name`, массивы `popups` (`{ name, source, theme_json, layout }`), `custom_stats` (`{ stat_id, name, category, spec_json }`), `research_presets`, `aliases`, `sizing_buckets`.
+- Экспорт через HTTP: `POST /api/config/export` с `popup_ids: [...]` и `auto_include_popup_custom_stats: true` (по умолчанию) сам подтянет все кастомные статы и транзитивные формульные зависимости попапа.
+- Импорт: `POST /api/config/import` с политикой конфликтов (`skip` / `overwrite` / `rename`), либо программно оффлайн через `save_custom_stat(...)` и `save_popup(...)` в Python SDK.
