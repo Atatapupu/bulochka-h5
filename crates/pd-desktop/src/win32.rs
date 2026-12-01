@@ -32,16 +32,26 @@ mod imp {
 
     unsafe extern "system" {
         fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
+        fn RegisterApplicationRestart(pwzCommandline: *const u16, dwFlags: u32) -> i32;
     }
     use windows_sys::Win32::UI::Shell::{
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, KillTimer, MessageBoxW, SetForegroundWindow, SetTimer, ShowWindow,
-        MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_ENTERSIZEMOVE,
-        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SIZE, WM_TIMER,
+        IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, SetForegroundWindow, SetTimer,
+        ShowWindow, MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY,
+        WM_SIZE, WM_TIMER,
     };
+
+    const RESTART_NO_CRASH: u32 = 1;
+    const RESTART_NO_HANG: u32 = 2;
+    const RESTART_NO_REBOOT: u32 = 8;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
+    const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
 
     static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
     static CRASH_LOG_DISPLAY: OnceLock<String> = OnceLock::new();
@@ -231,6 +241,17 @@ mod imp {
                         let _ = DefSubclassProc(hwnd, WM_MOVE, 0, move_lp);
                     }
                 }
+            }
+            WM_QUERYENDSESSION if (lparam as u32 & ENDSESSION_CLOSEAPP) != 0 => {
+                // Tell Windows Restart Manager it is safe to shut down for MSI in-use upgrades.
+                return 1;
+            }
+            WM_ENDSESSION if wparam != 0 && (lparam as u32 & ENDSESSION_CLOSEAPP) != 0 => {
+                // Trigger clean WindowEvent::CloseRequested shutdown so SQLite WAL flushes & mutex releases.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+                return 0;
             }
             WM_NCDESTROY => {
                 if state.timer_active {
@@ -538,19 +559,37 @@ mod imp {
         }
     }
 
+    /// Registers `Hand2Note 5.exe` with Windows Restart Manager so interactive MSI upgrades
+    /// (`MsiRMFilesInUse`) automatically relaunch the desktop app once the update finishes.
+    pub fn register_application_restart() -> bool {
+        let cmd_w: Vec<u16> = "--restarted\0".encode_utf16().collect();
+        let hr = unsafe {
+            RegisterApplicationRestart(
+                cmd_w.as_ptr(),
+                RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT,
+            )
+        };
+        hr == 0
+    }
+
     /// Acquires the per-session named mutex `Local\Hand2Note5_SingleInstance_v1`.
     /// When another instance already holds it (`ERROR_ALREADY_EXISTS`), locates the running
     /// `"Hand2Note 5"` window, restores/shows and focuses it, and returns `None`.
+    /// If no visible window exists (e.g. previous instance is finishing shutdown during MSI
+    /// Restart Manager handoff), retries briefly before giving up.
     pub fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
         let name_w: Vec<u16> = "Local\\Hand2Note5_SingleInstance_v1\0"
             .encode_utf16()
             .collect();
         unsafe {
-            let handle = CreateMutexW(std::ptr::null(), 1, name_w.as_ptr());
-            if handle.is_null() {
-                return Some(SingleInstanceGuard(std::ptr::null_mut()));
-            }
-            if GetLastError() == ERROR_ALREADY_EXISTS {
+            for attempt in 0..30 {
+                let handle = CreateMutexW(std::ptr::null(), 1, name_w.as_ptr());
+                if handle.is_null() {
+                    return Some(SingleInstanceGuard(std::ptr::null_mut()));
+                }
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    return Some(SingleInstanceGuard(handle));
+                }
                 let _ = CloseHandle(handle);
                 let mut found_hwnd: HWND = std::ptr::null_mut();
                 let _ = EnumWindows(
@@ -564,10 +603,13 @@ mod imp {
                         let _ = ShowWindow(found_hwnd, SW_SHOW);
                     }
                     let _ = SetForegroundWindow(found_hwnd);
+                    return None;
                 }
-                return None;
+                if attempt < 29 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
-            Some(SingleInstanceGuard(handle))
+            None
         }
     }
 
@@ -616,6 +658,9 @@ mod imp {
             std::process::Command::new("xdg-open").arg(url).spawn().is_ok()
         }
     }
+    pub fn register_application_restart() -> bool {
+        false
+    }
     pub fn attach_smooth_resize_subclass(_hwnd_raw: isize) {}
     pub fn apply_dark_titlebar(_hwnd_raw: isize) {}
     pub fn system_memory_summary() -> String {
@@ -629,6 +674,6 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance_or_focus, apply_dark_titlebar, attach_smooth_resize_subclass,
-    install_unhandled_exception_filter, open_external_url, show_error_dialog,
-    system_memory_summary, SingleInstanceGuard,
+    install_unhandled_exception_filter, open_external_url, register_application_restart,
+    show_error_dialog, system_memory_summary, SingleInstanceGuard,
 };

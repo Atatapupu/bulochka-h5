@@ -2303,7 +2303,8 @@ fn build_eval_cell_from_result(
     let value = if no_data { None } else { r.value };
     let pct = if no_data { None } else { r.pct };
     let display = format_cell_value(value, metric, decimals, omit_unit);
-    let below_min_sample = no_data || min_sample.is_some_and(|ms| r.opps < ms);
+    let is_expr_metric = matches!(metric, "h2n_expr" | "raw_number");
+    let below_min_sample = no_data || (!is_expr_metric && min_sample.is_some_and(|ms| r.opps < ms));
     let color = if no_data {
         None
     } else {

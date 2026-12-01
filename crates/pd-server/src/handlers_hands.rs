@@ -7,13 +7,18 @@ use crate::handlers_players::quick_stats_for_player;
 use crate::state::AppState;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
 use pd_equity::classify::board_bits;
 use pd_model::{
     ev_flags, hand_flags, pf_flags, ratio_bp, units_to_f64, ActionKind, Card, Currency, GameFormat,
     GameType, Position, Room, Street,
 };
+use pd_storage::{Database, StoredHand};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -218,6 +223,7 @@ pub struct HandDetailResponse {
     pub plain_view: PlainViewDto,
     pub has_raw_text: bool,
     pub raw_text: Option<String>,
+    pub export_hh: String,
 }
 
 fn action_slug_and_color(action: ActionKind, is_allin: bool) -> (&'static str, &'static str) {
@@ -992,6 +998,14 @@ pub async fn get_hand(
 
         let plain_text = plain_lines.join("\n");
 
+        let export_hh = build_export_hh(&db, &stored, target_pid);
+        let has_raw_text = !stored.raw_text.is_empty();
+        let raw_text = if has_raw_text {
+            Some(stored.raw_text)
+        } else {
+            None
+        };
+
         Ok(HandDetailResponse {
             hand_uid: h.hand_uid,
             room: room.as_str().to_string(),
@@ -1040,12 +1054,9 @@ pub async fn get_hand(
                 },
                 plain_text,
             },
-            has_raw_text: !stored.raw_text.is_empty(),
-            raw_text: if stored.raw_text.is_empty() {
-                None
-            } else {
-                Some(stored.raw_text)
-            },
+            has_raw_text,
+            raw_text,
+            export_hh,
         })
     })
     .await
@@ -1334,6 +1345,7 @@ pub async fn pin_detached_window(
     })))
 }
 
+
 #[derive(Deserialize)]
 pub struct ResizeWindowRequest {
     pub width: u32,
@@ -1369,4 +1381,738 @@ pub async fn resize_detached_window(
         "ok": false,
         "native": false
     })))
+}
+
+// ============================================================================
+// Universal Raw Hand History Exporter (Verbatim Raw OR Synthesized PokerStars HH)
+// ============================================================================
+
+fn fmt_chips_export(units: i64) -> String {
+    let v = units_to_f64(units.max(0));
+    if (v - v.round()).abs() < 1e-4 {
+        format!("{:.0}", v.round())
+    } else {
+        let s = format!("{v:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
+    match c {
+        Currency::Eur => ("€", "EUR"),
+        Currency::Gbp => ("£", "GBP"),
+        Currency::Cny => ("¥", "CNY"),
+        Currency::Cad => ("$", "CAD"),
+        Currency::Brl => ("R$", "BRL"),
+        // Avoid `₮` in `PokerStars Hand #` headers so PokerStars/GTO Wizard parsers accept it cleanly.
+        Currency::Usd | Currency::Usdt | Currency::Other | Currency::Chips => ("$", "USD"),
+    }
+}
+
+fn fmt_export_amt(units: i64, is_chips: bool, cash_sym: &str) -> String {
+    if is_chips {
+        fmt_chips_export(units)
+    } else {
+        format!("{cash_sym}{:.2}", units_to_f64(units.max(0)))
+    }
+}
+
+fn fmt_cards_ps(raw: &[u8], len: usize) -> String {
+    let mut parts = Vec::with_capacity(len);
+    for &b in raw.iter().take(len) {
+        let c = Card(b);
+        if c.is_valid() {
+            parts.push(c.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
+fn roman_level_ps(lvl: i16) -> String {
+    let n = lvl.clamp(1, 50) as u32;
+    let table = [
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut rem = n;
+    let mut out = String::new();
+    for (v, s) in table {
+        while rem >= v {
+            out.push_str(s);
+            rem -= v;
+        }
+    }
+    out
+}
+
+/// Builds a copy-ready raw hand history string for `PlainHandCard`: returns stored verbatim `raw_text`
+/// when present, or synthesizes a clean PokerStars HH for Cash/Tournament and NLH/PLO4/5/6/ShortDeck
+/// when the database was imported without raw texts (`--no-raw`).
+pub fn build_export_hh(
+    db: &Database,
+    stored: &StoredHand,
+    target_player_id: Option<u64>,
+) -> String {
+    if !stored.raw_text.trim().is_empty() {
+        return stored.raw_text.clone();
+    }
+
+    let h = &stored.hand;
+    let game_type = GameType::from_u8(h.game_type);
+    let format = GameFormat::from_u8(h.format);
+    let currency = Currency::from_u8(h.currency);
+    let is_tournament = format.is_tournament() || h.buyin_cents > 0;
+    let is_chips = is_tournament || currency == Currency::Chips;
+    let (cash_sym, cash_iso) = cash_currency_ps(currency);
+
+    let game_label = match game_type {
+        GameType::Nlh => "Hold'em No Limit",
+        GameType::Plo4 => "Omaha Pot Limit",
+        GameType::Plo5 => "5 Card Omaha Pot Limit",
+        GameType::Plo6 => "6 Card Omaha Pot Limit",
+        GameType::ShortDeck => "6+ Hold'em No Limit",
+    };
+
+    let mut players_sorted = stored.players.clone();
+    players_sorted.sort_by_key(|p| p.seat_no);
+
+    let mut seat_name: HashMap<u8, String> = HashMap::new();
+    let mut used_names: HashSet<String> = HashSet::new();
+    for p in &players_sorted {
+        let raw_name = db
+            .player_name(p.player_id)
+            .map(|(_, n)| n.to_string())
+            .unwrap_or_else(|| format!("Player_{}", p.player_id));
+        let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
+        let mut clean = if clean.is_empty() {
+            format!("Player_{}", p.player_id)
+        } else {
+            clean
+        };
+        if !used_names.insert(clean.clone()) {
+            clean = format!("{clean}_{}", p.seat_no.max(1));
+        }
+        seat_name.insert(p.seat_idx, clean);
+    }
+
+    let deal_seat = target_player_id
+        .and_then(|pid| {
+            players_sorted
+                .iter()
+                .find(|p| p.player_id == pid && p.hole_len > 0)
+        })
+        .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
+
+    let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
+        .unwrap_or_else(Utc::now);
+    let ts_utc = dt.format("%Y/%m/%d %H:%M:%S UTC");
+    let sb_units = h.sb_units.max(0);
+    let bb_units = h.bb_units.max(1);
+    let table_max = h.table_max.max(h.n_players).clamp(2, 10);
+    let btn_seat_no = players_sorted
+        .iter()
+        .find(|p| p.seat_no == h.button_seat || p.position == Position::Btn as u8)
+        .map(|p| p.seat_no.max(1))
+        .unwrap_or_else(|| h.button_seat.max(1));
+
+    let mut out = String::with_capacity(1600);
+    if is_tournament {
+        let tour_id = 900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997);
+        let lvl = roman_level_ps(h.tournament_level.max(1));
+        let total = (h.buyin_cents.max(100) as f64) / 100.0;
+        let is_pko = matches!(format, GameFormat::Pko | GameFormat::MysteryBounty)
+            || (h.flags & hand_flags::HAS_PKO) != 0
+            || h.bounty_pool_cents > 0;
+        let buyin_str = if is_pko {
+            let half = total * 0.45;
+            let rake = total * 0.10;
+            format!("${half:.2}+${half:.2}+${rake:.2} USD")
+        } else {
+            let prize = total * 0.90;
+            let rake = total * 0.10;
+            format!("${prize:.2}+${rake:.2} USD")
+        };
+        let _ = writeln!(
+            &mut out,
+            "PokerStars Hand #{}: Tournament #{tour_id}, {buyin_str} {game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
+            h.hand_uid,
+            fmt_chips_export(sb_units),
+            fmt_chips_export(bb_units),
+        );
+        let _ = writeln!(
+            &mut out,
+            "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
+        );
+    } else {
+        let _ = writeln!(
+            &mut out,
+            "PokerStars Hand #{}:  {game_label} ({}/{} {cash_iso}) - {ts_utc} [{ts_utc}]",
+            h.hand_uid,
+            fmt_export_amt(sb_units, is_chips, cash_sym),
+            fmt_export_amt(bb_units, is_chips, cash_sym),
+        );
+        let _ = writeln!(
+            &mut out,
+            "Table 'Hand2Note5 {}' {table_max}-max Seat #{btn_seat_no} is the button",
+            h.hand_uid
+        );
+    }
+
+    for p in &players_sorted {
+        let nm = seat_name
+            .get(&p.seat_idx)
+            .map(String::as_str)
+            .unwrap_or("Player");
+        let stack_s = fmt_export_amt(p.starting_stack.max(1), is_chips, cash_sym);
+        if p.bounty_units > 0 {
+            let _ = writeln!(
+                &mut out,
+                "Seat {}: {nm} ({stack_s} in chips, ${:.2} bounty)",
+                p.seat_no.max(1),
+                units_to_f64(p.bounty_units)
+            );
+        } else {
+            let _ = writeln!(&mut out, "Seat {}: {nm} ({stack_s} in chips)", p.seat_no.max(1));
+        }
+    }
+
+    let mut cur_street_u8: u8 = 0;
+    let mut hole_cards_emitted = false;
+    let mut flop_emitted = false;
+    let mut turn_emitted = false;
+    let mut river_emitted = false;
+    let mut sd_emitted = false;
+    let mut cur_bet: i64 = 0;
+    let mut total_collected: i64 = 0;
+    let mut winners_by_seat: HashMap<u8, i64> = HashMap::new();
+    let mut folded_street: HashMap<u8, u8> = HashMap::new();
+    let mut showed_seats: HashSet<u8> = HashSet::new();
+    let board_len = h.board_lens[0] as usize;
+
+    let emit_hole_cards = |out: &mut String, emitted: &mut bool| {
+        if !*emitted {
+            *emitted = true;
+            let _ = writeln!(out, "*** HOLE CARDS ***");
+            if let Some(hero) = deal_seat {
+                if let Some(hname) = seat_name.get(&hero.seat_idx) {
+                    let cs = fmt_cards_ps(&hero.hole_cards, (hero.hole_len as usize).min(6));
+                    if !cs.is_empty() {
+                        let _ = writeln!(out, "Dealt to {hname} [{cs}]");
+                    }
+                }
+            }
+        }
+    };
+
+    for ev in &stored.events {
+        let act = ActionKind::from_u8(ev.action);
+        let st = ev.street;
+        let nm = seat_name
+            .get(&ev.actor_seat)
+            .map(String::as_str)
+            .unwrap_or("Player");
+        let is_ai = (ev.flags & ev_flags::STRICT_ALLIN) != 0
+            || (ev.own_stack_before > 0 && ev.amount >= ev.own_stack_before && act.is_decision());
+        let ai_suffix = if is_ai { " and is all-in" } else { "" };
+
+        if !act.is_post() && !hole_cards_emitted {
+            emit_hole_cards(&mut out, &mut hole_cards_emitted);
+        }
+        if st >= 1 && !flop_emitted && board_len >= 3 {
+            emit_hole_cards(&mut out, &mut hole_cards_emitted);
+            flop_emitted = true;
+            cur_street_u8 = 1;
+            cur_bet = 0;
+            let _ = writeln!(&mut out, "*** FLOP *** [{}]", fmt_cards_ps(&h.boards[0..3], 3));
+        }
+        if st >= 2 && !turn_emitted && board_len >= 4 {
+            turn_emitted = true;
+            cur_street_u8 = 2;
+            cur_bet = 0;
+            let _ = writeln!(
+                &mut out,
+                "*** TURN *** [{}] [{}]",
+                fmt_cards_ps(&h.boards[0..3], 3),
+                fmt_cards_ps(&h.boards[3..4], 1)
+            );
+        }
+        if st >= 3 && !river_emitted && board_len >= 5 {
+            river_emitted = true;
+            cur_street_u8 = 3;
+            cur_bet = 0;
+            let _ = writeln!(
+                &mut out,
+                "*** RIVER *** [{}] [{}]",
+                fmt_cards_ps(&h.boards[0..4], 4),
+                fmt_cards_ps(&h.boards[4..5], 1)
+            );
+        }
+        if st >= 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
+            sd_emitted = true;
+            let _ = writeln!(&mut out, "*** SHOW DOWN ***");
+        }
+
+        let amt_s = fmt_export_amt(ev.amount, is_chips, cash_sym);
+        match act {
+            ActionKind::PostAnte => {
+                let _ = writeln!(&mut out, "{nm}: posts the ante {amt_s}");
+            }
+            ActionKind::PostSb => {
+                let _ = writeln!(&mut out, "{nm}: posts small blind {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::PostBb => {
+                let _ = writeln!(&mut out, "{nm}: posts big blind {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::PostDead | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+                let _ = writeln!(&mut out, "{nm}: posts small & big blinds {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::Fold => {
+                folded_street.insert(ev.actor_seat, st);
+                let _ = writeln!(&mut out, "{nm}: folds");
+            }
+            ActionKind::Check => {
+                let _ = writeln!(&mut out, "{nm}: checks");
+            }
+            ActionKind::Call => {
+                let _ = writeln!(&mut out, "{nm}: calls {amt_s}{ai_suffix}");
+            }
+            ActionKind::Bet => {
+                cur_bet = ev.total_street_bet.max(ev.amount);
+                let _ = writeln!(&mut out, "{nm}: bets {amt_s}{ai_suffix}");
+            }
+            ActionKind::Raise | ActionKind::AllIn => {
+                let to_amt = ev.total_street_bet.max(ev.amount);
+                if cur_bet == 0 && cur_street_u8 > 0 {
+                    cur_bet = to_amt;
+                    let _ = writeln!(&mut out, "{nm}: bets {amt_s}{ai_suffix}");
+                } else {
+                    let inc = (to_amt - cur_bet).max(ev.amount.min(to_amt));
+                    cur_bet = cur_bet.max(to_amt);
+                    let _ = writeln!(
+                        &mut out,
+                        "{nm}: raises {} to {}{ai_suffix}",
+                        fmt_export_amt(inc, is_chips, cash_sym),
+                        fmt_export_amt(to_amt, is_chips, cash_sym)
+                    );
+                }
+            }
+            ActionKind::UncalledReturn => {
+                let _ = writeln!(&mut out, "Uncalled bet ({amt_s}) returned to {nm}");
+            }
+            ActionKind::Show => {
+                if let Some(p) = stored.players.iter().find(|p| p.seat_idx == ev.actor_seat) {
+                    let n = (p.hole_len as usize).min(6);
+                    if n > 0 {
+                        showed_seats.insert(ev.actor_seat);
+                        let _ = writeln!(&mut out, "{nm}: shows [{}]", fmt_cards_ps(&p.hole_cards, n));
+                    }
+                }
+            }
+            ActionKind::Muck => {
+                let _ = writeln!(&mut out, "{nm}: mucks hand");
+            }
+            ActionKind::Collect | ActionKind::CashOut => {
+                total_collected += ev.amount.max(0);
+                *winners_by_seat.entry(ev.actor_seat).or_insert(0) += ev.amount.max(0);
+                let _ = writeln!(&mut out, "{nm} collected {amt_s} from pot");
+            }
+            _ => {}
+        }
+    }
+
+    emit_hole_cards(&mut out, &mut hole_cards_emitted);
+    let _ = writeln!(&mut out, "*** SUMMARY ***");
+    let total_pot_units = (total_collected + h.rake_units.max(0) + h.splash_units.max(0)).max(bb_units);
+    let _ = writeln!(
+        &mut out,
+        "Total pot {} | Rake {}",
+        fmt_export_amt(total_pot_units, is_chips, cash_sym),
+        fmt_export_amt(h.rake_units.max(0), is_chips, cash_sym)
+    );
+    if board_len >= 3 {
+        let _ = writeln!(&mut out, "Board [{}]", fmt_cards_ps(&h.boards[0..board_len], board_len));
+    }
+    for p in &players_sorted {
+        let nm = seat_name
+            .get(&p.seat_idx)
+            .map(String::as_str)
+            .unwrap_or("Player");
+        let role = match Position::from_u8(p.position) {
+            Position::Btn => " (button)",
+            Position::Sb => " (small blind)",
+            Position::Bb => " (big blind)",
+            _ => "",
+        };
+        let n_hole = (p.hole_len as usize).min(6);
+        if let Some(&won) = winners_by_seat.get(&p.seat_idx) {
+            if showed_seats.contains(&p.seat_idx) && n_hole > 0 {
+                let _ = writeln!(
+                    &mut out,
+                    "Seat {}: {nm}{role} showed [{}] and won ({})",
+                    p.seat_no.max(1),
+                    fmt_cards_ps(&p.hole_cards, n_hole),
+                    fmt_export_amt(won, is_chips, cash_sym)
+                );
+            } else {
+                let _ = writeln!(
+                    &mut out,
+                    "Seat {}: {nm}{role} collected ({})",
+                    p.seat_no.max(1),
+                    fmt_export_amt(won, is_chips, cash_sym)
+                );
+            }
+        } else if showed_seats.contains(&p.seat_idx) && n_hole > 0 {
+            let _ = writeln!(
+                &mut out,
+                "Seat {}: {nm}{role} showed [{}] and lost",
+                p.seat_no.max(1),
+                fmt_cards_ps(&p.hole_cards, n_hole)
+            );
+        } else if let Some(&fst) = folded_street.get(&p.seat_idx) {
+            let where_s = match fst {
+                0 => "before Flop",
+                1 => "on the Flop",
+                2 => "on the Turn",
+                _ => "on the River",
+            };
+            let _ = writeln!(&mut out, "Seat {}: {nm}{role} folded {where_s}", p.seat_no.max(1));
+        } else {
+            let _ = writeln!(&mut out, "Seat {}: {nm}{role} mucked", p.seat_no.max(1));
+        }
+    }
+
+    out
+}
+
+// ============================================================================
+// Native Image Clipboard Helper (`POST /api/clipboard/image`)
+// ============================================================================
+
+#[derive(Deserialize)]
+pub struct ClipboardImageRequest {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_base64: String,
+    #[serde(default)]
+    pub png_base64: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ClipboardImageResponse {
+    pub ok: bool,
+    pub unsupported: bool,
+}
+
+/// Builds a standard 32-bit `CF_DIB` (`BITMAPINFOHEADER` v3 + bottom-up BGRA pixels) buffer
+/// suitable for `SetClipboardData(CF_DIB, ...)` across all Windows desktop apps.
+pub(crate) fn build_cf_dib_v3(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let pixel_bytes = (width as usize) * (height as usize) * 4;
+    debug_assert_eq!(rgba.len(), pixel_bytes);
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+
+    // 40-byte BITMAPINFOHEADER
+    dib.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight > 0 => bottom-up
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&[0u8; 16]); // biXPelsPerMeter, biYPelsPerMeter, biClrUsed, biClrImportant
+
+    let row_bytes = (width as usize) * 4;
+    for y in (0..height as usize).rev() {
+        let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+        for px in row.chunks_exact(4) {
+            dib.push(px[2]); // B
+            dib.push(px[1]); // G
+            dib.push(px[0]); // R
+            dib.push(px[3]); // A
+        }
+    }
+    dib
+}
+
+#[cfg(windows)]
+fn write_image_to_windows_clipboard(dib: &[u8], png: Option<&[u8]>) -> bool {
+    const CF_DIB: u32 = 8;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(u_format: u32, h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut std::ffi::c_void;
+        fn GlobalLock(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn GlobalUnlock(h_mem: *mut std::ffi::c_void) -> i32;
+        fn GlobalFree(h_mem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+
+    unsafe fn set_format(format: u32, data: &[u8]) -> bool {
+        if data.is_empty() || format == 0 {
+            return false;
+        }
+        let hmem = unsafe { GlobalAlloc(GMEM_MOVEABLE, data.len()) };
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = unsafe { GlobalLock(hmem) } as *mut u8;
+        if ptr.is_null() {
+            unsafe {
+                let _ = GlobalFree(hmem);
+            }
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            let _ = GlobalUnlock(hmem);
+            if SetClipboardData(format, hmem).is_null() {
+                let _ = GlobalFree(hmem);
+                return false;
+            }
+        }
+        true
+    }
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    if !opened {
+        return false;
+    }
+
+    let ok = if unsafe { EmptyClipboard() } == 0 {
+        false
+    } else {
+        let dib_ok = unsafe { set_format(CF_DIB, dib) };
+        if dib_ok {
+            if let Some(png_bytes) = png.filter(|b| !b.is_empty()) {
+                let fmt_name: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+                let png_fmt = unsafe { RegisterClipboardFormatW(fmt_name.as_ptr()) };
+                if png_fmt != 0 {
+                    let _ = unsafe { set_format(png_fmt, png_bytes) };
+                }
+            }
+        }
+        dib_ok
+    };
+
+    unsafe {
+        let _ = CloseClipboard();
+    }
+    ok
+}
+
+pub async fn copy_clipboard_image(
+    Json(req): Json<ClipboardImageRequest>,
+) -> ApiResult<Json<ClipboardImageResponse>> {
+    if !(1..=3000).contains(&req.width) || !(1..=5000).contains(&req.height) {
+        return Err(ApiError::bad_request("invalid clipboard image dimensions"));
+    }
+    let expected_len = (req.width as usize)
+        .checked_mul(req.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ApiError::bad_request("image dimensions overflow"))?;
+    let rgba = B64
+        .decode(req.rgba_base64.trim())
+        .map_err(|e| ApiError::bad_request(format!("invalid rgba_base64: {e}")))?;
+    if rgba.len() != expected_len {
+        return Err(ApiError::bad_request(format!(
+            "rgba byte length {} does not match {}x{}x4={}",
+            rgba.len(),
+            req.width,
+            req.height,
+            expected_len
+        )));
+    }
+    let png_bytes = req
+        .png_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            B64.decode(s)
+                .map_err(|e| ApiError::bad_request(format!("invalid png_base64: {e}")))
+        })
+        .transpose()?;
+
+    #[cfg(windows)]
+    {
+        let dib = build_cf_dib_v3(req.width, req.height, &rgba);
+        let ok = tokio::task::spawn_blocking(move || {
+            write_image_to_windows_clipboard(&dib, png_bytes.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("clipboard worker failed: {e}")))?;
+        Ok(Json(ClipboardImageResponse {
+            ok,
+            unsupported: false,
+        }))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = png_bytes;
+        Ok(Json(ClipboardImageResponse {
+            ok: false,
+            unsupported: true,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_export_hh_roundtrips_cash_mtt_and_plo4_through_pokerstars_parser() {
+        let tmp = std::env::temp_dir().join(format!("pd_export_hh_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut db = Database::open_or_create(&tmp).unwrap();
+
+        let cash_src = "\
+PokerStars Hand #1001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 UTC\n\
+Table 'Test' 6-max Seat #1 is the button\n\
+Seat 1: HeroCash ($100.00 in chips)\n\
+Seat 2: VillainSB ($100.00 in chips)\n\
+Seat 3: VillainBB ($100.00 in chips)\n\
+VillainSB: posts small blind $0.50\n\
+VillainBB: posts big blind $1.00\n\
+*** HOLE CARDS ***\n\
+Dealt to HeroCash [Ah Kd]\n\
+HeroCash: raises $1.50 to $2.50\n\
+VillainSB: folds\n\
+VillainBB: calls $1.50\n\
+*** FLOP *** [As 7d 2c]\n\
+VillainBB: checks\n\
+HeroCash: bets $2.00\n\
+VillainBB: folds\n\
+Uncalled bet ($2.00) returned to HeroCash\n\
+HeroCash collected $5.25 from pot\n\
+*** SUMMARY ***\n\
+Total pot $5.50 | Rake $0.25\n\
+Board [As 7d 2c]\n";
+
+        let mtt_src = "\
+PokerStars Hand #1002: Tournament #9001, $50+$50+$9 USD Hold'em No Limit - Level V (100/200) - 2026/05/01 12:05:00 UTC\n\
+Table '9001 1' 6-max Seat #1 is the button\n\
+Seat 1: HeroMtt (20000 in chips, $50.00 bounty)\n\
+Seat 2: OppSB (20000 in chips, $50.00 bounty)\n\
+Seat 3: OppBB (20000 in chips, $50.00 bounty)\n\
+HeroMtt: posts the ante 25\n\
+OppSB: posts the ante 25\n\
+OppBB: posts the ante 25\n\
+OppSB: posts small blind 100\n\
+OppBB: posts big blind 200\n\
+*** HOLE CARDS ***\n\
+Dealt to HeroMtt [Ac Kc]\n\
+HeroMtt: raises 250 to 450\n\
+OppSB: folds\n\
+OppBB: calls 250\n\
+*** FLOP *** [Kh 9d 4c]\n\
+OppBB: checks\n\
+HeroMtt: bets 350\n\
+OppBB: folds\n\
+Uncalled bet (350) returned to HeroMtt\n\
+HeroMtt collected 1075 from pot\n\
+*** SUMMARY ***\n\
+Total pot 1075 | Rake 0\n\
+Board [Kh 9d 4c]\n";
+
+        let plo_src = "\
+PokerStars Hand #1003:  Omaha Pot Limit (€0.50/€1.00 EUR) - 2026/05/01 12:10:00 UTC\n\
+Table 'PloTable' 6-max Seat #1 is the button\n\
+Seat 1: PloHero (€100.00 in chips)\n\
+Seat 2: PloOpp (€100.00 in chips)\n\
+PloHero: posts small blind €0.50\n\
+PloOpp: posts big blind €1.00\n\
+*** HOLE CARDS ***\n\
+Dealt to PloHero [As Kd Qs Jd]\n\
+PloHero: calls €0.50\n\
+PloOpp: checks\n\
+*** FLOP *** [Kh Qd 4s]\n\
+PloOpp: checks\n\
+PloHero: checks\n\
+*** TURN *** [Kh Qd 4s] [2c]\n\
+PloOpp: checks\n\
+PloHero: checks\n\
+*** RIVER *** [Kh Qd 4s 2c] [9h]\n\
+PloOpp: checks\n\
+PloHero: checks\n\
+*** SHOW DOWN ***\n\
+PloHero: shows [As Kd Qs Jd]\n\
+PloOpp: shows [9s 9d 8c 7c]\n\
+PloHero collected €1.90 from pot\n\
+*** SUMMARY ***\n\
+Total pot €2.00 | Rake €0.10\n\
+Board [Kh Qd 4s 2c 9h]\n";
+
+        let mut parsed_inputs = Vec::new();
+        for (idx, src) in [cash_src, mtt_src, plo_src].into_iter().enumerate() {
+            let mut raw = pd_parsers::parse_hand_auto(src).unwrap();
+            raw.raw_text.clear();
+            let mut ch = pd_model::canonicalize_and_verify(raw, 1, (idx + 1) as u32).unwrap();
+            pd_equity::classify::enrich_hand(&mut ch);
+            parsed_inputs.push(ch);
+        }
+        db.ingest_hands("no_raw.txt", parsed_inputs, vec![]).unwrap();
+
+        for uid in 1..=3u64 {
+            let stored = db.get_hand_by_uid(uid).unwrap().unwrap();
+            assert!(stored.raw_text.is_empty());
+            let hh = build_export_hh(&db, &stored, None);
+            assert!(hh.starts_with("PokerStars Hand #"), "bad header for uid={uid}: {hh}");
+            let parsed = pd_parsers::parse_hand_auto(&hh)
+                .unwrap_or_else(|e| panic!("synthesized HH for uid={uid} failed to parse ({e:?}):\n{hh}"));
+            assert_eq!(parsed.seats.len(), stored.players.len());
+            assert_eq!(parsed.game_type, GameType::from_u8(stored.hand.game_type));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_cf_dib_v3_header_and_bottom_up_bgra_layout() {
+        // 2x2 RGBA: top row Red, Green; bottom row Blue, White
+        let rgba = [
+            255, 0, 0, 255,   0, 255, 0, 255,
+            0, 0, 255, 255,   255, 255, 255, 255,
+        ];
+        let dib = build_cf_dib_v3(2, 2, &rgba);
+        assert_eq!(dib.len(), 40 + 16);
+        assert_eq!(u32::from_le_bytes(dib[0..4].try_into().unwrap()), 40);
+        assert_eq!(i32::from_le_bytes(dib[4..8].try_into().unwrap()), 2);
+        assert_eq!(i32::from_le_bytes(dib[8..12].try_into().unwrap()), 2);
+        assert_eq!(u16::from_le_bytes(dib[14..16].try_into().unwrap()), 32);
+        // Bottom row emitted first in bottom-up DIB: Blue (BGR=255,0,0), White (255,255,255)
+        assert_eq!(&dib[40..48], &[255, 0, 0, 255, 255, 255, 255, 255]);
+        // Top row emitted second: Red (BGR=0,0,255), Green (0,255,0)
+        assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 255, 0, 255]);
+    }
 }

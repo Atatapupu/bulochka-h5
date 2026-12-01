@@ -1985,12 +1985,31 @@ pub fn translate_h2n_expression_formula(raw: &str) -> String {
     translate_h2n_expression_formula_with_catalog(raw, &empty, &empty)
 }
 
+/// Extracts all numeric H2N3 stat IDs referenced by `Value(<id>)`, `Cases(<id>)`, `Opps(<id>)`,
+/// `WonHandCases(<id>)`, `WentToSDCases(<id>)`, `WonHandAtSDCases(<id>)`, `LostHandAtSDCases(<id>)`,
+/// `AmountWon(<id>)`, `AmountWonCurrency(<id>)`, and `ActionProfit(<id>)` inside an `.exst` formula.
+pub fn extract_h2n_formula_stat_ids(raw: &str) -> Vec<i32> {
+    let empty = BTreeSet::new();
+    let mut ids = Vec::new();
+    let _ = scan_h2n_expression_formula(raw, &empty, &empty, Some(&mut ids));
+    ids
+}
+
 /// Catalog-aware H2N3 formula rewriter resolving expression-to-expression IDs to `h2n_e_<id>`
 /// when an integer argument is absent from `filter_ids` and present in `expr_ids`.
 pub fn translate_h2n_expression_formula_with_catalog(
     raw: &str,
     filter_ids: &BTreeSet<i32>,
     expr_ids: &BTreeSet<i32>,
+) -> String {
+    scan_h2n_expression_formula(raw, filter_ids, expr_ids, None)
+}
+
+fn scan_h2n_expression_formula(
+    raw: &str,
+    filter_ids: &BTreeSet<i32>,
+    expr_ids: &BTreeSet<i32>,
+    mut collect_ids: Option<&mut Vec<i32>>,
 ) -> String {
     let bytes = raw.as_bytes();
     let len = bytes.len();
@@ -2046,6 +2065,11 @@ pub fn translate_h2n_expression_formula_with_catalog(
                     out.push_str(target_fn);
                     out.push('(');
                     if let Ok(fid) = arg_clean.parse::<i32>() {
+                        if let Some(ref mut list) = collect_ids {
+                            if !list.contains(&fid) {
+                                list.push(fid);
+                            }
+                        }
                         if !filter_ids.contains(&fid) && expr_ids.contains(&fid) {
                             out.push_str(&h2n_expr_stat_id(fid));
                         } else {

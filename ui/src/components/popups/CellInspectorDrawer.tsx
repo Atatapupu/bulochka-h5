@@ -699,8 +699,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                 onClick={onToggleWide}
                 title={
                   wide
-                    ? tr('Обычная ширина панели рук', 'Normal hands drawer width')
-                    : tr('Расширить панель с руками', 'Widen hands drawer')
+                    ? tr('Свернуть в одну колонку', 'Collapse to single column')
+                    : tr('Растянуть: аналитика слева, раздачи справа', 'Expand: analytics left, hands right')
                 }
                 aria-label={wide ? tr('Обычная ширина', 'Normal width') : tr('Шире', 'Wider')}
               >
@@ -867,7 +867,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
         ) : null}
       </div>
 
-      <div className="ins-body">
+      <div className={`ins-body ${data && !isExpression && !error ? 'has-split' : ''}`}>
         {error ? (
           <div className="pd-empty" style={{ color: 'var(--a-allin)' }}>
             {error}
@@ -971,6 +971,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           </div>
         ) : data ? (
           <>
+            <div className="ins-col-analytics">
             {/* PREFLOP ONLY: 13x13 Preflop Range Matrix (NEVER shown on postflop stats!) */}
             {isPreflop ? (
               <RangeMatrix13x13
@@ -1274,6 +1275,9 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
               </div>
             ) : null}
 
+            </div>
+
+            <div className="ins-col-hands">
             {/* Clickable Hand List */}
             <div className="ins-section">
               <div className="ins-sec-head" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -1577,6 +1581,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                   </button>
                 </div>
               ) : null}
+            </div>
             </div>
           </>
         ) : null}

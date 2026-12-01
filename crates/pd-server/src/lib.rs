@@ -191,6 +191,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Hand Viewer (H2N Plain + Visual Replayer + Optional Raw HH) & Batch Rail Previews
         .route("/hands/summaries", post(handlers_hands::batch_hand_summaries))
         .route("/hands/{uid}", get(handlers_hands::get_hand))
+        .route(
+            "/clipboard/image",
+            post(handlers_hands::copy_clipboard_image)
+                .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024)),
+        )
         // Optional Bulochka.gg Integration (100% user-initiated, local SQLite cache & anti-double-charge)
         .route("/bulochka/status", get(handlers_bulochka::get_status))
         .route("/bulochka/connect", post(handlers_bulochka::connect_key))

@@ -1178,6 +1178,7 @@ export interface HandDetailResponse {
   };
   has_raw_text?: boolean;
   raw_text: string | null;
+  export_hh?: string;
 }
 
 export interface PopupStatPageDto {

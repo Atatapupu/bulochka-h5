@@ -553,6 +553,10 @@ fn run() -> Result<()> {
     // Reveal the window only after dark titlebar & graphite WebView2 surface are ready (zero flash)
     window.set_visible(true);
     window.set_focus();
+    #[cfg(windows)]
+    {
+        let _ = win32::register_application_restart();
+    }
 
     let base_url = url;
     let devtools_enabled = env.devtools;
@@ -567,6 +571,7 @@ fn run() -> Result<()> {
     let mut webview_slot = Some(webview);
     let mut context_slot = Some(web_context);
     let mut server_slot = Some(server);
+    let mut single_guard_slot = _single_guard;
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -823,6 +828,7 @@ fn run() -> Result<()> {
                 if let Some(srv) = server_slot.take() {
                     srv.shutdown();
                 }
+                let _ = single_guard_slot.take();
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
@@ -837,6 +843,7 @@ fn run() -> Result<()> {
                 if let Some(srv) = server_slot.take() {
                     srv.shutdown();
                 }
+                let _ = single_guard_slot.take();
             }
             _ => {}
         }
@@ -1008,5 +1015,17 @@ mod tests {
         assert!(!is_external_http_url("http://[::1]:47895/"));
         assert!(!is_external_http_url("javascript:alert(1)"));
         assert!(!is_external_http_url("file:///C:/Windows/win.ini"));
+    }
+
+    #[test]
+    fn restart_manager_cli_flag_and_registration_work() {
+        let cli = DesktopCli::try_parse_from(["Hand2Note 5.exe", "--restarted"])
+            .expect("--restarted CLI flag should be accepted");
+        assert!(cli.restarted);
+        #[cfg(windows)]
+        assert!(
+            win32::register_application_restart(),
+            "RegisterApplicationRestart should succeed on Windows"
+        );
     }
 }

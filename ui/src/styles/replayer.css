@@ -1204,6 +1204,8 @@
 }
 
 .tbl-range {
+  --thumb-sz: 18px;
+  --scrubber-fill: calc(var(--thumb-sz) / 2 + (100% - var(--thumb-sz)) * var(--scrubber-ratio, 0));
   flex: 1 1 0;
   -webkit-appearance: none;
   appearance: none;
@@ -1212,8 +1214,8 @@
   background: linear-gradient(
     90deg,
     var(--accent) 0%,
-    var(--accent) var(--scrubber-pct, 0%),
-    var(--panel-3) var(--scrubber-pct, 0%),
+    var(--accent) var(--scrubber-fill),
+    var(--panel-3) var(--scrubber-fill),
     var(--panel-3) 100%
   );
   outline: none;
@@ -1223,8 +1225,8 @@
 .tbl-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 18px;
-  height: 18px;
+  width: var(--thumb-sz);
+  height: var(--thumb-sz);
   border-radius: 50%;
   background: var(--accent);
   border: 2px solid var(--panel);

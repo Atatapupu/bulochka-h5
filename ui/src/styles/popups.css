@@ -41,7 +41,11 @@
 }
 
 .pop-inspector-overlay.is-wide {
-  width: clamp(740px, 68vw, 1140px);
+  width: clamp(960px, 76vw, 1360px);
+}
+
+.pop-inspector-overlay.is-wide .h2n-ext-bar-wrap {
+  max-width: 300px;
 }
 
 .pop-menu-popover {
@@ -1000,6 +1004,42 @@
   display: grid;
   align-content: start;
   gap: 0;
+}
+
+.ins-col-analytics,
+.ins-col-hands {
+  display: contents;
+}
+
+@container (min-width: 900px) {
+  .pop-inspector-overlay.is-wide .ins-body.has-split {
+    display: grid;
+    grid-template-columns: minmax(430px, 520px) minmax(420px, 1fr);
+    align-content: stretch;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .pop-inspector-overlay.is-wide .ins-body.has-split .ins-col-analytics {
+    display: grid;
+    align-content: start;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 14px 14px;
+    border-right: 1px solid var(--line);
+  }
+
+  .pop-inspector-overlay.is-wide .ins-body.has-split .ins-col-hands {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 0 14px 14px;
+  }
+
+  .pop-inspector-overlay.is-wide .ins-body.has-split .ins-col-hands > .ins-section {
+    border-top: 0;
+  }
 }
 
 .ins-section {
@@ -2117,6 +2157,9 @@
   .pop-inspector-overlay {
     width: clamp(440px, 56vw, 680px);
   }
+  .pop-inspector-overlay.is-wide {
+    width: min(clamp(740px, 84vw, 980px), calc(100% - 20px));
+  }
   .pop-canvas-scroll.has-inspector {
     padding-right: clamp(460px, 57vw, 700px);
   }
@@ -2145,7 +2188,8 @@
   .pop-canvas-scroll.has-inspector {
     padding-right: 8px;
   }
-  .pop-inspector-overlay {
+  .pop-inspector-overlay,
+  .pop-inspector-overlay.is-wide {
     position: fixed;
     inset: 8px;
     width: auto;

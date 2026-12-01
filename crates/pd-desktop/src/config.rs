@@ -43,6 +43,10 @@ pub struct DesktopCli {
     /// Enable WebView2 developer tools even in Release builds.
     #[arg(long = "devtools")]
     pub devtools: bool,
+
+    /// Passed automatically by Windows Restart Manager when relaunching after an MSI upgrade.
+    #[arg(long = "restarted", hide = true)]
+    pub restarted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

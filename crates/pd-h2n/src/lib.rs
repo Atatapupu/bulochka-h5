@@ -13,10 +13,11 @@ pub mod xlsx;
 
 pub use compiler::{
     compile_board_tree, compile_h2n_expression, compile_h2n_expression_with_catalog,
-    compile_h2n_filter, compile_h2n_popup, compile_preflop_range_169, h2n_expr_stat_id,
-    h2n_filter_stat_id, h2n_pos_mask_to_pd_mask, popup_eval_context_from_results,
-    translate_h2n_expression_formula, translate_h2n_expression_formula_with_catalog,
-    CompilationReport, CompileError, CompiledH2nFilter, CompiledPopupBundle, FilterCompileNotes,
+    compile_h2n_filter, compile_h2n_popup, compile_preflop_range_169,
+    extract_h2n_formula_stat_ids, h2n_expr_stat_id, h2n_filter_stat_id, h2n_pos_mask_to_pd_mask,
+    popup_eval_context_from_results, translate_h2n_expression_formula,
+    translate_h2n_expression_formula_with_catalog, CompilationReport, CompileError,
+    CompiledH2nFilter, CompiledPopupBundle, FilterCompileNotes,
 };
 pub use config_importer::{
     import_hud_from_config, import_popup_from_config, scan_h2n3_config,
@@ -1996,5 +1997,156 @@ mod tests {
             opp_on.contains("Not(IsHeroByNickname)") && opp_on.contains(&format!("Not(HeroPosIn({}))", pd_stats::STRADDLE_POS_BIT)),
             "Hero p46 + p89 must compile to negated predicates: {opp_on}"
         );
+    }
+
+    #[test]
+    fn transitive_expression_and_formula_only_id_extraction() {
+        let ids = extract_h2n_formula_stat_ids(
+            "Value(738690887) * Value(-118346463) / 100 + Cases(42) + ActionProfit(738690887)",
+        );
+        assert_eq!(ids, vec![738690887, -118346463, 42]);
+
+        let filter_c = FilterEntity {
+            header: MultiEntityHeader {
+                id: 3001,
+                name: "LeafFilter".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // Both expressions deliberately omit `filter_ids` to test formula-scanning fallback,
+        // and Expr A references Expr B transitively!
+        let expr_b = ExpressionStatEntity {
+            header: MultiEntityHeader {
+                id: -2002,
+                name: "InnerExprB".into(),
+                ..Default::default()
+            },
+            expression: StatisticalExpression {
+                formula: "Value(3001) / 2".into(),
+                filter_ids: vec![],
+            },
+            was_encrypted: false,
+        };
+        let expr_a = ExpressionStatEntity {
+            header: MultiEntityHeader {
+                id: -2001,
+                name: "OuterExprA".into(),
+                ..Default::default()
+            },
+            expression: StatisticalExpression {
+                formula: "Value(-2002) * 10".into(),
+                filter_ids: vec![],
+            },
+            was_encrypted: false,
+        };
+
+        let profile = PopupProfile {
+            header: MultiEntityHeader {
+                id: 9901,
+                name: "TransitiveExprTest".into(),
+                ..Default::default()
+            },
+            popup: Popup {
+                id: 1,
+                is_vertical: false,
+                tabs_placement: PopupTabsPlacement::TopLeft,
+                background: None,
+                is_smaller_tabs_size: false,
+                stat_pages: vec![StatPage {
+                    header: MultiEntityHeader {
+                        id: 1,
+                        name: "Main".into(),
+                        ..Default::default()
+                    },
+                    title: "Main".into(),
+                    items: vec![StatPageItem {
+                        content: StatPageItemContent::StatsTable(StatsTable {
+                            row_count: 1,
+                            column_count: 1,
+                            cells: vec![StatsTableCell {
+                                row: 0,
+                                col: 0,
+                                row_span: 1,
+                                col_span: 1,
+                                // Deliberately mis-tagged as `Filter` to test fallback to `ExpressionStat`
+                                content: CellContent::Stat {
+                                    entity_kind: StatEntityKind::Filter,
+                                    entity_id: -2001,
+                                    color_ranges: vec![],
+                                    color_ranges_dependency_id: None,
+                                    do_not_show_vs_hero_in_scopes: false,
+                                    do_not_substitute_by_vs_hero: false,
+                                    font: None,
+                                    h_align: HAlign::Center,
+                                    v_align: VAlign::Center,
+                                    assigned_popup_id: None,
+                                    is_popup_assigned: false,
+                                },
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                }],
+            },
+            was_encrypted: false,
+        };
+
+        let mut catalog = H2nConfigCatalog::default();
+        catalog.popups.push(CatalogProfileEntry {
+            path: std::path::PathBuf::from("TransitiveExprTest[9901].profile"),
+            profile,
+        });
+        catalog.popups_by_id.insert(9901, 0);
+        catalog.decoded_filters.insert(3001, filter_c);
+        catalog.decoded_expressions.insert(-2002, expr_b);
+        catalog.decoded_expressions.insert(-2001, expr_a);
+
+        let imported = import_popup_from_config(&catalog, "9901").unwrap();
+        assert!(imported.missing_filter_ids.is_empty(), "{:?}", imported.missing_filter_ids);
+        assert!(imported.missing_expression_ids.is_empty(), "{:?}", imported.missing_expression_ids);
+        assert!(imported.expressions.contains_key(&-2001));
+        assert!(imported.expressions.contains_key(&-2002));
+        assert!(imported.filters.contains_key(&3001));
+        assert!(matches!(
+            imported.pages[0].cells[0].content,
+            ImportedCellKind::ExpressionStat {
+                expression_id: -2001,
+                resolved: true,
+                ..
+            }
+        ));
+
+        let compiled = compile_h2n_popup(&imported);
+        assert_eq!(compiled.report.expressions_failed, 0);
+        assert_eq!(compiled.report.expressions_compiled, 2);
+        assert!(compiled.registry.get("h2n_e_-2001").is_some());
+        assert!(compiled.registry.get("h2n_e_-2002").is_some());
+        assert!(compiled.registry.get("h2n_f_3001").is_some());
+
+        if Path::new(H2N_CONFIG_DIR).is_dir() {
+            let real_cat = scan_h2n3_config(H2N_CONFIG_DIR).unwrap();
+            let mvp_tot = import_popup_from_config(&real_cat, "484872724").unwrap();
+            assert!(mvp_tot.missing_filter_ids.is_empty());
+            assert!(mvp_tot.missing_expression_ids.is_empty());
+            let bundle = compile_h2n_popup(&mvp_tot);
+            assert_eq!(bundle.report.expressions_failed, 0);
+            for eid in [
+                -1491255735i32,
+                1929392970,
+                -519355939,
+                984747774,
+                1792038282,
+                -1294924078,
+                1744676618,
+            ] {
+                assert!(
+                    bundle.registry.get(&h2n_expr_stat_id(eid)).is_some(),
+                    "4bet [Range] expr {eid} missing from registry"
+                );
+            }
+        }
     }
 }

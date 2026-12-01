@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
-import { Check, Copy, FileText, Image as ImageIcon, Sparkles } from 'lucide-react';
+import { Check, Copy, Image as ImageIcon, Sparkles } from 'lucide-react';
+import { api } from '../../api/client';
 import type { HandDetailResponse, PlainStreetItem } from '../../api/types';
 import { useI18n } from '../../i18n';
 import {
@@ -43,8 +44,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
-  const [showRaw, setShowRaw] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<'plain' | 'raw' | null>(null);
+  const [copiedKey, setCopiedKey] = useState<'raw' | 'png' | null>(null);
   const playersWord = (n: number) =>
     lang === 'en' ? (n === 1 ? 'player' : 'players') : ruPlural(n, 'игрок', 'игрока', 'игроков');
   const foldsWord = (n: number) =>
@@ -149,7 +149,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
     return parts.join(' ');
   };
 
-  const copyText = async (text: string, which: 'plain' | 'raw') => {
+  const copyText = async (text: string, which: 'raw') => {
     let ok = false;
     try {
       await navigator.clipboard.writeText(text);
@@ -172,12 +172,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
     }
     if (ok) {
       setCopiedKey(which);
-      onNotify?.(
-        'good',
-        which === 'plain'
-          ? tr('Текст раздачи скопирован', 'Hand summary copied')
-          : tr('Сырой HH (CRLF) скопирован', 'Raw HH (CRLF) copied')
-      );
+      onNotify?.('good', tr('Исходник раздачи скопирован', 'Hand history copied'));
       window.setTimeout(() => setCopiedKey(null), 1600);
     } else {
       onNotify?.('bad', tr('Не удалось скопировать в буфер обмена', 'Failed to copy to clipboard'));
@@ -191,65 +186,28 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
   const rakeBb = hand.bb > 0 ? hand.rake / hand.bb : 0;
   const splashBb = hand.bb > 0 ? hand.splash / hand.bb : 0;
 
-  const buildPlainCopyText = (): string => {
-    const out: string[] = [];
-    out.push(stakesHeader);
-    out.push(
-      `${hand.n_players} ${playersWord(hand.n_players)}, ${fmtDate(hand.timestamp_utc, true, lang)}, ${roomLabel(hand.room)}`
-    );
-    for (const s of orderedSeats) {
-      const cards = s.hole_cards.length > 0 && isFocusSeat(s) ? ` [${s.hole_cards.join(' ')}]` : '';
-      const stackText =
-        unitMode === 'bb'
-          ? `${Math.round(s.starting_stack_bb)} bb`
-          : `${fmtMoney(s.starting_stack, chipCurrency)} (${Math.round(s.starting_stack_bb)} bb)`;
-      const koText = s.bounty > 0 ? ` (KO ${fmtBounty(s.bounty)})` : '';
-      out.push(`${s.position.padEnd(5)} ${dispName(s.player_name)} ${stackText}${koText}${cards}`);
-    }
-    for (const st of hand.plain_view.streets) {
-      const bStr = st.board_cards.length ? ` [${st.board_cards.join(' ')}]` : '';
-      out.push(
-        `\n--- ${streetLabelRu(st.street, lang).toUpperCase()} (${st.players_count} ${playersWord(st.players_count)}, ${fmtAmt(st.initial_pot, st.initial_pot_bb)})${bStr} ---`
-      );
-      const parts = st.items.map((it) =>
-        it.kind === 'collapsed_folds'
-          ? `${it.count} ${foldsWord(it.count)}`
-          : `${dispName(it.actor_name)} ${formatPlainActionRu(it)}`
-      );
-      if (parts.length > 0) out.push(parts.join(', '));
-    }
-    out.push(`\n${tr('Итог', 'Summary')}:`);
-    for (const w of hand.plain_view.result.winners) {
-      const cards = w.hole_cards.length ? ` [${w.hole_cards.join(' ')}]` : '';
-      out.push(`  ${dispName(w.player_name)}${cards} ${formatWinnerOutcome(w, false)}`);
-    }
-    for (const sd of hand.plain_view.result.showdown) {
-      if (
-        !hand.plain_view.result.winners.some(
-          (w) => w.player_name === sd.player_name && w.hole_cards.length > 0
-        )
-      ) {
-        out.push(`  ${dispName(sd.player_name)} [${sd.hole_cards.join(' ')}]`);
-      }
-    }
-    if (hand.total_pot > 0 || hand.rake > 0 || hand.splash > 0) {
-      const metaParts = [`${tr('Банк:', 'Pot:')} ${fmtAmt(hand.total_pot, hand.total_pot_bb)}`];
-      if (hand.rake > 0) metaParts.push(`${tr('Рейк:', 'Rake:')} ${fmtAmt(hand.rake, rakeBb)}`);
-      if (hand.splash > 0) metaParts.push(`${tr('Сплеш:', 'Splash:')} ${fmtAmt(hand.splash, splashBb)}`);
-      out.push(`  ${metaParts.join(' · ')}`);
-    }
-    return out.join('\n');
-  };
+  const rawSource =
+    hand.raw_text && hand.raw_text.trim().length > 0
+      ? hand.raw_text
+      : (hand.export_hh ?? '');
 
-  const hasRawText = Boolean((hand.has_raw_text ?? true) && hand.raw_text && hand.raw_text.trim().length > 0);
-
-  const handleCopyRawCrlf = () => {
-    if (!hand.raw_text) return;
-    const crlf = hand.raw_text.replace(/\r?\n/g, '\r\n');
+  const handleCopySource = () => {
+    if (!rawSource.trim()) return;
+    const crlf = rawSource.replace(/\r?\n/g, '\r\n');
     void copyText(crlf, 'raw');
   };
 
-  const handleDownloadCardPng = () => {
+  const encodeUint8Base64 = (bytes: Uint8Array | Uint8ClampedArray): string => {
+    let bin = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const sub = bytes.subarray(i, i + chunkSize);
+      bin += String.fromCharCode(...sub);
+    }
+    return btoa(bin);
+  };
+
+  const handleCopyCardPng = async () => {
     const W = 520;
     const lines: Array<{ text: string; color: string; bold?: boolean; size?: number }> = [];
     lines.push({ text: stakesHeader, color: '#ffffff', bold: true, size: 17 });
@@ -352,15 +310,48 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
       y += sz + 7;
     }
 
-    const url = canvas.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `hand_${hand.hand_uid}.png`;
-    a.click();
-    onNotify?.(
-      'good',
-      tr(`Скрин карты hand_${hand.hand_uid}.png сохранён`, `Saved card PNG hand_${hand.hand_uid}.png`)
-    );
+    let copied = false;
+    try {
+      const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      const rgba_base64 = encodeUint8Base64(imgData);
+      const dataUrl = canvas.toDataURL('image/png');
+      const png_base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : undefined;
+      const res = await api.copyImageToClipboard({
+        width: canvas.width,
+        height: canvas.height,
+        rgba_base64,
+        png_base64,
+      });
+      copied = Boolean(res?.ok);
+    } catch {
+      copied = false;
+    }
+
+    if (!copied && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+      try {
+        const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (blob) {
+          await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedKey('png');
+      onNotify?.(
+        'good',
+        tr('Скрин раздачи скопирован в буфер обмена', 'Hand card copied to clipboard')
+      );
+      window.setTimeout(() => setCopiedKey(null), 1600);
+    } else {
+      onNotify?.(
+        'bad',
+        tr('Не удалось скопировать скрин в буфер обмена', 'Failed to copy hand image to clipboard')
+      );
+    }
   };
 
   return (
@@ -611,19 +602,6 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         </div>
       </div>
 
-      {/* Raw HH Text Drawer (only when raw text was stored) */}
-      {showRaw && hasRawText ? (
-        <div className="h2n-raw-wrap">
-          <div className="h2n-raw-head">
-            <span className="faint" style={{ fontSize: 11.5 }}>{tr('Исходный текст раздачи', 'Raw Hand History')}</span>
-            <button type="button" className="pd-btn xs ghost" onClick={handleCopyRawCrlf}>
-              {copiedKey === 'raw' ? <Check size={12} /> : <Copy size={12} />}
-              {tr('Копировать HH', 'Copy HH')}
-            </button>
-          </div>
-          <pre className="h2n-raw-pre">{hand.raw_text}</pre>
-        </div>
-      ) : null}
       </div>
 
       {/* Pinned Bottom Footer (always visible without scrolling!) */}
@@ -631,30 +609,24 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         <button
           type="button"
           className="pd-btn sm gold"
-          onClick={() => void copyText(buildPlainCopyText(), 'plain')}
+          disabled={!rawSource.trim()}
+          onClick={handleCopySource}
+          title={tr(
+            'Скопировать исходник раздачи (для GTO Wizard, HRC, H2N)',
+            'Copy raw hand history (for GTO Wizard, HRC, H2N)'
+          )}
         >
-          {copiedKey === 'plain' ? <Check size={14} /> : <Copy size={14} />}
+          {copiedKey === 'raw' ? <Check size={14} /> : <Copy size={14} />}
           {tr('Копировать', 'Copy')}
         </button>
-        {hasRawText ? (
-          <button
-            type="button"
-            className={`pd-btn sm ${showRaw ? 'active' : ''}`}
-            aria-pressed={showRaw}
-            onClick={() => setShowRaw((v) => !v)}
-          >
-            <FileText size={14} />
-            {tr('Исходник', 'Raw HH')}
-          </button>
-        ) : null}
         <button
           type="button"
           className="pd-btn sm ghost"
           style={{ flex: 'none', padding: '0 10px' }}
-          onClick={handleDownloadCardPng}
-          title={tr('Сохранить карточку раздачи как PNG', 'Save hand card as PNG')}
+          onClick={() => void handleCopyCardPng()}
+          title={tr('Скопировать скрин раздачи в буфер обмена', 'Copy hand card image to clipboard')}
         >
-          <ImageIcon size={13} />
+          {copiedKey === 'png' ? <Check size={13} /> : <ImageIcon size={13} />}
           PNG
         </button>
         {showBulochkaPromoBtn && onOpenBulochka ? (

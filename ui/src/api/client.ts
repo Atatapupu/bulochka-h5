@@ -533,6 +533,17 @@ export const api = {
       { signal }
     ),
 
+  copyImageToClipboard: (payload: {
+    width: number;
+    height: number;
+    rgba_base64: string;
+    png_base64?: string;
+  }) =>
+    requestJson<{ ok: boolean; unsupported: boolean }>('/api/clipboard/image', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   getHandSummaries: (handUids: number[], targetPlayerId?: number | null, signal?: AbortSignal) =>
     requestJson<{ items: HandPreviewItemDto[] }>('/api/hands/summaries', {
       method: 'POST',

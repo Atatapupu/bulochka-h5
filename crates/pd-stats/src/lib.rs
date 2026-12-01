@@ -2877,4 +2877,143 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn verify_deterministic_pagination_for_subject(
+        db: &Database,
+        reg: &StatRegistry,
+        subject: &Subject,
+        label: &str,
+    ) {
+        let qf = QueryFilter::new();
+        let dd_filter = DrilldownFilter::none();
+        let full = query_stat_hands(
+            db,
+            reg,
+            subject,
+            &qf,
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &dd_filter,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(full.total_count, 720, "{label}: full scan must see all 720 CBET_FLOP hands");
+        let full_keys: Vec<(u64, u64, u8)> = full
+            .hands
+            .iter()
+            .map(|h| (h.hand_uid, h.player_id, h.seat_idx))
+            .collect();
+
+        for (offset, limit) in [(0usize, 15usize), (15usize, 15usize), (490usize, 30usize)] {
+            let expected = &full_keys[offset..offset + limit];
+            let mut prev_page: Option<Vec<(u64, u64, u8)>> = None;
+            for rep in 0..10 {
+                let res = query_stat_hands(
+                    db,
+                    reg,
+                    subject,
+                    &qf,
+                    "CBET_FLOP",
+                    HandSet::Action,
+                    None,
+                    &dd_filter,
+                    limit,
+                    offset,
+                )
+                .unwrap();
+                let keys: Vec<(u64, u64, u8)> = res
+                    .hands
+                    .iter()
+                    .map(|h| (h.hand_uid, h.player_id, h.seat_idx))
+                    .collect();
+                assert_eq!(
+                    keys.as_slice(),
+                    expected,
+                    "{label} rep={rep} offset={offset} limit={limit} drifted from full global sort"
+                );
+                if let Some(ref prev) = prev_page {
+                    assert_eq!(&keys, prev, "{label} rep={rep} unstable across repeats");
+                }
+                prev_page = Some(keys);
+            }
+        }
+
+        // Explicitly check zero overlap across adjacent pages (offset=0..50 vs 50..100).
+        let p0 = query_stat_hands(db, reg, subject, &qf, "CBET_FLOP", HandSet::Action, None, &dd_filter, 50, 0).unwrap();
+        let p1 = query_stat_hands(db, reg, subject, &qf, "CBET_FLOP", HandSet::Action, None, &dd_filter, 50, 50).unwrap();
+        let set0: std::collections::HashSet<u64> = p0.hands.iter().map(|h| h.hand_uid).collect();
+        let set1: std::collections::HashSet<u64> = p1.hands.iter().map(|h| h.hand_uid).collect();
+        assert_eq!(set0.len(), 50);
+        assert_eq!(set1.len(), 50);
+        assert!(set0.is_disjoint(&set1), "{label}: adjacent pages must never overlap");
+    }
+
+    fn ingest_overlapping_cbet_segments(db: &mut Database, n_segments: u32, hands_per_seg: u32) {
+        let bb = 10_000;
+        let base_ts = 1_700_900_000i64;
+        for seg_i in 0..n_segments {
+            let mut seg_hands = Vec::with_capacity(hands_per_seg as usize);
+            for j in 0..hands_per_seg {
+                let g_idx = seg_i * hands_per_seg + j;
+                // Deliberately interleave & overlap timestamp ranges across segments AND out-of-order within segment!
+                let scrambled = ((j * 7 + seg_i * 3) % hands_per_seg) as i64;
+                let ts = base_ts + ((seg_i as i64) * 20 + scrambled) * 60 + ((j % 3) as i64);
+                let evs = vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    raise_ev(1, Street::Preflop, 25_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Collect, 55_000),
+                ];
+                seg_hands.push(mk_hand(
+                    &format!("ov_{n_segments}_{g_idx}"),
+                    ts,
+                    Room::PokerStars,
+                    GameFormat::Cash,
+                    bb,
+                    vec![
+                        seat(1, "HeroDet", 100 * bb, "Ah Kd"),
+                        seat(2, "SbV", 100 * bb, ""),
+                        seat(3, "BbV", 100 * bb, ""),
+                    ],
+                    evs,
+                    "As 7d 2c",
+                    0,
+                ));
+            }
+            db.ingest_hands(&format!("ov_{n_segments}_{seg_i}.txt"), seg_hands, vec![])
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn drilldown_pagination_deterministic_across_all_three_scan_paths() {
+        let reg = canonical_pack();
+
+        // Path A (`> 8` segments player) and Path C (`AllPlayers` pool) with 12 overlapping segments x 60 = 720 hands (> 500 cap!).
+        let dir12 = temp_db_dir("dd_det_gt8");
+        let mut db12 = Database::open_or_create(&dir12).unwrap();
+        ingest_overlapping_cbet_segments(&mut db12, 12, 60);
+        assert_eq!(db12.segments().len(), 12);
+        let hero12 = db12.resolve_player_id(Room::PokerStars, "HeroDet").unwrap().unwrap();
+        verify_deterministic_pagination_for_subject(&db12, &reg, &Subject::player(hero12), "player>8segs");
+        verify_deterministic_pagination_for_subject(&db12, &reg, &Subject::AllPlayers, "pool12segs");
+        let _ = std::fs::remove_dir_all(&dir12);
+
+        // Path B (`<= 8` segments player) with 4 overlapping segments x 180 = 720 hands (> 500 cap!).
+        let dir4 = temp_db_dir("dd_det_le8");
+        let mut db4 = Database::open_or_create(&dir4).unwrap();
+        ingest_overlapping_cbet_segments(&mut db4, 4, 180);
+        assert_eq!(db4.segments().len(), 4);
+        let hero4 = db4.resolve_player_id(Room::PokerStars, "HeroDet").unwrap().unwrap();
+        verify_deterministic_pagination_for_subject(&db4, &reg, &Subject::player(hero4), "player<=8segs");
+        let _ = std::fs::remove_dir_all(&dir4);
+    }
 }

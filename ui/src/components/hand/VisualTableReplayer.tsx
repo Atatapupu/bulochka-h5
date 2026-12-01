@@ -865,11 +865,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             value={Math.max(0, snapshot.clampedIdx)}
             style={
               {
-                '--scrubber-pct': `${
+                '--scrubber-ratio':
                   hand.steps.length > 1
-                    ? Math.round((Math.max(0, snapshot.clampedIdx) / (hand.steps.length - 1)) * 100)
-                    : 0
-                }%`,
+                    ? Math.max(0, snapshot.clampedIdx) / (hand.steps.length - 1)
+                    : 0,
               } as React.CSSProperties
             }
             onChange={(e) => {

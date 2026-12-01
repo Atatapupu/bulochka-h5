@@ -21,8 +21,9 @@ use pd_model::{
     Room, Street, UNIT_SCALE,
 };
 use pd_stats::{
-    canonical_pack, compute_cell_distribution, default_registry, portrait_cubes_pack,
-    query_stat_hands, CellDistributionRequest, DrilldownFilter, HandSet, QueryFilter, StatEngine,
+    canonical_pack, compute_cell_distribution, compute_cell_distribution_with_hands,
+    default_registry, portrait_cubes_pack, query_stat_hands, CellDistributionRequest,
+    DrilldownFilter, HandSet, InlineDrilldownSpec, QueryFilter, SizingBasis, StatDef, StatEngine,
     Subject,
 };
 use pd_storage::Database;
@@ -1077,30 +1078,60 @@ pub extern "C" fn pd_inspect_cell_json(
         .unwrap_or(0);
 
     let reg = default_registry();
-    let dist = match compute_cell_distribution(&handle.db, &reg, &subject, &query, stat_id, &dist_req)
-    {
-        Ok(d) => d,
-        Err(e) => return err_json(format!("compute_cell_distribution failed: {e}")),
-    };
+    let can_inline = include_hands
+        && minus_stat_id.is_none()
+        && dd_filter.bucket_index.is_none()
+        && !dd_filter.has_combo_filter()
+        && dd_filter.postflop_category.is_none()
+        && dd_filter.hand_class_slot.is_none()
+        && matches!(reg.get(stat_id), Some(StatDef::Plain(_)));
 
-    let hands = if include_hands {
-        match query_stat_hands(
+    let (dist, hands) = if can_inline {
+        let inline_spec = InlineDrilldownSpec {
+            set: hand_set,
+            only_with_hole_cards: dd_filter.only_with_hole_cards,
+            sizing_basis: dd_filter.sizing_basis.unwrap_or(SizingBasis::AmountToPot),
+            is_facing_bet: dd_filter.is_facing_bet,
+            limit,
+            offset,
+        };
+        match compute_cell_distribution_with_hands(
             &handle.db,
             &reg,
             &subject,
             &query,
             stat_id,
-            hand_set,
-            minus_stat_id,
-            &dd_filter,
-            limit,
-            offset,
+            &dist_req,
+            Some(&inline_spec),
         ) {
-            Ok(dd) => Some(dd),
-            Err(e) => return err_json(format!("query_stat_hands failed: {e}")),
+            Ok((d, h_opt)) => (d, h_opt),
+            Err(e) => return err_json(format!("compute_cell_distribution failed: {e}")),
         }
     } else {
-        None
+        let dist = match compute_cell_distribution(&handle.db, &reg, &subject, &query, stat_id, &dist_req) {
+            Ok(d) => d,
+            Err(e) => return err_json(format!("compute_cell_distribution failed: {e}")),
+        };
+        let hands = if include_hands {
+            match query_stat_hands(
+                &handle.db,
+                &reg,
+                &subject,
+                &query,
+                stat_id,
+                hand_set,
+                minus_stat_id,
+                &dd_filter,
+                limit,
+                offset,
+            ) {
+                Ok(dd) => Some(dd),
+                Err(e) => return err_json(format!("query_stat_hands failed: {e}")),
+            }
+        } else {
+            None
+        };
+        (dist, hands)
     };
 
     ok_value(serde_json::json!({

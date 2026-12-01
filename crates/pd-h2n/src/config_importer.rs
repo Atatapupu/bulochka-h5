@@ -760,33 +760,57 @@ fn resolve_popup_tree(
 
     walk_popup_pages(catalog, popup, "", None, &mut acc);
 
-    let expr_ids: Vec<i32> = acc.referenced_expressions.iter().copied().collect();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(4)
         .build()
         .expect("failed to build rayon pool");
 
-    let resolved_exprs: Vec<(i32, Option<ExpressionStatEntity>)> = pool.install(|| {
-        expr_ids
-            .into_par_iter()
-            .map(|id| match catalog.resolve_expression(id) {
-                Some(Ok(ex)) => (id, Some(ex)),
-                _ => (id, None),
-            })
-            .collect()
-    });
-
     let mut expressions = BTreeMap::new();
     let mut missing_expression_ids = Vec::new();
-    for (id, maybe_ex) in resolved_exprs {
-        match maybe_ex {
-            Some(ex) => {
-                for &dep_fid in &ex.expression.filter_ids {
-                    acc.referenced_filters.insert(dep_fid);
+    let mut visited_exprs: BTreeSet<i32> = BTreeSet::new();
+    let mut pending_exprs: Vec<i32> = acc.referenced_expressions.iter().copied().collect();
+    for &id in &pending_exprs {
+        visited_exprs.insert(id);
+    }
+
+    while !pending_exprs.is_empty() {
+        let batch = std::mem::take(&mut pending_exprs);
+        let resolved_exprs: Vec<(i32, Option<ExpressionStatEntity>)> = pool.install(|| {
+            batch
+                .into_par_iter()
+                .map(|id| match catalog.resolve_expression(id) {
+                    Some(Ok(ex)) => (id, Some(ex)),
+                    _ => (id, None),
+                })
+                .collect()
+        });
+
+        for (id, maybe_ex) in resolved_exprs {
+            match maybe_ex {
+                Some(ex) => {
+                    let mut deps: BTreeSet<i32> = ex.expression.filter_ids.iter().copied().collect();
+                    deps.extend(crate::compiler::extract_h2n_formula_stat_ids(
+                        &ex.expression.formula,
+                    ));
+                    for dep_id in deps {
+                        if catalog.filter_index.contains_key(&dep_id)
+                            || catalog.decoded_filters.contains_key(&dep_id)
+                        {
+                            acc.referenced_filters.insert(dep_id);
+                        } else if catalog.expression_index.contains_key(&dep_id)
+                            || catalog.decoded_expressions.contains_key(&dep_id)
+                        {
+                            if visited_exprs.insert(dep_id) {
+                                pending_exprs.push(dep_id);
+                            }
+                        } else {
+                            acc.referenced_filters.insert(dep_id);
+                        }
+                    }
+                    expressions.insert(id, ex);
                 }
-                expressions.insert(id, ex);
+                None => missing_expression_ids.push(id),
             }
-            None => missing_expression_ids.push(id),
         }
     }
 
@@ -1304,9 +1328,10 @@ fn append_stats_table_cells(
                             }
                         }
                         StatEntityKind::Filter | StatEntityKind::Unknown => {
-                            if *entity_kind == StatEntityKind::Unknown
-                                && !catalog.filter_index.contains_key(entity_id)
-                                && catalog.expression_index.contains_key(entity_id)
+                            if !(catalog.filter_index.contains_key(entity_id)
+                                || catalog.decoded_filters.contains_key(entity_id))
+                                && (catalog.expression_index.contains_key(entity_id)
+                                    || catalog.decoded_expressions.contains_key(entity_id))
                             {
                                 acc.referenced_expressions.insert(*entity_id);
                                 ImportedCellKind::ExpressionStat {
