@@ -1,10 +1,14 @@
 use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, AllInMode, CompiledFilter, QueryFilter, Subject};
-use pd_equity::classify::{classify_hand, unpack_draws, unpack_hand_class, unpack_postflop_category};
+use pd_equity::classify::{
+    classify_hand, classify_omaha_made, omaha_draws, unpack_draws, unpack_hand_class,
+    unpack_postflop_category, OmahaMade,
+};
 use pd_equity::ffi::{eval_cards, score_category};
+use pd_equity::plo::eval_omaha_best_combo;
 use pd_model::{
-    ev_flags, hand_flags, pf_flags, ratio_bp, ActionKind, Card, EventV2Rec, GameFormat, HandRec,
-    PlayerHandRec, Position, Street, Units, UNIT_SCALE,
+    ev_flags, hand_flags, pf_flags, ratio_bp, ActionKind, Card, EventV2Rec, GameFormat, GameType,
+    HandRec, PlayerHandRec, Position, Street, Units, UNIT_SCALE,
 };
 use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
@@ -3122,6 +3126,7 @@ fn extract_cat_and_pairs(cards: &[Card]) -> (u8, u8, u8, u32) {
 }
 
 /// Exact Hand2Note 3 `RelevantHandValue` evaluator verified against `h2nmask.cjs` & H2N3 PG.
+/// Supports NLH (2 hole cards) and Omaha (PLO4 / PLO5 / PLO6 with exact 2-hole + 3-board rules).
 fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, mask: u64) -> bool {
     if mask == 0 || player.hole_len < 2 {
         return false;
@@ -3135,11 +3140,6 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
     if (hand.board_lens[0] as usize) < need_board {
         return false;
     }
-    let h0 = Card(player.hole_cards[0]);
-    let h1 = Card(player.hole_cards[1]);
-    if !h0.is_valid() || !h1.is_valid() {
-        return false;
-    }
     let mut board = [Card::NONE; 5];
     for i in 0..need_board {
         let c = Card(hand.boards[i]);
@@ -3149,6 +3149,20 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
         board[i] = c;
     }
     let bslice = &board[..need_board];
+
+    let game_type = GameType::from_u8(hand.game_type);
+    let hlen = (player.hole_len as usize).min(6);
+    let is_omaha = matches!(game_type, GameType::Plo4 | GameType::Plo5 | GameType::Plo6)
+        || hlen >= 4;
+    if is_omaha {
+        return eval_h2n_hand_mask_omaha(bslice, player, game_type, mask);
+    }
+
+    let h0 = Card(player.hole_cards[0]);
+    let h1 = Card(player.hole_cards[1]);
+    if !h0.is_valid() || !h1.is_valid() {
+        return false;
+    }
     let mut all = [Card::NONE; 7];
     all[0] = h0;
     all[1] = h1;
@@ -3317,6 +3331,146 @@ fn eval_h2n_hand_mask(hand: &HandRec, player: &PlayerHandRec, street: Street, ma
     if hi == 12 {
         // Note: `AirKx` is `Air (1) AND_NOT AceHigh (2)` -> for Air hands `bit 1` is already set iff `hi == 12`.
         let _ = lo;
+    }
+
+    (bits & mask) != 0
+}
+
+/// Exact Hand2Note 3 `RelevantHandValue` evaluator for Omaha (PLO4 / PLO5 / PLO6).
+/// Enforces exact `2 hole + 3 board` evaluation across all 4..=6 hole cards.
+fn eval_h2n_hand_mask_omaha(
+    bslice: &[Card],
+    player: &PlayerHandRec,
+    game_type: GameType,
+    mask: u64,
+) -> bool {
+    let hlen = (player.hole_len as usize).min(6);
+    let min_hole = (game_type.hole_card_count() as usize).max(4);
+    if hlen < min_hole {
+        return false;
+    }
+
+    let mut hole = [Card::NONE; 6];
+    for i in 0..hlen {
+        let c = Card(player.hole_cards[i]);
+        if !c.is_valid() {
+            return false;
+        }
+        hole[i] = c;
+    }
+    let hslice = &hole[..hlen];
+
+    let Ok((sc, best_pair, best_board)) = eval_omaha_best_combo(hslice, bslice) else {
+        return false;
+    };
+    let cat = score_category(sc);
+    let made = classify_omaha_made(best_pair, best_board, cat);
+
+    let mut b_cnt = [0u8; 13];
+    for &c in bslice {
+        b_cnt[c.rank() as usize] += 1;
+    }
+    let mut uniq = [0u8; 5];
+    let mut n_uniq = 0usize;
+    for r in (0..13u8).rev() {
+        if b_cnt[r as usize] > 0 {
+            uniq[n_uniq] = r;
+            n_uniq += 1;
+        }
+    }
+    let u0 = uniq[0];
+    let u1 = if n_uniq > 1 { uniq[1] } else { u0 };
+    let b_min = uniq[n_uniq - 1];
+
+    let is_air = made == OmahaMade::Air;
+    let mut bits = 0u64;
+
+    match made {
+        OmahaMade::Air => {
+            bits |= 1 << 0; // Air
+            let hi = hslice.iter().map(|c| c.rank()).max().unwrap_or(0);
+            match hi {
+                12 => bits |= 1 << 1, // AceHigh
+                11 => bits |= 1 << 2, // KingHigh
+                10 => bits |= 1 << 3, // QueenHigh
+                _ => bits |= 1 << 4,  // JackHighOrLower
+            }
+            let overs = hslice.iter().filter(|c| c.rank() > u0).count().min(2);
+            match overs {
+                2 => bits |= 1 << 5, // AirWithTwoOvercards
+                1 => bits |= 1 << 6, // AirWithOneOvercard
+                _ => bits |= 1 << 7, // AirWithNoOvercards
+            }
+        }
+        OmahaMade::BoardHitPair {
+            pair_rank: hr,
+            kicker: kick,
+        } => {
+            let uidx = uniq[..n_uniq]
+                .iter()
+                .position(|&x| x == hr)
+                .unwrap_or(0);
+            if uidx >= 2 || (hr <= 3 && hr != u0) {
+                bits |= 1 << 10; // LowPair
+            }
+            if uidx == 0 {
+                bits |= 1 << 8; // TopPair
+                if kick == 12 || (hr == 12 && kick == 11) {
+                    bits |= 1 << 11; // TopPairTopKicker
+                } else if kick >= 10 {
+                    bits |= 1 << 12; // TopPairSecondKicker
+                } else {
+                    bits |= 1 << 13; // TopPairThirdOrLessKicker
+                }
+            } else if uidx == 1 {
+                bits |= 1 << 9; // MiddlePair
+                if kick == 12 || (u0 == 12 && kick == 11) {
+                    bits |= 1 << 14; // MiddlePairTopKicker
+                }
+            }
+        }
+        OmahaMade::PocketPair(pr) => {
+            if pr > u0 {
+                bits |= 1 << 15; // OverPair
+            } else if (pr <= 3 && pr < u0) || pr < b_min || pr < u1 {
+                bits |= 1 << 17; // PocketLowPair
+            } else {
+                bits |= 1 << 16; // PocketMiddlePair
+            }
+        }
+        OmahaMade::TwoPair => bits |= 1 << 18,       // TwoPairs
+        OmahaMade::Trips => bits |= 1 << 34,         // Trips
+        OmahaMade::Set => bits |= 1 << 35,           // Set
+        OmahaMade::Straight => bits |= 1 << 19,      // Straight
+        OmahaMade::Flush => bits |= 1 << 20,         // Flush
+        OmahaMade::FullHousePlus => bits |= 1 << 21, // FullHouseOrQuads
+    }
+
+    // Draw bits only if requested and on flop/turn (bits 22..=28).
+    const DRAW_BITS_MASK: u64 = 0x7Fu64 << 22;
+    if bslice.len() < 5 && (mask & DRAW_BITS_MASK) != 0 {
+        let (fd, nut_fd, bdfd, straight_ranks) = omaha_draws(hslice, bslice, cat);
+        if fd {
+            bits |= 1 << 24; // FlushDraw
+            if nut_fd {
+                bits |= 1 << 26; // AceHighFlushDraw
+            }
+        }
+        if straight_ranks >= 2 {
+            bits |= 1 << 25; // StraightDraw
+        } else if straight_ranks == 1 {
+            bits |= 1 << 27; // Gutshot
+        }
+        if bdfd {
+            bits |= 1 << 28; // BackdoorFlushDraw
+        }
+        if fd && straight_ranks >= 1 {
+            if is_air {
+                bits |= 1 << 23; // ComboDrawWithoutPair
+            } else {
+                bits |= 1 << 22; // ComboDrawWithPair
+            }
+        }
     }
 
     (bits & mask) != 0
@@ -5809,7 +5963,9 @@ impl<'a> EvalView<'a> {
             return Some(raw);
         }
         // Fallback: classify on the fly if hole cards and primary board are available
-        if self.player.hole_len >= 2 && matches!(st, Street::Flop | Street::Turn | Street::River) {
+        let hl = (self.player.hole_len as usize).min(6);
+        let need_hole = GameType::from_u8(self.hand.game_type).hole_card_count() as usize;
+        if hl >= need_hole && matches!(st, Street::Flop | Street::Turn | Street::River) {
             let need_board = match st {
                 Street::Flop => 3usize,
                 Street::Turn => 4usize,
@@ -5818,7 +5974,6 @@ impl<'a> EvalView<'a> {
             };
             if (self.hand.board_lens[0] as usize) >= need_board {
                 let mut hole = [Card::NONE; 6];
-                let hl = (self.player.hole_len as usize).min(6);
                 for i in 0..hl {
                     hole[i] = Card(self.player.hole_cards[i]);
                 }

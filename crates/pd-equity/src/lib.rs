@@ -10,11 +10,11 @@ pub use allin_ev::{
 };
 pub use classify::{
     board_bits, board_features, classify_flop, classify_hand, classify_nlh_hand,
-    classify_omaha_hand, compute_board_texture_bits, enrich_hand, flop_connectivity,
-    hand_class_bits, is_scattered, one_card_straights_from_mask, pack_hand_class,
-    straight_pairs_from_mask, unpack_draws, unpack_hand_class, unpack_postflop_category,
-    BoardFeatures, FlopClass, FlopClassification, HandClass, HandFeatures, PostflopCategory,
-    RankPattern,
+    classify_omaha_hand, classify_omaha_made, compute_board_texture_bits, enrich_hand,
+    flop_connectivity, hand_class_bits, is_scattered, omaha_draws, one_card_straights_from_mask,
+    pack_hand_class, straight_pairs_from_mask, unpack_draws, unpack_hand_class,
+    unpack_postflop_category, BoardFeatures, FlopClass, FlopClassification, HandClass,
+    HandFeatures, OmahaMade, PostflopCategory, RankPattern,
 };
 pub use ffi::{
     board_info_cards, board_info_r4s, combo_index_r4s, ensure_init, equity_exact_hu,
@@ -1406,6 +1406,119 @@ mod tests {
         let f_plo_no_fd = classify_omaha_hand(&plo5_one_heart, &plo_board).unwrap();
         assert!(!f_plo_no_fd.fd);
         assert_eq!(f_plo_no_fd.category, PostflopCategory::Air);
+    }
+
+    #[test]
+    fn omaha_classify_strict_two_plus_three_and_edge_traps() {
+        // 1) Board trips on Turn [Ks Kd Kc 7h]: Hero MUST use 2 hole cards!
+        // As Qs 5d 4c -> best 2+3 uses [Ks Kd Kc] + [As Qs] = KKK AQ (Hero did not contribute to trips -> Air!)
+        let b_trips = parse_cards("Ks Kd Kc 7h");
+        let h_no_k = parse_cards("As Qs 5d 4c");
+        let f_no_k = classify_omaha_hand(&h_no_k, &b_trips).unwrap();
+        assert_eq!(f_no_k.hand_class, HandClass::AirOneOver);
+
+        // Kh Qs 5d 4c -> [Kh Qs] + [Ks Kd Kc] = Quads -> FullHousePlus
+        let h_quads = parse_cards("Kh Qs 5d 4c");
+        assert_eq!(
+            classify_omaha_hand(&h_quads, &b_trips).unwrap().hand_class,
+            HandClass::FullHousePlus
+        );
+
+        // 2s 2c 5d 4h -> [2s 2c] + [Ks Kd Kc] = Full House KKK22 -> FullHousePlus (NOT Underpair!)
+        let h_fh_pp = parse_cards("2s 2c 5d 4h");
+        assert_eq!(
+            classify_omaha_hand(&h_fh_pp, &b_trips).unwrap().hand_class,
+            HandClass::FullHousePlus
+        );
+
+        // As 7h 5d 2c on [Ks Kd Kc 7s] -> cannot make KKK77 with only 3 board cards (would need 1 hole + 4 board!)
+        // Best 2+3 is [Ks Kd Kc] + [As 7h] -> still AirOneOver!
+        let b_trips7 = parse_cards("Ks Kd Kc 7s");
+        let h_hit7 = parse_cards("As 7h 5d 2c");
+        assert_eq!(
+            classify_omaha_hand(&h_hit7, &b_trips7).unwrap().hand_class,
+            HandClass::AirOneOver
+        );
+
+        // 2) Paired board TwoPair consistency: [Ks Kd 7c 4h]
+        let b_paired = parse_cards("Ks Kd 7c 4h");
+        // [7h 4d] + [Ks Kd 7c] = KK774 (board pair + 7 hit -> SecondPair, NOT TwoPair!)
+        let h_74 = parse_cards("7h 4d 3c 2s");
+        assert_eq!(
+            classify_omaha_hand(&h_74, &b_paired).unwrap().hand_class,
+            HandClass::SecondPair
+        );
+        // [As 7h] + [Ks Kd 7c] = KK77A -> SecondPair, NOT TwoPair!
+        let h_a7 = parse_cards("As 7h 4d 2c");
+        assert_eq!(
+            classify_omaha_hand(&h_a7, &b_paired).unwrap().hand_class,
+            HandClass::SecondPair
+        );
+
+        // Paired low board [7s 7d Kc] + As Kh 5d 2c -> KK77A -> TopPairStrongKicker
+        let b_low_p = parse_cards("7s 7d Kc");
+        assert_eq!(
+            classify_omaha_hand(&parse_cards("As Kh 5d 2c"), &b_low_p)
+                .unwrap()
+                .hand_class,
+            HandClass::TopPairStrongKicker
+        );
+
+        // Pocket Overpair / SecondPair / Underpair on paired flop [Ks Kd 7c]
+        let b_kk7 = parse_cards("Ks Kd 7c");
+        assert_eq!(
+            classify_omaha_hand(&parse_cards("As Ac 5d 4h"), &b_kk7)
+                .unwrap()
+                .hand_class,
+            HandClass::Overpair
+        );
+        assert_eq!(
+            classify_omaha_hand(&parse_cards("Qs Qc 5d 4h"), &b_kk7)
+                .unwrap()
+                .hand_class,
+            HandClass::SecondPair
+        );
+        assert_eq!(
+            classify_omaha_hand(&parse_cards("5s 5c Ah 2d"), &b_kk7)
+                .unwrap()
+                .hand_class,
+            HandClass::Underpair
+        );
+
+        // 3) Strict 2+3 Flush & Straight traps:
+        // 4-flush board [Qs 9s 4s 2s] with 1 spade in hand -> AirTwoOver (A, K > Q), NOT Flush!
+        let b_4flush = parse_cards("Qs 9s 4s 2s");
+        let f_1spade = classify_omaha_hand(&parse_cards("As Kh 7c 6d"), &b_4flush).unwrap();
+        assert_eq!(f_1spade.hand_class, HandClass::AirTwoOver);
+        assert!(f_1spade.nut_blocker);
+
+        // 3-flush flop [Qs 9s 4s] with 1 spade in hand -> NOT fd!
+        let f_mono_1c = classify_omaha_hand(&parse_cards("As Kh 7c 6d"), &parse_cards("Qs 9s 4s")).unwrap();
+        assert!(!f_mono_1c.fd && !f_mono_1c.nut_fd && !f_mono_1c.bdfd);
+
+        // 4-straight turn [9s 8c 7d 6h] with 1 connector + 22 -> Underpair, NOT Straight!
+        let f_4str_1c = classify_omaha_hand(&parse_cards("As 5h 2c 2d"), &parse_cards("9s 8c 7d 6h")).unwrap();
+        assert_eq!(f_4str_1c.hand_class, HandClass::Underpair);
+
+        // 3-straight flop [9s 8d 7c] with 1 connector -> 0 straight outs!
+        let f_3str_1c = classify_omaha_hand(&parse_cards("Ts 2h 2d 3c"), &parse_cards("9s 8d 7c")).unwrap();
+        assert_eq!(f_3str_1c.straight_ranks, 0);
+
+        // 4) Wrap straight draw (Qs Jd Th 7c on 9s 8d 2c -> 5 outs: Q, J, T, 7, 6)
+        let f_wrap = classify_omaha_hand(&parse_cards("Qs Jd Th 7c"), &parse_cards("9s 8d 2c")).unwrap();
+        assert_eq!(f_wrap.straight_ranks, 5);
+        assert_eq!(f_wrap.category, PostflopCategory::Draw);
+
+        // 5) 4-dead-card guard: holding 4 Eights (8s 8h 8d 8c 7s 6d on 9c Tc 2s)
+        // Live outs are {6, 7, J} = 3; dead rank 8 MUST NOT be counted as a 4th out!
+        let f_dead4 = classify_omaha_hand(&parse_cards("8s 8h 8d 8c 7s 6d"), &parse_cards("9c Tc 2s")).unwrap();
+        assert_eq!(f_dead4.straight_ranks, 3);
+
+        // 6) PLO6 cards #5 and #6 make Set + Flush + TopPair
+        let f_plo6_set = classify_omaha_hand(&parse_cards("2c 3h 4s 5c Ks Kd"), &parse_cards("Kh 9d 6s")).unwrap();
+        assert_eq!(f_plo6_set.hand_class, HandClass::Set);
+        let f_plo6_fl = classify_omaha_hand(&parse_cards("2c 3h 4s 5c Ad 9d"), &parse_cards("Kd Td 6d")).unwrap();
+        assert_eq!(f_plo6_fl.hand_class, HandClass::Flush);
     }
 
     #[test]

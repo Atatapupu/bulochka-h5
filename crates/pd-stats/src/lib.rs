@@ -2607,4 +2607,274 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn plo_vm_hand_masks_and_distributions() {
+        let dir = temp_db_dir("plo_hand_masks");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        let mk_plo = |id: &str, ts: i64, gt: GameType, hero_cards: &str, board_str: &str, do_enrich: bool| {
+            let mut bs = BoardSet::EMPTY;
+            let bcards: Vec<Card> = board_str
+                .split_whitespace()
+                .map(|s| Card::parse(s).unwrap())
+                .collect();
+            bs.set_board(0, &bcards);
+            let mut events = vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            ];
+            let mut winner_collect = 2 * bb;
+            if bcards.len() >= 4 {
+                events.push(RawEvent::simple(2, Street::Turn, ActionKind::Check, 0));
+                events.push(RawEvent::simple(1, Street::Turn, ActionKind::Check, 0));
+            }
+            if bcards.len() == 5 {
+                events.push(RawEvent::simple(2, Street::River, ActionKind::Check, 0));
+                events.push(RawEvent::simple(1, Street::River, ActionKind::Bet, bb));
+                events.push(RawEvent::simple(2, Street::River, ActionKind::Fold, 0));
+                events.push(RawEvent::simple(1, Street::River, ActionKind::UncalledReturn, bb));
+                winner_collect = 2 * bb;
+            }
+            let win_st = match bcards.len() {
+                3 => Street::Flop,
+                4 => Street::Turn,
+                _ => Street::River,
+            };
+            if bcards.len() < 5 {
+                events.push(RawEvent::simple(1, win_st, ActionKind::Collect, winner_collect));
+            } else {
+                events.push(RawEvent::simple(1, win_st, ActionKind::Collect, winner_collect));
+            }
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: id.into(),
+                tournament_id: None,
+                table_name: "PLO".into(),
+                game_type: gt,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    seat(1, "Hero", 100 * bb, hero_cards),
+                    seat(2, "Villain", 100 * bb, ""),
+                ],
+                events,
+                boards: bs,
+                raw_text: format!("Hand #{id}"),
+            };
+            let mut ch = canonicalize_and_verify(raw, ts as u64, 1).unwrap();
+            if do_enrich {
+                enrich_hand(&mut ch);
+            }
+            ch
+        };
+
+        // 1) PLO4 cards #3 & #4 give TopPair + TPTK + FD on flop [Th 6d 2d]
+        let h_plo4_tp = mk_plo("plo4_tp", 1_700_020_000, GameType::Plo4, "As Kh Td 9d", "Th 6d 2d 4h 8s", true);
+        // 2) PLO5 card #5 gives TopPair + TPTK + Nut FD on flop [Kh 9d 2d]
+        let h_plo5_nfd = mk_plo("plo5_nfd", 1_700_020_100, GameType::Plo5, "6c 3h 4s Kd Ad", "Kh 9d 2d 5c 8h", true);
+        // 3) PLO6 cards #5 & #6 make Set on flop [Kh 9d 6s]
+        let h_plo6_set = mk_plo("plo6_set", 1_700_020_200, GameType::Plo6, "2c 3h 4s 5c Ks Kd", "Kh 9d 6s Jc Ah", true);
+        // 4) Trap: 4-flush board on turn [Qs 9s 4s 2s] with 1 spade in hand -> Air (NOT Flush!)
+        let h_1c_flush_trap = mk_plo("plo4_1c_trap", 1_700_020_300, GameType::Plo4, "As Kh 7c 6d", "Qs 9s 4s 2s Tc", true);
+        // 5) Trap: board trips on turn [Ks Kd Kc 7h] with As Qs 5d 4c -> Air (NOT Trips!)
+        let h_board_trips = mk_plo("plo4_btrips", 1_700_020_400, GameType::Plo4, "As Qs 5d 4c", "Ks Kd Kc 7h 2s", true);
+        // 6) Trap: board trips [Ks Kd Kc 2h] with 2s 2c 5d 4h -> FullHouseOrQuads (NOT PocketLowPair!)
+        let h_fh_not_weak = mk_plo("plo4_fh", 1_700_020_500, GameType::Plo4, "2s 2c 5d 4h", "Ks Kd Kc 2h 8d", true);
+        // 7) Paired board [Ks Kd 7c 4h] + 7h 4d 3c 2s -> MiddlePair (NOT TwoPairs!)
+        let h_paired_mp = mk_plo("plo4_mp", 1_700_020_600, GameType::Plo4, "7h 4d 3c 2s", "Ks Kd 7c 4h Jh", true);
+        // 8) ComboDrawWithPair on flop [9d 7d 2s] + Jd Td 9h 8c
+        let h_cd_pair = mk_plo("plo4_cdp", 1_700_020_700, GameType::Plo4, "Jd Td 9h 8c", "9d 7d 2s Ac 3c", true);
+        // 9) ComboDrawWithoutPair + MissedDraw: on flop [2s 9d 6d] & turn [Kc], Hero has FD + SD; river [3c] stays Air
+        let h_missed_draw = mk_plo("plo4_mdraw", 1_700_020_800, GameType::Plo4, "Jd Td 8h 7c", "2s 9d 6d Kc 3c", true);
+        // 10) Missed Trash: [Ah 7d 3c Qs 2h] with Ks Jh 9d 4c (Turn Air & no FD/SD; River Air -> MISSED TRASH!)
+        let h_missed_trash = mk_plo("plo4_mtrash", 1_700_020_900, GameType::Plo4, "Ks Jh 9d 4c", "Ah 7d 3c Qs 2h", true);
+        // 11) 4-straight turn [9s 8c 7d 6h] + As 5h 2c 2d -> PocketLowPair (NOT Straight!)
+        let h_4str_trap = mk_plo("plo4_4str", 1_700_021_000, GameType::Plo4, "As 5h 2c 2d", "9s 8c 7d 6h Kd", true);
+        // 12) Partial PLO4 showdown (only 2 hole cards stored -> must fail closed even if those 2 pair the top board card!)
+        let h_partial_plo = mk_plo("plo4_part", 1_700_021_100, GameType::Plo4, "Qs Kh", "Qd Td 2c 3h 4s", false);
+
+        // Verify resolve_postflop_strength_slot fails closed on un-enriched partial PLO4 (hole_len = 2)
+        assert_eq!(
+            distributions::resolve_postflop_strength_slot(
+                &h_partial_plo.hand_rec,
+                &h_partial_plo.players[0].rec,
+                Street::Flop,
+            ),
+            None
+        );
+        // Also verify un-enriched full PLO5 uses exact Omaha path via distributions fallback
+        let h_plo5_unenriched = mk_plo("plo5_un", 1_700_021_200, GameType::Plo5, "6c 3h 4s Kd Ad", "Kh 9d 2d 5c 8h", false);
+        assert_eq!(
+            distributions::resolve_postflop_strength_slot(
+                &h_plo5_unenriched.hand_rec,
+                &h_plo5_unenriched.players[0].rec,
+                Street::Flop,
+            ),
+            Some(11) // TopPairStrongKicker
+        );
+
+        db.ingest_hands(
+            "plo_masks",
+            vec![
+                h_plo4_tp,
+                h_plo5_nfd,
+                h_plo6_set,
+                h_1c_flush_trap,
+                h_board_trips,
+                h_fh_not_weak,
+                h_paired_mp,
+                h_cd_pair,
+                h_missed_draw,
+                h_missed_trash,
+                h_4str_trap,
+                h_partial_plo,
+            ],
+            vec![],
+        )
+        .unwrap();
+
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let mut reg = StatRegistry::new();
+
+        // Exact H2N3 Omaha bitmasks from real `.filter2` definitions:
+        const OMAHA_TOP_PAIR: u64 = 1u64 << 8;
+        const OMAHA_WEAK_PAIR: u64 = (1u64 << 9) | (1u64 << 10) | (1u64 << 16) | (1u64 << 17);
+        const OMAHA_DRAW: u64 = (1u64 << 24) | (1u64 << 25);
+        const OMAHA_TRASH: u64 = 1u64 << 0;
+        const OMAHA_MADE_OR_TP: u64 =
+            (1u64 << 8) | (1u64 << 18) | (1u64 << 19) | (1u64 << 20) | (1u64 << 21) | (1u64 << 34) | (1u64 << 35);
+
+        let reg_id = |reg: &mut StatRegistry, id: &str, pred: Pred| {
+            reg.register_plain(PlainStatDef::freq(id, StatScope::Hand, pred, Pred::True, id));
+        };
+
+        reg_id(&mut reg, "FLOP_TOP_PAIR_OMAHA", Pred::H2nHandMask { street: Street::Flop, mask: OMAHA_TOP_PAIR });
+        reg_id(&mut reg, "FLOP_TPTK_OMAHA", Pred::H2nHandMask { street: Street::Flop, mask: 1u64 << 11 });
+        reg_id(&mut reg, "FLOP_DRAW_OMAHA", Pred::H2nHandMask { street: Street::Flop, mask: OMAHA_DRAW });
+        reg_id(&mut reg, "FLOP_NUT_FD_OMAHA", Pred::H2nHandMask { street: Street::Flop, mask: 1u64 << 26 });
+        reg_id(&mut reg, "FLOP_SET_OMAHA", Pred::H2nHandMask { street: Street::Flop, mask: 1u64 << 35 });
+        reg_id(&mut reg, "FLOP_COMBO_PAIR", Pred::H2nHandMask { street: Street::Flop, mask: 1u64 << 22 });
+        reg_id(&mut reg, "FLOP_COMBO_NOPAIR", Pred::H2nHandMask { street: Street::Flop, mask: 1u64 << 23 });
+        reg_id(&mut reg, "TURN_TRASH_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: OMAHA_TRASH });
+        reg_id(&mut reg, "TURN_WEAK_PAIR_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: OMAHA_WEAK_PAIR });
+        reg_id(&mut reg, "TURN_FLUSH_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: 1u64 << 20 });
+        reg_id(&mut reg, "TURN_STRAIGHT_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: 1u64 << 19 });
+        reg_id(&mut reg, "TURN_TRIPS_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: 1u64 << 34 });
+        reg_id(&mut reg, "TURN_TWO_PAIR_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: 1u64 << 18 });
+        reg_id(&mut reg, "TURN_FH_OMAHA", Pred::H2nHandMask { street: Street::Turn, mask: 1u64 << 21 });
+        reg_id(&mut reg, "RIVER_DRAW_MUST_BE_ZERO", Pred::H2nHandMask { street: Street::River, mask: 0x7Fu64 << 22 });
+        reg_id(
+            &mut reg,
+            "RIVER_MISSED_DRAW_OMAHA",
+            Pred::and(vec![
+                Pred::H2nHandMask { street: Street::Turn, mask: OMAHA_DRAW },
+                Pred::not(Pred::H2nHandMask { street: Street::River, mask: OMAHA_MADE_OR_TP }),
+            ]),
+        );
+        reg_id(
+            &mut reg,
+            "RIVER_MISSED_TRASH_OMAHA",
+            Pred::and(vec![
+                Pred::and(vec![
+                    Pred::H2nHandMask { street: Street::Turn, mask: OMAHA_TRASH },
+                    Pred::not(Pred::H2nHandMask { street: Street::Turn, mask: OMAHA_DRAW }),
+                ]),
+                Pred::H2nHandMask { street: Street::River, mask: OMAHA_TRASH },
+            ]),
+        );
+
+        let all_ids = [
+            "FLOP_TOP_PAIR_OMAHA",
+            "FLOP_TPTK_OMAHA",
+            "FLOP_DRAW_OMAHA",
+            "FLOP_NUT_FD_OMAHA",
+            "FLOP_SET_OMAHA",
+            "FLOP_COMBO_PAIR",
+            "FLOP_COMBO_NOPAIR",
+            "TURN_TRASH_OMAHA",
+            "TURN_WEAK_PAIR_OMAHA",
+            "TURN_FLUSH_OMAHA",
+            "TURN_STRAIGHT_OMAHA",
+            "TURN_TRIPS_OMAHA",
+            "TURN_TWO_PAIR_OMAHA",
+            "TURN_FH_OMAHA",
+            "RIVER_DRAW_MUST_BE_ZERO",
+            "RIVER_MISSED_DRAW_OMAHA",
+            "RIVER_MISSED_TRASH_OMAHA",
+        ];
+
+        // Check isolated per-game-type subsets as well as combined Omaha hand checks
+        let res_all =
+            StatEngine::compute(&db, &reg, &Subject::player(hero_id), &QueryFilter::new(), &all_ids)
+                .unwrap();
+
+        // PLO4 TopPair + TPTK (h_plo4_tp, h_cd_pair) + PLO5 TopPair (h_plo5_nfd) = 3 TopPair hands on flop!
+        assert_eq!(res_all["FLOP_TOP_PAIR_OMAHA"].opps, 3);
+        assert_eq!(res_all["FLOP_TPTK_OMAHA"].opps, 2, "h_plo4_tp (Td+As) + h_plo5_nfd (Kd+Ad)");
+        assert_eq!(res_all["FLOP_NUT_FD_OMAHA"].opps, 1, "only h_plo5_nfd holds Ad+Kd on Kh 9d 2d");
+        assert_eq!(res_all["FLOP_SET_OMAHA"].opps, 1, "h_plo6_set cards #5 & #6 make Set of Kings");
+        assert_eq!(res_all["FLOP_COMBO_PAIR"].opps, 1, "only h_cd_pair");
+        assert_eq!(res_all["FLOP_COMBO_NOPAIR"].opps, 1, "only h_missed_draw");
+        assert_eq!(res_all["TURN_FLUSH_OMAHA"].opps, 0, "1-spade trap on 4-spade board MUST NOT be Flush!");
+        assert_eq!(res_all["TURN_STRAIGHT_OMAHA"].opps, 0, "1-connector trap on 4-straight board MUST NOT be Straight!");
+        assert_eq!(res_all["TURN_TRIPS_OMAHA"].opps, 0, "board trips Ks Kd Kc 7h with As Qs 5d 4c MUST NOT be Trips!");
+        assert_eq!(res_all["TURN_TWO_PAIR_OMAHA"].opps, 0, "paired board Ks Kd 7c 4h + 7h 4d 3c 2s MUST NOT be TwoPairs!");
+        assert_eq!(res_all["TURN_FH_OMAHA"].opps, 1, "h_fh_not_weak makes KKK22 on turn");
+        assert_eq!(res_all["RIVER_DRAW_MUST_BE_ZERO"].opps, 0, "draw bits never fire on river");
+        assert_eq!(
+            res_all["RIVER_MISSED_DRAW_OMAHA"].opps, 2,
+            "h_missed_draw (Turn FD+SD -> River Air) and h_cd_pair (Turn FD+SD -> River MiddlePair only)"
+        );
+        assert_eq!(
+            res_all["RIVER_MISSED_TRASH_OMAHA"].opps, 3,
+            "h_1c_flush_trap + h_board_trips + h_missed_trash"
+        );
+
+        // Weak pair on turn: h_paired_mp (MiddlePair 7s on KK74) + h_cd_pair (MiddlePair 9s on A972)
+        // + h_4str_trap (PocketLowPair 22 on 9876) = 3 (h_fh_not_weak makes KKK22 -> FullHouse, NOT Weak Pair!)
+        assert_eq!(res_all["TURN_WEAK_PAIR_OMAHA"].opps, 3);
+
+        // Turn Trash: h_1c_flush_trap + h_board_trips + h_missed_draw + h_missed_trash = 4
+        assert_eq!(res_all["TURN_TRASH_OMAHA"].opps, 4);
+
+        // Check PLO4-only query filter ensures partial 2-card PLO4 showdown (h_partial_plo) never triggers false bits
+        let res_plo4 = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new().with_game_type(GameType::Plo4),
+            &all_ids,
+        )
+        .unwrap();
+        assert_eq!(res_plo4["FLOP_TOP_PAIR_OMAHA"].opps, 2, "partial 2-card PLO4 must not match TopPair");
+        assert_eq!(res_plo4["FLOP_DRAW_OMAHA"].opps, 3, "h_plo4_tp + h_cd_pair + h_missed_draw");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

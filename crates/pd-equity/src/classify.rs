@@ -434,13 +434,195 @@ pub fn classify_nlh_hand(hole: [Card; 2], board: &[Card]) -> Option<HandFeatures
     })
 }
 
+/// Core made-hand decomposition for an optimal 2-hole + 3-board Omaha 5-card hand.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum OmahaMade {
+    Air,
+    PocketPair(u8),
+    BoardHitPair { pair_rank: u8, kicker: u8 },
+    TwoPair,
+    Trips,
+    Set,
+    Straight,
+    Flush,
+    FullHousePlus,
+}
+
+/// Decompose the winning Omaha `2 hole + 3 board` 5-card hand (`best_pair`, `best_board`, `cat`)
+/// into its true Omaha made-hand category (strictly respecting that all 3 board cards & 2 hole cards play).
+pub fn classify_omaha_made(best_pair: [Card; 2], best_board: [Card; 3], cat: u8) -> OmahaMade {
+    let mut bh_cnt = [0u8; 13];
+    for &c in &best_pair {
+        bh_cnt[c.rank() as usize] += 1;
+    }
+    let mut bb_cnt = [0u8; 13];
+    for &c in &best_board {
+        bb_cnt[c.rank() as usize] += 1;
+    }
+    let r0 = best_pair[0].rank();
+    let r1 = best_pair[1].rank();
+    let pocket = r0 == r1;
+
+    match cat {
+        6..=8 => OmahaMade::FullHousePlus,
+        5 => OmahaMade::Flush,
+        4 => OmahaMade::Straight,
+        3 => {
+            let Some(tr) = (0..13u8).find(|&r| bh_cnt[r as usize] + bb_cnt[r as usize] == 3) else {
+                return OmahaMade::Air;
+            };
+            match bh_cnt[tr as usize] {
+                2 => OmahaMade::Set,
+                1 => OmahaMade::Trips,
+                _ => OmahaMade::Air,
+            }
+        }
+        2 => {
+            let bb_has_pair = bb_cnt.iter().any(|&c| c == 2);
+            if !bb_has_pair {
+                OmahaMade::TwoPair
+            } else if pocket {
+                OmahaMade::PocketPair(r0)
+            } else if bb_cnt[r0 as usize] == 1 {
+                OmahaMade::BoardHitPair {
+                    pair_rank: r0,
+                    kicker: r1,
+                }
+            } else if bb_cnt[r1 as usize] == 1 {
+                OmahaMade::BoardHitPair {
+                    pair_rank: r1,
+                    kicker: r0,
+                }
+            } else {
+                OmahaMade::Air
+            }
+        }
+        1 => {
+            let Some(pr) = (0..13u8).find(|&r| bh_cnt[r as usize] + bb_cnt[r as usize] == 2) else {
+                return OmahaMade::Air;
+            };
+            match bh_cnt[pr as usize] {
+                2 => OmahaMade::PocketPair(pr),
+                1 => OmahaMade::BoardHitPair {
+                    pair_rank: pr,
+                    kicker: if r0 == pr { r1 } else { r0 },
+                },
+                _ => OmahaMade::Air,
+            }
+        }
+        _ => OmahaMade::Air,
+    }
+}
+
+/// Compute exact Omaha draws `(fd, nut_fd, bdfd, straight_ranks)` using strict 2-hole + 3-board rules.
+pub fn omaha_draws(hole: &[Card], board: &[Card], made_cat: u8) -> (bool, bool, bool, u8) {
+    if hole.len() < 4 || hole.len() > 6 || board.len() < 3 || board.len() >= 5 {
+        return (false, false, false, 0);
+    }
+
+    let mut b_suit_cnt = [0u8; 4];
+    let mut b_suit_mask = [0u16; 4];
+    let mut total_rank_cnt = [0u8; 13];
+    for &c in board {
+        let r = c.rank() as usize;
+        let s = c.suit() as usize;
+        b_suit_cnt[s] += 1;
+        b_suit_mask[s] |= 1u16 << r;
+        total_rank_cnt[r] += 1;
+    }
+    for &c in hole {
+        total_rank_cnt[c.rank() as usize] += 1;
+    }
+
+    let mut fd = false;
+    let mut nut_fd = false;
+    let mut bdfd = false;
+
+    for s in 0..4u8 {
+        let hs = hole.iter().filter(|c| c.suit() == s).count() as u8;
+        let bs = b_suit_cnt[s as usize];
+        if hs >= 2 && bs == 2 {
+            fd = true;
+            let mut top = 12i8;
+            while top >= 0 && (b_suit_mask[s as usize] & (1u16 << top)) != 0 {
+                top -= 1;
+            }
+            if hole.iter().any(|c| c.suit() == s && c.rank() as i8 == top) {
+                nut_fd = true;
+            }
+        }
+        if board.len() == 3 && hs >= 2 && bs == 1 {
+            bdfd = true;
+        }
+    }
+
+    let mut straight_ranks = 0u8;
+    if made_cat < 4 {
+        let mut h_pairs = [0u16; 15];
+        let mut nh = 0usize;
+        for i in 0..hole.len() {
+            for j in (i + 1)..hole.len() {
+                let r0 = hole[i].rank();
+                let r1 = hole[j].rank();
+                if r0 == r1 {
+                    continue;
+                }
+                let hm = (1u16 << r0) | (1u16 << r1);
+                if !h_pairs[..nh].contains(&hm) {
+                    h_pairs[nh] = hm;
+                    nh += 1;
+                }
+            }
+        }
+        let mut b_pairs = [0u16; 6];
+        let mut nb = 0usize;
+        for a in 0..board.len() {
+            for b in (a + 1)..board.len() {
+                let r0 = board[a].rank();
+                let r1 = board[b].rank();
+                if r0 == r1 {
+                    continue;
+                }
+                let bm = (1u16 << r0) | (1u16 << r1);
+                if !b_pairs[..nb].contains(&bm) {
+                    b_pairs[nb] = bm;
+                    nb += 1;
+                }
+            }
+        }
+
+        for add_r in 0..13u8 {
+            if total_rank_cnt[add_r as usize] >= 4 {
+                continue;
+            }
+            let add_bit = 1u16 << add_r;
+            let mut hit = false;
+            'outer: for &hm in &h_pairs[..nh] {
+                for &bm in &b_pairs[..nb] {
+                    let m = hm | bm | add_bit;
+                    if m.count_ones() == 5 && straight_high(m) >= 0 {
+                        hit = true;
+                        break 'outer;
+                    }
+                }
+            }
+            if hit {
+                straight_ranks += 1;
+            }
+        }
+    }
+
+    (fd, nut_fd, bdfd, straight_ranks)
+}
+
 /// Classify a PLO4/PLO5/PLO6 hand on a 3..=5 card board using exact "2 hole + 3 board" Omaha rules.
 pub fn classify_omaha_hand(hole: &[Card], board: &[Card]) -> Option<HandFeatures> {
     if hole.len() < 4 || hole.len() > 6 || board.len() < 3 || board.len() > 5 {
         return None;
     }
-    let (sc, best_pair, _) = eval_omaha_best_combo(hole, board).ok()?;
+    let (sc, best_pair, best_board) = eval_omaha_best_combo(hole, board).ok()?;
     let cat = score_category(sc);
+    let made = classify_omaha_made(best_pair, best_board, cat);
 
     let mut b_cnt = [0u8; 13];
     let mut b_suit_cnt = [0u8; 4];
@@ -465,122 +647,55 @@ pub fn classify_omaha_hand(hole: &[Card], board: &[Card]) -> Option<HandFeatures
     let b3 = if n_b_ranks > 2 { b_ranks[2] as i8 } else { -1 };
     let b_min = b_ranks[n_b_ranks - 1];
 
-    let r1 = best_pair[0].rank();
-    let r2 = best_pair[1].rank();
-    let pocket = r1 == r2;
+    let pocket = matches!(made, OmahaMade::PocketPair(_)) || best_pair[0].rank() == best_pair[1].rank();
     let hi = hole.iter().map(|c| c.rank()).max().unwrap_or(0);
     let lo = hole.iter().map(|c| c.rank()).min().unwrap_or(0);
     let overcards = hole.iter().filter(|c| c.rank() > b1).count().min(2) as u8;
 
     // In Omaha, the board can never play alone (must use 2 hole cards).
-    let hand_class = if cat >= 6 {
-        HandClass::FullHousePlus
-    } else if cat == 5 {
-        HandClass::Flush
-    } else if cat == 4 {
-        HandClass::Straight
-    } else if cat == 3 {
-        if pocket && b_cnt[r1 as usize] >= 1 {
-            HandClass::Set
-        } else {
-            HandClass::Trips
-        }
-    } else if cat == 2 && !pocket && b_cnt[r1 as usize] >= 1 && b_cnt[r2 as usize] >= 1 {
-        HandClass::TwoPair
-    } else if pocket {
-        if r1 > b1 {
-            HandClass::Overpair
-        } else if r1 < b_min {
-            HandClass::Underpair
-        } else if (r1 as i8) > b2 {
-            HandClass::SecondPair
-        } else if (r1 as i8) > b3 {
-            HandClass::ThirdPair
-        } else {
-            HandClass::WeakPair
-        }
-    } else if b_cnt[r1 as usize] >= 1 || b_cnt[r2 as usize] >= 1 {
-        let (pr, kick) = if b_cnt[r1 as usize] >= 1 {
-            (r1, r2)
-        } else {
-            (r2, r1)
-        };
-        if pr == b1 {
-            if kick >= 9 {
-                HandClass::TopPairStrongKicker
+    let hand_class = match made {
+        OmahaMade::FullHousePlus => HandClass::FullHousePlus,
+        OmahaMade::Flush => HandClass::Flush,
+        OmahaMade::Straight => HandClass::Straight,
+        OmahaMade::Set => HandClass::Set,
+        OmahaMade::Trips => HandClass::Trips,
+        OmahaMade::TwoPair => HandClass::TwoPair,
+        OmahaMade::PocketPair(pr) => {
+            if pr > b1 {
+                HandClass::Overpair
+            } else if pr < b_min {
+                HandClass::Underpair
+            } else if (pr as i8) > b2 {
+                HandClass::SecondPair
+            } else if (pr as i8) > b3 {
+                HandClass::ThirdPair
             } else {
-                HandClass::TopPairWeakKicker
+                HandClass::WeakPair
             }
-        } else if (pr as i8) == b2 {
-            HandClass::SecondPair
-        } else if (pr as i8) == b3 {
-            HandClass::ThirdPair
-        } else {
-            HandClass::WeakPair
         }
-    } else {
-        match overcards {
+        OmahaMade::BoardHitPair { pair_rank: pr, kicker } => {
+            if pr == b1 {
+                if kicker >= 9 {
+                    HandClass::TopPairStrongKicker
+                } else {
+                    HandClass::TopPairWeakKicker
+                }
+            } else if (pr as i8) == b2 {
+                HandClass::SecondPair
+            } else if (pr as i8) == b3 {
+                HandClass::ThirdPair
+            } else {
+                HandClass::WeakPair
+            }
+        }
+        OmahaMade::Air => match overcards {
             2 => HandClass::AirTwoOver,
             1 => HandClass::AirOneOver,
             _ => HandClass::Air,
-        }
+        },
     };
 
-    // Omaha draws: FD requires >= 2 hole cards of the suit AND >= 2 board cards of that suit (exact 2+3)
-    let mut fd = false;
-    let mut nut_fd = false;
-    let mut bdfd = false;
-    let mut straight_ranks = 0u8;
-
-    if board.len() < 5 {
-        for s in 0..4u8 {
-            let hs = hole.iter().filter(|c| c.suit() == s).count() as u8;
-            let bs = b_suit_cnt[s as usize];
-            if hs >= 2 && bs == 2 {
-                fd = true;
-                let mut top = 12i8;
-                while top >= 0 && (b_suit_mask[s as usize] & (1u16 << top)) != 0 {
-                    top -= 1;
-                }
-                if hole.iter().any(|c| c.suit() == s && c.rank() as i8 == top) {
-                    nut_fd = true;
-                }
-            }
-            if board.len() == 3 && hs >= 2 && bs == 1 {
-                bdfd = true;
-            }
-        }
-        // Omaha straight draw: count distinct ranks `r` that complete a straight using 2 hole + 3 of (board+r)
-        if cat < 4 {
-            for add_r in 0..13u8 {
-                let mut hit = false;
-                'outer: for i in 0..hole.len() {
-                    for j in (i + 1)..hole.len() {
-                        let hm = (1u16 << hole[i].rank()) | (1u16 << hole[j].rank());
-                        if hm.count_ones() < 2 {
-                            continue;
-                        }
-                        // Pick 2 existing board cards + add_r
-                        for a in 0..board.len() {
-                            for b in (a + 1)..board.len() {
-                                let m = hm
-                                    | (1u16 << board[a].rank())
-                                    | (1u16 << board[b].rank())
-                                    | (1u16 << add_r);
-                                if straight_high(m) >= 0 {
-                                    hit = true;
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                }
-                if hit {
-                    straight_ranks += 1;
-                }
-            }
-        }
-    }
+    let (fd, nut_fd, bdfd, straight_ranks) = omaha_draws(hole, board, cat);
 
     let mut nut_blocker = false;
     for s in 0..4u8 {

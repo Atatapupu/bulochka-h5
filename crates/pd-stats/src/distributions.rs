@@ -11,8 +11,8 @@ use pd_equity::classify::{
     PostflopCategory,
 };
 use pd_model::{
-    pf_flags, ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec, Position, Room, Street, Units,
-    UNIT_SCALE,
+    pf_flags, ActionKind, Card, EventV2Rec, GameType, HandRec, PlayerHandRec, Position, Room,
+    Street, Units, UNIT_SCALE,
 };
 use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
@@ -265,9 +265,10 @@ pub fn resolve_postflop_strength_slot(
         Street::River => 5usize,
         _ => return None,
     };
-    if player.hole_len >= 2 && (hand.board_lens[0] as usize) >= need {
+    let hl = (player.hole_len as usize).min(6);
+    let need_hole = GameType::from_u8(hand.game_type).hole_card_count() as usize;
+    if hl >= need_hole && (hand.board_lens[0] as usize) >= need {
         let mut hole = [Card::NONE; 6];
-        let hl = (player.hole_len as usize).min(6);
         for i in 0..hl {
             hole[i] = Card(player.hole_cards[i]);
         }
@@ -1146,9 +1147,10 @@ pub(crate) fn resolve_postflop_category(
         Street::River => 5usize,
         _ => return None,
     };
-    if player.hole_len >= 2 && (hand.board_lens[0] as usize) >= need {
+    let hl = (player.hole_len as usize).min(6);
+    let need_hole = GameType::from_u8(hand.game_type).hole_card_count() as usize;
+    if hl >= need_hole && (hand.board_lens[0] as usize) >= need {
         let mut hole = [Card::NONE; 6];
-        let hl = (player.hole_len as usize).min(6);
         for i in 0..hl {
             hole[i] = Card(player.hole_cards[i]);
         }
