@@ -113,6 +113,7 @@ pub const fn pos_bit(p: Position) -> u16 {
 
 pub const STEAL_POS_MASK: u16 = pos_bit(Position::Co) | pos_bit(Position::Btn) | pos_bit(Position::Sb);
 pub const BLINDS_POS_MASK: u16 = pos_bit(Position::Sb) | pos_bit(Position::Bb);
+pub const STRADDLE_POS_BIT: u16 = 1u16 << 10;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum HeroPrevMatch {
@@ -228,6 +229,8 @@ pub struct LineStep {
     #[serde(default)]
     pub full_raise: Option<bool>,
     #[serde(default)]
+    pub posted_straddle: Option<bool>,
+    #[serde(default)]
     pub position: Option<Position>,
     #[serde(default)]
     pub position_mask: Option<u16>,
@@ -280,6 +283,7 @@ impl LineStep {
             is_oop_vpiped: false,
             allin: None,
             full_raise: None,
+            posted_straddle: None,
             position: None,
             position_mask: None,
             min_size_bp: None,
@@ -494,6 +498,7 @@ const TOK_IS_OOP_ALL: u16 = 1 << 10;
 const TOK_IS_FOLD: u16 = 1 << 11;
 const TOK_IS_IP_VPIPED: u16 = 1 << 12;
 const TOK_IS_OOP_VPIPED: u16 = 1 << 13;
+const TOK_POSTED_STRADDLE: u16 = 1 << 14;
 
 #[inline]
 fn finalize_street_tokens(
@@ -643,7 +648,15 @@ fn step_matches_token(
     }
     if let Some(req_mask) = step.position_mask {
         let sp = seat_positions[(tok.actor_seat as usize) & 15];
-        if (req_mask & (1u16 << (sp & 15))) == 0 {
+        let pos_ok = (req_mask & (1u16 << (sp & 15))) != 0;
+        let straddle_ok =
+            (tok.flags & TOK_POSTED_STRADDLE) != 0 && (req_mask & STRADDLE_POS_BIT) != 0;
+        if !pos_ok && !straddle_ok {
+            return false;
+        }
+    }
+    if let Some(req_straddle) = step.posted_straddle {
+        if ((tok.flags & TOK_POSTED_STRADDLE) != 0) != req_straddle {
             return false;
         }
     }
@@ -1545,6 +1558,7 @@ pub enum Pred {
     IsHuActive,
     IsHuTable,
     IsSbOnBtn,
+    IsHeroByNickname,
     Walk,
     ActedPre,
     Vpip,
@@ -1705,6 +1719,7 @@ enum PredOp {
     IsHuActive,
     IsHuTable,
     IsSbOnBtn,
+    IsHeroByNickname,
     Walk,
     ActedPre,
     Vpip,
@@ -1953,6 +1968,7 @@ impl CompiledPred {
             Pred::IsHuActive => self.ops.push(PredOp::IsHuActive),
             Pred::IsHuTable => self.ops.push(PredOp::IsHuTable),
             Pred::IsSbOnBtn => self.ops.push(PredOp::IsSbOnBtn),
+            Pred::IsHeroByNickname => self.ops.push(PredOp::IsHeroByNickname),
             Pred::Walk => self.ops.push(PredOp::Walk),
             Pred::ActedPre => self.ops.push(PredOp::ActedPre),
             Pred::Vpip => self.ops.push(PredOp::Vpip),
@@ -2232,7 +2248,11 @@ impl CompiledPred {
                 }
                 PredOp::HeroPosIn(mask) => {
                     let hpos = canonical_hero_position(ctx.hand, ctx.player);
-                    bstack[sp] = (mask & (1u16 << (hpos & 15))) != 0;
+                    let pos_ok = (mask & (1u16 << (hpos & 15))) != 0;
+                    let posted_straddle = (ctx.player.preflop_flags & pf_flags::POSTED_STRADDLE) != 0
+                        || ctx.scratch.hero_posted_straddle;
+                    let straddle_ok = posted_straddle && (mask & STRADDLE_POS_BIT) != 0;
+                    bstack[sp] = pos_ok || straddle_ok;
                     sp += 1;
                 }
                 PredOp::OpenerPosIn(mask) => {
@@ -2286,6 +2306,10 @@ impl CompiledPred {
                 }
                 PredOp::IsSbOnBtn => {
                     bstack[sp] = (ctx.player.preflop_flags & pf_flags::SB_ON_BTN) != 0;
+                    sp += 1;
+                }
+                PredOp::IsHeroByNickname => {
+                    bstack[sp] = (ctx.player.preflop_flags & pf_flags::IS_HERO) != 0;
                     sp += 1;
                 }
                 PredOp::Walk => {
@@ -2728,6 +2752,15 @@ fn eval_h2n_flop_board_mask(hand: &HandRec, mask: u64) -> bool {
         0x03F8_0000, // SecondCard
         0xFC00_0000, // ThirdCard
     ];
+    const KNOWN_MASK: u64 = 0x0000_0007
+        | 0x0000_0038
+        | 0x0000_07C0
+        | 0x0007_F800
+        | 0x03F8_0000
+        | 0xFC00_0000;
+    if (mask & !KNOWN_MASK) != 0 {
+        return false;
+    }
     for g in GROUPS {
         let req = mask & g;
         if req != 0 && (bits & req) == 0 {
@@ -2850,6 +2883,17 @@ fn eval_h2n_turn_board_mask(hand: &HandRec, mask: u64) -> bool {
         0x0000_07F8_0000, // HighCard (bits 19..=26)
         0x0003_F800_0000, // SecondCard (bits 27..=33)
     ];
+    const KNOWN_MASK: u64 = 0x0000_0000_000F
+        | 0x0000_0000_0070
+        | 0x0000_0000_0180
+        | 0x0000_0000_0200
+        | 0x0000_0000_0400
+        | 0x0000_0007_F800
+        | 0x0000_07F8_0000
+        | 0x0003_F800_0000;
+    if (mask & !KNOWN_MASK) != 0 {
+        return false;
+    }
     for g in GROUPS {
         let req = mask & g;
         if req != 0 && (bits & req) == 0 {
@@ -2958,12 +3002,10 @@ fn eval_h2n_river_board_mask(hand: &HandRec, mask: u64) -> bool {
     }
     if has_5 {
         bits |= 1 << 7; // StraightOnBoard
-    }
-    if has_4_in_5 && !has_5 {
-        bits |= 1 << 8; // FourCardInRowWith1Gap
-    }
-    if has_4_row {
+    } else if has_4_row {
         bits |= 1 << 33; // FourCardsInARow
+    } else if has_4_in_5 {
+        bits |= 1 << 8; // FourCardInRowWith1Gap
     }
     if riv_r > prev_max {
         bits |= 1 << 9; // RiverIsOvercard
@@ -2993,6 +3035,16 @@ fn eval_h2n_river_board_mask(hand: &HandRec, mask: u64) -> bool {
         0x0000_0001_FC00_0000, // SecondCard
         0,
     ];
+    const KNOWN_MASK: u64 = 0x0000_0004_0000_000F
+        | 0x0000_0000_0000_0070
+        | 0x0000_0002_0000_0180
+        | 0x0000_0000_0000_0200
+        | 0x0000_0000_0003_FC00
+        | 0x0000_0000_03FC_0000
+        | 0x0000_0001_FC00_0000;
+    if (mask & !KNOWN_MASK) != 0 {
+        return false;
+    }
     for g in GROUPS {
         let req = mask & g;
         if req != 0 && (bits & req) == 0 {
@@ -4558,6 +4610,7 @@ pub(crate) struct HandScratch {
     pub saw_river: bool,
     pub went_to_sd: bool,
     pub hero_had_allin: bool,
+    pub hero_posted_straddle: bool,
     pub starting_eff_stack: Units,
     pub first_dec_own_stack: Units,
     pub first_dec_eff_stack: Units,
@@ -4624,6 +4677,7 @@ impl HandScratch {
             saw_river: false,
             went_to_sd: false,
             hero_had_allin: false,
+            hero_posted_straddle: false,
             starting_eff_stack: 0,
             first_dec_own_stack: 0,
             first_dec_eff_stack: 0,
@@ -4746,6 +4800,7 @@ impl HandScratch {
         self.went_to_sd = (player.preflop_flags & pf_flags::WENT_TO_SD) != 0;
         self.is_walk = (player.preflop_flags & pf_flags::BB_WALK) != 0;
         self.hero_had_allin = (player.preflop_flags & pf_flags::HAD_ALLIN) != 0;
+        self.hero_posted_straddle = (player.preflop_flags & pf_flags::POSTED_STRADDLE) != 0;
 
         let hero_seat = player.seat_idx;
         let hero_canon_pos = canonical_hero_position(hand, player);
@@ -4811,6 +4866,7 @@ impl HandScratch {
         let mut allin = [false; 16];
         let mut allin_before_street = [false; 16];
         let mut vpiped = [false; 16];
+        let mut straddle_seats_mask: u16 = 0;
         let mut seat_stack = [0i64; 16];
         let mut seat_stack_known = [false; 16];
         let mut seat_initial_stack = [0i64; 16];
@@ -5008,6 +5064,12 @@ impl HandScratch {
                     if ev.total_street_bet > cur_bet {
                         cur_bet = ev.total_street_bet;
                         full_level = cur_bet;
+                    }
+                }
+                if act == ActionKind::PostStraddle {
+                    straddle_seats_mask |= 1u16 << s;
+                    if seat == hero_seat {
+                        self.hero_posted_straddle = true;
                     }
                 }
                 if (ev.flags & ev_flags::STRICT_ALLIN) != 0 || seat_stack[s] == 0 {
@@ -5342,6 +5404,9 @@ impl HandScratch {
                 }
                 if dec_is_oop_vpiped {
                     tflags |= TOK_IS_OOP_VPIPED;
+                }
+                if (straddle_seats_mask & (1u16 << s)) != 0 {
+                    tflags |= TOK_POSTED_STRADDLE;
                 }
                 let (
                     sz_bp,
@@ -6522,7 +6587,13 @@ fn extract_dec_guard(pred: &Pred) -> (u64, u16, bool) {
         Pred::PfaBefore => (DTAG_PFA_BEFORE, 0, true),
         Pred::OpenFirstIn => (DTAG_OPEN_FIRST_IN, 0, true),
         Pred::NoRaiseBeforeOnStreet => (DTAG_NO_RAISE_BEFORE, 0, true),
-        Pred::HeroPosIn(m) => (0, *m, true),
+        Pred::HeroPosIn(m) => {
+            if (*m & STRADDLE_POS_BIT) != 0 {
+                (0, 0, false)
+            } else {
+                (0, *m, true)
+            }
+        }
         Pred::HeroPrevOnStreet(HeroPrevMatch::Empty) => (DTAG_NTH_0, 0, true),
         Pred::HeroPrevOnStreet(HeroPrevMatch::Check) => (DTAG_PREV_ONLY_CHECK, 0, true),
         Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck) => (DTAG_PREV_EMPTY_OR_CHECK, 0, true),
@@ -7477,6 +7548,7 @@ impl CompiledBatch {
             scratch.saw_river = (player.preflop_flags & pf_flags::SAW_RIVER) != 0;
             scratch.went_to_sd = (player.preflop_flags & pf_flags::WENT_TO_SD) != 0;
             scratch.hero_had_allin = (player.preflop_flags & pf_flags::HAD_ALLIN) != 0;
+            scratch.hero_posted_straddle = (player.preflop_flags & pf_flags::POSTED_STRADDLE) != 0;
         }
 
         if self.hand_hot.is_empty() && scratch.decisions.is_empty() {
@@ -7757,6 +7829,7 @@ fn hand_pred_needs_replay(pred: &Pred) -> bool {
         | Pred::HeroPosIn(_)
         | Pred::IsHuTable
         | Pred::IsSbOnBtn
+        | Pred::IsHeroByNickname
         | Pred::BoardTextureAll(_)
         | Pred::BoardTextureAny(_)
         | Pred::BoardTextureNone(_) => false,

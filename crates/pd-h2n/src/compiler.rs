@@ -8,7 +8,7 @@ use pd_model::{GameFormat, GameType, Position, Street, UNIT_SCALE};
 use pd_stats::{
     pos_bit, ActionMask, ArithExpr, CmpOp, ExpressionStatDef, LineAction, LineActor, LineAnchor,
     LinePattern, LineStep, NumericField, PlainStatDef, Pred, QueryFilter, StatRegistry, StatResult,
-    StatScope,
+    StatScope, STRADDLE_POS_BIT,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -146,6 +146,10 @@ pub fn h2n_pos_mask_to_pd_mask(h2n_mask: u32) -> u16 {
     if (h2n_mask & 512) != 0 {
         // H2N UTG (seat 9 from BB) -> Utg
         out |= pos_bit(Position::Utg);
+    }
+    if (h2n_mask & 1024) != 0 {
+        // H2N Straddle (bit 10) -> orthogonal straddle position bit
+        out |= STRADDLE_POS_BIT;
     }
     out
 }
@@ -410,13 +414,37 @@ pub fn compile_board_tree(node: &BoardTreeNode) -> Option<Pred> {
             }
         }
         BoardTreeNode::Group { items } => {
-            // In H2N3, items alternate operands and infix operators: [A, op, B, op, C...]
+            // In H2N3, items alternate operands and infix/unary operators: [A, op, B, op, C...]
+            // Consecutive operators (e.g., [A, Or, Not, B]) compose into OrNot instead of overwriting.
             let mut acc: Option<Pred> = None;
             let mut pending_op = HandStrengthOperator::And;
+            let mut has_pending_op = false;
             for item in items {
                 match item {
                     BoardTreeNode::Operator { op } => {
-                        pending_op = *op;
+                        pending_op = if has_pending_op {
+                            match (pending_op, *op) {
+                                (HandStrengthOperator::Or, HandStrengthOperator::Not) => {
+                                    HandStrengthOperator::OrNot
+                                }
+                                (HandStrengthOperator::And, HandStrengthOperator::Not) => {
+                                    HandStrengthOperator::AndNot
+                                }
+                                (HandStrengthOperator::OrNot, HandStrengthOperator::Not) => {
+                                    HandStrengthOperator::Or
+                                }
+                                (HandStrengthOperator::AndNot, HandStrengthOperator::Not) => {
+                                    HandStrengthOperator::And
+                                }
+                                (HandStrengthOperator::Not, HandStrengthOperator::Not) => {
+                                    HandStrengthOperator::And
+                                }
+                                (_, next) => next,
+                            }
+                        } else {
+                            *op
+                        };
+                        has_pending_op = true;
                     }
                     other => {
                         let Some(rhs) = compile_board_tree(other) else {
@@ -424,7 +452,9 @@ pub fn compile_board_tree(node: &BoardTreeNode) -> Option<Pred> {
                         };
                         acc = Some(match acc {
                             None => match pending_op {
-                                HandStrengthOperator::Not => Pred::not(rhs),
+                                HandStrengthOperator::Not
+                                | HandStrengthOperator::AndNot
+                                | HandStrengthOperator::OrNot => Pred::not(rhs),
                                 _ => rhs,
                             },
                             Some(lhs) => match pending_op {
@@ -441,6 +471,7 @@ pub fn compile_board_tree(node: &BoardTreeNode) -> Option<Pred> {
                             },
                         });
                         pending_op = HandStrengthOperator::And;
+                        has_pending_op = false;
                     }
                 }
             }
@@ -538,8 +569,8 @@ fn compile_hand_options(
                     let pd_mask = h2n_pos_mask_to_pd_mask(h2n_mask);
                     if pd_mask != 0 {
                         preds.push(Pred::HeroPosIn(pd_mask));
-                    } else if (h2n_mask & 1024) != 0 {
-                        preds.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Gt, 0.0));
+                    } else if (h2n_mask & 0x7FF) != 0 {
+                        preds.push(Pred::False);
                     }
                 }
             }
@@ -552,7 +583,7 @@ fn compile_hand_options(
             }
             20 => preds.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Gt, 0.0)), // HasStraddle
             21 => preds.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Eq, 0.0)), // HasNoStraddle
-            22 => preds.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Gt, 0.0)), // HeroOnStraddle
+            22 => preds.push(Pred::HeroPosIn(STRADDLE_POS_BIT)), // HeroOnStraddle
             25 => {
                 qf = qf.with_game_type(GameType::Plo4);
                 has_qf = true;
@@ -590,6 +621,7 @@ fn compile_history_step(
     street: Street,
     is_prior_street: bool,
     player_slot_map: &mut HashMap<i32, u8>,
+    mut hero_extra_preds: Option<&mut Vec<Pred>>,
     notes: &mut FilterCompileNotes,
 ) -> Option<LineStep> {
     let line_act = h2n_action_to_line_action(act.action_type)?;
@@ -610,7 +642,7 @@ fn compile_history_step(
         let pd_mask = h2n_pos_mask_to_pd_mask(pmask);
         if pd_mask != 0 {
             step.position_mask = Some(pd_mask);
-        } else if (pmask & 0x3FF) != 0 {
+        } else if (pmask & 0x7FF) != 0 {
             // Non-zero seat mask that maps to no valid seat must never silently match all seats.
             step.position_mask = Some(0);
         }
@@ -644,9 +676,21 @@ fn compile_history_step(
             76 => step.min_bet_to_eff_bp = Some((v * 10_000.0).round() as i64),
             77 => step.max_bet_to_eff_bp = Some((v * 10_000.0).round() as i64),
             78 => step.first_raise_on_street = true,
+            88 => step.posted_straddle = Some(true),
+            89 => step.posted_straddle = Some(false),
             90 => step.is_limp = true,
             91 => step.is_not_limp = true,
-            36 | 37 | 38 | 43 => {
+            15 if act.is_players_action => {
+                if let Some(extra) = hero_extra_preds.as_deref_mut() {
+                    extra.push(Pred::IsHeroByNickname);
+                }
+            }
+            46 if act.is_players_action => {
+                if let Some(extra) = hero_extra_preds.as_deref_mut() {
+                    extra.push(Pred::not(Pred::IsHeroByNickname));
+                }
+            }
+            15 | 36 | 37 | 38 | 43 | 45 | 46 => {
                 let pname = p.name.as_deref().unwrap_or("player_type");
                 notes.warnings.push(format!("action_param:p{}({pname})", p.id));
             }
@@ -685,7 +729,7 @@ fn compile_scoring_hero_action(
         let pd_mask = h2n_pos_mask_to_pd_mask(pmask);
         if pd_mask != 0 {
             opp.push(Pred::HeroPosIn(pd_mask));
-        } else if (pmask & 0x3FF) != 0 {
+        } else if (pmask & 0x7FF) != 0 {
             opp.push(Pred::False);
         }
     }
@@ -1205,8 +1249,8 @@ fn compile_scoring_hero_action(
             // Players left, straddle, limp
             86 => opp.push(Pred::cmp_field(NumericField::NLeft, CmpOp::Ge, v)),
             87 => opp.push(Pred::cmp_field(NumericField::NLeft, CmpOp::Le, v)),
-            88 => opp.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Gt, 0.0)),
-            89 => opp.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Eq, 0.0)),
+            88 => opp.push(Pred::HeroPosIn(STRADDLE_POS_BIT)),
+            89 => opp.push(Pred::not(Pred::HeroPosIn(STRADDLE_POS_BIT))),
             90 => {
                 // IsLimp: preflop Call with no prior raise
                 opp.push(Pred::NoRaiseBeforeOnStreet);
@@ -1225,8 +1269,10 @@ fn compile_scoring_hero_action(
                 opp.push(Pred::cmp_field(NumericField::ToCallBb, CmpOp::Gt, 0.0));
             }
 
-            // Player-type / hero-nickname metadata params (transparently logged)
-            15 | 36 | 37 | 38 | 43 | 45 | 46 => {
+            // Player-type / hero-nickname metadata params
+            15 => opp.push(Pred::IsHeroByNickname),
+            46 => opp.push(Pred::not(Pred::IsHeroByNickname)),
+            36 | 37 | 38 | 43 | 45 => {
                 let pname = p.name.as_deref().unwrap_or("meta");
                 notes
                     .warnings
@@ -1333,7 +1379,7 @@ fn compile_single_street_branch(
                     let pd_mask = h2n_pos_mask_to_pd_mask(pmask);
                     if pd_mask != 0 {
                         opp_parts.push(Pred::HeroPosIn(pd_mask));
-                    } else if (pmask & 0x3FF) != 0 {
+                    } else if (pmask & 0x7FF) != 0 {
                         opp_parts.push(Pred::False);
                     }
                 }
@@ -1378,7 +1424,7 @@ fn compile_single_street_branch(
 
         if has_cross_street_slots && !prior_streets.is_empty() {
             // Build cross-street LinePattern combining prior streets + target prefix so `PlayerId` (`OppVar`) binds across streets!
-            let mut prior_combos: Vec<Vec<LineStep>> = vec![Vec::new()];
+            let mut prior_combos: Vec<(Vec<LineStep>, Vec<Pred>)> = vec![(Vec::new(), Vec::new())];
             for ps in prior_streets {
                 let Some(st) = h2n_street_to_pd(ps.street) else {
                     continue;
@@ -1387,15 +1433,18 @@ fn compile_single_street_branch(
                     continue;
                 }
                 let mut next_combos = Vec::new();
-                for existing in &prior_combos {
+                for (existing_steps, existing_preds) in &prior_combos {
                     for br in &ps.branches {
-                        let mut steps = existing.clone();
+                        let mut steps = existing_steps.clone();
+                        let mut preds = existing_preds.clone();
                         for a in &br.actions {
-                            if let Some(ls) = compile_history_step(a, st, true, &mut slot_map, notes) {
+                            if let Some(ls) =
+                                compile_history_step(a, st, true, &mut slot_map, Some(&mut preds), notes)
+                            {
                                 steps.push(ls);
                             }
                         }
-                        next_combos.push(steps);
+                        next_combos.push((steps, preds));
                         // Bound combinatorial explosion on extreme multi-branch filters
                         if next_combos.len() >= 64 {
                             break;
@@ -1411,7 +1460,9 @@ fn compile_single_street_branch(
             }
             let target_prefix_steps: Vec<LineStep> = prefix_actions
                 .iter()
-                .filter_map(|a| compile_history_step(a, target_street, false, &mut slot_map, notes))
+                .filter_map(|a| {
+                    compile_history_step(a, target_street, false, &mut slot_map, Some(&mut opp_parts), notes)
+                })
                 .collect();
 
             let cross_anchor = if target_prefix_steps.is_empty() {
@@ -1420,15 +1471,18 @@ fn compile_single_street_branch(
                 LineAnchor::CrossStreetContiguousSuffix
             };
             let mut combo_preds = Vec::new();
-            for mut steps in prior_combos {
+            for (mut steps, mut extra_preds) in prior_combos {
                 steps.extend(target_prefix_steps.iter().cloned());
                 if !steps.is_empty() {
-                    combo_preds.push(Pred::LineMatch(LinePattern {
+                    extra_preds.push(Pred::LineMatch(LinePattern {
                         street: None,
                         cross_street: true,
                         anchor: cross_anchor,
                         steps,
                     }));
+                    combo_preds.push(simplify_and(extra_preds));
+                } else if !extra_preds.is_empty() {
+                    combo_preds.push(simplify_and(extra_preds));
                 }
             }
             if !combo_preds.is_empty() {
@@ -1437,9 +1491,12 @@ fn compile_single_street_branch(
             // Also enforce exact/suffix anchoring on target street so extra trailing raises never falsely match!
             if !target_prefix_steps.is_empty() {
                 let mut local_slots = HashMap::new();
+                let mut local_notes = FilterCompileNotes::default();
                 let local_steps: Vec<LineStep> = prefix_actions
                     .iter()
-                    .filter_map(|a| compile_history_step(a, target_street, false, &mut local_slots, notes))
+                    .filter_map(|a| {
+                        compile_history_step(a, target_street, false, &mut local_slots, None, &mut local_notes)
+                    })
                     .collect();
                 if !local_steps.is_empty() {
                     let first_is_p0 = prefix_actions
@@ -1467,18 +1524,24 @@ fn compile_single_street_branch(
                 let mut br_preds = Vec::new();
                 for br in &ps.branches {
                     let mut local_slots = HashMap::new();
+                    let mut br_extra = Vec::new();
                     let steps: Vec<LineStep> = br
                         .actions
                         .iter()
-                        .filter_map(|a| compile_history_step(a, st, true, &mut local_slots, notes))
+                        .filter_map(|a| {
+                            compile_history_step(a, st, true, &mut local_slots, Some(&mut br_extra), notes)
+                        })
                         .collect();
                     if !steps.is_empty() {
-                        br_preds.push(Pred::LineMatch(LinePattern {
+                        br_extra.push(Pred::LineMatch(LinePattern {
                             street: Some(st),
                             cross_street: false,
                             anchor: LineAnchor::Contiguous,
                             steps,
                         }));
+                        br_preds.push(simplify_and(br_extra));
+                    } else if !br_extra.is_empty() {
+                        br_preds.push(simplify_and(br_extra));
                     }
                 }
                 if !br_preds.is_empty() {
@@ -1489,7 +1552,9 @@ fn compile_single_street_branch(
             // Preceding actions on target street before Hero's scoring decision
             let target_prefix_steps: Vec<LineStep> = prefix_actions
                 .iter()
-                .filter_map(|a| compile_history_step(a, target_street, false, &mut slot_map, notes))
+                .filter_map(|a| {
+                    compile_history_step(a, target_street, false, &mut slot_map, Some(&mut opp_parts), notes)
+                })
                 .collect();
             if !target_prefix_steps.is_empty() {
                 let first_is_p0 = prefix_actions
@@ -1519,7 +1584,7 @@ fn compile_single_street_branch(
                 if !opener.is_players_action {
                     if let Some(pmask) = opener.positions_mask {
                         let pd_mask = h2n_pos_mask_to_pd_mask(pmask);
-                        if pd_mask != 0 && pd_mask.count_ones() > 1 {
+                        if pd_mask != 0 && pd_mask.count_ones() > 1 && (pd_mask & STRADDLE_POS_BIT) == 0 {
                             opp_parts.push(Pred::OpenerPosIn(pd_mask));
                         }
                     }
@@ -1556,7 +1621,7 @@ fn compile_single_street_branch(
             if matches!(prev_opp.action_type, H2nActionType::Bet | H2nActionType::Raise) {
                 if let Some(pmask) = prev_opp.positions_mask {
                     let pd_mask = h2n_pos_mask_to_pd_mask(pmask);
-                    if pd_mask != 0 && pd_mask.count_ones() > 1 {
+                    if pd_mask != 0 && pd_mask.count_ones() > 1 && (pd_mask & STRADDLE_POS_BIT) == 0 {
                         opp_parts.push(Pred::AggrPosIn(pd_mask));
                     }
                 }
@@ -1624,7 +1689,7 @@ fn compile_single_street_branch(
         let steps: Vec<LineStep> = target_branch
             .actions
             .iter()
-            .filter_map(|a| compile_history_step(a, target_street, true, &mut slot_map, notes))
+            .filter_map(|a| compile_history_step(a, target_street, true, &mut slot_map, None, notes))
             .collect();
         if !steps.is_empty() {
             act_parts.push(Pred::LineMatch(LinePattern {

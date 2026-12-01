@@ -46,7 +46,7 @@ pub use vm::{
     EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef, HeroPrevMatch, LineAction, LineActor,
     LineAnchor, LinePattern, LineStep, NumericField, PlainStatDef, PotType, Pred, StatAccumulator,
     StatDef, StatEngine, StatRegistry, StatResult, StatScope, StatValueMode, StreetLineMatch,
-    StreetRole, BLINDS_POS_MASK, STEAL_POS_MASK,
+    StreetRole, BLINDS_POS_MASK, STEAL_POS_MASK, STRADDLE_POS_BIT,
 };
 
 #[cfg(test)]
@@ -2324,6 +2324,286 @@ mod tests {
             assert_eq!(acc_c[i].opps, acc_p[i].opps);
             assert!((acc_c[i].ev_from_node_bb_total - acc_p[i].ev_from_node_bb_total).abs() < 1e-9);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vm_river_straight_gap_unknown_board_bits_straddle_and_hero_nick() {
+        let dir = temp_db_dir("v5034_vm_fixes");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        let make_river_hand = |id: &str, ts: i64, board: &str| {
+            mk_hand(
+                id,
+                ts,
+                Room::PokerStars,
+                GameFormat::Cash,
+                bb,
+                vec![
+                    seat(1, "Hero", 100 * bb, "As Kc"),
+                    seat(2, "Villain", 100 * bb, ""),
+                ],
+                vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::Bet, bb),
+                    RawEvent::simple(2, Street::River, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::UncalledReturn, bb),
+                    RawEvent::simple(1, Street::River, ActionKind::Collect, 2 * bb),
+                ],
+                board,
+                0,
+            )
+        };
+
+        // 4 cards in a row on river (5-6-7-8-K): bit 33 MUST match, bit 8 MUST NOT match.
+        let h_4row = make_river_hand("r4row", 1_700_010_000, "5s 6h 7d 8c Kh");
+        // 4-in-5 with 1 gap on river (5-6-8-9-K): bit 8 MUST match, bit 33 MUST NOT match.
+        let h_4gap = make_river_hand("r4gap", 1_700_010_100, "5s 6h 8d 9c Kh");
+        // 5-card straight on river (5-6-7-8-9): bit 7 MUST match, bits 8 and 33 MUST NOT match.
+        let h_5str = make_river_hand("r5str", 1_700_010_200, "5s 6h 7d 8c 9h");
+
+        // Button straddle hand: BTN (seat 1, Hero) posts 2bb straddle, CO (seat 4, Opp) raises to 5bb,
+        // Hero 3-bets to 12bb, CO calls; Flop checks through so Hero straddler can be tested on both preflop + postflop!
+        let mut bs_str = BoardSet::EMPTY;
+        bs_str.set_board(
+            0,
+            &[
+                Card::parse("2c").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("Jh").unwrap(),
+                Card::parse("4s").unwrap(),
+                Card::parse("9d").unwrap(),
+            ],
+        );
+        let h_straddle = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "btn_straddle".into(),
+                tournament_id: None,
+                table_name: "T_STR".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_010_300,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 2 * bb,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    seat(1, "Hero", 100 * bb, "Ah Ad"),
+                    seat(2, "SbV", 100 * bb, ""),
+                    seat(3, "BbV", 100 * bb, ""),
+                    seat(4, "CoV", 100 * bb, "Ks Qs"),
+                ],
+                events: vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostStraddle, 2 * bb),
+                    raise_ev(4, Street::Preflop, 5 * bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                    raise_ev(1, Street::Preflop, 12 * bb),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Call, 7 * bb),
+                    RawEvent::simple(4, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Bet, 6 * bb),
+                    RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 6 * bb),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Collect, 255_000),
+                ],
+                boards: bs_str,
+                raw_text: "Hand #btn_straddle".into(),
+            },
+            1,
+            2,
+        )
+        .unwrap();
+
+        db.ingest_hands("vm_fixes", vec![h_4row, h_4gap, h_5str, h_straddle], vec![])
+            .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let co_id = db.resolve_player_id(Room::PokerStars, "CoV").unwrap().unwrap();
+
+        let mut reg = StatRegistry::new();
+        let act_bet = Pred::ActionIs(ActionMask::BET);
+
+        // River mask checks
+        reg.register_plain(PlainStatDef::freq(
+            "RIV_4ROW",
+            StatScope::River,
+            Pred::H2nRiverBoardMask(1u64 << 33),
+            act_bet.clone(),
+            "River FourCardsInARow",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "RIV_4GAP",
+            StatScope::River,
+            Pred::H2nRiverBoardMask(1u64 << 8),
+            act_bet.clone(),
+            "River FourCardInRowWith1Gap",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "RIV_5STR",
+            StatScope::River,
+            Pred::H2nRiverBoardMask(1u64 << 7),
+            act_bet.clone(),
+            "River StraightOnBoard",
+        ));
+        // Unknown bits must fail closed on all streets
+        reg.register_plain(PlainStatDef::freq(
+            "UNK_FLOP_ONLY",
+            StatScope::River,
+            Pred::H2nFlopBoardMask(1u64 << 40),
+            act_bet.clone(),
+            "Unknown flop bit",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "UNK_FLOP_MIXED",
+            StatScope::River,
+            Pred::H2nFlopBoardMask((1u64 << 11) | (1u64 << 40)),
+            act_bet.clone(),
+            "Mixed valid+unknown flop bits",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "UNK_TURN",
+            StatScope::River,
+            Pred::H2nTurnBoardMask(1u64 << 40),
+            act_bet.clone(),
+            "Unknown turn bit",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "UNK_RIVER",
+            StatScope::River,
+            Pred::H2nRiverBoardMask((1u64 << 7) | (1u64 << 40)),
+            act_bet.clone(),
+            "Mixed valid+unknown river bits",
+        ));
+
+        // Straddle + IsHeroByNickname on both Decision and Hand scopes
+        reg.register_plain(PlainStatDef::freq(
+            "DEC_STRADDLE_OR_CO",
+            StatScope::Preflop,
+            Pred::HeroPosIn(pos_bit(Position::Co) | STRADDLE_POS_BIT),
+            Pred::ActionIs(ActionMask::RAISE),
+            "Preflop raise on Straddle or CO",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "DEC_STRADDLE_ONLY",
+            StatScope::Preflop,
+            Pred::HeroPosIn(STRADDLE_POS_BIT),
+            Pred::ActionIs(ActionMask::RAISE),
+            "Preflop raise strictly on Straddle",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "HAND_STRADDLE_ONLY",
+            StatScope::Hand,
+            Pred::HeroPosIn(STRADDLE_POS_BIT),
+            Pred::True,
+            "Hand on Straddle",
+        ));
+        let mut straddle_opp_step = LineStep::simple(LineActor::AnyOpp, LineAction::Raise);
+        straddle_opp_step.street = Some(Street::Preflop);
+        straddle_opp_step.position_mask = Some(STRADDLE_POS_BIT);
+        straddle_opp_step.posted_straddle = Some(true);
+        reg.register_plain(PlainStatDef::freq(
+            "FLOP_VS_STRADDLE_RAISER",
+            StatScope::Flop,
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::Contiguous,
+                steps: vec![straddle_opp_step],
+            }),
+            Pred::ActionIs(ActionMask::CHECK),
+            "Flop check after preflop raise by straddler",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "DEC_IS_HERO_NICK",
+            StatScope::Preflop,
+            Pred::IsHeroByNickname,
+            Pred::ActionIs(ActionMask::RAISE),
+            "Decision for is_hero seat",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "HAND_IS_HERO_NICK",
+            StatScope::Hand,
+            Pred::IsHeroByNickname,
+            Pred::True,
+            "Hand for is_hero seat",
+        ));
+
+        let stat_ids = [
+            "RIV_4ROW",
+            "RIV_4GAP",
+            "RIV_5STR",
+            "UNK_FLOP_ONLY",
+            "UNK_FLOP_MIXED",
+            "UNK_TURN",
+            "UNK_RIVER",
+            "DEC_STRADDLE_OR_CO",
+            "DEC_STRADDLE_ONLY",
+            "HAND_STRADDLE_ONLY",
+            "FLOP_VS_STRADDLE_RAISER",
+            "DEC_IS_HERO_NICK",
+            "HAND_IS_HERO_NICK",
+        ];
+        let res_hero =
+            StatEngine::compute(&db, &reg, &Subject::player(hero_id), &QueryFilter::new(), &stat_ids)
+                .unwrap();
+
+        assert_eq!(res_hero["RIV_4ROW"].actions, 1, "only 5-6-7-8-K must match FourCardsInARow");
+        assert_eq!(res_hero["RIV_4GAP"].actions, 1, "only 5-6-8-9-K must match FourCardInRowWith1Gap");
+        assert_eq!(res_hero["RIV_5STR"].actions, 1, "only 5-6-7-8-9 must match StraightOnBoard");
+        assert_eq!(res_hero["UNK_FLOP_ONLY"].opps, 0);
+        assert_eq!(res_hero["UNK_FLOP_MIXED"].opps, 0);
+        assert_eq!(res_hero["UNK_TURN"].opps, 0);
+        assert_eq!(res_hero["UNK_RIVER"].opps, 0);
+
+        // Hero posted BTN straddle in 1 of 4 hands
+        assert_eq!(res_hero["DEC_STRADDLE_ONLY"].actions, 1);
+        assert_eq!(res_hero["DEC_STRADDLE_ONLY"].opps, 1);
+        assert_eq!(res_hero["DEC_STRADDLE_OR_CO"].actions, 1);
+        assert_eq!(res_hero["DEC_STRADDLE_OR_CO"].opps, 1);
+        assert_eq!(res_hero["HAND_STRADDLE_ONLY"].opps, 1);
+        assert_eq!(res_hero["FLOP_VS_STRADDLE_RAISER"].opps, 0, "Hero is the straddler, not opp");
+        assert_eq!(res_hero["DEC_IS_HERO_NICK"].opps, 4);
+        assert_eq!(res_hero["DEC_IS_HERO_NICK"].actions, 1);
+        assert_eq!(res_hero["HAND_IS_HERO_NICK"].opps, 4);
+
+        let res_co =
+            StatEngine::compute(&db, &reg, &Subject::player(co_id), &QueryFilter::new(), &stat_ids)
+                .unwrap();
+        assert_eq!(res_co["DEC_STRADDLE_ONLY"].opps, 0);
+        assert_eq!(res_co["DEC_STRADDLE_OR_CO"].opps, 1, "CO matches Co bit");
+        assert_eq!(res_co["HAND_STRADDLE_ONLY"].opps, 0);
+        assert_eq!(res_co["FLOP_VS_STRADDLE_RAISER"].opps, 1, "CO faces preflop straddler Hero raise");
+        assert_eq!(res_co["FLOP_VS_STRADDLE_RAISER"].actions, 1);
+        assert_eq!(res_co["DEC_IS_HERO_NICK"].opps, 0);
+        assert_eq!(res_co["HAND_IS_HERO_NICK"].opps, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

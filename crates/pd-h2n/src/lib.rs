@@ -1449,23 +1449,21 @@ mod tests {
         );
     }
 
+    fn collect_test_steps<'a>(p: &'a pd_stats::Pred, out: &mut Vec<&'a pd_stats::LineStep>) {
+        match p {
+            pd_stats::Pred::LineMatch(lp) => out.extend(lp.steps.iter()),
+            pd_stats::Pred::And(v) | pd_stats::Pred::Or(v) => {
+                for x in v {
+                    collect_test_steps(x, out);
+                }
+            }
+            pd_stats::Pred::Not(x) => collect_test_steps(x, out),
+            _ => {}
+        }
+    }
+
     #[test]
     fn prior_street_ip_oop_and_last_action_params_compile_into_line_steps() {
-        use pd_stats::{LineStep, Pred};
-
-        fn collect_steps<'a>(p: &'a Pred, out: &mut Vec<&'a LineStep>) {
-            match p {
-                Pred::LineMatch(lp) => out.extend(lp.steps.iter()),
-                Pred::And(v) | Pred::Or(v) => {
-                    for x in v {
-                        collect_steps(x, out);
-                    }
-                }
-                Pred::Not(x) => collect_steps(x, out),
-                _ => {}
-            }
-        }
-
         // Exact structure of H2N3 `pu_Pc_Fx_Tx_Rb_OOP_bb0+` (Caller OOP · XXB)
         let xxb_oop = FilterEntity {
             header: MultiEntityHeader {
@@ -1557,7 +1555,7 @@ mod tests {
 
         let compiled = compile_h2n_filter(&xxb_oop);
         let mut steps = Vec::new();
-        collect_steps(&compiled.def.opp, &mut steps);
+        collect_test_steps(&compiled.def.opp, &mut steps);
         assert!(
             steps.iter().any(|s| s.street == Some(pd_model::Street::Flop)
                 && s.is_oop_all
@@ -1737,5 +1735,266 @@ mod tests {
         assert!(opp4.contains("HasHoleCards"), "hero hand_river filter must gate opp by HasHoleCards: {opp4}");
         assert!(opp4.contains("HeroLastActionOnStreet"), "target action p4 moves into opp when hand_river is scored: {opp4}");
         assert!(act4.contains("H2nHandMask"), "hero hand_river mask must be scored in act: {act4}");
+    }
+
+    fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+        loop {
+            let b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+
+    fn pb_field_varint(out: &mut Vec<u8>, fn_num: u32, v: u64) {
+        pb_varint(out, ((fn_num as u64) << 3) | 0);
+        pb_varint(out, v);
+    }
+
+    fn pb_field_bytes(out: &mut Vec<u8>, fn_num: u32, payload: &[u8]) {
+        pb_varint(out, ((fn_num as u64) << 3) | 2);
+        pb_varint(out, payload.len() as u64);
+        out.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn h2n3_legacy_action4_board_or_not_straddle_and_hero_nick_fixes() {
+        use pd_stats::Pred;
+        // 1) Legacy protobuf `action.4` (`PositionsDeprecated`) fallback in `decode_filter`:
+        //    - act0: Opp Raise with only `f4 = 3` (SB|BB), no `f8` -> positions_mask == Some(3)
+        //    - act1: Hero Raise with `f4 = 3` overridden by `f8 = 8` (CO) -> positions_mask == Some(8)
+        //    - act2: Hero Call with `f4 = 0`, no `f8` -> positions_mask == None
+        let mut a0 = Vec::new();
+        pb_field_varint(&mut a0, 1, 2); // Raise
+        pb_field_varint(&mut a0, 4, 3); // legacy f4 = SB|BB
+
+        let mut a1 = Vec::new();
+        pb_field_varint(&mut a1, 1, 2); // Raise
+        pb_field_varint(&mut a1, 3, 1); // is_players_action = true
+        pb_field_varint(&mut a1, 4, 3); // legacy f4 = SB|BB
+        pb_field_varint(&mut a1, 8, 8); // modern f8 = CO (takes precedence)
+
+        let mut a2 = Vec::new();
+        pb_field_varint(&mut a2, 1, 1); // Call
+        pb_field_varint(&mut a2, 3, 1); // is_players_action = true
+        pb_field_varint(&mut a2, 4, 0); // zero f4 without f8 -> None
+
+        let mut row = Vec::new();
+        pb_field_bytes(&mut row, 1, &a0);
+        pb_field_bytes(&mut row, 1, &a1);
+        pb_field_bytes(&mut row, 1, &a2);
+
+        let mut street = Vec::new();
+        pb_field_varint(&mut street, 1, 0); // H2nStreet::Pre
+        pb_field_bytes(&mut street, 3, &row);
+
+        let mut filter_body = Vec::new();
+        pb_field_bytes(&mut filter_body, 1, &street);
+
+        let mut entity = Vec::new();
+        pb_field_varint(&mut entity, 1, 4242);
+        pb_field_bytes(&mut entity, 2, b"Legacy4BetCO");
+        pb_field_bytes(&mut entity, 10, &filter_body);
+
+        let mut root = Vec::new();
+        pb_field_bytes(&mut root, 107, &entity);
+
+        let decoded = decode_filter(&root, None).expect("synthetic legacy f4 filter must decode");
+        assert_eq!(decoded.streets.len(), 1);
+        let acts = &decoded.streets[0].branches[0].actions;
+        assert_eq!(acts[0].positions_mask, Some(3));
+        assert_eq!(acts[0].positions, vec!["SB", "BB"]);
+        assert_eq!(acts[1].positions_mask, Some(8));
+        assert_eq!(acts[1].positions, vec!["CO"]);
+        assert_eq!(acts[2].positions_mask, None);
+        assert!(acts[2].positions.is_empty());
+
+        let compiled_legacy = compile_h2n_filter(&decoded);
+        let opp_legacy = format!("{:?}", compiled_legacy.def.opp);
+        assert!(
+            opp_legacy.contains("LineMatch"),
+            "legacy f4 on Opp + Hero actions must compile line steps: {opp_legacy}"
+        );
+
+        // 2) `BoardTree` consecutive operators: `[A, Or, Not, B]` -> `Or(A, Not(B))`,
+        //    `[A, And, Not, B]` -> `And(A, Not(B))`, `[Not, Not, A]` -> `A`.
+        let pred_a = BoardTreeNode::Predicate {
+            hand_flop: None,
+            hand_turn: None,
+            hand_river: None,
+            board_flop: Some(1u64 << 11),
+            board_turn: None,
+            board_river: None,
+        };
+        let pred_b = BoardTreeNode::Predicate {
+            hand_flop: None,
+            hand_turn: None,
+            hand_river: None,
+            board_flop: Some(1u64 << 0),
+            board_turn: None,
+            board_river: None,
+        };
+        let or_not_tree = BoardTreeNode::Group {
+            items: vec![
+                pred_a.clone(),
+                BoardTreeNode::Operator { op: HandStrengthOperator::Or },
+                BoardTreeNode::Operator { op: HandStrengthOperator::Not },
+                pred_b.clone(),
+            ],
+        };
+        assert_eq!(
+            compile_board_tree(&or_not_tree),
+            Some(Pred::Or(vec![
+                Pred::H2nFlopBoardMask(1u64 << 11),
+                Pred::Not(Box::new(Pred::H2nFlopBoardMask(1u64 << 0))),
+            ]))
+        );
+
+        let and_not_tree = BoardTreeNode::Group {
+            items: vec![
+                pred_a.clone(),
+                BoardTreeNode::Operator { op: HandStrengthOperator::And },
+                BoardTreeNode::Operator { op: HandStrengthOperator::Not },
+                pred_b.clone(),
+            ],
+        };
+        assert_eq!(
+            compile_board_tree(&and_not_tree),
+            Some(Pred::And(vec![
+                Pred::H2nFlopBoardMask(1u64 << 11),
+                Pred::Not(Box::new(Pred::H2nFlopBoardMask(1u64 << 0))),
+            ]))
+        );
+
+        let double_not_tree = BoardTreeNode::Group {
+            items: vec![
+                BoardTreeNode::Operator { op: HandStrengthOperator::Not },
+                BoardTreeNode::Operator { op: HandStrengthOperator::Not },
+                pred_a,
+            ],
+        };
+        assert_eq!(
+            compile_board_tree(&double_not_tree),
+            Some(Pred::H2nFlopBoardMask(1u64 << 11))
+        );
+
+        // 3) `Straddle` (`1024`), `p22`, `p88/p89`, and `IsHeroByNickname` (`p15/p46`) compilation
+        assert_eq!(h2n_pos_mask_to_pd_mask(1024), pd_stats::STRADDLE_POS_BIT);
+        let straddle_and_nick = FilterEntity {
+            header: MultiEntityHeader {
+                id: 905,
+                name: "StraddleHeroNick".into(),
+                ..Default::default()
+            },
+            hand_options: vec![
+                HandOptionParam {
+                    id: 17,
+                    name: Some("PlayersPosition".into()),
+                    value: 1024.0,
+                    decoded_positions: vec!["Straddle".into()],
+                },
+                HandOptionParam {
+                    id: 22,
+                    name: Some("HeroOnStraddle".into()),
+                    value: 1.0,
+                    decoded_positions: Vec::new(),
+                },
+            ],
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: None,
+                branches: vec![ActionRow {
+                    actions: vec![
+                        ActionInFilter {
+                            action_type: H2nActionType::Raise,
+                            is_players_action: false,
+                            positions_mask: Some(1024),
+                            params: vec![ActionParam { id: 88, name: None, value: 1.0 }],
+                            ..Default::default()
+                        },
+                        ActionInFilter {
+                            action_type: H2nActionType::Raise,
+                            is_players_action: true,
+                            positions_mask: Some(1024),
+                            params: vec![
+                                ActionParam { id: 15, name: Some("IsHeroByNickname".into()), value: 1.0 },
+                                ActionParam { id: 88, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        };
+        let compiled_sn = compile_h2n_filter(&straddle_and_nick);
+        assert!(
+            compiled_sn.notes.warnings.is_empty(),
+            "Hero p15/p88/Straddle(1024)/p22 should compile with zero warnings: {:?}",
+            compiled_sn.notes.warnings
+        );
+        let opp_sn = format!("{:?}", compiled_sn.def.opp);
+        assert!(
+            opp_sn.contains(&format!("HeroPosIn({})", pd_stats::STRADDLE_POS_BIT)),
+            "Straddle(1024)/p22/p88 must compile to HeroPosIn(STRADDLE_POS_BIT): {opp_sn}"
+        );
+        assert!(
+            opp_sn.contains("IsHeroByNickname"),
+            "Hero p15 must compile to Pred::IsHeroByNickname: {opp_sn}"
+        );
+        let mut sn_steps = Vec::new();
+        collect_test_steps(&compiled_sn.def.opp, &mut sn_steps);
+        assert!(
+            sn_steps.iter().any(|s| s.position_mask == Some(pd_stats::STRADDLE_POS_BIT)
+                && s.posted_straddle == Some(true)),
+            "Opp step with Straddle(1024)+p88 must preserve straddle bit and flag: {sn_steps:?}"
+        );
+
+        // Opponent p15 still logs a transparent warning because cross-seat nickname flag is unavailable in LineStep.
+        let opp_nick = FilterEntity {
+            header: MultiEntityHeader {
+                id: 906,
+                name: "OppHeroNick".into(),
+                ..Default::default()
+            },
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: None,
+                branches: vec![ActionRow {
+                    actions: vec![
+                        ActionInFilter {
+                            action_type: H2nActionType::Raise,
+                            is_players_action: false,
+                            params: vec![ActionParam { id: 15, name: Some("IsHeroByNickname".into()), value: 1.0 }],
+                            ..Default::default()
+                        },
+                        ActionInFilter {
+                            action_type: H2nActionType::Call,
+                            is_players_action: true,
+                            params: vec![
+                                ActionParam { id: 46, name: Some("IsNotHeroByNickname".into()), value: 1.0 },
+                                ActionParam { id: 89, name: None, value: 1.0 },
+                            ],
+                            ..Default::default()
+                        },
+                    ],
+                }],
+            }],
+            ..Default::default()
+        };
+        let compiled_on = compile_h2n_filter(&opp_nick);
+        assert!(
+            compiled_on.notes.warnings.iter().any(|w| w.starts_with("action_param:p15(")),
+            "Opp p15 should log transparent warning: {:?}",
+            compiled_on.notes.warnings
+        );
+        let opp_on = format!("{:?}", compiled_on.def.opp);
+        assert!(
+            opp_on.contains("Not(IsHeroByNickname)") && opp_on.contains(&format!("Not(HeroPosIn({}))", pd_stats::STRADDLE_POS_BIT)),
+            "Hero p46 + p89 must compile to negated predicates: {opp_on}"
+        );
     }
 }

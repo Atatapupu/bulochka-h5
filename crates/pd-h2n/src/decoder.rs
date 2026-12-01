@@ -763,7 +763,10 @@ fn decode_action_in_filter(msg: &ProtoMessage<'_>) -> Result<ActionInFilter, Pro
     }
     let is_stat_ranges_applied_to_left_villains = msg.bool_or_false(6);
     let player_id = msg.i32_opt(7);
-    let positions_mask = msg.u64_opt(8).map(|v| v as u32);
+    let positions_mask = msg
+        .u64_opt(8)
+        .or_else(|| msg.u64_opt(4).filter(|&v| v != 0))
+        .map(|v| v as u32);
     let positions = positions_mask.map(decode_position_mask).unwrap_or_default();
 
     Ok(ActionInFilter {
