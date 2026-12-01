@@ -3,6 +3,8 @@
  * ============================================================================ */
 
 import type {
+  AddStatToPopupRequest,
+  AddStatToPopupResponse,
   AliasDto,
   AliasImportH2nResponse,
   AliasMemberDto,
@@ -85,6 +87,7 @@ import type {
   SubjectSpec,
   UpdateStatusDto,
   UploadRecord,
+  UpsertCustomStatRequest,
   UpsertResearchPresetRequest,
   VychitkaPreviewResponse,
   VychitkaSelectionRequest,
@@ -506,11 +509,23 @@ export const api = {
 
   listCustomStats: () => requestJson<{ stats: CustomStatDto[] }>('/api/stats/custom'),
 
+  saveCustomStat: (payload: UpsertCustomStatRequest) =>
+    requestJson<CustomStatDto>('/api/stats/custom', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   deleteCustomStat: (statId: string) =>
     requestJson<{ deleted: boolean; stat_id: string }>(
       `/api/stats/custom/${encodeURIComponent(statId)}`,
       { method: 'DELETE' }
     ),
+
+  addStatToPopup: (payload: AddStatToPopupRequest) =>
+    requestJson<AddStatToPopupResponse>('/api/popups/add-stat', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   inspectStat: (payload: StatsInspectRequest, signal?: AbortSignal) =>
     requestJson<StatsInspectResponse>('/api/stats/inspect', {

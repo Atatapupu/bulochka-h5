@@ -284,6 +284,19 @@ impl GlobalConfigStore {
         Self::open_or_create(default_global_config_path())
     }
 
+    /// Open an existing shared config store read-only (`Ok(None)` if file does not exist).
+    /// Performs zero schema writes or file creation, making it safe inside FFI read calls.
+    pub fn open_readonly_if_exists(path: impl AsRef<Path>) -> Result<Option<Self>> {
+        let path = path.as_ref().to_path_buf();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
+        Ok(Some(Self { path, conn }))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

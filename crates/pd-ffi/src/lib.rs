@@ -21,12 +21,12 @@ use pd_model::{
     Room, Street, UNIT_SCALE,
 };
 use pd_stats::{
-    canonical_pack, compute_cell_distribution, compute_cell_distribution_with_hands,
-    default_registry, portrait_cubes_pack, query_stat_hands, CellDistributionRequest,
-    DrilldownFilter, HandSet, InlineDrilldownSpec, QueryFilter, SizingBasis, StatDef, StatEngine,
-    Subject,
+    canonical_pack, compile_custom_stats_two_pass, compute_cell_distribution,
+    compute_cell_distribution_with_hands, default_registry, portrait_cubes_pack,
+    query_stat_hands, CellDistributionRequest, DrilldownFilter, HandSet, InlineDrilldownSpec,
+    QueryFilter, SizingBasis, StatDef, StatEngine, StatRegistry, Subject,
 };
-use pd_storage::Database;
+use pd_storage::{default_global_config_path, Database, GlobalConfigStore};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -926,6 +926,26 @@ pub extern "C" fn pd_iter_hands(
 // Stats Evaluation, Cell Inspector, and Hand Fetch
 // ============================================================================
 
+fn merge_custom_stats_from_config(reg: &mut StatRegistry, req: &Value) {
+    let cfg_path = req
+        .get("config_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(default_global_config_path);
+    let Ok(Some(cfg)) = GlobalConfigStore::open_readonly_if_exists(&cfg_path) else {
+        return;
+    };
+    if let Ok(customs) = cfg.list_custom_stats(None) {
+        let pairs: Vec<(&str, &str)> = customs
+            .iter()
+            .map(|r| (r.stat_id.as_str(), r.spec_json.as_str()))
+            .collect();
+        compile_custom_stats_two_pass(reg, &pairs);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_eval_stats_json(
     db: *mut PdDbHandle,
@@ -964,7 +984,7 @@ pub extern "C" fn pd_eval_stats_json(
         .and_then(|v| v.as_str())
         .map(|s| s.to_ascii_lowercase());
 
-    let (reg, owned_ids): (pd_stats::StatRegistry, Vec<String>) = match pack.as_deref() {
+    let (mut reg, owned_ids): (pd_stats::StatRegistry, Vec<String>) = match pack.as_deref() {
         Some("888") | Some("canonical") => {
             let r = canonical_pack();
             let ids = if req_stat_ids.is_empty() {
@@ -1005,6 +1025,7 @@ pub extern "C" fn pd_eval_stats_json(
             (r, ids)
         }
     };
+    merge_custom_stats_from_config(&mut reg, &req);
 
     let id_refs: Vec<&str> = owned_ids.iter().map(String::as_str).collect();
     match StatEngine::compute(&handle.db, &reg, &subject, &query, &id_refs) {
@@ -1077,7 +1098,8 @@ pub extern "C" fn pd_inspect_cell_json(
         .map(|n| n as usize)
         .unwrap_or(0);
 
-    let reg = default_registry();
+    let mut reg = default_registry();
+    merge_custom_stats_from_config(&mut reg, &req);
     let can_inline = include_hands
         && minus_stat_id.is_none()
         && dd_filter.bucket_index.is_none()
@@ -1943,6 +1965,69 @@ mod tests {
             assert!(whole_acc.2 > 0);
             let n_plo = pd_iter_hands(db_ptr, 1, 0, 16, Some(count_whole_hands), (&mut whole_acc as *mut (usize, usize, usize)).cast());
             assert_eq!(n_plo, 0);
+
+            // Custom stats in GlobalConfigStore read-only via FFI `config_path`
+            let custom_cfg_path = dir.join("ffi_custom_config.sqlite");
+            {
+                let mut cfg = GlobalConfigStore::open_or_create(&custom_cfg_path).unwrap();
+                cfg.upsert_custom_stat(
+                    "FFI_CUSTOM_CBET",
+                    "FFI Custom Flop CBet",
+                    "Custom",
+                    &serde_json::json!({
+                        "kind": "plain",
+                        "plain": {
+                            "scope": "Flop",
+                            "is_pfa": true,
+                            "line_dsl": "pre:H.r -> pre:O1.c",
+                            "line_anchor": "Suffix",
+                            "action_kinds": ["bet"]
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                cfg.upsert_custom_stat(
+                    "FFI_CUSTOM_EXPR",
+                    "FFI Custom CBet Expr",
+                    "Custom",
+                    &serde_json::json!({
+                        "kind": "expression",
+                        "expression": { "formula": "Value(FFI_CUSTOM_CBET) / 2" }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+            }
+
+            let c_eval_req = CString::new(
+                serde_json::json!({
+                    "player_id": hero_id,
+                    "config_path": custom_cfg_path.display().to_string(),
+                    "stat_ids": ["FFI_CUSTOM_CBET", "FFI_CUSTOM_EXPR"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let c_eval = take_json(pd_eval_stats_json(db_ptr, c_eval_req.as_ptr()));
+            assert_eq!(c_eval["ok"], true, "ffi custom eval failed: {c_eval}");
+            assert_eq!(c_eval["stats"]["FFI_CUSTOM_CBET"]["actions"], 2);
+            assert_eq!(c_eval["stats"]["FFI_CUSTOM_CBET"]["opps"], 2);
+            assert!((c_eval["stats"]["FFI_CUSTOM_EXPR"]["value"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+
+            let c_insp_req = CString::new(
+                serde_json::json!({
+                    "player_id": hero_id,
+                    "config_path": custom_cfg_path.display().to_string(),
+                    "stat_id": "FFI_CUSTOM_CBET",
+                    "include_hands": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let c_insp = take_json(pd_inspect_cell_json(db_ptr, c_insp_req.as_ptr()));
+            assert_eq!(c_insp["ok"], true, "ffi custom inspect failed: {c_insp}");
+            assert_eq!(c_insp["drilldown"]["total_count"], 2);
         }
 
         pd_close_db(db_ptr);

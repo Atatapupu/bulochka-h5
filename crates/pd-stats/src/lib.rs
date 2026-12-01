@@ -1,4 +1,5 @@
 pub mod builtin_pack;
+pub mod custom_spec;
 pub mod distributions;
 pub mod drilldown;
 pub mod error;
@@ -8,6 +9,10 @@ pub mod vm;
 
 pub use builtin_pack::{
     canonical_pack, default_registry, portrait_cubes_pack, PortraitCubesPack, PortraitGroup,
+};
+pub use custom_spec::{
+    build_plain_stat_from_spec, compile_custom_stat_spec_into_registry,
+    compile_custom_stats_two_pass, CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
 };
 pub use distributions::{
     buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges, combo_169_label,
@@ -3015,5 +3020,180 @@ mod tests {
         let hero4 = db4.resolve_player_id(Room::PokerStars, "HeroDet").unwrap().unwrap();
         verify_deterministic_pagination_for_subject(&db4, &reg, &Subject::player(hero4), "player<=8segs");
         let _ = std::fs::remove_dir_all(&dir4);
+    }
+
+    #[test]
+    fn custom_spec_and_line_dsl_arrows_allin_prior_street_and_two_pass() {
+        // 1. LinePattern::parse_dsl handles arrows `->`, `ANY` actor, `allin` / `ai` action
+        let pat_arrow = LinePattern::parse_dsl(
+            "O1.c -> ANY.x -> H.allin",
+            None,
+            LineAnchor::Suffix,
+        )
+        .unwrap();
+        assert_eq!(pat_arrow.steps.len(), 3);
+        assert_eq!(pat_arrow.steps[1].actor, LineActor::Any);
+        assert_eq!(pat_arrow.steps[2].action, LineAction::BetOrRaise);
+        assert_eq!(pat_arrow.steps[2].allin, Some(true));
+
+        let pat_ai = LinePattern::parse_dsl("O.ai", None, LineAnchor::Contains).unwrap();
+        assert_eq!(pat_ai.steps[0].actor, LineActor::AnyOpp);
+        assert_eq!(pat_ai.steps[0].allin, Some(true));
+
+        // 2. Prior-street line on Flop stat routes to completed Preflop street cleanly
+        let spec_prior = PlainBuilderSpec {
+            id: Some("TEST_PRIOR_PRE".into()),
+            scope: Some("Flop".into()),
+            line_dsl: Some("pre:H.r -> pre:O1.c".into()),
+            line_anchor: Some("Suffix".into()),
+            action_kinds: vec!["bet".into()],
+            ..Default::default()
+        };
+        let def_prior = build_plain_stat_from_spec(&spec_prior).unwrap();
+        if let Pred::LineMatch(ref p) = def_prior.opp {
+            assert_eq!(p.street, Some(Street::Preflop));
+            assert!(!p.cross_street);
+        } else {
+            panic!("expected Pred::LineMatch, got {:?}", def_prior.opp);
+        }
+
+        // 3. Cross-street line spanning preflop + flop + turn preserves `cross_street = true`
+        let spec_cross = PlainBuilderSpec {
+            id: Some("TEST_CROSS".into()),
+            scope: Some("Turn".into()),
+            line_dsl: Some("pre:H.r pre:O1.c flop:H.b flop:O1.c turn:O1.x".into()),
+            line_anchor: Some("Suffix".into()),
+            cross_street: true,
+            action_kinds: vec!["bet".into()],
+            ..Default::default()
+        };
+        let def_cross = build_plain_stat_from_spec(&spec_cross).unwrap();
+        if let Pred::LineMatch(ref p) = def_cross.opp {
+            assert!(p.cross_street);
+        } else {
+            panic!("expected Pred::LineMatch");
+        }
+
+        // 4. Evaluate real hands with HU + villain position + board texture + hand classes/draws
+        let bb = 10_000;
+        let hand_match = mk_hand(
+            "cs_1",
+            1_700_000_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroSpec", 100 * bb, "As Qh"),
+                seat(2, "SbFold", 100 * bb, ""),
+                seat(3, "BbSpec", 100 * bb, "Kd Td"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Bet, 40_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::UncalledReturn, 40_000),
+                RawEvent::simple(1, Street::Turn, ActionKind::Collect, 95_000),
+            ],
+            "Ac 7d 2s 9h",
+            0,
+        );
+        let hand_miss = mk_hand(
+            "cs_2",
+            1_700_000_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroSpec", 100 * bb, "Qc Jc"),
+                seat(2, "SbFold", 100 * bb, ""),
+                seat(3, "BbSpec", 100 * bb, "Kd Td"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Collect, 55_000),
+            ],
+            "Ac 7d 2s 9h",
+            0,
+        );
+
+        let dir = temp_db_dir("custom_spec");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("cs.txt", vec![hand_match, hand_miss], vec![])
+            .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "HeroSpec").unwrap().unwrap();
+
+        let plain_rich = serde_json::json!({
+            "kind": "plain",
+            "plain": {
+                "scope": "Flop",
+                "positions": ["BTN"],
+                "villain_positions": ["BB"],
+                "players_mode": "hu",
+                "pot_types": ["Srp"],
+                "ip_mode": "ip",
+                "is_pfa": true,
+                "game_format": "cash",
+                "line_dsl": "pre:H.r -> pre:O1.c",
+                "line_anchor": "Suffix",
+                "board_textures": ["ace_high", "rainbow"],
+                "hand_classes": ["top_pair", "flush_draw"],
+                "action_kinds": ["bet"]
+            }
+        })
+        .to_string();
+        let expr_before_plain = serde_json::json!({
+            "kind": "expression",
+            "expression": { "formula": "100 - Value(CS_RICH_CBET)" }
+        })
+        .to_string();
+
+        // Pass expression FIRST to verify two-pass compilation resolves `CS_RICH_CBET`!
+        let mut reg = default_registry();
+        compile_custom_stats_two_pass(
+            &mut reg,
+            &[
+                ("CS_COMPLEMENT", &expr_before_plain),
+                ("CS_RICH_CBET", &plain_rich),
+                ("CS_CROSS_TURN", &serde_json::to_string(&CustomStatStoredSpec {
+                    kind: "plain".into(),
+                    plain: Some(spec_cross),
+                    expression: None,
+                }).unwrap()),
+            ],
+        );
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["CS_RICH_CBET", "CS_COMPLEMENT", "CS_CROSS_TURN"],
+        )
+        .unwrap();
+        // Hand 1 matches top_pair & bets (action=1, opp=1); Hand 2 is air QcJc -> skipped by `top_pair`!
+        assert_eq!(res["CS_RICH_CBET"].actions, 1);
+        assert_eq!(res["CS_RICH_CBET"].opps, 1);
+        assert!((res["CS_RICH_CBET"].value.unwrap() - 100.0).abs() < 1e-6);
+        assert!((res["CS_COMPLEMENT"].value.unwrap() - 0.0).abs() < 1e-6);
+        assert_eq!(res["CS_CROSS_TURN"].actions, 1);
+        assert_eq!(res["CS_CROSS_TURN"].opps, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -368,6 +368,9 @@ impl LinePattern {
         let mut active_street: Option<Street> = None;
 
         for raw_tok in spec.split_whitespace() {
+            if matches!(raw_tok, "->" | "→") {
+                continue;
+            }
             let mut tok = raw_tok;
             if let Some((st_str, rest)) = raw_tok.split_once(':') {
                 let st = match st_str.to_ascii_lowercase().as_str() {
@@ -395,7 +398,7 @@ impl LinePattern {
             let actor = match who_str {
                 "H" | "h" => LineActor::Hero,
                 "O" | "o" => LineActor::AnyOpp,
-                "*" => LineActor::Any,
+                "*" | "ANY" | "any" => LineActor::Any,
                 "PFA" | "pfa" => LineActor::Pfa,
                 "!PFA" | "!pfa" => LineActor::NotPfa,
                 s if (s.starts_with('O') || s.starts_with('o')) && s.len() >= 2 => {
@@ -427,14 +430,15 @@ impl LinePattern {
                 (act_part, "")
             };
 
-            let action = match act_ch {
-                "r" => LineAction::Raise,
-                "b" => LineAction::Bet,
-                "a" => LineAction::BetOrRaise,
-                "c" => LineAction::Call,
-                "x" => LineAction::Check,
-                "f" => LineAction::Fold,
-                "*" => LineAction::Any,
+            let (action, implicit_allin) = match act_ch {
+                "r" => (LineAction::Raise, None),
+                "b" => (LineAction::Bet, None),
+                "a" => (LineAction::BetOrRaise, None),
+                "allin" | "ai" => (LineAction::BetOrRaise, Some(true)),
+                "c" => (LineAction::Call, None),
+                "x" => (LineAction::Check, None),
+                "f" => (LineAction::Fold, None),
+                "*" => (LineAction::Any, None),
                 other => {
                     return Err(StatsError::ParseError(format!(
                         "unknown line action '{other}' in '{tok}'"
@@ -443,6 +447,7 @@ impl LinePattern {
             };
 
             let mut step = LineStep::simple(actor, action);
+            step.allin = implicit_allin;
             step.street = active_street;
             for ch in flags_str.chars() {
                 match ch {

@@ -162,6 +162,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handlers_popups::list_popups).post(handlers_popups::create_custom_popup),
         )
         .route("/popups/starter", post(handlers_popups::create_starter_popup))
+        .route("/popups/add-stat", post(handlers_popups::add_stat_to_popup))
         .route(
             "/popups/{id}",
             get(handlers_popups::get_popup)
@@ -5562,6 +5563,254 @@ Board [Ts 7s 2c 4d Jd]
         assert_eq!(se_after.json()["items"].as_array().unwrap().len(), 2);
 
         mock_handle.abort();
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn stat_builder_preview_custom_crud_and_add_stat_to_popup_end_to_end() {
+        let tmp = TempDir::new("sb_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("sb_test.pddb");
+        let hh_file = tmp.0.join("sample_ps.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        let create_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(create_db.status, 200);
+
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+
+        // 1. Live Preview with `->` arrows, multi-step preflop line on Flop stat, and exact `action_total`/`miss_total`
+        let prev = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "mode": "plain",
+                "plain": {
+                    "id": "SB_PREVIEW_TEST",
+                    "scope": "Flop",
+                    "pot_types": ["Srp"],
+                    "players_mode": "hu",
+                    "line_dsl": "pre:H.r -> pre:O1.c",
+                    "line_anchor": "Suffix",
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(
+            prev.status,
+            200,
+            "preview failed: {}",
+            String::from_utf8_lossy(&prev.body)
+        );
+        let pj = prev.json();
+        let st_actions = pj["stat"]["actions"].as_u64().unwrap();
+        let st_opps = pj["stat"]["opps"].as_u64().unwrap();
+        let act_tot = pj["action_total"].as_u64().unwrap();
+        let miss_tot = pj["miss_total"].as_u64().unwrap();
+        assert_eq!(act_tot, st_actions);
+        assert_eq!(act_tot + miss_tot, st_opps);
+        assert!(st_opps > 0, "expected real flop opps in sample hands, got {pj}");
+
+        // Preview also accepts board_textures + hand_classes without error
+        let prev_rich = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "mode": "plain",
+                "plain": {
+                    "scope": "Flop",
+                    "game_format": "cash",
+                    "board_textures": ["rainbow"],
+                    "hand_classes": ["top_pair", "overpair", "flush_draw"],
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(prev_rich.status, 200);
+
+        // 2. Save custom plain stat + dependent custom expression stat
+        let save_plain = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "CUSTOM_SB_CBET",
+                "name": "Custom Flop CBet",
+                "group": "Flop",
+                "kind": "plain",
+                "plain": {
+                    "scope": "Flop",
+                    "is_pfa": true,
+                    "line_dsl": "pre:H.r -> pre:O1.c",
+                    "line_anchor": "Suffix",
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(save_plain.status, 200);
+        assert_eq!(save_plain.json()["stat_id"], "CUSTOM_SB_CBET");
+
+        let save_expr = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "CUSTOM_SB_EXPR",
+                "name": "Custom CBet Complement",
+                "group": "Custom",
+                "kind": "expression",
+                "expression": { "formula": "100 - Value(CUSTOM_SB_CBET)" }
+            })),
+        )
+        .await;
+        assert_eq!(save_expr.status, 200);
+
+        // 3. Add to new default popup `"Мои статы"` (`popup_id: null`), verify idempotency
+        let add1 = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "stat_id": "CUSTOM_SB_CBET",
+                "label": "My CBet Label"
+            })),
+        )
+        .await;
+        assert_eq!(
+            add1.status,
+            200,
+            "add-stat 1 failed: {}",
+            String::from_utf8_lossy(&add1.body)
+        );
+        let a1j = add1.json();
+        let my_pop_id = a1j["popup_id"].as_i64().unwrap();
+        assert_eq!(a1j["popup_name"], "Мои статы");
+        assert_eq!(a1j["already_present"], false);
+
+        let add_dup = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "popup_id": my_pop_id,
+                "page_id": a1j["page_id"],
+                "stat_id": "CUSTOM_SB_CBET",
+                "label": "My CBet Updated"
+            })),
+        )
+        .await;
+        assert_eq!(add_dup.status, 200);
+        assert_eq!(add_dup.json()["already_present"], true);
+
+        // Also add CUSTOM_SB_EXPR onto the same page
+        let add_expr = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "popup_id": my_pop_id,
+                "page_id": a1j["page_id"],
+                "stat_id": "CUSTOM_SB_EXPR"
+            })),
+        )
+        .await;
+        assert_eq!(add_expr.status, 200);
+        assert_eq!(add_expr.json()["already_present"], false);
+
+        // 4. Evaluate `"Мои статы"` popup and inspect custom stat cell
+        let eval_pop = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{my_pop_id}/evaluate"),
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" }
+            })),
+        )
+        .await;
+        assert_eq!(eval_pop.status, 200);
+        let cells = eval_pop.json()["cells"].as_object().unwrap().clone();
+        assert!(
+            cells.values().any(|c| c["stat_id"] == "CUSTOM_SB_CBET" && c["no_data"] == false),
+            "CUSTOM_SB_CBET cell must compute real value: {cells:?}"
+        );
+        assert!(
+            cells.values().any(|c| c["stat_id"] == "CUSTOM_SB_EXPR" && c["no_data"] == false),
+            "CUSTOM_SB_EXPR cell must compute real value: {cells:?}"
+        );
+
+        let insp = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CUSTOM_SB_CBET",
+                "subject": { "kind": "all" },
+                "hand_set": "action"
+            })),
+        )
+        .await;
+        assert_eq!(insp.status, 200);
+        assert!(insp.json()["stat"]["opps"].as_u64().unwrap() > 0);
+
+        // 5. Append `"My Custom Tab"` onto an existing popup while preserving its existing page(s)
+        let starter_res = http_request(addr, "POST", "/api/popups/starter", None).await;
+        assert_eq!(starter_res.status, 200);
+        let starter_id = starter_res.json()["popup_id"].as_i64().unwrap();
+        let orig_pages = starter_res.json()["page_count"].as_u64().unwrap();
+
+        let add_tab = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "popup_id": starter_id,
+                "new_page_title": "My Custom Tab",
+                "stat_id": "CUSTOM_SB_CBET"
+            })),
+        )
+        .await;
+        assert_eq!(add_tab.status, 200);
+        assert_eq!(add_tab.json()["popup_id"], starter_id);
+        assert_eq!(add_tab.json()["page_title"], "My Custom Tab");
+
+        let detail_after = http_request(addr, "GET", &format!("/api/popups/{starter_id}"), None).await;
+        assert_eq!(detail_after.status, 200);
+        assert_eq!(
+            detail_after.json()["pages"].as_array().unwrap().len() as u64,
+            orig_pages + 1,
+            "existing starter pages must be preserved when adding custom tab"
+        );
+
         srv_handle.abort();
     }
 }

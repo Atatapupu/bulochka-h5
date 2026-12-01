@@ -1031,6 +1031,270 @@ pub async fn create_custom_popup(
     Ok(Json(resp))
 }
 
+#[derive(Deserialize)]
+pub struct AddStatToPopupRequest {
+    #[serde(default)]
+    pub popup_id: Option<i64>,
+    #[serde(default)]
+    pub new_popup_name: Option<String>,
+    #[serde(default)]
+    pub page_id: Option<String>,
+    #[serde(default)]
+    pub new_page_title: Option<String>,
+    pub stat_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub metric: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct AddStatToPopupResponse {
+    pub popup_id: i64,
+    pub popup_name: String,
+    pub page_id: String,
+    pub page_title: String,
+    pub row: u32,
+    pub stat_id: String,
+    pub already_present: bool,
+}
+
+fn upsert_stat_cell_on_page(
+    page: &mut ImportedPage,
+    stat_id: &str,
+    label: &str,
+    metric: Option<&str>,
+) -> ApiResult<(u32, bool)> {
+    let existing = page.cells.iter().position(|c| match &c.content {
+        ImportedCellKind::BoundStat { stat_key, .. } => stat_key.eq_ignore_ascii_case(stat_id),
+        _ => false,
+    });
+    if let Some(idx) = existing {
+        let (row, col, panel_idx) = {
+            let cell = &mut page.cells[idx];
+            cell.label = Some(label.to_string());
+            if let ImportedCellKind::BoundStat { display_metric, .. } = &mut cell.content {
+                *display_metric = metric.map(String::from);
+            }
+            (cell.row, cell.col, cell.panel_idx)
+        };
+        if col > 0 {
+            if let Some(lbl_cell) = page.cells.iter_mut().find(|c| {
+                c.panel_idx == panel_idx
+                    && c.row == row
+                    && c.col + c.col_span == col
+                    && matches!(c.content, ImportedCellKind::Text { .. })
+            }) {
+                lbl_cell.label = Some(label.to_string());
+                if let ImportedCellKind::Text { text, .. } = &mut lbl_cell.content {
+                    *text = label.to_string();
+                }
+            }
+        }
+        return Ok((row, true));
+    }
+
+    let target_row = if page.cells.is_empty() {
+        page.cells.push(starter_text(0, 0, 1, "Стат", true));
+        page.cells.push(starter_text(0, 1, 1, "Значение", true));
+        1
+    } else {
+        page.cells
+            .iter()
+            .filter(|c| c.panel_idx == 0)
+            .map(|c| c.row.saturating_add(c.row_span.max(1)))
+            .max()
+            .unwrap_or(0)
+    };
+    if target_row >= 200 {
+        return Err(ApiError::bad_request(
+            "popup page exceeds maximum 200 rows limit",
+        ));
+    }
+
+    page.cells.push(starter_text(target_row, 0, 1, label, false));
+    page.cells.push(starter_stat(target_row, 1, stat_id, metric));
+    page.rows = page.rows.max(target_row + 1);
+    page.cols = page.cols.max(2);
+    if let Some(ref mut layout) = page.layout {
+        if !layout.row_heights.is_empty() {
+            while layout.row_heights.len() < page.rows as usize {
+                let h = *layout.row_heights.last().unwrap_or(&24);
+                layout.row_heights.push(h);
+            }
+        }
+        if !layout.col_widths.is_empty() {
+            while layout.col_widths.len() < page.cols as usize {
+                layout.col_widths.push(96);
+            }
+        }
+    }
+    Ok((target_row, false))
+}
+
+pub async fn add_stat_to_popup(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AddStatToPopupRequest>,
+) -> ApiResult<Json<AddStatToPopupResponse>> {
+    let raw_stat_id = req.stat_id.trim().to_string();
+    if raw_stat_id.is_empty() {
+        return Err(ApiError::bad_request("stat_id cannot be empty"));
+    }
+
+    let state_cl = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<AddStatToPopupResponse> {
+        let reg = state_cl.build_registry_with_custom_stats();
+        let canonical_id = crate::handlers_stats::resolve_stat_id_in_registry(&reg, &raw_stat_id)
+            .ok_or_else(|| ApiError::bad_request(format!("unknown stat '{raw_stat_id}'")))?;
+
+        let default_metric: Option<&str> = match reg.get(&canonical_id) {
+            Some(pd_stats::StatDef::Expression(_)) => Some("raw_number"),
+            Some(pd_stats::StatDef::Plain(p)) => match p.value_mode {
+                pd_stats::StatValueMode::Frequency => None,
+                pd_stats::StatValueMode::Mean { .. } => Some("raw_number"),
+                pd_stats::StatValueMode::Count => Some("count"),
+            },
+            None => None,
+        };
+        let metric_opt: Option<String> = req
+            .metric
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| default_metric.map(String::from));
+
+        let mut cfg = state_cl
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+
+        let custom_rec = cfg.get_custom_stat(&canonical_id)?;
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| custom_rec.map(|r| r.name))
+            .unwrap_or_else(|| canonical_id.clone());
+
+        let (mut existing_rec, mut popup) = if let Some(pid) = req.popup_id {
+            let rec = cfg
+                .get_popup(pid)?
+                .ok_or_else(|| ApiError::not_found(format!("popup {pid} not found")))?;
+            let pop: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
+            (Some(rec), pop)
+        } else {
+            let pop_name = req
+                .new_popup_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Мои статы");
+            if let Some(rec) = cfg.get_popup_by_name(pop_name)? {
+                let pop: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
+                (Some(rec), pop)
+            } else {
+                let pop = ImportedPopup {
+                    source_format: "custom".to_string(),
+                    id: String::new(),
+                    name: pop_name.to_string(),
+                    layout_version: pd_h2n::CURRENT_POPUP_LAYOUT_VERSION,
+                    tabs_placement: pd_h2n::PopupTabsPlacement::TopLeft,
+                    ..ImportedPopup::default()
+                };
+                (None, pop)
+            }
+        };
+
+        let page_idx = if let Some(req_pid) = req
+            .page_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            popup
+                .pages
+                .iter()
+                .position(|p| p.id == req_pid)
+                .ok_or_else(|| ApiError::bad_request(format!("page '{req_pid}' not found in popup")))?
+        } else {
+            let page_title = req
+                .new_page_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Мои статы");
+            if let Some(idx) = popup
+                .pages
+                .iter()
+                .position(|p| p.title.eq_ignore_ascii_case(page_title))
+            {
+                idx
+            } else {
+                let next_tab_id = popup.pages.iter().map(|p| p.tab_id).max().unwrap_or(0) + 1;
+                let pid_str = format!("custom_tab_{next_tab_id}");
+                popup.pages.push(ImportedPage {
+                    id: pid_str,
+                    title: page_title.to_string(),
+                    path: page_title.to_string(),
+                    tab_id: next_tab_id,
+                    rows: 2,
+                    cols: 2,
+                    ..ImportedPage::default()
+                });
+                popup.pages.len() - 1
+            }
+        };
+
+        let (row, already_present) = upsert_stat_cell_on_page(
+            &mut popup.pages[page_idx],
+            &canonical_id,
+            &label,
+            metric_opt.as_deref(),
+        )?;
+        let out_page_id = popup.pages[page_idx].id.clone();
+        let out_page_title = popup.pages[page_idx].title.clone();
+
+        if existing_rec.is_none() {
+            let _ = normalize_and_validate_custom_popup(&mut popup, None, &reg)?;
+        } else {
+            sanitize_imported_popup(&mut popup);
+        }
+        let layout_json = serde_json::to_string(&popup)?;
+
+        let saved_rec = if let Some(old_rec) = existing_rec.take() {
+            cfg.update_popup_by_id(
+                old_rec.popup_id,
+                &popup.name,
+                &old_rec.source,
+                &layout_json,
+                &old_rec.theme_json,
+            )?
+            .ok_or_else(|| ApiError::internal("failed updating popup"))?
+        } else {
+            cfg.create_popup(&popup.name, "custom", &layout_json, "{}")?
+        };
+        drop(cfg);
+        state_cl.invalidate_popup_caches();
+
+        Ok(AddStatToPopupResponse {
+            popup_id: saved_rec.popup_id,
+            popup_name: saved_rec.name,
+            page_id: out_page_id,
+            page_title: out_page_title,
+            row,
+            stat_id: canonical_id,
+            already_present,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
 pub async fn update_custom_popup(
     State(state): State<Arc<AppState>>,
     AxumPath(popup_id): AxumPath<i64>,

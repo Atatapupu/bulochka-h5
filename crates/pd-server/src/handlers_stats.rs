@@ -1,5 +1,5 @@
 use crate::dto::{
-    build_query_filter, hand_set_str, parse_hand_set, parse_position, parse_postflop_category,
+    build_query_filter, hand_set_str, parse_hand_set, parse_postflop_category,
     parse_sizing_basis, postflop_category_str, resolve_combo_mask, resolve_subject_global,
     sizing_basis_str, street_str, FilterSpec, StatSummaryDto, SubjectSpec,
 };
@@ -9,12 +9,15 @@ use axum::extract::{Path as AxumPath, State};
 use axum::Json;
 use pd_h2n::{h2n_expr_stat_id, h2n_filter_stat_id};
 use pd_model::{ev_flags, ActionKind, Card, Street};
+pub use pd_stats::{
+    build_plain_stat_from_spec, compile_custom_stat_spec_into_registry,
+    compile_custom_stats_two_pass, CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
+};
 use pd_stats::{
-    combo_169_label, compute_cell_distribution_with_hands, is_identity_value_expr, pos_bit,
-    query_stat_hands_with_minus_set, ActionMask, BxCounts, CellDistributionRequest, CmpOp,
-    DrilldownEntry, DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec,
-    InlineDrilldownSpec, LineAnchor, LinePattern, Matrix13x13, NumericField, PlainStatDef,
-    PostflopCategoryBreakdown, PostflopDiagram19, PotType, Pred, SizingBasis, StatDef, StatEngine,
+    combo_169_label, compute_cell_distribution_with_hands, is_identity_value_expr,
+    query_stat_hands_with_minus_set, BxCounts, CellDistributionRequest, DrilldownEntry,
+    DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec, InlineDrilldownSpec,
+    Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, SizingBasis, StatDef, StatEngine,
     StatRegistry, StatScope, StatValueMode, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
 };
 use pd_storage::Database;
@@ -1611,49 +1614,6 @@ pub async fn inspect_stat(
 // POST /api/stats/preview (Live Stat Builder Preview)
 // ============================================================================
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
-pub struct PlainBuilderSpec {
-    #[serde(default)]
-    pub id: Option<String>,
-    #[serde(default)]
-    pub scope: Option<String>,
-    #[serde(default)]
-    pub positions: Vec<String>,
-    #[serde(default)]
-    pub pot_types: Vec<String>,
-    #[serde(default)]
-    pub ip_mode: Option<String>,
-    #[serde(default)]
-    pub line_dsl: Option<String>,
-    #[serde(default)]
-    pub line_anchor: Option<String>,
-    #[serde(default)]
-    pub cross_street: bool,
-    #[serde(default)]
-    pub field_comparisons: Vec<String>,
-    #[serde(default)]
-    pub action_kinds: Vec<String>,
-    #[serde(default)]
-    pub sizing_basis: Option<String>,
-    #[serde(default)]
-    pub min_size_bp: Option<i64>,
-    #[serde(default)]
-    pub max_size_bp: Option<i64>,
-    #[serde(default)]
-    pub only_allin: bool,
-    #[serde(default)]
-    pub exclude_allin: bool,
-    #[serde(default)]
-    pub is_pfa: Option<bool>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ExpressionBuilderSpec {
-    #[serde(default)]
-    pub id: Option<String>,
-    pub formula: String,
-}
-
 #[derive(Deserialize)]
 pub struct PreviewStatRequest {
     #[serde(default)]
@@ -1684,173 +1644,6 @@ pub struct PreviewStatResponse {
     pub miss_total: u64,
 }
 
-fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> ApiResult<PlainStatDef> {
-    let id = spec
-        .id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("CUSTOM_PREVIEW")
-        .to_string();
-
-    let scope = match spec
-        .scope
-        .as_deref()
-        .unwrap_or("Flop")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "hand" => StatScope::Hand,
-        "preflop" | "pre" => StatScope::Preflop,
-        "flop" => StatScope::Flop,
-        "turn" => StatScope::Turn,
-        "river" => StatScope::River,
-        "postflop" => StatScope::Postflop,
-        "any" | "anydecision" | "any_decision" | "anystreet" | "any_street" => {
-            StatScope::AnyDecision
-        }
-        other => return Err(ApiError::bad_request(format!("unknown scope '{other}'"))),
-    };
-
-    let mut opp_preds: Vec<Pred> = Vec::new();
-    if !spec.positions.is_empty() {
-        let mut mask = 0u16;
-        for p in &spec.positions {
-            mask |= pos_bit(parse_position(p)?);
-        }
-        opp_preds.push(Pred::HeroPosIn(mask));
-    }
-    if !spec.pot_types.is_empty() {
-        let mut pt_or = Vec::with_capacity(spec.pot_types.len());
-        for pt in &spec.pot_types {
-            let parsed = match pt.trim().to_ascii_lowercase().as_str() {
-                "limp" => PotType::Limp,
-                "srp" => PotType::Srp,
-                "iso" => PotType::Iso,
-                "3bp" | "threebetpot" | "three_bet_pot" => PotType::ThreeBetPot,
-                "4bp" | "fourbetpluspot" | "four_bet_plus_pot" => PotType::FourBetPlusPot,
-                other => return Err(ApiError::bad_request(format!("unknown pot_type '{other}'"))),
-            };
-            pt_or.push(Pred::PotTypeIs(parsed));
-        }
-        opp_preds.push(if pt_or.len() == 1 {
-            pt_or.pop().unwrap()
-        } else {
-            Pred::Or(pt_or)
-        });
-    }
-    if let Some(ref ip) = spec.ip_mode {
-        match ip.trim().to_ascii_lowercase().as_str() {
-            "ip" => opp_preds.push(Pred::IsIpAll),
-            "oop" => opp_preds.push(Pred::IsOopAll),
-            "mid" | "middle" => opp_preds.push(Pred::IsRelMid),
-            "" | "any" => {}
-            other => return Err(ApiError::bad_request(format!("unknown ip_mode '{other}'"))),
-        }
-    }
-    if let Some(pfa) = spec.is_pfa {
-        opp_preds.push(if pfa { Pred::IsPfa } else { Pred::not(Pred::IsPfa) });
-    }
-    if let Some(ref dsl) = spec.line_dsl {
-        let trimmed = dsl.trim();
-        if !trimmed.is_empty() {
-            let anchor = match spec
-                .line_anchor
-                .as_deref()
-                .unwrap_or("Suffix")
-                .trim()
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "suffix" => LineAnchor::Suffix,
-                "exact" => LineAnchor::Exact,
-                "prefix" => LineAnchor::Prefix,
-                "contains" => LineAnchor::Contains,
-                "subsequence" => LineAnchor::Subsequence,
-                "exact_then_opp_calls" | "exactthenoppcalls" => LineAnchor::ExactThenOppCalls,
-                other => return Err(ApiError::bad_request(format!("unknown line_anchor '{other}'"))),
-            };
-            let mut pat = LinePattern::parse_dsl(trimmed, None, anchor)?;
-            pat.cross_street = spec.cross_street;
-            opp_preds.push(Pred::LineMatch(pat));
-        }
-    }
-    for cmp_str in &spec.field_comparisons {
-        let t = cmp_str.trim();
-        if !t.is_empty() {
-            opp_preds.push(Pred::cmp_expr(t)?);
-        }
-    }
-
-    let opp = if opp_preds.is_empty() {
-        Pred::True
-    } else if opp_preds.len() == 1 {
-        opp_preds.pop().unwrap()
-    } else {
-        Pred::And(opp_preds)
-    };
-
-    let mut act_preds: Vec<Pred> = Vec::new();
-    if !spec.action_kinds.is_empty() {
-        let mut mask = ActionMask(0);
-        for ak in &spec.action_kinds {
-            let m = match ak.trim().to_ascii_lowercase().as_str() {
-                "fold" | "f" => ActionMask::FOLD,
-                "check" | "x" => ActionMask::CHECK,
-                "call" | "c" => ActionMask::CALL,
-                "bet" | "b" => ActionMask::BET,
-                "raise" | "r" => ActionMask::RAISE,
-                "bet_or_raise" | "aggr" => ActionMask::BET_OR_RAISE,
-                "allin" | "all_in" => {
-                    act_preds.push(Pred::IsModeAllIn);
-                    ActionMask::ANY
-                }
-                other => return Err(ApiError::bad_request(format!("unknown action_kind '{other}'"))),
-            };
-            mask = mask.union(m);
-        }
-        if mask.0 != 0 {
-            act_preds.push(Pred::ActionIs(mask));
-        }
-    }
-    if spec.only_allin {
-        act_preds.push(Pred::IsModeAllIn);
-    }
-    if spec.exclude_allin {
-        act_preds.push(Pred::not(Pred::IsModeAllIn));
-    }
-    if spec.min_size_bp.is_some() || spec.max_size_bp.is_some() {
-        let basis = match spec.sizing_basis.as_deref() {
-            Some(s) if !s.trim().is_empty() => parse_sizing_basis(s)?,
-            _ => SizingBasis::AmountToPot,
-        };
-        let (field, scale) = match basis {
-            SizingBasis::AmountToPot => (NumericField::SizeToPotBp, 1.0),
-            SizingBasis::AmountToInitialPot => (NumericField::SizeToInitialPotBp, 1.0),
-            SizingBasis::AmountToPrevAction => (NumericField::SizeToPrevActionBp, 1.0),
-            SizingBasis::PlPotPct => (NumericField::SizePlPotPctBp, 1.0),
-            SizingBasis::InBB => (NumericField::TotalStreetBetBb, 10_000.0),
-        };
-        if let Some(lo) = spec.min_size_bp {
-            act_preds.push(Pred::cmp_field(field, CmpOp::Ge, (lo as f64) / scale));
-        }
-        if let Some(hi) = spec.max_size_bp {
-            act_preds.push(Pred::cmp_field(field, CmpOp::Lt, (hi as f64) / scale));
-        }
-    }
-
-    let act = if act_preds.is_empty() {
-        Pred::True
-    } else if act_preds.len() == 1 {
-        act_preds.pop().unwrap()
-    } else {
-        Pred::And(act_preds)
-    };
-
-    Ok(PlainStatDef::freq(id, scope, opp, act, "Custom Stat Builder preview"))
-}
-
 pub async fn preview_stat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PreviewStatRequest>,
@@ -1867,33 +1660,34 @@ pub async fn preview_stat(
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
         let qf = build_query_filter(req.filter.as_ref())?;
-        let (stat_id, metric) = match req.mode.trim().to_ascii_lowercase().as_str() {
-            "expression" | "expr" => {
-                let espec = req
-                    .expression
-                    .as_ref()
-                    .ok_or_else(|| ApiError::bad_request("expression payload required for mode='expression'"))?;
-                let id = espec
-                    .id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("CUSTOM_EXPR_PREVIEW")
-                    .to_string();
-                let expr_def = ExpressionStatDef::parse(&id, &espec.formula)?;
-                reg.register_expression(expr_def);
-                (id, "raw_number")
-            }
-            _ => {
-                let pspec = req
-                    .plain
-                    .as_ref()
-                    .ok_or_else(|| ApiError::bad_request("plain payload required for mode='plain'"))?;
-                let def = build_plain_stat_from_spec(pspec)?;
-                let id = def.id.clone();
-                reg.register_plain(def);
-                (id, "frequency_pct")
-            }
+        let is_expr_mode = matches!(
+            req.mode.trim().to_ascii_lowercase().as_str(),
+            "expression" | "expr"
+        );
+        let (stat_id, metric) = if is_expr_mode {
+            let espec = req
+                .expression
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("expression payload required for mode='expression'"))?;
+            let id = espec
+                .id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("CUSTOM_EXPR_PREVIEW")
+                .to_string();
+            let expr_def = ExpressionStatDef::parse(&id, &espec.formula)?;
+            reg.register_expression(expr_def);
+            (id, "raw_number")
+        } else {
+            let pspec = req
+                .plain
+                .as_ref()
+                .ok_or_else(|| ApiError::bad_request("plain payload required for mode='plain'"))?;
+            let def = build_plain_stat_from_spec(pspec)?;
+            let id = def.id.clone();
+            reg.register_plain(def);
+            (id, "frequency_pct")
         };
 
         let results = StatEngine::compute(&db, &reg, &subject, &qf, &[stat_id.as_str()])?;
@@ -1937,9 +1731,21 @@ pub async fn preview_stat(
                     .into_iter()
                     .map(|e| enrich_drilldown_entry(&db, e))
                     .collect();
-                (act_items, miss_items, act_dd.total_count, miss_dd.total_count)
+                let (act_tot, miss_tot) = if is_expr_mode {
+                    (act_dd.total_count, miss_dd.total_count)
+                } else {
+                    (res.actions, res.opps.saturating_sub(res.actions))
+                };
+                (act_items, miss_items, act_tot, miss_tot)
             }
-            Err(_) => (Vec::new(), Vec::new(), 0, 0),
+            Err(_) => {
+                let (act_tot, miss_tot) = if is_expr_mode {
+                    (0, 0)
+                } else {
+                    (res.actions, res.opps.saturating_sub(res.actions))
+                };
+                (Vec::new(), Vec::new(), act_tot, miss_tot)
+            }
         };
 
         Ok(PreviewStatResponse {
@@ -1961,15 +1767,6 @@ pub async fn preview_stat(
 // Shared Custom Stats CRUD (`GET/POST /api/stats/custom`, `DELETE /api/stats/custom/{id}`)
 // Backed by GlobalConfigStore (shared across ALL .pddb databases)
 // ============================================================================
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CustomStatStoredSpec {
-    pub kind: String,
-    #[serde(default)]
-    pub plain: Option<PlainBuilderSpec>,
-    #[serde(default)]
-    pub expression: Option<ExpressionBuilderSpec>,
-}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CustomStatDto {
@@ -2004,34 +1801,6 @@ pub struct UpsertCustomStatRequest {
 
 fn default_custom_group() -> String {
     "Custom".to_string()
-}
-
-pub fn compile_custom_stat_spec_into_registry(
-    reg: &mut StatRegistry,
-    stat_id: &str,
-    spec_json: &str,
-) -> ApiResult<()> {
-    let spec: CustomStatStoredSpec = serde_json::from_str(spec_json)?;
-    match spec.kind.trim().to_ascii_lowercase().as_str() {
-        "expression" | "expr" => {
-            let espec = spec.expression.ok_or_else(|| {
-                ApiError::bad_request("expression payload required for kind='expression'")
-            })?;
-            let mut def = ExpressionStatDef::parse(stat_id, &espec.formula)?;
-            def.group = "Custom".to_string();
-            reg.register_expression(def);
-        }
-        _ => {
-            let mut pspec = spec
-                .plain
-                .ok_or_else(|| ApiError::bad_request("plain payload required for kind='plain'"))?;
-            pspec.id = Some(stat_id.to_string());
-            let mut def = build_plain_stat_from_spec(&pspec)?;
-            def.group = "Custom".to_string();
-            reg.register_plain(def);
-        }
-    }
-    Ok(())
 }
 
 fn custom_stat_rec_to_dto(rec: pd_storage::CustomStatRecord) -> CustomStatDto {
@@ -2098,9 +1867,18 @@ pub async fn upsert_custom_stat(
         }
     };
 
+    let mut plain_opt = req.plain;
+    if kind == "plain" {
+        if let Some(ref mut p) = plain_opt {
+            if p.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                p.description = Some(name.clone());
+            }
+        }
+    }
+
     let stored_spec = CustomStatStoredSpec {
         kind,
-        plain: req.plain,
+        plain: plain_opt,
         expression: req.expression,
     };
     let spec_json = serde_json::to_string(&stored_spec)?;

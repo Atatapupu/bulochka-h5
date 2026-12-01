@@ -1,14 +1,19 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Play, Plus, Trash2 } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BookmarkPlus, ChevronDown, ExternalLink, Play, Plus, Save, Trash2 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
+  AddStatToPopupResponse,
+  CustomStatDto,
   FilterSpec,
   HandPreviewItemDto,
   PlainStatPreviewSpec,
+  PopupDetailDto,
+  PopupSummaryDto,
   SizingBasis,
   StatCatalogItem,
   StatsPreviewResponse,
   SubjectSpec,
+  UpsertCustomStatRequest,
 } from '../api/types';
 import {
   actionColor,
@@ -26,6 +31,9 @@ interface StatBuilderViewProps {
   filter: FilterSpec | null;
   catalog: StatCatalogItem[];
   numericFields: string[];
+  popups?: PopupSummaryDto[];
+  activePopupId?: number | null;
+  activePopup?: PopupDetailDto | null;
   onOpenHand: (
     handUid: number,
     handList: number[],
@@ -33,15 +41,179 @@ interface StatBuilderViewProps {
     targetPlayerId?: number | null
   ) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+  onCatalogChanged?: () => void;
+  onStatSaved?: () => void;
+  onStatAddedToPopup?: (popupId: number, pageId: string) => void;
 }
 
+type LineStreet = 'pre' | 'flop' | 'turn' | 'river';
+type LineActor = 'H' | 'O1' | 'O2' | 'O' | '*' | 'PFA';
+type LineAction = 'x' | 'b' | 'c' | 'r' | 'a' | 'a[!]' | 'f';
+
 interface VisualLineStep {
-  actor: 'H' | 'O1' | 'O2' | 'ANY';
-  action: 'x' | 'b' | 'c' | 'r' | 'f' | 'a';
-  street: 'pre' | 'flop' | 'turn' | 'river';
+  actor: LineActor;
+  action: LineAction;
+  street: LineStreet;
 }
 
 const ALL_POSITIONS = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+
+const CYRILLIC_MAP: Record<string, string> = {
+  а: 'A', б: 'B', в: 'V', г: 'G', д: 'D', е: 'E', ё: 'E', ж: 'ZH', з: 'Z',
+  и: 'I', й: 'Y', к: 'K', л: 'L', м: 'M', н: 'N', о: 'O', п: 'P', р: 'R',
+  с: 'S', т: 'T', у: 'U', ф: 'F', х: 'KH', ц: 'TS', ч: 'CH', ш: 'SH',
+  щ: 'SCH', ъ: '', ы: 'Y', ь: '', э: 'E', ю: 'YU', я: 'YA',
+};
+
+function slugifyStatId(raw: string): string {
+  let out = '';
+  for (const ch of raw.toLowerCase()) {
+    if (ch in CYRILLIC_MAP) {
+      out += CYRILLIC_MAP[ch];
+    } else if (/[a-z0-9]/.test(ch)) {
+      out += ch.toUpperCase();
+    } else {
+      out += '_';
+    }
+  }
+  const cleaned = out.replace(/_+/g, '_').replace(/^_+|_+$/g, '').slice(0, 48);
+  if (!cleaned) return 'CUSTOM_STAT';
+  return /^[0-9]/.test(cleaned) ? `S_${cleaned}` : cleaned;
+}
+
+function scopeToLineStreet(scope: PlainStatPreviewSpec['scope']): LineStreet | null {
+  switch (scope) {
+    case 'Preflop':
+      return 'pre';
+    case 'Flop':
+      return 'flop';
+    case 'Turn':
+      return 'turn';
+    case 'River':
+      return 'river';
+    default:
+      return null;
+  }
+}
+
+function defaultStreetForScope(scope: PlainStatPreviewSpec['scope']): LineStreet {
+  return scopeToLineStreet(scope) ?? 'flop';
+}
+
+function normalizeStreetPrefix(token: string): LineStreet | null {
+  switch (token.toLowerCase()) {
+    case 'pre':
+    case 'preflop':
+    case 'p':
+      return 'pre';
+    case 'flop':
+    case 'f':
+      return 'flop';
+    case 'turn':
+    case 't':
+      return 'turn';
+    case 'river':
+    case 'r':
+      return 'river';
+    default:
+      return null;
+  }
+}
+
+function parseVisualSteps(
+  dsl: string,
+  lineStreet: LineStreet | null,
+  scope: PlainStatPreviewSpec['scope']
+): { steps: VisualLineStep[]; manualOverride: string } {
+  const trimmed = dsl.trim();
+  if (!trimmed) return { steps: [], manualOverride: '' };
+  const tokens = trimmed
+    .replace(/\s*(?:->|→)\s*/g, ' ')
+    .split(/\s+/)
+    .filter(Boolean);
+  const fallbackStreet = lineStreet ?? defaultStreetForScope(scope);
+  const steps: VisualLineStep[] = [];
+  for (const tok of tokens) {
+    let street = fallbackStreet;
+    let body = tok;
+    const colon = tok.indexOf(':');
+    if (colon >= 0) {
+      const parsedStreet = normalizeStreetPrefix(tok.slice(0, colon));
+      if (!parsedStreet) return { steps: [], manualOverride: trimmed };
+      street = parsedStreet;
+      body = tok.slice(colon + 1);
+    }
+    const dot = body.indexOf('.');
+    if (dot <= 0) return { steps: [], manualOverride: trimmed };
+    const rawActor = body.slice(0, dot).toUpperCase();
+    const rawAct = body.slice(dot + 1).toLowerCase();
+    const actor: LineActor | null =
+      rawActor === 'H' ||
+      rawActor === 'O1' ||
+      rawActor === 'O2' ||
+      rawActor === 'O' ||
+      rawActor === 'PFA'
+        ? rawActor
+        : rawActor === '*' || rawActor === 'ANY'
+          ? '*'
+          : null;
+    const action: LineAction | null =
+      rawAct === 'x' || rawAct === 'b' || rawAct === 'c' || rawAct === 'r' || rawAct === 'a' || rawAct === 'f'
+        ? rawAct
+        : rawAct === 'a[!]' || rawAct === 'allin' || rawAct === 'ai'
+          ? 'a[!]'
+          : null;
+    if (!actor || !action) {
+      return { steps: [], manualOverride: trimmed };
+    }
+    steps.push({ actor, action, street });
+  }
+  return { steps, manualOverride: '' };
+}
+
+function compileLineFromState(
+  visualSteps: VisualLineStep[],
+  scope: PlainStatPreviewSpec['scope'],
+  crossStreet: boolean,
+  manualLineDsl: string
+): { lineDsl: string; lineStreet: LineStreet | undefined; crossStreet: boolean } {
+  const manual = manualLineDsl.trim();
+  if (manual) {
+    const tokens = manual.replace(/\s*(?:->|→)\s*/g, ' ').split(/\s+/).filter(Boolean);
+    const prefixed = new Set<LineStreet>();
+    for (const tok of tokens) {
+      const c = tok.indexOf(':');
+      if (c > 0) {
+        const st = normalizeStreetPrefix(tok.slice(0, c));
+        if (st) prefixed.add(st);
+      }
+    }
+    return {
+      lineDsl: manual,
+      lineStreet: undefined,
+      crossStreet: crossStreet || prefixed.size > 1,
+    };
+  }
+  if (visualSteps.length === 0) {
+    return { lineDsl: '', lineStreet: undefined, crossStreet: false };
+  }
+  const uniqueStreets = new Set(visualSteps.map((s) => s.street));
+  const useCross = crossStreet || uniqueStreets.size > 1;
+  if (useCross) {
+    return {
+      lineDsl: visualSteps.map((s) => `${s.street}:${s.actor}.${s.action}`).join(' '),
+      lineStreet: undefined,
+      crossStreet: true,
+    };
+  }
+  const onlyStreet = visualSteps[0].street;
+  const scopeStreet = scopeToLineStreet(scope);
+  return {
+    lineDsl: visualSteps.map((s) => `${s.actor}.${s.action}`).join(' '),
+    lineStreet: scopeStreet !== onlyStreet ? onlyStreet : undefined,
+    crossStreet: false,
+  };
+}
 
 const FIELD_LABELS_RU: Record<string, string> = {
   eff_stack: 'Эфф. стек (bb)',
@@ -100,10 +272,10 @@ const FIELD_LABELS_EN: Record<string, string> = {
 };
 
 function formatFieldComparison(expr: string, lang: 'ru' | 'en'): string {
-  const m = expr.match(/^(\S+)\s+(>=|<=|>|<|==)\s+(.+)$/);
+  const m = expr.match(/^(\S+)\s+(>=|<=|>|<|==|!=)\s+(.+)$/);
   if (!m) return expr;
   const [, field, op, val] = m;
-  const opPretty = op === '>=' ? '≥' : op === '<=' ? '≤' : op;
+  const opPretty = op === '>=' ? '≥' : op === '<=' ? '≤' : op === '!=' ? '≠' : op;
   const dict = lang === 'en' ? FIELD_LABELS_EN : FIELD_LABELS_RU;
   return `${dict[field] ?? field} ${opPretty} ${val}`;
 }
@@ -113,11 +285,18 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   filter,
   catalog,
   numericFields,
+  popups = [],
+  activePopupId = null,
+  activePopup = null,
   onOpenHand,
   onNotify,
+  onCatalogChanged,
+  onStatSaved,
+  onStatAddedToPopup,
 }) => {
   const { lang, tr } = useI18n();
   const fieldLabels = lang === 'en' ? FIELD_LABELS_EN : FIELD_LABELS_RU;
+
   const potTypesList = useMemo(
     () => [
       { id: 'Srp', label: 'SRP' },
@@ -128,6 +307,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     ],
     [tr]
   );
+
   const actionKindsList = useMemo(
     () => [
       { id: 'fold', label: tr('Пас', 'Fold'), cls: 'act-fold' },
@@ -139,14 +319,78 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     ],
     [tr]
   );
-  const previewSeqRef = useRef(0);
-  const [mode, setMode] = useState<'plain' | 'expression'>('plain');
 
+  const boardTextureList = useMemo(
+    () => [
+      { id: 'monotone', label: tr('Монотон', 'Monotone') },
+      { id: 'two_tone', label: tr('2 масти', 'Two-tone') },
+      { id: 'rainbow', label: tr('Радуга', 'Rainbow') },
+      { id: 'paired', label: tr('Спаренный', 'Paired') },
+      { id: 'trips', label: tr('Трипс на доске', 'Trips board') },
+      { id: 'ace_high', label: tr('Туз-хай', 'Ace-high') },
+      { id: 'king_high', label: tr('Король-хай', 'King-high') },
+      { id: 'queen_high', label: tr('Дама-хай', 'Queen-high') },
+      { id: 'jt_high', label: tr('J/T-хай', 'J/T-high') },
+      { id: 'low', label: tr('Низкий (≤9)', 'Low (≤9)') },
+      { id: 'broadway_2plus', label: tr('2+ бродвея', '2+ broadway') },
+      { id: 'connected', label: tr('Связанный', 'Connected') },
+      { id: 'scattered', label: tr('Разрозненный', 'Dry / scattered') },
+      { id: 'turn_overcard', label: tr('Тёрн оверкарта', 'Turn overcard') },
+      { id: 'turn_flush_complete', label: tr('Тёрн закрыл флеш', 'Turn completes flush') },
+      { id: 'river_flush_complete', label: tr('Ривер закрыл флеш', 'River completes flush') },
+    ],
+    [tr]
+  );
+
+  const handClassList = useMemo(
+    () => [
+      { id: 'air', label: tr('Воздух', 'Air') },
+      { id: 'weak_pair', label: tr('Слабая пара', 'Weak pair') },
+      { id: 'top_pair', label: tr('Топ-пара', 'Top pair') },
+      { id: 'overpair', label: tr('Оверпара', 'Overpair') },
+      { id: 'two_pair', label: tr('Две пары', 'Two pair') },
+      { id: 'set', label: tr('Сет / Трипс', 'Set / Trips') },
+      { id: 'straight', label: tr('Стрит', 'Straight') },
+      { id: 'flush', label: tr('Флеш', 'Flush') },
+      { id: 'full_house', label: tr('Фулл+', 'Full house+') },
+      { id: 'flush_draw', label: tr('Флеш-дро', 'Flush draw') },
+      { id: 'oesd', label: tr('Двусторонка', 'OESD') },
+      { id: 'gutshot', label: tr('Гатшот', 'Gutshot') },
+    ],
+    [tr]
+  );
+
+  const streetLabels = useMemo<Record<LineStreet, string>>(
+    () => ({
+      pre: tr('Префлоп', 'Preflop'),
+      flop: tr('Флоп', 'Flop'),
+      turn: tr('Тёрн', 'Turn'),
+      river: tr('Ривер', 'River'),
+    }),
+    [tr]
+  );
+
+  const previewSeqRef = useRef(0);
+
+  // Saved custom stats state
+  const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
+  const [editingStatId, setEditingStatId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // Builder identity
+  const [mode, setMode] = useState<'plain' | 'expression'>('plain');
   const [statName, setStatName] = useState(() => tr('Контбет флопа (тест)', 'Flop CBet (test)'));
+  const [statId, setStatId] = useState('KONTBET_FLOPA_TEST');
+  const [statIdTouched, setStatIdTouched] = useState(false);
+  const [statGroup, setStatGroup] = useState(() => tr('Мои статы', 'Custom'));
+
+  // Core plain builder fields
   const [scope, setScope] = useState<PlainStatPreviewSpec['scope']>('Flop');
   const [positions, setPositions] = useState<string[]>([]);
   const [potTypes, setPotTypes] = useState<string[]>(['Srp']);
   const [ipMode, setIpMode] = useState<'any' | 'ip' | 'oop'>('any');
+  const [playersMode, setPlayersMode] = useState<'any' | 'hu' | 'multiway'>('any');
   const [isPfa, setIsPfa] = useState<'any' | 'yes' | 'no'>('yes');
   const [lineAnchor, setLineAnchor] = useState<PlainStatPreviewSpec['line_anchor']>('Suffix');
   const [crossStreet, setCrossStreet] = useState(false);
@@ -165,98 +409,519 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   const [newCompOp, setNewCompOp] = useState('>=');
   const [newCompVal, setNewCompVal] = useState('3.0');
 
+  // Advanced collapsible fields
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [villainPositions, setVillainPositions] = useState<string[]>([]);
+  const [openerPositions, setOpenerPositions] = useState<string[]>([]);
+  const [aggressorPositions, setAggressorPositions] = useState<string[]>([]);
+  const [gameFormat, setGameFormat] = useState<'any' | 'cash' | 'mtt' | 'pko'>('any');
+  const [facingAllin, setFacingAllin] = useState<'any' | 'yes' | 'no'>('any');
+  const [raiseAvailable, setRaiseAvailable] = useState<'any' | 'yes' | 'no'>('any');
+  const [boardTextures, setBoardTextures] = useState<string[]>([]);
+  const [handClasses, setHandClasses] = useState<string[]>([]);
+
+  // Expression mode
   const [exprFormula, setExprFormula] = useState('Value(VPIP) - Value(PFR)');
   const [exprSearch, setExprSearch] = useState('');
 
+  // Preview state
   const [preview, setPreview] = useState<StatsPreviewResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const compiledLineDsl = useMemo(() => {
-    if (manualLineDsl.trim()) return manualLineDsl.trim();
-    if (visualSteps.length === 0) return '';
-    return visualSteps
-      .map((s) => `${crossStreet ? `${s.street}:` : ''}${s.actor}.${s.action}`)
-      .join(' -> ');
-  }, [manualLineDsl, visualSteps, crossStreet]);
+  // Add-to-popup state
+  const [targetPopupChoice, setTargetPopupChoice] = useState<string>('__new__');
+  const [popupTargetTouched, setPopupTargetTouched] = useState(false);
+  const [newPopupName, setNewPopupName] = useState(() => tr('Мои статы', 'My Stats'));
+  const [fetchedPopupDetail, setFetchedPopupDetail] = useState<PopupDetailDto | null>(null);
+  const [targetPageChoice, setTargetPageChoice] = useState<string>('__new_page__');
+  const [newPageTitle, setNewPageTitle] = useState(() => tr('Мои статы', 'My Stats'));
+  const [popupCellLabel, setPopupCellLabel] = useState('');
+  const [addingToPopup, setAddingToPopup] = useState(false);
+  const [lastAddedTarget, setLastAddedTarget] = useState<AddStatToPopupResponse | null>(null);
+
+  const lineCompiled = useMemo(
+    () => compileLineFromState(visualSteps, scope, crossStreet, manualLineDsl),
+    [visualSteps, scope, crossStreet, manualLineDsl]
+  );
+
+  const advancedActiveCount = useMemo(
+    () =>
+      (villainPositions.length > 0 ? 1 : 0) +
+      (openerPositions.length > 0 ? 1 : 0) +
+      (aggressorPositions.length > 0 ? 1 : 0) +
+      (gameFormat !== 'any' ? 1 : 0) +
+      (facingAllin !== 'any' ? 1 : 0) +
+      (raiseAvailable !== 'any' ? 1 : 0) +
+      (boardTextures.length > 0 ? 1 : 0) +
+      (handClasses.length > 0 ? 1 : 0),
+    [
+      villainPositions,
+      openerPositions,
+      aggressorPositions,
+      gameFormat,
+      facingAllin,
+      raiseAvailable,
+      boardTextures,
+      handClasses,
+    ]
+  );
+
+  const effectiveStatId = useMemo(
+    () => (statId.trim() ? statId.trim() : slugifyStatId(statName)),
+    [statId, statName]
+  );
+
+  const buildPlainSpec = useCallback(
+    (idOverride?: string): PlainStatPreviewSpec => {
+      const mult =
+        sizingBasis === 'amount_to_prev_action' || sizingBasis === 'in_bb' ? 10000 : 100;
+      const minBp = minSizePct.trim()
+        ? Math.round(Number(minSizePct.replace(',', '.')) * mult)
+        : null;
+      const maxBp = maxSizePct.trim()
+        ? Math.round(Number(maxSizePct.replace(',', '.')) * mult)
+        : null;
+
+      return {
+        id: idOverride ?? effectiveStatId,
+        description: statName.trim() || undefined,
+        scope,
+        positions: positions.length ? positions : undefined,
+        villain_positions: villainPositions.length ? villainPositions : undefined,
+        opener_positions: openerPositions.length ? openerPositions : undefined,
+        aggressor_positions: aggressorPositions.length ? aggressorPositions : undefined,
+        pot_types: potTypes.length ? potTypes : undefined,
+        ip_mode: ipMode,
+        players_mode: playersMode,
+        line_dsl: lineCompiled.lineDsl || undefined,
+        line_street: lineCompiled.lineStreet ?? null,
+        line_anchor: lineAnchor,
+        cross_street: lineCompiled.crossStreet,
+        field_comparisons: fieldComps.length ? fieldComps : undefined,
+        action_kinds: actionKinds.length ? actionKinds : undefined,
+        sizing_basis: sizingBasis,
+        min_size_bp: minBp != null && Number.isFinite(minBp) ? minBp : null,
+        max_size_bp: maxBp != null && Number.isFinite(maxBp) ? maxBp : null,
+        only_allin: onlyAllin,
+        exclude_allin: excludeAllin,
+        is_pfa: isPfa === 'any' ? null : isPfa === 'yes',
+        facing_allin: facingAllin === 'any' ? null : facingAllin === 'yes',
+        raise_available: raiseAvailable === 'any' ? null : raiseAvailable === 'yes',
+        game_format: gameFormat,
+        board_textures: boardTextures.length ? boardTextures : undefined,
+        hand_classes: handClasses.length ? handClasses : undefined,
+      };
+    },
+    [
+      actionKinds,
+      aggressorPositions,
+      boardTextures,
+      effectiveStatId,
+      excludeAllin,
+      facingAllin,
+      fieldComps,
+      gameFormat,
+      handClasses,
+      ipMode,
+      isPfa,
+      lineAnchor,
+      lineCompiled,
+      maxSizePct,
+      minSizePct,
+      onlyAllin,
+      openerPositions,
+      playersMode,
+      positions,
+      potTypes,
+      raiseAvailable,
+      scope,
+      sizingBasis,
+      statName,
+      villainPositions,
+    ]
+  );
 
   const toggleArr = (list: string[], val: string, setter: (v: string[]) => void) => {
     setter(list.includes(val) ? list.filter((x) => x !== val) : [...list, val]);
   };
 
-  const runPreview = async () => {
-    const seq = ++previewSeqRef.current;
-    setLoading(true);
-    setError(null);
+  const refreshCustomStats = useCallback(async () => {
     try {
-      const mult =
-        sizingBasis === 'amount_to_prev_action' || sizingBasis === 'in_bb' ? 10000 : 100;
-      const minBp = minSizePct.trim() ? Math.round(Number(minSizePct.replace(',', '.')) * mult) : null;
-      const maxBp = maxSizePct.trim() ? Math.round(Number(maxSizePct.replace(',', '.')) * mult) : null;
-
-      const res = await api.previewStat({
-        subject,
-        filter,
-        mode,
-        plain:
-          mode === 'plain'
-            ? {
-                id: 'CUSTOM_PREVIEW',
-                scope,
-                positions: positions.length ? positions : undefined,
-                pot_types: potTypes.length ? potTypes : undefined,
-                ip_mode: ipMode,
-                line_dsl: compiledLineDsl || undefined,
-                line_anchor: lineAnchor,
-                cross_street: crossStreet,
-                field_comparisons: fieldComps.length ? fieldComps : undefined,
-                action_kinds: actionKinds.length ? actionKinds : undefined,
-                sizing_basis: sizingBasis,
-                min_size_bp: minBp != null && Number.isFinite(minBp) ? minBp : null,
-                max_size_bp: maxBp != null && Number.isFinite(maxBp) ? maxBp : null,
-                only_allin: onlyAllin,
-                exclude_allin: excludeAllin,
-                is_pfa: isPfa === 'any' ? null : isPfa === 'yes',
-              }
-            : null,
-        expression:
-          mode === 'expression'
-            ? {
-                id: 'CUSTOM_EXPR',
-                formula: exprFormula,
-              }
-            : null,
-        sample_limit: 10,
-      });
-      if (previewSeqRef.current !== seq) return;
-      setPreview(res);
-    } catch (err: unknown) {
-      if (previewSeqRef.current !== seq) return;
-      const msg = err instanceof Error ? err.message : tr('Ошибка расчёта стата', 'Failed to evaluate stat');
-      setError(msg);
-      onNotify('bad', msg);
-    } finally {
-      if (previewSeqRef.current === seq) setLoading(false);
+      const res = await api.listCustomStats();
+      setCustomStats(res.stats);
+    } catch {
+      /* optional initial fetch; manual actions surface errors */
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    void refreshCustomStats();
+  }, [refreshCustomStats]);
+
+  // Default popup target prefers existing "Мои статы" / "My Stats" if user hasn't picked another target
+  useEffect(() => {
+    if (popupTargetTouched) return;
+    const myPopup = popups.find(
+      (p) => p.name.trim().toLowerCase() === 'мои статы' || p.name.trim().toLowerCase() === 'my stats'
+    );
+    if (myPopup) {
+      setTargetPopupChoice(String(myPopup.popup_id));
+    } else if (popups.length > 0 && activePopupId != null) {
+      setTargetPopupChoice('__new__');
+    } else {
+      setTargetPopupChoice('__new__');
+    }
+  }, [popups, activePopupId, popupTargetTouched]);
+
+  // Resolve pages of selected target popup
+  const selectedPopupDetail = useMemo(() => {
+    if (targetPopupChoice === '__new__') return null;
+    const idNum = Number(targetPopupChoice);
+    if (!Number.isFinite(idNum)) return null;
+    if (activePopup?.popup_id === idNum) return activePopup;
+    if (fetchedPopupDetail?.popup_id === idNum) return fetchedPopupDetail;
+    return null;
+  }, [targetPopupChoice, activePopup, fetchedPopupDetail]);
+
+  useEffect(() => {
+    if (targetPopupChoice === '__new__') {
+      setTargetPageChoice('__new_page__');
+      return;
+    }
+    const idNum = Number(targetPopupChoice);
+    if (!Number.isFinite(idNum)) return;
+    if (activePopup?.popup_id === idNum) {
+      setTargetPageChoice((prev) =>
+        activePopup.pages.some((p) => p.id === prev) ? prev : (activePopup.pages[0]?.id ?? '__new_page__')
+      );
+      return;
+    }
+    let cancelled = false;
+    api
+      .getPopup(idNum)
+      .then((detail) => {
+        if (cancelled) return;
+        setFetchedPopupDetail(detail);
+        setTargetPageChoice((prev) =>
+          detail.pages.some((p) => p.id === prev) ? prev : (detail.pages[0]?.id ?? '__new_page__')
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setTargetPageChoice('__new_page__');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [targetPopupChoice, activePopup]);
+
+  const runPreviewWithSpec = useCallback(
+    async (overrideMode?: 'plain' | 'expression', overridePlain?: PlainStatPreviewSpec, overrideFormula?: string) => {
+      const seq = ++previewSeqRef.current;
+      const effMode = overrideMode ?? mode;
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await api.previewStat({
+          subject,
+          filter,
+          mode: effMode,
+          plain: effMode === 'plain' ? (overridePlain ?? buildPlainSpec('CUSTOM_PREVIEW')) : null,
+          expression:
+            effMode === 'expression'
+              ? {
+                  id: 'CUSTOM_EXPR',
+                  formula: overrideFormula ?? exprFormula,
+                }
+              : null,
+          sample_limit: 10,
+        });
+        if (previewSeqRef.current !== seq) return;
+        setPreview(res);
+      } catch (err: unknown) {
+        if (previewSeqRef.current !== seq) return;
+        const msg = err instanceof Error ? err.message : tr('Ошибка расчёта стата', 'Failed to evaluate stat');
+        setPreview(null);
+        setError(msg);
+        onNotify('bad', msg);
+      } finally {
+        if (previewSeqRef.current === seq) setLoading(false);
+      }
+    },
+    [buildPlainSpec, exprFormula, filter, mode, onNotify, subject, tr]
+  );
+
+  const runPreview = useCallback(() => runPreviewWithSpec(), [runPreviewWithSpec]);
 
   useEffect(() => {
     void runPreview();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subject]);
 
-  const filteredCatalog = useMemo(() => {
+  const handleResetDraft = () => {
+    setEditingStatId(null);
+    setConfirmDeleteId(null);
+    setLastAddedTarget(null);
+    setMode('plain');
+    const defName = tr('Новый стат', 'New Stat');
+    setStatName(defName);
+    setStatId(slugifyStatId(defName));
+    setStatIdTouched(false);
+    setStatGroup(tr('Мои статы', 'Custom'));
+    setScope('Flop');
+    setPositions([]);
+    setPotTypes(['Srp']);
+    setIpMode('any');
+    setPlayersMode('any');
+    setIsPfa('yes');
+    setLineAnchor('Suffix');
+    setCrossStreet(false);
+    setVisualSteps([{ actor: 'O1', action: 'x', street: 'flop' }]);
+    setManualLineDsl('');
+    setActionKinds(['bet']);
+    setSizingBasis('amount_to_pot');
+    setMinSizePct('');
+    setMaxSizePct('');
+    setOnlyAllin(false);
+    setExcludeAllin(false);
+    setFieldComps([]);
+    setVillainPositions([]);
+    setOpenerPositions([]);
+    setAggressorPositions([]);
+    setGameFormat('any');
+    setFacingAllin('any');
+    setRaiseAvailable('any');
+    setBoardTextures([]);
+    setHandClasses([]);
+    setAdvancedOpen(false);
+    setPopupCellLabel('');
+  };
+
+  const handleLoadCustomStat = (item: CustomStatDto) => {
+    setEditingStatId(item.stat_id);
+    setConfirmDeleteId(null);
+    setLastAddedTarget(null);
+    setStatName(item.name || item.stat_id);
+    setStatId(item.stat_id);
+    setStatIdTouched(true);
+    setStatGroup(item.group || tr('Мои статы', 'Custom'));
+    setPopupCellLabel('');
+
+    const def = (item.definition ?? {}) as Record<string, unknown>;
+    const rawKind = String(def.kind ?? item.kind ?? 'plain');
+    if (rawKind === 'expression') {
+      const exprObj = (def.expression ?? def) as { formula?: string };
+      const formula = typeof exprObj.formula === 'string' ? exprObj.formula : 'Value(VPIP)';
+      setMode('expression');
+      setExprFormula(formula);
+      void runPreviewWithSpec('expression', undefined, formula);
+      return;
+    }
+
+    const p = (def.plain ?? def) as Partial<PlainStatPreviewSpec>;
+    const nextScope: PlainStatPreviewSpec['scope'] = p.scope ?? 'Flop';
+    const basis: SizingBasis = p.sizing_basis ?? 'amount_to_pot';
+    const mult = basis === 'amount_to_prev_action' || basis === 'in_bb' ? 10000 : 100;
+    const parsed = parseVisualSteps(
+      typeof p.line_dsl === 'string' ? p.line_dsl : '',
+      p.line_street ?? null,
+      nextScope
+    );
+
+    const nextVillains = Array.isArray(p.villain_positions) ? p.villain_positions : [];
+    const nextOpeners = Array.isArray(p.opener_positions) ? p.opener_positions : [];
+    const nextAggs = Array.isArray(p.aggressor_positions) ? p.aggressor_positions : [];
+    const nextFormat = p.game_format ?? 'any';
+    const nextFacingAllin =
+      p.facing_allin == null ? 'any' : p.facing_allin ? 'yes' : 'no';
+    const nextRaiseAvail =
+      p.raise_available == null ? 'any' : p.raise_available ? 'yes' : 'no';
+    const nextTextures = Array.isArray(p.board_textures) ? p.board_textures : [];
+    const nextHands = Array.isArray(p.hand_classes) ? p.hand_classes : [];
+    const hasAdv =
+      nextVillains.length > 0 ||
+      nextOpeners.length > 0 ||
+      nextAggs.length > 0 ||
+      nextFormat !== 'any' ||
+      nextFacingAllin !== 'any' ||
+      nextRaiseAvail !== 'any' ||
+      nextTextures.length > 0 ||
+      nextHands.length > 0;
+
+    setMode('plain');
+    setScope(nextScope);
+    setPositions(Array.isArray(p.positions) ? p.positions : []);
+    setPotTypes(Array.isArray(p.pot_types) ? p.pot_types : []);
+    setIpMode(p.ip_mode ?? 'any');
+    setPlayersMode(p.players_mode ?? 'any');
+    setIsPfa(p.is_pfa == null ? 'any' : p.is_pfa ? 'yes' : 'no');
+    setLineAnchor(p.line_anchor ?? 'Suffix');
+    setCrossStreet(Boolean(p.cross_street));
+    setVisualSteps(parsed.steps);
+    setManualLineDsl(parsed.manualOverride);
+    setActionKinds(Array.isArray(p.action_kinds) ? p.action_kinds : []);
+    setSizingBasis(basis);
+    setMinSizePct(p.min_size_bp != null ? String(p.min_size_bp / mult) : '');
+    setMaxSizePct(p.max_size_bp != null ? String(p.max_size_bp / mult) : '');
+    setOnlyAllin(Boolean(p.only_allin));
+    setExcludeAllin(Boolean(p.exclude_allin));
+    setFieldComps(Array.isArray(p.field_comparisons) ? p.field_comparisons : []);
+    setVillainPositions(nextVillains);
+    setOpenerPositions(nextOpeners);
+    setAggressorPositions(nextAggs);
+    setGameFormat(nextFormat);
+    setFacingAllin(nextFacingAllin);
+    setRaiseAvailable(nextRaiseAvail);
+    setBoardTextures(nextTextures);
+    setHandClasses(nextHands);
+    setAdvancedOpen(hasAdv);
+
+    void runPreviewWithSpec('plain', {
+      ...p,
+      id: 'CUSTOM_PREVIEW',
+      scope: nextScope,
+    });
+  };
+
+  const saveStatInternal = async (): Promise<CustomStatDto> => {
+    const cleanId = effectiveStatId;
+    if (!cleanId) {
+      throw new Error(tr('Укажите ID стата', 'Specify stat ID'));
+    }
+    if (mode === 'expression' && !exprFormula.trim()) {
+      throw new Error(tr('Введите формулу стата', 'Enter stat formula'));
+    }
+    const payload: UpsertCustomStatRequest = {
+      stat_id: cleanId,
+      name: statName.trim() || cleanId,
+      kind: mode,
+      group: statGroup.trim() || tr('Мои статы', 'Custom'),
+      plain: mode === 'plain' ? buildPlainSpec(cleanId) : null,
+      expression:
+        mode === 'expression'
+          ? { id: cleanId, formula: exprFormula.trim() }
+          : null,
+    };
+    const saved = await api.saveCustomStat(payload);
+    setEditingStatId(saved.stat_id);
+    setStatId(saved.stat_id);
+    setStatIdTouched(true);
+    setCustomStats((prev) => {
+      const rest = prev.filter((s) => s.stat_id !== saved.stat_id);
+      return [saved, ...rest];
+    });
+    onCatalogChanged?.();
+    onStatSaved?.();
+    return saved;
+  };
+
+  const handleSaveStat = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const saved = await saveStatInternal();
+      onNotify('good', tr(`Стат «${saved.name}» (${saved.stat_id}) сохранён`, `Saved stat "${saved.name}" (${saved.stat_id})`));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : tr('Не удалось сохранить стат', 'Failed to save stat');
+      setError(msg);
+      onNotify('bad', msg);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteCustomStat = async (targetId: string) => {
+    try {
+      await api.deleteCustomStat(targetId);
+      setCustomStats((prev) => prev.filter((s) => s.stat_id !== targetId));
+      setConfirmDeleteId(null);
+      if (editingStatId === targetId) {
+        setEditingStatId(null);
+      }
+      if (lastAddedTarget?.stat_id === targetId) {
+        setLastAddedTarget(null);
+      }
+      onCatalogChanged?.();
+      onStatSaved?.();
+      onNotify('info', tr(`Стат ${targetId} удалён`, `Deleted stat ${targetId}`));
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : tr('Не удалось удалить стат', 'Failed to delete stat');
+      onNotify('bad', msg);
+    }
+  };
+
+  const handleAddToPopup = async () => {
+    setAddingToPopup(true);
+    setError(null);
+    try {
+      const saved = await saveStatInternal();
+      const isNewPopup = targetPopupChoice === '__new__';
+      const isNewPage = isNewPopup || targetPageChoice === '__new_page__';
+      const res = await api.addStatToPopup({
+        popup_id: isNewPopup ? null : Number(targetPopupChoice),
+        new_popup_name: isNewPopup ? (newPopupName.trim() || tr('Мои статы', 'My Stats')) : null,
+        page_id: isNewPage ? null : targetPageChoice,
+        new_page_title: isNewPage ? (newPageTitle.trim() || tr('Мои статы', 'My Stats')) : null,
+        stat_id: saved.stat_id,
+        label: popupCellLabel.trim() || saved.name || saved.stat_id,
+        metric: 'Value',
+      });
+      setLastAddedTarget(res);
+      setPopupTargetTouched(true);
+      setTargetPopupChoice(String(res.popup_id));
+      onCatalogChanged?.();
+      onStatSaved?.();
+      onNotify(
+        'good',
+        res.already_present
+          ? tr(
+              `Ячейка «${saved.stat_id}» обновлена в «${res.popup_name}»`,
+              `Cell "${saved.stat_id}" updated in "${res.popup_name}"`
+            )
+          : tr(
+              `Стат «${saved.name}» добавлен в «${res.popup_name} → ${res.page_title}»`,
+              `Added "${saved.name}" to "${res.popup_name} → ${res.page_title}"`
+            )
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : tr('Не удалось добавить стат в попап', 'Failed to add stat to popup');
+      setError(msg);
+      onNotify('bad', msg);
+    } finally {
+      setAddingToPopup(false);
+    }
+  };
+
+  // Merge saved custom stats with catalog for Formula mode autocomplete
+  const formulaCatalog = useMemo(() => {
     const q = exprSearch.trim().toLowerCase();
-    if (!q) return catalog.slice(0, 32);
-    return catalog
-      .filter(
-        (c) =>
-          c.id.toLowerCase().includes(q) ||
-          c.group.toLowerCase().includes(q) ||
-          c.description.toLowerCase().includes(q)
-      )
-      .slice(0, 32);
-  }, [catalog, exprSearch]);
+    const seen = new Set<string>();
+    const combined: Array<{ id: string; group: string; description: string; isCustom?: boolean }> = [];
+    for (const c of customStats) {
+      if (c.stat_id === effectiveStatId) continue;
+      seen.add(c.stat_id);
+      combined.push({
+        id: c.stat_id,
+        group: c.group || tr('Мои статы', 'Custom'),
+        description: c.name || c.stat_id,
+        isCustom: true,
+      });
+    }
+    for (const c of catalog) {
+      if (seen.has(c.id)) continue;
+      seen.add(c.id);
+      combined.push(c);
+    }
+    const filtered = q
+      ? combined.filter(
+          (c) =>
+            c.id.toLowerCase().includes(q) ||
+            c.group.toLowerCase().includes(q) ||
+            c.description.toLowerCase().includes(q)
+        )
+      : combined;
+    return filtered.slice(0, 32);
+  }, [catalog, customStats, effectiveStatId, exprSearch, tr]);
 
   const actionUids = preview?.action_hands.map((h) => h.hand_uid) ?? [];
   const missUids = preview?.miss_hands.map((h) => h.hand_uid) ?? [];
@@ -264,7 +929,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   return (
     <div className="view-pad">
       <div className="split-2-wide">
-        {/* Left: Visual Line / Formula Builder (Zero Tech Jargon) */}
+        {/* Left: Visual Line / Formula Builder */}
         <section className="pd-panel scroll-col">
           <div className="pd-panel-head">
             <h2 className="pd-panel-title">{tr('Конструктор статов', 'Stat Builder')}</h2>
@@ -287,18 +952,110 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
           </div>
 
           <div className="scroll-body form-grid">
-            <div className="form-row">
-              <label>{tr('Название стата', 'Stat name')}</label>
-              <input
-                className="pd-input"
-                value={statName}
-                onChange={(e) => setStatName(e.target.value)}
-              />
+            {/* Saved custom stats switcher */}
+            <div className="sb-street-card">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--dim)' }}>
+                  {tr(`Сохранённые статы (${customStats.length})`, `Saved Stats (${customStats.length})`)}
+                </span>
+                <button type="button" className="pd-btn xs" onClick={handleResetDraft}>
+                  <Plus size={12} />
+                  {tr('Новый', 'New')}
+                </button>
+              </div>
+              {customStats.length > 0 ? (
+                <div className="sb-saved-strip">
+                  {customStats.map((item) => {
+                    const isActive = editingStatId === item.stat_id;
+                    const confirming = confirmDeleteId === item.stat_id;
+                    return (
+                      <div key={item.stat_id} className={`sb-saved-pill ${isActive ? 'active' : ''}`}>
+                        <button
+                          type="button"
+                          className="sb-saved-pill-main"
+                          title={item.stat_id}
+                          onClick={() => handleLoadCustomStat(item)}
+                        >
+                          <span>{item.name || item.stat_id}</span>
+                          <code>{item.stat_id}</code>
+                        </button>
+                        {confirming ? (
+                          <button
+                            type="button"
+                            className="sb-saved-pill-del confirm"
+                            onClick={() => void handleDeleteCustomStat(item.stat_id)}
+                            title={tr('Подтвердить удаление', 'Confirm delete')}
+                          >
+                            {tr('Удалить?', 'Delete?')}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="sb-saved-pill-del"
+                            aria-label={tr(`Удалить ${item.stat_id}`, `Delete ${item.stat_id}`)}
+                            onClick={() => setConfirmDeleteId(item.stat_id)}
+                          >
+                            <Trash2 size={11} />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="faint" style={{ fontSize: 11.5 }}>
+                  {tr(
+                    'Пока нет сохранённых статов — настройте фильтр или формулу и нажмите «Сохранить».',
+                    'No saved custom stats yet — configure below and click Save.'
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Stat identity */}
+            <div className="sb-meta-grid">
+              <div className="form-row">
+                <label>{tr('Название стата', 'Stat name')}</label>
+                <input
+                  className="pd-input"
+                  value={statName}
+                  onChange={(e) => {
+                    const nextName = e.target.value;
+                    setStatName(nextName);
+                    setLastAddedTarget(null);
+                    if (!statIdTouched && !editingStatId) {
+                      setStatId(slugifyStatId(nextName));
+                    }
+                  }}
+                />
+              </div>
+              <div className="form-row">
+                <label>{tr('ID стата', 'Stat ID')}</label>
+                <input
+                  className="pd-input"
+                  value={statId}
+                  onChange={(e) => {
+                    setStatIdTouched(true);
+                    setStatId(e.target.value.toUpperCase().replace(/[^A-Z0-9_]/g, '_'));
+                    setLastAddedTarget(null);
+                  }}
+                  placeholder="MY_STAT_ID"
+                />
+              </div>
+              <div className="form-row">
+                <label>{tr('Группа', 'Group')}</label>
+                <input
+                  className="pd-input"
+                  value={statGroup}
+                  onChange={(e) => setStatGroup(e.target.value)}
+                  placeholder={tr('Мои статы', 'Custom')}
+                />
+              </div>
             </div>
 
             {mode === 'plain' ? (
               <>
-                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                <div className="sb-core-grid">
                   <div className="form-row">
                     <label>{tr('Улица', 'Street')}</label>
                     <PdSelect
@@ -310,6 +1067,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         { value: 'Flop', label: tr('Флоп', 'Flop') },
                         { value: 'Turn', label: tr('Тёрн', 'Turn') },
                         { value: 'River', label: tr('Ривер', 'River') },
+                        { value: 'Postflop', label: tr('Весь постфлоп', 'Postflop') },
                         { value: 'AnyStreet', label: tr('Любая', 'Any') },
                       ]}
                       onChange={(val) => setScope(val as PlainStatPreviewSpec['scope'])}
@@ -327,6 +1085,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         { value: 'oop', label: tr('Без позиции (OOP)', 'Out of Position (OOP)') },
                       ]}
                       onChange={(val) => setIpMode(val as 'any' | 'ip' | 'oop')}
+                    />
+                  </div>
+                  <div className="form-row">
+                    <label>{tr('Игроков на улице', 'Players in pot')}</label>
+                    <PdSelect
+                      fullWidth
+                      ariaLabel={tr('Игроков на улице', 'Players in pot')}
+                      value={playersMode}
+                      options={[
+                        { value: 'any', label: tr('Любое', 'Any') },
+                        { value: 'hu', label: tr('ХА (1 на 1)', 'Heads-Up (HU)') },
+                        { value: 'multiway', label: tr('Мультивей (3+)', 'Multiway (3+)') },
+                      ]}
+                      onChange={(val) => setPlayersMode(val as 'any' | 'hu' | 'multiway')}
                     />
                   </div>
                   <div className="form-row">
@@ -404,7 +1176,10 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                       type="button"
                       className="pd-btn xs"
                       onClick={() =>
-                        setVisualSteps((s) => [...s, { actor: 'O1', action: 'x', street: 'flop' }])
+                        setVisualSteps((s) => [
+                          ...s,
+                          { actor: 'O1', action: 'x', street: defaultStreetForScope(scope) },
+                        ])
                       }
                     >
                       <Plus size={12} />
@@ -428,7 +1203,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         onChange={(val) =>
                           setVisualSteps((prev) =>
                             prev.map((x, idx) =>
-                              idx === i ? { ...x, street: val as VisualLineStep['street'] } : x
+                              idx === i ? { ...x, street: val as LineStreet } : x
                             )
                           )
                         }
@@ -442,12 +1217,14 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           { value: 'H', label: tr('Игрок', 'Hero') },
                           { value: 'O1', label: tr('Оппонент 1', 'Villain 1') },
                           { value: 'O2', label: tr('Оппонент 2', 'Villain 2') },
-                          { value: 'ANY', label: tr('Любой', 'Any') },
+                          { value: 'O', label: tr('Любой опп.', 'Any Villain') },
+                          { value: '*', label: tr('Любой', 'Any') },
+                          { value: 'PFA', label: 'PFA' },
                         ]}
                         onChange={(val) =>
                           setVisualSteps((prev) =>
                             prev.map((x, idx) =>
-                              idx === i ? { ...x, actor: val as VisualLineStep['actor'] } : x
+                              idx === i ? { ...x, actor: val as LineActor } : x
                             )
                           )
                         }
@@ -462,45 +1239,67 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           { value: 'b', label: tr('Ставка', 'Bet') },
                           { value: 'c', label: tr('Колл', 'Call') },
                           { value: 'r', label: tr('Рейз', 'Raise') },
+                          { value: 'a', label: tr('Ставка/Рейз', 'Bet/Raise') },
+                          { value: 'a[!]', label: tr('Олл-ин', 'All-in') },
                           { value: 'f', label: tr('Пас', 'Fold') },
-                          { value: 'a', label: tr('Олл-ин', 'All-in') },
                         ]}
                         onChange={(val) =>
                           setVisualSteps((prev) =>
                             prev.map((x, idx) =>
-                              idx === i ? { ...x, action: val as VisualLineStep['action'] } : x
+                              idx === i ? { ...x, action: val as LineAction } : x
                             )
                           )
                         }
                       />
                       <button
                         type="button"
-                        className="pd-btn xs ghost"
-                        onClick={() => setVisualSteps((prev) => prev.filter((_, idx) => idx !== i))}
+                        className="pd-btn xs ghost icon-only"
                         aria-label={tr('Удалить шаг', 'Remove step')}
+                        onClick={() => setVisualSteps((prev) => prev.filter((_, idx) => idx !== i))}
                       >
                         <Trash2 size={12} />
                       </button>
                     </div>
                   ))}
 
-                  <div className="form-inline">
-                    <input
-                      className="pd-input"
-                      style={{ flex: '1 1 160px', height: 28, fontSize: 12 }}
-                      value={manualLineDsl}
-                      onChange={(e) => setManualLineDsl(e.target.value)}
-                      placeholder={tr('Своя запись линии (необязательно)', 'Custom line DSL (optional)')}
-                    />
+                  {lineCompiled.lineDsl ? (
+                    <div className="sb-dsl-preview">
+                      <span>{tr('Линия:', 'Line:')}</span>
+                      <code>{lineCompiled.lineDsl}</code>
+                      {lineCompiled.lineStreet ? (
+                        <span className="pd-badge gold">
+                          {streetLabels[lineCompiled.lineStreet]}
+                        </span>
+                      ) : null}
+                      {lineCompiled.crossStreet ? (
+                        <span className="pd-badge blue">{tr('Сквозная', 'Cross-street')}</span>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  <input
+                    className="pd-input"
+                    value={manualLineDsl}
+                    onChange={(e) => setManualLineDsl(e.target.value)}
+                    placeholder={tr(
+                      'Своя DSL-запись (необяз., напр.: O1.r H.c или pre:O1.r flop:O1.b)',
+                      'Custom line DSL (optional, e.g.: O1.r H.c or pre:O1.r flop:O1.b)'
+                    )}
+                    style={{ fontSize: 12 }}
+                  />
+
+                  <div className="form-inline" style={{ justifyContent: 'space-between' }}>
                     <PdSelect
                       size="xs"
                       ariaLabel={tr('Привязка линии', 'Line anchor')}
+                      style={{ flex: '1 1 160px' }}
                       value={lineAnchor ?? 'Suffix'}
                       options={[
-                        { value: 'Suffix', label: tr('В конце улицы', 'End of street') },
-                        { value: 'Prefix', label: tr('В начале улицы', 'Start of street') },
-                        { value: 'Exact', label: tr('Точное совпадение', 'Exact match') },
-                        { value: 'Subsequence', label: tr('Любой отрезок', 'Subsequence') },
+                        { value: 'Suffix', label: tr('Перед решением (хвост)', 'Before decision (Suffix)') },
+                        { value: 'Contains', label: tr('Подряд в линии', 'Contiguous (Contains)') },
+                        { value: 'Prefix', label: tr('В начале улицы', 'Start of street (Prefix)') },
+                        { value: 'Exact', label: tr('Точно вся линия', 'Exact whole line') },
+                        { value: 'Subsequence', label: tr('С пропусками', 'Subsequence') },
                       ]}
                       onChange={(val) => setLineAnchor(val as PlainStatPreviewSpec['line_anchor'])}
                     />
@@ -516,7 +1315,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 </div>
 
                 {/* Sizing & All-in bounds */}
-                <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr 1fr', gap: 8 }}>
+                <div className="sb-sizing-grid">
                   <div className="form-row">
                     <label>{tr('Базис сайзинга', 'Sizing basis')}</label>
                     <PdSelect
@@ -586,14 +1385,147 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   </label>
                 </div>
 
+                {/* Collapsible Advanced Filters */}
+                <details
+                  className="sb-street-card sb-details"
+                  open={advancedOpen}
+                  onToggle={(e) => setAdvancedOpen((e.currentTarget as HTMLDetailsElement).open)}
+                >
+                  <summary>
+                    <span>
+                      {tr('Доп. условия', 'Advanced Filters')}
+                      {advancedActiveCount > 0 ? ` (${advancedActiveCount})` : ''}
+                    </span>
+                    <ChevronDown size={14} style={{ color: 'var(--dim)' }} />
+                  </summary>
+                  <div className="sb-details-body">
+                    <div className="sb-core-grid">
+                      <div className="form-row">
+                        <label>{tr('Формат игры', 'Game format')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Формат игры', 'Game format')}
+                          value={gameFormat}
+                          options={[
+                            { value: 'any', label: tr('Любой', 'Any') },
+                            { value: 'cash', label: tr('Кэш', 'Cash') },
+                            { value: 'mtt', label: tr('МТТ', 'MTT') },
+                            { value: 'pko', label: 'PKO' },
+                          ]}
+                          onChange={(val) => setGameFormat(val as 'any' | 'cash' | 'mtt' | 'pko')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Перед игроком олл-ин', 'Facing all-in')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Перед игроком олл-ин', 'Facing all-in')}
+                          value={facingAllin}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setFacingAllin(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Рейз доступен', 'Raise available')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Рейз доступен', 'Raise available')}
+                          value={raiseAvailable}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setRaiseAvailable(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="form-row">
+                      <label>{tr('Позиции оппонентов', 'Villain positions')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {ALL_POSITIONS.map((p) => (
+                          <button
+                            key={`vp-${p}`}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={villainPositions.includes(p)}
+                            onClick={() => toggleArr(villainPositions, p, setVillainPositions)}
+                          >
+                            {p}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-row">
+                      <label>{tr('Позиции оупен-рейзера', 'Opener positions')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {ALL_POSITIONS.map((p) => (
+                          <button
+                            key={`op-${p}`}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={openerPositions.includes(p)}
+                            onClick={() => toggleArr(openerPositions, p, setOpenerPositions)}
+                          >
+                            {p}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-row">
+                      <label>{tr('Текстура борда', 'Board texture')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {boardTextureList.map((bt) => (
+                          <button
+                            key={bt.id}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={boardTextures.includes(bt.id)}
+                            onClick={() => toggleArr(boardTextures, bt.id, setBoardTextures)}
+                          >
+                            {bt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-row">
+                      <label>{tr('Сила руки (постфлоп)', 'Hand strength (postflop)')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {handClassList.map((hc) => (
+                          <button
+                            key={hc.id}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={handClasses.includes(hc.id)}
+                            onClick={() => toggleArr(handClasses, hc.id, setHandClasses)}
+                          >
+                            {hc.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                </details>
+
                 {/* Numeric parameter comparisons */}
                 <div className="sb-street-card">
                   <span style={{ fontSize: 13, fontWeight: 700 }}>{tr('Условия по стеку, SPR и банку', 'Stack, SPR & pot conditions')}</span>
-                  <div className="form-inline">
+                  <div className="form-inline" style={{ flexWrap: 'wrap' }}>
                     <PdSelect
                       size="xs"
                       ariaLabel={tr('Параметр условия', 'Condition field')}
-                      style={{ flex: '1 1 140px' }}
+                      style={{ flex: '1 1 130px', minWidth: 0 }}
                       value={newCompField}
                       options={(numericFields.length
                         ? numericFields
@@ -606,20 +1538,24 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     />
                     <PdSelect
                       size="xs"
-                      ariaLabel={tr('Оператор сравнения', 'Comparison operator')}
-                      style={{ width: 54, flex: 'none' }}
+                      ariaLabel={tr('Оператор условия', 'Condition operator')}
+                      style={{ width: 64 }}
                       value={newCompOp}
                       options={[
                         { value: '>=', label: '≥' },
                         { value: '<=', label: '≤' },
                         { value: '>', label: '>' },
                         { value: '<', label: '<' },
+                        { value: '==', label: '=' },
+                        { value: '!=', label: '≠' },
                       ]}
                       onChange={(val) => setNewCompOp(val)}
                     />
                     <input
                       className="pd-input"
-                      style={{ width: 68, height: 28, fontSize: 12 }}
+                      style={{ width: 68 }}
+                      type="number"
+                      step="0.5"
                       value={newCompVal}
                       onChange={(e) => setNewCompVal(e.target.value)}
                     />
@@ -627,27 +1563,29 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                       type="button"
                       className="pd-btn xs"
                       onClick={() => {
-                        const expr = `${newCompField} ${newCompOp} ${newCompVal}`.trim();
-                        if (expr && !fieldComps.includes(expr)) {
+                        const v = newCompVal.trim().replace(',', '.');
+                        if (!v) return;
+                        const expr = `${newCompField} ${newCompOp} ${v}`;
+                        if (!fieldComps.includes(expr)) {
                           setFieldComps((prev) => [...prev, expr]);
                         }
                       }}
                     >
-                      <Plus size={12} />
-                      {tr('Добавить', 'Add')}
+                      + {tr('Добавить', 'Add')}
                     </button>
                   </div>
                   {fieldComps.length > 0 ? (
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-                      {fieldComps.map((c) => (
+                      {fieldComps.map((fc, idx) => (
                         <button
-                          key={c}
+                          key={idx}
                           type="button"
-                          className="pd-badge gold"
-                          onClick={() => setFieldComps((prev) => prev.filter((x) => x !== c))}
-                          title={tr('Нажмите чтобы удалить', 'Click to remove')}
+                          className="pd-chip"
+                          aria-pressed="true"
+                          title={fc}
+                          onClick={() => setFieldComps((prev) => prev.filter((_, i) => i !== idx))}
                         >
-                          {formatFieldComparison(c, lang)} ×
+                          {formatFieldComparison(fc, lang)} ×
                         </button>
                       ))}
                     </div>
@@ -657,17 +1595,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
             ) : (
               <>
                 <div className="form-row">
-                  <label>{tr('Формула расчёта (Value / Cases / Opps / EVFromNodeBB)', 'Formula (Value / Cases / Opps / EVFromNodeBB)')}</label>
+                  <label>{tr('Формула расчёта', 'Formula expression')}</label>
                   <textarea
-                    className="pd-textarea mono"
-                    rows={4}
+                    className="pd-textarea"
                     value={exprFormula}
                     onChange={(e) => setExprFormula(e.target.value)}
                     placeholder="Value(VPIP) - Value(PFR)"
                   />
                 </div>
                 <div className="form-row">
-                  <label>{tr(`Вставить встроенный стат (${catalog.length})`, `Insert built-in stat (${catalog.length})`)}</label>
+                  <label>{tr(`Вставить стат (${catalog.length + customStats.length})`, `Insert stat (${catalog.length + customStats.length})`)}</label>
                   <input
                     className="pd-input"
                     value={exprSearch}
@@ -675,12 +1612,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     placeholder={tr('Поиск стата (CBET, 3BET, WTSD...)', 'Search stat (CBET, 3BET, WTSD...)')}
                   />
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-                    {filteredCatalog.map((s) => (
+                    {formulaCatalog.map((s) => (
                       <button
                         key={s.id}
                         type="button"
                         className="pd-chip"
-                        title={s.description}
+                        title={`${s.group}: ${s.description}`}
                         onClick={() => setExprFormula((f) => `${f}${f.trim() ? ' + ' : ''}Value(${s.id})`)}
                       >
                         {s.id}
@@ -691,15 +1628,152 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               </>
             )}
 
-            <button
-              type="button"
-              className="pd-btn gold"
-              disabled={loading}
-              onClick={() => void runPreview()}
-            >
-              <Play size={14} />
-              {loading ? tr('Пересчёт...', 'Evaluating...') : tr('Проверить на базе', 'Preview on DB')}
-            </button>
+            {/* Preview + Save Actions */}
+            <div className="sb-actions-bar">
+              <button
+                type="button"
+                className="pd-btn gold"
+                disabled={loading}
+                onClick={() => void runPreview()}
+              >
+                <Play size={14} />
+                {loading ? tr('Пересчёт...', 'Evaluating...') : tr('Проверить на базе', 'Preview on DB')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn"
+                disabled={saving || addingToPopup}
+                onClick={() => void handleSaveStat()}
+              >
+                <Save size={14} />
+                {saving
+                  ? tr('Сохранение...', 'Saving...')
+                  : editingStatId
+                    ? tr('Обновить стат', 'Update Stat')
+                    : tr('Сохранить стат', 'Save Stat')}
+              </button>
+            </div>
+
+            {/* Add to Popup Card */}
+            <div className="sb-street-card">
+              <span style={{ fontSize: 13, fontWeight: 700 }}>
+                {tr('Добавить стат в попап', 'Add Stat to Popup')}
+              </span>
+
+              <div className="sb-popup-grid">
+                <div className="form-row">
+                  <label>{tr('Попап', 'Popup')}</label>
+                  <PdSelect
+                    size="xs"
+                    fullWidth
+                    ariaLabel={tr('Целевой попап', 'Target popup')}
+                    value={targetPopupChoice}
+                    options={[
+                      { value: '__new__', label: tr('+ Новый попап', '+ New popup') },
+                      ...popups.map((p) => ({
+                        value: String(p.popup_id),
+                        label: p.name,
+                      })),
+                    ]}
+                    onChange={(val) => {
+                      setPopupTargetTouched(true);
+                      setTargetPopupChoice(val);
+                      setLastAddedTarget(null);
+                    }}
+                  />
+                </div>
+
+                {targetPopupChoice === '__new__' ? (
+                  <div className="form-row">
+                    <label>{tr('Название попапа', 'Popup name')}</label>
+                    <input
+                      className="pd-input"
+                      value={newPopupName}
+                      onChange={(e) => setNewPopupName(e.target.value)}
+                      placeholder={tr('Мои статы', 'My Stats')}
+                    />
+                  </div>
+                ) : (
+                  <div className="form-row">
+                    <label>{tr('Вкладка', 'Tab')}</label>
+                    <PdSelect
+                      size="xs"
+                      fullWidth
+                      ariaLabel={tr('Целевая вкладка', 'Target tab')}
+                      value={targetPageChoice}
+                      options={[
+                        ...(selectedPopupDetail?.pages ?? []).map((pg) => ({
+                          value: pg.id,
+                          label: pg.title,
+                        })),
+                        { value: '__new_page__', label: tr('+ Новая вкладка', '+ New tab') },
+                      ]}
+                      onChange={(val) => {
+                        setTargetPageChoice(val);
+                        setLastAddedTarget(null);
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+
+              {(targetPopupChoice === '__new__' || targetPageChoice === '__new_page__') ? (
+                <div className="sb-popup-grid">
+                  <div className="form-row">
+                    <label>{tr('Название вкладки', 'Tab title')}</label>
+                    <input
+                      className="pd-input"
+                      value={newPageTitle}
+                      onChange={(e) => setNewPageTitle(e.target.value)}
+                      placeholder={tr('Мои статы', 'My Stats')}
+                    />
+                  </div>
+                  <div className="form-row">
+                    <label>{tr('Подпись в ячейке', 'Cell label')}</label>
+                    <input
+                      className="pd-input"
+                      value={popupCellLabel}
+                      onChange={(e) => setPopupCellLabel(e.target.value)}
+                      placeholder={statName || effectiveStatId}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="form-row">
+                  <label>{tr('Подпись в ячейке', 'Cell label')}</label>
+                  <input
+                    className="pd-input"
+                    value={popupCellLabel}
+                    onChange={(e) => setPopupCellLabel(e.target.value)}
+                    placeholder={statName || effectiveStatId}
+                  />
+                </div>
+              )}
+
+              <div className="sb-actions-bar">
+                <button
+                  type="button"
+                  className="pd-btn"
+                  disabled={addingToPopup || saving}
+                  onClick={() => void handleAddToPopup()}
+                >
+                  <BookmarkPlus size={14} />
+                  {addingToPopup
+                    ? tr('Добавление...', 'Adding...')
+                    : tr('Добавить в попап', 'Add to Popup')}
+                </button>
+                {lastAddedTarget && onStatAddedToPopup ? (
+                  <button
+                    type="button"
+                    className="pd-btn gold"
+                    onClick={() => onStatAddedToPopup(lastAddedTarget.popup_id, lastAddedTarget.page_id)}
+                  >
+                    <ExternalLink size={14} />
+                    {tr('Открыть в попапе', 'Open in Popup')}
+                  </button>
+                ) : null}
+              </div>
+            </div>
           </div>
         </section>
 

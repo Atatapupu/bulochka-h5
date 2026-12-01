@@ -1,10 +1,7 @@
 use crate::dto::{strip_nul, strip_nul_in_place, strip_windows_unc_prefix, strip_windows_unc_prefix_str};
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_popups::EvaluatePopupResponse;
-use crate::handlers_stats::{
-    compile_custom_stat_spec_into_registry, looks_like_h2n_stat_id, resolve_stat_id_in_registry,
-    InspectStatResponse,
-};
+use crate::handlers_stats::{looks_like_h2n_stat_id, resolve_stat_id_in_registry, InspectStatResponse};
 use crate::importer::ImportJobManager;
 use pd_h2n::{
     compile_h2n_popup, CompiledPopupBundle, H2nConfigCatalog, ImportedCellKind, ImportedPopup,
@@ -1609,9 +1606,11 @@ impl AppState {
         let mut reg = (*self.default_registry).clone();
         if let Ok(cfg) = self.global_config.lock() {
             if let Ok(customs) = cfg.list_custom_stats(None) {
-                for rec in customs {
-                    let _ = compile_custom_stat_spec_into_registry(&mut reg, &rec.stat_id, &rec.spec_json);
-                }
+                let pairs: Vec<(&str, &str)> = customs
+                    .iter()
+                    .map(|rec| (rec.stat_id.as_str(), rec.spec_json.as_str()))
+                    .collect();
+                pd_stats::compile_custom_stats_two_pass(&mut reg, &pairs);
             }
         }
         reg

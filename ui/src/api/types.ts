@@ -972,12 +972,18 @@ export type OpenHandFn = (
 
 export interface PlainStatPreviewSpec {
   id: string;
-  scope: 'Preflop' | 'Flop' | 'Turn' | 'River' | 'AnyStreet';
+  description?: string;
+  scope: 'Preflop' | 'Flop' | 'Turn' | 'River' | 'Postflop' | 'AnyStreet' | 'Hand';
   positions?: string[];
+  villain_positions?: string[];
+  opener_positions?: string[];
+  aggressor_positions?: string[];
   pot_types?: string[];
   ip_mode?: 'any' | 'ip' | 'oop';
+  players_mode?: 'any' | 'hu' | 'multiway';
   line_dsl?: string;
-  line_anchor?: 'Prefix' | 'Suffix' | 'Exact' | 'Subsequence';
+  line_street?: 'pre' | 'flop' | 'turn' | 'river' | null;
+  line_anchor?: 'Prefix' | 'Suffix' | 'Exact' | 'Contains' | 'Subsequence';
   cross_street?: boolean;
   field_comparisons?: string[];
   action_kinds?: string[];
@@ -987,6 +993,40 @@ export interface PlainStatPreviewSpec {
   only_allin?: boolean;
   exclude_allin?: boolean;
   is_pfa?: boolean | null;
+  facing_allin?: boolean | null;
+  raise_available?: boolean | null;
+  game_format?: 'any' | 'cash' | 'mtt' | 'pko';
+  board_textures?: string[];
+  hand_classes?: string[];
+}
+
+export interface UpsertCustomStatRequest {
+  stat_id: string;
+  name?: string | null;
+  kind: 'plain' | 'expression';
+  group?: string | null;
+  plain?: PlainStatPreviewSpec | null;
+  expression?: { id?: string; formula: string } | null;
+}
+
+export interface AddStatToPopupRequest {
+  popup_id?: number | null;
+  new_popup_name?: string | null;
+  page_id?: string | null;
+  new_page_title?: string | null;
+  stat_id: string;
+  label?: string | null;
+  metric?: string | null;
+}
+
+export interface AddStatToPopupResponse {
+  popup_id: number;
+  popup_name: string;
+  page_id: string;
+  page_title: string;
+  row: number;
+  stat_id: string;
+  already_present: boolean;
 }
 
 export interface StatsPreviewRequest {

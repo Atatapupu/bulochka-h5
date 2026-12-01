@@ -1417,6 +1417,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const [activePopupId, setActivePopupId] = useState<number | null>(null);
   const [popupDetail, setPopupDetail] = useState<PopupDetailDto | null>(null);
   const [activePageId, setActivePageId] = useState<string | null>(null);
+  const [localPopupRev, setLocalPopupRev] = useState(0);
+  const pendingAddedPageRef = useRef<{ popupId: number; pageId: string } | null>(null);
   const [popupSearch, setPopupSearch] = useState('');
   const [pageSearch, setPageSearch] = useState('');
   const [tabSearchOpen, setTabSearchOpen] = useState(false);
@@ -1695,11 +1697,19 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       .then((detail) => {
         if (cancelled) return;
         setPopupDetail(detail);
+        const pending = pendingAddedPageRef.current;
+        if (pending && pending.popupId === activePopupId) {
+          pendingAddedPageRef.current = null;
+        }
         const savedPageId = readLastPageForPopup(activePopupId);
         const restored =
-          savedPageId && detail.pages.some((p) => p.id === savedPageId)
-            ? savedPageId
-            : (detail.pages[0]?.id ?? null);
+          pending &&
+          pending.popupId === activePopupId &&
+          detail.pages.some((p) => p.id === pending.pageId)
+            ? pending.pageId
+            : savedPageId && detail.pages.some((p) => p.id === savedPageId)
+              ? savedPageId
+              : (detail.pages[0]?.id ?? null);
         setActivePageId(restored);
       })
       .catch((err: unknown) => {
@@ -1710,7 +1720,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [activePopupId, popupsRev, onNotify]);
+  }, [activePopupId, popupsRev, localPopupRev, onNotify]);
 
   const activePage: PopupPageLayout | null = useMemo(() => {
     if (!popupDetail || popupDetail.popup_id !== activePopupId) return null;
@@ -1824,8 +1834,33 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
 
   const lastEvalSigRef = useRef<string>('');
   const evalContextKey = useMemo(
-    () => JSON.stringify({ dbKey, activePopupId, popupsRev, subjectsRev, subject, filter }),
-    [dbKey, activePopupId, popupsRev, subjectsRev, subject, filter]
+    () =>
+      JSON.stringify({
+        dbKey,
+        activePopupId,
+        popupsRev,
+        localPopupRev,
+        subjectsRev,
+        subject,
+        filter,
+      }),
+    [dbKey, activePopupId, popupsRev, localPopupRev, subjectsRev, subject, filter]
+  );
+
+  const handleStatSaved = useCallback(() => {
+    setLocalPopupRev((v) => v + 1);
+  }, []);
+
+  const handleStatAddedToPopup = useCallback(
+    async (popupId: number, pageId: string) => {
+      pendingAddedPageRef.current = { popupId, pageId };
+      writeLastPageForPopup(popupId, pageId);
+      setLocalPopupRev((v) => v + 1);
+      await loadPopupList(popupId);
+      onCatalogChanged?.();
+      setStatBuilderOpen(false);
+    },
+    [loadPopupList, onCatalogChanged]
   );
 
   // Clear ALL cached evaluated cells whenever DB, popup, subject, or filter changes so
@@ -2484,6 +2519,22 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                   </AnchoredPopover>
                 </div>
 
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  title={tr('Создать или отредактировать стат', 'Create or edit a custom stat')}
+                  onClick={() => {
+                    setPopupPickerOpen(false);
+                    setZoomMenuOpen(false);
+                    setMoreMenuOpen(false);
+                    setTabSearchOpen(false);
+                    setStatBuilderOpen(true);
+                  }}
+                >
+                  <Plus size={12} />
+                  <span>{tr('Стат', 'Stat')}</span>
+                </button>
+
                 <div className="pd-popover-anchor" ref={moreMenuRef}>
                   <button
                     type="button"
@@ -2969,8 +3020,16 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           filter={filter}
           catalog={catalog}
           numericFields={numericFields}
+          popups={popups}
+          activePopupId={activePopupId}
+          activePopup={popupDetail}
           onOpenHand={onOpenHand}
           onNotify={onNotify}
+          onCatalogChanged={onCatalogChanged}
+          onStatSaved={handleStatSaved}
+          onStatAddedToPopup={(popupId, pageId) => {
+            void handleStatAddedToPopup(popupId, pageId);
+          }}
         />
       </Modal>
     </>
