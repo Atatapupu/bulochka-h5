@@ -56,6 +56,10 @@ import type {
   PopupEvaluateResponse,
   PopupStatsSearchResponse,
   PopupSummaryDto,
+  RawPopupLayout,
+  RawPopupResponse,
+  UpsertPopupRequest,
+  UpsertPopupResponse,
   PortableResearchReport,
   PotBucketDrill,
   PotHandsPageResult,
@@ -454,6 +458,29 @@ export const api = {
 
   getPopup: (popupId: number, signal?: AbortSignal) =>
     requestJson<PopupDetailDto>(`/api/popups/${popupId}`, { signal }),
+
+  getPopupRaw: (popupId: number, slim = true, signal?: AbortSignal) =>
+    requestJson<RawPopupResponse>(`/api/popups/${popupId}/raw${buildQuery({ slim })}`, {
+      signal,
+    }),
+
+  createPopup: (payload: UpsertPopupRequest | RawPopupLayout) =>
+    requestJson<UpsertPopupResponse>('/api/popups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updatePopup: (popupId: number, payload: UpsertPopupRequest | RawPopupLayout) =>
+    requestJson<UpsertPopupResponse>(`/api/popups/${popupId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  duplicatePopup: (popupId: number, name?: string) =>
+    requestJson<PopupSummaryDto>(`/api/popups/${popupId}/duplicate`, {
+      method: 'POST',
+      body: JSON.stringify(name ? { name } : {}),
+    }),
 
   listPopupStats: (
     popupId: number,

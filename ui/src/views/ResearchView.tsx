@@ -12,6 +12,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Play,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Star,
@@ -110,6 +111,7 @@ function kindLabel(kind: string, lang: 'ru' | 'en'): string {
 }
 
 export const ResearchView: React.FC<ResearchViewProps> = ({
+  visible = true,
   subjectReady = true,
   dbKey,
   totalHands = 0,
@@ -196,6 +198,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [showDeltas, setShowDeltas] = useState(false);
   const [savedCompareTransposed, setSavedCompareTransposed] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [refreshingRuns, setRefreshingRuns] = useState(false);
+  const lastAutoRefreshRef = useRef<number>(0);
+  const prevVisibleRef = useRef<boolean>(visible);
+  const prevInnerTabRef = useRef<ResearchInnerTab>(innerTab);
 
   // Folder modals (Create / Subfolder / Rename) and Move-Item modal
   const [folderModal, setFolderModal] = useState<
@@ -315,6 +321,40 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     void loadRuns();
   }, [dbKey, loadRuns]);
 
+  const handleRefreshResearchLists = useCallback(async () => {
+    setRefreshingRuns(true);
+    lastAutoRefreshRef.current = Date.now();
+    try {
+      await Promise.all([loadRuns(), loadScriptPresets()]);
+    } finally {
+      setRefreshingRuns(false);
+    }
+  }, [loadRuns, loadScriptPresets]);
+
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current;
+    const prevTab = prevInnerTabRef.current;
+    prevVisibleRef.current = visible;
+    prevInnerTabRef.current = innerTab;
+    if (!visible || innerTab !== 'scripts') return;
+    if ((!wasVisible || prevTab !== 'scripts') && Date.now() - lastAutoRefreshRef.current > 1500) {
+      lastAutoRefreshRef.current = Date.now();
+      void Promise.all([loadRuns(), loadScriptPresets()]);
+    }
+  }, [visible, innerTab, loadRuns, loadScriptPresets]);
+
+  useEffect(() => {
+    if (!visible || innerTab !== 'scripts') return;
+    const onFocus = () => {
+      if (Date.now() - lastAutoRefreshRef.current > 1500) {
+        lastAutoRefreshRef.current = Date.now();
+        void Promise.all([loadRuns(), loadScriptPresets()]);
+      }
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [visible, innerTab, loadRuns, loadScriptPresets]);
+
   useEffect(() => {
     if (filteredRuns.length === 0) {
       if (selectedRunId != null) {
@@ -433,13 +473,23 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         onPresetsChanged?.();
       }
       if (res.success) {
-        onNotify(
-          'good',
-          tr(
-            `Скрипт завершён за ${Math.round(res.duration_ms)} мс · новых отчётов: ${res.new_runs.length}`,
-            `Script finished in ${Math.round(res.duration_ms)} ms · new reports: ${res.new_runs.length}`
-          )
-        );
+        if (res.new_runs.length === 0) {
+          onNotify(
+            'info',
+            tr(
+              'Скрипт завершился (код 0), но новых отчётов не сохранил — проверьте вызов main() и db.save_research_run(...)',
+              'Script exited 0 but saved 0 new reports — check main() and db.save_research_run(...)'
+            )
+          );
+        } else {
+          onNotify(
+            'good',
+            tr(
+              `Скрипт завершён за ${Math.round(res.duration_ms)} мс · новых отчётов: ${res.new_runs.length}`,
+              `Script finished in ${Math.round(res.duration_ms)} ms · new reports: ${res.new_runs.length}`
+            )
+          );
+        }
         await loadRuns(res.new_runs[0]?.run_id);
       } else {
         onNotify('bad', tr(`Скрипт завершился с кодом ${res.exit_code}`, `Script exited with code ${res.exit_code}`));
@@ -920,15 +970,27 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           <aside className="pd-panel scroll-col">
             <div className="pd-panel-head">
               <h2 className="pd-panel-title">{tr('Шаблоны и отчёты', 'Templates & Reports')}</h2>
-              <button
-                type="button"
-                className={`pd-btn xs ${runnerOpen ? 'active' : 'gold'}`}
-                onClick={() => setRunnerOpen((v) => !v)}
-                title={tr('Добавить Python-шаблон или запустить скрипт по активной базе', 'Add Python template or run script on active DB')}
-              >
-                <Terminal size={12} />
-                {tr('+ Скрипт', '+ Script')}
-              </button>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                <button
+                  type="button"
+                  className="pd-btn xs ghost icon-only"
+                  onClick={() => void handleRefreshResearchLists()}
+                  disabled={refreshingRuns}
+                  title={tr('Обновить список отчётов и шаблонов', 'Refresh reports and templates')}
+                  aria-label={tr('Обновить список отчётов и шаблонов', 'Refresh reports and templates')}
+                >
+                  <RefreshCw size={12} />
+                </button>
+                <button
+                  type="button"
+                  className={`pd-btn xs ${runnerOpen ? 'active' : 'gold'}`}
+                  onClick={() => setRunnerOpen((v) => !v)}
+                  title={tr('Добавить Python-шаблон или запустить скрипт по активной базе', 'Add Python template or run script on active DB')}
+                >
+                  <Terminal size={12} />
+                  {tr('+ Скрипт', '+ Script')}
+                </button>
+              </div>
             </div>
 
             <div className="scroll-body" style={{ padding: 6, display: 'grid', alignContent: 'start', gap: 8 }}>

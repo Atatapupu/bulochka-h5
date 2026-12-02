@@ -2,7 +2,7 @@
 
 [package]
 name = "pd-desktop"
-version = "5.0.39"
+version = "5.0.40"
 edition = "2024"
 description = "Hand2Note 5 — Native Windows Desktop Application (tao + wry WebView2 + in-process pd-server)"
 build = "build.rs"

@@ -169,6 +169,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
                 .put(handlers_popups::update_custom_popup)
                 .delete(handlers_popups::delete_popup),
         )
+        .route("/popups/{id}/raw", get(handlers_popups::get_popup_raw))
+        .route("/popups/{id}/duplicate", post(handlers_popups::duplicate_popup))
         .route("/popups/{id}/stats", get(handlers_popups::list_popup_stats))
         .route("/popups/{id}/evaluate", post(handlers_popups::evaluate_popup))
         .route(
@@ -6443,6 +6445,286 @@ Board [Ts 7s 2c 4d Jd]
             e_after,
             "redundant sync_external_config_changes must be a no-op"
         );
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn popup_editor_raw_slim_update_preserves_h2n_defs_and_duplicate_works() {
+        let tmp = TempDir::new("popup_editor_raw");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("editor_raw.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({ "path": db_path.display().to_string(), "create_if_missing": true })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string(), "threads": 2 })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let mut popup = make_synthetic_popup("Editor Raw Popup");
+        popup.tabs_placement = pd_h2n::PopupTabsPlacement::TopLeft;
+        popup.pages[0].cols = 4;
+        popup.pages[0].cells.push(ImportedCell {
+            panel_idx: 0,
+            row: 1,
+            col: 2,
+            row_span: 1,
+            col_span: 2,
+            label: Some("VPIP bb/100".to_string()),
+            content: ImportedCellKind::BoundStat {
+                stat_key: "VPIP".to_string(),
+                display: None,
+                display_metric: Some("bb_per_100".to_string()),
+                ev_street: None,
+                omit_unit: true,
+            },
+            style: ResolvedCellStyle {
+                color_ranges: vec![pd_h2n::ResolvedColorBand {
+                    from: Some(-10_000.0),
+                    to: Some(10_000.0),
+                    fg: "#58b878".to_string(),
+                }],
+                min_sample: Some(1),
+                ..ResolvedCellStyle::default()
+            },
+            color_ranges_dependency_id: None,
+            assigned_popup_id: None,
+            display_options: None,
+        });
+        popup.pages.push(ImportedPage {
+            id: "page_2".to_string(),
+            title: "Postflop".to_string(),
+            path: "Postflop".to_string(),
+            tab_id: 2,
+            rows: 2,
+            cols: 2,
+            cells: vec![],
+            ..ImportedPage::default()
+        });
+        popup.filters.insert(
+            777,
+            pd_h2n::FilterEntity {
+                header: pd_h2n::MultiEntityHeader {
+                    id: 777,
+                    name: "EmbeddedFilter777".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        popup.expressions.insert(
+            888,
+            pd_h2n::ExpressionStatEntity {
+                header: pd_h2n::MultiEntityHeader {
+                    id: 888,
+                    name: "EmbeddedExpr888".to_string(),
+                    ..Default::default()
+                },
+                expression: pd_h2n::StatisticalExpression {
+                    formula: "Value(VPIP)".to_string(),
+                    filter_ids: vec![777],
+                },
+                ..Default::default()
+            },
+        );
+
+        let create_res = http_request(addr, "POST", "/api/popups", Some(&serde_json::to_value(&popup).unwrap())).await;
+        assert_eq!(create_res.status, 200);
+        let p1 = create_res.json()["popup"]["popup_id"].as_i64().unwrap();
+
+        let other_res = http_request(
+            addr,
+            "POST",
+            "/api/popups",
+            Some(&serde_json::to_value(make_synthetic_popup("Other Popup Name")).unwrap()),
+        )
+        .await;
+        assert_eq!(other_res.status, 200);
+
+        let slim_res = http_request(addr, "GET", &format!("/api/popups/{p1}/raw?slim=1"), None).await;
+        assert_eq!(slim_res.status, 200);
+        let slim_j = slim_res.json();
+        assert_eq!(slim_j["has_embedded_h2n_defs"], true);
+        assert_eq!(slim_j["popup"]["filters"].as_object().unwrap().len(), 0);
+        assert_eq!(slim_j["popup"]["expressions"].as_object().unwrap().len(), 0);
+        assert_eq!(slim_j["popup"]["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(slim_j["popup"]["pages"][0]["cells"][3]["col_span"], 2);
+        assert_eq!(slim_j["popup"]["pages"][0]["cells"][3]["style"]["min_sample"], 1);
+        assert_eq!(
+            slim_j["popup"]["pages"][0]["cells"][3]["style"]["color_ranges"][0]["fg"],
+            "#58b878"
+        );
+
+        let full_res = http_request(addr, "GET", &format!("/api/popups/{p1}/raw?slim=0"), None).await;
+        assert_eq!(full_res.status, 200);
+        assert_eq!(full_res.json()["popup"]["filters"].as_object().unwrap().len(), 1);
+        assert_eq!(full_res.json()["popup"]["expressions"].as_object().unwrap().len(), 1);
+
+        // Collision on PUT rename must return 409 Conflict
+        let mut collide_body = slim_j["popup"].clone();
+        collide_body["name"] = serde_json::json!("Other Popup Name");
+        let col_res = http_request(addr, "PUT", &format!("/api/popups/{p1}"), Some(&collide_body)).await;
+        assert_eq!(col_res.status, 409);
+
+        // Saving slim edited payload MUST preserve embedded H2N filters & expressions
+        let mut upd_body = slim_j["popup"].clone();
+        upd_body["name"] = serde_json::json!("Editor Raw Popup Updated");
+        upd_body["pages"][0]["cells"][0]["content"]["text"] = serde_json::json!("UpdatedHdr");
+        let upd_res = http_request(addr, "PUT", &format!("/api/popups/{p1}"), Some(&upd_body)).await;
+        assert_eq!(upd_res.status, 200);
+
+        let after_full = http_request(addr, "GET", &format!("/api/popups/{p1}/raw?slim=0"), None).await;
+        assert_eq!(after_full.status, 200);
+        let af_j = after_full.json();
+        assert_eq!(af_j["name"], "Editor Raw Popup Updated");
+        assert_eq!(af_j["popup"]["filters"]["777"]["header"]["name"], "EmbeddedFilter777");
+        assert_eq!(af_j["popup"]["expressions"]["888"]["header"]["name"], "EmbeddedExpr888");
+        assert_eq!(af_j["popup"]["pages"][0]["cells"][0]["content"]["text"], "UpdatedHdr");
+
+        // Evaluate custom metric + color band on real imported hands
+        let ev_res = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{p1}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+        )
+        .await;
+        assert_eq!(ev_res.status, 200);
+        let ev_j = ev_res.json();
+        let ev_cell = &ev_j["cells"]["page_1:1:2"];
+        assert_eq!(ev_cell["no_data"], false, "unexpected no_data for page_1:1:2; full eval={ev_j:?}");
+        assert_eq!(ev_cell["color"], "#58b878");
+
+        // Duplicate popup auto-naming + preserving all pages & embedded defs
+        let dup1 = http_request(addr, "POST", &format!("/api/popups/{p1}/duplicate"), None).await;
+        assert_eq!(dup1.status, 200);
+        let dup1_id = dup1.json()["popup_id"].as_i64().unwrap();
+        assert_eq!(dup1.json()["name"], "Editor Raw Popup Updated (копия)");
+        assert_eq!(dup1.json()["page_count"], 2);
+
+        let dup1_raw = http_request(addr, "GET", &format!("/api/popups/{dup1_id}/raw?slim=0"), None).await;
+        assert_eq!(dup1_raw.status, 200);
+        assert_eq!(dup1_raw.json()["popup"]["filters"]["777"]["header"]["name"], "EmbeddedFilter777");
+
+        let dup2 = http_request(addr, "POST", &format!("/api/popups/{p1}/duplicate"), None).await;
+        assert_eq!(dup2.status, 200);
+        assert_eq!(dup2.json()["name"], "Editor Raw Popup Updated (копия 2)");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn preview_stat_rejects_unknown_filter_and_query_fields() {
+        let tmp = TempDir::new("preview_strict_filter");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("preview_strict.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({ "path": db_path.display().to_string(), "create_if_missing": true })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string(), "threads": 2 })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let bad_filter = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "filter": { "game_type": 1 },
+                "mode": "expression",
+                "expression": { "id": "TEST_VPIP", "formula": "Value(VPIP)" }
+            })),
+        )
+        .await;
+        let bad_filter_text = String::from_utf8_lossy(&bad_filter.body);
+        assert!(
+            bad_filter.status == 400 || bad_filter.status == 422,
+            "expected 400/422 for unknown 'game_type' inside filter, got {}: {bad_filter_text}",
+            bad_filter.status
+        );
+        assert!(
+            bad_filter_text.contains("game_type"),
+            "error body must mention unknown field 'game_type', got: {bad_filter_text}"
+        );
+
+        let bad_query = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "query": { "game_type": 1 },
+                "mode": "expression",
+                "expression": { "id": "TEST_VPIP", "formula": "Value(VPIP)" }
+            })),
+        )
+        .await;
+        let bad_query_text = String::from_utf8_lossy(&bad_query.body);
+        assert!(
+            bad_query.status == 400 || bad_query.status == 422,
+            "expected 400/422 for unknown 'game_type' inside query, got {}: {bad_query_text}",
+            bad_query.status
+        );
+        assert!(
+            bad_query_text.contains("game_type"),
+            "error body must mention unknown field 'game_type', got: {bad_query_text}"
+        );
+
+        let valid = http_request(
+            addr,
+            "POST",
+            "/api/stats/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "filter": { "game_types": ["nlh"] },
+                "mode": "expression",
+                "expression": { "id": "TEST_VPIP", "formula": "Value(VPIP)" }
+            })),
+        )
+        .await;
+        let valid_text = String::from_utf8_lossy(&valid.body);
+        assert_eq!(valid.status, 200, "valid game_types=['nlh'] failed: {valid_text}");
 
         srv_handle.abort();
     }

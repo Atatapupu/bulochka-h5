@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   Check,
   ChevronDown,
+  Copy,
   Download,
   FileSpreadsheet,
   FolderInput,
@@ -9,11 +10,13 @@ import {
   Lock,
   Minus,
   MoreHorizontal,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
   Settings,
   Sparkles,
+  Trash2,
   Upload,
   X,
   ZoomIn,
@@ -29,6 +32,7 @@ import type {
   PopupPageLayout,
   PopupSummaryDto,
   PopupTabsPlacement,
+  RawPopupResponse,
   StatCatalogItem,
   StudySetMode,
   SubjectSpec,
@@ -37,6 +41,7 @@ import { AnchoredPopover } from '../components/AnchoredPopover';
 import { Modal } from '../components/Modal';
 import { CellInspectorDrawer } from '../components/popups/CellInspectorDrawer';
 import { H2nImportModal } from '../components/popups/H2nImportModal';
+import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
 import { cleanText, fmtInt, fmtSignedBb } from '../utils/format';
@@ -1505,12 +1510,23 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     setPageSearch('');
   }, []);
   const closeZoomMenu = useCallback(() => setZoomMenuOpen(false), []);
-  const closeMoreMenu = useCallback(() => setMoreMenuOpen(false), []);
+  const closeMoreMenu = useCallback(() => {
+    setMoreMenuOpen(false);
+    setConfirmDeletePopupId(null);
+  }, []);
 
   const [importOpen, setImportOpen] = useState(false);
   const [importAutoScan, setImportAutoScan] = useState(false);
   const [statBuilderOpen, setStatBuilderOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [editorState, setEditorState] = useState<{
+    mode: 'create' | 'edit';
+    popupId?: number;
+    raw?: RawPopupResponse;
+    template?: PopupTemplateKind;
+  } | null>(null);
+  const [openingEditor, setOpeningEditor] = useState(false);
+  const [confirmDeletePopupId, setConfirmDeletePopupId] = useState<number | null>(null);
 
   const [inspected, setInspected] = useState<{
     cellId: string;
@@ -1875,6 +1891,92 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     [loadPopupList, onCatalogChanged]
   );
 
+  const openCreatePopup = useCallback((template: PopupTemplateKind = 'blocks') => {
+    setPopupPickerOpen(false);
+    setMoreMenuOpen(false);
+    setZoomMenuOpen(false);
+    setTabSearchOpen(false);
+    setInspected(null);
+    setTooltip(null);
+    setConfirmDeletePopupId(null);
+    setEditorState({ mode: 'create', template });
+  }, []);
+
+  const openEditPopup = useCallback(
+    async (targetId: number) => {
+      setOpeningEditor(true);
+      try {
+        const raw = await api.getPopupRaw(targetId, true);
+        setPopupPickerOpen(false);
+        setMoreMenuOpen(false);
+        setZoomMenuOpen(false);
+        setTabSearchOpen(false);
+        setInspected(null);
+        setTooltip(null);
+        setConfirmDeletePopupId(null);
+        setEditorState({ mode: 'edit', popupId: targetId, raw });
+      } catch (err: unknown) {
+        onNotify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : tr('Не удалось открыть макет попапа', 'Failed to open popup editor')
+        );
+      } finally {
+        setOpeningEditor(false);
+      }
+    },
+    [onNotify, tr]
+  );
+
+  const handleDuplicatePopup = useCallback(
+    async (targetId: number) => {
+      setPopupPickerOpen(false);
+      setMoreMenuOpen(false);
+      setConfirmDeletePopupId(null);
+      try {
+        const dup = await api.duplicatePopup(targetId);
+        await loadPopupList(dup.popup_id);
+        onCatalogChanged?.();
+        onNotify('good', tr(`Создана копия «${dup.name}»`, `Duplicated as "${dup.name}"`));
+      } catch (err: unknown) {
+        onNotify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : tr('Не удалось дублировать попап', 'Failed to duplicate popup')
+        );
+      }
+    },
+    [loadPopupList, onCatalogChanged, onNotify, tr]
+  );
+
+  const handleDeletePopup = useCallback(
+    async (targetId: number) => {
+      try {
+        await api.deletePopup(targetId);
+        setConfirmDeletePopupId(null);
+        setMoreMenuOpen(false);
+        setPopupPickerOpen(false);
+        setInspected(null);
+        setActivePopupId((prev) => (prev === targetId ? null : prev));
+        if (activePopupId === targetId) {
+          setPopupDetail(null);
+          setActivePageId(null);
+        }
+        await loadPopupList();
+        onCatalogChanged?.();
+        onNotify('good', tr('Попап удалён', 'Popup deleted'));
+      } catch (err: unknown) {
+        onNotify(
+          'bad',
+          err instanceof Error ? err.message : tr('Не удалось удалить попап', 'Failed to delete popup')
+        );
+      }
+    },
+    [activePopupId, loadPopupList, onCatalogChanged, onNotify, tr]
+  );
+
   const handleCancelEval = useCallback(() => {
     evalSeqRef.current += 1;
     evalAbortRef.current?.abort();
@@ -2139,7 +2241,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   }, [stepPopupZoom, activePageId]);
 
   useEffect(() => {
-    if (!visible || importOpen || statBuilderOpen) return;
+    if (!visible || importOpen || statBuilderOpen || Boolean(editorState)) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       const target = e.target as HTMLElement | null;
@@ -2327,9 +2429,35 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   return (
     <>
       <div className="pop-layout">
-        {/* Full-Width Stage: Compact Top Popup Picker Cell + Native H2N3 In-Sheet Tabs + Grid */}
+        {/* Full-Width Stage: Compact Top Popup Picker Cell + Native H2N3 In-Sheet Tabs + Grid OR Visual Editor */}
         <section className="pd-panel pop-stage">
-          {(popupDetail && activePage) || popups.length > 0 ? (
+          {editorState ? (
+            <PopupEditor
+              mode={editorState.mode}
+              popupId={editorState.popupId ?? null}
+              initialRaw={editorState.raw ?? null}
+              initialTemplate={editorState.template ?? 'blocks'}
+              catalog={catalog}
+              numericFields={numericFields}
+              subject={subject}
+              filter={filter}
+              onOpenHand={onOpenHand}
+              onNotify={onNotify}
+              onCatalogChanged={onCatalogChanged}
+              onSaved={(saved, saveAndOpen) => {
+                void loadPopupList(saveAndOpen ? saved.popup_id : undefined).then(() => {
+                  setLocalPopupRev((v) => v + 1);
+                });
+                onCatalogChanged?.();
+                if (saveAndOpen) {
+                  setEditorState(null);
+                }
+              }}
+              onClose={() => setEditorState(null)}
+            />
+          ) : (
+            <>
+              {(popupDetail && activePage) || popups.length > 0 ? (
             <div className="pop-toolbar">
               <div className="pop-toolbar-meta">
                 <div className="pd-popover-anchor pop-picker-anchor" ref={popupPickerRef}>
@@ -2370,18 +2498,29 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <span className="pd-context-label">
                         {tr('Попапы', 'Popups')} ({popups.length})
                       </span>
-                      <button
-                        type="button"
-                        className="pd-btn xs gold"
-                        onClick={() => {
-                          closePopupPicker();
-                          openImportModal(false);
-                        }}
-                        title={tr('Подключить попапы из Hand2Note 3 Config', 'Import popups from Hand2Note 3 Config')}
-                      >
-                        <FolderInput size={12} />
-                        {tr('Импорт H2N3', 'Import H2N3')}
-                      </button>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                        <button
+                          type="button"
+                          className="pd-btn xs gold"
+                          onClick={() => openCreatePopup('blocks')}
+                          title={tr('Создать новый попап с нуля или из шаблона', 'Create a new popup from scratch or template')}
+                        >
+                          <Plus size={12} />
+                          {tr('Новый', 'New')}
+                        </button>
+                        <button
+                          type="button"
+                          className="pd-btn xs"
+                          onClick={() => {
+                            closePopupPicker();
+                            openImportModal(false);
+                          }}
+                          title={tr('Подключить попапы из Hand2Note 3 Config', 'Import popups from Hand2Note 3 Config')}
+                        >
+                          <FolderInput size={12} />
+                          {tr('Импорт H2N3', 'Import H2N3')}
+                        </button>
+                      </div>
                     </div>
 
                     {popups.length > 8 ? (
@@ -2403,27 +2542,48 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                         const name = displayPopupName(p.name);
                         const isActive = activePopupId === p.popup_id;
                         return (
-                          <button
-                            key={p.popup_id}
-                            type="button"
-                            role="option"
-                            aria-selected={isActive}
-                            className="pop-page-btn pop-popup-item"
-                            aria-current={isActive ? 'true' : undefined}
-                            onClick={() => {
-                              setActivePopupId(p.popup_id);
-                              closePopupPicker();
-                            }}
-                            title={name}
-                          >
-                            <span className="pop-popup-item-main">
-                              {p.was_encrypted ? (
-                                <Lock size={11} style={{ color: 'var(--accent)', flex: 'none' }} />
-                              ) : null}
-                              <span className="pop-page-title">{name}</span>
-                            </span>
-                            <span className="pop-page-count">{p.page_count}</span>
-                          </button>
+                          <div key={p.popup_id} className="pop-popup-row">
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isActive}
+                              className="pop-page-btn pop-popup-item"
+                              aria-current={isActive ? 'true' : undefined}
+                              onClick={() => {
+                                setActivePopupId(p.popup_id);
+                                closePopupPicker();
+                              }}
+                              title={name}
+                            >
+                              <span className="pop-popup-item-main">
+                                {p.was_encrypted ? (
+                                  <Lock size={11} style={{ color: 'var(--accent)', flex: 'none' }} />
+                                ) : null}
+                                <span className="pop-page-title">{name}</span>
+                              </span>
+                              <span className="pop-page-count">{p.page_count}</span>
+                            </button>
+                            <div className="pop-popup-row-actions">
+                              <button
+                                type="button"
+                                className="pd-btn xs icon-only ghost"
+                                title={tr('Редактировать попап', 'Edit popup')}
+                                aria-label={tr(`Редактировать ${name}`, `Edit ${name}`)}
+                                onClick={() => void openEditPopup(p.popup_id)}
+                              >
+                                <Pencil size={11} />
+                              </button>
+                              <button
+                                type="button"
+                                className="pd-btn xs icon-only ghost"
+                                title={tr('Дублировать попап', 'Duplicate popup')}
+                                aria-label={tr(`Дублировать ${name}`, `Duplicate ${name}`)}
+                                onClick={() => void handleDuplicatePopup(p.popup_id)}
+                              >
+                                <Copy size={11} />
+                              </button>
+                            </div>
+                          </div>
                         );
                       })}
                       {popupsLoaded && filteredPopups.length === 0 ? (
@@ -2663,6 +2823,19 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 <button
                   type="button"
                   className="pd-btn xs"
+                  disabled={openingEditor || activePopupId == null}
+                  title={tr('Открыть визуальный редактор попапа', 'Open visual popup editor')}
+                  onClick={() => {
+                    if (activePopupId != null) void openEditPopup(activePopupId);
+                  }}
+                >
+                  <Pencil size={12} />
+                  <span>{tr('Редактировать', 'Edit')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="pd-btn xs"
                   title={tr('Создать или отредактировать стат', 'Create or edit a custom stat')}
                   onClick={() => {
                     setPopupPickerOpen(false);
@@ -2682,9 +2855,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     className={`pd-btn xs icon-only ${moreMenuOpen ? 'active' : 'ghost'}`}
                     aria-expanded={moreMenuOpen}
                     aria-label={tr('Дополнительные действия', 'More actions')}
-                    title={tr('Выборка в ячейках, новый стат, экспорт', 'Sample sizes, new stat, exports')}
+                    title={tr('Выборка в ячейках, редактор, новый стат, экспорт', 'Sample sizes, editor, new stat, exports')}
                     onClick={() => {
                       setMoreMenuOpen((v) => !v);
+                      setConfirmDeletePopupId(null);
                       setPopupPickerOpen(false);
                       setZoomMenuOpen(false);
                       setTabSearchOpen(false);
@@ -2701,6 +2875,69 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     className="pop-menu-popover"
                     ariaLabel={tr('Дополнительные действия', 'More actions')}
                   >
+                    <button
+                      type="button"
+                      className="pop-menu-item"
+                      onClick={() => openCreatePopup('blocks')}
+                    >
+                      <span className="pop-menu-item-left">
+                        <Plus size={13} />
+                        {tr('Новый попап…', 'New Popup…')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-menu-item"
+                      disabled={openingEditor || activePopupId == null}
+                      onClick={() => {
+                        if (activePopupId != null) void openEditPopup(activePopupId);
+                      }}
+                    >
+                      <span className="pop-menu-item-left">
+                        <Pencil size={13} />
+                        {tr('Редактировать попап', 'Edit Popup')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-menu-item"
+                      disabled={activePopupId == null}
+                      onClick={() => {
+                        if (activePopupId != null) void handleDuplicatePopup(activePopupId);
+                      }}
+                    >
+                      <span className="pop-menu-item-left">
+                        <Copy size={13} />
+                        {tr('Дублировать попап', 'Duplicate Popup')}
+                      </span>
+                    </button>
+                    {activePopupId != null && confirmDeletePopupId === activePopupId ? (
+                      <button
+                        type="button"
+                        className="pop-menu-item"
+                        style={{ color: 'var(--a-allin)', fontWeight: 700 }}
+                        onClick={() => void handleDeletePopup(activePopupId)}
+                      >
+                        <span className="pop-menu-item-left">
+                          <Trash2 size={13} />
+                          {tr('Подтвердить удаление', 'Confirm Delete')}
+                        </span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="pop-menu-item"
+                        disabled={activePopupId == null}
+                        onClick={() => {
+                          if (activePopupId != null) setConfirmDeletePopupId(activePopupId);
+                        }}
+                      >
+                        <span className="pop-menu-item-left">
+                          <Trash2 size={13} />
+                          {tr('Удалить попап', 'Delete Popup')}
+                        </span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="pop-menu-item"
@@ -2923,6 +3160,14 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <button
                         type="button"
                         className="pd-btn gold"
+                        onClick={() => openCreatePopup('blocks')}
+                      >
+                        <Plus size={15} />
+                        {tr('Создать попап', 'Create Popup')}
+                      </button>
+                      <button
+                        type="button"
+                        className="pd-btn"
                         disabled={creatingStarter}
                         onClick={() => void handleInstallStarter()}
                       >
@@ -3055,6 +3300,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
               </nav>
             ) : null}
           </div>
+            </>
+          )}
         </section>
 
         {/* Floating Overlay 1-Click Cell Inspector with clickable backdrop (NEVER squeezes popup grid!) */}

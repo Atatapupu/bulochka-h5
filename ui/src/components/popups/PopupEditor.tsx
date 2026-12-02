@@ -1,0 +1,1851 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Columns2,
+  Copy,
+  Eraser,
+  Layers,
+  LayoutGrid,
+  Merge,
+  Minus,
+  Palette,
+  Pencil,
+  Plus,
+  Redo2,
+  Rows2,
+  Save,
+  Search,
+  ShieldCheck,
+  Sparkles,
+  Split,
+  Trash2,
+  Type,
+  Undo2,
+  X,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  CustomStatDto,
+  FilterSpec,
+  HandPreviewItemDto,
+  PopupCellStyle,
+  PopupColorRange,
+  PopupStatItemDto,
+  PopupSummaryDto,
+  PopupTabsPlacement,
+  RawPopupCell,
+  RawPopupLayout,
+  RawPopupPage,
+  RawPopupResponse,
+  StatCatalogItem,
+  SubjectSpec,
+} from '../../api/types';
+import { useI18n } from '../../i18n';
+import { StatBuilderView } from '../../views/StatBuilderView';
+import { Modal } from '../Modal';
+import { PdSelect } from '../PdSelect';
+import {
+  buildBlankPage,
+  buildTemplatePopup,
+  canMergeRect,
+  cleanCellStyleForSave,
+  clonePopup,
+  deleteGridCol,
+  deleteGridRow,
+  describeRawCellContent,
+  EDITOR_COLOR_SWATCHES_BG,
+  EDITOR_COLOR_SWATCHES_FG,
+  EDITOR_STYLE_PRESETS,
+  findCoveringCell,
+  getPanelDimensions,
+  insertGridCol,
+  insertGridRow,
+  insertSectionHeaderRow,
+  insertStatPairAt,
+  isCellStyleDefaultEmpty,
+  makeTextCell,
+  mergeRectCells,
+  normalizeRect,
+  presetTrafficColorRanges,
+  presetWinrateColorRanges,
+  splitCellAt,
+  upsertCellAt,
+  type CellCoord,
+  type PopupTemplateKind,
+} from './popupEditorGrid';
+
+export type { PopupTemplateKind };
+
+export interface PopupEditorProps {
+  mode: 'create' | 'edit';
+  popupId?: number | null;
+  initialRaw?: RawPopupResponse | null;
+  initialTemplate?: PopupTemplateKind;
+  catalog: StatCatalogItem[];
+  numericFields: string[];
+  subject: SubjectSpec;
+  filter: FilterSpec | null;
+  onOpenHand: (
+    handUid: number,
+    handList: number[],
+    previews?: HandPreviewItemDto[],
+    targetPlayerId?: number | null
+  ) => void;
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+  onCatalogChanged?: () => void;
+  onSaved: (saved: PopupSummaryDto, saveAndOpen: boolean) => void;
+  onClose: () => void;
+}
+
+const MAX_UNDO_STEPS = 50;
+
+const TABS_PLACEMENT_OPTIONS: Array<{ value: PopupTabsPlacement; label: string }> = [
+  { value: 'top_left', label: 'Вкладки сверху' },
+  { value: 'left_top', label: 'Вкладки слева' },
+  { value: 'bottom_left', label: 'Вкладки снизу' },
+];
+
+const METRIC_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Авто (% / по стату)' },
+  { value: 'bb_per_100', label: 'bb/100' },
+  { value: 'ev_bb_per_100', label: 'EV bb/100' },
+  { value: 'ev_bb_per_case', label: 'EV bb / случай' },
+  { value: 'count', label: 'Количество (Count)' },
+  { value: 'raw_number', label: 'Число (Raw)' },
+];
+
+const DECIMALS_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Авто' },
+  { value: '0', label: '0 знаков' },
+  { value: '1', label: '1 знак' },
+  { value: '2', label: '2 знака' },
+];
+
+const TEXT_KIND_OPTIONS: Array<{ value: 'plain' | 'nickname' | 'cash_win_rate'; label: string }> = [
+  { value: 'plain', label: 'Обычный текст' },
+  { value: 'nickname', label: 'Имя игрока' },
+  { value: 'cash_win_rate', label: 'Винрейт (bb/100)' },
+];
+
+function sanitizePopupForSave(layout: RawPopupLayout): RawPopupLayout {
+  const next = clonePopup(layout);
+  next.name = next.name.trim();
+  next.pages = next.pages.map((page, idx) => {
+    const cleanedCells: RawPopupCell[] = [];
+    for (const c of page.cells) {
+      if (c.content.kind === 'empty' && isCellStyleDefaultEmpty(c.style)) continue;
+      cleanedCells.push({
+        ...c,
+        panel_idx: c.panel_idx ?? 0,
+        row_span: Math.max(1, c.row_span || 1),
+        col_span: Math.max(1, c.col_span || 1),
+        style: cleanCellStyleForSave(c.style ?? {}),
+      });
+    }
+    let maxRows = Math.max(1, page.rows);
+    let maxCols = Math.max(1, page.cols);
+    for (const c of cleanedCells) {
+      maxRows = Math.max(maxRows, c.row + c.row_span);
+      maxCols = Math.max(maxCols, c.col + c.col_span);
+    }
+    return {
+      ...page,
+      id: page.id.trim() || `page_${idx + 1}`,
+      title: page.title.trim() || `Вкладка ${idx + 1}`,
+      path: page.path.trim() || page.title.trim() || `Вкладка ${idx + 1}`,
+      tab_id: page.tab_id || idx + 1,
+      rows: maxRows,
+      cols: maxCols,
+      cells: cleanedCells,
+    };
+  });
+  return next;
+}
+
+function defaultMetricLabel(metric: string | null | undefined): string {
+  switch (metric) {
+    case 'bb_per_100':
+      return 'bb/100';
+    case 'ev_bb_per_100':
+      return 'EV bb/100';
+    case 'ev_bb_per_case':
+      return 'EV/случ';
+    case 'count':
+      return 'cnt';
+    case 'raw_number':
+      return 'raw';
+    default:
+      return '%';
+  }
+}
+
+export const PopupEditor: React.FC<PopupEditorProps> = ({
+  mode,
+  popupId = null,
+  initialRaw = null,
+  initialTemplate = 'blocks',
+  catalog,
+  numericFields,
+  subject,
+  filter,
+  onOpenHand,
+  onNotify,
+  onCatalogChanged,
+  onSaved,
+  onClose,
+}) => {
+  const { tr } = useI18n();
+
+  const initialLayout = useMemo<RawPopupLayout>(() => {
+    if (initialRaw?.popup) {
+      const cloned = clonePopup(initialRaw.popup);
+      if (!cloned.pages || cloned.pages.length === 0) {
+        cloned.pages = [buildBlankPage(1, 'Вкладка 1', 8, 6)];
+      }
+      return cloned;
+    }
+    return buildTemplatePopup(initialTemplate);
+  }, [initialRaw, initialTemplate]);
+
+  const [savedPopupId, setSavedPopupId] = useState<number | null>(
+    mode === 'edit' ? (initialRaw?.popup_id ?? popupId ?? null) : null
+  );
+  const [templateKind, setTemplateKind] = useState<PopupTemplateKind>(initialTemplate);
+  const [history, setHistory] = useState<RawPopupLayout[]>(() => [initialLayout]);
+  const [historyIdx, setHistoryIdx] = useState(0);
+  const [baselineJson, setBaselineJson] = useState(() => JSON.stringify(initialLayout));
+
+  const draft = history[historyIdx] ?? initialLayout;
+  const isDirty = useMemo(() => JSON.stringify(draft) !== baselineJson, [draft, baselineJson]);
+  const hasEmbeddedH2nDefs = Boolean(initialRaw?.has_embedded_h2n_defs);
+
+  const [activePageIdx, setActivePageIdx] = useState(0);
+  const [activePanelIdx, setActivePanelIdx] = useState(0);
+  const [selAnchor, setSelAnchor] = useState<CellCoord>({ row: 0, col: 0 });
+  const [selFocus, setSelFocus] = useState<CellCoord>({ row: 0, col: 0 });
+  const [clipboardCell, setClipboardCell] = useState<RawPopupCell | null>(null);
+
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
+
+  // Stat pickers state
+  const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
+  const [statSearch, setStatSearch] = useState('');
+  const [popupStats, setPopupStats] = useState<PopupStatItemDto[]>([]);
+  const [loadingPopupStats, setLoadingPopupStats] = useState(false);
+
+  // Embedded StatBuilder Modal state
+  const [statModal, setStatModal] = useState<{
+    open: boolean;
+    editStatId: string | null;
+  }>({ open: false, editStatId: null });
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  // Re-initialize when opening a different popup
+  useEffect(() => {
+    setSavedPopupId(mode === 'edit' ? (initialRaw?.popup_id ?? popupId ?? null) : null);
+    setHistory([initialLayout]);
+    setHistoryIdx(0);
+    setBaselineJson(JSON.stringify(initialLayout));
+    setActivePageIdx(0);
+    const firstPanel = initialLayout.pages[0]?.panels?.[0]?.panel_idx ?? 0;
+    setActivePanelIdx(firstPanel);
+    setSelAnchor({ row: 0, col: 0 });
+    setSelFocus({ row: 0, col: 0 });
+    setConfirmDiscardOpen(false);
+    setErrorMsg(null);
+  }, [initialLayout, mode, popupId, initialRaw?.popup_id]);
+
+  const loadCustomStats = useCallback(async () => {
+    try {
+      const res = await api.listCustomStats();
+      setCustomStats(res.stats);
+    } catch {
+      // Non-fatal in editor; built-in catalog remains available
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadCustomStats();
+  }, [loadCustomStats]);
+
+  // Debounced lookup of native H2N3/popup stats when editing an existing popup
+  useEffect(() => {
+    if (!savedPopupId) {
+      setPopupStats([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      setLoadingPopupStats(true);
+      try {
+        const res = await api.listPopupStats(
+          savedPopupId,
+          { q: statSearch.trim() || undefined, limit: 35 },
+          ctrl.signal
+        );
+        setPopupStats(res.stats);
+      } catch {
+        // Abort/transient errors ignored
+      } finally {
+        setLoadingPopupStats(false);
+      }
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [savedPopupId, statSearch]);
+
+  const commitDraft = useCallback(
+    (updater: RawPopupLayout | ((prev: RawPopupLayout) => RawPopupLayout)) => {
+      setHistory((prevHist) => {
+        const cur = prevHist[historyIdx] ?? prevHist[prevHist.length - 1];
+        const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
+        const sliced = prevHist.slice(0, historyIdx + 1);
+        const appended = [...sliced, nextRaw];
+        const trimmed =
+          appended.length > MAX_UNDO_STEPS
+            ? appended.slice(appended.length - MAX_UNDO_STEPS)
+            : appended;
+        setHistoryIdx(trimmed.length - 1);
+        return trimmed;
+      });
+      setErrorMsg(null);
+    },
+    [historyIdx]
+  );
+
+  const canUndo = historyIdx > 0;
+  const canRedo = historyIdx < history.length - 1;
+
+  const handleUndo = useCallback(() => {
+    setHistoryIdx((idx) => Math.max(0, idx - 1));
+  }, []);
+
+  const handleRedo = useCallback(() => {
+    setHistoryIdx((idx) => Math.min(history.length - 1, idx + 1));
+  }, [history.length]);
+
+  const safePageIdx = Math.min(activePageIdx, Math.max(0, draft.pages.length - 1));
+  const activePage = draft.pages[safePageIdx] ?? draft.pages[0];
+
+  const effectivePanelIdx = useMemo(() => {
+    const pList = activePage?.panels ?? [];
+    if (pList.length === 0) return 0;
+    if (pList.some((p) => p.panel_idx === activePanelIdx)) return activePanelIdx;
+    return pList[0].panel_idx;
+  }, [activePage, activePanelIdx]);
+
+  const dims = useMemo(
+    () => (activePage ? getPanelDimensions(activePage, effectivePanelIdx) : { rows: 1, cols: 1 }),
+    [activePage, effectivePanelIdx]
+  );
+
+  const selRect = useMemo(() => {
+    const boundedAnchor = {
+      row: Math.min(selAnchor.row, Math.max(0, dims.rows - 1)),
+      col: Math.min(selAnchor.col, Math.max(0, dims.cols - 1)),
+    };
+    const boundedFocus = {
+      row: Math.min(selFocus.row, Math.max(0, dims.rows - 1)),
+      col: Math.min(selFocus.col, Math.max(0, dims.cols - 1)),
+    };
+    return normalizeRect(boundedAnchor, boundedFocus);
+  }, [selAnchor, selFocus, dims]);
+
+  const selectedCoord = useMemo<CellCoord>(
+    () => ({
+      row: Math.min(selAnchor.row, Math.max(0, dims.rows - 1)),
+      col: Math.min(selAnchor.col, Math.max(0, dims.cols - 1)),
+    }),
+    [selAnchor, dims]
+  );
+
+  const selectedHit = useMemo(
+    () =>
+      activePage
+        ? findCoveringCell(activePage, effectivePanelIdx, selectedCoord.row, selectedCoord.col)
+        : null,
+    [activePage, effectivePanelIdx, selectedCoord]
+  );
+
+  const selectedCell = selectedHit?.cell ?? null;
+  const activeCellRow = selectedCell ? selectedCell.row : selectedCoord.row;
+  const activeCellCol = selectedCell ? selectedCell.col : selectedCoord.col;
+
+  const canMerge = useMemo(
+    () => (activePage ? canMergeRect(activePage, effectivePanelIdx, selRect) : false),
+    [activePage, effectivePanelIdx, selRect]
+  );
+
+  const canSplit = Boolean(
+    selectedCell && ((selectedCell.row_span || 1) > 1 || (selectedCell.col_span || 1) > 1)
+  );
+
+  const updateActivePage = useCallback(
+    (fn: (page: RawPopupPage) => RawPopupPage) => {
+      commitDraft((prev) => {
+        const idx = Math.min(activePageIdx, Math.max(0, prev.pages.length - 1));
+        const nextPages = prev.pages.map((p, i) => (i === idx ? fn(p) : p));
+        return { ...prev, pages: nextPages };
+      });
+    },
+    [activePageIdx, commitDraft]
+  );
+
+  const updateSelectedCell = useCallback(
+    (fn: (existing: RawPopupCell | null) => RawPopupCell | null) => {
+      updateActivePage((page) =>
+        upsertCellAt(page, effectivePanelIdx, activeCellRow, activeCellCol, fn)
+      );
+    },
+    [updateActivePage, effectivePanelIdx, activeCellRow, activeCellCol]
+  );
+
+  const handleCellKindSwitch = (targetKind: 'empty' | 'text' | 'bound_stat') => {
+    if (targetKind === 'empty') {
+      updateSelectedCell(() => null);
+      return;
+    }
+    if (targetKind === 'text') {
+      updateSelectedCell((prev) => {
+        const prevText =
+          prev?.content.kind === 'text'
+            ? prev.content.text
+            : prev?.label?.trim() || tr('Текст', 'Label');
+        return {
+          panel_idx: effectivePanelIdx,
+          row: activeCellRow,
+          col: activeCellCol,
+          row_span: prev?.row_span ?? 1,
+          col_span: prev?.col_span ?? 1,
+          label: null,
+          content: { kind: 'text', text: prevText, text_kind: 'plain' },
+          style: prev?.style ?? EDITOR_STYLE_PRESETS.label(),
+        };
+      });
+      return;
+    }
+    updateSelectedCell((prev) => {
+      const existingKey =
+        prev?.content.kind === 'bound_stat' ? prev.content.stat_key : 'VPIP';
+      return {
+        panel_idx: effectivePanelIdx,
+        row: activeCellRow,
+        col: activeCellCol,
+        row_span: prev?.row_span ?? 1,
+        col_span: prev?.col_span ?? 1,
+        label: prev?.label?.trim() || existingKey,
+        content: {
+          kind: 'bound_stat',
+          stat_key: existingKey,
+          display: null,
+          display_metric: null,
+          ev_street: null,
+          omit_unit: true,
+        },
+        style: prev?.style ?? EDITOR_STYLE_PRESETS.stat(),
+      };
+    });
+  };
+
+  const bindStatToSelectedCell = useCallback(
+    (
+      statKey: string,
+      displayLabel?: string,
+      defaultMetric?: string | null,
+      autoLeftLabel = false
+    ) => {
+      const cleanLabel = (displayLabel || statKey).trim() || statKey;
+      updateActivePage((page) => {
+        let next = upsertCellAt(page, effectivePanelIdx, activeCellRow, activeCellCol, (prev) => ({
+          panel_idx: effectivePanelIdx,
+          row: activeCellRow,
+          col: activeCellCol,
+          row_span: prev?.row_span ?? 1,
+          col_span: prev?.col_span ?? 1,
+          label: cleanLabel,
+          content: {
+            kind: 'bound_stat',
+            stat_key: statKey,
+            display: null,
+            display_metric:
+              defaultMetric !== undefined
+                ? defaultMetric
+                : prev?.content.kind === 'bound_stat'
+                  ? prev.content.display_metric ?? null
+                  : null,
+            ev_street: null,
+            omit_unit: true,
+          },
+          style: prev?.style ?? EDITOR_STYLE_PRESETS.stat(),
+        }));
+        if (autoLeftLabel && activeCellCol > 0) {
+          const leftHit = findCoveringCell(next, effectivePanelIdx, activeCellRow, activeCellCol - 1);
+          if (!leftHit || leftHit.cell.content.kind === 'empty') {
+            next = upsertCellAt(next, effectivePanelIdx, activeCellRow, activeCellCol - 1, () =>
+              makeTextCell(activeCellRow, activeCellCol - 1, cleanLabel, {
+                panelIdx: effectivePanelIdx,
+                style: EDITOR_STYLE_PRESETS.label(),
+              })
+            );
+          }
+        }
+        return next;
+      });
+    },
+    [updateActivePage, effectivePanelIdx, activeCellRow, activeCellCol]
+  );
+
+  // Fill left cell automatically with text label
+  const handleAutoLabelLeft = () => {
+    if (activeCellCol <= 0) return;
+    const textVal =
+      (selectedCell?.label?.trim() ||
+        (selectedCell?.content.kind === 'bound_stat' ? selectedCell.content.stat_key : '')) ||
+      tr('Стат', 'Stat');
+    updateActivePage((page) =>
+      upsertCellAt(page, effectivePanelIdx, activeCellRow, activeCellCol - 1, (prev) => ({
+        panel_idx: effectivePanelIdx,
+        row: activeCellRow,
+        col: activeCellCol - 1,
+        row_span: prev?.row_span ?? 1,
+        col_span: prev?.col_span ?? 1,
+        label: null,
+        content: { kind: 'text', text: textVal, text_kind: 'plain' },
+        style: prev?.style ?? EDITOR_STYLE_PRESETS.label(),
+      }))
+    );
+  };
+
+  // Keyboard shortcuts (ignored while typing inside form fields or embedded StatBuilder)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (statModal.open) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? '';
+      const inInput =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.ctrlKey || e.metaKey) && !inInput) {
+        const k = e.key.toLowerCase();
+        if (k === 'z' && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+          return;
+        }
+        if (k === 'y' || (k === 'z' && e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
+          return;
+        }
+        if (k === 'c' && selectedCell) {
+          e.preventDefault();
+          setClipboardCell(JSON.parse(JSON.stringify(selectedCell)) as RawPopupCell);
+          onNotify('info', tr('Ячейка скопирована', 'Cell copied'));
+          return;
+        }
+        if (k === 'v' && clipboardCell) {
+          e.preventDefault();
+          updateSelectedCell((prev) => ({
+            ...JSON.parse(JSON.stringify(clipboardCell)),
+            panel_idx: effectivePanelIdx,
+            row: activeCellRow,
+            col: activeCellCol,
+            row_span: prev?.row_span ?? 1,
+            col_span: prev?.col_span ?? 1,
+          }));
+          return;
+        }
+      }
+
+      if (inInput) return;
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        updateSelectedCell(() => null);
+        return;
+      }
+
+      const delta: Record<string, [number, number]> = {
+        ArrowUp: [-1, 0],
+        ArrowDown: [1, 0],
+        ArrowLeft: [0, -1],
+        ArrowRight: [0, 1],
+      };
+      if (delta[e.key]) {
+        e.preventDefault();
+        const [dr, dc] = delta[e.key];
+        const nextRow = Math.max(0, Math.min(dims.rows - 1, selectedCoord.row + dr));
+        const nextCol = Math.max(0, Math.min(dims.cols - 1, selectedCoord.col + dc));
+        if (e.shiftKey) {
+          setSelFocus({ row: nextRow, col: nextCol });
+        } else {
+          setSelAnchor({ row: nextRow, col: nextCol });
+          setSelFocus({ row: nextRow, col: nextCol });
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    statModal.open,
+    handleUndo,
+    handleRedo,
+    selectedCell,
+    clipboardCell,
+    updateSelectedCell,
+    effectivePanelIdx,
+    activeCellRow,
+    activeCellCol,
+    dims,
+    selectedCoord,
+    onNotify,
+    tr,
+  ]);
+
+  // Tab CRUD
+  const handleAddPage = () => {
+    const n = draft.pages.length + 1;
+    const newPage = buildBlankPage(n, `${tr('Вкладка', 'Tab')} ${n}`, 8, 6);
+    commitDraft((prev) => ({
+      ...prev,
+      pages: [...prev.pages, newPage],
+    }));
+    setActivePageIdx(draft.pages.length);
+    setActivePanelIdx(0);
+    setSelAnchor({ row: 0, col: 0 });
+    setSelFocus({ row: 0, col: 0 });
+  };
+
+  const handleDuplicatePage = () => {
+    if (!activePage) return;
+    const copy = JSON.parse(JSON.stringify(activePage)) as RawPopupPage;
+    copy.id = `page_${Date.now().toString(36)}`;
+    copy.title = `${activePage.title} (${tr('копия', 'copy')})`;
+    copy.path = copy.title;
+    copy.tab_id = draft.pages.length + 1;
+    commitDraft((prev) => {
+      const nextPages = [...prev.pages];
+      nextPages.splice(safePageIdx + 1, 0, copy);
+      return { ...prev, pages: nextPages };
+    });
+    setActivePageIdx(safePageIdx + 1);
+  };
+
+  const handleMovePage = (dir: -1 | 1) => {
+    const target = safePageIdx + dir;
+    if (target < 0 || target >= draft.pages.length) return;
+    commitDraft((prev) => {
+      const nextPages = [...prev.pages];
+      const [moved] = nextPages.splice(safePageIdx, 1);
+      nextPages.splice(target, 0, moved);
+      return { ...prev, pages: nextPages };
+    });
+    setActivePageIdx(target);
+  };
+
+  const handleDeletePage = () => {
+    if (draft.pages.length <= 1) return;
+    commitDraft((prev) => ({
+      ...prev,
+      pages: prev.pages.filter((_, i) => i !== safePageIdx),
+    }));
+    setActivePageIdx((idx) => Math.max(0, Math.min(idx, draft.pages.length - 2)));
+  };
+
+  // Searchable grouped stat picker
+  const customStatIdSet = useMemo(
+    () => new Set(customStats.map((s) => s.stat_id.toUpperCase())),
+    [customStats]
+  );
+
+  const filteredStatGroups = useMemo(() => {
+    const q = statSearch.trim().toLowerCase();
+    const customMatches = customStats
+      .filter(
+        (s) =>
+          !q ||
+          s.stat_id.toLowerCase().includes(q) ||
+          s.name.toLowerCase().includes(q) ||
+          s.group.toLowerCase().includes(q)
+      )
+      .slice(0, 25);
+
+    const builtinMatches = catalog
+      .filter(
+        (s) =>
+          !customStatIdSet.has(s.id.toUpperCase()) &&
+          (!q ||
+            s.id.toLowerCase().includes(q) ||
+            s.group.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q))
+      )
+      .slice(0, 45);
+
+    const nativeMatches = popupStats.filter(
+      (s) => s.stat_id.toLowerCase().startsWith('h2n_')
+    );
+    return { customMatches, builtinMatches, nativeMatches };
+  }, [customStats, customStatIdSet, catalog, statSearch, popupStats]);
+
+  // Save handler
+  const handleSave = async (saveAndOpen: boolean) => {
+    const cleaned = sanitizePopupForSave(draft);
+    if (!cleaned.name) {
+      setErrorMsg(tr('Введите название попапа перед сохранением.', 'Enter a popup name before saving.'));
+      onNotify('bad', tr('Введите название попапа', 'Enter popup name'));
+      return;
+    }
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const payload = { popup: cleaned, name: cleaned.name };
+      const res =
+        savedPopupId != null
+          ? await api.updatePopup(savedPopupId, payload)
+          : await api.createPopup(payload);
+      setSavedPopupId(res.popup.popup_id);
+      const savedSnap = JSON.stringify(cleaned);
+      setBaselineJson(savedSnap);
+      if (res.warnings && res.warnings.length > 0) {
+        onNotify('info', `${tr('Сохранено с предупреждениями', 'Saved with warnings')}: ${res.warnings[0]}`);
+      } else {
+        onNotify(
+          'good',
+          saveAndOpen
+            ? tr(`Попап «${res.popup.name}» сохранён и открыт`, `Saved and opened "${res.popup.name}"`)
+            : tr(`Попап «${res.popup.name}» сохранён`, `Saved "${res.popup.name}"`)
+        );
+      }
+      onCatalogChanged?.();
+      onSaved(res.popup, saveAndOpen);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : tr('Ошибка сохранения попапа', 'Failed to save popup');
+      setErrorMsg(msg);
+      onNotify('bad', msg);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleCloseClick = () => {
+    if (isDirty && !confirmDiscardOpen) {
+      setConfirmDiscardOpen(true);
+      return;
+    }
+    onClose();
+  };
+
+  const applyCellStyle = (patch: Partial<PopupCellStyle>) => {
+    updateSelectedCell((prev) => {
+      const base: RawPopupCell = prev
+        ? { ...prev }
+        : makeTextCell(activeCellRow, activeCellCol, '', {
+            panelIdx: effectivePanelIdx,
+            style: EDITOR_STYLE_PRESETS.label(),
+          });
+      return {
+        ...base,
+        style: { ...(base.style ?? {}), ...patch },
+      };
+    });
+  };
+
+  // Color ranges helpers
+  const curColorRanges: PopupColorRange[] = selectedCell?.style?.color_ranges ?? [];
+  const updateColorRanges = (nextRanges: PopupColorRange[]) => {
+    applyCellStyle({ color_ranges: nextRanges });
+  };
+
+  // Precompute grid slots skipping spanned shadow coordinates
+  const gridSlots = useMemo(() => {
+    if (!activePage) return [];
+    const occupied = new Set<string>();
+    const items: Array<{
+      row: number;
+      col: number;
+      rowSpan: number;
+      colSpan: number;
+      cell: RawPopupCell | null;
+    }> = [];
+    for (let r = 0; r < dims.rows; r += 1) {
+      for (let c = 0; c < dims.cols; c += 1) {
+        const key = `${r}:${c}`;
+        if (occupied.has(key)) continue;
+        const hit = findCoveringCell(activePage, effectivePanelIdx, r, c);
+        if (hit && hit.cell.row === r && hit.cell.col === c) {
+          const rs = Math.max(1, hit.cell.row_span || 1);
+          const cs = Math.max(1, hit.cell.col_span || 1);
+          for (let rr = r; rr < r + rs; rr += 1) {
+            for (let cc = c; cc < c + cs; cc += 1) {
+              occupied.add(`${rr}:${cc}`);
+            }
+          }
+          items.push({ row: r, col: c, rowSpan: rs, colSpan: cs, cell: hit.cell });
+        } else {
+          items.push({ row: r, col: c, rowSpan: 1, colSpan: 1, cell: null });
+        }
+      }
+    }
+    return items;
+  }, [activePage, effectivePanelIdx, dims]);
+
+  const currentStatKey =
+    selectedCell?.content.kind === 'bound_stat' ? selectedCell.content.stat_key : '';
+  const selectedCustomStat = customStats.find(
+    (s) => s.stat_id.toUpperCase() === currentStatKey.toUpperCase()
+  );
+
+  return (
+    <div className="pop-editor-shell" ref={containerRef}>
+      {/* Top Header Bar */}
+      <div className="pop-editor-header">
+        <div className="pop-editor-header-left">
+          <span className="pop-editor-badge">
+            <LayoutGrid size={13} />
+            {mode === 'create' ? tr('Новый попап', 'New Popup') : tr('Редактор попапа', 'Popup Editor')}
+          </span>
+          <input
+            type="text"
+            className="pd-input pop-editor-name-input"
+            value={draft.name}
+            onChange={(e) => commitDraft((prev) => ({ ...prev, name: e.target.value }))}
+            placeholder={tr('Название попапа...', 'Popup name...')}
+            aria-label={tr('Название попапа', 'Popup name')}
+          />
+          <PdSelect
+            size="sm"
+            value={(draft.tabs_placement ?? 'top_left') as PopupTabsPlacement}
+            onChange={(val) => commitDraft((prev) => ({ ...prev, tabs_placement: val }))}
+            options={TABS_PLACEMENT_OPTIONS}
+            ariaLabel={tr('Расположение вкладок', 'Tabs placement')}
+          />
+          {hasEmbeddedH2nDefs && (
+            <span
+              className="pop-editor-h2n-badge"
+              title={tr(
+                'Встроенные фильтры и выражения H2N3 бережно сохраняются при записи на диск',
+                'Embedded H2N3 filters and expressions are preserved on save'
+              )}
+            >
+              <ShieldCheck size={13} />
+              <span>{tr('Встроенные H2N3-фильтры и формулы сохраняются', 'H2N3 filters & formulas preserved')}</span>
+            </span>
+          )}
+        </div>
+
+        <div className="pop-editor-header-right">
+          <button
+            type="button"
+            className="pd-btn sm ghost"
+            onClick={handleUndo}
+            disabled={!canUndo}
+            title={tr('Отменить (Ctrl+Z)', 'Undo (Ctrl+Z)')}
+          >
+            <Undo2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="pd-btn sm ghost"
+            onClick={handleRedo}
+            disabled={!canRedo}
+            title={tr('Повторить (Ctrl+Y)', 'Redo (Ctrl+Y)')}
+          >
+            <Redo2 size={14} />
+          </button>
+          <button
+            type="button"
+            className="pd-btn sm"
+            onClick={() => void handleSave(false)}
+            disabled={saving}
+          >
+            <Save size={14} />
+            <span>{tr('Сохранить', 'Save')}</span>
+          </button>
+          <button
+            type="button"
+            className="pd-btn sm gold"
+            onClick={() => void handleSave(true)}
+            disabled={saving}
+          >
+            <Check size={14} />
+            <span>{tr('Сохранить и открыть', 'Save & Open')}</span>
+          </button>
+          {confirmDiscardOpen ? (
+            <div className="pop-editor-discard-inline">
+              <span>{tr('Не сохранено:', 'Unsaved:')}</span>
+              <button type="button" className="pd-btn xs danger" onClick={onClose}>
+                {tr('Выйти', 'Discard')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                onClick={() => setConfirmDiscardOpen(false)}
+              >
+                {tr('Остаться', 'Stay')}
+              </button>
+            </div>
+          ) : (
+            <button type="button" className="pd-btn sm ghost" onClick={handleCloseClick}>
+              <X size={14} />
+              <span>{tr('Закрыть', 'Close')}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Quick Starter Template Switcher in Create Mode */}
+      {mode === 'create' && savedPopupId == null && (
+        <div className="pop-editor-templates">
+          <span className="pop-editor-templates-label">{tr('Шаблон старта:', 'Template:')}</span>
+          {(
+            [
+              ['blocks', tr('Блоки (Обзор)', 'Starter Blocks')],
+              ['table', tr('Таблица по улицам', 'Street Table')],
+              ['matrix', tr('Позиционная матрица', 'Position Matrix')],
+              ['blank', tr('Пустой макет 8×6', 'Blank 8×6')],
+            ] as Array<[PopupTemplateKind, string]>
+          ).map(([kind, label]) => (
+            <button
+              key={kind}
+              type="button"
+              className={`pd-chip ${templateKind === kind ? 'active' : ''}`}
+              aria-pressed={templateKind === kind}
+              onClick={() => {
+                setTemplateKind(kind);
+                commitDraft((prev) => buildTemplatePopup(kind, prev.name));
+                setActivePageIdx(0);
+                setActivePanelIdx(0);
+                setSelAnchor({ row: 0, col: 0 });
+                setSelFocus({ row: 0, col: 0 });
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      )}
+
+      {errorMsg && <div className="pop-editor-error">{errorMsg}</div>}
+
+      {/* Tabs / Pages Manager Bar */}
+      <div className="pop-editor-tabs-bar">
+        <div className="pop-editor-tabs-list">
+          {draft.pages.map((p, idx) => (
+            <button
+              key={`${p.id}_${idx}`}
+              type="button"
+              className={`pop-editor-tab-pill ${idx === safePageIdx ? 'is-active' : ''}`}
+              onClick={() => {
+                setActivePageIdx(idx);
+                setActivePanelIdx(p.panels?.[0]?.panel_idx ?? 0);
+                setSelAnchor({ row: 0, col: 0 });
+                setSelFocus({ row: 0, col: 0 });
+              }}
+            >
+              {p.title || `${tr('Вкладка', 'Tab')} ${idx + 1}`}
+            </button>
+          ))}
+          <button
+            type="button"
+            className="pd-btn xs gold"
+            onClick={handleAddPage}
+            title={tr('Добавить вкладку', 'Add tab')}
+          >
+            <Plus size={12} />
+            <span>{tr('Вкладка', 'Tab')}</span>
+          </button>
+          <button
+            type="button"
+            className="pd-btn xs ghost"
+            onClick={handleDuplicatePage}
+            title={tr('Дублировать текущую вкладку', 'Duplicate current tab')}
+          >
+            <Copy size={12} />
+          </button>
+          <button
+            type="button"
+            className="pd-btn xs ghost"
+            onClick={() => handleMovePage(-1)}
+            disabled={safePageIdx === 0}
+            title={tr('Сдвинуть вкладку влево', 'Move tab left')}
+          >
+            <ArrowLeft size={12} />
+          </button>
+          <button
+            type="button"
+            className="pd-btn xs ghost"
+            onClick={() => handleMovePage(1)}
+            disabled={safePageIdx >= draft.pages.length - 1}
+            title={tr('Сдвинуть вкладку вправо', 'Move tab right')}
+          >
+            <ArrowRight size={12} />
+          </button>
+          <button
+            type="button"
+            className="pd-btn xs ghost-danger"
+            onClick={handleDeletePage}
+            disabled={draft.pages.length <= 1}
+            title={tr('Удалить текущую вкладку', 'Delete current tab')}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+
+        {activePage && (
+          <div className="pop-editor-page-fields">
+            <label className="pop-editor-inline-field">
+              <span>{tr('Заголовок:', 'Title:')}</span>
+              <input
+                type="text"
+                className="pd-input xs"
+                value={activePage.title}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  updateActivePage((p) => ({
+                    ...p,
+                    title: val,
+                    path: p.path === p.title || !p.path.trim() ? val : p.path,
+                  }));
+                }}
+              />
+            </label>
+            <label className="pop-editor-inline-field">
+              <span>{tr('Путь:', 'Path:')}</span>
+              <input
+                type="text"
+                className="pd-input xs"
+                value={activePage.path}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  updateActivePage((p) => ({ ...p, path: val }));
+                }}
+              />
+            </label>
+            {activePage.panels && activePage.panels.length > 1 && (
+              <div className="pop-editor-inline-field">
+                <span>{tr('Панель:', 'Panel:')}</span>
+                <PdSelect
+                  size="xs"
+                  value={String(effectivePanelIdx)}
+                  onChange={(v) => {
+                    setActivePanelIdx(Number(v));
+                    setSelAnchor({ row: 0, col: 0 });
+                    setSelFocus({ row: 0, col: 0 });
+                  }}
+                  options={activePage.panels.map((pm) => ({
+                    value: String(pm.panel_idx),
+                    label: `#${pm.panel_idx + 1} (${pm.rows}×${pm.cols})`,
+                  }))}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Main 2-column Workspace */}
+      <div className="pop-editor-body">
+        {/* Left: Grid Tools + Interactive WYSIWYG Canvas */}
+        <div className="pop-editor-canvas-col">
+          <div className="pop-editor-grid-tools">
+            <button
+              type="button"
+              className="pd-btn xs"
+              onClick={() =>
+                updateActivePage((p) => insertGridRow(p, effectivePanelIdx, activeCellRow + 1))
+              }
+              title={tr('Вставить строку ниже', 'Insert row below')}
+            >
+              <Rows2 size={12} />
+              <span>+ {tr('Строка', 'Row')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              disabled={dims.rows <= 1}
+              onClick={() =>
+                updateActivePage((p) => deleteGridRow(p, effectivePanelIdx, activeCellRow))
+              }
+              title={tr('Удалить текущую строку', 'Delete current row')}
+            >
+              <Minus size={12} />
+              <span>{tr('Строка', 'Row')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              onClick={() =>
+                updateActivePage((p) => insertGridCol(p, effectivePanelIdx, activeCellCol + 1))
+              }
+              title={tr('Вставить столбец справа', 'Insert column right')}
+            >
+              <Columns2 size={12} />
+              <span>+ {tr('Столбец', 'Col')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              disabled={dims.cols <= 1}
+              onClick={() =>
+                updateActivePage((p) => deleteGridCol(p, effectivePanelIdx, activeCellCol))
+              }
+              title={tr('Удалить текущий столбец', 'Delete current column')}
+            >
+              <Minus size={12} />
+              <span>{tr('Столбец', 'Col')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              onClick={() => {
+                const targetRow = activeCellRow + 1;
+                updateActivePage((p) =>
+                  insertSectionHeaderRow(p, effectivePanelIdx, targetRow, tr('Новый блок', 'Section'))
+                );
+                setSelAnchor({ row: targetRow, col: 0 });
+                setSelFocus({ row: targetRow, col: 0 });
+              }}
+              title={tr('Вставить объединённый заголовок секции во всю ширину', 'Insert merged section header row')}
+            >
+              <Layers size={12} />
+              <span>+ {tr('Секция', 'Section')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              onClick={() => {
+                updateActivePage((p) =>
+                  insertStatPairAt(p, effectivePanelIdx, activeCellRow, activeCellCol, 'VPIP', 'VPIP')
+                );
+                setSelAnchor({ row: activeCellRow, col: activeCellCol + 1 });
+                setSelFocus({ row: activeCellRow, col: activeCellCol + 1 });
+              }}
+              title={tr('Вставить пару: слева подпись, справа ячейка стата', 'Insert Label + Stat pair')}
+            >
+              <Plus size={12} />
+              <span>{tr('Пара (Текст+Стат)', 'Pair')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              disabled={!canMerge}
+              onClick={() =>
+                updateActivePage((p) => mergeRectCells(p, effectivePanelIdx, selRect))
+              }
+              title={tr('Объединить выделенный диапазон (Shift+клик)', 'Merge selected cells (Shift+click)')}
+            >
+              <Merge size={12} />
+              <span>{tr('Объединить', 'Merge')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs"
+              disabled={!canSplit}
+              onClick={() =>
+                updateActivePage((p) =>
+                  splitCellAt(p, effectivePanelIdx, activeCellRow, activeCellCol)
+                )
+              }
+              title={tr('Разъединить ячейку', 'Split merged cell')}
+            >
+              <Split size={12} />
+              <span>{tr('Разъединить', 'Split')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost-danger"
+              onClick={() => updateSelectedCell(() => null)}
+              title={tr('Очистить ячейку (Delete)', 'Clear cell (Delete)')}
+            >
+              <Eraser size={12} />
+              <span>{tr('Очистить', 'Clear')}</span>
+            </button>
+          </div>
+
+          <div className="pop-editor-canvas-hint">
+            <span>
+              {tr(
+                'Клик — выбрать ячейку · Shift+клик или Shift+стрелки — диапазон для объединения · Ctrl+C / Ctrl+V — копировать · Delete — очистить',
+                'Click cell · Shift+click or Shift+arrows for range · Ctrl+C/V copy/paste · Delete clears'
+              )}
+            </span>
+            <span className="pop-editor-dims-tag">
+              {dims.rows} × {dims.cols}
+            </span>
+          </div>
+
+          <div className="pop-editor-canvas-wrap">
+            <div
+              className="pop-editor-grid"
+              style={{
+                gridTemplateColumns: `repeat(${dims.cols}, minmax(82px, 1fr))`,
+                gridTemplateRows: `repeat(${dims.rows}, minmax(34px, auto))`,
+              }}
+            >
+              {gridSlots.map(({ row, col, rowSpan, colSpan, cell }) => {
+                const inRange =
+                  row <= selRect.r1 &&
+                  row + rowSpan - 1 >= selRect.r0 &&
+                  col <= selRect.c1 &&
+                  col + colSpan - 1 >= selRect.c0;
+                const isAnchor = row === activeCellRow && col === activeCellCol;
+                const st = cell?.style;
+                const kind = cell?.content.kind ?? 'empty';
+                const ranges = st?.color_ranges ?? [];
+
+                return (
+                  <button
+                    key={`${row}:${col}`}
+                    type="button"
+                    className={`pop-ed-cell kind-${kind} ${inRange ? 'is-in-range' : ''} ${isAnchor ? 'is-selected' : ''}`}
+                    style={{
+                      gridRow: `${row + 1} / span ${rowSpan}`,
+                      gridColumn: `${col + 1} / span ${colSpan}`,
+                      background: st?.bg ?? undefined,
+                      color: st?.fg ?? undefined,
+                      fontWeight: st?.bold ? 700 : undefined,
+                      textDecoration: st?.underline ? 'underline' : undefined,
+                      justifyContent:
+                        st?.align === 'left'
+                          ? 'flex-start'
+                          : st?.align === 'right'
+                            ? 'flex-end'
+                            : 'center',
+                      fontSize: st?.font_size ? `${st.font_size}px` : undefined,
+                    }}
+                    onClick={(e) => {
+                      if (e.shiftKey) {
+                        setSelFocus({ row: row + rowSpan - 1, col: col + colSpan - 1 });
+                      } else {
+                        setSelAnchor({ row, col });
+                        setSelFocus({ row, col });
+                      }
+                    }}
+                  >
+                    {kind === 'empty' ? (
+                      <span className="pop-ed-empty-dot">+</span>
+                    ) : kind === 'text' && cell?.content.kind === 'text' ? (
+                      <span className="pop-ed-text">{cell.content.text || tr('(текст)', '(text)')}</span>
+                    ) : kind === 'bound_stat' && cell?.content.kind === 'bound_stat' ? (
+                      <div className="pop-ed-stat">
+                        <span className="pop-ed-stat-title">
+                          {cell.label?.trim() || cell.content.stat_key}
+                        </span>
+                        <span className="pop-ed-stat-meta">
+                          <span>{cell.content.stat_key}</span>
+                          {cell.content.display_metric && (
+                            <span className="pop-ed-metric-tag">
+                              {defaultMetricLabel(cell.content.display_metric)}
+                            </span>
+                          )}
+                          {ranges.length > 0 && (
+                            <span className="pop-ed-range-dots">
+                              {ranges.slice(0, 4).map((rg, ri) => (
+                                <i key={ri} style={{ background: rg.fg ?? '#3ddc84' }} />
+                              ))}
+                            </span>
+                          )}
+                        </span>
+                      </div>
+                    ) : (
+                      <span className="pop-ed-native">
+                        {cell ? describeRawCellContent(cell.content) : 'H2N'}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        {/* Right: Selected Cell Properties Inspector */}
+        <aside className="pop-editor-props">
+          <div className="pop-editor-props-head">
+            <span>
+              {tr('Ячейка', 'Cell')} R{activeCellRow + 1}:C{activeCellCol + 1}
+              {canSplit && selectedCell ? ` (${selectedCell.row_span}×${selectedCell.col_span})` : ''}
+            </span>
+          </div>
+
+          {/* Kind Switch */}
+          <div className="pop-editor-kind-switch">
+            <button
+              type="button"
+              className={`pd-chip ${!selectedCell || selectedCell.content.kind === 'empty' ? 'active' : ''}`}
+              onClick={() => handleCellKindSwitch('empty')}
+            >
+              {tr('Пусто', 'Empty')}
+            </button>
+            <button
+              type="button"
+              className={`pd-chip ${selectedCell?.content.kind === 'text' ? 'active' : ''}`}
+              onClick={() => handleCellKindSwitch('text')}
+            >
+              <Type size={12} />
+              <span>{tr('Текст', 'Text')}</span>
+            </button>
+            <button
+              type="button"
+              className={`pd-chip ${selectedCell?.content.kind === 'bound_stat' ? 'active' : ''}`}
+              onClick={() => handleCellKindSwitch('bound_stat')}
+            >
+              <Sparkles size={12} />
+              <span>{tr('Стат', 'Stat')}</span>
+            </button>
+          </div>
+
+          {/* Native H2N3 cell preservation notice */}
+          {selectedCell &&
+            selectedCell.content.kind !== 'empty' &&
+            selectedCell.content.kind !== 'text' &&
+            selectedCell.content.kind !== 'bound_stat' && (
+              <div className="pop-editor-prop-section pop-editor-native-card">
+                <div className="pop-editor-native-title">
+                  {tr('Встроенная ячейка H2N3:', 'Preserved H2N3 cell:')}
+                </div>
+                <div className="pop-editor-native-desc">
+                  {describeRawCellContent(selectedCell.content)}
+                </div>
+                <p className="pop-editor-native-note">
+                  {tr(
+                    'Фильтры и формулы этой ячейки сохраняются. При желании замените её на Текст или Стат кнопками выше.',
+                    'Native filters and formulas remain intact unless replaced with Text or Stat above.'
+                  )}
+                </p>
+              </div>
+            )}
+
+          {/* TEXT properties */}
+          {selectedCell?.content.kind === 'text' && (
+            <div className="pop-editor-prop-section">
+              <label className="pop-editor-field">
+                <span>{tr('Текст ячейки', 'Cell text')}</span>
+                <input
+                  type="text"
+                  className="pd-input sm"
+                  value={selectedCell.content.text}
+                  onChange={(e) => {
+                    const text = e.target.value;
+                    updateSelectedCell((prev) =>
+                      prev && prev.content.kind === 'text'
+                        ? { ...prev, content: { ...prev.content, text } }
+                        : prev
+                    );
+                  }}
+                />
+              </label>
+              <label className="pop-editor-field">
+                <span>{tr('Тип текста', 'Text kind')}</span>
+                <PdSelect
+                  size="sm"
+                  fullWidth
+                  value={selectedCell.content.text_kind ?? 'plain'}
+                  onChange={(tk) =>
+                    updateSelectedCell((prev) =>
+                      prev && prev.content.kind === 'text'
+                        ? { ...prev, content: { ...prev.content, text_kind: tk } }
+                        : prev
+                    )
+                  }
+                  options={TEXT_KIND_OPTIONS}
+                />
+              </label>
+            </div>
+          )}
+
+          {/* BOUND STAT properties */}
+          {selectedCell?.content.kind === 'bound_stat' && (
+            <div className="pop-editor-prop-section">
+              <div className="pop-editor-bound-summary">
+                <div>
+                  <small>{tr('Привязан стат:', 'Bound stat:')}</small>
+                  <b>{selectedCell.content.stat_key}</b>
+                </div>
+                <div className="pop-editor-bound-actions">
+                  <button
+                    type="button"
+                    className="pd-btn xs gold"
+                    onClick={() => setStatModal({ open: true, editStatId: null })}
+                  >
+                    <Plus size={12} />
+                    <span>{tr('Новый стат в ячейку', 'New Stat')}</span>
+                  </button>
+                  {selectedCustomStat && (
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      onClick={() =>
+                        setStatModal({ open: true, editStatId: selectedCustomStat.stat_id })
+                      }
+                    >
+                      <Pencil size={12} />
+                      <span>{tr('Изменить стат', 'Edit Stat')}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {activeCellCol > 0 && (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost"
+                  onClick={handleAutoLabelLeft}
+                >
+                  <ArrowLeft size={12} />
+                  <span>{tr('Автоподпись слева', 'Auto-label Left')}</span>
+                </button>
+              )}
+
+              {/* Grouped Stat Picker */}
+              <div className="pop-editor-stat-picker">
+                <div className="pop-editor-search-wrap">
+                  <Search size={13} />
+                  <input
+                    type="text"
+                    className="pd-input xs"
+                    value={statSearch}
+                    onChange={(e) => setStatSearch(e.target.value)}
+                    placeholder={tr('Найти стат (VPIP, CBET, свой...)', 'Find stat (VPIP, CBET, custom...)')}
+                  />
+                </div>
+                <div className="pop-editor-stat-results">
+                  {filteredStatGroups.customMatches.length > 0 && (
+                    <>
+                      <div className="pop-editor-group-lbl">{tr('Мои статы', 'Custom Stats')}</div>
+                      {filteredStatGroups.customMatches.map((cs) => (
+                        <button
+                          key={`cs_${cs.stat_id}`}
+                          type="button"
+                          className={`pop-editor-stat-opt ${currentStatKey.toUpperCase() === cs.stat_id.toUpperCase() ? 'is-cur' : ''}`}
+                          onClick={() =>
+                            bindStatToSelectedCell(
+                              cs.stat_id,
+                              cs.name,
+                              cs.kind === 'expression' ? 'raw_number' : null,
+                              false
+                            )
+                          }
+                        >
+                          <b>{cs.name}</b>
+                          <small>{cs.stat_id}</small>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  {savedPopupId != null && filteredStatGroups.nativeMatches.length > 0 && (
+                    <>
+                      <div className="pop-editor-group-lbl">
+                        {tr('Статы этого попапа', 'This Popup (H2N3)')}
+                        {loadingPopupStats ? '…' : ''}
+                      </div>
+                      {filteredStatGroups.nativeMatches.map((ps) => (
+                        <button
+                          key={`ps_${ps.stat_id}`}
+                          type="button"
+                          className={`pop-editor-stat-opt ${currentStatKey.toUpperCase() === ps.stat_id.toUpperCase() ? 'is-cur' : ''}`}
+                          onClick={() => bindStatToSelectedCell(ps.stat_id, ps.label, null, false)}
+                        >
+                          <b>{ps.label}</b>
+                          <small>{ps.stat_id}</small>
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  <div className="pop-editor-group-lbl">{tr('Встроенные статы', 'Built-in Stats')}</div>
+                  {filteredStatGroups.builtinMatches.map((st) => (
+                    <button
+                      key={`bi_${st.id}`}
+                      type="button"
+                      className={`pop-editor-stat-opt ${currentStatKey.toUpperCase() === st.id.toUpperCase() ? 'is-cur' : ''}`}
+                      onClick={() =>
+                        bindStatToSelectedCell(
+                          st.id,
+                          st.id,
+                          st.value_mode === 'Mean' ? 'raw_number' : st.value_mode === 'Count' ? 'count' : null,
+                          false
+                        )
+                      }
+                    >
+                      <b>{st.id}</b>
+                      <small>{st.group}</small>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <label className="pop-editor-field">
+                <span>{tr('Подпись ячейки (label)', 'Display label')}</span>
+                <input
+                  type="text"
+                  className="pd-input xs"
+                  value={selectedCell.label ?? ''}
+                  onChange={(e) => {
+                    const lbl = e.target.value;
+                    updateSelectedCell((prev) => (prev ? { ...prev, label: lbl } : prev));
+                  }}
+                />
+              </label>
+
+              <div className="pop-editor-two-cols">
+                <label className="pop-editor-field">
+                  <span>{tr('Метрика', 'Metric')}</span>
+                  <PdSelect
+                    size="xs"
+                    fullWidth
+                    value={selectedCell.content.display_metric ?? ''}
+                    onChange={(m) =>
+                      updateSelectedCell((prev) =>
+                        prev && prev.content.kind === 'bound_stat'
+                          ? {
+                              ...prev,
+                              content: { ...prev.content, display_metric: m || null },
+                            }
+                          : prev
+                      )
+                    }
+                    options={METRIC_OPTIONS}
+                  />
+                </label>
+                <label className="pop-editor-field">
+                  <span>{tr('Знаков', 'Decimals')}</span>
+                  <PdSelect
+                    size="xs"
+                    fullWidth
+                    value={
+                      selectedCell.style?.decimals == null ? '' : String(selectedCell.style.decimals)
+                    }
+                    onChange={(d) =>
+                      applyCellStyle({ decimals: d === '' ? null : Number(d) })
+                    }
+                    options={DECIMALS_OPTIONS}
+                  />
+                </label>
+              </div>
+
+              <div className="pop-editor-two-cols">
+                <label className="pop-editor-field">
+                  <span>{tr('Мин. выборка (n)', 'Min sample')}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    className="pd-input xs"
+                    value={selectedCell.style?.min_sample ?? ''}
+                    placeholder="0"
+                    onChange={(e) => {
+                      const raw = e.target.value.trim();
+                      applyCellStyle({ min_sample: raw === '' ? null : Math.max(0, Number(raw) || 0) });
+                    }}
+                  />
+                </label>
+                <label className="pop-editor-check-field">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(selectedCell.content.omit_unit)}
+                    onChange={(e) => {
+                      const omit = e.target.checked;
+                      updateSelectedCell((prev) =>
+                        prev && prev.content.kind === 'bound_stat'
+                          ? { ...prev, content: { ...prev.content, omit_unit: omit } }
+                          : prev
+                      );
+                    }}
+                  />
+                  <span>{tr('Без символа %', 'Omit % unit')}</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {/* Quick Add Stat Button even when empty */}
+          {(!selectedCell || selectedCell.content.kind === 'empty') && (
+            <div className="pop-editor-prop-section">
+              <button
+                type="button"
+                className="pd-btn sm gold"
+                style={{ width: '100%' }}
+                onClick={() => setStatModal({ open: true, editStatId: null })}
+              >
+                <Plus size={14} />
+                <span>{tr('+ Новый стат в эту ячейку', '+ New Stat into Cell')}</span>
+              </button>
+            </div>
+          )}
+
+          {/* Style Controls (available when cell is not empty or already styled) */}
+          {selectedCell && (
+            <div className="pop-editor-prop-section">
+              <div className="pop-editor-sec-head">
+                <Palette size={13} />
+                <span>{tr('Оформление', 'Cell Style')}</span>
+              </div>
+              <div className="pop-editor-style-presets">
+                <button
+                  type="button"
+                  className="pd-chip"
+                  onClick={() => applyCellStyle(EDITOR_STYLE_PRESETS.header())}
+                >
+                  {tr('Заголовок', 'Header')}
+                </button>
+                <button
+                  type="button"
+                  className="pd-chip"
+                  onClick={() => applyCellStyle(EDITOR_STYLE_PRESETS.label())}
+                >
+                  {tr('Подпись', 'Label')}
+                </button>
+                <button
+                  type="button"
+                  className="pd-chip"
+                  onClick={() => applyCellStyle(EDITOR_STYLE_PRESETS.stat())}
+                >
+                  {tr('Значение', 'Value')}
+                </button>
+              </div>
+
+              <div className="pop-editor-format-bar">
+                <button
+                  type="button"
+                  className={`pd-btn xs ${selectedCell.style?.bold ? 'active' : 'ghost'}`}
+                  aria-pressed={Boolean(selectedCell.style?.bold)}
+                  onClick={() => applyCellStyle({ bold: !selectedCell.style?.bold })}
+                >
+                  <b>B</b>
+                </button>
+                <button
+                  type="button"
+                  className={`pd-btn xs ${selectedCell.style?.underline ? 'active' : 'ghost'}`}
+                  aria-pressed={Boolean(selectedCell.style?.underline)}
+                  onClick={() => applyCellStyle({ underline: !selectedCell.style?.underline })}
+                >
+                  <u>U</u>
+                </button>
+                {(['left', 'center', 'right'] as const).map((al) => (
+                  <button
+                    key={al}
+                    type="button"
+                    className={`pd-btn xs ${(selectedCell.style?.align ?? 'center') === al ? 'active' : 'ghost'}`}
+                    onClick={() => applyCellStyle({ align: al })}
+                  >
+                    {al === 'left' ? 'L' : al === 'center' ? 'C' : 'R'}
+                  </button>
+                ))}
+                <input
+                  type="number"
+                  min={9}
+                  max={22}
+                  className="pd-input xs pop-editor-fs-input"
+                  value={selectedCell.style?.font_size ?? ''}
+                  placeholder="px"
+                  title={tr('Размер шрифта', 'Font size')}
+                  onChange={(e) => {
+                    const v = e.target.value.trim();
+                    applyCellStyle({
+                      font_size: v === '' ? null : Math.max(9, Math.min(22, Number(v) || 12)),
+                    });
+                  }}
+                />
+              </div>
+
+              {/* Bg & Fg Swatches */}
+              <div className="pop-editor-swatches-row">
+                <span>{tr('Фон:', 'Bg:')}</span>
+                <div className="pop-editor-swatches">
+                  {EDITOR_COLOR_SWATCHES_BG.map((hex) => (
+                    <button
+                      key={`bg_${hex}`}
+                      type="button"
+                      className={`pop-ed-swatch ${selectedCell.style?.bg === hex ? 'is-active' : ''}`}
+                      style={{ background: hex }}
+                      onClick={() => applyCellStyle({ bg: hex })}
+                      aria-label={`Bg ${hex}`}
+                    />
+                  ))}
+                  <input
+                    type="color"
+                    className="pop-ed-color-input"
+                    value={selectedCell.style?.bg ?? '#1d2126'}
+                    onChange={(e) => applyCellStyle({ bg: e.target.value })}
+                  />
+                </div>
+              </div>
+              <div className="pop-editor-swatches-row">
+                <span>{tr('Текст:', 'Text:')}</span>
+                <div className="pop-editor-swatches">
+                  {EDITOR_COLOR_SWATCHES_FG.map((hex) => (
+                    <button
+                      key={`fg_${hex}`}
+                      type="button"
+                      className={`pop-ed-swatch ${selectedCell.style?.fg === hex ? 'is-active' : ''}`}
+                      style={{ background: hex }}
+                      onClick={() => applyCellStyle({ fg: hex })}
+                      aria-label={`Text ${hex}`}
+                    />
+                  ))}
+                  <input
+                    type="color"
+                    className="pop-ed-color-input"
+                    value={selectedCell.style?.fg ?? '#efebe4'}
+                    onChange={(e) => applyCellStyle({ fg: e.target.value })}
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Color Ranges Editor */}
+          {selectedCell?.content.kind === 'bound_stat' && (
+            <div className="pop-editor-prop-section">
+              <div className="pop-editor-sec-head">
+                <span>{tr('Цветовые пороги значения', 'Color Ranges')}</span>
+              </div>
+              <div className="pop-editor-style-presets">
+                <button
+                  type="button"
+                  className="pd-chip"
+                  onClick={() => updateColorRanges(presetTrafficColorRanges())}
+                >
+                  {tr('Пороги %', '% Tiers')}
+                </button>
+                <button
+                  type="button"
+                  className="pd-chip"
+                  onClick={() => updateColorRanges(presetWinrateColorRanges())}
+                >
+                  {tr('+/− от 0', '+/− at 0')}
+                </button>
+                {curColorRanges.length > 0 && (
+                  <button
+                    type="button"
+                    className="pd-chip"
+                    onClick={() => updateColorRanges([])}
+                  >
+                    {tr('Очистить', 'Clear')}
+                  </button>
+                )}
+              </div>
+
+              <div className="pop-editor-ranges-list">
+                {curColorRanges.map((rg, ri) => (
+                  <div key={ri} className="pop-editor-range-row">
+                    <input
+                      type="number"
+                      step="any"
+                      className="pd-input xs"
+                      placeholder="−∞"
+                      value={rg.from ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const next = curColorRanges.map((item, j) =>
+                          j === ri ? { ...item, from: raw === '' ? null : Number(raw) } : item
+                        );
+                        updateColorRanges(next);
+                      }}
+                    />
+                    <span className="pop-editor-range-sep">..</span>
+                    <input
+                      type="number"
+                      step="any"
+                      className="pd-input xs"
+                      placeholder="+∞"
+                      value={rg.to ?? ''}
+                      onChange={(e) => {
+                        const raw = e.target.value.trim();
+                        const next = curColorRanges.map((item, j) =>
+                          j === ri ? { ...item, to: raw === '' ? null : Number(raw) } : item
+                        );
+                        updateColorRanges(next);
+                      }}
+                    />
+                    <input
+                      type="color"
+                      className="pop-ed-color-input"
+                      value={rg.fg || '#3ddc84'}
+                      onChange={(e) => {
+                        const next = curColorRanges.map((item, j) =>
+                          j === ri ? { ...item, fg: e.target.value } : item
+                        );
+                        updateColorRanges(next);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost-danger"
+                      onClick={() =>
+                        updateColorRanges(curColorRanges.filter((_, j) => j !== ri))
+                      }
+                      aria-label={tr('Удалить диапазон', 'Delete range')}
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  onClick={() =>
+                    updateColorRanges([...curColorRanges, { from: 0, to: 100, fg: '#3ddc84' }])
+                  }
+                >
+                  <Plus size={12} />
+                  <span>{tr('Добавить диапазон', 'Add Range')}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* Embedded Stat Builder Modal */}
+      <Modal
+        open={statModal.open}
+        onClose={() => setStatModal({ open: false, editStatId: null })}
+        title={
+          statModal.editStatId
+            ? tr(`Редактирование стата: ${statModal.editStatId}`, `Edit Stat: ${statModal.editStatId}`)
+            : tr('Создать стат и вставить в ячейку', 'Create Stat & Insert into Cell')
+        }
+        size="xl"
+        noBodyPadding
+      >
+        <div className="pop-editor-statbuilder-wrap">
+          <StatBuilderView
+            subject={subject}
+            filter={filter}
+            catalog={catalog}
+            numericFields={numericFields}
+            activePopupId={savedPopupId}
+            initialEditStatId={statModal.editStatId}
+            onPickSavedStat={(saved) => {
+              void loadCustomStats();
+              onCatalogChanged?.();
+              bindStatToSelectedCell(
+                saved.stat_id,
+                saved.name,
+                saved.kind === 'expression' ? 'raw_number' : null,
+                true
+              );
+              setStatModal({ open: false, editStatId: null });
+            }}
+            onStatSaved={() => {
+              void loadCustomStats();
+            }}
+            onCatalogChanged={onCatalogChanged}
+            onOpenHand={onOpenHand}
+            onNotify={onNotify}
+          />
+        </div>
+      </Modal>
+    </div>
+  );
+};

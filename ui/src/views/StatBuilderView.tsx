@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookmarkPlus, ChevronDown, ExternalLink, Play, Plus, Save, Trash2 } from 'lucide-react';
+import { BookmarkPlus, ChevronDown, Copy, ExternalLink, Play, Plus, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AddStatToPopupResponse,
@@ -8,6 +8,7 @@ import type {
   HandPreviewItemDto,
   PlainStatPreviewSpec,
   PopupDetailDto,
+  PopupStatItemDto,
   PopupSummaryDto,
   SizingBasis,
   StatCatalogItem,
@@ -34,6 +35,7 @@ interface StatBuilderViewProps {
   popups?: PopupSummaryDto[];
   activePopupId?: number | null;
   activePopup?: PopupDetailDto | null;
+  initialEditStatId?: string | null;
   onOpenHand: (
     handUid: number,
     handList: number[],
@@ -44,7 +46,167 @@ interface StatBuilderViewProps {
   onCatalogChanged?: () => void;
   onStatSaved?: () => void;
   onStatAddedToPopup?: (popupId: number, pageId: string) => void;
+  onPickSavedStat?: (stat: CustomStatDto) => void;
 }
+
+const ADD_POPUP_METRIC_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: '', label: 'Авто (% / по стату)' },
+  { value: 'bb_per_100', label: 'bb/100' },
+  { value: 'ev_bb_per_100', label: 'EV bb/100' },
+  { value: 'ev_bb_per_case', label: 'EV bb / случай' },
+  { value: 'count', label: 'Количество (Count)' },
+  { value: 'raw_number', label: 'Число (Raw)' },
+];
+
+interface QuickStatPreset {
+  id: string;
+  labelRu: string;
+  labelEn: string;
+  nameRu: string;
+  nameEn: string;
+  mode: 'plain' | 'expression';
+  scope?: PlainStatPreviewSpec['scope'];
+  positions?: string[];
+  openerPositions?: string[];
+  potTypes?: string[];
+  ipMode?: 'any' | 'ip' | 'oop';
+  isPfa?: 'any' | 'yes' | 'no';
+  lineAnchor?: PlainStatPreviewSpec['line_anchor'];
+  crossStreet?: boolean;
+  steps?: VisualLineStep[];
+  actionKinds?: string[];
+  exprFormula?: string;
+}
+
+const QUICK_STAT_PRESETS: QuickStatPreset[] = [
+  {
+    id: 'rfi_btn',
+    labelRu: 'RFI BTN',
+    labelEn: 'BTN Raise Pre',
+    nameRu: 'Оупен-рейз BTN (тест)',
+    nameEn: 'BTN Open Raise (custom)',
+    mode: 'plain',
+    scope: 'Preflop',
+    positions: ['BTN'],
+    potTypes: [],
+    isPfa: 'any',
+    lineAnchor: 'Suffix',
+    steps: [],
+    actionKinds: ['raise'],
+  },
+  {
+    id: '3bet_co',
+    labelRu: '3-Bet vs CO',
+    labelEn: '3-Bet vs CO',
+    nameRu: '3-Бет против CO',
+    nameEn: '3-Bet vs CO',
+    mode: 'plain',
+    scope: 'Preflop',
+    positions: ['BTN', 'SB', 'BB'],
+    openerPositions: ['CO'],
+    potTypes: [],
+    isPfa: 'no',
+    lineAnchor: 'Suffix',
+    steps: [{ actor: 'O1', action: 'r', street: 'pre' }],
+    actionKinds: ['raise'],
+  },
+  {
+    id: 'cbet_flop_ip',
+    labelRu: 'CBet Flop IP',
+    labelEn: 'CBet Flop IP',
+    nameRu: 'Контбет флопа в позиции',
+    nameEn: 'Flop CBet IP',
+    mode: 'plain',
+    scope: 'Flop',
+    positions: [],
+    potTypes: ['Srp'],
+    ipMode: 'ip',
+    isPfa: 'yes',
+    lineAnchor: 'Suffix',
+    steps: [{ actor: 'O1', action: 'x', street: 'flop' }],
+    actionKinds: ['bet'],
+  },
+  {
+    id: 'fold_cbet_flop',
+    labelRu: 'Fold vs CBet F',
+    labelEn: 'Fold vs CBet Flop',
+    nameRu: 'Фолд на контбет флопа',
+    nameEn: 'Fold vs Flop CBet',
+    mode: 'plain',
+    scope: 'Flop',
+    positions: [],
+    potTypes: ['Srp'],
+    ipMode: 'any',
+    isPfa: 'no',
+    lineAnchor: 'Suffix',
+    steps: [{ actor: 'PFA', action: 'b', street: 'flop' }],
+    actionKinds: ['fold'],
+  },
+  {
+    id: 'xr_flop',
+    labelRu: 'Check-Raise F',
+    labelEn: 'Check-Raise Flop',
+    nameRu: 'Чек-рейз флопа',
+    nameEn: 'Flop Check-Raise',
+    mode: 'plain',
+    scope: 'Flop',
+    positions: [],
+    potTypes: ['Srp'],
+    ipMode: 'oop',
+    isPfa: 'no',
+    lineAnchor: 'Suffix',
+    steps: [
+      { actor: 'H', action: 'x', street: 'flop' },
+      { actor: 'O1', action: 'b', street: 'flop' },
+    ],
+    actionKinds: ['raise'],
+  },
+  {
+    id: 'probe_turn',
+    labelRu: 'Probe Turn',
+    labelEn: 'Probe Turn',
+    nameRu: 'Проб-бет тёрна',
+    nameEn: 'Turn Probe Bet',
+    mode: 'plain',
+    scope: 'Turn',
+    positions: [],
+    potTypes: ['Srp'],
+    ipMode: 'oop',
+    isPfa: 'no',
+    lineAnchor: 'Suffix',
+    crossStreet: true,
+    steps: [
+      { actor: 'H', action: 'x', street: 'flop' },
+      { actor: 'PFA', action: 'x', street: 'flop' },
+    ],
+    actionKinds: ['bet'],
+  },
+  {
+    id: 'donk_river',
+    labelRu: 'Donk River',
+    labelEn: 'Donk River',
+    nameRu: 'Донк ривера',
+    nameEn: 'River Donk Bet',
+    mode: 'plain',
+    scope: 'River',
+    positions: [],
+    potTypes: [],
+    ipMode: 'oop',
+    isPfa: 'no',
+    lineAnchor: 'Suffix',
+    steps: [],
+    actionKinds: ['bet'],
+  },
+  {
+    id: 'vpip_pfr_gap',
+    labelRu: 'VPIP − PFR (Формула)',
+    labelEn: 'VPIP − PFR (Formula)',
+    nameRu: 'Разрыв VPIP − PFR',
+    nameEn: 'VPIP − PFR Gap',
+    mode: 'expression',
+    exprFormula: 'Value(VPIP) - Value(PFR)',
+  },
+];
 
 type LineStreet = 'pre' | 'flop' | 'turn' | 'river';
 type LineActor = 'H' | 'O1' | 'O2' | 'O' | '*' | 'PFA';
@@ -288,11 +450,13 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   popups = [],
   activePopupId = null,
   activePopup = null,
+  initialEditStatId = null,
   onOpenHand,
   onNotify,
   onCatalogChanged,
   onStatSaved,
   onStatAddedToPopup,
+  onPickSavedStat,
 }) => {
   const { lang, tr } = useI18n();
   const fieldLabels = lang === 'en' ? FIELD_LABELS_EN : FIELD_LABELS_RU;
@@ -382,9 +546,11 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
 
   // Saved custom stats state
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
+  const [savedSearch, setSavedSearch] = useState('');
   const [editingStatId, setEditingStatId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const initEditAppliedRef = useRef<string | null>(null);
 
   // Builder identity
   const [mode, setMode] = useState<'plain' | 'expression'>('plain');
@@ -431,6 +597,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   // Expression mode
   const [exprFormula, setExprFormula] = useState('Value(VPIP) - Value(PFR)');
   const [exprSearch, setExprSearch] = useState('');
+  const [popupFormulaStats, setPopupFormulaStats] = useState<PopupStatItemDto[]>([]);
+  const formulaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Preview state
   const [preview, setPreview] = useState<StatsPreviewResponse | null>(null);
@@ -445,6 +613,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   const [targetPageChoice, setTargetPageChoice] = useState<string>('__new_page__');
   const [newPageTitle, setNewPageTitle] = useState(() => tr('Мои статы', 'My Stats'));
   const [popupCellLabel, setPopupCellLabel] = useState('');
+  const [popupCellMetric, setPopupCellMetric] = useState('');
   const [addingToPopup, setAddingToPopup] = useState(false);
   const [lastAddedTarget, setLastAddedTarget] = useState<AddStatToPopupResponse | null>(null);
 
@@ -566,6 +735,31 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   useEffect(() => {
     void refreshCustomStats();
   }, [refreshCustomStats]);
+
+  // Fetch active popup native H2N3 stats when building formulas
+  useEffect(() => {
+    if (mode !== 'expression' || activePopupId == null) {
+      setPopupFormulaStats([]);
+      return;
+    }
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await api.listPopupStats(
+          activePopupId,
+          { q: exprSearch.trim() || undefined, limit: 40 },
+          ctrl.signal
+        );
+        setPopupFormulaStats(res.stats);
+      } catch {
+        /* aborted or unavailable */
+      }
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
+  }, [activePopupId, exprSearch, mode]);
 
   // Default popup target prefers existing "Мои статы" / "My Stats" if user hasn't picked another target
   useEffect(() => {
@@ -813,6 +1007,115 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     });
   };
 
+  useEffect(() => {
+    initEditAppliedRef.current = null;
+  }, [initialEditStatId]);
+
+  useEffect(() => {
+    if (!initialEditStatId || initEditAppliedRef.current === initialEditStatId) return;
+    const found = customStats.find(
+      (s) => s.stat_id.toUpperCase() === initialEditStatId.toUpperCase()
+    );
+    if (found) {
+      initEditAppliedRef.current = initialEditStatId;
+      handleLoadCustomStat(found);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [customStats, initialEditStatId]);
+
+  const handleDuplicateCustomStat = (item: CustomStatDto) => {
+    handleLoadCustomStat(item);
+    setEditingStatId(null);
+    const copyName = `${item.name || item.stat_id} (${tr('копия', 'copy')})`;
+    setStatName(copyName);
+    setStatId(slugifyStatId(copyName));
+    setStatIdTouched(false);
+  };
+
+  const handleApplyPreset = (preset: QuickStatPreset) => {
+    handleResetDraft();
+    const localizedName = tr(preset.nameRu, preset.nameEn);
+    setStatName(localizedName);
+    setStatId(slugifyStatId(localizedName));
+    setStatIdTouched(false);
+    if (preset.mode === 'expression') {
+      const f = preset.exprFormula ?? 'Value(VPIP) - Value(PFR)';
+      setMode('expression');
+      setExprFormula(f);
+      if (subject.kind !== 'all') {
+        void runPreviewWithSpec('expression', undefined, f);
+      }
+      return;
+    }
+    setMode('plain');
+    setScope(preset.scope ?? 'Flop');
+    setPositions(preset.positions ?? []);
+    setOpenerPositions(preset.openerPositions ?? []);
+    setPotTypes(preset.potTypes ?? []);
+    setIpMode(preset.ipMode ?? 'any');
+    setIsPfa(preset.isPfa ?? 'any');
+    setLineAnchor(preset.lineAnchor ?? 'Suffix');
+    setCrossStreet(Boolean(preset.crossStreet));
+    setVisualSteps(preset.steps ?? []);
+    setActionKinds(preset.actionKinds ?? ['bet']);
+    if ((preset.openerPositions ?? []).length > 0) {
+      setAdvancedOpen(true);
+    }
+  };
+
+  const insertFormulaSnippet = (snippet: string) => {
+    const el = formulaRef.current;
+    if (!el) {
+      setExprFormula((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${snippet}`);
+      return;
+    }
+    const start = el.selectionStart ?? exprFormula.length;
+    const end = el.selectionEnd ?? start;
+    const next = exprFormula.slice(0, start) + snippet + exprFormula.slice(end);
+    setExprFormula(next);
+    window.requestAnimationFrame(() => {
+      el.focus();
+      const caret = start + snippet.length;
+      el.setSelectionRange(caret, caret);
+    });
+  };
+
+  const handleCancelPreview = () => {
+    previewSeqRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setLoading(false);
+  };
+
+  const configSummary = useMemo(() => {
+    if (mode === 'expression') {
+      return `${tr('Формула', 'Formula')}: ${exprFormula.trim() || '—'}`;
+    }
+    const parts: string[] = [
+      scope,
+      `${tr('Поз', 'Pos')}: ${positions.length > 0 ? positions.join('/') : tr('Все', 'Any')}`,
+    ];
+    if (potTypes.length > 0) parts.push(`${tr('Банк', 'Pot')}: ${potTypes.join('/')}`);
+    if (ipMode !== 'any') parts.push(ipMode.toUpperCase());
+    if (openerPositions.length > 0) parts.push(`Opener: ${openerPositions.join('/')}`);
+    if (aggressorPositions.length > 0) parts.push(`Aggr: ${aggressorPositions.join('/')}`);
+    parts.push(`${tr('Линия', 'Line')}: ${lineCompiled.lineDsl || tr('Любая', 'Any')}`);
+    parts.push(`${tr('Действие', 'Act')}: ${actionKinds.join('/') || tr('Любое', 'Any')}`);
+    return parts.join(' · ');
+  }, [
+    mode,
+    exprFormula,
+    scope,
+    positions,
+    potTypes,
+    ipMode,
+    openerPositions,
+    aggressorPositions,
+    lineCompiled.lineDsl,
+    actionKinds,
+    tr,
+  ]);
+
   const saveStatInternal = async (): Promise<CustomStatDto> => {
     const cleanId = effectiveStatId;
     if (!cleanId) {
@@ -894,7 +1197,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         new_page_title: isNewPage ? (newPageTitle.trim() || tr('Мои статы', 'My Stats')) : null,
         stat_id: saved.stat_id,
         label: popupCellLabel.trim() || saved.name || saved.stat_id,
-        metric: 'Value',
+        metric: popupCellMetric || null,
       });
       setLastAddedTarget(res);
       setPopupTargetTouched(true);
@@ -922,7 +1225,27 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     }
   };
 
-  // Merge saved custom stats with catalog for Formula mode autocomplete
+  const handleSaveAndPick = async () => {
+    if (!onPickSavedStat) return;
+    setAddingToPopup(true);
+    setError(null);
+    try {
+      const saved = await saveStatInternal();
+      onNotify(
+        'good',
+        tr(`Стат «${saved.name}» (${saved.stat_id}) вставлен в ячейку`, `Inserted "${saved.name}" (${saved.stat_id})`)
+      );
+      onPickSavedStat(saved);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : tr('Не удалось сохранить стат', 'Failed to save stat');
+      setError(msg);
+      onNotify('bad', msg);
+    } finally {
+      setAddingToPopup(false);
+    }
+  };
+
+  // Merge saved custom stats, popup H2N3 stats, and catalog for Formula mode autocomplete
   const formulaCatalog = useMemo(() => {
     const q = exprSearch.trim().toLowerCase();
     const seen = new Set<string>();
@@ -935,6 +1258,15 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         group: c.group || tr('Мои статы', 'Custom'),
         description: c.name || c.stat_id,
         isCustom: true,
+      });
+    }
+    for (const ps of popupFormulaStats) {
+      if (ps.stat_id === effectiveStatId || seen.has(ps.stat_id)) continue;
+      seen.add(ps.stat_id);
+      combined.push({
+        id: ps.stat_id,
+        group: ps.page_title || tr('Попап', 'Popup'),
+        description: ps.label || ps.stat_id,
       });
     }
     for (const c of catalog) {
@@ -951,7 +1283,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         )
       : combined;
     return filtered.slice(0, 32);
-  }, [catalog, customStats, effectiveStatId, exprSearch, tr]);
+  }, [catalog, customStats, popupFormulaStats, effectiveStatId, exprSearch, tr]);
 
   const actionUids = preview?.action_hands.map((h) => h.hand_uid) ?? [];
   const missUids = preview?.miss_hands.map((h) => h.hand_uid) ?? [];
@@ -993,44 +1325,70 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   {tr('Новый', 'New')}
                 </button>
               </div>
+              {customStats.length > 5 && (
+                <input
+                  className="pd-input xs"
+                  value={savedSearch}
+                  onChange={(e) => setSavedSearch(e.target.value)}
+                  placeholder={tr('Фильтр сохранённых статов...', 'Filter saved stats...')}
+                />
+              )}
               {customStats.length > 0 ? (
                 <div className="sb-saved-strip">
-                  {customStats.map((item) => {
-                    const isActive = editingStatId === item.stat_id;
-                    const confirming = confirmDeleteId === item.stat_id;
-                    return (
-                      <div key={item.stat_id} className={`sb-saved-pill ${isActive ? 'active' : ''}`}>
-                        <button
-                          type="button"
-                          className="sb-saved-pill-main"
-                          title={item.stat_id}
-                          onClick={() => handleLoadCustomStat(item)}
-                        >
-                          <span>{item.name || item.stat_id}</span>
-                          <code>{item.stat_id}</code>
-                        </button>
-                        {confirming ? (
+                  {customStats
+                    .filter((item) => {
+                      const q = savedSearch.trim().toLowerCase();
+                      return (
+                        !q ||
+                        item.stat_id.toLowerCase().includes(q) ||
+                        (item.name || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map((item) => {
+                      const isActive = editingStatId === item.stat_id;
+                      const confirming = confirmDeleteId === item.stat_id;
+                      return (
+                        <div key={item.stat_id} className={`sb-saved-pill ${isActive ? 'active' : ''}`}>
                           <button
                             type="button"
-                            className="sb-saved-pill-del confirm"
-                            onClick={() => void handleDeleteCustomStat(item.stat_id)}
-                            title={tr('Подтвердить удаление', 'Confirm delete')}
+                            className="sb-saved-pill-main"
+                            title={item.stat_id}
+                            onClick={() => handleLoadCustomStat(item)}
                           >
-                            {tr('Удалить?', 'Delete?')}
+                            <span>{item.name || item.stat_id}</span>
+                            <code>{item.stat_id}</code>
                           </button>
-                        ) : (
                           <button
                             type="button"
-                            className="sb-saved-pill-del"
-                            aria-label={tr(`Удалить ${item.stat_id}`, `Delete ${item.stat_id}`)}
-                            onClick={() => setConfirmDeleteId(item.stat_id)}
+                            className="sb-saved-pill-copy"
+                            aria-label={tr(`Дублировать ${item.stat_id}`, `Duplicate ${item.stat_id}`)}
+                            title={tr('Дублировать как новый стат', 'Duplicate as new stat')}
+                            onClick={() => handleDuplicateCustomStat(item)}
                           >
-                            <Trash2 size={11} />
+                            <Copy size={11} />
                           </button>
-                        )}
-                      </div>
-                    );
-                  })}
+                          {confirming ? (
+                            <button
+                              type="button"
+                              className="sb-saved-pill-del confirm"
+                              onClick={() => void handleDeleteCustomStat(item.stat_id)}
+                              title={tr('Подтвердить удаление', 'Confirm delete')}
+                            >
+                              {tr('Удалить?', 'Delete?')}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="sb-saved-pill-del"
+                              aria-label={tr(`Удалить ${item.stat_id}`, `Delete ${item.stat_id}`)}
+                              onClick={() => setConfirmDeleteId(item.stat_id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                 </div>
               ) : (
                 <div className="faint" style={{ fontSize: 11.5 }}>
@@ -1040,6 +1398,19 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   )}
                 </div>
               )}
+              <div className="sb-presets-row">
+                <span className="sb-presets-lbl">{tr('Быстрый старт:', 'Quick Start:')}</span>
+                {QUICK_STAT_PRESETS.map((pr) => (
+                  <button
+                    key={pr.id}
+                    type="button"
+                    className="pd-chip"
+                    onClick={() => handleApplyPreset(pr)}
+                  >
+                    {tr(pr.labelRu, pr.labelEn)}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {/* Stat identity */}
@@ -1513,6 +1884,23 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     </div>
 
                     <div className="form-row">
+                      <label>{tr('Позиции агрессора на улице', 'Aggressor positions')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {ALL_POSITIONS.map((p) => (
+                          <button
+                            key={`ag-${p}`}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={aggressorPositions.includes(p)}
+                            onClick={() => toggleArr(aggressorPositions, p, setAggressorPositions)}
+                          >
+                            {p}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-row">
                       <label>{tr('Текстура борда', 'Board texture')}</label>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                         {boardTextureList.map((bt) => (
@@ -1626,7 +2014,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               <>
                 <div className="form-row">
                   <label>{tr('Формула расчёта', 'Formula expression')}</label>
+                  <div className="sb-formula-chips">
+                    {['Value(', 'Cases(', 'Opps(', ' + ', ' - ', ' * ', ' / ', '(', ')'].map((tok) => (
+                      <button
+                        key={`fn_${tok}`}
+                        type="button"
+                        className="pd-chip"
+                        onClick={() => insertFormulaSnippet(tok)}
+                      >
+                        {tok.trim()}
+                      </button>
+                    ))}
+                  </div>
                   <textarea
+                    ref={formulaRef}
                     className="pd-textarea"
                     value={exprFormula}
                     onChange={(e) => setExprFormula(e.target.value)}
@@ -1634,7 +2035,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   />
                 </div>
                 <div className="form-row">
-                  <label>{tr(`Вставить стат (${catalog.length + customStats.length})`, `Insert stat (${catalog.length + customStats.length})`)}</label>
+                  <label>
+                    {tr(
+                      `Вставить стат (${catalog.length + customStats.length + popupFormulaStats.length})`,
+                      `Insert stat (${catalog.length + customStats.length + popupFormulaStats.length})`
+                    )}
+                  </label>
                   <input
                     className="pd-input"
                     value={exprSearch}
@@ -1648,7 +2054,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         type="button"
                         className="pd-chip"
                         title={`${s.group}: ${s.description}`}
-                        onClick={() => setExprFormula((f) => `${f}${f.trim() ? ' + ' : ''}Value(${s.id})`)}
+                        onClick={() => insertFormulaSnippet(`Value(${s.id})`)}
                       >
                         {s.id}
                       </button>
@@ -1657,6 +2063,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 </div>
               </>
             )}
+
+            <div className="sb-summary-bar">{configSummary}</div>
 
             {/* Preview + Save Actions */}
             <div className="sb-actions-bar">
@@ -1669,6 +2077,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 <Play size={14} />
                 {loading ? tr('Пересчёт...', 'Evaluating...') : tr('Проверить на базе', 'Preview on DB')}
               </button>
+              {loading && (
+                <button
+                  type="button"
+                  className="pd-btn ghost-danger"
+                  onClick={handleCancelPreview}
+                >
+                  <X size={14} />
+                  {tr('Отмена', 'Cancel')}
+                </button>
+              )}
               <button
                 type="button"
                 className="pd-btn"
@@ -1684,8 +2102,25 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               </button>
             </div>
 
-            {/* Add to Popup Card */}
-            <div className="sb-street-card">
+            {/* Pick for PopupEditor Cell OR Standalone Add-to-Popup Card */}
+            {onPickSavedStat ? (
+              <div className="sb-street-card">
+                <div className="sb-actions-bar">
+                  <button
+                    type="button"
+                    className="pd-btn gold"
+                    disabled={addingToPopup || saving}
+                    onClick={() => void handleSaveAndPick()}
+                  >
+                    <BookmarkPlus size={14} />
+                    {addingToPopup || saving
+                      ? tr('Сохранение...', 'Saving...')
+                      : tr('Сохранить и вставить в ячейку', 'Save & Insert into Cell')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="sb-street-card">
               <span style={{ fontSize: 13, fontWeight: 700 }}>
                 {tr('Добавить стат в попап', 'Add Stat to Popup')}
               </span>
@@ -1748,27 +2183,18 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               </div>
 
               {(targetPopupChoice === '__new__' || targetPageChoice === '__new_page__') ? (
-                <div className="sb-popup-grid">
-                  <div className="form-row">
-                    <label>{tr('Название вкладки', 'Tab title')}</label>
-                    <input
-                      className="pd-input"
-                      value={newPageTitle}
-                      onChange={(e) => setNewPageTitle(e.target.value)}
-                      placeholder={tr('Мои статы', 'My Stats')}
-                    />
-                  </div>
-                  <div className="form-row">
-                    <label>{tr('Подпись в ячейке', 'Cell label')}</label>
-                    <input
-                      className="pd-input"
-                      value={popupCellLabel}
-                      onChange={(e) => setPopupCellLabel(e.target.value)}
-                      placeholder={statName || effectiveStatId}
-                    />
-                  </div>
+                <div className="form-row">
+                  <label>{tr('Название вкладки', 'Tab title')}</label>
+                  <input
+                    className="pd-input"
+                    value={newPageTitle}
+                    onChange={(e) => setNewPageTitle(e.target.value)}
+                    placeholder={tr('Мои статы', 'My Stats')}
+                  />
                 </div>
-              ) : (
+              ) : null}
+
+              <div className="sb-popup-grid">
                 <div className="form-row">
                   <label>{tr('Подпись в ячейке', 'Cell label')}</label>
                   <input
@@ -1778,7 +2204,18 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     placeholder={statName || effectiveStatId}
                   />
                 </div>
-              )}
+                <div className="form-row">
+                  <label>{tr('Метрика', 'Metric')}</label>
+                  <PdSelect
+                    size="xs"
+                    fullWidth
+                    ariaLabel={tr('Метрика ячейки', 'Cell metric')}
+                    value={popupCellMetric}
+                    onChange={setPopupCellMetric}
+                    options={ADD_POPUP_METRIC_OPTIONS}
+                  />
+                </div>
+              </div>
 
               <div className="sb-actions-bar">
                 <button
@@ -1803,7 +2240,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   </button>
                 ) : null}
               </div>
-            </div>
+              </div>
+            )}
           </div>
         </section>
 

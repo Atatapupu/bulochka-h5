@@ -33,6 +33,7 @@ pub enum SubjectSpec {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StackFilterDto {
     pub basis: String,
     #[serde(default)]
@@ -44,6 +45,7 @@ pub struct StackFilterDto {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilterSpec {
     #[serde(default)]
     pub rooms: Vec<String>,

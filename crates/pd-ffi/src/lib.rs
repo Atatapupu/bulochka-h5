@@ -310,7 +310,11 @@ fn resolve_subject_from_val(db: &Database, obj: &Value) -> Result<Subject, Strin
 
 fn parse_optional_query(obj: &Value) -> Result<QueryFilter, String> {
     match obj.get("query").or_else(|| obj.get("filter")).filter(|v| !v.is_null()) {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| format!("invalid query JSON: {e}")),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            format!(
+                "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
+            )
+        }),
         None => Ok(QueryFilter::new()),
     }
 }
@@ -3852,5 +3856,23 @@ mod tests {
 
         pd_close_db(db_ptr);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_optional_query_rejects_unknown_fields() {
+        let bad = parse_optional_query(&serde_json::json!({
+            "query": { "game_type": 0 }
+        }));
+        let err = bad.expect_err("unknown query field 'game_type' must be rejected");
+        assert!(
+            err.contains("game_type") && err.contains("allowed keys"),
+            "unexpected parse_optional_query error: {err}"
+        );
+
+        let ok = parse_optional_query(&serde_json::json!({
+            "query": { "game_types": ["Nlh"] }
+        }))
+        .expect("valid game_types query must parse");
+        assert_eq!(ok.game_types, vec![GameType::Nlh]);
     }
 }

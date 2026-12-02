@@ -6,6 +6,14 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 ---
 
+## Quick Start for Analysts & AI Agents
+
+- Read **[`docs/AGENT-RESEARCH-AND-STATS-GUIDE.md`](docs/AGENT-RESEARCH-AND-STATS-GUIDE.md)** first — it covers creating custom stats/popups via UI (`Popup Editor` & `Stat Builder`), Python SDK, and HTTP API, plus exact `query` / `filter` schemas, research report payloads, and custom Anti-Fraud profiles.
+- **Installed MSI bundle (`%LOCALAPPDATA%\Programs\Hand2Note 5\`):** ships `Hand2Note 5.exe`, `pokerdesk.dll`, `bindings/python/pokerdesk.py`, and `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` ready for offline Python SDK scripts and local HTTP automation (install **Python 3.10+** if running custom `.py` research scripts; no separate CLI binary required).
+- **Source builds (`cargo build --release -p pd-cli`):** also produce `target/release/pokerdesk.exe` for headless batch import/stats CLI commands.
+
+---
+
 ## Core Architecture
 
 - **Strict Offline Storage:** All hand histories, databases (`.pddb` memory-mapped segments + WAL SQLite metadata), popups, aliases, and computed results stay strictly on your local disk.
@@ -57,6 +65,7 @@ cargo run --manifest-path crates/pd-installer/Cargo.toml --bin pd-sign -- verify
 - **Rust** (`stable`, `x86_64-pc-windows-gnu` toolchain)
 - **MinGW-w64 GCC** (POSIX UCRT, matching `pd-equity` C11 build)
 - **Node.js** `20+` and `npm`
+- **Python `3.10+`** (optional, for running custom `.py` research scripts via UI or SDK)
 - **WiX Toolset CLI `v5.0.2`** (required only if packaging the `.msi` via `scripts/release.ps1`)
 - **WebView2 Runtime** (preinstalled on Windows 10/11)
 
@@ -72,8 +81,8 @@ Pop-Location
 # 2. Run Rust workspace tests
 cargo test --workspace
 
-# 3. Build Python FFI DLL and native desktop executable
-cargo build --release -p pd-ffi
+# 3. Build Python FFI DLL, CLI binary (pokerdesk.exe) and native desktop executable
+cargo build --release -p pd-ffi -p pd-cli
 cargo build --release --manifest-path crates/pd-desktop/Cargo.toml
 
 # 4. (Optional) Build declarative per-user .msi installer with WiX v5

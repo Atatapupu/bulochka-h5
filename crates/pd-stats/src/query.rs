@@ -262,6 +262,7 @@ pub enum AllInMode {
 
 /// Stack window filter in big blinds using any of the canonical stack definitions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StackFilter {
     pub basis: StackBasis,
     #[serde(default)]
@@ -314,6 +315,7 @@ impl StackFilter {
 
 /// Global or per-stat query filter.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct QueryFilter {
     #[serde(default)]
     pub rooms: Vec<Room>,
@@ -921,5 +923,29 @@ impl CompiledFilter {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_filter_rejects_unknown_fields() {
+        let bad = serde_json::from_str::<QueryFilter>(r#"{"game_type": 0}"#);
+        let err = bad.expect_err("unknown field 'game_type' must be rejected");
+        assert!(
+            err.to_string().contains("game_type"),
+            "unexpected error for unknown query field: {err}"
+        );
+
+        let bad_sf = serde_json::from_str::<QueryFilter>(
+            r#"{"stack_filters": [{"basis": "OwnStack", "foo": 1}]}"#,
+        );
+        assert!(bad_sf.is_err(), "unknown field inside stack_filters must fail");
+
+        let ok: QueryFilter = serde_json::from_str(r#"{"game_types": ["Nlh"]}"#)
+            .expect("valid game_types array must parse");
+        assert_eq!(ok.game_types, vec![GameType::Nlh]);
     }
 }

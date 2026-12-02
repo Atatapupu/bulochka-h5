@@ -701,19 +701,31 @@ pub async fn create_starter_popup(
 // Open Custom Popup CRUD (`POST /api/popups`, `PUT /api/popups/{id}`)
 // ============================================================================
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-pub enum UpsertCustomPopupPayload {
-    Wrapped {
-        popup: ImportedPopup,
-        #[serde(default)]
-        name: Option<String>,
-        #[serde(default)]
-        source: Option<String>,
-        #[serde(default)]
-        theme: Option<serde_json::Value>,
-    },
-    Direct(ImportedPopup),
+fn parse_upsert_popup_payload(
+    mut val: serde_json::Value,
+) -> ApiResult<(
+    ImportedPopup,
+    Option<String>,
+    Option<String>,
+    Option<serde_json::Value>,
+)> {
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(popup_val) = obj.remove("popup") {
+            let name = obj
+                .remove("name")
+                .and_then(|v| v.as_str().map(str::to_string));
+            let source = obj
+                .remove("source")
+                .and_then(|v| v.as_str().map(str::to_string));
+            let theme = obj.remove("theme").filter(|v| !v.is_null());
+            let popup = serde_json::from_value::<ImportedPopup>(popup_val)
+                .map_err(|e| ApiError::bad_request(format!("некорректный JSON попапа: {e}")))?;
+            return Ok((popup, name, source, theme));
+        }
+    }
+    let popup = serde_json::from_value::<ImportedPopup>(val)
+        .map_err(|e| ApiError::bad_request(format!("некорректный JSON попапа: {e}")))?;
+    Ok((popup, None, None, None))
 }
 
 #[derive(Serialize)]
@@ -724,17 +736,10 @@ pub struct UpsertCustomPopupResponse {
 
 pub async fn create_custom_popup(
     State(state): State<Arc<AppState>>,
-    Json(body): Json<UpsertCustomPopupPayload>,
+    Json(raw_val): Json<serde_json::Value>,
 ) -> ApiResult<Json<UpsertCustomPopupResponse>> {
-    let (mut popup, name_override, source_override, theme_val) = match body {
-        UpsertCustomPopupPayload::Wrapped {
-            popup,
-            name,
-            source,
-            theme,
-        } => (popup, name, source, theme),
-        UpsertCustomPopupPayload::Direct(p) => (p, None, None, None),
-    };
+    let (mut popup, name_override, source_override, theme_val) =
+        parse_upsert_popup_payload(raw_val)?;
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<UpsertCustomPopupResponse> {
         let reg = state_cl.build_registry_with_custom_stats();
@@ -927,19 +932,35 @@ pub async fn add_stat_to_popup(
 pub async fn update_custom_popup(
     State(state): State<Arc<AppState>>,
     AxumPath(popup_id): AxumPath<i64>,
-    Json(body): Json<UpsertCustomPopupPayload>,
+    Json(raw_val): Json<serde_json::Value>,
 ) -> ApiResult<Json<UpsertCustomPopupResponse>> {
-    let (mut popup, name_override, source_override, theme_val) = match body {
-        UpsertCustomPopupPayload::Wrapped {
-            popup,
-            name,
-            source,
-            theme,
-        } => (popup, name, source, theme),
-        UpsertCustomPopupPayload::Direct(p) => (p, None, None, None),
-    };
+    let (mut popup, name_override, source_override, theme_val) =
+        parse_upsert_popup_payload(raw_val)?;
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<UpsertCustomPopupResponse> {
+        let existing = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.get_popup(popup_id)?
+                .ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?
+        };
+        if let Ok(ep) = serde_json::from_str::<ImportedPopup>(&existing.layout_json) {
+            if popup.filters.is_empty() && !ep.filters.is_empty() {
+                popup.filters = ep.filters;
+            }
+            if popup.expressions.is_empty() && !ep.expressions.is_empty() {
+                popup.expressions = ep.expressions;
+            }
+            if popup.sub_popups.is_empty() && !ep.sub_popups.is_empty() {
+                popup.sub_popups = ep.sub_popups;
+            }
+            if popup.source_id.is_none() {
+                popup.source_id = ep.source_id;
+            }
+        }
+
         let reg = state_cl.build_registry_with_custom_stats();
         let warnings = normalize_and_validate_custom_popup(
             &mut popup,
@@ -957,9 +978,14 @@ pub async fn update_custom_popup(
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            let existing = cfg
-                .get_popup(popup_id)?
-                .ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?;
+            if let Some(conflict) = cfg.get_popup_by_name(&popup.name)? {
+                if conflict.popup_id != popup_id {
+                    return Err(ApiError::conflict(format!(
+                        "Попап с именем '{}' уже существует — выберите другое имя.",
+                        popup.name
+                    )));
+                }
+            }
             let source = source_override
                 .as_deref()
                 .map(str::trim)
@@ -992,6 +1018,107 @@ pub async fn update_custom_popup(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(resp))
+}
+
+#[derive(Deserialize, Default)]
+pub struct DuplicatePopupRequest {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn duplicate_popup(
+    State(state): State<Arc<AppState>>,
+    AxumPath(popup_id): AxumPath<i64>,
+    body: Option<Json<DuplicatePopupRequest>>,
+) -> ApiResult<Json<PopupListItemDto>> {
+    let requested_name = body
+        .and_then(|Json(b)| b.name)
+        .map(|s| strip_nul(s.trim()))
+        .filter(|s| !s.is_empty());
+    let state_cl = state.clone();
+    let dto = tokio::task::spawn_blocking(move || -> ApiResult<PopupListItemDto> {
+        let (existing, target_name) = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let existing = cfg
+                .get_popup(popup_id)?
+                .ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?;
+            let target_name = if let Some(req_name) = requested_name {
+                if cfg.get_popup_by_name(&req_name)?.is_some() {
+                    return Err(ApiError::conflict(format!(
+                        "Попап с именем '{}' уже существует — выберите другое имя.",
+                        req_name
+                    )));
+                }
+                req_name
+            } else {
+                let base = strip_nul(existing.name.trim());
+                let base = if base.is_empty() {
+                    "Попап".to_string()
+                } else {
+                    base
+                };
+                let first = format!("{base} (копия)");
+                if cfg.get_popup_by_name(&first)?.is_none() {
+                    first
+                } else {
+                    let mut n = 2u32;
+                    loop {
+                        let cand = format!("{base} (копия {n})");
+                        if cfg.get_popup_by_name(&cand)?.is_none() {
+                            break cand;
+                        }
+                        n += 1;
+                    }
+                }
+            };
+            (existing, target_name)
+        };
+
+        let mut popup: ImportedPopup = serde_json::from_str(&existing.layout_json)?;
+        popup.name = target_name;
+        popup.id = String::new();
+        popup.source_format = "custom".to_string();
+
+        let reg = state_cl.build_registry_with_custom_stats();
+        let _ = normalize_and_validate_custom_popup(&mut popup, None, &reg)
+            .map_err(ApiError::bad_request)?;
+        let page_count = popup.pages.len();
+        let is_hud = popup.is_hud;
+        let was_encrypted = popup.was_encrypted;
+        let layout_json = serde_json::to_string(&popup)?;
+
+        let rec = {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            if cfg.get_popup_by_name(&popup.name)?.is_some() {
+                return Err(ApiError::conflict(format!(
+                    "Попап с именем '{}' уже существует — выберите другое имя.",
+                    popup.name
+                )));
+            }
+            cfg.create_popup(&popup.name, "custom", &layout_json, &existing.theme_json)?
+        };
+        state_cl.invalidate_popup_caches();
+        Ok(PopupListItemDto {
+            popup_id: rec.popup_id,
+            name: rec.name,
+            source: rec.source,
+            page_count,
+            is_hud,
+            was_encrypted,
+            created_at: rec.created_at,
+            updated_at: rec.updated_at,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(dto))
 }
 
 #[derive(Serialize)]
@@ -1424,6 +1551,73 @@ pub async fn get_popup(
                 .collect(),
             theme,
             pages,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize, Default)]
+pub struct RawPopupQuery {
+    #[serde(default)]
+    pub slim: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct RawPopupResponse {
+    pub popup_id: i64,
+    pub name: String,
+    pub source: String,
+    pub theme: serde_json::Value,
+    pub popup: ImportedPopup,
+    pub has_embedded_h2n_defs: bool,
+}
+
+pub async fn get_popup_raw(
+    State(state): State<Arc<AppState>>,
+    AxumPath(popup_id): AxumPath<i64>,
+    Query(q): Query<RawPopupQuery>,
+) -> ApiResult<Json<RawPopupResponse>> {
+    let state_cl = state.clone();
+    let slim = !matches!(
+        q.slim
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("0" | "false" | "no" | "off")
+    );
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<RawPopupResponse> {
+        state_cl.sync_external_config_changes();
+        let rec = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.get_popup(popup_id)?
+                .ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?
+        };
+        let mut popup: ImportedPopup = serde_json::from_str(&rec.layout_json)?;
+        sanitize_imported_popup(&mut popup);
+        let has_embedded_h2n_defs = !popup.filters.is_empty()
+            || !popup.expressions.is_empty()
+            || !popup.sub_popups.is_empty();
+        if slim {
+            popup.filters.clear();
+            popup.expressions.clear();
+            popup.sub_popups.clear();
+        }
+        let theme: serde_json::Value =
+            serde_json::from_str(&rec.theme_json).unwrap_or_else(|_| serde_json::json!({}));
+        Ok(RawPopupResponse {
+            popup_id: rec.popup_id,
+            name: strip_nul(&rec.name),
+            source: rec.source,
+            theme,
+            popup,
+            has_embedded_h2n_defs,
         })
     })
     .await
@@ -2195,18 +2389,6 @@ fn build_eval_cell_from_result(
         };
     };
 
-    let no_data = r.value.is_none() || (metric == "frequency_pct" && r.opps == 0);
-    let value = if no_data { None } else { r.value };
-    let pct = if no_data { None } else { r.pct };
-    let display = format_cell_value(value, metric, decimals, omit_unit);
-    let is_expr_metric = matches!(metric, "h2n_expr" | "raw_number");
-    let below_min_sample = no_data || (!is_expr_metric && min_sample.is_some_and(|ms| r.opps < ms));
-    let color = if no_data {
-        None
-    } else {
-        match_color_band(color_ranges, color_dep_val.or(value))
-    };
-
     let ev_from_node_bb_per_action = if r.actions > 0 {
         Some(r.ev_from_node_bb_total / (r.actions as f64))
     } else {
@@ -2226,6 +2408,28 @@ fn build_eval_cell_from_result(
         Some((r.ev_net_bb_total / (r.actions as f64)) * 100.0)
     } else {
         None
+    };
+
+    let expr_fallback = || (r.actions == 0 && r.opps == 0 && r.pct.is_none()).then_some(r.value).flatten();
+    let selected_val = match metric {
+        "count" => (r.actions > 0 || r.opps > 0)
+            .then_some(r.actions as f64)
+            .or_else(expr_fallback),
+        "bb_per_100" => bb_per_100.or_else(expr_fallback),
+        "ev_bb_per_100" => ev_bb_per_100.or_else(expr_fallback),
+        "ev_bb_per_case" => ev_from_node_bb_per_action,
+        _ => r.value,
+    };
+    let no_data = selected_val.is_none() || (metric == "frequency_pct" && r.opps == 0);
+    let value = if no_data { None } else { selected_val };
+    let pct = if no_data { None } else { r.pct };
+    let display = format_cell_value(value, metric, decimals, omit_unit);
+    let is_expr_metric = matches!(metric, "h2n_expr" | "raw_number");
+    let below_min_sample = no_data || (!is_expr_metric && min_sample.is_some_and(|ms| r.opps < ms));
+    let color = if no_data {
+        None
+    } else {
+        match_color_band(color_ranges, color_dep_val.or(value))
     };
 
     EvaluatedCellDto {

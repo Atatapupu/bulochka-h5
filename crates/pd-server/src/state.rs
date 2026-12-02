@@ -1953,7 +1953,21 @@ impl AppState {
 
         let mut registry = self.build_registry_with_custom_stats();
         if let Some(ref bundle) = compiled_h2n {
-            registry.merge_from(&bundle.registry);
+            for sid in bundle.registry.all_ids() {
+                if let Some(def) = bundle.registry.get(sid) {
+                    match def {
+                        pd_stats::StatDef::Plain(p) => {
+                            if p.group == "h2n3_missing" && registry.get(&p.id).is_some() {
+                                continue;
+                            }
+                            registry.register_plain(p.clone());
+                        }
+                        pd_stats::StatDef::Expression(e) => {
+                            registry.register_expression(e.clone());
+                        }
+                    }
+                }
+            }
         }
 
         let final_key = (rec.popup_id, rec.updated_at);

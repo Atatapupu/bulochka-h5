@@ -628,6 +628,114 @@ export interface PopupDetailDto {
   pages: PopupPageLayout[];
 }
 
+export type RawCellKind =
+  | { kind: 'empty' }
+  | { kind: 'text'; text: string; text_kind?: 'plain' | 'nickname' | 'cash_win_rate' }
+  | {
+      kind: 'bound_stat';
+      stat_key: string;
+      display?: string | null;
+      display_metric?: string | null;
+      ev_street?: string | null;
+      omit_unit?: boolean;
+    }
+  | {
+      kind: 'filter_stat';
+      filter_id: number;
+      filter_name?: string | null;
+      resolved: boolean;
+    }
+  | {
+      kind: 'expression_stat';
+      expression_id: number;
+      expression_name?: string | null;
+      formula?: string | null;
+      dependency_filter_ids?: number[];
+      resolved: boolean;
+    }
+  | { kind: 'derived'; spec: unknown }
+  | { kind: 'hands_counter'; filter_id: number }
+  | {
+      kind: 'badge';
+      name: string;
+      text?: string | null;
+      image_file_name?: string | null;
+      formula?: string | null;
+    }
+  | { kind: 'postflop_diagram' | 'preflop_diagram' | 'system_stat' | 'notes_icon'; [k: string]: unknown };
+
+export interface RawPopupCell {
+  panel_idx?: number;
+  row: number;
+  col: number;
+  row_span: number;
+  col_span: number;
+  label?: string | null;
+  content: RawCellKind;
+  style: PopupCellStyle;
+  color_ranges_dependency_id?: number | null;
+  assigned_popup_id?: number | null;
+  display_options?: Record<string, unknown> | null;
+}
+
+export interface RawPopupPage {
+  id: string;
+  title: string;
+  path: string;
+  tab_id: number;
+  rows: number;
+  cols: number;
+  background?: string | null;
+  theme?: Record<string, unknown> | null;
+  layout?: {
+    col_width?: number;
+    row_height?: number;
+    col_widths?: number[];
+    row_heights?: number[];
+  } | null;
+  panels?: PopupPanelMeta[];
+  cells: RawPopupCell[];
+}
+
+export interface RawPopupLayout {
+  source_format: string;
+  id: string;
+  source_id?: number | null;
+  name: string;
+  description?: string | null;
+  is_hud?: boolean;
+  was_encrypted?: boolean;
+  layout_version?: number;
+  tabs_placement?: PopupTabsPlacement;
+  group_tabs_placement?: Record<string, PopupTabsPlacement>;
+  tab_dividers_before?: string[];
+  pages: RawPopupPage[];
+  filters?: Record<string, unknown>;
+  expressions?: Record<string, unknown>;
+  sub_popups?: Record<string, unknown>;
+}
+
+export interface RawPopupResponse {
+  popup_id: number;
+  name: string;
+  source: string;
+  theme: Record<string, unknown>;
+  popup: RawPopupLayout;
+  has_embedded_h2n_defs: boolean;
+}
+
+export interface UpsertPopupRequest {
+  popup: RawPopupLayout;
+  name?: string | null;
+  source?: string | null;
+  theme?: Record<string, unknown> | null;
+}
+
+export interface UpsertPopupResponse {
+  popup: PopupSummaryDto;
+  warnings: string[];
+}
+
 export interface EvaluatedCellDto {
   stat_id: string | null;
   actions: number;

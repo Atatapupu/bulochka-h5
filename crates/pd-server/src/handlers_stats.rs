@@ -1604,10 +1604,11 @@ pub async fn inspect_stat(
 // ============================================================================
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PreviewStatRequest {
     #[serde(default)]
     pub subject: SubjectSpec,
-    #[serde(default)]
+    #[serde(default, alias = "query")]
     pub filter: Option<FilterSpec>,
     #[serde(default = "default_plain_mode")]
     pub mode: String,
