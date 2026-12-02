@@ -6,8 +6,10 @@
 //! opening the desktop app with no database loaded still shows the user's cabinet state.
 
 use crate::error::{now_unix_secs, Result};
+use crate::meta::BulochkaStudySetRecord;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -68,6 +70,95 @@ CREATE TABLE IF NOT EXISTS cabinet_asks (
 );
 CREATE INDEX IF NOT EXISTS idx_cab_asks_hand
     ON cabinet_asks(scope_key, remote_hand_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS global_hand_evals (
+    eval_key         TEXT PRIMARY KEY,
+    dedup_key        INTEGER NOT NULL DEFAULT 0,
+    room_hand_id     TEXT NOT NULL DEFAULT '',
+    room             TEXT NOT NULL DEFAULT '',
+    hero_nick        TEXT NOT NULL DEFAULT '',
+    position         TEXT NOT NULL DEFAULT '',
+    hole_cards       TEXT NOT NULL DEFAULT '',
+    board_cards      TEXT NOT NULL DEFAULT '',
+    timestamp_utc    INTEGER NOT NULL DEFAULT 0,
+    net_bb           REAL NOT NULL DEFAULT 0.0,
+    source           TEXT NOT NULL DEFAULT 'evaluate',
+    worst_zone       TEXT NOT NULL DEFAULT 'ok',
+    primary_topic    TEXT NOT NULL DEFAULT '',
+    primary_street   TEXT NOT NULL DEFAULT '',
+    hero_dec_index   INTEGER NOT NULL DEFAULT 0,
+    min_hero_prob    REAL NOT NULL DEFAULT 1.0,
+    reviewed         INTEGER NOT NULL DEFAULT 0,
+    starred          INTEGER NOT NULL DEFAULT 0,
+    payload_json     TEXT NOT NULL,
+    raw_text         TEXT NOT NULL DEFAULT '',
+    source_db_path   TEXT NOT NULL DEFAULT '',
+    source_hand_uid  INTEGER NOT NULL DEFAULT 0,
+    source_hero_pid  INTEGER NOT NULL DEFAULT 0,
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_global_evals_source_upd
+    ON global_hand_evals(source, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_global_evals_dedup
+    ON global_hand_evals(dedup_key, LOWER(hero_nick));
+
+CREATE TABLE IF NOT EXISTS global_study_sets (
+    set_id           TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    mode             TEXT NOT NULL,
+    subject_label    TEXT NOT NULL DEFAULT '',
+    hero_player_id   INTEGER NOT NULL DEFAULT 0,
+    alias_id         INTEGER,
+    focus_street     TEXT NOT NULL DEFAULT '',
+    stat_id          TEXT NOT NULL DEFAULT '',
+    remote_upload_id TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'running',
+    total_hands      INTEGER NOT NULL DEFAULT 0,
+    done_hands       INTEGER NOT NULL DEFAULT 0,
+    cached_hands     INTEGER NOT NULL DEFAULT 0,
+    failed_hands     INTEGER NOT NULL DEFAULT 0,
+    charged_hands    INTEGER NOT NULL DEFAULT 0,
+    error_text       TEXT NOT NULL DEFAULT '',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL,
+    source_db_path   TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_global_study_sets_created
+    ON global_study_sets(created_at DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_global_study_sets_upload
+    ON global_study_sets(remote_upload_id);
+
+CREATE TABLE IF NOT EXISTS global_study_set_hands (
+    set_id         TEXT NOT NULL,
+    ord            INTEGER NOT NULL,
+    eval_key       TEXT NOT NULL,
+    hand_uid       INTEGER NOT NULL DEFAULT 0,
+    hero_player_id INTEGER NOT NULL DEFAULT 0,
+    dedup_key      INTEGER NOT NULL DEFAULT 0,
+    room_hand_id   TEXT NOT NULL DEFAULT '',
+    room           TEXT NOT NULL DEFAULT '',
+    hero_nick      TEXT NOT NULL DEFAULT '',
+    position       TEXT NOT NULL DEFAULT '',
+    hole_cards     TEXT NOT NULL DEFAULT '',
+    board_cards    TEXT NOT NULL DEFAULT '',
+    timestamp_utc  INTEGER NOT NULL DEFAULT 0,
+    net_bb         REAL NOT NULL DEFAULT 0.0,
+    raw_text       TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'pending',
+    error_text     TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (set_id, eval_key)
+);
+CREATE INDEX IF NOT EXISTS idx_global_study_set_hands_ord
+    ON global_study_set_hands(set_id, ord ASC);
+CREATE INDEX IF NOT EXISTS idx_global_study_set_hands_key
+    ON global_study_set_hands(eval_key);
+
+CREATE TABLE IF NOT EXISTS migrated_legacy_study_dbs (
+    db_path_key TEXT PRIMARY KEY,
+    sets_count  INTEGER NOT NULL DEFAULT 0,
+    evals_count INTEGER NOT NULL DEFAULT 0,
+    migrated_at INTEGER NOT NULL
+);
 "#;
 
 /// Synced mistake record kept globally per `(base_url, api_key)` scope.
@@ -114,6 +205,92 @@ pub struct BulochkaCabinetAskRecord {
     pub error_text: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Deterministic URL-safe ASCII `eval_key` (`[a-z0-9:]`) identifying a hero's hand globally across DBs.
+pub fn compute_global_eval_key(
+    dedup_key: u64,
+    room_hand_id: &str,
+    hero_nick: &str,
+    source_db_key: &str,
+    hand_uid: u64,
+    hero_player_id: u64,
+) -> String {
+    let nick_norm = hero_nick.trim().to_lowercase();
+    let nick_hash = fnv1a_64(nick_norm.as_bytes());
+    if dedup_key != 0 {
+        format!("dk:{dedup_key:016x}:{nick_hash:016x}")
+    } else {
+        let rid = room_hand_id.trim();
+        if !rid.is_empty() {
+            let rid_hash = fnv1a_64(rid.as_bytes());
+            format!("rh:{rid_hash:016x}:{nick_hash:016x}")
+        } else {
+            let db_hash = fnv1a_64(source_db_key.as_bytes());
+            format!("db:{db_hash:016x}:{hand_uid}:{hero_player_id}")
+        }
+    }
+}
+
+/// Database-independent cached Bulochka `/evaluate` or study hand evaluation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BulochkaGlobalEvalRecord {
+    pub eval_key: String,
+    pub dedup_key: u64,
+    pub room_hand_id: String,
+    pub room: String,
+    pub hero_nick: String,
+    pub position: String,
+    pub hole_cards: String,
+    pub board_cards: String,
+    pub timestamp_utc: i64,
+    pub net_bb: f64,
+    pub source: String,
+    pub worst_zone: String,
+    pub primary_topic: String,
+    pub primary_street: String,
+    pub hero_dec_index: u32,
+    pub min_hero_prob: f64,
+    pub reviewed: bool,
+    pub starred: bool,
+    pub payload_json: String,
+    pub raw_text: String,
+    pub source_db_path: String,
+    pub source_hand_uid: u64,
+    pub source_hero_pid: u64,
+    pub updated_at: i64,
+}
+
+/// Self-contained study-set hand entry stored globally in `bulochka_cabinet.sqlite`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BulochkaGlobalStudySetHandRecord {
+    pub set_id: String,
+    pub ord: u32,
+    pub eval_key: String,
+    pub hand_uid: u64,
+    pub hero_player_id: u64,
+    pub dedup_key: u64,
+    pub room_hand_id: String,
+    pub room: String,
+    pub hero_nick: String,
+    pub position: String,
+    pub hole_cards: String,
+    pub board_cards: String,
+    pub timestamp_utc: i64,
+    pub net_bb: f64,
+    pub raw_text: String,
+    pub status: String,
+    pub error_text: String,
 }
 
 /// Global SQLite WAL store backing database-independent Vychitka Cabinet state.
@@ -562,7 +739,643 @@ impl BulochkaCabinetStore {
             .optional()
             .map_err(Into::into)
     }
+
+    // ------------------------------------------------------------------------
+    // Global Study Sets & `/evaluate` Cache
+    // ------------------------------------------------------------------------
+
+    pub fn upsert_global_hand_eval(&self, rec: &BulochkaGlobalEvalRecord) -> Result<()> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            GLOBAL_EVAL_UPSERT_SQL,
+            params![
+                rec.eval_key,
+                rec.dedup_key as i64,
+                rec.room_hand_id,
+                rec.room,
+                rec.hero_nick,
+                rec.position,
+                rec.hole_cards,
+                rec.board_cards,
+                rec.timestamp_utc,
+                rec.net_bb,
+                rec.source,
+                rec.worst_zone,
+                rec.primary_topic,
+                rec.primary_street,
+                rec.hero_dec_index as i64,
+                rec.min_hero_prob,
+                i64::from(rec.reviewed),
+                i64::from(rec.starred),
+                rec.payload_json,
+                rec.raw_text,
+                rec.source_db_path,
+                rec.source_hand_uid as i64,
+                rec.source_hero_pid as i64,
+                if rec.updated_at > 0 { rec.updated_at } else { now },
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_global_hand_evals(&mut self, recs: &[BulochkaGlobalEvalRecord]) -> Result<usize> {
+        if recs.is_empty() {
+            return Ok(0);
+        }
+        let now = now_unix_secs();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(GLOBAL_EVAL_UPSERT_SQL)?;
+            for rec in recs {
+                stmt.execute(params![
+                    rec.eval_key,
+                    rec.dedup_key as i64,
+                    rec.room_hand_id,
+                    rec.room,
+                    rec.hero_nick,
+                    rec.position,
+                    rec.hole_cards,
+                    rec.board_cards,
+                    rec.timestamp_utc,
+                    rec.net_bb,
+                    rec.source,
+                    rec.worst_zone,
+                    rec.primary_topic,
+                    rec.primary_street,
+                    rec.hero_dec_index as i64,
+                    rec.min_hero_prob,
+                    i64::from(rec.reviewed),
+                    i64::from(rec.starred),
+                    rec.payload_json,
+                    rec.raw_text,
+                    rec.source_db_path,
+                    rec.source_hand_uid as i64,
+                    rec.source_hero_pid as i64,
+                    if rec.updated_at > 0 { rec.updated_at } else { now },
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(recs.len())
+    }
+
+    pub fn get_global_hand_eval(&self, eval_key: &str) -> Result<Option<BulochkaGlobalEvalRecord>> {
+        self.conn
+            .query_row(
+                "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                        hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                        primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                        reviewed, starred, payload_json, raw_text, source_db_path,
+                        source_hand_uid, source_hero_pid, updated_at
+                 FROM global_hand_evals
+                 WHERE eval_key = ?1",
+                params![eval_key],
+                map_global_eval_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_global_hand_evals_by_keys(
+        &self,
+        keys: &[String],
+    ) -> Result<HashMap<String, BulochkaGlobalEvalRecord>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        for chunk in keys.chunks(400) {
+            let phs = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let vals: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|k| rusqlite::types::Value::Text(k.clone()))
+                .collect();
+            let sql = format!(
+                "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                        hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                        primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                        reviewed, starred, payload_json, raw_text, source_db_path,
+                        source_hand_uid, source_hero_pid, updated_at
+                 FROM global_hand_evals
+                 WHERE eval_key IN ({phs})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), map_global_eval_row)?;
+            for r in rows {
+                let rec = r?;
+                out.insert(rec.eval_key.clone(), rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn find_global_hand_eval_by_dedup(
+        &self,
+        dedup_key: u64,
+        hero_nick: Option<&str>,
+        only_evaluate: bool,
+    ) -> Result<Option<BulochkaGlobalEvalRecord>> {
+        if dedup_key == 0 {
+            return Ok(None);
+        }
+        let nick = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+        let src_clause = if only_evaluate {
+            " AND source = 'evaluate'"
+        } else {
+            ""
+        };
+        if let Some(n) = nick {
+            let sql = format!(
+                "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                        hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                        primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                        reviewed, starred, payload_json, raw_text, source_db_path,
+                        source_hand_uid, source_hero_pid, updated_at
+                 FROM global_hand_evals
+                 WHERE dedup_key = ?1 AND (LOWER(hero_nick) = LOWER(?2) OR hero_nick = ''){src_clause}
+                 ORDER BY CASE WHEN LOWER(hero_nick) = LOWER(?2) THEN 0 ELSE 1 END,
+                          (source = 'evaluate') DESC,
+                          updated_at DESC
+                 LIMIT 1"
+            );
+            return self
+                .conn
+                .query_row(&sql, params![dedup_key as i64, n], map_global_eval_row)
+                .optional()
+                .map_err(Into::into);
+        }
+        let sql = format!(
+            "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                    hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                    primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                    reviewed, starred, payload_json, raw_text, source_db_path,
+                    source_hand_uid, source_hero_pid, updated_at
+             FROM global_hand_evals
+             WHERE dedup_key = ?1{src_clause}
+             ORDER BY (source = 'evaluate') DESC, updated_at DESC
+             LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, params![dedup_key as i64], map_global_eval_row)
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_global_single_eval_hands(
+        &self,
+        hero_nicks: Option<&[String]>,
+        limit: usize,
+    ) -> Result<Vec<BulochkaGlobalEvalRecord>> {
+        let mut conds = vec!["source = 'evaluate'".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        if let Some(nicks) = hero_nicks {
+            let clean: Vec<&str> = nicks
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if clean.is_empty() {
+                return Ok(Vec::new());
+            }
+            let phs: Vec<String> = clean
+                .into_iter()
+                .map(|n| {
+                    vals.push(rusqlite::types::Value::Text(n.to_string()));
+                    format!("LOWER(?{})", vals.len())
+                })
+                .collect();
+            conds.push(format!("LOWER(hero_nick) IN ({})", phs.join(",")));
+        }
+        vals.push(rusqlite::types::Value::Integer(limit.clamp(1, 5_000) as i64));
+        let sql = format!(
+            "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                    hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                    primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                    reviewed, starred, payload_json, raw_text, source_db_path,
+                    source_hand_uid, source_hero_pid, updated_at
+             FROM global_hand_evals
+             WHERE {}
+             ORDER BY updated_at DESC, timestamp_utc DESC
+             LIMIT ?{}",
+            conds.join(" AND "),
+            vals.len()
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), map_global_eval_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_global_hand_eval(
+        &self,
+        eval_key: &str,
+        reviewed: Option<bool>,
+        starred: Option<bool>,
+    ) -> Result<bool> {
+        let now = now_unix_secs();
+        let mut sets = vec!["updated_at = ?1".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(now)];
+        if let Some(rv) = reviewed {
+            sets.push(format!("reviewed = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Integer(i64::from(rv)));
+        }
+        if let Some(st) = starred {
+            sets.push(format!("starred = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Integer(i64::from(st)));
+        }
+        let k_idx = vals.len() + 1;
+        vals.push(rusqlite::types::Value::Text(eval_key.to_string()));
+        let sql = format!(
+            "UPDATE global_hand_evals SET {} WHERE eval_key = ?{k_idx}",
+            sets.join(", ")
+        );
+        let n = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_global_hand_eval_by_dedup(
+        &self,
+        dedup_key: u64,
+        hero_nick: Option<&str>,
+        reviewed: Option<bool>,
+        starred: Option<bool>,
+    ) -> Result<bool> {
+        if dedup_key == 0 {
+            return Ok(false);
+        }
+        let now = now_unix_secs();
+        let mut sets = vec!["updated_at = ?1".to_string()];
+        let mut vals: Vec<rusqlite::types::Value> = vec![rusqlite::types::Value::Integer(now)];
+        if let Some(rv) = reviewed {
+            sets.push(format!("reviewed = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Integer(i64::from(rv)));
+        }
+        if let Some(st) = starred {
+            sets.push(format!("starred = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Integer(i64::from(st)));
+        }
+        let dk_idx = vals.len() + 1;
+        vals.push(rusqlite::types::Value::Integer(dedup_key as i64));
+        let sql = if let Some(n) = hero_nick.map(str::trim).filter(|s| !s.is_empty()) {
+            let n_idx = vals.len() + 1;
+            vals.push(rusqlite::types::Value::Text(n.to_string()));
+            format!(
+                "UPDATE global_hand_evals SET {} WHERE dedup_key = ?{dk_idx} AND LOWER(hero_nick) = LOWER(?{n_idx})",
+                sets.join(", ")
+            )
+        } else {
+            format!(
+                "UPDATE global_hand_evals SET {} WHERE dedup_key = ?{dk_idx}",
+                sets.join(", ")
+            )
+        };
+        let n = self
+            .conn
+            .execute(&sql, rusqlite::params_from_iter(vals.iter()))?;
+        Ok(n > 0)
+    }
+
+    pub fn upsert_global_study_set(
+        &self,
+        rec: &BulochkaStudySetRecord,
+        source_db_path: &str,
+    ) -> Result<()> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO global_study_sets (
+                set_id, name, mode, subject_label, hero_player_id, alias_id,
+                focus_street, stat_id, remote_upload_id, status,
+                total_hands, done_hands, cached_hands, failed_hands, charged_hands,
+                error_text, created_at, updated_at, source_db_path
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+             ON CONFLICT(set_id) DO UPDATE SET
+                name = excluded.name,
+                remote_upload_id = CASE WHEN excluded.remote_upload_id != '' THEN excluded.remote_upload_id ELSE global_study_sets.remote_upload_id END,
+                status = excluded.status,
+                total_hands = excluded.total_hands,
+                done_hands = excluded.done_hands,
+                cached_hands = excluded.cached_hands,
+                failed_hands = excluded.failed_hands,
+                charged_hands = excluded.charged_hands,
+                error_text = excluded.error_text,
+                updated_at = excluded.updated_at,
+                source_db_path = CASE WHEN excluded.source_db_path != '' THEN excluded.source_db_path ELSE global_study_sets.source_db_path END",
+            params![
+                rec.set_id,
+                rec.name,
+                rec.mode,
+                rec.subject_label,
+                rec.hero_player_id as i64,
+                rec.alias_id,
+                rec.focus_street,
+                rec.stat_id,
+                rec.remote_upload_id,
+                rec.status,
+                rec.total_hands as i64,
+                rec.done_hands as i64,
+                rec.cached_hands as i64,
+                rec.failed_hands as i64,
+                rec.charged_hands as i64,
+                rec.error_text,
+                if rec.created_at > 0 { rec.created_at } else { now },
+                if rec.updated_at > 0 { rec.updated_at } else { now },
+                source_db_path,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_global_study_set(
+        &self,
+        set_id: &str,
+    ) -> Result<Option<(BulochkaStudySetRecord, String)>> {
+        self.conn
+            .query_row(
+                "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
+                        focus_street, stat_id, remote_upload_id, status,
+                        total_hands, done_hands, cached_hands, failed_hands, charged_hands,
+                        error_text, created_at, updated_at, source_db_path
+                 FROM global_study_sets
+                 WHERE set_id = ?1",
+                params![set_id],
+                |r| {
+                    let rec = map_global_study_set_row(r)?;
+                    let src: String = r.get(18)?;
+                    Ok((rec, src))
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_global_study_sets(&self, limit: usize) -> Result<Vec<BulochkaStudySetRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
+                    focus_street, stat_id, remote_upload_id, status,
+                    total_hands, done_hands, cached_hands, failed_hands, charged_hands,
+                    error_text, created_at, updated_at
+             FROM global_study_sets
+             ORDER BY created_at DESC, updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], map_global_study_set_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_global_study_set(&mut self, set_id: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM global_study_set_hands WHERE set_id = ?1",
+            params![set_id],
+        )?;
+        let n = tx.execute(
+            "DELETE FROM global_study_sets WHERE set_id = ?1",
+            params![set_id],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn replace_global_study_set_hands(
+        &mut self,
+        set_id: &str,
+        items: &[BulochkaGlobalStudySetHandRecord],
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM global_study_set_hands WHERE set_id = ?1",
+            params![set_id],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO global_study_set_hands (
+                    set_id, ord, eval_key, hand_uid, hero_player_id, dedup_key,
+                    room_hand_id, room, hero_nick, position, hole_cards, board_cards,
+                    timestamp_utc, net_bb, raw_text, status, error_text
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    item.set_id,
+                    i64::from(item.ord),
+                    item.eval_key,
+                    item.hand_uid as i64,
+                    item.hero_player_id as i64,
+                    item.dedup_key as i64,
+                    item.room_hand_id,
+                    item.room,
+                    item.hero_nick,
+                    item.position,
+                    item.hole_cards,
+                    item.board_cards,
+                    item.timestamp_utc,
+                    item.net_bb,
+                    item.raw_text,
+                    item.status,
+                    item.error_text,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_global_study_set_hand(
+        &self,
+        set_id: &str,
+        eval_key: &str,
+        status: &str,
+        error_text: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE global_study_set_hands
+             SET status = ?3, error_text = ?4
+             WHERE set_id = ?1 AND eval_key = ?2",
+            params![set_id, eval_key, status, error_text],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_global_study_set_hands(
+        &self,
+        set_id: &str,
+    ) -> Result<Vec<BulochkaGlobalStudySetHandRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT set_id, ord, eval_key, hand_uid, hero_player_id, dedup_key,
+                    room_hand_id, room, hero_nick, position, hole_cards, board_cards,
+                    timestamp_utc, net_bb, raw_text, status, error_text
+             FROM global_study_set_hands
+             WHERE set_id = ?1
+             ORDER BY ord ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![set_id], map_global_study_set_hand_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_global_study_set_hand_by_eval_key(
+        &self,
+        eval_key: &str,
+    ) -> Result<Option<BulochkaGlobalStudySetHandRecord>> {
+        self.conn
+            .query_row(
+                "SELECT set_id, ord, eval_key, hand_uid, hero_player_id, dedup_key,
+                        room_hand_id, room, hero_nick, position, hole_cards, board_cards,
+                        timestamp_utc, net_bb, raw_text, status, error_text
+                 FROM global_study_set_hands
+                 WHERE eval_key = ?1
+                 ORDER BY CASE WHEN raw_text != '' THEN 0 ELSE 1 END, ord ASC
+                 LIMIT 1",
+                params![eval_key],
+                map_global_study_set_hand_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn sync_global_study_sets_for_upload(
+        &mut self,
+        remote_upload_id: &str,
+        status: &str,
+        done_hands: u64,
+        charged_hands: u64,
+        error_text: &str,
+    ) -> Result<()> {
+        if remote_upload_id.trim().is_empty() {
+            return Ok(());
+        }
+        let now = now_unix_secs();
+        let tx = self.conn.transaction()?;
+        let set_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT set_id FROM global_study_sets WHERE remote_upload_id = ?1",
+            )?;
+            stmt.query_map(params![remote_upload_id], |r| r.get::<_, String>(0))?
+                .filter_map(|r| r.ok())
+                .collect()
+        };
+        if !set_ids.is_empty() {
+            tx.execute(
+                "UPDATE global_study_sets
+                 SET status = ?2,
+                     done_hands = CASE
+                         WHEN ?2 = 'done' THEN total_hands
+                         WHEN ?3 > 0 THEN MIN(total_hands, ?3)
+                         ELSE done_hands
+                     END,
+                     charged_hands = CASE WHEN ?4 > 0 THEN ?4 ELSE charged_hands END,
+                     error_text = ?5,
+                     updated_at = ?6
+                 WHERE remote_upload_id = ?1",
+                params![
+                    remote_upload_id,
+                    status,
+                    done_hands as i64,
+                    charged_hands as i64,
+                    error_text,
+                    now,
+                ],
+            )?;
+            if status == "done" || status == "error" {
+                for sid in set_ids {
+                    tx.execute(
+                        "UPDATE global_study_set_hands
+                         SET status = ?2, error_text = ?3
+                         WHERE set_id = ?1
+                           AND status IN ('pending', 'running', 'queued', 'uploading', 'processing')",
+                        params![sid, status, error_text],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn is_legacy_study_db_migrated(&self, db_path_key: &str) -> Result<bool> {
+        let hit: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM migrated_legacy_study_dbs WHERE db_path_key = ?1",
+                params![db_path_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(hit.is_some())
+    }
+
+    pub fn mark_legacy_study_db_migrated(
+        &self,
+        db_path_key: &str,
+        sets_count: usize,
+        evals_count: usize,
+    ) -> Result<()> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO migrated_legacy_study_dbs (db_path_key, sets_count, evals_count, migrated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(db_path_key) DO UPDATE SET
+                sets_count = excluded.sets_count,
+                evals_count = excluded.evals_count,
+                migrated_at = excluded.migrated_at",
+            params![db_path_key, sets_count as i64, evals_count as i64, now],
+        )?;
+        Ok(())
+    }
 }
+
+const GLOBAL_EVAL_UPSERT_SQL: &str = "
+INSERT INTO global_hand_evals (
+    eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+    hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+    primary_topic, primary_street, hero_dec_index, min_hero_prob,
+    reviewed, starred, payload_json, raw_text, source_db_path,
+    source_hand_uid, source_hero_pid, updated_at
+) VALUES (
+    ?1, ?2, ?3, ?4, ?5, ?6,
+    ?7, ?8, ?9, ?10, ?11, ?12,
+    ?13, ?14, ?15, ?16,
+    ?17, ?18, ?19, ?20, ?21,
+    ?22, ?23, ?24
+)
+ON CONFLICT(eval_key) DO UPDATE SET
+    dedup_key = CASE WHEN excluded.dedup_key != 0 THEN excluded.dedup_key ELSE global_hand_evals.dedup_key END,
+    room_hand_id = CASE WHEN excluded.room_hand_id != '' THEN excluded.room_hand_id ELSE global_hand_evals.room_hand_id END,
+    room = CASE WHEN excluded.room != '' THEN excluded.room ELSE global_hand_evals.room END,
+    hero_nick = CASE WHEN excluded.hero_nick != '' THEN excluded.hero_nick ELSE global_hand_evals.hero_nick END,
+    position = CASE WHEN excluded.position != '' THEN excluded.position ELSE global_hand_evals.position END,
+    hole_cards = CASE WHEN excluded.hole_cards != '' THEN excluded.hole_cards ELSE global_hand_evals.hole_cards END,
+    board_cards = CASE WHEN excluded.board_cards != '' THEN excluded.board_cards ELSE global_hand_evals.board_cards END,
+    timestamp_utc = CASE WHEN excluded.timestamp_utc > 0 THEN excluded.timestamp_utc ELSE global_hand_evals.timestamp_utc END,
+    net_bb = CASE WHEN excluded.raw_text != '' OR global_hand_evals.raw_text = '' THEN excluded.net_bb ELSE global_hand_evals.net_bb END,
+    source = CASE WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.source ELSE excluded.source END,
+    worst_zone = CASE WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.worst_zone ELSE excluded.worst_zone END,
+    primary_topic = CASE
+        WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.primary_topic
+        WHEN excluded.primary_topic != '' THEN excluded.primary_topic
+        ELSE global_hand_evals.primary_topic
+    END,
+    primary_street = CASE WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.primary_street ELSE excluded.primary_street END,
+    hero_dec_index = CASE WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.hero_dec_index ELSE excluded.hero_dec_index END,
+    min_hero_prob = CASE WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.min_hero_prob ELSE excluded.min_hero_prob END,
+    reviewed = CASE WHEN excluded.reviewed != 0 THEN 1 ELSE global_hand_evals.reviewed END,
+    starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE global_hand_evals.starred END,
+    payload_json = CASE WHEN global_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate' THEN global_hand_evals.payload_json ELSE excluded.payload_json END,
+    raw_text = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE global_hand_evals.raw_text END,
+    source_db_path = CASE WHEN excluded.source_db_path != '' THEN excluded.source_db_path ELSE global_hand_evals.source_db_path END,
+    source_hand_uid = CASE WHEN excluded.source_hand_uid != 0 THEN excluded.source_hand_uid ELSE global_hand_evals.source_hand_uid END,
+    source_hero_pid = CASE WHEN excluded.source_hero_pid != 0 THEN excluded.source_hero_pid ELSE global_hand_evals.source_hero_pid END,
+    updated_at = MAX(global_hand_evals.updated_at, excluded.updated_at)
+";
 
 fn map_cabinet_mistake_row(
     r: &rusqlite::Row<'_>,
@@ -609,6 +1422,82 @@ fn map_cabinet_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BulochkaCabine
         error_text: r.get(12)?,
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
+    })
+}
+
+fn map_global_eval_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BulochkaGlobalEvalRecord> {
+    Ok(BulochkaGlobalEvalRecord {
+        eval_key: r.get(0)?,
+        dedup_key: r.get::<_, i64>(1)? as u64,
+        room_hand_id: r.get(2)?,
+        room: r.get(3)?,
+        hero_nick: r.get(4)?,
+        position: r.get(5)?,
+        hole_cards: r.get(6)?,
+        board_cards: r.get(7)?,
+        timestamp_utc: r.get(8)?,
+        net_bb: r.get(9)?,
+        source: r.get(10)?,
+        worst_zone: r.get(11)?,
+        primary_topic: r.get(12)?,
+        primary_street: r.get(13)?,
+        hero_dec_index: r.get::<_, i64>(14)?.max(0) as u32,
+        min_hero_prob: r.get(15)?,
+        reviewed: r.get::<_, i64>(16)? != 0,
+        starred: r.get::<_, i64>(17)? != 0,
+        payload_json: r.get(18)?,
+        raw_text: r.get(19)?,
+        source_db_path: r.get(20)?,
+        source_hand_uid: r.get::<_, i64>(21)?.max(0) as u64,
+        source_hero_pid: r.get::<_, i64>(22)?.max(0) as u64,
+        updated_at: r.get(23)?,
+    })
+}
+
+fn map_global_study_set_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BulochkaStudySetRecord> {
+    Ok(BulochkaStudySetRecord {
+        set_id: r.get(0)?,
+        name: r.get(1)?,
+        mode: r.get(2)?,
+        subject_label: r.get(3)?,
+        hero_player_id: r.get::<_, i64>(4)?.max(0) as u64,
+        alias_id: r.get(5)?,
+        focus_street: r.get(6)?,
+        stat_id: r.get(7)?,
+        remote_upload_id: r.get(8)?,
+        status: r.get(9)?,
+        total_hands: r.get::<_, i64>(10)?.max(0) as u64,
+        done_hands: r.get::<_, i64>(11)?.max(0) as u64,
+        cached_hands: r.get::<_, i64>(12)?.max(0) as u64,
+        failed_hands: r.get::<_, i64>(13)?.max(0) as u64,
+        charged_hands: r.get::<_, i64>(14)?.max(0) as u64,
+        error_text: r.get(15)?,
+        created_at: r.get(16)?,
+        updated_at: r.get(17)?,
+    })
+}
+
+fn map_global_study_set_hand_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<BulochkaGlobalStudySetHandRecord> {
+    Ok(BulochkaGlobalStudySetHandRecord {
+        set_id: r.get(0)?,
+        ord: r.get::<_, i64>(1)?.max(0) as u32,
+        eval_key: r.get(2)?,
+        hand_uid: r.get::<_, i64>(3)?.max(0) as u64,
+        hero_player_id: r.get::<_, i64>(4)?.max(0) as u64,
+        dedup_key: r.get::<_, i64>(5)? as u64,
+        room_hand_id: r.get(6)?,
+        room: r.get(7)?,
+        hero_nick: r.get(8)?,
+        position: r.get(9)?,
+        hole_cards: r.get(10)?,
+        board_cards: r.get(11)?,
+        timestamp_utc: r.get(12)?,
+        net_bb: r.get(13)?,
+        raw_text: r.get(14)?,
+        status: r.get(15)?,
+        error_text: r.get(16)?,
     })
 }
 
@@ -824,5 +1713,155 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn global_study_sets_evals_marks_and_migration_markers_work() {
+        let dir = TestDir::new("global_study");
+        let mut store = BulochkaCabinetStore::open_or_create(dir.path().join("cabinet.sqlite"))
+            .expect("open store");
+
+        let k1 = compute_global_eval_key(0xABC0_1111_2222_3333, "1001", "Hero/One?", "dbA", 5, 10);
+        let k2 = compute_global_eval_key(0, "2002", "Hero/One?", "dbA", 6, 10);
+        let k3 = compute_global_eval_key(0, "", "", "D:\\db\\alpha.pddb", 7, 11);
+        for k in [&k1, &k2, &k3] {
+            assert!(k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b':'));
+        }
+
+        let e1 = BulochkaGlobalEvalRecord {
+            eval_key: k1.clone(),
+            dedup_key: 0xABC0_1111_2222_3333,
+            room_hand_id: "1001".to_string(),
+            room: "pokerstars".to_string(),
+            hero_nick: "Hero/One?".to_string(),
+            position: "BTN".to_string(),
+            hole_cards: "Ah Kd".to_string(),
+            board_cards: "As Kc 2d 7h 9s".to_string(),
+            timestamp_utc: 1_700_001_000,
+            net_bb: 14.2,
+            source: "evaluate".to_string(),
+            worst_zone: "<10%".to_string(),
+            primary_topic: "River C-Bet".to_string(),
+            primary_street: "river".to_string(),
+            hero_dec_index: 3,
+            min_hero_prob: 0.04,
+            reviewed: false,
+            starred: false,
+            payload_json: "{\"source\":\"evaluate\",\"decisions\":[]}".to_string(),
+            raw_text: "PokerStars Hand #1001: ...".to_string(),
+            source_db_path: "d:\\db\\alpha.pddb".to_string(),
+            source_hand_uid: 5,
+            source_hero_pid: 10,
+            updated_at: 1_700_002_000,
+        };
+        let mut e2 = e1.clone();
+        e2.eval_key = k2.clone();
+        e2.dedup_key = 0;
+        e2.room_hand_id = "2002".to_string();
+        e2.hero_nick = "SecondHero".to_string();
+        e2.worst_zone = "ok".to_string();
+        e2.min_hero_prob = 0.88;
+        e2.updated_at = 1_700_002_100;
+
+        assert_eq!(store.upsert_global_hand_evals(&[e1.clone(), e2]).unwrap(), 2);
+
+        // Upserting lighter vychitka payload must NOT clobber evaluate payload or raw_text.
+        let mut lighter_vy = e1.clone();
+        lighter_vy.source = "vychitka".to_string();
+        lighter_vy.payload_json = "{\"source\":\"vychitka\"}".to_string();
+        lighter_vy.raw_text = String::new();
+        lighter_vy.reviewed = true;
+        store.upsert_global_hand_eval(&lighter_vy).unwrap();
+
+        let got = store.get_global_hand_eval(&k1).unwrap().unwrap();
+        assert_eq!(got.source, "evaluate");
+        assert!(got.payload_json.contains("\"evaluate\""));
+        assert_eq!(got.raw_text, "PokerStars Hand #1001: ...");
+        assert!(got.reviewed);
+
+        assert!(store
+            .mark_global_hand_eval_by_dedup(0xABC0_1111_2222_3333, Some("hero/one?"), None, Some(true))
+            .unwrap());
+        let got_marked = store.get_global_hand_eval(&k1).unwrap().unwrap();
+        assert!(got_marked.starred);
+
+        let all_singles = store.list_global_single_eval_hands(None, 50).unwrap();
+        assert_eq!(all_singles.len(), 2);
+        let filtered_singles = store
+            .list_global_single_eval_hands(Some(&["secondhero".to_string()]), 50)
+            .unwrap();
+        assert_eq!(filtered_singles.len(), 1);
+        assert_eq!(filtered_singles[0].eval_key, k2);
+
+        let dedup_hit = store
+            .find_global_hand_eval_by_dedup(0xABC0_1111_2222_3333, Some("HERO/ONE?"), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dedup_hit.eval_key, k1);
+
+        let set_rec = BulochkaStudySetRecord {
+            set_id: "study_test_1".to_string(),
+            name: "River CBet".to_string(),
+            mode: "mistakes".to_string(),
+            subject_label: "Hero/One?".to_string(),
+            hero_player_id: 10,
+            alias_id: None,
+            focus_street: "river".to_string(),
+            stat_id: "cbet_r".to_string(),
+            remote_upload_id: "up_1".to_string(),
+            status: "processing".to_string(),
+            total_hands: 1,
+            done_hands: 0,
+            cached_hands: 0,
+            failed_hands: 0,
+            charged_hands: 0,
+            error_text: String::new(),
+            created_at: 100,
+            updated_at: 100,
+        };
+        store.upsert_global_study_set(&set_rec, "d:\\db\\alpha.pddb").unwrap();
+        store
+            .replace_global_study_set_hands(
+                "study_test_1",
+                &[BulochkaGlobalStudySetHandRecord {
+                    set_id: "study_test_1".to_string(),
+                    ord: 0,
+                    eval_key: k1.clone(),
+                    hand_uid: 5,
+                    hero_player_id: 10,
+                    dedup_key: 0xABC0_1111_2222_3333,
+                    room_hand_id: "1001".to_string(),
+                    room: "pokerstars".to_string(),
+                    hero_nick: "Hero/One?".to_string(),
+                    position: "BTN".to_string(),
+                    hole_cards: "Ah Kd".to_string(),
+                    board_cards: "As Kc 2d 7h 9s".to_string(),
+                    timestamp_utc: 1_700_001_000,
+                    net_bb: 14.2,
+                    raw_text: "PokerStars Hand #1001: ...".to_string(),
+                    status: "pending".to_string(),
+                    error_text: String::new(),
+                }],
+            )
+            .unwrap();
+        store
+            .sync_global_study_sets_for_upload("up_1", "done", 1, 1, "")
+            .unwrap();
+        let (synced_set, src_db) = store.get_global_study_set("study_test_1").unwrap().unwrap();
+        assert_eq!(synced_set.status, "done");
+        assert_eq!(synced_set.done_hands, 1);
+        assert_eq!(src_db, "d:\\db\\alpha.pddb");
+        assert_eq!(store.list_global_study_set_hands("study_test_1").unwrap()[0].status, "done");
+        assert!(store.get_global_study_set_hand_by_eval_key(&k1).unwrap().is_some());
+
+        // Delete set preserves global_hand_evals
+        assert!(store.delete_global_study_set("study_test_1").unwrap());
+        assert!(store.get_global_study_set("study_test_1").unwrap().is_none());
+        assert!(store.get_global_hand_eval(&k1).unwrap().is_some());
+
+        // Migration tracking
+        assert!(!store.is_legacy_study_db_migrated("d:\\db\\alpha.pddb").unwrap());
+        store.mark_legacy_study_db_migrated("d:\\db\\alpha.pddb", 1, 2).unwrap();
+        assert!(store.is_legacy_study_db_migrated("d:\\db\\alpha.pddb").unwrap());
     }
 }

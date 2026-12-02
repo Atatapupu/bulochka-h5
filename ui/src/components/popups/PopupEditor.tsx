@@ -833,12 +833,12 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             <span
               className="pop-editor-h2n-badge"
               title={tr(
-                'Встроенные фильтры и выражения H2N3 бережно сохраняются при записи на диск',
-                'Embedded H2N3 filters and expressions are preserved on save'
+                'Фильтры и формулы H2N3 сохраняются',
+                'H2N3 filters & formulas preserved'
               )}
             >
               <ShieldCheck size={13} />
-              <span>{tr('Встроенные H2N3-фильтры и формулы сохраняются', 'H2N3 filters & formulas preserved')}</span>
+              <span>{tr('H2N3-логика сохраняется', 'H2N3 preserved')}</span>
             </span>
           )}
         </div>
@@ -1175,8 +1175,8 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           <div className="pop-editor-canvas-hint">
             <span>
               {tr(
-                'Клик — выбрать ячейку · Shift+клик или Shift+стрелки — диапазон для объединения · Ctrl+C / Ctrl+V — копировать · Delete — очистить',
-                'Click cell · Shift+click or Shift+arrows for range · Ctrl+C/V copy/paste · Delete clears'
+                'Shift+клик — диапазон · Ctrl+C/V — копировать · Del — очистить',
+                'Shift+click — range · Ctrl+C/V — copy · Del — clear'
               )}
             </span>
             <span className="pop-editor-dims-tag">
@@ -1319,8 +1319,8 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                 </div>
                 <p className="pop-editor-native-note">
                   {tr(
-                    'Фильтры и формулы этой ячейки сохраняются. При желании замените её на Текст или Стат кнопками выше.',
-                    'Native filters and formulas remain intact unless replaced with Text or Stat above.'
+                    'Логика H2N3 сохранится. Можно заменить на Текст или Стат выше.',
+                    'H2N3 logic is preserved. Replace with Text or Stat above if needed.'
                   )}
                 </p>
               </div>
@@ -1485,7 +1485,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
               </div>
 
               <label className="pop-editor-field">
-                <span>{tr('Подпись ячейки (label)', 'Display label')}</span>
+                <span>{tr('Подпись', 'Label')}</span>
                 <input
                   type="text"
                   className="pd-input xs"

@@ -18,7 +18,7 @@ use pd_h2n::{
     ImportedPopup, MetricKind, Popup, PopupEvalContext, ResolvedCellStyle, ResolvedColorBand,
     StatEvalValue, StatPageItemContent, TextCellKind,
 };
-use pd_stats::{StatEngine, StatRegistry, StatResult};
+use pd_stats::{StatDef, StatEngine, StatRegistry, StatResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -1196,15 +1196,21 @@ fn page_cell_ids(page: &ImportedPage) -> Vec<String> {
     out
 }
 
-fn cell_metric_str(cell: &ImportedCell) -> &'static str {
+fn cell_metric_str(cell: &ImportedCell, registry: &StatRegistry) -> &'static str {
     match &cell.content {
-        ImportedCellKind::BoundStat { display_metric, .. } => match display_metric.as_deref() {
+        ImportedCellKind::BoundStat {
+            stat_key,
+            display_metric,
+            ..
+        } => match display_metric.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some("count") => "count",
             Some("bb_per_100") => "bb_per_100",
             Some("ev_bb_per_100") => "ev_bb_per_100",
             Some("ev_bb_per_case") => "ev_bb_per_case",
             Some("raw_number") => "raw_number",
-            _ => "frequency_pct",
+            Some("frequency_pct") => "frequency_pct",
+            Some(_) => "frequency_pct",
+            None => default_metric_for_stat(registry, stat_key).unwrap_or("frequency_pct"),
         },
         ImportedCellKind::FilterStat { .. } => "frequency_pct",
         ImportedCellKind::ExpressionStat { .. } => "raw_number",
@@ -1219,7 +1225,7 @@ fn convert_cell_dto(
     cell: &ImportedCell,
     registry: &StatRegistry,
 ) -> PopupCellDto {
-    let metric = cell_metric_str(cell);
+    let metric = cell_metric_str(cell, registry);
     let mut dto = match &cell.content {
         ImportedCellKind::Empty => PopupCellDto {
             cell_id,
@@ -2082,7 +2088,18 @@ pub(crate) fn collect_popup_stat_ids(
         }
         for cell in &page.cells {
             match &cell.content {
-                ImportedCellKind::BoundStat { stat_key, .. } => push_if_registered(stat_key),
+                ImportedCellKind::BoundStat { stat_key, .. } => {
+                    push_if_registered(stat_key);
+                    if cell.style.min_sample.is_some()
+                        && matches!(cached.registry.get(stat_key), Some(StatDef::Expression(_)))
+                    {
+                        if let Ok(deps) = cached.registry.resolve_plain_dependencies(stat_key) {
+                            for dep in deps {
+                                push_if_registered(&dep);
+                            }
+                        }
+                    }
+                }
                 ImportedCellKind::FilterStat { filter_id, .. }
                 | ImportedCellKind::PostflopDiagram { filter_id, .. }
                 | ImportedCellKind::PreflopDiagram { filter_id, .. } => {
@@ -2156,7 +2173,7 @@ fn evaluate_popup_cells(
         }
         let ids = page_cell_ids(page);
         for (cell, cid) in page.cells.iter().zip(ids.into_iter()) {
-            let metric = cell_metric_str(cell);
+            let metric = cell_metric_str(cell, &cached.registry);
             let decimals = cell.style.decimals.unwrap_or(match metric {
                 "count" => 0,
                 "bb_per_100" | "ev_bb_per_100" | "ev_bb_per_case" => 2,
@@ -2169,20 +2186,32 @@ fn evaluate_popup_cells(
                     stat_key, omit_unit, ..
                 } => {
                     let res = results_ci.get(&stat_key.to_ascii_lowercase()).copied();
-                    out.insert(
-                        cid,
-                        build_eval_cell_from_result(
-                            Some(stat_key.clone()),
-                            res,
-                            metric,
-                            decimals,
-                            *omit_unit,
-                            min_sample,
-                            &cell.style.color_ranges,
-                            None,
-                            true,
-                        ),
+                    let mut dto = build_eval_cell_from_result(
+                        Some(stat_key.clone()),
+                        res,
+                        metric,
+                        decimals,
+                        *omit_unit,
+                        min_sample,
+                        &cell.style.color_ranges,
+                        None,
+                        true,
                     );
+                    if let Some(ms) = min_sample {
+                        if matches!(cached.registry.get(stat_key), Some(StatDef::Expression(_))) {
+                            if let Ok(deps) = cached.registry.resolve_plain_dependencies(stat_key) {
+                                let min_dep_opps = deps
+                                    .iter()
+                                    .filter_map(|dep| results_ci.get(&dep.to_ascii_lowercase()))
+                                    .map(|r| r.opps)
+                                    .min();
+                                if min_dep_opps.is_some_and(|o| o < ms) {
+                                    dto.below_min_sample = true;
+                                }
+                            }
+                        }
+                    }
+                    out.insert(cid, dto);
                 }
                 ImportedCellKind::FilterStat { filter_id, .. }
                 | ImportedCellKind::PostflopDiagram { filter_id, .. }

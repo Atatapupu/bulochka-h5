@@ -181,6 +181,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Stats Catalog, Custom Stats (shared GlobalConfigStore), 1-Click Cell Inspector & Preview
         .route("/stats/catalog", get(handlers_stats::stats_catalog))
         .route(
+            "/stats/def/{stat_id}",
+            get(handlers_stats::get_stat_definition),
+        )
+        .route(
             "/stats/custom",
             get(handlers_stats::list_custom_stats).post(handlers_stats::upsert_custom_stat),
         )
@@ -289,6 +293,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/bulochka/study-sets/{set_id}/cancel",
             post(handlers_bulochka::cancel_study_set),
+        )
+        .route(
+            "/bulochka/study-hands/{eval_key}",
+            get(handlers_bulochka::get_study_hand),
+        )
+        .route(
+            "/bulochka/study-hands/{eval_key}/state",
+            get(handlers_bulochka::get_study_hand_state),
+        )
+        .route(
+            "/bulochka/study-hands/{eval_key}/ask",
+            post(handlers_bulochka::ask_study_hand),
         )
         // Detached Floating Hand Details Windows (native OS windows in pd-desktop)
         .route("/windows/hand", post(handlers_hands::open_hand_window))
@@ -6312,6 +6328,395 @@ Seat 3: OppB (big blind) showed [Kc Jc] and won (225)
     }
 
     #[tokio::test]
+    async fn bulochka_global_study_sets_cross_db_no_db_and_legacy_migration() {
+        let eval_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let eval_calls_srv = eval_calls.clone();
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let mock_app = axum::Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "plan": { "kind": "pro" },
+                        "hands_left": 5000,
+                        "credits_balance": 20,
+                        "coach_mode": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/hands/evaluate",
+                post(move || {
+                    let cnt = eval_calls_srv.clone();
+                    async move {
+                        cnt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "hand_id": "9400001001",
+                            "charged": 20,
+                            "hands_left": 4980,
+                            "decisions": []
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/ask",
+                post(|| async {
+                    axum::Json(serde_json::json!({
+                        "id": "ask_study_global_1",
+                        "thread": "thr_study_global_1",
+                        "price_credits": 1,
+                        "status": "running"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/ask/{id}",
+                get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "thread": "thr_study_global_1",
+                        "status": "done",
+                        "answer": "Global study ask answer",
+                        "answered_by": "Gemini 4 Neon"
+                    }))
+                }),
+            );
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let tmp = TempDir::new("bulochka_global_study");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_a_path = tmp.0.join("legacy_a.pddb");
+        let db_b_path = tmp.0.join("clean_b.pddb");
+
+        let hh1 = "\
+PokerStars Hand #9400001001: Tournament #888101, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/29 18:00:00 UTC [2026/11/29 18:00:00 UTC]
+Table '888101 1' 6-max Seat #1 is the button
+Seat 1: LegacyHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to LegacyHero [As Ks]
+LegacyHero: raises 50 to 100
+VilA: folds
+VilB: calls 50
+*** FLOP *** [Ac 7d 2h]
+VilB: checks
+LegacyHero: bets 100
+VilB: folds
+Uncalled bet (100) returned to LegacyHero
+LegacyHero collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [Ac 7d 2h]";
+        let hh2 = "\
+PokerStars Hand #9400001002: Tournament #888102, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/30 18:00:00 UTC [2026/11/30 18:00:00 UTC]
+Table '888102 1' 6-max Seat #1 is the button
+Seat 1: OtherHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to OtherHero [Qh Qd]
+OtherHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to OtherHero
+OtherHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0";
+
+        let eval1_payload = serde_json::json!({
+            "hand_id": "9400001001",
+            "source": "evaluate",
+            "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+            "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+            "decisions": [
+                {
+                    "street": "flop",
+                    "pot_bb": 4.5,
+                    "to_call_bb": 0.0,
+                    "hero_action": "raise",
+                    "models_consensus": "raise",
+                    "zone": "<10%",
+                    "hero_dec_index": 1,
+                    "hero_action_prob_avg": 0.07,
+                    "topic": "Flop CBet Legacy",
+                    "models": [
+                        { "model": "Glum", "fold": 0.1, "check": 0.83, "call": 0.0, "raise": 0.07, "allin": 0.0 }
+                    ]
+                }
+            ]
+        });
+        let eval2_payload = serde_json::json!({
+            "hand_id": "9400001002",
+            "source": "evaluate",
+            "decisions": [
+                {
+                    "street": "preflop",
+                    "pot_bb": 1.5,
+                    "to_call_bb": 1.0,
+                    "hero_action": "raise",
+                    "models_consensus": "raise",
+                    "zone": "ok",
+                    "hero_dec_index": 0,
+                    "hero_action_prob_avg": 0.92,
+                    "topic": "RFI",
+                    "models": [
+                        { "model": "Glum", "fold": 0.04, "check": 0.0, "call": 0.04, "raise": 0.92, "allin": 0.0 }
+                    ]
+                }
+            ]
+        });
+
+        let uid_a_in_b;
+        let pid_a_in_b;
+        {
+            let mut db_a = pd_storage::Database::open_or_create(&db_a_path).unwrap();
+            let (parsed_a, _) = crate::importer::process_hand_chunk(vec![hh1.into(), hh2.into()], true, 1);
+            let recpt = db_a.ingest_hands("legacy_seed.txt", parsed_a, vec![]).unwrap();
+            assert_eq!(recpt.hands_inserted, 2);
+            let pid1 = db_a
+                .resolve_player_id(pd_model::Room::PokerStars, "LegacyHero")
+                .unwrap()
+                .unwrap();
+            let pid2 = db_a
+                .resolve_player_id(pd_model::Room::PokerStars, "OtherHero")
+                .unwrap()
+                .unwrap();
+
+            db_a.upsert_bulochka_hand_eval(&pd_storage::BulochkaHandEvalRecord {
+                hand_uid: 1,
+                hero_player_id: pid1,
+                source: "evaluate".to_string(),
+                worst_zone: "<10%".to_string(),
+                primary_topic: "Flop CBet Legacy".to_string(),
+                primary_street: "flop".to_string(),
+                hero_dec_index: 1,
+                min_hero_prob: 0.07,
+                reviewed: false,
+                starred: false,
+                payload_json: eval1_payload.to_string(),
+                updated_at: 1_796_000_100,
+            })
+            .unwrap();
+            db_a.upsert_bulochka_hand_eval(&pd_storage::BulochkaHandEvalRecord {
+                hand_uid: 2,
+                hero_player_id: pid2,
+                source: "evaluate".to_string(),
+                worst_zone: "ok".to_string(),
+                primary_topic: "RFI".to_string(),
+                primary_street: "preflop".to_string(),
+                hero_dec_index: 0,
+                min_hero_prob: 0.92,
+                reviewed: false,
+                starred: false,
+                payload_json: eval2_payload.to_string(),
+                updated_at: 1_796_000_200,
+            })
+            .unwrap();
+            db_a.upsert_bulochka_study_set(&pd_storage::BulochkaStudySetRecord {
+                set_id: "study_legacy_1".to_string(),
+                name: "Legacy Spot · Flop".to_string(),
+                mode: "study_all".to_string(),
+                subject_label: "LegacyHero (pokerstars)".to_string(),
+                hero_player_id: pid1,
+                alias_id: None,
+                focus_street: "flop".to_string(),
+                stat_id: "cbet_f".to_string(),
+                remote_upload_id: String::new(),
+                status: "done".to_string(),
+                total_hands: 1,
+                done_hands: 1,
+                cached_hands: 1,
+                failed_hands: 0,
+                charged_hands: 0,
+                error_text: String::new(),
+                created_at: 1_796_000_100,
+                updated_at: 1_796_000_100,
+            })
+            .unwrap();
+            db_a.replace_bulochka_study_set_hands(
+                "study_legacy_1",
+                &[pd_storage::BulochkaStudySetHandRecord {
+                    set_id: "study_legacy_1".to_string(),
+                    ord: 0,
+                    hand_uid: 1,
+                    hero_player_id: pid1,
+                    status: "done".to_string(),
+                    error_text: String::new(),
+                }],
+            )
+            .unwrap();
+        }
+
+        {
+            let mut db_b = pd_storage::Database::open_or_create(&db_b_path).unwrap();
+            let (parsed_b, _) = crate::importer::process_hand_chunk(vec![hh1.into()], true, 1);
+            let recpt = db_b.ingest_hands("clean_b_seed.txt", parsed_b, vec![]).unwrap();
+            assert_eq!(recpt.hands_inserted, 1);
+            uid_a_in_b = recpt.first_hand_uid.unwrap();
+            pid_a_in_b = db_b
+                .resolve_player_id(pd_model::Room::PokerStars, "LegacyHero")
+                .unwrap()
+                .unwrap();
+        }
+
+        {
+            let mut cfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            cfg.set_recent_dbs(&[
+                db_a_path.display().to_string(),
+                db_b_path.display().to_string(),
+            ])
+            .unwrap();
+        }
+
+        // Start server with NO active DB at all!
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({
+                    "api_key": "vyk_global_study_key_0123456789abcdef",
+                    "base_url": mock_base
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 1. No DB loaded -> `list_study_sets` auto-migrates inactive `legacy_a.pddb` & returns `"Legacy Spot · Flop"`!
+        let ls = http_request(addr, "GET", "/api/bulochka/study-sets", None).await;
+        assert_eq!(ls.status, 200);
+        let sets_arr = ls.json()["sets"].as_array().unwrap().clone();
+        assert_eq!(sets_arr.len(), 1);
+        assert_eq!(sets_arr[0]["set_id"], "study_legacy_1");
+        assert_eq!(sets_arr[0]["name"], "Legacy Spot · Flop");
+
+        let detail = http_request(addr, "GET", "/api/bulochka/study-sets/study_legacy_1", None).await;
+        assert_eq!(detail.status, 200);
+        assert_eq!(detail.json()["summary"]["evaluated_hands"], 1);
+        assert_eq!(detail.json()["summary"]["zone_lt10_hands"], 1);
+        let first_item = &detail.json()["items"][0];
+        assert_eq!(first_item["hero_name"], "LegacyHero");
+        let eval_key = first_item["eval_key"].as_str().unwrap().to_string();
+
+        // 2. Virtual `__single_evals__` returns ALL 2 migrated `/evaluate` hands across players/DBs with no DB open!
+        let singles = http_request(addr, "GET", "/api/bulochka/study-sets/__single_evals__", None).await;
+        assert_eq!(singles.status, 200);
+        assert_eq!(singles.json()["items"].as_array().unwrap().len(), 2);
+
+        // 3. Global `/study-hands/{eval_key}` opens replayer, state, mark, and ask with NO DB loaded!
+        let sh = http_request(addr, "GET", &format!("/api/bulochka/study-hands/{eval_key}"), None).await;
+        assert_eq!(sh.status, 200);
+        assert!(sh.json()["steps"].as_array().unwrap().len() >= 5);
+        assert!(sh.json()["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["player_name"] == "LegacyHero" && s["is_target"] == true));
+
+        let sh_st = http_request(addr, "GET", &format!("/api/bulochka/study-hands/{eval_key}/state"), None).await;
+        assert_eq!(sh_st.status, 200);
+        assert_eq!(sh_st.json()["eligibility"]["can_ask"], true);
+        assert_eq!(sh_st.json()["eval"]["decisions"][0]["topic"], "Flop CBet Legacy");
+
+        let mk = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/mark",
+            Some(&serde_json::json!({
+                "study_eval_key": eval_key,
+                "reviewed": true,
+                "starred": true
+            })),
+        )
+        .await;
+        assert_eq!(mk.status, 200);
+        assert_eq!(mk.json()["updated"], true);
+
+        let sh_st2 = http_request(addr, "GET", &format!("/api/bulochka/study-hands/{eval_key}/state"), None).await;
+        assert_eq!(sh_st2.json()["eval_meta"]["reviewed"], true);
+        assert_eq!(sh_st2.json()["eval_meta"]["starred"], true);
+
+        let ask = http_request(
+            addr,
+            "POST",
+            &format!("/api/bulochka/study-hands/{eval_key}/ask"),
+            Some(&serde_json::json!({ "question": "Check river sizing?" })),
+        )
+        .await;
+        assert_eq!(ask.status, 200);
+        let ask_id = ask.json()["ask_id"].as_str().unwrap().to_string();
+        assert_eq!(ask_id, "ask_study_global_1");
+        let ask_poll = http_request(addr, "GET", &format!("/api/bulochka/ask/{ask_id}"), None).await;
+        assert_eq!(ask_poll.status, 200);
+        assert_eq!(ask_poll.json()["status"], "done");
+        assert_eq!(ask_poll.json()["answer_md"], "Global study ask answer");
+
+        // 4. Activate clean DB B (0 study sets / 0 evals) -> cross-DB eval lookup & zero double charge!
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_b_path.display().to_string(),
+                    "create_if_missing": false,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let b_hand_st = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/hands/{uid_a_in_b}?target_player_id={pid_a_in_b}"),
+            None,
+        )
+        .await;
+        assert_eq!(b_hand_st.status, 200);
+        assert_eq!(b_hand_st.json()["eval"]["decisions"][0]["topic"], "Flop CBet Legacy");
+
+        let b_eval = http_request(
+            addr,
+            "POST",
+            &format!("/api/bulochka/hands/{uid_a_in_b}/evaluate"),
+            Some(&serde_json::json!({ "target_player_id": pid_a_in_b })),
+        )
+        .await;
+        assert_eq!(b_eval.status, 200);
+        assert_eq!(b_eval.json()["cached_locally"], true);
+        assert_eq!(b_eval.json()["charged"], 0);
+        assert_eq!(eval_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // 5. Deleting migrated set must NOT resurrect!
+        let del = http_request(addr, "DELETE", "/api/bulochka/study-sets/study_legacy_1", None).await;
+        assert_eq!(del.status, 200);
+        assert_eq!(del.json()["deleted"], true);
+        let ls_after = http_request(addr, "GET", "/api/bulochka/study-sets", None).await;
+        assert_eq!(ls_after.status, 200);
+        assert!(ls_after.json()["sets"].as_array().unwrap().is_empty());
+
+        mock_handle.abort();
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
     async fn stat_builder_preview_custom_crud_and_add_stat_to_popup_end_to_end() {
         let tmp = TempDir::new("sb_e2e");
         let cfg_path = tmp.0.join("global_config.sqlite");
@@ -7468,6 +7873,276 @@ Seat 3: OppB (big blind) showed [Kc Jc] and won (225)
         .await;
         let valid_text = String::from_utf8_lossy(&valid.body);
         assert_eq!(valid.status, 200, "valid game_types=['nlh'] failed: {valid_text}");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn live_v5042_stats_def_catalog_strict_inspect_and_expr_min_sample() {
+        let tmp = TempDir::new("v5042_http");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("v5042.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({ "path": db_path.display().to_string(), "create_if_missing": true })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string(), "threads": 2 })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 1. Custom stat strict validation + group preservation
+        let bad_kind = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "BAD_KIND",
+                "kind": "bogus",
+                "plain": { "scope": "Preflop" }
+            })),
+        )
+        .await;
+        assert!(bad_kind.status == 400 || bad_kind.status == 422);
+
+        let bad_top = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "BAD_TOP",
+                "kind": "plain",
+                "unexpected_top_key": true,
+                "plain": { "scope": "Preflop" }
+            })),
+        )
+        .await;
+        assert!(bad_top.status == 400 || bad_top.status == 422);
+
+        let bad_plain = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "BAD_PLAIN_KEY",
+                "kind": "plain",
+                "plain": { "scope": "Preflop", "bogus_plain_field": 1 }
+            })),
+        )
+        .await;
+        assert!(bad_plain.status == 400 || bad_plain.status == 422);
+
+        let save_plain = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "CS_V5042_FLOP",
+                "name": "Custom Flop Group",
+                "kind": "plain",
+                "group": "MyExploits",
+                "plain": {
+                    "scope": "Flop",
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(save_plain.status, 200, "save custom plain: {}", String::from_utf8_lossy(&save_plain.body));
+
+        let save_expr = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "CS_V5042_VPIP_MINUS_PFR",
+                "name": "VPIP minus PFR",
+                "kind": "expression",
+                "group": "MyExploits",
+                "expression": { "formula": "Value(VPIP) - Value(PFR)" }
+            })),
+        )
+        .await;
+        assert_eq!(save_expr.status, 200, "save custom expr: {}", String::from_utf8_lossy(&save_expr.body));
+
+        // 2. GET /api/stats/catalog returns all 79 numeric_fields + custom group
+        let cat = http_request(addr, "GET", "/api/stats/catalog", None).await;
+        assert_eq!(cat.status, 200);
+        let cat_j = cat.json();
+        let fields = cat_j["numeric_fields"].as_array().unwrap();
+        assert_eq!(fields.len(), 79, "catalog must expose all 79 canonical numeric fields");
+        assert!(fields.iter().any(|v| v == "facing_effective_bet_bb"));
+        assert!(fields.iter().any(|v| v == "bounty_units"));
+        let cs_entry = cat_j["stats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == "CS_V5042_FLOP")
+            .expect("custom plain stat must appear in catalog");
+        assert_eq!(cs_entry["group"], "MyExploits");
+
+        // 3. GET /api/stats/def/{stat_id}
+        let def_vpip = http_request(addr, "GET", "/api/stats/def/VPIP", None).await;
+        assert_eq!(def_vpip.status, 200);
+        let def_vpip_j = def_vpip.json();
+        assert_eq!(def_vpip_j["id"], "VPIP");
+        assert_eq!(def_vpip_j["kind"], "plain");
+        assert_eq!(def_vpip_j["scope"], "hand");
+        assert_eq!(def_vpip_j["is_custom"], false);
+        assert!(def_vpip_j["opp"].is_object() || def_vpip_j["opp"].is_string());
+
+        let def_rfi = http_request(addr, "GET", "/api/stats/def/RFI", None).await;
+        assert_eq!(def_rfi.status, 200);
+        assert_eq!(def_rfi.json()["scope"], "preflop");
+
+        let def_plain = http_request(addr, "GET", "/api/stats/def/CS_V5042_FLOP", None).await;
+        assert_eq!(def_plain.status, 200);
+        let def_plain_j = def_plain.json();
+        assert_eq!(def_plain_j["group"], "MyExploits");
+        assert_eq!(def_plain_j["scope"], "flop");
+        assert_eq!(def_plain_j["is_custom"], true);
+        assert!(def_plain_j["custom_spec"].is_object());
+
+        let def_expr = http_request(addr, "GET", "/api/stats/def/CS_V5042_VPIP_MINUS_PFR", None).await;
+        assert_eq!(def_expr.status, 200);
+        let def_expr_j = def_expr.json();
+        assert_eq!(def_expr_j["kind"], "expression");
+        assert_eq!(def_expr_j["group"], "MyExploits");
+        assert_eq!(def_expr_j["formula"], "Value(VPIP) - Value(PFR)");
+        assert_eq!(def_expr_j["referenced_stat_ids"], serde_json::json!(["VPIP", "PFR"]));
+
+        let def_missing = http_request(addr, "GET", "/api/stats/def/NO_SUCH_STAT_XYZ", None).await;
+        assert_eq!(def_missing.status, 404);
+
+        // 4. POST /api/stats/inspect strict schema + showdown counts + hands_only scope/stat_skipped
+        let bad_inspect = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "VPIP",
+                "subject": { "kind": "all" },
+                "bogus_param": 123
+            })),
+        )
+        .await;
+        assert!(bad_inspect.status == 400 || bad_inspect.status == 422);
+
+        let insp_vpip = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "VPIP",
+                "subject": { "kind": "all" }
+            })),
+        )
+        .await;
+        assert_eq!(insp_vpip.status, 200);
+        let insp_vpip_j = insp_vpip.json();
+        assert_eq!(insp_vpip_j["stat_skipped"], false);
+        assert_eq!(insp_vpip_j["stat_scope"], "hand");
+        assert!(insp_vpip_j["stat"]["won_any_pot"].as_u64().unwrap() >= 1);
+        assert!(insp_vpip_j["stat"]["went_to_sd"].as_u64().unwrap() >= 1);
+        assert!(insp_vpip_j["stat"]["won_at_sd"].as_u64().unwrap() >= 1);
+
+        let insp_hands_only = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CS_V5042_FLOP",
+                "subject": { "kind": "all" },
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(insp_hands_only.status, 200);
+        let insp_ho_j = insp_hands_only.json();
+        assert_eq!(insp_ho_j["stat_skipped"], true);
+        assert_eq!(insp_ho_j["stat_scope"], "flop");
+
+        // 5. Custom popup display_metric validation + Expression BoundStat default metric & min_sample
+        let bad_pop = http_request(
+            addr,
+            "POST",
+            "/api/popups",
+            Some(&serde_json::json!({
+                "name": "BadMetricPop",
+                "pages": [{
+                    "id": "p1",
+                    "title": "Main",
+                    "path": "Main",
+                    "tab_id": 1,
+                    "rows": 1,
+                    "cols": 1,
+                    "cells": [{
+                        "row": 0, "col": 0, "row_span": 1, "col_span": 1,
+                        "content": { "kind": "bound_stat", "stat_key": "VPIP", "display_metric": "not_a_metric" },
+                        "style": {}
+                    }]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(bad_pop.status, 400);
+
+        let good_pop = http_request(
+            addr,
+            "POST",
+            "/api/popups",
+            Some(&serde_json::json!({
+                "name": "ExprMinSamplePop",
+                "pages": [{
+                    "id": "p1",
+                    "title": "Main",
+                    "path": "Main",
+                    "tab_id": 1,
+                    "rows": 1,
+                    "cols": 1,
+                    "cells": [{
+                        "row": 0, "col": 0, "row_span": 1, "col_span": 1,
+                        "content": { "kind": "bound_stat", "stat_key": "CS_V5042_VPIP_MINUS_PFR" },
+                        "style": { "min_sample": 50 }
+                    }]
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(good_pop.status, 200, "create popup: {}", String::from_utf8_lossy(&good_pop.body));
+        let pop_id = good_pop.json()["popup"]["popup_id"].as_i64().unwrap();
+
+        let eval_pop = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{pop_id}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+        )
+        .await;
+        assert_eq!(eval_pop.status, 200);
+        let eval_j = eval_pop.json();
+        let cell = eval_j["cells"].as_object().unwrap().values().next().unwrap();
+        assert_eq!(cell["no_data"], false);
+        assert!(cell["value"].as_f64().is_some());
+        assert_eq!(cell["below_min_sample"], true, "expr min_sample=50 on small DB must flag below_min_sample");
 
         srv_handle.abort();
     }

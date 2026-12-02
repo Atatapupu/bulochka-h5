@@ -2609,8 +2609,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           <label className="pots-field-col">
             <span>
               {tr(
-                'Папка (пусто — корень, либо через /, например Постфлоп/Стас)',
-                'Folder (empty for root, or nested e.g. Postflop/Stas)'
+                'Папка (вложенные через /)',
+                'Folder (use / for nested)'
               )}
             </span>
             <input
@@ -2628,7 +2628,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           </label>
           {saveModalMode === 'preset' ? (
             <label className="pots-field-col">
-              <span>{tr('Заметка (необязательно)', 'Description (optional)')}</span>
+              <span>{tr('Заметка', 'Note')}</span>
               <input
                 className="pd-input"
                 value={saveDesc}

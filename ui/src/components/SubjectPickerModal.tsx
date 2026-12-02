@@ -87,10 +87,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
 
   const handleDeleteAlias = async (a: AliasDto) => {
     const ok = window.confirm(
-      tr(
-        `Удалить глобальный алиас «${a.name}»? Он исчезнет из всех баз.`,
-        `Delete global alias "${a.name}"? It will be removed from all databases.`
-      )
+      tr(`Удалить алиас «${a.name}»?`, `Delete alias "${a.name}"?`)
     );
     if (!ok) return;
     try {
@@ -110,7 +107,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
     if (!targetPath) {
       try {
         const picked = await api.pickFolder({
-          title: tr('Выберите папку Hand2Note 3 Config (с .alias)', 'Select Hand2Note 3 Config Folder (.alias)'),
+          title: tr('Папка Hand2Note 3 Config', 'Hand2Note 3 Config Folder'),
         });
         if (picked.cancelled || !picked.path) return;
         targetPath = cleanPath(picked.path);
@@ -132,8 +129,8 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
         res.imported > 0 ? 'good' : 'info',
         res.imported > 0
           ? tr(
-              `Импортировано алиасов H2N3: ${res.imported} (${res.total_member_links} связей) — сохранены для всех баз`,
-              `Imported ${res.imported} H2N3 aliases (${res.total_member_links} links) — saved globally`
+              `Импортировано алиасов: ${res.imported} (${res.total_member_links} связей)`,
+              `Imported ${res.imported} aliases (${res.total_member_links} links)`
             )
           : tr(
               'В указанной папке H2N3 Config не найдено файлов .alias',
@@ -605,8 +602,8 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                 <div className="pd-empty" style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
                   <span>
                     {tr(
-                      'Алиасов пока нет — объедините свои ники с разных румов, аккаунты учеников или группу регов. Алиасы сохраняются глобально для всех баз.',
-                      'No aliases yet — combine your accounts across rooms, student profiles, or reg groups. Aliases are saved globally across all databases.'
+                      'Алиасов пока нет. Объедините несколько ников в один профиль.',
+                      'No aliases yet. Combine multiple nicknames into one profile.'
                     )}
                   </span>
                   <div style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
@@ -665,8 +662,8 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
               {cohorts.length === 0 ? (
                 <div className="pd-empty">
                   {tr(
-                    'Когорт нет — создайте динамическую когорту в разделе «Базы».',
-                    'No cohorts yet — create a dynamic cohort in the Databases tab.'
+                    'Когорт пока нет. Создайте их во вкладке «Базы».',
+                    'No cohorts yet. Create one in Databases.'
                   )}
                 </div>
               ) : null}

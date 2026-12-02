@@ -568,6 +568,8 @@ pub struct AppState {
     pub bulochka_account_cache: Mutex<Option<crate::handlers_bulochka::BulochkaAccountDto>>,
     /// Global database-independent Bulochka Vychitka cabinet store (`bulochka_cabinet.sqlite`).
     pub bulochka_cabinet: Mutex<BulochkaCabinetStore>,
+    /// One-time guard ensuring known `.pddb` DBs' legacy study sets & `/evaluate` cache migrated globally.
+    pub legacy_study_dbs_migrated: Mutex<bool>,
     /// Background auto-import watch-folders runtime status & scan lock.
     pub auto_import: Arc<crate::handlers_auto_import::AutoImportRuntime>,
     /// Verified signed updates cache (`GET/POST /api/updates/*`).
@@ -664,6 +666,7 @@ impl AppState {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             bulochka_account_cache: Mutex::new(None),
             bulochka_cabinet: Mutex::new(cabinet_store),
+            legacy_study_dbs_migrated: Mutex::new(false),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),
             last_config_data_version: AtomicI64::new(initial_config_data_version),
@@ -680,6 +683,13 @@ impl AppState {
                     )
                 })?;
         }
+
+        let state_bg = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("pd-study-migrate".into())
+            .spawn(move || {
+                crate::handlers_bulochka::ensure_all_known_study_dbs_migrated(&state_bg);
+            });
 
         Ok(state)
     }
@@ -885,6 +895,7 @@ impl AppState {
         }
         let _ = self.migrate_legacy_db_popups_if_needed(&db);
         let _ = self.migrate_legacy_db_aliases_if_needed(&db, &norm);
+        let _ = crate::handlers_bulochka::migrate_live_db_study_data_if_needed(self, &db, &norm);
         let canonical_norm = Self::normalize_db_path(&norm);
         crate::importer::cleanup_db_import_tmp(&canonical_norm);
         self.update_cached_db_meta(
@@ -1860,11 +1871,11 @@ impl AppState {
         let mut reg = (*self.default_registry).clone();
         if let Ok(cfg) = self.global_config.lock() {
             if let Ok(customs) = cfg.list_custom_stats(None) {
-                let pairs: Vec<(&str, &str)> = customs
+                let triples: Vec<(&str, &str, &str)> = customs
                     .iter()
-                    .map(|rec| (rec.stat_id.as_str(), rec.spec_json.as_str()))
+                    .map(|rec| (rec.stat_id.as_str(), rec.category.as_str(), rec.spec_json.as_str()))
                     .collect();
-                pd_stats::compile_custom_stats_two_pass(&mut reg, &pairs);
+                pd_stats::compile_custom_stats_two_pass_with_groups(&mut reg, &triples);
             }
         }
         reg

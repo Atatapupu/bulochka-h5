@@ -25,13 +25,13 @@ use pd_model::{
     Room, Street, UNIT_SCALE,
 };
 use pd_stats::{
-    build_plain_stat_from_spec, canonical_pack, compile_custom_stat_spec_into_registry,
-    compile_custom_stats_two_pass, compute_cell_distribution_cancellable,
+    build_plain_stat_from_spec, canonical_pack, compile_custom_stat_spec_into_registry_with_group,
+    compile_custom_stats_two_pass_with_groups, compute_cell_distribution_cancellable,
     compute_cell_distribution_with_hands_cancellable, default_registry, portrait_cubes_pack,
     query_stat_hands_cancellable, query_stat_hands_with_minus_set_cancellable,
     CellDistributionRequest, CustomStatStoredSpec, DrilldownFilter, ExpressionBuilderSpec,
     ExpressionStatDef, HandSet, InlineDrilldownSpec, PlainBuilderSpec, QueryFilter, SizingBasis,
-    StatDef, StatEngine, StatRegistry, StatValueMode, Subject,
+    StatDef, StatEngine, StatRegistry, StatValueMode, Subject, CANONICAL_NUMERIC_FIELDS,
 };
 use pd_storage::{default_global_config_path, CustomStatRecord, Database, GlobalConfigStore};
 use serde_json::Value;
@@ -1252,11 +1252,11 @@ fn merge_config_and_popup_into_registry(
         }
     }
     if let Ok(customs) = cfg.list_custom_stats(None) {
-        let pairs: Vec<(&str, &str)> = customs
+        let triples: Vec<(&str, &str, &str)> = customs
             .iter()
-            .map(|r| (r.stat_id.as_str(), r.spec_json.as_str()))
+            .map(|r| (r.stat_id.as_str(), r.category.as_str(), r.spec_json.as_str()))
             .collect();
-        compile_custom_stats_two_pass(reg, &pairs);
+        compile_custom_stats_two_pass_with_groups(reg, &triples);
     }
 }
 
@@ -2263,34 +2263,6 @@ pub extern "C" fn pd_detect_behavioral_json(
 // Offline Catalog, Stat Preview, Custom Stats & Popups CRUD (No HTTP Required)
 // ============================================================================
 
-const FFI_NUMERIC_FIELDS: &[&str] = &[
-    "eff_stack",
-    "own_stack",
-    "eff_stack_vpiped",
-    "pairwise_stack",
-    "starting_stack",
-    "pot_before_bb",
-    "street_initial_pot_bb",
-    "spr",
-    "to_call_bb",
-    "amount_bb",
-    "effective_amount_bb",
-    "open_to_bb",
-    "size_to_pot_pct",
-    "size_to_pot_bp",
-    "raise_x",
-    "facing_bet_bb",
-    "n_bets",
-    "n_callers",
-    "n_players",
-    "n_flop",
-    "n_active",
-    "time_ms",
-    "net_bb",
-    "ev_net_bb",
-    "ev_from_node_bb",
-];
-
 fn parse_optional_json_req(req_json: *const c_char, fn_name: &str) -> Result<Value, String> {
     match cstr_to_opt_str(req_json, fn_name)? {
         Some(s) if !s.trim().is_empty() => {
@@ -2382,7 +2354,7 @@ pub extern "C" fn pd_stats_catalog_json(req_json: *const c_char) -> *mut c_char 
         ok_value(serde_json::json!({
             "ok": true,
             "stats": stats,
-            "numeric_fields": FFI_NUMERIC_FIELDS,
+            "numeric_fields": CANONICAL_NUMERIC_FIELDS,
         }))
     })
 }
@@ -2655,7 +2627,12 @@ pub extern "C" fn pd_save_custom_stat_json(req_json: *const c_char) -> *mut c_ch
             .unwrap_or("plain");
         let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
             "expression" | "expr" => "expression".to_string(),
-            _ => "plain".to_string(),
+            "plain" | "" => "plain".to_string(),
+            other => {
+                return err_json(format!(
+                    "pd_save_custom_stat_json: unknown kind '{other}' (expected 'plain' or 'expression')"
+                ));
+            }
         };
         let group = req
             .get("group")
@@ -2703,7 +2680,9 @@ pub extern "C" fn pd_save_custom_stat_json(req_json: *const c_char) -> *mut c_ch
         // Validate spec compilation before touching SQLite on disk.
         let mut reg = default_registry();
         merge_custom_stats_from_config(&mut reg, &req);
-        if let Err(e) = compile_custom_stat_spec_into_registry(&mut reg, stat_id, &spec_json) {
+        if let Err(e) =
+            compile_custom_stat_spec_into_registry_with_group(&mut reg, stat_id, &group, &spec_json)
+        {
             return err_json(format!("custom stat compile error: {e}"));
         }
 
@@ -3555,7 +3534,7 @@ mod tests {
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
-            assert!(cat0["numeric_fields"].as_array().unwrap().len() >= 20);
+            assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 79);
             assert!(cat0["stats"].as_array().unwrap().iter().any(|s| s["id"] == "VPIP"));
 
             // 2. Preview plain stat (all-in OR-union works + sample hands)

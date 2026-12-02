@@ -949,6 +949,38 @@ export const api = {
       }
     ),
 
+  bulochkaStudyHand: (evalKey: string, signal?: AbortSignal) =>
+    requestJson<HandDetailResponse>(
+      `/api/bulochka/study-hands/${encodeURIComponent(evalKey)}`,
+      { signal }
+    ),
+
+  bulochkaStudyHandState: (evalKey: string, signal?: AbortSignal) =>
+    requestJson<BulochkaHandStateResponse>(
+      `/api/bulochka/study-hands/${encodeURIComponent(evalKey)}/state`,
+      { signal }
+    ),
+
+  bulochkaStudyHandAsk: (
+    evalKey: string,
+    payload: {
+      question?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      lang?: 'ru' | 'en';
+      thread_id?: string | null;
+      focus_dec_index?: number | null;
+      player?: string | null;
+    }
+  ) =>
+    requestJson<BulochkaHandAskRecord>(
+      `/api/bulochka/study-hands/${encodeURIComponent(evalKey)}/ask`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
   bulochkaVychitkaPreview: (payload: VychitkaSelectionRequest, signal?: AbortSignal) =>
     requestJson<VychitkaPreviewResponse>('/api/bulochka/vychitka/preview', {
       method: 'POST',
@@ -1028,6 +1060,7 @@ export const api = {
   bulochkaVychitkaMark: (payload: {
     hand_uid?: number;
     cabinet_hand_id?: string;
+    study_eval_key?: string;
     hero_player_id?: number | null;
     reviewed?: boolean;
     starred?: boolean;
@@ -1072,13 +1105,14 @@ export const api = {
 
   bulochkaStudySetDetail: (
     setId: string,
-    opts?: { hero_player_id?: number | null; alias_id?: number | null },
+    opts?: { hero_player_id?: number | null; alias_id?: number | null; hero_nick?: string | null },
     signal?: AbortSignal
   ) =>
     requestJson<StudySetDetailResponse>(
       `/api/bulochka/study-sets/${encodeURIComponent(setId)}${buildQuery({
         hero_player_id: opts?.hero_player_id,
         alias_id: opts?.alias_id,
+        hero_nick: opts?.hero_nick,
       })}`,
       { signal }
     ),

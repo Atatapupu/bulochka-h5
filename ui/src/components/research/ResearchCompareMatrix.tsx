@@ -1289,8 +1289,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 aria-expanded={saveTplOpen}
                 onClick={() => setSaveTplOpen((v) => !v)}
                 title={tr(
-                  'Сохранить текущий набор статов как общий шаблон для всех баз (входит в .pdpack.json)',
-                  'Save current stat set as a global template across all DBs (included in .pdpack.json)'
+                  'Сохранить набор статов как шаблон',
+                  'Save stat set as template'
                 )}
               >
                 <BookmarkPlus size={13} />
@@ -1299,11 +1299,11 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
               {saveTplOpen ? (
                 <div className="cmp-add-popover cmp-tpl-popover" role="dialog" aria-label={tr('Сохранить шаблон матрицы', 'Save matrix template')}>
-                  <b style={{ fontSize: 12.5 }}>{tr('Новый общий шаблон матрицы', 'New Global Matrix Template')}</b>
+                  <b style={{ fontSize: 12.5 }}>{tr('Новый шаблон матрицы', 'New Matrix Template')}</b>
                   <span className="faint" style={{ fontSize: 11.5 }}>
                     {tr(
-                      `Сохранит ${activeStats.length} выбранных статов в общий config.sqlite — доступен в любой базе.`,
-                      `Saves ${activeStats.length} selected stats in shared config.sqlite — available in every database.`
+                      `Статов в наборе: ${activeStats.length}`,
+                      `Stats in set: ${activeStats.length}`
                     )}
                   </span>
                   <input
@@ -1316,7 +1316,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                         void handleSaveMatrixTemplate();
                       }
                     }}
-                    placeholder={tr('Название (например, MTT Postflop)', 'Name (e.g. MTT Postflop)')}
+                    placeholder={tr('Название шаблона', 'Template name')}
                     autoFocus
                   />
                   <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>

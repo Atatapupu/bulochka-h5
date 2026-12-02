@@ -5,21 +5,22 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CancelOnDrop};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 pub use pd_h2n::resolve_stat_id_in_registry;
 use pd_model::{ev_flags, ActionKind, Card, Street};
 pub use pd_stats::{
     build_plain_stat_from_spec, compile_custom_stat_spec_into_registry,
-    compile_custom_stats_two_pass, CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
+    compile_custom_stat_spec_into_registry_with_group, compile_custom_stats_two_pass,
+    CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
 };
 use pd_stats::{
     combo_169_label, compute_cell_distribution_with_hands_cancellable, is_identity_value_expr,
     query_stat_hands_with_minus_set_cancellable, BxCounts, CellDistributionRequest,
     DrilldownEntry, DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec,
-    InlineDrilldownSpec, Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, SizingBasis,
-    StatDef, StatEngine, StatRegistry, StatScope, StatValueMode, H2N_STRENGTH_META,
-    H2N_STRENGTH_SLOTS,
+    InlineDrilldownSpec, Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, Pred,
+    SizingBasis, StatDef, StatEngine, StatRegistry, StatScope, StatValueMode,
+    CANONICAL_NUMERIC_FIELDS, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
 };
 use pd_storage::Database;
 use serde::{Deserialize, Serialize};
@@ -85,33 +86,7 @@ pub async fn stats_catalog(
             }
         }
 
-        let numeric_fields = vec![
-            "eff_stack",
-            "own_stack",
-            "eff_stack_vpiped",
-            "pairwise_stack",
-            "starting_stack",
-            "pot_before_bb",
-            "street_initial_pot_bb",
-            "spr",
-            "to_call_bb",
-            "amount_bb",
-            "effective_amount_bb",
-            "open_to_bb",
-            "size_to_pot_pct",
-            "size_to_pot_bp",
-            "raise_x",
-            "facing_bet_bb",
-            "n_bets",
-            "n_callers",
-            "n_players",
-            "n_flop",
-            "n_active",
-            "time_ms",
-            "net_bb",
-            "ev_net_bb",
-            "ev_from_node_bb",
-        ];
+        let numeric_fields = CANONICAL_NUMERIC_FIELDS.to_vec();
 
         StatsCatalogResponse {
             stats,
@@ -489,6 +464,7 @@ fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto 
 // ============================================================================
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct InspectStatRequest {
     #[serde(default)]
     pub popup_id: Option<i64>,
@@ -783,6 +759,7 @@ pub struct ExpressionComponentDto {
 #[derive(Clone, Serialize)]
 pub struct InspectStatResponse {
     pub stat_scope: &'static str,
+    pub stat_skipped: bool,
     pub stat: StatSummaryDto,
     pub extended: ExtendedStatDto,
     pub histograms: Vec<SizingHistogramDto>,
@@ -1112,6 +1089,7 @@ pub async fn inspect_stat(
                 .ok_or_else(|| ApiError::internal("expression stat produced no result"))?;
             return Ok(InspectStatResponse {
                 stat_scope: "hand",
+                stat_skipped: false,
                 stat: StatSummaryDto::from_result(stat_res, metric, decimals),
                 extended: build_empty_extended_dto(),
                 histograms: Vec::new(),
@@ -1181,6 +1159,11 @@ pub async fn inspect_stat(
                 .into_iter()
                 .map(|e| enrich_drilldown_entry(&db, e))
                 .collect();
+            let hands_only_scope = match registry.get(&resolved_stat_id) {
+                Some(StatDef::Plain(p)) => stat_scope_slug(p.scope),
+                Some(StatDef::Expression(_)) => "expression",
+                None => "hand",
+            };
             let empty_stat = StatSummaryDto {
                 stat_id: resolved_stat_id,
                 actions: 0,
@@ -1202,7 +1185,8 @@ pub async fn inspect_stat(
                 won_at_sd: 0,
             };
             let resp = InspectStatResponse {
-                stat_scope: "hand",
+                stat_scope: hands_only_scope,
+                stat_skipped: true,
                 stat: empty_stat,
                 extended: build_empty_extended_dto(),
                 histograms: Vec::new(),
@@ -1278,6 +1262,7 @@ pub async fn inspect_stat(
                 }
                 let resp = InspectStatResponse {
                     stat_scope: "expression",
+                    stat_skipped: false,
                     stat: stat_dto,
                     extended: build_empty_extended_dto(),
                     histograms: Vec::new(),
@@ -1558,6 +1543,7 @@ pub async fn inspect_stat(
 
         let resp = InspectStatResponse {
             stat_scope: stat_scope_slug(dist.stat_scope),
+            stat_skipped: false,
             stat: stat_dto,
             extended: extended_dto,
             histograms,
@@ -1795,6 +1781,7 @@ pub struct ListCustomStatsResponse {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpsertCustomStatRequest {
     pub stat_id: String,
     #[serde(default)]
@@ -1867,7 +1854,12 @@ pub async fn upsert_custom_stat(
         .to_string();
     let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
         "expression" | "expr" => "expression".to_string(),
-        _ => "plain".to_string(),
+        "plain" | "" => "plain".to_string(),
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "unknown custom stat kind '{other}' (expected 'plain' or 'expression')"
+            )));
+        }
     };
     let group = {
         let g = req.group.trim();
@@ -1897,7 +1889,7 @@ pub async fn upsert_custom_stat(
     let dto = tokio::task::spawn_blocking(move || -> ApiResult<CustomStatDto> {
         // Validate compiling into registry BEFORE persisting!
         let mut reg = state.build_registry_with_custom_stats();
-        compile_custom_stat_spec_into_registry(&mut reg, &stat_id, &spec_json)?;
+        compile_custom_stat_spec_into_registry_with_group(&mut reg, &stat_id, &group, &spec_json)?;
 
         let rec = {
             let mut cfg = state
@@ -1943,6 +1935,113 @@ pub async fn delete_custom_stat(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(DeleteCustomStatResponse { deleted, stat_id }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct StatDefQuery {
+    #[serde(default)]
+    pub popup_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct StatDefResponse {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+    pub description: String,
+    pub kind: &'static str,
+    pub is_custom: bool,
+    pub scope: Option<&'static str>,
+    pub value_mode: &'static str,
+    pub every_decision: Option<bool>,
+    pub opp: Option<Pred>,
+    pub act: Option<Pred>,
+    pub formula: Option<String>,
+    pub referenced_stat_ids: Vec<String>,
+    pub custom_spec: Option<serde_json::Value>,
+}
+
+/// Returns the canonical AST/formula definition of any built-in, custom, or H2N3 popup stat.
+pub async fn get_stat_definition(
+    State(state): State<Arc<AppState>>,
+    AxumPath(raw_stat_id): AxumPath<String>,
+    Query(q): Query<StatDefQuery>,
+) -> ApiResult<Json<StatDefResponse>> {
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StatDefResponse> {
+        let cached_popup = match q.popup_id {
+            Some(pid) => Some(state.load_cached_popup(pid)?),
+            None if looks_like_h2n_stat_id(&raw_stat_id) => {
+                state.find_popup_for_stat(&raw_stat_id)?
+            }
+            None => None,
+        };
+        let fallback_registry;
+        let registry: &StatRegistry = match cached_popup.as_deref() {
+            Some(cp) => &cp.registry,
+            None => {
+                fallback_registry = state.build_registry_with_custom_stats();
+                &fallback_registry
+            }
+        };
+
+        let resolved_id = resolve_stat_id_in_registry(registry, &raw_stat_id)
+            .ok_or_else(|| ApiError::not_found(format!("stat '{}' not found", raw_stat_id)))?;
+        let def = registry
+            .get(&resolved_id)
+            .ok_or_else(|| ApiError::not_found(format!("stat '{}' not found", resolved_id)))?;
+
+        let custom_rec = state
+            .global_config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.get_custom_stat(&resolved_id).ok().flatten());
+        let is_custom = custom_rec.is_some();
+        let custom_spec = custom_rec
+            .and_then(|rec| serde_json::from_str::<serde_json::Value>(&rec.spec_json).ok());
+
+        Ok(match def {
+            StatDef::Plain(p) => StatDefResponse {
+                id: p.id.clone(),
+                label: p.label.clone(),
+                group: p.group.clone(),
+                description: p.description.clone(),
+                kind: "plain",
+                is_custom,
+                scope: Some(stat_scope_slug(p.scope)),
+                value_mode: match p.value_mode {
+                    StatValueMode::Frequency => "frequency",
+                    StatValueMode::Mean { .. } => "mean",
+                    StatValueMode::Count => "count",
+                },
+                every_decision: Some(p.every_decision),
+                opp: Some(p.opp.clone()),
+                act: Some(p.act.clone()),
+                formula: None,
+                referenced_stat_ids: Vec::new(),
+                custom_spec,
+            },
+            StatDef::Expression(e) => StatDefResponse {
+                id: e.id.clone(),
+                label: e.label.clone(),
+                group: e.group.clone(),
+                description: e.description.clone(),
+                kind: "expression",
+                is_custom,
+                scope: None,
+                value_mode: "expression",
+                every_decision: None,
+                opp: None,
+                act: None,
+                formula: Some(e.formula.clone()),
+                referenced_stat_ids: e.referenced_stat_ids().unwrap_or_default(),
+                custom_spec,
+            },
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
 }
 
 // ============================================================================

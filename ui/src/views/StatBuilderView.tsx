@@ -591,8 +591,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   const [gameFormat, setGameFormat] = useState<'any' | 'cash' | 'mtt' | 'pko'>('any');
   const [facingAllin, setFacingAllin] = useState<'any' | 'yes' | 'no'>('any');
   const [raiseAvailable, setRaiseAvailable] = useState<'any' | 'yes' | 'no'>('any');
+  const [raiseNonAllinAvailable, setRaiseNonAllinAvailable] = useState<'any' | 'yes' | 'no'>('any');
+  const [unopened, setUnopened] = useState<'any' | 'yes' | 'no'>('any');
+  const [openFirstIn, setOpenFirstIn] = useState<'any' | 'yes' | 'no'>('any');
+  const [aggrIsPfa, setAggrIsPfa] = useState<'any' | 'yes' | 'no'>('any');
+  const [hasHoleCards, setHasHoleCards] = useState<'any' | 'yes' | 'no'>('any');
+  const [heroPrevOnStreet, setHeroPrevOnStreet] = useState<string>('any');
   const [boardTextures, setBoardTextures] = useState<string[]>([]);
+  const [boardTexturesMode, setBoardTexturesMode] = useState<'all' | 'any'>('all');
+  const [excludeBoardTextures, setExcludeBoardTextures] = useState<string[]>([]);
   const [handClasses, setHandClasses] = useState<string[]>([]);
+  const [handClassesMode, setHandClassesMode] = useState<'any' | 'all'>('any');
+  const [excludeHandClasses, setExcludeHandClasses] = useState<string[]>([]);
+  const [comboRangesText, setComboRangesText] = useState('');
+  const [excludeComboRangesText, setExcludeComboRangesText] = useState('');
 
   // Expression mode
   const [exprFormula, setExprFormula] = useState('Value(VPIP) - Value(PFR)');
@@ -630,8 +642,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       (gameFormat !== 'any' ? 1 : 0) +
       (facingAllin !== 'any' ? 1 : 0) +
       (raiseAvailable !== 'any' ? 1 : 0) +
-      (boardTextures.length > 0 ? 1 : 0) +
-      (handClasses.length > 0 ? 1 : 0),
+      (raiseNonAllinAvailable !== 'any' ? 1 : 0) +
+      (unopened !== 'any' ? 1 : 0) +
+      (openFirstIn !== 'any' ? 1 : 0) +
+      (aggrIsPfa !== 'any' ? 1 : 0) +
+      (hasHoleCards !== 'any' ? 1 : 0) +
+      (heroPrevOnStreet !== 'any' ? 1 : 0) +
+      (boardTextures.length > 0 || excludeBoardTextures.length > 0 ? 1 : 0) +
+      (handClasses.length > 0 || excludeHandClasses.length > 0 ? 1 : 0) +
+      (comboRangesText.trim() ? 1 : 0) +
+      (excludeComboRangesText.trim() ? 1 : 0),
     [
       villainPositions,
       openerPositions,
@@ -639,8 +659,18 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       gameFormat,
       facingAllin,
       raiseAvailable,
+      raiseNonAllinAvailable,
+      unopened,
+      openFirstIn,
+      aggrIsPfa,
+      hasHoleCards,
+      heroPrevOnStreet,
       boardTextures,
+      excludeBoardTextures,
       handClasses,
+      excludeHandClasses,
+      comboRangesText,
+      excludeComboRangesText,
     ]
   );
 
@@ -683,23 +713,55 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         only_allin: onlyAllin,
         exclude_allin: excludeAllin,
         is_pfa: isPfa === 'any' ? null : isPfa === 'yes',
+        unopened: unopened === 'any' ? null : unopened === 'yes',
+        open_first_in: openFirstIn === 'any' ? null : openFirstIn === 'yes',
+        aggr_is_pfa: aggrIsPfa === 'any' ? null : aggrIsPfa === 'yes',
+        hero_prev_on_street: heroPrevOnStreet === 'any' ? null : heroPrevOnStreet,
         facing_allin: facingAllin === 'any' ? null : facingAllin === 'yes',
         raise_available: raiseAvailable === 'any' ? null : raiseAvailable === 'yes',
+        raise_nonallin_available:
+          raiseNonAllinAvailable === 'any' ? null : raiseNonAllinAvailable === 'yes',
+        has_hole_cards: hasHoleCards === 'any' ? null : hasHoleCards === 'yes',
         game_format: gameFormat,
         board_textures: boardTextures.length ? boardTextures : undefined,
+        board_textures_mode: boardTextures.length ? boardTexturesMode : undefined,
+        exclude_board_textures: excludeBoardTextures.length ? excludeBoardTextures : undefined,
         hand_classes: handClasses.length ? handClasses : undefined,
+        hand_classes_mode: handClasses.length ? handClassesMode : undefined,
+        exclude_hand_classes: excludeHandClasses.length ? excludeHandClasses : undefined,
+        combo_ranges: comboRangesText.trim()
+          ? comboRangesText
+              .split(/[\s,]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined,
+        exclude_combo_ranges: excludeComboRangesText.trim()
+          ? excludeComboRangesText
+              .split(/[\s,]+/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : undefined,
       };
     },
     [
       actionKinds,
+      aggrIsPfa,
       aggressorPositions,
       boardTextures,
+      boardTexturesMode,
+      comboRangesText,
       effectiveStatId,
       excludeAllin,
+      excludeBoardTextures,
+      excludeComboRangesText,
+      excludeHandClasses,
       facingAllin,
       fieldComps,
       gameFormat,
       handClasses,
+      handClassesMode,
+      hasHoleCards,
+      heroPrevOnStreet,
       ipMode,
       isPfa,
       lineAnchor,
@@ -707,14 +769,17 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       maxSizePct,
       minSizePct,
       onlyAllin,
+      openFirstIn,
       openerPositions,
       playersMode,
       positions,
       potTypes,
       raiseAvailable,
+      raiseNonAllinAvailable,
       scope,
       sizingBasis,
       statName,
+      unopened,
       villainPositions,
     ]
   );
@@ -915,8 +980,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     setGameFormat('any');
     setFacingAllin('any');
     setRaiseAvailable('any');
+    setRaiseNonAllinAvailable('any');
+    setUnopened('any');
+    setOpenFirstIn('any');
+    setAggrIsPfa('any');
+    setHasHoleCards('any');
+    setHeroPrevOnStreet('any');
     setBoardTextures([]);
+    setBoardTexturesMode('all');
+    setExcludeBoardTextures([]);
     setHandClasses([]);
+    setHandClassesMode('any');
+    setExcludeHandClasses([]);
+    setComboRangesText('');
+    setExcludeComboRangesText('');
     setAdvancedOpen(false);
     setPopupCellLabel('');
   };
@@ -960,8 +1037,31 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       p.facing_allin == null ? 'any' : p.facing_allin ? 'yes' : 'no';
     const nextRaiseAvail =
       p.raise_available == null ? 'any' : p.raise_available ? 'yes' : 'no';
+    const nextRaiseNaiAvail =
+      p.raise_nonallin_available == null ? 'any' : p.raise_nonallin_available ? 'yes' : 'no';
+    const nextUnopened = p.unopened == null ? 'any' : p.unopened ? 'yes' : 'no';
+    const nextOpenFirstIn =
+      p.open_first_in == null ? 'any' : p.open_first_in ? 'yes' : 'no';
+    const nextAggrIsPfa = p.aggr_is_pfa == null ? 'any' : p.aggr_is_pfa ? 'yes' : 'no';
+    const nextHasHoleCards =
+      p.has_hole_cards == null ? 'any' : p.has_hole_cards ? 'yes' : 'no';
+    const nextHeroPrev = p.hero_prev_on_street?.trim() || 'any';
     const nextTextures = Array.isArray(p.board_textures) ? p.board_textures : [];
+    const nextTexturesMode = p.board_textures_mode === 'any' ? 'any' : 'all';
+    const nextExclTextures = Array.isArray(p.exclude_board_textures)
+      ? p.exclude_board_textures
+      : [];
     const nextHands = Array.isArray(p.hand_classes) ? p.hand_classes : [];
+    const nextHandsMode = p.hand_classes_mode === 'all' ? 'all' : 'any';
+    const nextExclHands = Array.isArray(p.exclude_hand_classes)
+      ? p.exclude_hand_classes
+      : [];
+    const nextComboRanges = Array.isArray(p.combo_ranges)
+      ? p.combo_ranges.join(', ')
+      : '';
+    const nextExclComboRanges = Array.isArray(p.exclude_combo_ranges)
+      ? p.exclude_combo_ranges.join(', ')
+      : '';
     const hasAdv =
       nextVillains.length > 0 ||
       nextOpeners.length > 0 ||
@@ -969,8 +1069,18 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       nextFormat !== 'any' ||
       nextFacingAllin !== 'any' ||
       nextRaiseAvail !== 'any' ||
+      nextRaiseNaiAvail !== 'any' ||
+      nextUnopened !== 'any' ||
+      nextOpenFirstIn !== 'any' ||
+      nextAggrIsPfa !== 'any' ||
+      nextHasHoleCards !== 'any' ||
+      nextHeroPrev !== 'any' ||
       nextTextures.length > 0 ||
-      nextHands.length > 0;
+      nextExclTextures.length > 0 ||
+      nextHands.length > 0 ||
+      nextExclHands.length > 0 ||
+      nextComboRanges.length > 0 ||
+      nextExclComboRanges.length > 0;
 
     setMode('plain');
     setScope(nextScope);
@@ -996,8 +1106,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     setGameFormat(nextFormat);
     setFacingAllin(nextFacingAllin);
     setRaiseAvailable(nextRaiseAvail);
+    setRaiseNonAllinAvailable(nextRaiseNaiAvail);
+    setUnopened(nextUnopened);
+    setOpenFirstIn(nextOpenFirstIn);
+    setAggrIsPfa(nextAggrIsPfa);
+    setHasHoleCards(nextHasHoleCards);
+    setHeroPrevOnStreet(nextHeroPrev);
     setBoardTextures(nextTextures);
+    setBoardTexturesMode(nextTexturesMode);
+    setExcludeBoardTextures(nextExclTextures);
     setHandClasses(nextHands);
+    setHandClassesMode(nextHandsMode);
+    setExcludeHandClasses(nextExclHands);
+    setComboRangesText(nextComboRanges);
+    setExcludeComboRangesText(nextExclComboRanges);
     setAdvancedOpen(hasAdv);
 
     void runPreviewWithSpec('plain', {
@@ -1294,7 +1416,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         {/* Left: Visual Line / Formula Builder */}
         <section className="pd-panel scroll-col">
           <div className="pd-panel-head">
-            <h2 className="pd-panel-title">{tr('Конструктор статов', 'Stat Builder')}</h2>
+            <h2 className="pd-panel-title">{tr('Параметры', 'Setup')}</h2>
             <div className="pd-seg" role="group">
               <button
                 type="button"
@@ -1392,10 +1514,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 </div>
               ) : (
                 <div className="faint" style={{ fontSize: 11.5 }}>
-                  {tr(
-                    'Пока нет сохранённых статов — настройте фильтр или формулу и нажмите «Сохранить».',
-                    'No saved custom stats yet — configure below and click Save.'
-                  )}
+                  {tr('Сохранённых статов пока нет.', 'No saved stats yet.')}
                 </div>
               )}
               <div className="sb-presets-row">
@@ -1519,7 +1638,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 </div>
 
                 <div className="form-row">
-                  <label>{tr('Позиции игрока (пусто — все)', 'Player positions (empty = all)')}</label>
+                  <label>{tr('Позиции игрока', 'Hero positions')}</label>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                     {ALL_POSITIONS.map((p) => (
                       <button
@@ -1683,8 +1802,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     value={manualLineDsl}
                     onChange={(e) => setManualLineDsl(e.target.value)}
                     placeholder={tr(
-                      'Своя DSL-запись (необяз., напр.: O1.r H.c или pre:O1.r flop:O1.b)',
-                      'Custom line DSL (optional, e.g.: O1.r H.c or pre:O1.r flop:O1.b)'
+                      'Своя DSL-линия (напр. O1.r H.c)',
+                      'Custom DSL (e.g. O1.r H.c)'
                     )}
                     style={{ fontSize: 12 }}
                   />
@@ -1847,6 +1966,125 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           onChange={(val) => setRaiseAvailable(val as 'any' | 'yes' | 'no')}
                         />
                       </div>
+                      <div className="form-row">
+                        <label>{tr('Неолл-ин рейз доступен', 'Non-all-in raise avail')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Неолл-ин рейз доступен', 'Non-all-in raise available')}
+                          value={raiseNonAllinAvailable}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setRaiseNonAllinAvailable(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Неоткрытый банк (Unopened)', 'Unopened pot')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Неоткрытый банк', 'Unopened pot')}
+                          value={unopened}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setUnopened(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Первый вход рейзом (OFI)', 'Open First In')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Первый вход рейзом', 'Open First In')}
+                          value={openFirstIn}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setOpenFirstIn(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Агрессор = PFA', 'Aggressor is PFA')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Агрессор равен PFA', 'Aggressor is PFA')}
+                          value={aggrIsPfa}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setAggrIsPfa(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Карты игрока известны', 'Has hole cards')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Карты игрока известны', 'Has hole cards')}
+                          value={hasHoleCards}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'yes', label: tr('Да', 'Yes') },
+                            { value: 'no', label: tr('Нет', 'No') },
+                          ]}
+                          onChange={(val) => setHasHoleCards(val as 'any' | 'yes' | 'no')}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Пред. ход Hero на улице', 'Hero prev on street')}</label>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Предыдущий ход Hero на улице', 'Hero previous action on street')}
+                          value={heroPrevOnStreet}
+                          options={[
+                            { value: 'any', label: tr('Не важно', 'Any') },
+                            { value: 'empty', label: tr('Ещё не ходил', 'Empty') },
+                            { value: 'check', label: tr('Чек', 'Check') },
+                            { value: 'empty_or_check', label: tr('Не ходил / чек', 'Empty or check') },
+                            { value: 'has_bet_or_raise', label: tr('Уже бетил / рейзил', 'Bet / Raise') },
+                            { value: 'has_call', label: tr('Коллил', 'Called') },
+                            { value: 'non_empty', label: tr('Уже действовал', 'Acted before') },
+                          ]}
+                          onChange={(val) => setHeroPrevOnStreet(val)}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="sb-core-grid">
+                      <div className="form-row">
+                        <label>{tr('Диапазон рук (169)', 'Combo range (169)')}</label>
+                        <input
+                          className="pd-input"
+                          type="text"
+                          placeholder="AA, KK, ATs+, 77-JJ"
+                          aria-label={tr('Диапазон рук (169)', 'Combo range (169)')}
+                          value={comboRangesText}
+                          onChange={(e) => setComboRangesText(e.target.value)}
+                        />
+                      </div>
+                      <div className="form-row">
+                        <label>{tr('Исключить комбинации (169)', 'Exclude combos (169)')}</label>
+                        <input
+                          className="pd-input"
+                          type="text"
+                          placeholder="AA, KK, AKo"
+                          aria-label={tr('Исключить комбинации (169)', 'Exclude combos (169)')}
+                          value={excludeComboRangesText}
+                          onChange={(e) => setExcludeComboRangesText(e.target.value)}
+                        />
+                      </div>
                     </div>
 
                     <div className="form-row">
@@ -1901,7 +2139,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     </div>
 
                     <div className="form-row">
-                      <label>{tr('Текстура борда', 'Board texture')}</label>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <label style={{ marginBottom: 0 }}>{tr('Текстура борда', 'Board texture')}</label>
+                        <PdSelect
+                          size="xs"
+                          ariaLabel={tr('Режим текстур борда', 'Board textures mode')}
+                          style={{ width: 120 }}
+                          value={boardTexturesMode}
+                          options={[
+                            { value: 'all', label: tr('Все (И)', 'All (AND)') },
+                            { value: 'any', label: tr('Любая (ИЛИ)', 'Any (OR)') },
+                          ]}
+                          onChange={(val) => setBoardTexturesMode(val as 'all' | 'any')}
+                        />
+                      </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                         {boardTextureList.map((bt) => (
                           <button
@@ -1918,7 +2169,39 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     </div>
 
                     <div className="form-row">
-                      <label>{tr('Сила руки (постфлоп)', 'Hand strength (postflop)')}</label>
+                      <label>{tr('Исключить текстуры борда', 'Exclude board textures')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {boardTextureList.map((bt) => (
+                          <button
+                            key={`exbt-${bt.id}`}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={excludeBoardTextures.includes(bt.id)}
+                            onClick={() =>
+                              toggleArr(excludeBoardTextures, bt.id, setExcludeBoardTextures)
+                            }
+                          >
+                            {bt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-row">
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                        <label style={{ marginBottom: 0 }}>{tr('Сила руки', 'Hand strength')}</label>
+                        <PdSelect
+                          size="xs"
+                          ariaLabel={tr('Режим силы руки', 'Hand classes mode')}
+                          style={{ width: 120 }}
+                          value={handClassesMode}
+                          options={[
+                            { value: 'any', label: tr('Любая (ИЛИ)', 'Any (OR)') },
+                            { value: 'all', label: tr('Все (И)', 'All (AND)') },
+                          ]}
+                          onChange={(val) => setHandClassesMode(val as 'any' | 'all')}
+                        />
+                      </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
                         {handClassList.map((hc) => (
                           <button
@@ -1927,6 +2210,25 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                             className="pd-chip"
                             aria-pressed={handClasses.includes(hc.id)}
                             onClick={() => toggleArr(handClasses, hc.id, setHandClasses)}
+                          >
+                            {hc.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="form-row">
+                      <label>{tr('Исключить силу руки', 'Exclude hand strength')}</label>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                        {handClassList.map((hc) => (
+                          <button
+                            key={`exhc-${hc.id}`}
+                            type="button"
+                            className="pd-chip"
+                            aria-pressed={excludeHandClasses.includes(hc.id)}
+                            onClick={() =>
+                              toggleArr(excludeHandClasses, hc.id, setExcludeHandClasses)
+                            }
                           >
                             {hc.label}
                           </button>

@@ -745,8 +745,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     onChange={(e) => handleToggleRenameHero(e.target.checked)}
                   />
                   {tr(
-                    'Заменять ник «Hero» на указанный (оригиналы GG / CoinPoker)',
-                    'Rename "Hero" to a custom nick on import (GG / CoinPoker originals)'
+                    'Заменять «Hero» на свой ник',
+                    'Replace "Hero" with my nick'
                   )}
                 </label>
 
@@ -842,8 +842,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     </div>
                     <span className="faint" style={{ fontSize: 11.5, lineHeight: 1.35 }}>
                       {tr(
-                        'Меняет только анонимный ник «Hero» (в базе и тексте раздач). Обычные ники с PokerStars / WPN остаются как есть.',
-                        'Replaces only anonymous "Hero" (in DB and hand text). Named nicks from PokerStars / WPN stay untouched.'
+                        'Меняет только анонимный «Hero», обычные ники не затрагивает.',
+                        'Replaces only anonymous "Hero", leaving regular nicknames intact.'
                       )}
                     </span>
                   </div>
@@ -919,7 +919,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 >
                   {resolvedNewDbPath
                     ? resolvedNewDbPath
-                    : tr('Укажите название и папку — база создастся как <имя>.pddb', 'Enter a name and folder — created as <name>.pddb')}
+                    : tr('Укажите имя и папку для новой базы.', 'Choose a name and folder for the new database.')}
                 </span>
                 <button
                   type="button"
@@ -1488,7 +1488,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           </div>
           <div className="scroll-body">
             {quarantine.length === 0 ? (
-              <div className="pd-empty">{tr('Карантин пуст — баланс фишек и рейка сошёлся до цента на 100% рук.', 'Quarantine is empty — chips and rake balanced to the cent across 100% of hands.')}</div>
+              <div className="pd-empty">{tr('Карантин пуст — проблемных раздач нет.', 'Quarantine is empty — no problematic hands.')}</div>
             ) : (
               <div style={{ display: 'grid', gap: 8 }}>
                 {quarantine.map((q) => {
@@ -1913,20 +1913,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               <ul style={{ margin: 0, paddingLeft: 18, display: 'grid', gap: 6, fontSize: 12.5, lineHeight: 1.45, color: 'var(--dim)' }}>
                 <li>
                   {tr(
-                    'Все живые раздачи, статы, сырые тексты, игроки и алиасы сохранятся 1 в 1.',
-                    'All live hands, stats, raw texts, players, and aliases stay 100% intact.'
+                    'Все раздачи, статы, тексты, игроки и алиасы сохранятся 1 в 1.',
+                    'All hands, stats, raw texts, players, and aliases remain 100% intact.'
                   )}
                 </li>
                 <li>
                   {tr(
-                    `На время работы потребуется до ~${fmtBytes(compactTargetDb.disk_bytes, lang)} свободного места на диске — сначала запишутся новые сегменты, затем старые удалятся.`,
-                    `Temporarily requires up to ~${fmtBytes(compactTargetDb.disk_bytes, lang)} of free disk space while new segments are written before old ones are deleted.`
-                  )}
-                </li>
-                <li>
-                  {tr(
-                    'Попапы, ресерчи и реплеер продолжают работать. Операцию можно безопасно остановить в любой момент — временные файлы удалятся автоматически.',
-                    'Popups, research, and the hand viewer stay responsive. You can safely stop compaction at any moment and temp files are removed automatically.'
+                    `На время работы нужно ~${fmtBytes(compactTargetDb.disk_bytes, lang)} на диске; приложением можно пользоваться, а процесс безопасно остановить.`,
+                    `Requires ~${fmtBytes(compactTargetDb.disk_bytes, lang)} temporary disk space; app stays responsive and compaction can be stopped safely.`
                   )}
                 </li>
               </ul>

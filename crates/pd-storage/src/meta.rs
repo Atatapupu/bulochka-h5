@@ -3492,3 +3492,223 @@ fn map_bulochka_ask_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<BulochkaHandA
         updated_at: r.get(13)?,
     })
 }
+
+/// Legacy per-DB study sets & `/evaluate` payload read read-only from `<pddb>/meta.sqlite`.
+#[derive(Clone, Debug, Default)]
+pub struct LegacyStudyDbPayload {
+    pub sets: Vec<BulochkaStudySetRecord>,
+    pub set_hands: HashMap<String, Vec<BulochkaStudySetHandRecord>>,
+    pub evals: Vec<BulochkaHandEvalRecord>,
+    pub player_names: HashMap<u64, String>,
+}
+
+fn read_player_names_for_pids_conn(
+    conn: &Connection,
+    player_ids: &[u64],
+) -> Result<HashMap<u64, String>> {
+    let mut out = HashMap::new();
+    if player_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut pids = player_ids.to_vec();
+    pids.sort_unstable();
+    pids.dedup();
+    pids.retain(|&p| p > 0);
+    for chunk in pids.chunks(400) {
+        let phs = (0..chunk.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        let vals: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .map(|&p| rusqlite::types::Value::Integer(p as i64))
+            .collect();
+        let sql = format!("SELECT player_id, name FROM players WHERE player_id IN ({phs})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for r in rows {
+            if let Ok((pid, name)) = r {
+                if pid > 0 {
+                    out.insert(pid as u64, name);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Read-only inspection of `<db_path>/meta.sqlite` for legacy `bulochka_study_sets` and
+/// `/evaluate` cache rows. Returns `Ok(None)` immediately when the DB has no study data,
+/// touching ZERO segment files.
+pub fn read_legacy_study_data_from_inactive_db(
+    db_path: impl AsRef<Path>,
+) -> Result<Option<LegacyStudyDbPayload>> {
+    let meta_path = db_path.as_ref().join("meta.sqlite");
+    if !meta_path.is_file() {
+        return Ok(None);
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&meta_path, flags)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
+
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+            params![name],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some()
+    };
+
+    let has_sets = table_exists("bulochka_study_sets");
+    let has_set_hands = table_exists("bulochka_study_set_hands");
+    let has_evals = table_exists("bulochka_hand_evals");
+    if !has_sets && !has_evals {
+        return Ok(None);
+    }
+
+    let sets: Vec<BulochkaStudySetRecord> = if has_sets {
+        let mut stmt = conn.prepare(
+            "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
+                    focus_street, stat_id, remote_upload_id, status,
+                    total_hands, done_hands, cached_hands, failed_hands, charged_hands,
+                    error_text, created_at, updated_at
+             FROM bulochka_study_sets
+             ORDER BY created_at DESC, updated_at DESC",
+        )?;
+        stmt.query_map([], map_bulochka_study_set_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
+    };
+
+    let mut set_hands: HashMap<String, Vec<BulochkaStudySetHandRecord>> = HashMap::new();
+    let mut ref_uids: HashSet<u64> = HashSet::new();
+    let mut pids: HashSet<u64> = HashSet::new();
+    for s in &sets {
+        if s.hero_player_id > 0 {
+            pids.insert(s.hero_player_id);
+        }
+        if has_set_hands {
+            let mut stmt = conn.prepare(
+                "SELECT set_id, ord, hand_uid, hero_player_id, status, error_text
+                 FROM bulochka_study_set_hands
+                 WHERE set_id = ?1
+                 ORDER BY ord ASC",
+            )?;
+            let rows: Vec<BulochkaStudySetHandRecord> = stmt
+                .query_map(params![s.set_id], |r| {
+                    Ok(BulochkaStudySetHandRecord {
+                        set_id: r.get(0)?,
+                        ord: r.get::<_, i64>(1)?.max(0) as u32,
+                        hand_uid: r.get::<_, i64>(2)?.max(0) as u64,
+                        hero_player_id: r.get::<_, i64>(3)?.max(0) as u64,
+                        status: r.get(4)?,
+                        error_text: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            for hr in &rows {
+                ref_uids.insert(hr.hand_uid);
+                if hr.hero_player_id > 0 {
+                    pids.insert(hr.hero_player_id);
+                }
+            }
+            set_hands.insert(s.set_id.clone(), rows);
+        }
+    }
+
+    let mut evals: Vec<BulochkaHandEvalRecord> = Vec::new();
+    let mut seen_eval_keys: HashSet<(u64, u64)> = HashSet::new();
+    if has_evals {
+        let mut stmt = conn.prepare(
+            "SELECT hand_uid, hero_player_id, source, worst_zone, primary_topic,
+                    primary_street, hero_dec_index, min_hero_prob, reviewed, starred,
+                    payload_json, updated_at
+             FROM bulochka_hand_evals
+             WHERE source = 'evaluate'
+             ORDER BY updated_at DESC, hand_uid DESC
+             LIMIT 5000",
+        )?;
+        let rows = stmt
+            .query_map([], map_bulochka_eval_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for rec in rows {
+            if seen_eval_keys.insert((rec.hand_uid, rec.hero_player_id)) {
+                if rec.hero_player_id > 0 {
+                    pids.insert(rec.hero_player_id);
+                }
+                evals.push(rec);
+            }
+        }
+
+        if !ref_uids.is_empty() {
+            let ref_vec: Vec<u64> = ref_uids.into_iter().collect();
+            for chunk in ref_vec.chunks(400) {
+                let phs = (0..chunk.len())
+                    .map(|i| format!("?{}", i + 1))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let vals: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|&u| rusqlite::types::Value::Integer(u as i64))
+                    .collect();
+                let sql = format!(
+                    "SELECT hand_uid, hero_player_id, source, worst_zone, primary_topic,
+                            primary_street, hero_dec_index, min_hero_prob, reviewed, starred,
+                            payload_json, updated_at
+                     FROM bulochka_hand_evals
+                     WHERE hand_uid IN ({phs})"
+                );
+                let mut st = conn.prepare(&sql)?;
+                let rows = st.query_map(rusqlite::params_from_iter(vals.iter()), map_bulochka_eval_row)?;
+                for r in rows {
+                    let rec = r?;
+                    if seen_eval_keys.insert((rec.hand_uid, rec.hero_player_id)) {
+                        if rec.hero_player_id > 0 {
+                            pids.insert(rec.hero_player_id);
+                        }
+                        evals.push(rec);
+                    }
+                }
+            }
+        }
+    }
+
+    if sets.is_empty() && evals.is_empty() {
+        return Ok(None);
+    }
+
+    let pid_vec: Vec<u64> = pids.into_iter().collect();
+    let player_names = read_player_names_for_pids_conn(&conn, &pid_vec).unwrap_or_default();
+
+    Ok(Some(LegacyStudyDbPayload {
+        sets,
+        set_hands,
+        evals,
+        player_names,
+    }))
+}
+
+/// Read `player_id -> name` from an inactive database's `meta.sqlite::players` (strictly read-only).
+pub fn read_player_names_from_inactive_db(
+    db_path: impl AsRef<Path>,
+    player_ids: &[u64],
+) -> Result<HashMap<u64, String>> {
+    if player_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let meta_path = db_path.as_ref().join("meta.sqlite");
+    if !meta_path.is_file() {
+        return Ok(HashMap::new());
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&meta_path, flags)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
+    read_player_names_for_pids_conn(&conn, player_ids)
+}

@@ -3201,7 +3201,10 @@ where
     };
 
     let total_opps = state.acc.opps;
-    let stat = state.acc.into_result(def);
+    let mut stat = state.acc.into_result(def);
+    stat.won_any_pot_cases = state.extended.won_hand_cases;
+    stat.went_to_sd_cases = state.extended.went_to_sd_cases;
+    stat.won_at_sd_cases = state.extended.won_at_sd_cases;
     let use_facing = stat_uses_facing_histogram(def, &state.hists, &state.facing_hists, total_opps);
     let dd_opt = inline_dd.map(|spec| {
         state.compact_dd_top();

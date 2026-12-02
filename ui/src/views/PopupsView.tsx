@@ -3020,8 +3020,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
             >
               <span style={{ fontSize: 12.5, color: 'var(--text)' }}>
                 {tr(
-                  'База пока пустая (0 рук) — загрузите папку или архивы с раздачами для расчёта статов и графиков.',
-                  'Database is empty (0 hands) — import a folder or archives of hand histories to calculate stats and graphs.'
+                  'В базе 0 рук. Импортируйте раздачи во вкладке «Базы».',
+                  'Database is empty (0 hands). Import hands in Databases.'
                 )}
               </span>
               <button type="button" className="pd-btn sm gold" onClick={onOpenDatabase}>
@@ -3049,8 +3049,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
               </b>
               <span>
                 {tr(
-                  `В базе ${fmtInt(totalHands ?? 0)} рук — переключите формат (MTT/PKO/Cash), игру или субъект сверху.`,
-                  `Database has ${fmtInt(totalHands ?? 0)} hands — switch format (MTT/PKO/Cash), game type, or subject in the top bar.`
+                  `Всего в базе: ${fmtInt(totalHands ?? 0)} — смените формат, игру или субъект сверху.`,
+                  `Total in DB: ${fmtInt(totalHands ?? 0)} — switch format, game, or subject above.`
                 )}
               </span>
             </div>
@@ -3152,8 +3152,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <h3>{tr('Попапы не подключены', 'No Popups Installed')}</h3>
                     <p>
                       {tr(
-                        'Установите открытый стартовый попап NLH, загрузите переносимый пакет (.pdpack.json) или импортируйте свои попапы из Hand2Note 3 Config.',
-                        'Install the open-source NLH starter popup, import a portable .pdpack.json pack, or connect your Hand2Note 3 Config folder.'
+                        'Создайте попап, установите стартовый, импортируйте .pdpack.json или подключите Hand2Note 3.',
+                        'Create a popup, install the starter, import .pdpack.json, or connect Hand2Note 3.'
                       )}
                     </p>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
@@ -3403,7 +3403,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         onClose={() => setStatBuilderOpen(false)}
         size="xl"
         noBodyPadding
-        title={tr('Новый стат — Конструктор и проверка на базе', 'New Stat — Builder & Live Check')}
+        title={tr('Конструктор статов', 'Stat Builder')}
       >
         <StatBuilderView
           subject={subject}

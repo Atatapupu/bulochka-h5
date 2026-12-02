@@ -1017,6 +1017,7 @@ export interface ExpressionComponentDto {
 
 export interface StatsInspectResponse {
   stat_scope: 'preflop' | 'flop' | 'turn' | 'river' | 'postflop' | 'hand' | 'any' | 'expression';
+  stat_skipped?: boolean;
   stat: StatSummaryDto;
   extended: ExtendedStatDto;
   histograms: SizingHistogramDto[];
@@ -1081,6 +1082,12 @@ export type OpenHandFn = (
   aliasId?: number | null
 ) => void;
 
+export interface SizeRangeSpec {
+  min_bp?: number | null;
+  max_bp?: number | null;
+  basis?: SizingBasis | null;
+}
+
 export interface PlainStatPreviewSpec {
   id: string;
   description?: string;
@@ -1101,14 +1108,27 @@ export interface PlainStatPreviewSpec {
   sizing_basis?: SizingBasis;
   min_size_bp?: number | null;
   max_size_bp?: number | null;
+  size_ranges_bp?: SizeRangeSpec[];
   only_allin?: boolean;
   exclude_allin?: boolean;
   is_pfa?: boolean | null;
+  unopened?: boolean | null;
+  open_first_in?: boolean | null;
+  aggr_is_pfa?: boolean | null;
+  hero_prev_on_street?: string | null;
   facing_allin?: boolean | null;
   raise_available?: boolean | null;
+  raise_nonallin_available?: boolean | null;
+  has_hole_cards?: boolean | null;
   game_format?: 'any' | 'cash' | 'mtt' | 'pko';
   board_textures?: string[];
+  board_textures_mode?: 'all' | 'any';
+  exclude_board_textures?: string[];
   hand_classes?: string[];
+  hand_classes_mode?: 'any' | 'all';
+  exclude_hand_classes?: string[];
+  combo_ranges?: string[];
+  exclude_combo_ranges?: string[];
 }
 
 export interface UpsertCustomStatRequest {
@@ -2307,6 +2327,7 @@ export interface StudySetSummaryDto {
 }
 
 export interface StudySetHandItemDto {
+  eval_key?: string | null;
   ord: number;
   hand_uid: number;
   hero_player_id: number;

@@ -2266,4 +2266,56 @@ mod tests {
             .expect("xlsx export with invalid color_ranges must succeed");
         assert!(bytes_live.starts_with(b"PK"));
     }
+
+    #[test]
+    fn test_v5042_validate_custom_popup_display_metric() {
+        let reg = pd_stats::default_registry();
+        for valid in [
+            "frequency_pct",
+            "count",
+            "bb_per_100",
+            "ev_bb_per_100",
+            "ev_bb_per_case",
+            "raw_number",
+        ] {
+            let mut popup = new_empty_custom_popup("MetricValid");
+            popup.pages.push(ImportedPage {
+                id: "p1".into(),
+                title: "Tab1".into(),
+                path: "Tab1".into(),
+                tab_id: 1,
+                rows: 2,
+                cols: 2,
+                background: None,
+                theme: None,
+                layout: None,
+                panels: Vec::new(),
+                cells: vec![starter_stat(0, 0, "VPIP", Some(valid))],
+            });
+            assert!(
+                normalize_and_validate_custom_popup(&mut popup, None, &reg).is_ok(),
+                "valid display_metric '{valid}' should be accepted"
+            );
+        }
+
+        let mut bad_popup = new_empty_custom_popup("MetricInvalid");
+        bad_popup.pages.push(ImportedPage {
+            id: "p1".into(),
+            title: "Tab1".into(),
+            path: "Tab1".into(),
+            tab_id: 1,
+            rows: 2,
+            cols: 2,
+            background: None,
+            theme: None,
+            layout: None,
+            panels: Vec::new(),
+            cells: vec![starter_stat(0, 0, "VPIP", Some("bogus_metric"))],
+        });
+        let err = normalize_and_validate_custom_popup(&mut bad_popup, None, &reg).unwrap_err();
+        assert!(
+            err.contains("bogus_metric"),
+            "expected invalid display_metric error message, got: {err}"
+        );
+    }
 }

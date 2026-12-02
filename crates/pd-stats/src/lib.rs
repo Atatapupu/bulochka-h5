@@ -12,7 +12,9 @@ pub use builtin_pack::{
 };
 pub use custom_spec::{
     build_plain_stat_from_spec, compile_custom_stat_spec_into_registry,
-    compile_custom_stats_two_pass, CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
+    compile_custom_stat_spec_into_registry_with_group, compile_custom_stats_two_pass,
+    compile_custom_stats_two_pass_with_groups, parse_combo_169_ranges, CustomStatStoredSpec,
+    ExpressionBuilderSpec, PlainBuilderSpec, SizeRangeSpec,
 };
 pub use distributions::{
     buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges, combo_169_label,
@@ -54,7 +56,7 @@ pub use vm::{
     EvScopeArg, ExprAst, ExprBinOp, ExpressionStatDef, HeroPrevMatch, LineAction, LineActor,
     LineAnchor, LinePattern, LineStep, NumericField, PlainStatDef, PotType, Pred, StatAccumulator,
     StatDef, StatEngine, StatRegistry, StatResult, StatScope, StatValueMode, StreetLineMatch,
-    StreetRole, BLINDS_POS_MASK, STEAL_POS_MASK, STRADDLE_POS_BIT,
+    StreetRole, BLINDS_POS_MASK, CANONICAL_NUMERIC_FIELDS, STEAL_POS_MASK, STRADDLE_POS_BIT,
 };
 
 #[cfg(test)]
@@ -3358,6 +3360,216 @@ mod tests {
         assert_eq!(res["PF_ALLIN_RAISE_ONLY"].opps, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v5042_canonical_numeric_fields_all_parse() {
+        assert_eq!(CANONICAL_NUMERIC_FIELDS.len(), 79);
+        let mut seen = std::collections::HashSet::new();
+        for &field in CANONICAL_NUMERIC_FIELDS {
+            assert!(seen.insert(field), "duplicate canonical field '{field}'");
+            assert!(
+                ArithExpr::parse(field).is_ok(),
+                "CANONICAL_NUMERIC_FIELDS entry '{field}' failed ArithExpr::parse"
+            );
+        }
+    }
+
+    #[test]
+    fn test_v5042_cell_dist_extended_showdown_counts() {
+        let bb = 10_000;
+        let h_sd = mk_hand(
+            "sd_win_1",
+            1_700_200_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroSd", 100 * bb, "As Kd"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, "Qs Js"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Bet, 40_000),
+                RawEvent::simple(1, Street::River, ActionKind::Call, 40_000),
+                RawEvent::simple(1, Street::River, ActionKind::Show, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Show, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Collect, 175_000),
+            ],
+            "Ac 7d 2c 9h 4s",
+            0,
+        );
+        let dir = temp_db_dir("v5042_sd_dist");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("sd.txt", vec![h_sd], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "HeroSd").unwrap().unwrap();
+        let reg = default_registry();
+        let dist = compute_cell_distribution(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            "VPIP",
+            &CellDistributionRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(dist.stat.actions, 1);
+        assert_eq!(dist.stat.won_any_pot_cases, 1);
+        assert_eq!(dist.stat.went_to_sd_cases, 1);
+        assert_eq!(dist.stat.won_at_sd_cases, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v5042_custom_spec_new_predicates_and_validation() {
+        let bit_on = |mask: [u64; 3], idx: u8| -> bool {
+            (mask[(idx as usize) / 64] & (1u64 << ((idx as usize) % 64))) != 0
+        };
+        let count_bits = |mask: [u64; 3]| -> u32 {
+            mask[0].count_ones() + mask[1].count_ones() + mask[2].count_ones()
+        };
+
+        let m_ak = parse_combo_169_ranges(&["AK".into()]).unwrap();
+        assert_eq!(count_bits(m_ak), 2);
+        assert!(bit_on(m_ak, distributions::parse_combo_169_label("AKs").unwrap()));
+        assert!(bit_on(m_ak, distributions::parse_combo_169_label("AKo").unwrap()));
+
+        let m_pairs = parse_combo_169_ranges(&["77+".into()]).unwrap();
+        assert_eq!(count_bits(m_pairs), 8);
+        assert!(bit_on(m_pairs, 0)); // AA
+        assert!(bit_on(m_pairs, 7 * 13 + 7)); // 77
+
+        let m_ats = parse_combo_169_ranges(&["ATs+, 77-JJ, A2s-A5s, T9s-65s".into()]).unwrap();
+        assert!(bit_on(m_ats, 4)); // ATs = 0*13 + 4
+        assert!(bit_on(m_ats, 1)); // AKs
+        assert!(bit_on(m_ats, 12)); // A2s
+        assert!(bit_on(m_ats, 5 * 13 + 6)); // 98s
+        assert!(bit_on(m_ats, 8 * 13 + 9)); // 65s
+
+        assert!(parse_combo_169_ranges(&["AAs".into()]).is_err());
+        assert!(parse_combo_169_ranges(&["ZZ".into()]).is_err());
+        assert!(parse_combo_169_ranges(&["A2s-K5o".into()]).is_err());
+
+        // Strict deny_unknown_fields on all spec structs
+        assert!(serde_json::from_str::<PlainBuilderSpec>(r#"{"typo_field":1}"#).is_err());
+        assert!(
+            serde_json::from_str::<ExpressionBuilderSpec>(r#"{"formula":"Value(VPIP)","x":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<CustomStatStoredSpec>(r#"{"kind":"plain","extra":2}"#).is_err()
+        );
+        assert!(serde_json::from_str::<SizeRangeSpec>(r#"{"min_bp":100,"foo":true}"#).is_err());
+
+        // MP2 -> HJ alias
+        let mp2_def = build_plain_stat_from_spec(&PlainBuilderSpec {
+            id: Some("MP2_TEST".into()),
+            scope: Some("Preflop".into()),
+            positions: vec!["MP2".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(mp2_def.opp, Pred::HeroPosIn(pos_bit(Position::Hj)));
+
+        // Invalid size range (min_bp > max_bp) must fail
+        assert!(build_plain_stat_from_spec(&PlainBuilderSpec {
+            scope: Some("Flop".into()),
+            size_ranges_bp: vec![SizeRangeSpec {
+                min_bp: Some(8000),
+                max_bp: Some(3000),
+                basis: None,
+            }],
+            ..Default::default()
+        })
+        .is_err());
+
+        // All newly exposed predicates compile cleanly
+        let full_spec = PlainBuilderSpec {
+            id: Some("FULL_PRED_SPEC".into()),
+            scope: Some("Flop".into()),
+            unopened: Some(true),
+            open_first_in: Some(false),
+            aggr_is_pfa: Some(true),
+            hero_prev_on_street: Some("empty_or_check".into()),
+            raise_nonallin_available: Some(true),
+            has_hole_cards: Some(true),
+            board_textures: vec!["paired".into(), "monotone".into()],
+            board_textures_mode: Some("any".into()),
+            exclude_board_textures: vec!["ace_high".into()],
+            hand_classes: vec!["top_pair".into(), "flush_draw".into()],
+            hand_classes_mode: Some("all".into()),
+            exclude_hand_classes: vec!["monster".into()],
+            combo_ranges: vec!["ATs+".into(), "77-JJ".into()],
+            exclude_combo_ranges: vec!["AA".into()],
+            action_kinds: vec!["bet".into()],
+            size_ranges_bp: vec![
+                SizeRangeSpec {
+                    min_bp: Some(2000),
+                    max_bp: Some(4000),
+                    basis: Some("amount_to_pot".into()),
+                },
+                SizeRangeSpec {
+                    min_bp: Some(8000),
+                    max_bp: None,
+                    basis: Some("amount_to_pot".into()),
+                },
+            ],
+            ..Default::default()
+        };
+        let def = build_plain_stat_from_spec(&full_spec).unwrap();
+        let opp_dbg = format!("{:?}", def.opp);
+        assert!(opp_dbg.contains("Unopened"));
+        assert!(opp_dbg.contains("OpenFirstIn"));
+        assert!(opp_dbg.contains("AggrIsPfa"));
+        assert!(opp_dbg.contains("HeroPrevOnStreet(EmptyOrCheck)"));
+        assert!(opp_dbg.contains("NaiRaiseAvail"));
+        assert!(opp_dbg.contains("HasHoleCards"));
+        assert!(opp_dbg.contains("BoardTextureAny"));
+        assert!(opp_dbg.contains("BoardTextureNone"));
+        assert!(opp_dbg.contains("Combo169In"));
+        assert!(opp_dbg.contains("HasFlushDraw"));
+        assert!(format!("{:?}", def.act).contains("Or("));
+
+        // Custom group preservation in two-pass and single-stat registry compilation
+        let plain_json = serde_json::to_string(&CustomStatStoredSpec {
+            kind: "plain".into(),
+            plain: Some(PlainBuilderSpec {
+                scope: Some("Preflop".into()),
+                action_kinds: vec!["raise".into()],
+                ..Default::default()
+            }),
+            expression: None,
+        })
+        .unwrap();
+        let expr_json = serde_json::to_string(&CustomStatStoredSpec {
+            kind: "expression".into(),
+            plain: None,
+            expression: Some(ExpressionBuilderSpec {
+                id: None,
+                formula: "Value(CS_GRP_BASE) * 2".into(),
+            }),
+        })
+        .unwrap();
+        let mut reg = StatRegistry::new();
+        compile_custom_stats_two_pass_with_groups(
+            &mut reg,
+            &[
+                ("CS_GRP_EXPR", "", &expr_json),
+                ("CS_GRP_BASE", "Exploits", &plain_json),
+            ],
+        );
+        assert_eq!(reg.get_plain("CS_GRP_BASE").unwrap().group, "Exploits");
+        assert_eq!(reg.get_expression("CS_GRP_EXPR").unwrap().group, "Custom");
     }
 
     #[test]

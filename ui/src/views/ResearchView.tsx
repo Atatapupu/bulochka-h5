@@ -997,7 +997,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               {/* Global Reusable Templates (shared across ALL databases) with Nested Folders */}
               <div className="res-side-section">
                 <div className="res-side-head">
-                  <span>{tr('Шаблоны · все базы', 'Templates · all DBs')}</span>
+                  <span>{tr('Шаблоны', 'Templates')}</span>
                   <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                     <button
                       type="button"
@@ -1303,10 +1303,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             {runnerOpen ? (
               <div style={{ padding: 11, borderBottom: '1px solid var(--line)', background: 'var(--surface-sub)', display: 'grid', gap: 8 }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
-                  <b style={{ fontSize: 13 }}>{tr('Добавить общий шаблон или запустить Python-скрипт', 'Add Global Template or Run Python Script')}</b>
-                  <span className="dim" style={{ fontSize: 11.5 }}>
-                    {tr('База,', 'Database,')} <span className="mono">pokerdesk.dll</span> {tr('и Python SDK передаются автоматически', 'and Python SDK are passed automatically')}
-                  </span>
+                  <b style={{ fontSize: 13 }}>{tr('Запустить или сохранить Python-скрипт', 'Run or Save Python Script')}</b>
                 </div>
                 <div className="form-inline">
                   <button
@@ -1323,7 +1320,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                     style={{ flex: '2 1 220px', fontSize: 12.5 }}
                     value={scriptPath}
                     onChange={(e) => setScriptPath(e.target.value)}
-                    placeholder={tr('Путь к .py скрипту (кнопка «Выбрать .py…»)', 'Path to .py script (click Browse .py…)')}
+                    placeholder={tr('Путь к .py скрипту', 'Path to .py script')}
                   />
                   <input
                     className="pd-input mono"
@@ -1340,7 +1337,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                       style={{ flex: '1 1 170px', fontSize: 12.5 }}
                       value={presetName}
                       onChange={(e) => setPresetName(e.target.value)}
-                      placeholder={tr('Название шаблона (например, Сайзинги флопа)', 'Template name (e.g. Flop Sizing EV)')}
+                      placeholder={tr('Название шаблона', 'Template name')}
                     />
                     <input
                       className="pd-input"
@@ -1348,7 +1345,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                       style={{ flex: '1 1 140px', fontSize: 12.5 }}
                       value={scriptFolder}
                       onChange={(e) => setScriptFolder(e.target.value)}
-                      placeholder={tr('Папка (корень / Постфлоп/Ривер)', 'Folder (root / Postflop/River)')}
+                      placeholder={tr('Папка (напр. Постфлоп/Ривер)', 'Folder (e.g. Postflop/River)')}
                     />
                     <datalist id="script-folder-suggestions">
                       {Array.from(new Set([...presetFolders, ...runFolders])).map((f) => (
@@ -1361,7 +1358,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         checked={saveAsPreset}
                         onChange={(e) => setSaveAsPreset(e.target.checked)}
                       />
-                      {tr('Сохранить в общие шаблоны (для всех баз)', 'Save as shared template (all DBs)')}
+                      {tr('Сохранить в шаблоны', 'Save as template')}
                     </label>
                   </div>
                   <div style={{ display: 'inline-flex', gap: 6 }}>
@@ -1655,12 +1652,12 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             <span className="faint" style={{ fontSize: 11.5 }}>
               {antiFraudSubTab === 'screening'
                 ? tr(
-                    'Трёхслойные JSON-правила (Отбор → Подтверждение → Вето) и пометки аналитика. Схема кастомизации — в «Инструкции для агента».',
-                    '3-layer declarative JSON rules (Reduce → Prove → Veto) & analyst marks. See "Agent Guide" to customize.'
+                    'Правила JSON (Отбор → Подтверждение → Вето) и пометки аналитика.',
+                    'JSON rules (Reduce → Prove → Veto) and analyst marks.'
                   )
                 : tr(
-                    'Встроенный 6-осевой отпечаток + общие столы, смена аккаунта и H2H-аномалии. Свои оси/веса — через Python-скрипт из «Инструкции для агента».',
-                    'Built-in 6-axis fingerprint + shared tables, account handoff & H2H anomalies. Custom axes/weights via Python SDK in "Agent Guide".'
+                    '6-осевой отпечаток, общие столы, смена аккаунта и H2H-аномалии.',
+                    '6-axis fingerprint, shared tables, account handoff, and H2H anomalies.'
                   )}
             </span>
           </div>
@@ -1748,8 +1745,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           <label className="pots-field-col">
             <span>
               {tr(
-                'Название папки (можно вложенно через /, например Постфлоп/Ривер)',
-                'Folder name (nested paths with / supported, e.g. Postflop/River)'
+                'Название папки (вложенные через /)',
+                'Folder name (use / for nested)'
               )}
             </span>
             <input
@@ -1780,12 +1777,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       >
         <form onSubmit={(e) => void handleConfirmMoveModal(e)} style={{ display: 'grid', gap: 10 }}>
           <label className="pots-field-col">
-            <span>
-              {tr(
-                'Целевая папка (оставьте пустым, чтобы перенести в корень)',
-                'Target folder (leave empty to move to root)'
-              )}
-            </span>
+            <span>{tr('Целевая папка', 'Target folder')}</span>
             <input
               className="pd-input"
               list="move-folder-suggestions"

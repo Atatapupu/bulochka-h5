@@ -1676,7 +1676,7 @@ export const App: React.FC = () => {
                     />
                   </div>
                   <div className="form-row">
-                    <label>{tr('Игра (строго одна)', 'Game (strict single)')}</label>
+                    <label>{tr('Игра', 'Game')}</label>
                     <PdSelect
                       fullWidth
                       size="sm"
@@ -1697,11 +1697,7 @@ export const App: React.FC = () => {
 
                 <div className="pd-filter-grid">
                   <div className="form-row">
-                    <label>
-                      {dbGameFormats.length > 1
-                        ? tr('Формат (строго один)', 'Format (strict single)')
-                        : tr('Формат', 'Format')}
-                    </label>
+                    <label>{tr('Формат', 'Format')}</label>
                     <PdSelect
                       fullWidth
                       size="sm"

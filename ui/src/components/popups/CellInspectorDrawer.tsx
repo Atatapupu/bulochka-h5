@@ -899,8 +899,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--dim)', lineHeight: 1.45 }}>
                 {tr(
-                  'Этот стат вычисляется по формуле из нескольких отдельных статов — у него нет собственной матрицы 13×13 или единого действия в раздаче. Ниже приведены значения его компонентов.',
-                  'This stat is computed by a formula across multiple sub-stats, so it has no single 13x13 matrix or single action. Component values are listed below.'
+                  'Стат рассчитывается по формуле из базовых статов — ниже значения компонентов.',
+                  'Computed by formula from base stats — component values are shown below.'
                 )}
               </div>
               {data.expression_formula ? (
@@ -1074,8 +1074,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                 !(activeHist.is_facing_bet && activeHist.total_opps > 0) ? (
                   <div className="faint" style={{ fontSize: 12, padding: '8px 6px' }}>
                     {tr(
-                      'Для этого базиса нет замеров (например, первая ставка на улице без предыдущего рейза). Выберите «% банка» или «bb».',
-                      'No measurements for this sizing basis (e.g. first bet on street with no prior raise). Switch to "% Pot" or "bb".'
+                      'Нет замеров для этого базиса. Выберите «% банка» или «bb».',
+                      'No measurements for this basis. Switch to "% Pot" or "bb".'
                     )}
                   </div>
                 ) : (

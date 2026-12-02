@@ -357,13 +357,13 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       }
       footer={
         <>
-          <span className="faint" style={{ marginRight: 'auto', fontSize: 11.5 }}>
-            {tr(
-              'Сохраняется глобально для всех баз и переносится в .pdpack.json',
-              'Saved globally across all DBs & exported in .pdpack.json'
-            )}
-          </span>
-          <button type="button" className="pd-btn sm" disabled={saving} onClick={attemptClose}>
+          <button
+            type="button"
+            className="pd-btn sm"
+            style={{ marginLeft: 'auto' }}
+            disabled={saving}
+            onClick={attemptClose}
+          >
             {tr('Отмена', 'Cancel')}
           </button>
           {allowSelectOnSave ? (
@@ -447,7 +447,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
         {showDates ? (
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
             <div className="form-row" style={{ margin: 0 }}>
-              <label>{tr('Дата от (опц.)', 'Date from (opt.)')}</label>
+              <label>{tr('Дата от', 'Date from')}</label>
               <input
                 className="pd-input"
                 type="date"
@@ -456,7 +456,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
               />
             </div>
             <div className="form-row" style={{ margin: 0 }}>
-              <label>{tr('Дата до (опц.)', 'Date to (opt.)')}</label>
+              <label>{tr('Дата до', 'Date to')}</label>
               <input
                 className="pd-input"
                 type="date"
@@ -487,10 +487,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
           </div>
           {members.length === 0 ? (
             <div className="faint" style={{ fontSize: 12 }}>
-              {tr(
-                'Найдите и кликните нужные ники ниже (можно объединять игроков из разных румов).',
-                'Search and click players below (you can combine nicks from different rooms).'
-              )}
+              {tr('Выберите ники ниже.', 'Select nicknames below.')}
             </div>
           ) : (
             <div className="alias-chips-list">
@@ -630,7 +627,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
             style={{ gap: 5, color: 'var(--dim)' }}
           >
             {manualOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-            {tr('Вставить список ников вручную (опц.)', 'Paste nicknames manually (opt.)')}
+            {tr('Вставить список вручную', 'Paste list manually')}
           </button>
           {manualOpen ? (
             <div style={{ display: 'grid', gap: 7, marginTop: 7 }}>

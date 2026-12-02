@@ -350,7 +350,7 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
             size={15}
             style={{ color: cfg?.enabled ? 'var(--good)' : 'var(--accent)' }}
           />
-          <b>{tr('Автоимпорт из папок (румы, H2N, GG / CoinPoker)', 'Auto-Import Watch Folders (Rooms, H2N, GG / CoinPoker)')}</b>
+          <b>{tr('Автоимпорт из папок', 'Folder Auto-Import')}</b>
           <span className={`pd-badge ${st?.scanning ? 'gold' : cfg?.enabled ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
             {st?.scanning
               ? tr('Сканирует…', 'Scanning…')
@@ -402,10 +402,10 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
             className="pd-btn xs"
             disabled={discovering}
             onClick={() => void handleDiscover()}
-            title={tr('Найти установленные папки румов и Hand2Note 3 на этом ПК', 'Auto-detect installed poker room & Hand2Note 3 hand history folders')}
+            title={tr('Найти папки румов и H2N3', 'Detect poker room & H2N3 folders')}
           >
             <FolderSearch size={12} />
-            {discovering ? tr('Поиск…', 'Scanning…') : tr('Найти папки румов и H2N', 'Detect Room & H2N Folders')}
+            {discovering ? tr('Поиск…', 'Scanning…') : tr('Найти папки', 'Detect Folders')}
           </button>
           <button
             type="button"
@@ -420,8 +420,8 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
 
       <div className="faint" style={{ fontSize: 12, lineHeight: 1.45 }}>
         {tr(
-          'Подключите папки румов, архив H2N или свою папку для оригиналов GG / CoinPoker (с автозаменой «Hero» на ваш ник). Файлы в папках не трогаются — читаются только новые или обновлённые раздачи без дублей.',
-          'Watch poker room folders, H2N archives, or a custom drop folder for GG / CoinPoker originals (with automatic "Hero" rename). Watched files are never modified — only new/updated files are imported with full deduplication.'
+          'Новые раздачи подгружаются в фоне без дублей; исходные файлы не изменяются.',
+          'New hands import in the background without duplicates; source files stay untouched.'
         )}
       </div>
 
@@ -481,8 +481,8 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
       {folders.length === 0 ? (
         <div className="faint" style={{ fontSize: 12, padding: '4px 2px' }}>
           {tr(
-            'Отслеживаемых папок пока нет. Нажмите «Найти папки румов и H2N» или «+ Добавить папку…» (например, отдельную папку для скачанных архивов GG / CoinPoker).',
-            'No watched folders configured yet. Click "Detect Room & H2N Folders" or "+ Add Folder…" (e.g. a drop folder for GG / CoinPoker originals).'
+            'Папок пока нет. Нажмите «Найти папки» или «+ Добавить папку…».',
+            'No watch folders yet. Click "Detect Folders" or "+ Add Folder…".'
           )}
         </div>
       ) : (
@@ -575,7 +575,7 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
       >
         <form onSubmit={(e) => void handleSaveWatchFolder(e)} style={{ display: 'grid', gap: 10 }}>
           <label className="pots-field-col">
-            <span>{tr('Папка с раздачами (рум, H2N или папка для GG / CoinPoker)', 'Hand history folder (room, H2N, or GG / CoinPoker drop folder)')}</span>
+            <span>{tr('Папка с раздачами', 'Hand history folder')}</span>
             <div style={{ display: 'flex', gap: 6 }}>
               <input
                 className="pd-input mono"
@@ -593,7 +593,7 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
           </label>
 
           <label className="pots-field-col">
-            <span>{tr('Название (для удобства)', 'Display label')}</span>
+            <span>{tr('Название', 'Label')}</span>
             <input
               className="pd-input"
               value={formLabel}
@@ -632,8 +632,8 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
               }}
             />
             {tr(
-              'Заменять ник «Hero» на мой ник (для оригиналов GG / CoinPoker)',
-              'Rename "Hero" to my nick (for GG / CoinPoker originals)'
+              'Заменять «Hero» на мой ник',
+              'Replace "Hero" with my nick'
             )}
           </label>
 

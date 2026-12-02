@@ -178,6 +178,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     }
   }, [pendingVychitkaMode, pendingStudySetId]);
 
+  const [hasLocalStudy, setHasLocalStudy] = useState(false);
+
   // Disconnected quick-link state
   const [inlineKey, setInlineKey] = useState('');
   const [connecting, setConnecting] = useState(false);
@@ -367,6 +369,31 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     void loadAllMistakes(ac.signal);
     return () => ac.abort();
   }, [loadAllMistakes]);
+
+  useEffect(() => {
+    if (connected) {
+      setHasLocalStudy(false);
+      return;
+    }
+    const ac = new AbortController();
+    void (async () => {
+      try {
+        const res = await api.bulochkaStudySets(ac.signal);
+        if (ac.signal.aborted) return;
+        if ((res.sets?.length ?? 0) > 0) {
+          setHasLocalStudy(true);
+          return;
+        }
+        const singles = await api.bulochkaStudySetDetail('__single_evals__', undefined, ac.signal);
+        if (!ac.signal.aborted) {
+          setHasLocalStudy((singles.items?.length ?? 0) > 0);
+        }
+      } catch {
+        // ignore offline check failure
+      }
+    })();
+    return () => ac.abort();
+  }, [connected]);
 
   // 4. Sync cabinet (school auto-upload + prior web uploads) globally into `bulochka_cabinet.sqlite`!
   const handleSyncCabinet = useCallback(
@@ -942,9 +969,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   };
 
   // Disconnected Showcase (zero clutter, shows exact real capabilities & reward ladder)
-  if (!connected && allMistakes.length === 0) {
-    return (
-      <div className="vy-showcase">
+  const disconnectedShowcase = (
+    <div className="vy-showcase">
         <div className="vy-showcase-inner">
           <div className="vy-hero-card">
             <div style={{ display: 'grid', gap: 11, alignContent: 'start' }}>
@@ -1054,7 +1080,10 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           </div>
         </div>
       </div>
-    );
+  );
+
+  if (!connected && allMistakes.length === 0 && !hasLocalStudy && workspaceMode !== 'study') {
+    return disconnectedShowcase;
   }
 
   const inProgressHands = preview?.in_progress_hands || activeHandsTotal;
@@ -1311,46 +1340,62 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
             </>
           ) : null}
 
-          <button
-            type="button"
-            className="pd-btn sm"
-            disabled={syncingCabinet || !connected}
-            onClick={() => void handleSyncCabinet({ force: false, silent: false })}
-            title={tr(
-              'Скачать все уже вычитанные ошибки из кабинета bulochka.gg (включая школьную автовыгрузку) и защитить эти дни от повторной отправки',
-              'Pull all analyzed mistakes from your bulochka.gg cabinet (including school auto-uploads) and protect those days from re-uploading'
-            )}
-          >
-            <RefreshCw size={13} className={syncingCabinet ? 'spin' : undefined} />
-            {syncingCabinet ? tr('Синхр…', 'Syncing…') : tr('Синхр. кабинет', 'Sync Cabinet')}
-          </button>
-
-          {preview?.cabinet_sync_required ? (
+          {!connected ? (
             <button
               type="button"
               className="pd-btn sm gold"
-              disabled={syncingCabinet || !connected}
-              onClick={() => void handleSyncCabinet({ force: true, silent: false })}
+              disabled={startingBrowser}
+              onClick={() => void handleBrowserConnect()}
             >
-              <RefreshCw size={13} />
-              {syncingCabinet ? tr('Синхронизация…', 'Syncing…') : tr('Синхронизировать кабинет GTFO', 'Sync GTFO Cabinet')}
+              <ExternalLink size={13} />
+              {startingBrowser
+                ? tr('Открываем bulochka.gg…', 'Opening bulochka.gg…')
+                : tr('Войти в Bulochka.gg', 'Sign in to Bulochka.gg')}
             </button>
           ) : (
-            <button
-              type="button"
-              className="pd-btn sm gold"
-              disabled={uploading || syncingCabinet || !connected || !preview || preview.will_send === 0}
-              onClick={openConfirmModal}
-            >
-              <Send size={13} />
-              {uploading
-                ? tr('Отправка…', 'Uploading…')
-                : preview && preview.will_send > 0
-                  ? tr(`Проверить ${fmtInt(preview.will_send)} раздач`, `Analyze ${fmtInt(preview.will_send)} hands`)
-                  : hasActiveUploads
-                    ? tr('Идёт проверка…', 'Processing…')
-                    : tr('Нет новых раздач', 'No new hands')}
-            </button>
+            <>
+              <button
+                type="button"
+                className="pd-btn sm"
+                disabled={syncingCabinet}
+                onClick={() => void handleSyncCabinet({ force: false, silent: false })}
+                title={tr(
+                  'Скачать все уже вычитанные ошибки из кабинета bulochka.gg (включая школьную автовыгрузку) и защитить эти дни от повторной отправки',
+                  'Pull all analyzed mistakes from your bulochka.gg cabinet (including school auto-uploads) and protect those days from re-uploading'
+                )}
+              >
+                <RefreshCw size={13} className={syncingCabinet ? 'spin' : undefined} />
+                {syncingCabinet ? tr('Синхр…', 'Syncing…') : tr('Синхр. кабинет', 'Sync Cabinet')}
+              </button>
+
+              {preview?.cabinet_sync_required ? (
+                <button
+                  type="button"
+                  className="pd-btn sm gold"
+                  disabled={syncingCabinet}
+                  onClick={() => void handleSyncCabinet({ force: true, silent: false })}
+                >
+                  <RefreshCw size={13} />
+                  {syncingCabinet ? tr('Синхронизация…', 'Syncing…') : tr('Синхронизировать кабинет GTFO', 'Sync GTFO Cabinet')}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="pd-btn sm gold"
+                  disabled={uploading || syncingCabinet || !preview || preview.will_send === 0}
+                  onClick={openConfirmModal}
+                >
+                  <Send size={13} />
+                  {uploading
+                    ? tr('Отправка…', 'Uploading…')
+                    : preview && preview.will_send > 0
+                      ? tr(`Проверить ${fmtInt(preview.will_send)} раздач`, `Analyze ${fmtInt(preview.will_send)} hands`)
+                      : hasActiveUploads
+                        ? tr('Идёт проверка…', 'Processing…')
+                        : tr('Нет новых раздач', 'No new hands')}
+                </button>
+              )}
+            </>
           )}
 
           <button
@@ -1406,7 +1451,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           onBulochkaChanged={onBulochkaChanged}
           onNotify={onNotify}
         />
-      ) : (
+      ) : !connected && allMistakes.length === 0 ? disconnectedShowcase : (
         <>
           {/* Aggregated Active Upload Banner (ONLY shown while batches are active — zero clutter when done!) */}
           {hasActiveUploads ? (

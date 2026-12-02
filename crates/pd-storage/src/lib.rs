@@ -6,7 +6,8 @@ pub mod meta;
 pub mod segment;
 
 pub use bulochka_cabinet::{
-    BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord, BulochkaCabinetStore,
+    compute_global_eval_key, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
+    BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
@@ -26,11 +27,13 @@ pub use dedup::{
 };
 pub use error::{Result, StorageError};
 pub use meta::{
-    quarantine_fingerprint, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
+    quarantine_fingerprint, read_legacy_study_data_from_inactive_db,
+    read_player_names_from_inactive_db, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
     BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
-    BulochkaUploadRecord, CohortRecord, MetaStore, PlayerInfo, PlayerMarkRecord,
-    PlayerSummaryDelta, PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord,
-    PlayerSummaryRow, PopupRecord, QuarantineRecord, ResearchRunRecord, UploadRecord,
+    BulochkaUploadRecord, CohortRecord, LegacyStudyDbPayload, MetaStore, PlayerInfo,
+    PlayerMarkRecord, PlayerSummaryDelta, PlayerSummaryPage, PlayerSummaryQuery,
+    PlayerSummaryRecord, PlayerSummaryRow, PopupRecord, QuarantineRecord, ResearchRunRecord,
+    UploadRecord,
 };
 pub use segment::{
     read_segment_header, segment_dir_name, EventBlockEntry, PlayerBlockEntry, SegmentReader,
@@ -47,10 +50,10 @@ use pd_model::{
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -2296,6 +2299,214 @@ impl Database {
             segment_id: loc.segment_id,
             local_idx: loc.local_idx,
         }))
+    }
+
+    /// Extract full `StoredHand` records by `hand_uid` from a closed `.pddb` directory WITHOUT
+    /// opening the full database (zero `dedup.idx` load, zero scanning unrelated segments).
+    /// Reads `manifest.json`, binary-searches segment UID bounds via 2-seek `hands.bin` probes,
+    /// opens only matching segments sequentially (dropping each immediately), and merges any
+    /// matching live `card_overlay.log` entries.
+    pub fn extract_hands_from_inactive_db(
+        root: impl AsRef<Path>,
+        hand_uids: &[u64],
+    ) -> Result<HashMap<u64, StoredHand>> {
+        let mut out = HashMap::new();
+        if hand_uids.is_empty() {
+            return Ok(out);
+        }
+        let root = root.as_ref();
+        let manifest_path = root.join("manifest.json");
+        if !manifest_path.is_file() {
+            return Ok(out);
+        }
+        let manifest: DbManifest = serde_json::from_str(&fs::read_to_string(&manifest_path)?)?;
+        if manifest.active_segments.is_empty() {
+            return Ok(out);
+        }
+
+        let mut target_uids = hand_uids.to_vec();
+        target_uids.sort_unstable();
+        target_uids.dedup();
+        let target_set: HashSet<u64> = target_uids.iter().copied().collect();
+
+        let tombstoned_uploads: HashSet<u32> = {
+            let meta_path = root.join("meta.sqlite");
+            let mut set = HashSet::new();
+            if meta_path.is_file() {
+                if let Ok(conn) = rusqlite::Connection::open_with_flags(
+                    &meta_path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                        | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                ) {
+                    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
+                    if let Ok(mut stmt) =
+                        conn.prepare("SELECT upload_id FROM uploads WHERE tombstoned != 0")
+                    {
+                        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, i64>(0)) {
+                            for uid in rows.flatten() {
+                                if uid >= 0 {
+                                    set.insert(uid as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            set
+        };
+
+        let overlays_by_uid: HashMap<u64, Vec<CardOverlayRec>> = {
+            let mut map: HashMap<u64, Vec<CardOverlayRec>> = HashMap::new();
+            let ov_path = root.join("card_overlay.log");
+            if let Ok(recs) = dedup::read_overlays_for_uids(&ov_path, &target_set) {
+                for rec in recs {
+                    if !tombstoned_uploads.contains(&rec.upload_id) {
+                        map.entry(rec.hand_uid).or_default().push(rec);
+                    }
+                }
+            }
+            map
+        };
+
+        fn read_segment_uid_bounds(seg_dir: &Path) -> Option<(u64, u64)> {
+            let hands_path = seg_dir.join("hands.bin");
+            let mut f = File::open(&hands_path).ok()?;
+            let len = f.metadata().ok()?.len() as usize;
+            let rec_size = std::mem::size_of::<HandRec>();
+            if len < rec_size || rec_size == 0 {
+                return None;
+            }
+            let last_offset = ((len / rec_size).checked_sub(1)? * rec_size) as u64;
+            let mut buf = vec![0u8; rec_size];
+            f.read_exact(&mut buf).ok()?;
+            let first: HandRec = bytemuck::pod_read_unaligned(&buf);
+            if last_offset == 0 {
+                return Some((first.hand_uid, first.hand_uid));
+            }
+            f.seek(SeekFrom::Start(last_offset)).ok()?;
+            f.read_exact(&mut buf).ok()?;
+            let last: HandRec = bytemuck::pod_read_unaligned(&buf);
+            Some((first.hand_uid, last.hand_uid))
+        }
+
+        let segments_dir = root.join("segments");
+        let seg_ids = &manifest.active_segments;
+        let seg_count = seg_ids.len();
+        let mut bounds_cache: HashMap<usize, Option<(u64, u64)>> = HashMap::new();
+        let mut probe_bounds = |idx: usize| -> Option<(u64, u64)> {
+            if let Some(&cached) = bounds_cache.get(&idx) {
+                return cached;
+            }
+            let seg_dir = segments_dir.join(segment_dir_name(seg_ids[idx]));
+            let res = read_segment_uid_bounds(&seg_dir);
+            bounds_cache.insert(idx, res);
+            res
+        };
+
+        let mut seg_to_uids: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        let mut fallback_uids: Vec<u64> = Vec::new();
+        for &uid in &target_uids {
+            let mut lo = 0usize;
+            let mut hi = seg_count;
+            let mut hit_seg: Option<u32> = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let Some((min_u, max_u)) = probe_bounds(mid) else {
+                    break;
+                };
+                if uid < min_u {
+                    hi = mid;
+                } else if uid > max_u {
+                    lo = mid + 1;
+                } else {
+                    hit_seg = Some(seg_ids[mid]);
+                    break;
+                }
+            }
+            if let Some(sid) = hit_seg {
+                seg_to_uids.entry(sid).or_default().push(uid);
+            } else {
+                fallback_uids.push(uid);
+            }
+        }
+
+        if !fallback_uids.is_empty() {
+            for idx in 0..seg_count {
+                if let Some((min_u, max_u)) = probe_bounds(idx) {
+                    let sid = seg_ids[idx];
+                    for &uid in &fallback_uids {
+                        if uid >= min_u && uid <= max_u {
+                            seg_to_uids.entry(sid).or_default().push(uid);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (seg_id, mut uids) in seg_to_uids {
+            uids.sort_unstable();
+            uids.dedup();
+            let seg_dir = segments_dir.join(segment_dir_name(seg_id));
+            let Ok(seg) = SegmentReader::open(&seg_dir) else {
+                continue;
+            };
+            let hands = seg.hands();
+            for uid in uids {
+                if out.contains_key(&uid) {
+                    continue;
+                }
+                let Ok(local_idx) = hands.binary_search_by_key(&uid, |h| h.hand_uid) else {
+                    continue;
+                };
+                let local_u32 = local_idx as u32;
+                let Some(&base_hand) = seg.hand(local_u32) else {
+                    continue;
+                };
+                if tombstoned_uploads.contains(&base_hand.upload_id) {
+                    continue;
+                }
+                let mut hand = base_hand;
+                let Ok(events) = seg.read_hand_events(&hand) else {
+                    continue;
+                };
+                let mut players = seg.hand_players(local_u32);
+                if let Some(ovs) = overlays_by_uid.get(&uid) {
+                    for p in &mut players {
+                        let mut best: Option<&CardOverlayRec> = None;
+                        let mut best_len = p.hole_len;
+                        for ov in ovs {
+                            if ov.seat_no == p.seat_no && ov.hole_len > best_len {
+                                best_len = ov.hole_len;
+                                best = Some(ov);
+                            }
+                        }
+                        if let Some(ov) = best {
+                            p.hole_len = ov.hole_len;
+                            p.hole_cards = ov.hole_cards;
+                            p.preflop_flags |= pf_flags::HAS_HOLE_CARDS;
+                        }
+                    }
+                }
+                let exposed_cnt = players.iter().filter(|p| p.hole_len > 0).count();
+                if exposed_cnt >= 2 {
+                    hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+                }
+                let raw_text = seg.read_raw_hand(local_u32).unwrap_or_default();
+                out.insert(
+                    uid,
+                    StoredHand {
+                        hand,
+                        events,
+                        players,
+                        raw_text,
+                        segment_id: seg_id,
+                        local_idx: local_u32,
+                    },
+                );
+            }
+        }
+
+        Ok(out)
     }
 
     /// Fast CSR-indexed batch lookup `dedup_key -> live hand_uid` scoped to `player_ids`.
@@ -6712,6 +6923,85 @@ mod tests {
         assert!(p_folders.iter().any(|f| f == "Team/Sub"));
         let p_folders2 = cfg.delete_preset_folder("Team/Sub").unwrap();
         assert!(!p_folders2.iter().any(|f| f == "Team/Sub"));
+    }
+
+    #[test]
+    fn extract_hands_from_inactive_db_reads_multi_segment_and_overlays() {
+        let dir = TempDbDir::new("inactive_extract");
+        let db_path = dir.path().join("inactive.pddb");
+
+        let mut db = Database::open_or_create(&db_path).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "88001",
+            1_700_000_200,
+            "HeroA",
+            "As Kd",
+            "Bob",
+            "Th Td",
+            "Carl",
+            "",
+            "PokerStars Hand #88001\nSeat 1: HeroA\n".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "88002",
+            1_700_000_201,
+            "HeroA",
+            "Qs Qd",
+            "Bob",
+            "",
+            "Carl",
+            "",
+            "PokerStars Hand #88002\nSeat 1: HeroA\n".into(),
+        );
+        let h3 = make_sample_hand(
+            Room::PokerStars,
+            "88003",
+            1_700_000_202,
+            "HeroA",
+            "",
+            "Bob",
+            "Ac Jc",
+            "Carl",
+            "",
+            "PokerStars Hand #88003\nSeat 1: HeroA\n".into(),
+        );
+
+        db.ingest_hands("upload1.txt", vec![h1], vec![]).unwrap();
+        db.ingest_hands("upload2.txt", vec![h2, h3], vec![])
+            .unwrap();
+        // Overlay reveals HeroA hole cards on h3 in a subsequent batch
+        let h3_overlay = make_sample_hand(
+            Room::PokerStars,
+            "88003",
+            1_700_000_202,
+            "HeroA",
+            "9h 9s",
+            "Bob",
+            "Ac Jc",
+            "Carl",
+            "",
+            "PokerStars Hand #88003\nSeat 1: HeroA\n".into(),
+        );
+        let _ = db
+            .ingest_hands("upload3_overlay.txt", vec![h3_overlay], vec![])
+            .unwrap();
+
+        let uids: Vec<u64> = vec![1, 3];
+        let live1 = db.get_hand_by_uid(1).unwrap().unwrap();
+        let live3 = db.get_hand_by_uid(3).unwrap().unwrap();
+        drop(db);
+
+        let extracted = Database::extract_hands_from_inactive_db(&db_path, &uids).unwrap();
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(extracted[&1].hand.dedup_key, live1.hand.dedup_key);
+        assert_eq!(extracted[&1].raw_text, live1.raw_text);
+        assert_eq!(extracted[&3].hand.dedup_key, live3.hand.dedup_key);
+        let hero_p3 = extracted[&3].players.iter().find(|p| p.seat_no == 1).unwrap();
+        let live_p3 = live3.players.iter().find(|p| p.seat_no == 1).unwrap();
+        assert_eq!(hero_p3.hole_len, live_p3.hole_len);
+        assert_eq!(hero_p3.hole_cards, live_p3.hole_cards);
     }
 
     #[cfg(windows)]

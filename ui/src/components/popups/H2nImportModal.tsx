@@ -126,12 +126,11 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
       open={open}
       onClose={onClose}
       size="wide"
-      title={tr('Подключить попапы из Hand2Note 3 Config', 'Import Popups from Hand2Note 3 Config')}
+      title={tr('Подключить попапы', 'Import Popups')}
       footer={
         <>
           <span className="dim" style={{ marginRight: 'auto', fontSize: 12.5 }}>
-            {tr('Выбрано:', 'Selected:')} <b>{selected.size}</b> ·{' '}
-            {tr('сохраняются глобально для всех баз', 'saved globally across all databases')}
+            {tr('Выбрано:', 'Selected:')} <b>{selected.size}</b>
           </span>
           <button type="button" className="pd-btn" onClick={onClose}>
             {tr('Отмена', 'Cancel')}
@@ -151,7 +150,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
       <div className="form-grid">
         <div className="form-row">
           <label htmlFor="h2n-config-path">
-            {tr('Папка Hand2Note 3 Config (включая зашифрованные паки)', 'Hand2Note 3 Config folder (encrypted packs supported)')}
+            {tr('Папка Hand2Note 3 Config', 'Hand2Note 3 Config folder')}
           </label>
           <div className="form-inline">
             <input
@@ -198,7 +197,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
 
         <div className="form-row">
           <label htmlFor="ps-project-path">
-            {tr('Или JSON-проект попапа (project.json, опционально)', 'Or popup JSON project file (project.json, optional)')}
+            {tr('JSON-проект (project.json)', 'Popup JSON (project.json)')}
           </label>
           <div className="form-inline">
             <input
@@ -351,8 +350,8 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
         ) : (
           <div className="pd-empty" style={{ border: '1px dashed var(--line-2)', borderRadius: 10 }}>
             {tr(
-              'Укажите папку и нажмите «Сканировать», чтобы увидеть доступные попапы из Hand2Note 3.',
-              'Select a Config folder and click "Scan" to browse available Hand2Note 3 popups.'
+              'Выберите папку и нажмите «Сканировать».',
+              'Choose a folder and click Scan.'
             )}
           </div>
         )}

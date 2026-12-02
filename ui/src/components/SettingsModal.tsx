@@ -866,8 +866,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
               <span>
                 {tr(
-                  'Проверять наличие обновлений при запуске (только метаданные, без автоустановки)',
-                  'Check for update metadata on startup (never auto-installs)'
+                  'Проверять обновления при запуске',
+                  'Check for updates on startup'
                 )}
               </span>
             </label>
@@ -975,8 +975,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="faint" style={{ fontSize: 11.5, lineHeight: 1.45 }}>
             {tr(
-              'Скачивание и установка никогда не запускаются автоматически. Каждый файл .msi проверяется по вшитому ключу Ed25519 и SHA-256.',
-              'Downloads and installs never run automatically. Every .msi is verified via embedded Ed25519 key and SHA-256.'
+              'Установка только вручную, каждый .msi проверяется подписью Ed25519.',
+              'Manual install only; every .msi is verified with Ed25519.'
             )}
           </div>
         </section>
@@ -1175,8 +1175,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </b>
               <div className="faint" style={{ fontSize: 12 }}>
                 {tr(
-                  'Бэкап и перенос попапов, статов, алиасов и шаблонов в один файл.',
-                  'Back up or transfer popups, stats, aliases, and templates in one file.'
+                  'Бэкап и перенос настроек в один файл.',
+                  'Back up or transfer settings in one file.'
                 )}
               </div>
             </div>
@@ -1273,8 +1273,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {popups.length === 0 ? (
               <div className="faint" style={{ fontSize: 12, padding: '6px 0' }}>
                 {tr(
-                  'Попапов пока нет — импортируйте .pdpack.json, подключите Hand2Note 3 Config ниже или установите открытый стартовый попап.',
-                  'No popups installed yet — import a .pdpack.json file, connect Hand2Note 3 Config below, or install the open-source starter popup.'
+                  'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config или установите стартовый.',
+                  'No popups yet. Import .pdpack.json, H2N3 Config, or install the starter popup.'
                 )}
               </div>
             ) : (
@@ -1541,7 +1541,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <b style={{ fontSize: 13.5 }}>
-                {tr('Папка Hand2Note 3 Config (опционально)', 'Hand2Note 3 Config Folder (optional)')}
+                {tr('Папка Hand2Note 3 Config', 'Hand2Note 3 Config Folder')}
               </b>
               <span className={`pd-badge ${h2nConnected ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
                 {h2nConnected ? tr('Подключено', 'Connected') : tr('Не подключено', 'Not connected')}
@@ -1567,7 +1567,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               style={{ flex: '1 1 220px', minWidth: 0, fontSize: 12.5 }}
               value={h2nDraft}
               onChange={(e) => setH2nDraft(e.target.value)}
-              placeholder={tr('Не задана — укажите при необходимости импорта из H2N3', 'Not set — pick a folder to import H2N3 configs')}
+              placeholder={tr('Не задана', 'Not set')}
             />
             <button
               type="button"
@@ -1589,8 +1589,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <span className="faint" style={{ fontSize: 12 }}>
             {tr(
-              'Нужна только для импорта ваших попапов (.profile) и алиасов (.alias) из Hand2Note 3. Можно отключить в любой момент — уже импортированные попапы останутся.',
-              'Only needed to import legacy popups (.profile) and aliases (.alias) from Hand2Note 3. Disconnecting keeps already imported popups.'
+              'Для импорта попапов и алиасов из Hand2Note 3.',
+              'For importing popups and aliases from Hand2Note 3.'
             )}
           </span>
         </section>

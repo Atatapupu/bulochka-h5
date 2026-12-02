@@ -377,8 +377,30 @@ pub fn normalize_and_validate_custom_popup(
             max_r = max_r.max(cell.row.saturating_add(cell.row_span));
             max_c = max_c.max(cell.col.saturating_add(cell.col_span));
             match &cell.content {
-                ImportedCellKind::BoundStat { stat_key, .. } => {
+                ImportedCellKind::BoundStat {
+                    stat_key,
+                    display_metric,
+                    ..
+                } => {
                     check_stat_key(stat_key);
+                    if let Some(raw_m) = display_metric.as_deref() {
+                        let m = raw_m.trim();
+                        if !m.is_empty()
+                            && !matches!(
+                                m,
+                                "frequency_pct"
+                                    | "count"
+                                    | "bb_per_100"
+                                    | "ev_bb_per_100"
+                                    | "ev_bb_per_case"
+                                    | "raw_number"
+                            )
+                        {
+                            return Err(format!(
+                                "invalid display_metric '{m}' on page '{page_title}' (allowed: frequency_pct, count, bb_per_100, ev_bb_per_100, ev_bb_per_case, raw_number)"
+                            ));
+                        }
+                    }
                 }
                 ImportedCellKind::Derived { spec } => match spec {
                     DerivedCellSpec::Argmin { binds, tie_order } => {

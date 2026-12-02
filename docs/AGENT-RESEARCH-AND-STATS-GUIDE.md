@@ -35,19 +35,25 @@
    ```
    Фолд в точке решения даёт ровно `0.00 bb`, а не потерю уже вложенных ранее фишек.
 
-### 2.1 Контракт фильтров `query` (SDK) и `filter` (HTTP), единицы и каталоги (строгая валидация!)
+### 2.1 Контракт `subject`, `filter`/`query`, единицы и каталоги (строгая валидация!)
 
-Неизвестные ключи в `query` и `filter` **больше не игнорируются** — движок сразу возвращает ошибку с перечнем допустимых полей.
+Неизвестные ключи в `query`, `filter`, `InspectStatRequest`, `UpsertCustomStatRequest`, `PreviewStatRequest` и `PlainBuilderSpec` **не игнорируются** (`deny_unknown_fields`) — движок сразу возвращает ошибку HTTP 400/422.
 
-- **Сначала сверяй ID статов:** встроенные и кастомные ID (например `CBET_FLOP`, `CBET_FLOP_IP`, `VPIP`, `PFR`) проверяй через `stats_catalog()` / `GET /api/stats/catalog`. Несуществующий ID вернёт ошибку `unknown stat id`.
+- **`subject` в HTTP API** (`/api/stats/preview`, `/api/stats/inspect`, `/api/popups/{id}/evaluate`, `/api/research/compare`):
+  - весь пул: `{ "kind": "all" }`
+  - один игрок: `{ "kind": "player", "player_id": 123 }`
+  - алиас / когорта: `{ "kind": "alias", "alias_id": 1 }` или `{ "kind": "cohort", "cohort_id": 1 }`
+  - фильтр румов: `{ "kind": "room", "rooms": ["Poker888", "PokerStars"] }`
+- **Сначала сверяй ID статов:** встроенные и кастомные ID (например `CBET_FLOP`, `CBET_FLOP_IP`, `VPIP`, `PFR`) проверяй через `stats_catalog()` / `GET /api/stats/catalog`, а точную логику/AST любого стата — через `GET /api/stats/def/{stat_id}` (`?popup_id=`). Несуществующий ID вернёт ошибку.
 - **Raw scan vs QueryFilter:**
-  - `db.scan_hands_raw(..., game_type=0)` использует целое `0..4` (`-1` = все игры).
-  - `db.eval_stats(..., query={...})`, `db.inspect_cell(..., query={...})`, `db.preview_stat(..., query={...})` принимают объект **`QueryFilter`** со строгими PascalCase-enum:
+  - `db.scan_hands_raw(..., game_type=0)` использует константы из `bindings/python/pokerdesk.py`: `POS_*` (`POS_UNK..POS_BTN`), `ROOM_*` (`ROOM_POKER888..ROOM_CLAWPOKER`), `GAME_*` (`GAME_NLH=0..GAME_SHORT_DECK=4`), `FORMAT_*`, `CURRENCY_*`, `STREET_*`, `ACTION_*`, а также битовые маски `EV_FLAG_*`, `HAND_FLAG_*`, `PF_FLAG_*`.
+  - `db.eval_stats(..., query={...})`, `db.inspect_cell(..., query={...})`, `db.preview_stat(..., query={...})` принимают **`QueryFilter`** со строгими PascalCase-enum:
     - `game_types`: `["Nlh"]` (допустимо `"Nlh"`, `"Plo4"`, `"Plo5"`, `"Plo6"`, `"ShortDeck"`)
     - `rooms`: `["PokerStars"]`, `["Poker888"]`, `["GGPoker"]`, `["Wpn"]`, `["Winamax"]`, `["IPoker"]`, `["CoinPoker"]`, `["Chico"]`, `["ClubGG"]`, `["Suprema"]` и т.д.
     - `positions`: `["UTG", "LJ", "HJ", "CO", "BTN", "SB", "BB"]`
     - Числовые границы и флаги: `min_bb_units`, `max_bb_units`, `min_buyin_cents`, `max_buyin_cents`, `min_timestamp_utc`, `max_timestamp_utc`, `min_table_max`, `max_table_max`, `min_players`, `max_players`, `stack_filters`, `allin_mode`, `exclude_walks`, `only_with_hole_cards`, `board_texture_all/any/none`, `hand_flags_all/none`.
-  - HTTP `POST /api/stats/preview` (ключ `filter` или алиас `query`) принимает **`FilterSpec`**: строки регистронезависимы (`"nlh"`, `"plo4"`, `"888"`, `"ps"`), лимиты задаются в BB (`min_bb`, `max_bb`), а лишние ключи также отклоняются (HTTP 422/400).
+  - HTTP `POST /api/stats/preview` и `/api/stats/inspect` (ключ `filter`, в preview также алиас `query`) принимают **`FilterSpec`**: строки регистронезависимы (`"nlh"`, `"plo4"`, `"888"`, `"ps"`), лимиты задаются в BB (`min_bb`, `max_bb`).
+  - **Быстрый список рук (`hands_only: true`):** в `POST /api/stats/inspect` режим `hands_only: true` пропускает тяжёлую агрегацию (возвращает `"stat_skipped": true`, реальный `stat_scope` и точную выборку рук); без `hands_only` также заполняются `stat.won_any_pot`, `stat.went_to_sd`, `stat.won_at_sd`.
 - **Единицы и drilldown в SDK:**
   - `count` = `actions`, `opps` = `opportunities`, `frequency_pct = actions / opps * 100` (при `opps == 0` значение `None`). Сайзинг задаётся в базисных пунктах (`10_000 bp = 100%` пота), EV/профит — в `bb` (`ev_from_node_bb`, `net_bb`).
   - Разбивка рук по ячейке: `db.inspect_cell(stat_id, ..., include_hands=True)['drilldown']['hands']` (каждая запись содержит `hand_uid`, `net_bb`, `ev_from_node_bb`, `hole_cards`, `board_cards`).
@@ -99,7 +105,8 @@ add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page
 
 Пока запущен `Hand2Note 5.exe` (порт берётся из `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
 
-- `GET /api/stats/catalog` — список всех встроенных и кастомных статов + список числовых полей `numeric_fields`.
+- `GET /api/stats/catalog` — список всех встроенных и кастомных статов (с их `group`) + полный список из **79** числовых полей `numeric_fields`.
+- `GET /api/stats/def/{stat_id}` (`?popup_id=`) — точное определение любого встроенного, кастомного или H2N3 стата (`kind`, `scope`, `value_mode`, `opp`/`act` AST, `formula`, `referenced_stat_ids`, `custom_spec`).
 - `GET /api/stats/custom` — список сохранённых кастомных статов из `config.sqlite`.
 - `GET /api/popups` и `GET /api/popups/{id}/stats?q=&page_id=&limit=200` — поиск любых статов и формул внутри импортированных H2N3-попапов (`MyPopup` и др., 7k–100k+ статов).
 - `POST /api/stats/by-player` — **массовый расчёт любых статов/формул из каталога или H2N3-попапа по ВСЕМ игрокам базы за один проход** (`{ "popup_id": 1, "stat_ids": ["h2n_e_360860919"], "min_hands": 500 }`, ~3–5 с на 10 млн рук, плоские ~50 МБ RAM!). Идеально для сегментации игроков по кластерам (`CL_6max` и т.п.) и последующего создания когорт через `POST /api/cohorts`.
@@ -142,22 +149,30 @@ POST /api/stats/custom
 
 **Допустимые поля `plain`:**
 - `scope`: `"Hand"`, `"Preflop"`, `"Flop"`, `"Turn"`, `"River"`, `"Postflop"`, `"AnyStreet"` (или `"AnyDecision"`).
-- `positions` / `villain_positions` / `opener_positions` / `aggressor_positions`: массивы позиций (`"UTG"`, `"UTG+1"`, `"UTG+2"`, `"LJ"`, `"HJ"`, `"CO"`, `"BTN"`, `"SB"`, `"BB"`).
+- `positions` / `villain_positions` / `opener_positions` / `aggressor_positions`: массивы позиций (`"UTG"`, `"UTG+1"`, `"UTG+2"`, `"LJ"`, `"HJ"`, `"CO"`, `"BTN"`, `"SB"`, `"BB"`; алиасы: `"EP"→UTG`, `"MP"→LJ`, `"MP1"`/`"MP2"→HJ`, `"BU"→BTN`).
 - `pot_types`: `"Limp"`, `"Srp"`, `"Iso"`, `"3bp"`, `"4bp"`.
 - `ip_mode`: `"any"`, `"ip"`, `"oop"`, `"mid"`.
 - `players_mode`: `"any"`, `"hu"`, `"multiway"`.
-- `is_pfa` / `facing_allin` / `raise_available`: `true` / `false` / `null`.
+- Булевы предикаты (`true` / `false` / `null`): `is_pfa`, `unopened` (банк не открыт до хода Hero), `open_first_in`, `aggr_is_pfa`, `facing_allin`, `raise_available` (включая олл-ин), `raise_nonallin_available`, `has_hole_cards`.
+- `hero_prev_on_street`: `"any"`, `"empty"`, `"check"`, `"empty_or_check"`, `"has_bet_or_raise"`, `"has_call"`, `"non_empty"`.
 - `game_format`: `"any"`, `"cash"`, `"mtt"`, `"pko"`.
 - `line_dsl`: последовательность шагов до решения, разделённых пробелом (допустимо `->`). Актёры: `H` (Hero), `O1`, `O2`, `O` (любой оппонент), `*`/`ANY` (любой), `PFA`. Действия: `x` (чек), `b` (бет), `c` (колл), `r` (рейз), `a` (ставка или рейз), `a[!]`/`allin` (олл-ин), `f` (фолд). Например: `"O1.x"`, `"O1.r H.c"`, или сквозная линия по нескольким улицам `"pre:O1.r pre:H.c flop:H.x flop:O1.b"` при `cross_street: true`.
 - `line_street`: `"pre"`, `"flop"`, `"turn"`, `"river"` — если вся линия целиком относится к одной предыдущей улице (например, `"line_street": "pre"` с `line_dsl: "H.r O1.c"` для стата на флопе).
 - `line_anchor`: `"Suffix"` (по умолчанию — прямо перед решением), `"Contains"` (подряд в линии), `"Prefix"` (начало улицы), `"Exact"` (вся линия), `"Subsequence"` (с пропусками), `"ExactThenOppCalls"`.
-- `board_textures`: текстуры доски (например `"monotone"`, `"two_tone"`, `"rainbow"`, `"paired"`, `"trips"`, `"ace_high"`, `"king_high"`, `"queen_high"`, `"jt_high"`, `"low"`, `"broadway_2plus"`, `"connected"`, `"scattered"`, `"turn_overcard"`, `"turn_flush_complete"`, `"river_flush_complete"`).
-- `hand_classes`: классы рук и дро на постфлопе (`"air"`, `"weak_pair"`, `"top_pair"`, `"overpair"`, `"two_pair"`, `"set"`, `"straight"`, `"flush"`, `"full_house"`, `"flush_draw"`, `"oesd"`, `"gutshot"`).
-- `field_comparisons`: массив условий вида `"<field> <op> <value>"` с операторами `>=`, `<=`, `>`, `<`, `==`, `!=`. Доступные поля:
-  `eff_stack`, `own_stack`, `eff_stack_vpiped`, `pairwise_stack`, `starting_stack`, `pot_before_bb`, `street_initial_pot_bb`, `spr`, `to_call_bb`, `amount_bb`, `effective_amount_bb`, `open_to_bb`, `size_to_pot_pct`, `size_to_pot_bp`, `raise_x`, `facing_bet_bb`, `n_bets`, `n_callers`, `n_players`, `n_flop`, `n_active`, `time_ms`, `net_bb`, `ev_net_bb`, `ev_from_node_bb`.
+- `board_textures` + `board_textures_mode` (`"all"` по умолчанию / `"any"`) + `exclude_board_textures`: текстуры доски (`"monotone"`, `"two_tone"`, `"rainbow"`, `"paired"`, `"trips"`, `"ace_high"`, `"king_high"`, `"queen_high"`, `"jt_high"`, `"low"`, `"broadway_2plus"`, `"connected"`, `"scattered"`, `"turn_overcard"`, `"turn_flush_complete"`, `"river_flush_complete"` и др.).
+- `hand_classes` + `hand_classes_mode` (`"any"` по умолчанию / `"all"`) + `exclude_hand_classes`: классы рук и дро на постфлопе (`"air"`, `"weak_pair"`, `"top_pair"`, `"overpair"`, `"two_pair"`, `"set"`, `"straight"`, `"flush"`, `"full_house"`, `"flush_draw"`, `"oesd"`, `"gutshot"`, категории `"draw"`, `"weak"`, `"medium"`, `"strong"`, `"monster"`).
+- `combo_ranges` / `exclude_combo_ranges`: массивы 169-комбо диапазонов (`["AA", "KK", "ATs+", "77-JJ", "A2s-A5s", "T9s-65s"]`).
+- `field_comparisons`: массив выражений `"<field> <op> <value>"` (или арифметика по двум полям, `>=`, `<=`, `>`, `<`, `==`, `!=`) над любым из **79** канонических полей из `GET /api/stats/catalog` (`eff_stack`, `own_stack`, `pairwise_stack`, `spr`, `facing_effective_bet_bb`, `size_to_pot_bp`, `hand_class`, `combo_169`, `bounty_units`, `time_ms`, `ev_from_node_bb`, `net_bb` и др.).
 - `action_kinds`: `"fold"`, `"check"`, `"call"`, `"bet"`, `"raise"`, `"bet_or_raise"`, `"allin"`.
 - `sizing_basis`: `"amount_to_pot"` (10 000 bp = 100% пота), `"amount_to_initial_pot"`, `"amount_to_prev_action"`, `"pl_pot_pct"`, `"in_bb"`.
-- `min_size_bp` / `max_size_bp`: полуоткрытый интервал `[min, max)` в базисных пунктах (без float-ошибок на границах).
+- `min_size_bp` / `max_size_bp` и `size_ranges_bp` (`[{"min_bp": 0, "max_bp": 4000, "basis": "amount_to_pot"}, {"min_bp": 10000}]`): полуоткрытые интервалы `[min, max)` в базисных пунктах без float-погрешности.
+
+**5 готовых рецептов `plain` под ключевые споты:**
+1. **RFI CO:** `{"scope":"Preflop","positions":["CO"],"unopened":true,"action_kinds":["raise","allin"]}`
+2. **3-Bet BTN vs CO Open:** `{"scope":"Preflop","positions":["BTN"],"opener_positions":["CO"],"line_dsl":"O1.r","line_anchor":"Suffix","field_comparisons":["n_bets == 1"],"action_kinds":["raise","allin"]}`
+3. **Fold vs Flop CBet OOP:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"PFA.b","line_anchor":"Suffix","action_kinds":["fold"]}`
+4. **Flop Check-Raise vs PFR:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"H.x PFA.b","line_anchor":"Suffix","action_kinds":["raise","allin"]}`
+5. **River Overbet (≥120% pot):** `{"scope":"River","action_kinds":["bet"],"sizing_basis":"amount_to_pot","min_size_bp":12000}`
 
 #### Пример B: формульный стат (`kind: "expression"`)
 ```json
@@ -595,6 +610,7 @@ POST /api/popups
 }
 ```
 
+- Для ячеек `bound_stat` поддерживается `"display_metric"`: `"frequency_pct"`, `"count"`, `"bb_per_100"`, `"ev_bb_per_100"`, `"ev_bb_per_case"`, `"raw_number"` (неизвестная метрика отклоняется с HTTP 400). Если `display_metric` не задан, для `Expression` / `Mean` статов автоматически используется `"raw_number"`, а для `Count` — `"count"`. Порог `style.min_sample` на формульных статах проверяет минимальный `opps` их базовых зависимостей.
 - `GET /api/popups/{id}/raw?slim=1` возвращает редактируемый макет без тяжёлых встроенных H2N3-определений, `POST /api/popups/{id}/duplicate` клонирует попап, а `PUT /api/popups/{id}` обновляет макет на месте, автоматически сбрасывает кеши оценки и сохраняет встроенные `filters` / `expressions` / `sub_popups` оригинальных H2N3-попапов.
 - Ответ содержит `{ "popup": ..., "warnings": [...] }` — если в `bound_stat.stat_key` опечатка или стат ещё не зарегистрирован, предупреждение вернётся сразу.
 - При экспорте одного попапа (`POST /api/config/export` с `popup_ids: [id]`) все кастомные статы (и их зависимости по формулам), на которые ссылается этот попап, **включаются автоматически** (`auto_include_popup_custom_stats: true` по умолчанию).

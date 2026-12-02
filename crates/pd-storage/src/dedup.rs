@@ -1337,3 +1337,64 @@ fn stream_overlay_log_cancellable(
     }
     Ok(out)
 }
+
+/// Stream `card_overlay.log` sequentially once and return ONLY overlay records whose
+/// `hand_uid` is in `target_uids` (O(N) 24-byte scan with tiny allocation, zero full index build).
+pub fn read_overlays_for_uids(
+    path: &Path,
+    target_uids: &HashSet<u64>,
+) -> Result<Vec<CardOverlayRec>> {
+    if target_uids.is_empty() || !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)?;
+    let file_len = file.metadata()?.len() as usize;
+    if file_len == 0 {
+        return Ok(Vec::new());
+    }
+    if file_len < HEADER_LEN {
+        return Err(StorageError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("file too small ({file_len} bytes)"),
+        });
+    }
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut hdr = [0u8; HEADER_LEN];
+    reader.read_exact(&mut hdr)?;
+    if &hdr[0..8] != OVERLAY_MAGIC.as_slice() {
+        return Err(StorageError::Corrupt {
+            path: path.to_path_buf(),
+            detail: "invalid log file magic".into(),
+        });
+    }
+    let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    if version != FILE_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            path: path.to_path_buf(),
+            found: version,
+            expected: FILE_VERSION,
+        });
+    }
+    let rec_size = std::mem::size_of::<CardOverlayRec>();
+    let complete_count = (file_len - HEADER_LEN) / rec_size;
+    if complete_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    const BATCH_RECS: usize = 8192;
+    let mut buf = vec![0u8; BATCH_RECS * rec_size];
+    let mut remaining = complete_count * rec_size;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        reader.read_exact(&mut buf[..to_read])?;
+        for chunk in buf[..to_read].chunks_exact(rec_size) {
+            let rec: CardOverlayRec = bytemuck::pod_read_unaligned(chunk);
+            if target_uids.contains(&rec.hand_uid) {
+                out.push(rec);
+            }
+        }
+        remaining -= to_read;
+    }
+    Ok(out)
+}

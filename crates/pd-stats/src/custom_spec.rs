@@ -7,14 +7,26 @@
 use crate::distributions::SizingBasis;
 use crate::error::{Result, StatsError};
 use crate::vm::{
-    pos_bit, ActionMask, CmpOp, ExpressionStatDef, LineAnchor, LinePattern, NumericField,
-    PlainStatDef, PotType, Pred, StatRegistry, StatScope,
+    pos_bit, ActionMask, CmpOp, ExpressionStatDef, HeroPrevMatch, LineAnchor, LinePattern,
+    NumericField, PlainStatDef, PotType, Pred, StatRegistry, StatScope,
 };
 use pd_equity::classify::{board_bits, HandClass, PostflopCategory};
 use pd_model::{Position, Street};
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SizeRangeSpec {
+    #[serde(default)]
+    pub min_bp: Option<i64>,
+    #[serde(default)]
+    pub max_bp: Option<i64>,
+    #[serde(default)]
+    pub basis: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct PlainBuilderSpec {
     #[serde(default)]
     pub id: Option<String>,
@@ -55,24 +67,51 @@ pub struct PlainBuilderSpec {
     #[serde(default)]
     pub max_size_bp: Option<i64>,
     #[serde(default)]
+    pub size_ranges_bp: Vec<SizeRangeSpec>,
+    #[serde(default)]
     pub only_allin: bool,
     #[serde(default)]
     pub exclude_allin: bool,
     #[serde(default)]
     pub is_pfa: Option<bool>,
     #[serde(default)]
+    pub unopened: Option<bool>,
+    #[serde(default)]
+    pub open_first_in: Option<bool>,
+    #[serde(default)]
+    pub aggr_is_pfa: Option<bool>,
+    #[serde(default)]
+    pub hero_prev_on_street: Option<String>,
+    #[serde(default)]
     pub facing_allin: Option<bool>,
     #[serde(default)]
     pub raise_available: Option<bool>,
+    #[serde(default)]
+    pub raise_nonallin_available: Option<bool>,
+    #[serde(default)]
+    pub has_hole_cards: Option<bool>,
     #[serde(default)]
     pub game_format: Option<String>,
     #[serde(default)]
     pub board_textures: Vec<String>,
     #[serde(default)]
+    pub board_textures_mode: Option<String>,
+    #[serde(default)]
+    pub exclude_board_textures: Vec<String>,
+    #[serde(default)]
     pub hand_classes: Vec<String>,
+    #[serde(default)]
+    pub hand_classes_mode: Option<String>,
+    #[serde(default)]
+    pub exclude_hand_classes: Vec<String>,
+    #[serde(default)]
+    pub combo_ranges: Vec<String>,
+    #[serde(default)]
+    pub exclude_combo_ranges: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExpressionBuilderSpec {
     #[serde(default)]
     pub id: Option<String>,
@@ -80,6 +119,7 @@ pub struct ExpressionBuilderSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomStatStoredSpec {
     pub kind: String,
     #[serde(default)]
@@ -96,7 +136,7 @@ fn parse_position_str(s: &str) -> Result<Position> {
         "UTG+1" | "UTG1" | "EP1" => Ok(Position::Utg1),
         "UTG+2" | "UTG2" | "EP2" => Ok(Position::Utg2),
         "LJ" | "MP" => Ok(Position::Lj),
-        "HJ" | "MP1" => Ok(Position::Hj),
+        "HJ" | "MP1" | "MP2" => Ok(Position::Hj),
         "CO" => Ok(Position::Co),
         "BTN" | "BU" => Ok(Position::Btn),
         "UNK" | "UNKNOWN" => Ok(Position::Unknown),
@@ -269,6 +309,47 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
     if let Some(pfa) = spec.is_pfa {
         opp_preds.push(if pfa { Pred::IsPfa } else { Pred::not(Pred::IsPfa) });
     }
+    if let Some(u) = spec.unopened {
+        opp_preds.push(if u { Pred::Unopened } else { Pred::not(Pred::Unopened) });
+    }
+    if let Some(ofi) = spec.open_first_in {
+        opp_preds.push(if ofi {
+            Pred::OpenFirstIn
+        } else {
+            Pred::not(Pred::OpenFirstIn)
+        });
+    }
+    if let Some(ap) = spec.aggr_is_pfa {
+        opp_preds.push(if ap {
+            Pred::AggrIsPfa
+        } else {
+            Pred::not(Pred::AggrIsPfa)
+        });
+    }
+    if let Some(ref hprev) = spec.hero_prev_on_street {
+        match hprev.trim().to_ascii_lowercase().as_str() {
+            "empty" | "none" => opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::Empty)),
+            "check" | "x" => opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::Check)),
+            "empty_or_check" | "emptyorcheck" | "empty_or_x" => {
+                opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck))
+            }
+            "has_bet_or_raise" | "hasbetorraise" | "bet_or_raise" | "aggr" => {
+                opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::HasBetOrRaise))
+            }
+            "has_call" | "hascall" | "call" => {
+                opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::HasCall))
+            }
+            "non_empty" | "nonempty" | "acted" => {
+                opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::NonEmpty))
+            }
+            "" | "any" => {}
+            other => {
+                return Err(StatsError::ParseError(format!(
+                    "unknown hero_prev_on_street '{other}'"
+                )))
+            }
+        }
+    }
     if let Some(fa) = spec.facing_allin {
         opp_preds.push(if fa {
             Pred::FacingAllIn
@@ -281,6 +362,20 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
             Pred::RaiseAvail
         } else {
             Pred::not(Pred::RaiseAvail)
+        });
+    }
+    if let Some(rna) = spec.raise_nonallin_available {
+        opp_preds.push(if rna {
+            Pred::NaiRaiseAvail
+        } else {
+            Pred::not(Pred::NaiRaiseAvail)
+        });
+    }
+    if let Some(hhc) = spec.has_hole_cards {
+        opp_preds.push(if hhc {
+            Pred::HasHoleCards
+        } else {
+            Pred::not(Pred::HasHoleCards)
         });
     }
     if let Some(ref gf) = spec.game_format {
@@ -297,6 +392,22 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
         }
     }
 
+    let bt_mode_any = match spec
+        .board_textures_mode
+        .as_deref()
+        .unwrap_or("all")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "all" => false,
+        "any" => true,
+        other => {
+            return Err(StatsError::ParseError(format!(
+                "unknown board_textures_mode '{other}'"
+            )))
+        }
+    };
     if !spec.board_textures.is_empty() {
         let mut mask = 0u32;
         for tex in &spec.board_textures {
@@ -306,76 +417,59 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
             }
         }
         if mask != 0 {
-            opp_preds.push(Pred::BoardTextureAll(mask));
+            opp_preds.push(if bt_mode_any {
+                Pred::BoardTextureAny(mask)
+            } else {
+                Pred::BoardTextureAll(mask)
+            });
+        }
+    }
+    if !spec.exclude_board_textures.is_empty() {
+        let mut mask = 0u32;
+        for tex in &spec.exclude_board_textures {
+            let trimmed = tex.trim();
+            if !trimmed.is_empty() {
+                mask |= parse_board_texture_bit(trimmed)?;
+            }
+        }
+        if mask != 0 {
+            opp_preds.push(Pred::BoardTextureNone(mask));
         }
     }
 
-    if !spec.hand_classes.is_empty() {
-        let mut class_mask = 0u16;
-        let mut cat_mask = 0u8;
-        let mut draw_preds: Vec<Pred> = Vec::new();
-        for cls in &spec.hand_classes {
-            match cls.trim().to_ascii_lowercase().as_str() {
-                "air" => {
-                    class_mask |= (1 << HandClass::Air as u8)
-                        | (1 << HandClass::AirOneOver as u8)
-                        | (1 << HandClass::AirTwoOver as u8);
-                }
-                "air_1_over" => class_mask |= 1 << HandClass::AirOneOver as u8,
-                "air_2_over" => class_mask |= 1 << HandClass::AirTwoOver as u8,
-                "underpair" => class_mask |= 1 << HandClass::Underpair as u8,
-                "weak_pair" => {
-                    class_mask |= (1 << HandClass::Underpair as u8)
-                        | (1 << HandClass::WeakPair as u8)
-                        | (1 << HandClass::ThirdPair as u8)
-                        | (1 << HandClass::SecondPair as u8);
-                }
-                "third_pair" => class_mask |= 1 << HandClass::ThirdPair as u8,
-                "second_pair" => class_mask |= 1 << HandClass::SecondPair as u8,
-                "top_pair" => {
-                    class_mask |= (1 << HandClass::TopPairWeakKicker as u8)
-                        | (1 << HandClass::TopPairStrongKicker as u8);
-                }
-                "top_pair_weak" => class_mask |= 1 << HandClass::TopPairWeakKicker as u8,
-                "top_pair_strong" => class_mask |= 1 << HandClass::TopPairStrongKicker as u8,
-                "overpair" => class_mask |= 1 << HandClass::Overpair as u8,
-                "two_pair" => class_mask |= 1 << HandClass::TwoPair as u8,
-                "trips" => class_mask |= 1 << HandClass::Trips as u8,
-                "set" | "set_or_trips" => {
-                    class_mask |= (1 << HandClass::Trips as u8) | (1 << HandClass::Set as u8);
-                }
-                "straight" => class_mask |= 1 << HandClass::Straight as u8,
-                "flush" => class_mask |= 1 << HandClass::Flush as u8,
-                "full_house" | "quads" | "full_house_plus" => {
-                    class_mask |= 1 << HandClass::FullHousePlus as u8;
-                }
-                "flush_draw" | "fd" => draw_preds.push(Pred::HasFlushDraw),
-                "oesd" => draw_preds.push(Pred::HasOesd),
-                "gutshot" => draw_preds.push(Pred::HasGutshot),
-                "draw" => cat_mask |= 1 << (PostflopCategory::Draw as u8),
-                "weak" => cat_mask |= 1 << (PostflopCategory::Weak as u8),
-                "medium" => cat_mask |= 1 << (PostflopCategory::Medium as u8),
-                "strong" => cat_mask |= 1 << (PostflopCategory::Strong as u8),
-                "monster" => cat_mask |= 1 << (PostflopCategory::Monster as u8),
-                other => {
-                    return Err(StatsError::ParseError(format!(
-                        "unknown hand_class '{other}'"
-                    )))
-                }
-            }
+    let hc_mode_all = match spec
+        .hand_classes_mode
+        .as_deref()
+        .unwrap_or("any")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" | "any" => false,
+        "all" => true,
+        other => {
+            return Err(StatsError::ParseError(format!(
+                "unknown hand_classes_mode '{other}'"
+            )))
         }
-        let mut or_parts = Vec::new();
-        if class_mask != 0 {
-            or_parts.push(Pred::HandClassIn(class_mask));
+    };
+    if let Some(p) = compile_hand_class_group(&spec.hand_classes, hc_mode_all)? {
+        opp_preds.push(p);
+    }
+    if let Some(p) = compile_hand_class_group(&spec.exclude_hand_classes, false)? {
+        opp_preds.push(Pred::not(p));
+    }
+
+    if !spec.combo_ranges.is_empty() {
+        let mask = parse_combo_169_ranges(&spec.combo_ranges)?;
+        if mask != [0, 0, 0] {
+            opp_preds.push(Pred::Combo169In(mask));
         }
-        if cat_mask != 0 {
-            or_parts.push(Pred::PostflopCategoryIn(cat_mask));
-        }
-        or_parts.extend(draw_preds);
-        if or_parts.len() == 1 {
-            opp_preds.push(or_parts.pop().unwrap());
-        } else if !or_parts.is_empty() {
-            opp_preds.push(Pred::Or(or_parts));
+    }
+    if !spec.exclude_combo_ranges.is_empty() {
+        let mask = parse_combo_169_ranges(&spec.exclude_combo_ranges)?;
+        if mask != [0, 0, 0] {
+            opp_preds.push(Pred::not(Pred::Combo169In(mask)));
         }
     }
 
@@ -499,24 +593,29 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
     if spec.exclude_allin {
         act_preds.push(Pred::not(Pred::IsModeAllIn));
     }
-    if spec.min_size_bp.is_some() || spec.max_size_bp.is_some() {
-        let basis = match spec.sizing_basis.as_deref() {
-            Some(s) if !s.trim().is_empty() => parse_sizing_basis_str(s)?,
-            _ => SizingBasis::AmountToPot,
-        };
-        let (field, scale) = match basis {
-            SizingBasis::AmountToPot => (NumericField::SizeToPotBp, 1.0),
-            SizingBasis::AmountToInitialPot => (NumericField::SizeToInitialPotBp, 1.0),
-            SizingBasis::AmountToPrevAction => (NumericField::SizeToPrevActionBp, 1.0),
-            SizingBasis::PlPotPct => (NumericField::SizePlPotPctBp, 1.0),
-            SizingBasis::InBB => (NumericField::TotalStreetBetBb, 10_000.0),
-        };
-        if let Some(lo) = spec.min_size_bp {
-            act_preds.push(Pred::cmp_field(field, CmpOp::Ge, (lo as f64) / scale));
+    if let Some(p) = compile_size_range_pred(
+        spec.min_size_bp,
+        spec.max_size_bp,
+        spec.sizing_basis.as_deref(),
+    )? {
+        act_preds.push(p);
+    }
+    if !spec.size_ranges_bp.is_empty() {
+        let mut range_preds = Vec::with_capacity(spec.size_ranges_bp.len());
+        for r in &spec.size_ranges_bp {
+            let basis = r.basis.as_deref().or(spec.sizing_basis.as_deref());
+            let p = compile_size_range_pred(r.min_bp, r.max_bp, basis)?.ok_or_else(|| {
+                StatsError::ParseError(
+                    "size_ranges_bp entry requires min_bp or max_bp".to_string(),
+                )
+            })?;
+            range_preds.push(p);
         }
-        if let Some(hi) = spec.max_size_bp {
-            act_preds.push(Pred::cmp_field(field, CmpOp::Lt, (hi as f64) / scale));
-        }
+        act_preds.push(if range_preds.len() == 1 {
+            range_preds.pop().unwrap()
+        } else {
+            Pred::Or(range_preds)
+        });
     }
 
     let act = if act_preds.is_empty() {
@@ -537,34 +636,411 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
     Ok(PlainStatDef::freq(id, scope, opp, act, desc))
 }
 
-/// Compile a single stored custom stat JSON spec into `reg`.
-pub fn compile_custom_stat_spec_into_registry(
+fn compile_size_range_pred(
+    min_bp: Option<i64>,
+    max_bp: Option<i64>,
+    sizing_basis: Option<&str>,
+) -> Result<Option<Pred>> {
+    if min_bp.is_none() && max_bp.is_none() {
+        return Ok(None);
+    }
+    if let (Some(lo), Some(hi)) = (min_bp, max_bp) {
+        if lo > hi {
+            return Err(StatsError::ParseError(format!(
+                "invalid sizing range [{lo}, {hi}): min must be <= max"
+            )));
+        }
+    }
+    let basis = match sizing_basis {
+        Some(s) if !s.trim().is_empty() => parse_sizing_basis_str(s)?,
+        _ => SizingBasis::AmountToPot,
+    };
+    let (field, scale) = match basis {
+        SizingBasis::AmountToPot => (NumericField::SizeToPotBp, 1.0),
+        SizingBasis::AmountToInitialPot => (NumericField::SizeToInitialPotBp, 1.0),
+        SizingBasis::AmountToPrevAction => (NumericField::SizeToPrevActionBp, 1.0),
+        SizingBasis::PlPotPct => (NumericField::SizePlPotPctBp, 1.0),
+        SizingBasis::InBB => (NumericField::TotalStreetBetBb, 10_000.0),
+    };
+    let mut parts = Vec::with_capacity(2);
+    if let Some(lo) = min_bp {
+        parts.push(Pred::cmp_field(field, CmpOp::Ge, (lo as f64) / scale));
+    }
+    if let Some(hi) = max_bp {
+        parts.push(Pred::cmp_field(field, CmpOp::Lt, (hi as f64) / scale));
+    }
+    Ok(Some(if parts.len() == 1 {
+        parts.pop().unwrap()
+    } else {
+        Pred::And(parts)
+    }))
+}
+
+enum HandClassToken {
+    ClassBits(u16),
+    CatBit(u8),
+    DrawPred(Pred),
+}
+
+fn parse_hand_class_token(cls: &str) -> Result<HandClassToken> {
+    let token = match cls.trim().to_ascii_lowercase().as_str() {
+        "air" => HandClassToken::ClassBits(
+            (1 << HandClass::Air as u8)
+                | (1 << HandClass::AirOneOver as u8)
+                | (1 << HandClass::AirTwoOver as u8),
+        ),
+        "air_1_over" => HandClassToken::ClassBits(1 << HandClass::AirOneOver as u8),
+        "air_2_over" => HandClassToken::ClassBits(1 << HandClass::AirTwoOver as u8),
+        "underpair" => HandClassToken::ClassBits(1 << HandClass::Underpair as u8),
+        "weak_pair" => HandClassToken::ClassBits(
+            (1 << HandClass::Underpair as u8)
+                | (1 << HandClass::WeakPair as u8)
+                | (1 << HandClass::ThirdPair as u8)
+                | (1 << HandClass::SecondPair as u8),
+        ),
+        "third_pair" => HandClassToken::ClassBits(1 << HandClass::ThirdPair as u8),
+        "second_pair" => HandClassToken::ClassBits(1 << HandClass::SecondPair as u8),
+        "top_pair" => HandClassToken::ClassBits(
+            (1 << HandClass::TopPairWeakKicker as u8)
+                | (1 << HandClass::TopPairStrongKicker as u8),
+        ),
+        "top_pair_weak" => HandClassToken::ClassBits(1 << HandClass::TopPairWeakKicker as u8),
+        "top_pair_strong" => HandClassToken::ClassBits(1 << HandClass::TopPairStrongKicker as u8),
+        "overpair" => HandClassToken::ClassBits(1 << HandClass::Overpair as u8),
+        "two_pair" => HandClassToken::ClassBits(1 << HandClass::TwoPair as u8),
+        "trips" => HandClassToken::ClassBits(1 << HandClass::Trips as u8),
+        "set" | "set_or_trips" => HandClassToken::ClassBits(
+            (1 << HandClass::Trips as u8) | (1 << HandClass::Set as u8),
+        ),
+        "straight" => HandClassToken::ClassBits(1 << HandClass::Straight as u8),
+        "flush" => HandClassToken::ClassBits(1 << HandClass::Flush as u8),
+        "full_house" | "quads" | "full_house_plus" => {
+            HandClassToken::ClassBits(1 << HandClass::FullHousePlus as u8)
+        }
+        "flush_draw" | "fd" => HandClassToken::DrawPred(Pred::HasFlushDraw),
+        "oesd" => HandClassToken::DrawPred(Pred::HasOesd),
+        "gutshot" => HandClassToken::DrawPred(Pred::HasGutshot),
+        "draw" => HandClassToken::CatBit(1 << (PostflopCategory::Draw as u8)),
+        "weak" => HandClassToken::CatBit(1 << (PostflopCategory::Weak as u8)),
+        "medium" => HandClassToken::CatBit(1 << (PostflopCategory::Medium as u8)),
+        "strong" => HandClassToken::CatBit(1 << (PostflopCategory::Strong as u8)),
+        "monster" => HandClassToken::CatBit(1 << (PostflopCategory::Monster as u8)),
+        other => {
+            return Err(StatsError::ParseError(format!(
+                "unknown hand_class '{other}'"
+            )))
+        }
+    };
+    Ok(token)
+}
+
+fn compile_hand_class_group(classes: &[String], mode_all: bool) -> Result<Option<Pred>> {
+    if classes.is_empty() {
+        return Ok(None);
+    }
+    if mode_all {
+        let mut and_parts = Vec::new();
+        for cls in classes {
+            if cls.trim().is_empty() {
+                continue;
+            }
+            match parse_hand_class_token(cls)? {
+                HandClassToken::ClassBits(b) => and_parts.push(Pred::HandClassIn(b)),
+                HandClassToken::CatBit(c) => and_parts.push(Pred::PostflopCategoryIn(c)),
+                HandClassToken::DrawPred(p) => and_parts.push(p),
+            }
+        }
+        return Ok(match and_parts.len() {
+            0 => None,
+            1 => Some(and_parts.pop().unwrap()),
+            _ => Some(Pred::And(and_parts)),
+        });
+    }
+    let mut class_mask = 0u16;
+    let mut cat_mask = 0u8;
+    let mut draw_preds: Vec<Pred> = Vec::new();
+    for cls in classes {
+        if cls.trim().is_empty() {
+            continue;
+        }
+        match parse_hand_class_token(cls)? {
+            HandClassToken::ClassBits(b) => class_mask |= b,
+            HandClassToken::CatBit(c) => cat_mask |= c,
+            HandClassToken::DrawPred(p) => draw_preds.push(p),
+        }
+    }
+    let mut or_parts = Vec::new();
+    if class_mask != 0 {
+        or_parts.push(Pred::HandClassIn(class_mask));
+    }
+    if cat_mask != 0 {
+        or_parts.push(Pred::PostflopCategoryIn(cat_mask));
+    }
+    or_parts.extend(draw_preds);
+    Ok(match or_parts.len() {
+        0 => None,
+        1 => Some(or_parts.pop().unwrap()),
+        _ => Some(Pred::Or(or_parts)),
+    })
+}
+
+fn parse_rank_idx(c: u8) -> Option<usize> {
+    match c.to_ascii_uppercase() {
+        b'A' => Some(0),
+        b'K' => Some(1),
+        b'Q' => Some(2),
+        b'J' => Some(3),
+        b'T' => Some(4),
+        b'9' => Some(5),
+        b'8' => Some(6),
+        b'7' => Some(7),
+        b'6' => Some(8),
+        b'5' => Some(9),
+        b'4' => Some(10),
+        b'3' => Some(11),
+        b'2' => Some(12),
+        _ => None,
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ComboSuitKind {
+    Pair,
+    Suited,
+    Offsuit,
+    Both,
+}
+
+fn parse_combo_atom(tok: &str) -> Option<(usize, usize, ComboSuitKind)> {
+    let b = tok.as_bytes();
+    match b.len() {
+        2 => {
+            let r1 = parse_rank_idx(b[0])?;
+            let r2 = parse_rank_idx(b[1])?;
+            if r1 == r2 {
+                Some((r1, r1, ComboSuitKind::Pair))
+            } else {
+                Some((r1.min(r2), r1.max(r2), ComboSuitKind::Both))
+            }
+        }
+        3 => {
+            let r1 = parse_rank_idx(b[0])?;
+            let r2 = parse_rank_idx(b[1])?;
+            if r1 == r2 {
+                return None;
+            }
+            let kind = match b[2].to_ascii_lowercase() {
+                b's' => ComboSuitKind::Suited,
+                b'o' => ComboSuitKind::Offsuit,
+                _ => return None,
+            };
+            Some((r1.min(r2), r1.max(r2), kind))
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn set_combo_169_bit(mask: &mut [u64; 3], r1: usize, r2: usize, suited: bool) {
+    let hi = r1.min(r2);
+    let lo = r1.max(r2);
+    let idx = if hi == lo {
+        hi * 13 + hi
+    } else if suited {
+        hi * 13 + lo
+    } else {
+        lo * 13 + hi
+    };
+    mask[idx / 64] |= 1u64 << (idx % 64);
+}
+
+#[inline]
+fn set_combo_atom(mask: &mut [u64; 3], r1: usize, r2: usize, kind: ComboSuitKind) {
+    match kind {
+        ComboSuitKind::Pair => set_combo_169_bit(mask, r1, r1, false),
+        ComboSuitKind::Suited => set_combo_169_bit(mask, r1, r2, true),
+        ComboSuitKind::Offsuit => set_combo_169_bit(mask, r1, r2, false),
+        ComboSuitKind::Both => {
+            set_combo_169_bit(mask, r1, r2, true);
+            set_combo_169_bit(mask, r1, r2, false);
+        }
+    }
+}
+
+/// Parse NLH 169-combo range strings (`"AA,KK"`, `"ATs+"`, `"77-JJ"`, `"A2s-A5s"`, `"T9s-65s"`)
+/// into the 169-bit mask expected by [`Pred::Combo169In`].
+pub fn parse_combo_169_ranges(specs: &[String]) -> Result<[u64; 3]> {
+    let mut mask = [0u64; 3];
+    for entry in specs {
+        for raw_tok in entry.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+            let tok = raw_tok.trim();
+            if tok.is_empty() {
+                continue;
+            }
+            if let Some(base) = tok.strip_suffix('+') {
+                let Some((hi, lo, kind)) = parse_combo_atom(base) else {
+                    return Err(StatsError::ParseError(format!(
+                        "invalid combo_range token '{tok}'"
+                    )));
+                };
+                match kind {
+                    ComboSuitKind::Pair => {
+                        for r in 0..=hi {
+                            set_combo_169_bit(&mut mask, r, r, false);
+                        }
+                    }
+                    ComboSuitKind::Suited | ComboSuitKind::Offsuit | ComboSuitKind::Both => {
+                        for k in (hi + 1)..=lo {
+                            set_combo_atom(&mut mask, hi, k, kind);
+                        }
+                    }
+                }
+            } else if let Some((lhs, rhs)) = tok.split_once('-') {
+                let (Some((l_hi, l_lo, l_kind)), Some((r_hi, r_lo, r_kind))) =
+                    (parse_combo_atom(lhs.trim()), parse_combo_atom(rhs.trim()))
+                else {
+                    return Err(StatsError::ParseError(format!(
+                        "invalid combo_range dash span '{tok}'"
+                    )));
+                };
+                if l_kind != r_kind {
+                    return Err(StatsError::ParseError(format!(
+                        "mismatched suitedness in combo_range '{tok}'"
+                    )));
+                }
+                match l_kind {
+                    ComboSuitKind::Pair => {
+                        let start = l_hi.min(r_hi);
+                        let end = l_hi.max(r_hi);
+                        for r in start..=end {
+                            set_combo_169_bit(&mut mask, r, r, false);
+                        }
+                    }
+                    ComboSuitKind::Suited | ComboSuitKind::Offsuit | ComboSuitKind::Both => {
+                        if l_hi == r_hi {
+                            let start_k = l_lo.min(r_lo);
+                            let end_k = l_lo.max(r_lo);
+                            for k in start_k..=end_k {
+                                set_combo_atom(&mut mask, l_hi, k, l_kind);
+                            }
+                        } else if (l_lo - l_hi) == (r_lo - r_hi) {
+                            let gap = l_lo - l_hi;
+                            let start_h = l_hi.min(r_hi);
+                            let end_h = l_hi.max(r_hi);
+                            for h in start_h..=end_h {
+                                set_combo_atom(&mut mask, h, h + gap, l_kind);
+                            }
+                        } else {
+                            return Err(StatsError::ParseError(format!(
+                                "invalid combo_range span '{tok}': expected same top rank or constant gap"
+                            )));
+                        }
+                    }
+                }
+            } else {
+                let Some((hi, lo, kind)) = parse_combo_atom(tok) else {
+                    return Err(StatsError::ParseError(format!(
+                        "invalid combo_range token '{tok}'"
+                    )));
+                };
+                set_combo_atom(&mut mask, hi, lo, kind);
+            }
+        }
+    }
+    Ok(mask)
+}
+
+fn normalize_custom_group(group: &str) -> String {
+    let trimmed = group.trim();
+    if trimmed.is_empty() {
+        "Custom".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Compile a single stored custom stat JSON spec into `reg` using `group` (defaults to `"Custom"`).
+pub fn compile_custom_stat_spec_into_registry_with_group(
     reg: &mut StatRegistry,
     stat_id: &str,
+    group: &str,
     spec_json: &str,
 ) -> Result<()> {
     let spec: CustomStatStoredSpec = serde_json::from_str(spec_json)
         .map_err(|e| StatsError::ParseError(format!("invalid custom stat JSON for '{stat_id}': {e}")))?;
+    let norm_group = normalize_custom_group(group);
     match spec.kind.trim().to_ascii_lowercase().as_str() {
         "expression" | "expr" => {
             let espec = spec.expression.ok_or_else(|| {
                 StatsError::ParseError("expression payload required for kind='expression'".into())
             })?;
             let mut def = ExpressionStatDef::parse(stat_id, &espec.formula)?;
-            def.group = "Custom".to_string();
+            def.group = norm_group;
             reg.register_expression(def);
         }
-        _ => {
+        "plain" => {
             let mut pspec = spec.plain.ok_or_else(|| {
                 StatsError::ParseError("plain payload required for kind='plain'".into())
             })?;
             pspec.id = Some(stat_id.to_string());
             let mut def = build_plain_stat_from_spec(&pspec)?;
-            def.group = "Custom".to_string();
+            def.group = norm_group;
             reg.register_plain(def);
+        }
+        other => {
+            return Err(StatsError::ParseError(format!(
+                "unknown custom stat kind '{other}' (expected 'plain' or 'expression')"
+            )));
         }
     }
     Ok(())
+}
+
+/// Compile a single stored custom stat JSON spec into `reg`.
+pub fn compile_custom_stat_spec_into_registry(
+    reg: &mut StatRegistry,
+    stat_id: &str,
+    spec_json: &str,
+) -> Result<()> {
+    compile_custom_stat_spec_into_registry_with_group(reg, stat_id, "Custom", spec_json)
+}
+
+/// Compile a batch of custom stats in two passes (plain stats first, then expression stats)
+/// preserving each stat's stored `group` (empty falls back to `"Custom"`).
+pub fn compile_custom_stats_two_pass_with_groups<'a>(
+    reg: &mut StatRegistry,
+    specs: &[(&'a str, &'a str, &'a str)],
+) {
+    let mut exprs: Vec<(&'a str, &'a str, CustomStatStoredSpec)> = Vec::new();
+    for &(stat_id, group, spec_json) in specs {
+        let Ok(spec) = serde_json::from_str::<CustomStatStoredSpec>(spec_json) else {
+            continue;
+        };
+        let norm_group = normalize_custom_group(group);
+        match spec.kind.trim().to_ascii_lowercase().as_str() {
+            "expression" | "expr" => {
+                exprs.push((stat_id, group, spec));
+            }
+            "plain" => {
+                if let Some(mut pspec) = spec.plain {
+                    pspec.id = Some(stat_id.to_string());
+                    if let Ok(mut def) = build_plain_stat_from_spec(&pspec) {
+                        def.group = norm_group;
+                        reg.register_plain(def);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (stat_id, group, spec) in exprs {
+        if let Some(espec) = spec.expression {
+            if let Ok(mut def) = ExpressionStatDef::parse(stat_id, &espec.formula) {
+                def.group = normalize_custom_group(group);
+                reg.register_expression(def);
+            }
+        }
+    }
 }
 
 /// Compile a batch of custom stats in two passes (plain stats first, then expression stats)
@@ -573,30 +1049,9 @@ pub fn compile_custom_stats_two_pass<'a>(
     reg: &mut StatRegistry,
     specs: &[(&'a str, &'a str)],
 ) {
-    let mut exprs: Vec<(&'a str, CustomStatStoredSpec)> = Vec::new();
-    for &(stat_id, spec_json) in specs {
-        let Ok(spec) = serde_json::from_str::<CustomStatStoredSpec>(spec_json) else {
-            continue;
-        };
-        if matches!(
-            spec.kind.trim().to_ascii_lowercase().as_str(),
-            "expression" | "expr"
-        ) {
-            exprs.push((stat_id, spec));
-        } else if let Some(mut pspec) = spec.plain {
-            pspec.id = Some(stat_id.to_string());
-            if let Ok(mut def) = build_plain_stat_from_spec(&pspec) {
-                def.group = "Custom".to_string();
-                reg.register_plain(def);
-            }
-        }
-    }
-    for (stat_id, spec) in exprs {
-        if let Some(espec) = spec.expression {
-            if let Ok(mut def) = ExpressionStatDef::parse(stat_id, &espec.formula) {
-                def.group = "Custom".to_string();
-                reg.register_expression(def);
-            }
-        }
-    }
+    let with_groups: Vec<(&'a str, &'a str, &'a str)> = specs
+        .iter()
+        .map(|&(id, json)| (id, "Custom", json))
+        .collect();
+    compile_custom_stats_two_pass_with_groups(reg, &with_groups);
 }
