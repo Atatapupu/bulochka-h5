@@ -242,6 +242,12 @@ pub struct DbManifest {
     /// Committed entry count in `dedup.idx` / `dedup_masks.bin` for crash-tail truncation on open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedup_committed_count: Option<u64>,
+    /// Set `true` while compacted `.tmp` dedup/overlay files are being promoted after `manifest.json` commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compaction_dedup_pending: bool,
+    /// Companion flag for `compaction_dedup_pending`: remove stale `dedup_masks.bin` when no compacted masks file was staged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compaction_remove_masks: bool,
 }
 
 impl DbManifest {
@@ -257,6 +263,8 @@ impl DbManifest {
             active_segments: Vec::new(),
             summary_dirty: false,
             dedup_committed_count: Some(0),
+            compaction_dedup_pending: false,
+            compaction_remove_masks: false,
         }
     }
 }
@@ -599,6 +607,8 @@ pub struct Database {
     cached_disk_bytes: AtomicU64,
     /// Cached live hand/event/timestamp totals across active segments (invalidated on commit/rollback/compaction).
     live_counts: RwLock<Option<CachedLiveCounts>>,
+    /// Preserves `manifest.summary_dirty` across incremental uploads on >1M-hand DBs until full rebuild.
+    summary_dirty_on_open: bool,
 }
 
 // Compile-time guarantee that `Database` can live inside `Arc<RwLock<Database>>` for 100% concurrent reads!
@@ -830,6 +840,27 @@ impl Database {
             m
         };
 
+        if manifest.compaction_dedup_pending {
+            if read_only {
+                return Err(StorageError::Corrupt {
+                    path: manifest_path,
+                    detail: "interrupted compaction pending dedup recovery; open database read-write once to complete recovery".into(),
+                });
+            }
+            dedup::promote_compacted_tmp_files(
+                &dedup_path,
+                &overlay_path,
+                manifest.compaction_remove_masks,
+            )?;
+            manifest.compaction_dedup_pending = false;
+            manifest.compaction_remove_masks = false;
+            manifest.updated_at = now_unix_secs();
+            let json = serde_json::to_vec_pretty(&manifest)?;
+            atomic_write_file(&manifest_path, &json)?;
+        } else if !read_only {
+            dedup::cleanup_orphan_compacted_tmp_files(&dedup_path, &overlay_path);
+        }
+
         let cancel_ref = progress.as_ref().map(|p| &p.cancel);
         let meta = MetaStore::open_or_create(&meta_path, read_only)?;
         let mut dedup = DedupStore::open_or_create_cancellable(
@@ -920,6 +951,7 @@ impl Database {
             segment_idx_by_id.insert(seg.segment_id(), idx);
         }
 
+        let summary_dirty_on_open = manifest.summary_dirty;
         let mut db = Self {
             root: root.to_path_buf(),
             read_only,
@@ -935,6 +967,7 @@ impl Database {
             quarantine_seen: None,
             cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
             live_counts: RwLock::new(None),
+            summary_dirty_on_open,
         };
 
         // Auto-backfill `player_summary` when opening an older v1 DB or recovering from an interrupted import.
@@ -948,6 +981,7 @@ impl Database {
             db.rebuild_player_summary_cancellable(cancel_ref)?;
             if db.manifest.summary_dirty {
                 db.manifest.summary_dirty = false;
+                db.summary_dirty_on_open = false;
                 db.save_manifest()?;
             }
         }
@@ -1929,10 +1963,11 @@ impl Database {
         )?;
 
         // Commit manifest & live in-memory segment list (skip manifest disk rewrite on 100% duplicate chunks!)
-        let new_dirty = self
-            .active_uploads
-            .values()
-            .any(|h| !h.pending_summary_deltas.is_empty());
+        let new_dirty = self.summary_dirty_on_open
+            || self
+                .active_uploads
+                .values()
+                .any(|h| !h.pending_summary_deltas.is_empty());
         let dirty_changed = new_dirty != self.manifest.summary_dirty;
         let has_new_seg = new_segment_id.is_some();
 
@@ -1996,10 +2031,11 @@ impl Database {
             deltas.sort_unstable_by_key(|(pid, _)| *pid);
             self.meta.apply_player_summary_deltas(&deltas)?;
         }
-        let still_dirty = self
-            .active_uploads
-            .values()
-            .any(|h| !h.pending_summary_deltas.is_empty());
+        let still_dirty = self.summary_dirty_on_open
+            || self
+                .active_uploads
+                .values()
+                .any(|h| !h.pending_summary_deltas.is_empty());
         if self.manifest.summary_dirty != still_dirty {
             self.manifest.summary_dirty = still_dirty;
             self.manifest.updated_at = now_unix_secs();
@@ -2009,6 +2045,7 @@ impl Database {
         if self.active_uploads.is_empty() {
             self.dedup.unload_dedup_index();
             self.quarantine_seen = None;
+            let _ = self.meta.checkpoint_passive();
         }
         self.invalidate_disk_bytes_cache();
         Ok(UploadReceipt {
@@ -2763,7 +2800,13 @@ impl Database {
             )?;
         }
         let rows: Vec<(u64, PlayerSummaryDelta)> = deltas.into_iter().collect();
-        self.meta.replace_all_player_summaries(&rows)
+        let written = self.meta.replace_all_player_summaries(&rows)?;
+        self.summary_dirty_on_open = false;
+        if self.manifest.summary_dirty {
+            self.manifest.summary_dirty = false;
+            self.save_manifest()?;
+        }
+        Ok(written)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3148,6 +3191,8 @@ impl Database {
         next_manifest.active_segments = batch.new_seg_ids.clone();
         next_manifest.next_segment_id = plan.next_seg_id;
         next_manifest.dedup_committed_count = Some(batch.new_dedup_entries.len() as u64);
+        next_manifest.compaction_dedup_pending = true;
+        next_manifest.compaction_remove_masks = staged_dedup.remove_masks();
         next_manifest.updated_at = now_unix_secs();
 
         let manifest_tmp = self.root.join("manifest.json.tmp");
@@ -3171,21 +3216,20 @@ impl Database {
             return Err(e);
         }
 
-        let (overlays_kept, overlays_purged) = match self.dedup.commit_compacted_stage(staged_dedup) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = fs::remove_file(&manifest_tmp);
-                batch.cleanup_staged();
-                return Err(e);
-            }
-        };
-
         if let Err(e) = fs::rename(&manifest_tmp, self.root.join("manifest.json")) {
             let _ = fs::remove_file(&manifest_tmp);
+            staged_dedup.cleanup_tmp();
             batch.cleanup_staged();
             return Err(e.into());
         }
         self.manifest = next_manifest;
+
+        // `manifest.json` now references the compacted segments; never clean them up on dedup swap error.
+        let (overlays_kept, overlays_purged) = self.dedup.commit_compacted_stage(staged_dedup)?;
+        self.manifest.compaction_dedup_pending = false;
+        self.manifest.compaction_remove_masks = false;
+        self.manifest.updated_at = now_unix_secs();
+        self.save_manifest()?;
 
         let new_readers = std::mem::take(&mut batch.new_readers);
         let mut new_idx_map = HashMap::with_capacity(new_readers.len());
@@ -3257,6 +3301,7 @@ impl Database {
                 fs::remove_dir_all(&dir)?;
             }
         }
+        let _ = self.meta.checkpoint_passive();
         Ok(report)
     }
 
@@ -5023,16 +5068,16 @@ mod tests {
         // Aliases CRUD
         let alias = db
             .create_alias(
-                "TylerAll",
+                "HeroAll",
                 r#"[{"player_id":1,"from_ts":1700000000,"to_ts":null}]"#,
             )
             .unwrap();
-        assert_eq!(db.get_alias(alias.alias_id).unwrap().unwrap().name, "TylerAll");
+        assert_eq!(db.get_alias(alias.alias_id).unwrap().unwrap().name, "HeroAll");
         assert!(db
-            .update_alias(alias.alias_id, "TylerMain", r#"[{"player_id":1},{"player_id":2}]"#)
+            .update_alias(alias.alias_id, "HeroMain", r#"[{"player_id":1},{"player_id":2}]"#)
             .unwrap());
         assert_eq!(
-            db.get_alias_by_name("TylerMain").unwrap().unwrap().alias_id,
+            db.get_alias_by_name("HeroMain").unwrap().unwrap().alias_id,
             alias.alias_id
         );
         assert_eq!(db.list_aliases().unwrap().len(), 1);
@@ -7002,6 +7047,153 @@ mod tests {
         let live_p3 = live3.players.iter().find(|p| p.seat_no == 1).unwrap();
         assert_eq!(hero_p3.hole_len, live_p3.hole_len);
         assert_eq!(hero_p3.hole_cards, live_p3.hole_cards);
+    }
+
+    #[test]
+    fn compaction_crash_recovery_promotes_staged_dedup_tmp_files() {
+        let dir = TempDbDir::new("pd_storage_compact_crash");
+        let mut db = Database::open_or_create(dir.path()).unwrap();
+
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "CR-1",
+            1_700_400_001,
+            "Hero",
+            "",
+            "Bob",
+            "",
+            "Carl",
+            "",
+            "cr1".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "CR-2",
+            1_700_400_002,
+            "Hero",
+            "Qd Qc",
+            "Bob",
+            "",
+            "Carl",
+            "",
+            "cr2".into(),
+        );
+        db.ingest_hands("u1.txt", vec![h1, h2], vec![]).unwrap();
+
+        let h3 = make_sample_hand(
+            Room::PokerStars,
+            "CR-3",
+            1_700_400_003,
+            "Hero",
+            "Jh Js",
+            "Bob",
+            "",
+            "Carl",
+            "",
+            "cr3".into(),
+        );
+        let r2 = db.ingest_hands("u2.txt", vec![h3], vec![]).unwrap();
+
+        // Add card overlay onto CR-1 so `card_overlay.log.tmp` is also exercised during recovery
+        let h1_ov = make_sample_hand(
+            Room::PokerStars,
+            "CR-1",
+            1_700_400_001,
+            "Hero",
+            "Ah Kh",
+            "Bob",
+            "",
+            "Carl",
+            "",
+            "cr1_ov".into(),
+        );
+        let r3 = db.ingest_hands("u3_overlay.txt", vec![h1_ov], vec![]).unwrap();
+        assert_eq!(r3.cards_merged, 1);
+
+        assert!(db.rollback_upload(r2.upload_id).unwrap());
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut plan = db.begin_compaction_plan().unwrap();
+        let mut batch = CompactionBatch::new(&plan);
+        let mut noop = |_p: CompactionProgress| {};
+        for seg_id in plan.old_seg_ids.clone() {
+            let mut local_idx = 0usize;
+            loop {
+                match db
+                    .compact_plan_segment(
+                        &mut plan,
+                        &mut batch,
+                        seg_id,
+                        &mut local_idx,
+                        &cancel,
+                        &mut noop,
+                    )
+                    .unwrap()
+                {
+                    CompactSegmentStep::SegmentDone => break,
+                    CompactSegmentStep::NeedFlush(ready) => {
+                        batch.finish_ready_writer(ready).unwrap();
+                    }
+                }
+            }
+        }
+        if let Some(final_writer) = batch.take_final_writer() {
+            batch.finish_ready_writer(final_writer).unwrap();
+        }
+        let staged_dedup = db
+            .dedup
+            .prepare_compacted_stage(
+                &batch.new_dedup_entries,
+                &batch.new_dedup_masks,
+                batch.live_hand_uids.as_ref(),
+                &db.tombstoned_uploads,
+            )
+            .unwrap();
+
+        // Simulate crash right after Phase 2 (`manifest.json` committed with `compaction_dedup_pending = true`,
+        // before Phase 3 promoted `.tmp` dedup/overlay files).
+        let mut next_manifest = db.manifest.clone();
+        next_manifest.active_segments = batch.new_seg_ids.clone();
+        next_manifest.next_segment_id = plan.next_seg_id;
+        next_manifest.dedup_committed_count = Some(batch.new_dedup_entries.len() as u64);
+        next_manifest.compaction_dedup_pending = true;
+        next_manifest.compaction_remove_masks = staged_dedup.remove_masks();
+        next_manifest.updated_at = now_unix_secs();
+        let manifest_json = serde_json::to_vec_pretty(&next_manifest).unwrap();
+        atomic_write_file(&dir.path().join("manifest.json"), &manifest_json).unwrap();
+        assert_eq!(batch.hands_kept, 2);
+
+        drop(staged_dedup);
+        drop(batch);
+        drop(db);
+
+        assert!(dir.path().join("dedup.idx.tmp").exists());
+        assert!(dir.path().join("dedup_masks.bin.tmp").exists());
+        assert!(dir.path().join("card_overlay.log.tmp").exists());
+
+        // Read-only open refuses to serve stale dedup/overlay state until RW completes recovery
+        assert!(matches!(
+            Database::open_read_only(dir.path()),
+            Err(StorageError::Corrupt { .. })
+        ));
+
+        // Read-write reopen promotes `.tmp` files idempotently and clears `compaction_dedup_pending`
+        let mut db2 = Database::open_or_create(dir.path()).unwrap();
+        assert!(!dir.path().join("dedup.idx.tmp").exists());
+        assert!(!dir.path().join("dedup_masks.bin.tmp").exists());
+        assert!(!dir.path().join("card_overlay.log.tmp").exists());
+        assert!(!db2.manifest().compaction_dedup_pending);
+        assert!(!db2.manifest().compaction_remove_masks);
+        assert_eq!(db2.fast_live_hand_count(), 2);
+        assert_eq!(db2.stats_summary().unwrap().total_hands, 2);
+
+        let reader = db2.prepare_dedup_prefilter().unwrap();
+        let dk1 = compute_hand_dedup_key(Room::PokerStars, "CR-1");
+        let dk2 = compute_hand_dedup_key(Room::PokerStars, "CR-2");
+        let dk3 = compute_hand_dedup_key(Room::PokerStars, "CR-3");
+        assert!(reader.can_fast_skip_duplicate(dk1, seat_exposed_bit(1)));
+        assert!(reader.can_fast_skip_duplicate(dk2, seat_exposed_bit(1)));
+        assert!(!reader.can_fast_skip_duplicate(dk3, seat_exposed_bit(1)));
     }
 
     #[cfg(windows)]

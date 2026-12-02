@@ -1,3 +1,4 @@
+use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
     deduct_proportionally, detect_game_type, parse_button_seat, parse_cards_in_brackets,
     parse_ps_like_hand, parse_table_max, parse_timestamp_utc, table_has_prefix, PsLikeOptions,
@@ -101,6 +102,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
     let mut seat_no_to_idx: HashMap<u8, usize> = HashMap::new();
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
 
     let mut current_street = Street::Preflop;
     let mut in_summary = false;
@@ -241,33 +243,9 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             continue;
         }
 
-        // Street markers
-        if line.starts_with("*** ") {
-            if line.starts_with("*** HOLE CARDS ***") {
-                current_street = Street::Preflop;
-                prev_decision_ts_sec = last_line_ts_sec;
-                // Emit pending group ante across all seated players if not emitted yet
-                if let Some(a) = pending_ante_amount.take() {
-                    emit_group_ante(&seats, a, &mut events);
-                }
-            } else if line.starts_with("*** SUMMARY ***") {
-                in_summary = true;
-                cur_summary_board_idx = 0;
-            } else if line.starts_with("*** SHOW DOWN ***") || line.starts_with("*** SHOWDOWN ***") {
-                current_street = Street::Showdown;
-            } else if line.starts_with("*** FLOP ***") {
-                current_street = Street::Flop;
-                prev_decision_ts_sec = last_line_ts_sec;
-                parse_clubgg_board_street(line, &mut boards, &mut is_two_boards, false);
-            } else if line.starts_with("*** TURN ***") {
-                current_street = Street::Turn;
-                prev_decision_ts_sec = last_line_ts_sec;
-                parse_clubgg_board_street(line, &mut boards, &mut is_two_boards, true);
-            } else if line.starts_with("*** RIVER ***") {
-                current_street = Street::River;
-                prev_decision_ts_sec = last_line_ts_sec;
-                parse_clubgg_board_street(line, &mut boards, &mut is_two_boards, true);
-            }
+        if line.starts_with("*** SUMMARY ***") {
+            in_summary = true;
+            cur_summary_board_idx = 0;
             continue;
         }
 
@@ -286,6 +264,53 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                 &mut events,
                 &mut collect_entries,
             );
+            continue;
+        }
+
+        // Street markers
+        if line.starts_with("*** ") {
+            if line.starts_with("*** HOLE CARDS ***") {
+                street_prog.on_hole_cards()?;
+                current_street = Street::Preflop;
+                prev_decision_ts_sec = last_line_ts_sec;
+                // Emit pending group ante across all seated players if not emitted yet
+                if let Some(a) = pending_ante_amount.take() {
+                    emit_group_ante(&seats, a, &mut events);
+                }
+            } else if line.starts_with("*** SHOW DOWN ***") || line.starts_with("*** SHOWDOWN ***") {
+                street_prog.on_showdown(0)?;
+                current_street = Street::Showdown;
+            } else if line.starts_with("*** FLOP ***") {
+                prev_decision_ts_sec = last_line_ts_sec;
+                parse_clubgg_board_street(
+                    line,
+                    Street::Flop,
+                    &mut street_prog,
+                    &mut boards,
+                    &mut is_two_boards,
+                )?;
+                current_street = Street::Flop;
+            } else if line.starts_with("*** TURN ***") {
+                prev_decision_ts_sec = last_line_ts_sec;
+                parse_clubgg_board_street(
+                    line,
+                    Street::Turn,
+                    &mut street_prog,
+                    &mut boards,
+                    &mut is_two_boards,
+                )?;
+                current_street = Street::Turn;
+            } else if line.starts_with("*** RIVER ***") {
+                prev_decision_ts_sec = last_line_ts_sec;
+                parse_clubgg_board_street(
+                    line,
+                    Street::River,
+                    &mut street_prog,
+                    &mut boards,
+                    &mut is_two_boards,
+                )?;
+                current_street = Street::River;
+            }
             continue;
         }
 
@@ -782,10 +807,11 @@ fn strip_clubgg_pos_prefix(s: &str) -> &str {
 
 fn parse_clubgg_board_street(
     line: &str,
+    st: Street,
+    street_prog: &mut StreetProgression,
     boards: &mut BoardSet,
     is_two_boards: &mut bool,
-    is_incremental: bool,
-) {
+) -> Result<(), QuarantineReason> {
     // 2x BOARD: `*** FLOP *** #1 [TS TD AH] / #2 [5S 2D QD]`
     //           `*** TURN *** #1 [2S TC QD] [4C] / #2 [JH 5S TS] [4D]`
     if line.contains("#1 ") && line.contains("/ #2 ") {
@@ -796,25 +822,15 @@ fn parse_clubgg_board_street(
                 let seg2 = &line[p1 + slash + 5..];
                 let c1 = parse_cards_in_brackets(seg1);
                 let c2 = parse_cards_in_brackets(seg2);
-                if !c1.is_empty() {
-                    boards.set_board(0, &c1);
-                }
-                if !c2.is_empty() {
-                    boards.set_board(1, &c2);
-                }
-                return;
+                street_prog.apply_street_board(0, st, &c1, boards)?;
+                street_prog.apply_street_board(1, st, &c2, boards)?;
+                return Ok(());
             }
         }
     }
 
     let cards = parse_cards_in_brackets(line);
-    if !cards.is_empty() {
-        if is_incremental && cards.len() == 1 {
-            boards.push_card(0, cards[0]);
-        } else {
-            boards.set_board(0, &cards);
-        }
-    }
+    street_prog.apply_street_board(0, st, &cards, boards)
 }
 
 #[allow(clippy::too_many_arguments)]

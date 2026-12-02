@@ -79,6 +79,7 @@ import {
 export type { PopupTemplateKind };
 
 export interface PopupEditorProps {
+  visible?: boolean;
   mode: 'create' | 'edit';
   popupId?: number | null;
   initialRaw?: RawPopupResponse | null;
@@ -99,37 +100,29 @@ export interface PopupEditorProps {
   onClose: () => void;
 }
 
+function normalizeHexColor(raw: string | undefined | null, fallback: string): string {
+  if (!raw) return fallback;
+  const s = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(s)) return s;
+  const m3 = /^#([0-9a-fA-F]{3})$/.exec(s);
+  if (m3) {
+    const [r, g, b] = m3[1].split('');
+    return `#${r}${r}${g}${g}${b}${b}`;
+  }
+  const mRgb = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i.exec(s);
+  if (mRgb) {
+    const toHex = (n: string) =>
+      Math.max(0, Math.min(255, Number(n)))
+        .toString(16)
+        .padStart(2, '0');
+    return `#${toHex(mRgb[1])}${toHex(mRgb[2])}${toHex(mRgb[3])}`;
+  }
+  return fallback;
+}
+
 const MAX_UNDO_STEPS = 50;
 
-const TABS_PLACEMENT_OPTIONS: Array<{ value: PopupTabsPlacement; label: string }> = [
-  { value: 'top_left', label: 'Вкладки сверху' },
-  { value: 'left_top', label: 'Вкладки слева' },
-  { value: 'bottom_left', label: 'Вкладки снизу' },
-];
-
-const METRIC_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: 'Авто (% / по стату)' },
-  { value: 'bb_per_100', label: 'bb/100' },
-  { value: 'ev_bb_per_100', label: 'EV bb/100' },
-  { value: 'ev_bb_per_case', label: 'EV bb / случай' },
-  { value: 'count', label: 'Количество (Count)' },
-  { value: 'raw_number', label: 'Число (Raw)' },
-];
-
-const DECIMALS_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: 'Авто' },
-  { value: '0', label: '0 знаков' },
-  { value: '1', label: '1 знак' },
-  { value: '2', label: '2 знака' },
-];
-
-const TEXT_KIND_OPTIONS: Array<{ value: 'plain' | 'nickname' | 'cash_win_rate'; label: string }> = [
-  { value: 'plain', label: 'Обычный текст' },
-  { value: 'nickname', label: 'Имя игрока' },
-  { value: 'cash_win_rate', label: 'Винрейт (bb/100)' },
-];
-
-function sanitizePopupForSave(layout: RawPopupLayout): RawPopupLayout {
+function sanitizePopupForSave(layout: RawPopupLayout, fallbackTabPrefix = 'Tab'): RawPopupLayout {
   const next = clonePopup(layout);
   next.name = next.name.trim();
   next.pages = next.pages.map((page, idx) => {
@@ -153,8 +146,8 @@ function sanitizePopupForSave(layout: RawPopupLayout): RawPopupLayout {
     return {
       ...page,
       id: page.id.trim() || `page_${idx + 1}`,
-      title: page.title.trim() || `Вкладка ${idx + 1}`,
-      path: page.path.trim() || page.title.trim() || `Вкладка ${idx + 1}`,
+      title: page.title.trim() || `${fallbackTabPrefix} ${idx + 1}`,
+      path: page.path.trim() || page.title.trim() || `${fallbackTabPrefix} ${idx + 1}`,
       tab_id: page.tab_id || idx + 1,
       rows: maxRows,
       cols: maxCols,
@@ -164,14 +157,14 @@ function sanitizePopupForSave(layout: RawPopupLayout): RawPopupLayout {
   return next;
 }
 
-function defaultMetricLabel(metric: string | null | undefined): string {
+function defaultMetricLabel(metric: string | null | undefined, evCaseLabel = 'EV/case'): string {
   switch (metric) {
     case 'bb_per_100':
       return 'bb/100';
     case 'ev_bb_per_100':
       return 'EV bb/100';
     case 'ev_bb_per_case':
-      return 'EV/случ';
+      return evCaseLabel;
     case 'count':
       return 'cnt';
     case 'raw_number':
@@ -182,6 +175,7 @@ function defaultMetricLabel(metric: string | null | undefined): string {
 }
 
 export const PopupEditor: React.FC<PopupEditorProps> = ({
+  visible = true,
   mode,
   popupId = null,
   initialRaw = null,
@@ -196,18 +190,58 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   onSaved,
   onClose,
 }) => {
-  const { tr } = useI18n();
+  const { lang, tr } = useI18n();
+
+  const tabsPlacementOptions = useMemo<Array<{ value: PopupTabsPlacement; label: string }>>(
+    () => [
+      { value: 'top_left', label: tr('Вкладки сверху', 'Tabs Top') },
+      { value: 'left_top', label: tr('Вкладки слева', 'Tabs Left') },
+      { value: 'bottom_left', label: tr('Вкладки снизу', 'Tabs Bottom') },
+    ],
+    [tr]
+  );
+
+  const metricOptions = useMemo<Array<{ value: string; label: string }>>(
+    () => [
+      { value: '', label: tr('Авто (% / по стату)', 'Auto (% / by stat)') },
+      { value: 'bb_per_100', label: 'bb/100' },
+      { value: 'ev_bb_per_100', label: 'EV bb/100' },
+      { value: 'ev_bb_per_case', label: tr('EV bb / случай', 'EV bb / case') },
+      { value: 'count', label: tr('Количество (Count)', 'Count') },
+      { value: 'raw_number', label: tr('Число (Raw)', 'Raw Number') },
+    ],
+    [tr]
+  );
+
+  const decimalsOptions = useMemo<Array<{ value: string; label: string }>>(
+    () => [
+      { value: '', label: tr('Авто', 'Auto') },
+      { value: '0', label: tr('0 знаков', '0 decimals') },
+      { value: '1', label: tr('1 знак', '1 decimal') },
+      { value: '2', label: tr('2 знака', '2 decimals') },
+    ],
+    [tr]
+  );
+
+  const textKindOptions = useMemo<Array<{ value: 'plain' | 'nickname' | 'cash_win_rate'; label: string }>>(
+    () => [
+      { value: 'plain', label: tr('Обычный текст', 'Plain text') },
+      { value: 'nickname', label: tr('Имя игрока', 'Player name') },
+      { value: 'cash_win_rate', label: tr('Винрейт (bb/100)', 'Winrate (bb/100)') },
+    ],
+    [tr]
+  );
 
   const initialLayout = useMemo<RawPopupLayout>(() => {
     if (initialRaw?.popup) {
       const cloned = clonePopup(initialRaw.popup);
       if (!cloned.pages || cloned.pages.length === 0) {
-        cloned.pages = [buildBlankPage(1, 'Вкладка 1', 8, 6)];
+        cloned.pages = [buildBlankPage(1, tr('Вкладка 1', 'Tab 1'), 8, 6)];
       }
       return cloned;
     }
-    return buildTemplatePopup(initialTemplate);
-  }, [initialRaw, initialTemplate]);
+    return buildTemplatePopup(initialTemplate, undefined, lang);
+  }, [initialRaw, initialTemplate, lang, tr]);
 
   const [savedPopupId, setSavedPopupId] = useState<number | null>(
     mode === 'edit' ? (initialRaw?.popup_id ?? popupId ?? null) : null
@@ -215,6 +249,8 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   const [templateKind, setTemplateKind] = useState<PopupTemplateKind>(initialTemplate);
   const [history, setHistory] = useState<RawPopupLayout[]>(() => [initialLayout]);
   const [historyIdx, setHistoryIdx] = useState(0);
+  const historyRef = useRef<RawPopupLayout[]>([initialLayout]);
+  const historyIdxRef = useRef<number>(0);
   const [baselineJson, setBaselineJson] = useState(() => JSON.stringify(initialLayout));
 
   const draft = history[historyIdx] ?? initialLayout;
@@ -248,7 +284,10 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   // Re-initialize when opening a different popup
   useEffect(() => {
     setSavedPopupId(mode === 'edit' ? (initialRaw?.popup_id ?? popupId ?? null) : null);
-    setHistory([initialLayout]);
+    const nextHist = [initialLayout];
+    historyRef.current = nextHist;
+    historyIdxRef.current = 0;
+    setHistory(nextHist);
     setHistoryIdx(0);
     setBaselineJson(JSON.stringify(initialLayout));
     setActivePageIdx(0);
@@ -303,33 +342,40 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
 
   const commitDraft = useCallback(
     (updater: RawPopupLayout | ((prev: RawPopupLayout) => RawPopupLayout)) => {
-      setHistory((prevHist) => {
-        const cur = prevHist[historyIdx] ?? prevHist[prevHist.length - 1];
-        const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
-        const sliced = prevHist.slice(0, historyIdx + 1);
-        const appended = [...sliced, nextRaw];
-        const trimmed =
-          appended.length > MAX_UNDO_STEPS
-            ? appended.slice(appended.length - MAX_UNDO_STEPS)
-            : appended;
-        setHistoryIdx(trimmed.length - 1);
-        return trimmed;
-      });
+      const prevHist = historyRef.current;
+      const curIdx = historyIdxRef.current;
+      const cur = prevHist[curIdx] ?? prevHist[prevHist.length - 1] ?? initialLayout;
+      const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
+      const sliced = prevHist.slice(0, curIdx + 1);
+      const appended = [...sliced, nextRaw];
+      const trimmed =
+        appended.length > MAX_UNDO_STEPS
+          ? appended.slice(appended.length - MAX_UNDO_STEPS)
+          : appended;
+      const nextIdx = trimmed.length - 1;
+      historyRef.current = trimmed;
+      historyIdxRef.current = nextIdx;
+      setHistory(trimmed);
+      setHistoryIdx(nextIdx);
       setErrorMsg(null);
     },
-    [historyIdx]
+    [initialLayout]
   );
 
   const canUndo = historyIdx > 0;
   const canRedo = historyIdx < history.length - 1;
 
   const handleUndo = useCallback(() => {
-    setHistoryIdx((idx) => Math.max(0, idx - 1));
+    const nextIdx = Math.max(0, historyIdxRef.current - 1);
+    historyIdxRef.current = nextIdx;
+    setHistoryIdx(nextIdx);
   }, []);
 
   const handleRedo = useCallback(() => {
-    setHistoryIdx((idx) => Math.min(history.length - 1, idx + 1));
-  }, [history.length]);
+    const nextIdx = Math.min(historyRef.current.length - 1, historyIdxRef.current + 1);
+    historyIdxRef.current = nextIdx;
+    setHistoryIdx(nextIdx);
+  }, []);
 
   const safePageIdx = Math.min(activePageIdx, Math.max(0, draft.pages.length - 1));
   const activePage = draft.pages[safePageIdx] ?? draft.pages[0];
@@ -523,8 +569,9 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     );
   };
 
-  // Keyboard shortcuts (ignored while typing inside form fields or embedded StatBuilder)
+  // Keyboard shortcuts (ignored when hidden or while typing inside form fields or embedded StatBuilder)
   useEffect(() => {
+    if (!visible) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (statModal.open) return;
       const target = e.target as HTMLElement | null;
@@ -597,6 +644,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    visible,
     statModal.open,
     handleUndo,
     handleRedo,
@@ -699,7 +747,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
 
   // Save handler
   const handleSave = async (saveAndOpen: boolean) => {
-    const cleaned = sanitizePopupForSave(draft);
+    const cleaned = sanitizePopupForSave(draft, tr('Вкладка', 'Tab'));
     if (!cleaned.name) {
       setErrorMsg(tr('Введите название попапа перед сохранением.', 'Enter a popup name before saving.'));
       onNotify('bad', tr('Введите название попапа', 'Enter popup name'));
@@ -826,7 +874,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             size="sm"
             value={(draft.tabs_placement ?? 'top_left') as PopupTabsPlacement}
             onChange={(val) => commitDraft((prev) => ({ ...prev, tabs_placement: val }))}
-            options={TABS_PLACEMENT_OPTIONS}
+            options={tabsPlacementOptions}
             ariaLabel={tr('Расположение вкладок', 'Tabs placement')}
           />
           {hasEmbeddedH2nDefs && (
@@ -922,7 +970,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
               aria-pressed={templateKind === kind}
               onClick={() => {
                 setTemplateKind(kind);
-                commitDraft((prev) => buildTemplatePopup(kind, prev.name));
+                commitDraft((prev) => buildTemplatePopup(kind, prev.name, lang));
                 setActivePageIdx(0);
                 setActivePanelIdx(0);
                 setSelAnchor({ row: 0, col: 0 });
@@ -1140,7 +1188,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
               className="pd-btn xs"
               disabled={!canMerge}
               onClick={() =>
-                updateActivePage((p) => mergeRectCells(p, effectivePanelIdx, selRect))
+                updateActivePage((p) => mergeRectCells(p, effectivePanelIdx, selRect, lang))
               }
               title={tr('Объединить выделенный диапазон (Shift+клик)', 'Merge selected cells (Shift+click)')}
             >
@@ -1245,7 +1293,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                           <span>{cell.content.stat_key}</span>
                           {cell.content.display_metric && (
                             <span className="pop-ed-metric-tag">
-                              {defaultMetricLabel(cell.content.display_metric)}
+                              {defaultMetricLabel(cell.content.display_metric, tr('EV/случ', 'EV/case'))}
                             </span>
                           )}
                           {ranges.length > 0 && (
@@ -1259,7 +1307,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                       </div>
                     ) : (
                       <span className="pop-ed-native">
-                        {cell ? describeRawCellContent(cell.content) : 'H2N'}
+                        {cell ? describeRawCellContent(cell.content, lang) : 'H2N'}
                       </span>
                     )}
                   </button>
@@ -1315,7 +1363,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                   {tr('Встроенная ячейка H2N3:', 'Preserved H2N3 cell:')}
                 </div>
                 <div className="pop-editor-native-desc">
-                  {describeRawCellContent(selectedCell.content)}
+                  {describeRawCellContent(selectedCell.content, lang)}
                 </div>
                 <p className="pop-editor-native-note">
                   {tr(
@@ -1358,7 +1406,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                         : prev
                     )
                   }
-                  options={TEXT_KIND_OPTIONS}
+                  options={textKindOptions}
                 />
               </label>
             </div>
@@ -1514,7 +1562,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                           : prev
                       )
                     }
-                    options={METRIC_OPTIONS}
+                    options={metricOptions}
                   />
                 </label>
                 <label className="pop-editor-field">
@@ -1528,7 +1576,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                     onChange={(d) =>
                       applyCellStyle({ decimals: d === '' ? null : Number(d) })
                     }
-                    options={DECIMALS_OPTIONS}
+                    options={decimalsOptions}
                   />
                 </label>
               </div>
@@ -1674,7 +1722,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                   <input
                     type="color"
                     className="pop-ed-color-input"
-                    value={selectedCell.style?.bg ?? '#1d2126'}
+                    value={normalizeHexColor(selectedCell.style?.bg, '#1d2126')}
                     onChange={(e) => applyCellStyle({ bg: e.target.value })}
                   />
                 </div>
@@ -1695,7 +1743,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                   <input
                     type="color"
                     className="pop-ed-color-input"
-                    value={selectedCell.style?.fg ?? '#efebe4'}
+                    value={normalizeHexColor(selectedCell.style?.fg, '#efebe4')}
                     onChange={(e) => applyCellStyle({ fg: e.target.value })}
                   />
                 </div>
@@ -1770,7 +1818,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                     <input
                       type="color"
                       className="pop-ed-color-input"
-                      value={rg.fg || '#3ddc84'}
+                      value={normalizeHexColor(rg.fg, '#3ddc84')}
                       onChange={(e) => {
                         const next = curColorRanges.map((item, j) =>
                           j === ri ? { ...item, fg: e.target.value } : item

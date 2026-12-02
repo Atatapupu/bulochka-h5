@@ -267,30 +267,30 @@ Seat 2: Shorty (big blind) showed [Kh Kd] and lost
 
     #[test]
     fn unit_chico_hu_allin_call_written_as_raise_normalized() {
-        // Real pattern from OPEN-GAPS `chico-call-as-raise` (#1581460932)
+        // Chico HU call-as-raise normalization pattern (#1581460932)
         let hh = "\
 PokerStars Hand #1581460932: Tournament #83b-655d9c, $109 USD Hold'em No Limit - Level (4000/8000) - 2026/01/15 18:00:00 UTC
 Table 'CHC_37726902 6' 6-max Seat #1 is the button
-Seat 1: kaigor88 (212470 in chips)
+Seat 1: ChicoHero (212470 in chips)
 Seat 2: ShortAllIn (115915 in chips)
 Seat 3: FolderBB (150000 in chips)
-kaigor88: posts the ante 960
+ChicoHero: posts the ante 960
 ShortAllIn: posts the ante 960
 FolderBB: posts the ante 960
 ShortAllIn: posts small blind 4000
 FolderBB: posts big blind 8000
 *** HOLE CARDS ***
-Dealt to kaigor88 [Ah Kh]
-kaigor88: raises 8000 to 16000
+Dealt to ChicoHero [Ah Kh]
+ChicoHero: raises 8000 to 16000
 ShortAllIn: raises 98955 to 114955 and is all-in
 FolderBB: folds
-kaigor88: raises 96555 to 211510 and is all-in
-Uncalled bet (96555) returned to kaigor88
+ChicoHero: raises 96555 to 211510 and is all-in
+Uncalled bet (96555) returned to ChicoHero
 *** FLOP *** [2c 7d 9s]
 *** TURN *** [2c 7d 9s] [Qc]
 *** RIVER *** [2c 7d 9s Qc] [3h]
 *** SHOW DOWN ***
-kaigor88: shows [Ah Kh]
+ChicoHero: shows [Ah Kh]
 ShortAllIn: shows [Qd Jd]
 ShortAllIn collected 240790 from pot
 *** SUMMARY ***
@@ -300,24 +300,24 @@ Board [2c 7d 9s Qc 3h]
         let parser = chico::ChicoParser;
         assert!(parser.can_parse(hh));
         let raw = parser.parse_hand(hh).expect("parse Chico");
-        let kaigor_pf: Vec<ActionKind> = raw
+        let hero_pf: Vec<ActionKind> = raw
             .events
             .iter()
             .filter(|e| e.actor_seat == 1 && e.street == Street::Preflop && e.action.is_decision())
             .map(|e| e.action)
             .collect();
         // Second action normalized from fake Raise -> Call!
-        assert_eq!(kaigor_pf, vec![ActionKind::Raise, ActionKind::Call]);
+        assert_eq!(hero_pf, vec![ActionKind::Raise, ActionKind::Call]);
 
         let ch = canonicalize_and_verify(raw, 3, 1).expect("canonicalize Chico");
         assert_eq!(ch.accounting.imbalance_units, 0);
-        let k = ch.players.iter().find(|p| p.player_name == "kaigor88").unwrap();
+        let k = ch.players.iter().find(|p| p.player_name == "ChicoHero").unwrap();
         assert_eq!(k.rec.net_units, -115_915 * UNIT_SCALE);
     }
 
     #[test]
     fn unit_wpt_room_by_table_without_wpt_in_header_and_suprema_fallback() {
-        // WPT MTT where header has NO "WPT" word (OPEN-GAPS `wpt-room-by-header`)
+        // WPT MTT where header has no "WPT" word
         let wpt_hh = "\
 PokerStars Hand #17404353142628430001: Tournament #262843, $110 GOLD USD Hold'em No Limit - Level II (50/100) - 2025/02/24 22:15:14 UTC
 Table 'WPT_262843 1' 8-max Seat #7 is the button

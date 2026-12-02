@@ -1,3 +1,4 @@
+use crate::group_a::ps_common::StreetProgression;
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use pd_model::{
     parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
@@ -276,21 +277,6 @@ pub fn parse_cards_in_brackets(s: &str) -> Vec<Card> {
         rest = &after[close + 1..];
     }
     out
-}
-
-/// Parse the LAST `[...]` bracket group on a line (useful for Turn/River `[flop] [turn]`).
-pub fn parse_last_bracket_cards(s: &str) -> Vec<Card> {
-    if let Some(open) = s.rfind('[') {
-        if let Some(close) = s[open + 1..].find(']') {
-            let inside = &s[open + 1..open + 1 + close];
-            return inside
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .filter(|t| !t.is_empty())
-                .filter_map(Card::parse)
-                .collect();
-        }
-    }
-    Vec::new()
 }
 
 /// Parse buy-in and bounty pool in currency cents from a fragment like:
@@ -670,6 +656,7 @@ pub fn parse_ps_like_hand(
 
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
     let mut current_street = Street::Preflop;
     let mut showdown_board_idx: u8 = 0;
     let mut in_summary = false;
@@ -703,114 +690,8 @@ pub fn parse_ps_like_hand(
             continue;
         }
 
-        if line.starts_with("*** ") {
-            if line.starts_with("*** HOLE CARDS ***") {
-                current_street = Street::Preflop;
-            } else if line.starts_with("*** SUMMARY ***") {
-                in_summary = true;
-            } else if line.starts_with("*** FIRST SHOW DOWN ***")
-                || line.starts_with("*** FIRST SHOWDOWN ***")
-            {
-                current_street = Street::Showdown;
-                showdown_board_idx = 0;
-                is_rit = true;
-            } else if line.starts_with("*** SECOND SHOW DOWN ***")
-                || line.starts_with("*** SECOND SHOWDOWN ***")
-            {
-                current_street = Street::Showdown;
-                showdown_board_idx = 1;
-                is_rit = true;
-            } else if line.starts_with("*** THIRD SHOW DOWN ***")
-                || line.starts_with("*** THIRD SHOWDOWN ***")
-            {
-                current_street = Street::Showdown;
-                showdown_board_idx = 2;
-                is_rit = true;
-            } else if line.starts_with("*** SHOW DOWN ***") || line.starts_with("*** SHOWDOWN ***") {
-                current_street = Street::Showdown;
-                showdown_board_idx = 0;
-            } else if line.starts_with("*** FIRST FLOP ***") {
-                is_rit = true;
-                current_street = Street::Flop;
-                let cards = parse_cards_in_brackets(line);
-                boards.set_board(0, &cards);
-            } else if line.starts_with("*** SECOND FLOP ***") {
-                is_rit = true;
-                let cards = parse_cards_in_brackets(line);
-                boards.set_board(1, &cards);
-            } else if line.starts_with("*** THIRD FLOP ***") {
-                is_rit = true;
-                let cards = parse_cards_in_brackets(line);
-                boards.set_board(2, &cards);
-            } else if line.starts_with("*** FLOP ***") {
-                current_street = Street::Flop;
-                let cards = parse_cards_in_brackets(line);
-                if !cards.is_empty() {
-                    boards.set_board(0, &cards);
-                }
-            } else if line.starts_with("*** FIRST TURN ***") {
-                is_rit = true;
-                current_street = Street::Turn;
-                let cards = parse_cards_in_brackets(line);
-                if cards.len() >= 4 {
-                    boards.set_board(0, &cards);
-                } else {
-                    for c in parse_last_bracket_cards(line) {
-                        boards.push_card(0, c);
-                    }
-                }
-            } else if line.starts_with("*** SECOND TURN ***") {
-                is_rit = true;
-                let cards = parse_cards_in_brackets(line);
-                if cards.len() >= 4 {
-                    boards.set_board(1, &cards);
-                } else {
-                    for c in parse_last_bracket_cards(line) {
-                        boards.push_card(1, c);
-                    }
-                }
-            } else if line.starts_with("*** TURN ***") {
-                current_street = Street::Turn;
-                let cards = parse_cards_in_brackets(line);
-                if cards.len() >= 4 {
-                    boards.set_board(0, &cards);
-                } else {
-                    for c in parse_last_bracket_cards(line) {
-                        boards.push_card(0, c);
-                    }
-                }
-            } else if line.starts_with("*** FIRST RIVER ***") {
-                is_rit = true;
-                current_street = Street::River;
-                let cards = parse_cards_in_brackets(line);
-                if cards.len() >= 5 {
-                    boards.set_board(0, &cards);
-                } else {
-                    for c in parse_last_bracket_cards(line) {
-                        boards.push_card(0, c);
-                    }
-                }
-            } else if line.starts_with("*** SECOND RIVER ***") {
-                is_rit = true;
-                let cards = parse_cards_in_brackets(line);
-                if cards.len() >= 5 {
-                    boards.set_board(1, &cards);
-                } else {
-                    for c in parse_last_bracket_cards(line) {
-                        boards.push_card(1, c);
-                    }
-                }
-            } else if line.starts_with("*** RIVER ***") {
-                current_street = Street::River;
-                let cards = parse_cards_in_brackets(line);
-                if cards.len() >= 5 {
-                    boards.set_board(0, &cards);
-                } else {
-                    for c in parse_last_bracket_cards(line) {
-                        boards.push_card(0, c);
-                    }
-                }
-            }
+        if line.starts_with("*** SUMMARY ***") {
+            in_summary = true;
             continue;
         }
 
@@ -824,6 +705,82 @@ pub fn parse_ps_like_hand(
                 &mut jackpot_units,
                 &mut summary_collects,
             );
+            continue;
+        }
+
+        if line.starts_with("*** ") {
+            if line.starts_with("*** HOLE CARDS ***") {
+                street_prog.on_hole_cards()?;
+                current_street = Street::Preflop;
+            } else if line.starts_with("*** FIRST SHOW DOWN ***")
+                || line.starts_with("*** FIRST SHOWDOWN ***")
+            {
+                street_prog.on_showdown(0)?;
+                current_street = Street::Showdown;
+                showdown_board_idx = 0;
+                is_rit = true;
+            } else if line.starts_with("*** SECOND SHOW DOWN ***")
+                || line.starts_with("*** SECOND SHOWDOWN ***")
+            {
+                street_prog.on_showdown(1)?;
+                current_street = Street::Showdown;
+                showdown_board_idx = 1;
+                is_rit = true;
+            } else if line.starts_with("*** THIRD SHOW DOWN ***")
+                || line.starts_with("*** THIRD SHOWDOWN ***")
+            {
+                street_prog.on_showdown(2)?;
+                current_street = Street::Showdown;
+                showdown_board_idx = 2;
+                is_rit = true;
+            } else if line.starts_with("*** SHOW DOWN ***") || line.starts_with("*** SHOWDOWN ***") {
+                street_prog.on_showdown(0)?;
+                current_street = Street::Showdown;
+                showdown_board_idx = 0;
+            } else if line.starts_with("*** FIRST FLOP ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(0, Street::Flop, &cards, &mut boards)?;
+                current_street = Street::Flop;
+            } else if line.starts_with("*** SECOND FLOP ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(1, Street::Flop, &cards, &mut boards)?;
+            } else if line.starts_with("*** THIRD FLOP ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(2, Street::Flop, &cards, &mut boards)?;
+            } else if line.starts_with("*** FLOP ***") {
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(0, Street::Flop, &cards, &mut boards)?;
+                current_street = Street::Flop;
+            } else if line.starts_with("*** FIRST TURN ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(0, Street::Turn, &cards, &mut boards)?;
+                current_street = Street::Turn;
+            } else if line.starts_with("*** SECOND TURN ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(1, Street::Turn, &cards, &mut boards)?;
+            } else if line.starts_with("*** TURN ***") {
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(0, Street::Turn, &cards, &mut boards)?;
+                current_street = Street::Turn;
+            } else if line.starts_with("*** FIRST RIVER ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(0, Street::River, &cards, &mut boards)?;
+                current_street = Street::River;
+            } else if line.starts_with("*** SECOND RIVER ***") {
+                is_rit = true;
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(1, Street::River, &cards, &mut boards)?;
+            } else if line.starts_with("*** RIVER ***") {
+                let cards = parse_cards_in_brackets(line);
+                street_prog.apply_street_board(0, Street::River, &cards, &mut boards)?;
+                current_street = Street::River;
+            }
             continue;
         }
 

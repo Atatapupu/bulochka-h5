@@ -452,6 +452,50 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
     out
 }
 
+fn ensure_existing_pddb(path: &Path) -> Result<()> {
+    if !path.join("manifest.json").is_file() {
+        bail!(
+            "existing .pddb database not found at {} (missing manifest.json)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn find_python_sdk_paths() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("bindings").join("python"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("bindings").join("python"));
+            if let Some(p1) = dir.parent() {
+                candidates.push(p1.join("bindings").join("python"));
+                if let Some(p2) = p1.parent() {
+                    candidates.push(p2.join("bindings").join("python"));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for p in candidates {
+        if p.join("pokerdesk.py").is_file() {
+            let abs = std::fs::canonicalize(&p).unwrap_or(p);
+            if !out.contains(&abs) {
+                out.push(abs.clone());
+            }
+            if let Some(bindings_root) = abs.parent() {
+                let b_abs = bindings_root.to_path_buf();
+                if !out.contains(&b_abs) {
+                    out.push(b_abs);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn find_dll_near_exe(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         if p.is_file() {
@@ -1104,6 +1148,7 @@ async fn main() -> Result<()> {
             upload_id,
             json,
         } => {
+            ensure_existing_pddb(&db)?;
             let mut db_h = Database::open_or_create(&db)?;
             let updated = db_h.rollback_upload(upload_id)?;
             if json {
@@ -1123,6 +1168,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Compact { db, json } => {
+            ensure_existing_pddb(&db)?;
             let mut db_h = Database::open_or_create(&db)?;
             let rep = db_h.compact_segments()?;
             if json {
@@ -1442,6 +1488,7 @@ async fn main() -> Result<()> {
                 ..Default::default()
             };
 
+            ensure_existing_pddb(&db)?;
             let mut db_h = if save {
                 Database::open_or_create(&db)?
             } else {
@@ -1512,6 +1559,7 @@ async fn main() -> Result<()> {
             dll,
             script_args,
         } => {
+            ensure_existing_pddb(&db)?;
             if !script.is_file() {
                 bail!("script file not found: {}", script.display());
             }
@@ -1522,18 +1570,40 @@ async fn main() -> Result<()> {
                 .and_then(|v| v.first().map(|r| r.run_id))
                 .unwrap_or(0);
 
-            let mut cmd = Command::new("python");
-            cmd.arg(&script)
-                .args(&script_args)
-                .env("POKERDESK_DB", &db_abs);
-            if let Some(dll_p) = find_dll_near_exe(dll.as_deref()) {
-                let abs_dll = std::fs::canonicalize(&dll_p).unwrap_or(dll_p);
-                cmd.env("POKERDESK_DLL", abs_dll);
+            let abs_dll = find_dll_near_exe(dll.as_deref())
+                .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+            let mut py_paths = find_python_sdk_paths();
+            if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                py_paths.extend(std::env::split_paths(&existing));
             }
+            let joined_pythonpath = std::env::join_paths(py_paths).ok();
 
-            let status = cmd
-                .status()
-                .with_context(|| format!("failed to launch python for {}", script.display()))?;
+            let spawn_py = |exe_name: &str| {
+                let mut cmd = Command::new(exe_name);
+                cmd.arg(&script)
+                    .args(&script_args)
+                    .env("POKERDESK_DB", &db_abs);
+                if let Some(ref d) = abs_dll {
+                    cmd.env("POKERDESK_DLL", d);
+                }
+                if let Some(ref pp) = joined_pythonpath {
+                    cmd.env("PYTHONPATH", pp);
+                }
+                cmd.status()
+            };
+
+            let status = match spawn_py("python") {
+                Ok(st) => st,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => spawn_py("python3")
+                    .with_context(|| {
+                        format!("failed to launch python or python3 for {}", script.display())
+                    })?,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("failed to launch python for {}", script.display())
+                    })
+                }
+            };
             if !status.success() {
                 bail!("script exited with status {status}");
             }

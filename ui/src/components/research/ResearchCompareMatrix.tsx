@@ -943,6 +943,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           <div className="cmp-chips">
             {subjects.map((s) => {
               const isRef = refSubjectId === s.id;
+              const displayName = s.id === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : s.label;
               const kindLocalized =
                 s.kindTag === 'Пул'
                   ? tr('Пул', 'Pool')
@@ -966,13 +967,11 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                     <Star size={11} fill={isRef ? 'currentColor' : 'none'} />
                   </button>
                   <span className="cmp-chip-kind">{kindLocalized}</span>
-                  <span className="cmp-chip-name">
-                    {s.id === 'pool' ? tr('Вся база (пул)', 'All Hands (Pool)') : s.label}
-                  </span>
+                  <span className="cmp-chip-name">{displayName}</span>
                   <button
                     type="button"
                     className="cmp-chip-del"
-                    aria-label={tr(`Убрать ${s.label}`, `Remove ${s.label}`)}
+                    aria-label={tr(`Убрать ${displayName}`, `Remove ${displayName}`)}
                     onClick={() => removeSubject(s.id)}
                   >
                     <X size={11} />
@@ -1741,7 +1740,9 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                             whiteSpace: 'nowrap',
                           }}
                         >
-                          {st.source_name || (st.popup_id != null ? `Popup #${st.popup_id}` : tr('Каталог', 'Catalog'))}
+                          {st.source_name === 'Каталог' || st.source_name === 'Catalog'
+                            ? tr('Каталог', 'Catalog')
+                            : st.source_name || (st.popup_id != null ? `Popup #${st.popup_id}` : tr('Каталог', 'Catalog'))}
                         </div>
                       </div>
                       <button

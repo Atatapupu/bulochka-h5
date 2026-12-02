@@ -95,11 +95,19 @@ pub fn resolve_desktop_env(cli: &DesktopCli) -> ResolvedDesktopEnv {
     let data_dir = resolve_app_data_dir(&exe_dir);
     let _ = fs::create_dir_all(&data_dir);
 
-    let webview_data_dir = data_dir.join("WebView2");
+    let webview_data_dir = if cli.port != 0 {
+        data_dir.join(format!("WebView2-{}", cli.port))
+    } else {
+        data_dir.join("WebView2")
+    };
     let _ = fs::create_dir_all(&webview_data_dir);
 
     let settings_path = data_dir.join("settings.json");
-    let runtime_info_path = data_dir.join("runtime.json");
+    let runtime_info_path = if cli.port != 0 {
+        data_dir.join(format!("runtime-{}.json", cli.port))
+    } else {
+        data_dir.join("runtime.json")
+    };
 
     let ui_dist_dir = discover_ui_dist(cli.ui_dir.as_deref(), &exe_dir);
     let ui_dist_found = ui_dist_dir.is_some();
@@ -379,6 +387,16 @@ fn resolve_initial_db(
     let dbs_dir = data_dir.join("databases");
     let _ = fs::create_dir_all(&dbs_dir);
     dbs_dir.join("main.pddb")
+}
+
+/// Resolves the primary-instance `runtime.json` path (`%LOCALAPPDATA%\Hand2Note 5\runtime.json`).
+pub fn resolve_default_runtime_info_path() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    resolve_app_data_dir(&exe_dir).join("runtime.json")
 }
 
 pub fn write_runtime_info(path: &Path, bound_addr: SocketAddr, cfg: &ServerConfig) {

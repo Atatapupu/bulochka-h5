@@ -117,8 +117,8 @@ pub fn preflop_hu_exact_equity_cached(h1a_r4s: u8, h1b_r4s: u8, h2a_r4s: u8, h2b
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RakeDeductionMode {
     /// Deduct `hand.accounting.{rake_units + splash_fee_units + jackpot_units}` proportionally across
-    /// player-contributed pot layers, and add `splash_dropped_units` unraked to the main pot.
-    /// Matches `coin-tyler-20261122/ev.mjs` (`k = (pot - drop - rake - splash) / (pot - drop)`).
+    /// player-contributed pot layers, and add `splash_dropped_units` unraked to the main pot
+    /// (`k = (pot - drop - rake - splash) / (pot - drop)`).
     FromHandAccounting,
     /// Deduct `hand.accounting.rake_units` only (excludes splash fee & jackpot).
     RakeOnly,
@@ -234,7 +234,6 @@ fn board_slice(hand: &CanonicalHand, idx: usize) -> &[u8] {
 }
 
 /// Determine board length (`0`, `3`, `4`, or `5`) at the street of the last voluntary betting decision.
-/// Matches `coin-tyler-20261122/ev.mjs` (`calls`, `bets`, `ALLIN`, `raises`, `folds`, `checks`).
 pub fn last_decision_board_len(hand: &CanonicalHand) -> u8 {
     let mut last_street = Street::Preflop;
     for ev in &hand.events {

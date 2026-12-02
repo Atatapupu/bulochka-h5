@@ -56,8 +56,21 @@ export const I18nProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   useEffect(() => {
+    activeLangRef = lang;
     document.documentElement.lang = lang;
   }, [lang]);
+
+  // Sync language across open native / browser windows immediately
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === LANG_STORAGE_KEY && (e.newValue === 'ru' || e.newValue === 'en')) {
+        activeLangRef = e.newValue;
+        setLangState(e.newValue);
+      }
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
 
   // Sync persisted server setting on startup ONLY if user has no explicit local override yet
   useEffect(() => {

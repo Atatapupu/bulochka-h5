@@ -893,7 +893,8 @@ impl SegmentWriter {
                 });
                 block_offset += comp_len as u64;
             }
-            ev_writer.flush()?;
+            let ev_inner = ev_writer.into_inner().map_err(|e| e.into_error())?;
+            ev_inner.sync_all()?;
         }
 
         // 5. Compress PlayerHandRec blocks (4,096 records per zstd level-1 block) -> `player_hands.zst` + `player_blocks.idx`
@@ -945,7 +946,8 @@ impl SegmentWriter {
                 });
                 block_offset += comp_len as u64;
             }
-            ph_writer.flush()?;
+            let ph_inner = ph_writer.into_inner().map_err(|e| e.into_error())?;
+            ph_inner.sync_all()?;
         }
 
         // 6. Optional raw text blocks (1,024 hands per zstd level-3 block)
@@ -989,7 +991,8 @@ impl SegmentWriter {
                     }
                     block_offset += comp_len as u64;
                 }
-                raw_writer.flush()?;
+                let raw_inner = raw_writer.into_inner().map_err(|e| e.into_error())?;
+                raw_inner.sync_all()?;
             }
             write_pod_slice(&self.segment_dir.join("raw_index.bin"), &raw_index)?;
         }
@@ -1030,6 +1033,7 @@ fn write_pod_slice<T: Pod>(path: &Path, slice: &[T]) -> Result<()> {
     if !slice.is_empty() {
         f.write_all(bytemuck::cast_slice(slice))?;
     }
+    f.sync_all()?;
     Ok(())
 }
 
@@ -1051,6 +1055,7 @@ fn write_hand_players_index(
     if !positions.is_empty() {
         f.write_all(bytemuck::cast_slice(positions))?;
     }
+    f.sync_all()?;
     Ok(())
 }
 

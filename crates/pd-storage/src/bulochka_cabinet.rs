@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS global_hand_evals (
     source_db_path   TEXT NOT NULL DEFAULT '',
     source_hand_uid  INTEGER NOT NULL DEFAULT 0,
     source_hero_pid  INTEGER NOT NULL DEFAULT 0,
-    updated_at       INTEGER NOT NULL
+    updated_at       INTEGER NOT NULL,
+    pay_key          TEXT NOT NULL DEFAULT '',
+    remote_updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_global_evals_source_upd
     ON global_hand_evals(source, updated_at DESC);
@@ -121,12 +123,27 @@ CREATE TABLE IF NOT EXISTS global_study_sets (
     error_text       TEXT NOT NULL DEFAULT '',
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL,
-    source_db_path   TEXT NOT NULL DEFAULT ''
+    source_db_path   TEXT NOT NULL DEFAULT '',
+    folder           TEXT NOT NULL DEFAULT '',
+    remote_updated_at_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_global_study_sets_created
     ON global_study_sets(created_at DESC, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_global_study_sets_upload
     ON global_study_sets(remote_upload_id);
+
+CREATE TABLE IF NOT EXISTS global_study_folders (
+    name          TEXT PRIMARY KEY,
+    created_at_ms INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS bulochka_cloud_sync_state (
+    scope_key  TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope_key, key)
+);
 
 CREATE TABLE IF NOT EXISTS global_study_set_hands (
     set_id         TEXT NOT NULL,
@@ -299,6 +316,17 @@ pub struct BulochkaCabinetStore {
     conn: Connection,
 }
 
+fn escape_sql_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 impl BulochkaCabinetStore {
     /// Open or initialize `bulochka_cabinet.sqlite` at `path` (creating parent dirs if needed).
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self> {
@@ -320,6 +348,34 @@ impl BulochkaCabinetStore {
              PRAGMA temp_store = MEMORY;",
         )?;
         conn.execute_batch(CABINET_SCHEMA_SQL)?;
+        ensure_cabinet_column(
+            &conn,
+            "global_hand_evals",
+            "pay_key",
+            "ALTER TABLE global_hand_evals ADD COLUMN pay_key TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_cabinet_column(
+            &conn,
+            "global_hand_evals",
+            "remote_updated_at_ms",
+            "ALTER TABLE global_hand_evals ADD COLUMN remote_updated_at_ms INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_cabinet_column(
+            &conn,
+            "global_study_sets",
+            "folder",
+            "ALTER TABLE global_study_sets ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+        )?;
+        ensure_cabinet_column(
+            &conn,
+            "global_study_sets",
+            "remote_updated_at_ms",
+            "ALTER TABLE global_study_sets ADD COLUMN remote_updated_at_ms INTEGER NOT NULL DEFAULT 0",
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_global_evals_pay_key ON global_hand_evals(pay_key)",
+            [],
+        )?;
         Ok(Self { path, conn })
     }
 
@@ -1331,6 +1387,386 @@ impl BulochkaCabinetStore {
         )?;
         Ok(())
     }
+
+    pub fn list_study_folders(&self) -> Result<Vec<String>> {
+        let mut folders = std::collections::BTreeSet::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT name FROM global_study_folders WHERE name != ''")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                let norm = normalize_study_folder_name(&r?);
+                if !norm.is_empty() {
+                    folders.insert(norm);
+                }
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT folder FROM global_study_sets WHERE folder != ''")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                let norm = normalize_study_folder_name(&r?);
+                if !norm.is_empty() {
+                    folders.insert(norm);
+                }
+            }
+        }
+        Ok(folders.into_iter().collect())
+    }
+
+    pub fn create_study_folder(&self, name: &str) -> Result<bool> {
+        let norm = normalize_study_folder_name(name);
+        if norm.is_empty() {
+            return Ok(false);
+        }
+        let now_ms = now_unix_secs() * 1000;
+        let mut acc = String::new();
+        for seg in norm.split('/') {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            self.conn.execute(
+                "INSERT OR IGNORE INTO global_study_folders (name, created_at_ms) VALUES (?1, ?2)",
+                params![acc, now_ms],
+            )?;
+        }
+        Ok(true)
+    }
+
+    pub fn rename_study_folder(&mut self, old_name: &str, new_name: &str) -> Result<usize> {
+        let old_norm = normalize_study_folder_name(old_name);
+        let new_norm = normalize_study_folder_name(new_name);
+        if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let old_prefix = format!("{old_norm}/");
+        let escaped_old_prefix = escape_sql_like(&old_prefix);
+        let like = format!("{escaped_old_prefix}%");
+        let existing_folders: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT name, created_at_ms FROM global_study_folders WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
+            )?;
+            stmt.query_map(params![old_norm, like], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let now_ms = now_unix_secs() * 1000;
+        // Ensure target ancestors exist too
+        let mut acc = String::new();
+        for seg in new_norm.split('/') {
+            if !acc.is_empty() {
+                acc.push('/');
+            }
+            acc.push_str(seg);
+            tx.execute(
+                "INSERT OR IGNORE INTO global_study_folders (name, created_at_ms) VALUES (?1, ?2)",
+                params![acc, now_ms],
+            )?;
+        }
+        let mut changed = 0usize;
+        for (fname, created_ms) in &existing_folders {
+            let updated_name = if fname == &old_norm {
+                new_norm.clone()
+            } else if let Some(rest) = fname.strip_prefix(&old_prefix) {
+                format!("{new_norm}/{rest}")
+            } else {
+                continue;
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO global_study_folders (name, created_at_ms) VALUES (?1, ?2)",
+                params![updated_name, created_ms],
+            )?;
+            changed += tx.execute(
+                "DELETE FROM global_study_folders WHERE name = ?1",
+                params![fname],
+            )?;
+        }
+        let affected_sets: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT set_id, folder FROM global_study_sets WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'",
+            )?;
+            let like = format!("{escaped_old_prefix}%");
+            stmt.query_map(params![old_norm, like], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for (sid, sfolder) in affected_sets {
+            let updated_folder = if sfolder == old_norm {
+                new_norm.clone()
+            } else if let Some(rest) = sfolder.strip_prefix(&old_prefix) {
+                format!("{new_norm}/{rest}")
+            } else {
+                continue;
+            };
+            changed += tx.execute(
+                "UPDATE global_study_sets SET folder = ?2 WHERE set_id = ?1",
+                params![sid, updated_folder],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    pub fn delete_study_folder(&mut self, name: &str) -> Result<usize> {
+        let norm = normalize_study_folder_name(name);
+        if norm.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let prefix = format!("{norm}/");
+        let like = format!("{}%", escape_sql_like(&prefix));
+        let n_sets = tx.execute(
+            "UPDATE global_study_sets SET folder = '' WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'",
+            params![norm, like],
+        )?;
+        let n_folders = tx.execute(
+            "DELETE FROM global_study_folders WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
+            params![norm, like],
+        )?;
+        tx.commit()?;
+        Ok(n_sets + n_folders)
+    }
+
+    pub fn set_study_set_folder(&self, set_id: &str, folder: &str) -> Result<bool> {
+        let norm = normalize_study_folder_name(folder);
+        if !norm.is_empty() {
+            let _ = self.create_study_folder(&norm)?;
+        }
+        let n = self.conn.execute(
+            "UPDATE global_study_sets SET folder = ?2 WHERE set_id = ?1",
+            params![set_id, norm],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_study_set_folders_map(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT set_id, folder FROM global_study_sets WHERE folder != ''")?;
+        let mut out = HashMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (sid, folder) = r?;
+            let norm = normalize_study_folder_name(&folder);
+            if !norm.is_empty() {
+                out.insert(sid, norm);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn set_global_eval_pay_key(
+        &self,
+        eval_key: &str,
+        pay_key: &str,
+        remote_updated_at_ms: i64,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE global_hand_evals
+             SET pay_key = CASE WHEN ?2 != '' THEN ?2 ELSE pay_key END,
+                 remote_updated_at_ms = CASE WHEN ?3 > remote_updated_at_ms THEN ?3 ELSE remote_updated_at_ms END
+             WHERE eval_key = ?1",
+            params![eval_key, pay_key.trim(), remote_updated_at_ms],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn get_global_eval_by_pay_key(
+        &self,
+        pay_key: &str,
+    ) -> Result<Option<BulochkaGlobalEvalRecord>> {
+        let k = pay_key.trim();
+        if k.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                        hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                        primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                        reviewed, starred, payload_json, raw_text, source_db_path,
+                        source_hand_uid, source_hero_pid, updated_at
+                 FROM global_hand_evals
+                 WHERE pay_key = ?1
+                 LIMIT 1",
+                params![k],
+                map_global_eval_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_global_eval_pay_keys(&self) -> Result<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pay_key, eval_key FROM global_hand_evals WHERE pay_key != ''",
+        )?;
+        let mut out = HashMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (pk, ek) = r?;
+            out.insert(pk, ek);
+        }
+        Ok(out)
+    }
+
+    pub fn get_global_eval_pay_key(&self, eval_key: &str) -> Result<Option<String>> {
+        let k = eval_key.trim();
+        if k.is_empty() {
+            return Ok(None);
+        }
+        let res: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT pay_key FROM global_hand_evals WHERE eval_key = ?1 AND pay_key != ''",
+                params![k],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(res.filter(|s| !s.trim().is_empty()))
+    }
+
+    pub fn get_global_eval_remote_updated_at(&self, eval_key: &str) -> Result<i64> {
+        let k = eval_key.trim();
+        if k.is_empty() {
+            return Ok(0);
+        }
+        let ts: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT remote_updated_at_ms FROM global_hand_evals WHERE eval_key = ?1",
+                params![k],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(ts.unwrap_or(0))
+    }
+
+    pub fn find_global_eval_by_room_hand_and_hero(
+        &self,
+        room_hand_id: &str,
+        hero_nick: &str,
+    ) -> Result<Option<BulochkaGlobalEvalRecord>> {
+        let rid = room_hand_id.trim();
+        if rid.is_empty() {
+            return Ok(None);
+        }
+        let nick = hero_nick.trim();
+        if nick.is_empty() {
+            return self
+                .conn
+                .query_row(
+                    "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                            hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                            primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                            reviewed, starred, payload_json, raw_text, source_db_path,
+                            source_hand_uid, source_hero_pid, updated_at
+                     FROM global_hand_evals
+                     WHERE room_hand_id = ?1
+                     ORDER BY (source = 'evaluate') DESC, updated_at DESC
+                     LIMIT 1",
+                    params![rid],
+                    map_global_eval_row,
+                )
+                .optional()
+                .map_err(Into::into);
+        }
+        self.conn
+            .query_row(
+                "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                        hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                        primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                        reviewed, starred, payload_json, raw_text, source_db_path,
+                        source_hand_uid, source_hero_pid, updated_at
+                 FROM global_hand_evals
+                 WHERE room_hand_id = ?1 AND (LOWER(hero_nick) = LOWER(?2) OR hero_nick = '')
+                 ORDER BY CASE WHEN LOWER(hero_nick) = LOWER(?2) THEN 0 ELSE 1 END,
+                          (source = 'evaluate') DESC,
+                          updated_at DESC
+                 LIMIT 1",
+                params![rid, nick],
+                map_global_eval_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_study_set_remote_updated_at(
+        &self,
+        set_id: &str,
+        remote_updated_at_ms: i64,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE global_study_sets SET remote_updated_at_ms = ?2 WHERE set_id = ?1",
+            params![set_id, remote_updated_at_ms],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_study_set_remote_timestamps(&self) -> Result<HashMap<String, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT set_id, remote_updated_at_ms FROM global_study_sets")?;
+        let mut out = HashMap::new();
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for r in rows {
+            let (sid, ts) = r?;
+            out.insert(sid, ts);
+        }
+        Ok(out)
+    }
+
+    pub fn get_cloud_sync_value(&self, scope_key: &str, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM bulochka_cloud_sync_state WHERE scope_key = ?1 AND key = ?2",
+                params![scope_key, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn set_cloud_sync_value(&self, scope_key: &str, key: &str, value: &str) -> Result<()> {
+        let now = now_unix_secs();
+        self.conn.execute(
+            "INSERT INTO bulochka_cloud_sync_state (scope_key, key, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(scope_key, key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = excluded.updated_at",
+            params![scope_key, key, value, now],
+        )?;
+        Ok(())
+    }
+}
+
+fn ensure_cabinet_column(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    alter_sql: &str,
+) -> Result<()> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut stmt = conn.prepare(&pragma)?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if !cols.iter().any(|c| c == col) {
+        conn.execute(alter_sql, [])?;
+    }
+    Ok(())
+}
+
+fn normalize_study_folder_name(raw: &str) -> String {
+    raw.split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 const GLOBAL_EVAL_UPSERT_SQL: &str = "
@@ -1582,7 +2018,7 @@ mod tests {
             Some("{\"synced_at\":123}".to_string())
         );
 
-        let initial = sample_rec("scopeA", "h1", "999111", "Tyler888", 1_700_000_500, 0.04);
+        let initial = sample_rec("scopeA", "h1", "999111", "HeroAlpha", 1_700_000_500, 0.04);
         let scope_b = sample_rec("scopeB", "h1", "999111", "Other", 1_700_000_500, 0.09);
         assert_eq!(
             store
@@ -1631,7 +2067,7 @@ mod tests {
         assert!(got.starred);
         assert_eq!(got.raw_text, "PokerStars Hand #1001: Tournament #55");
         assert_eq!(got.hole_cards, "AhKd");
-        assert_eq!(got.hero_nick, "Tyler888");
+        assert_eq!(got.hero_nick, "HeroAlpha");
         assert_eq!(got.dedup_key, 0xDEAD_BEEF_CAFE_0001u64);
         assert_eq!(got.min_hero_prob, 0.03);
         assert_eq!(got.payload_json, "{\"decisions\":[1]}");
@@ -1649,7 +2085,7 @@ mod tests {
         let dir = TestDir::new("filters");
         let mut store = BulochkaCabinetStore::open_or_create(dir.path().join("cabinet.sqlite"))
             .expect("open");
-        let mut r1 = sample_rec("s1", "rh1", "111", "tyler", 1000, 0.05);
+        let mut r1 = sample_rec("s1", "rh1", "111", "heroalpha", 1000, 0.05);
         r1.dedup_key = u64::MAX - 5; // tests high-bit u64 round-trip
         let mut r2 = sample_rec("s1", "rh2", "222", "HeroGG", 2000, 0.14);
         r2.worst_zone = "10-20%".to_string();
@@ -1691,7 +2127,7 @@ mod tests {
 
         // Case-insensitive hero_nick filter
         let (nick_cnt, nick_rows) = store
-            .list_cabinet_mistakes("s1", None, None, None, Some("TYLER"), false, false, 50, 0)
+            .list_cabinet_mistakes("s1", None, None, None, Some("HEROALPHA"), false, false, 50, 0)
             .expect("nick filter");
         assert_eq!(nick_cnt, 1);
         assert_eq!(nick_rows[0].0.dedup_key, u64::MAX - 5);
@@ -1863,5 +2299,164 @@ mod tests {
         assert!(!store.is_legacy_study_db_migrated("d:\\db\\alpha.pddb").unwrap());
         store.mark_legacy_study_db_migrated("d:\\db\\alpha.pddb", 1, 2).unwrap();
         assert!(store.is_legacy_study_db_migrated("d:\\db\\alpha.pddb").unwrap());
+    }
+
+    #[test]
+    fn study_folders_cloud_sync_and_legacy_cabinet_migration() {
+        let dir = TestDir::new("cabinet_v5043");
+        let db_path = dir.path().join("cabinet.sqlite");
+
+        // Simulate a v5.0.42 cabinet DB lacking pay_key / folder / remote_updated_at_ms columns & sync tables
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE global_hand_evals (
+                    eval_key TEXT PRIMARY KEY,
+                    dedup_key INTEGER NOT NULL DEFAULT 0,
+                    room_hand_id TEXT NOT NULL DEFAULT '',
+                    room TEXT NOT NULL DEFAULT '',
+                    hero_nick TEXT NOT NULL DEFAULT '',
+                    position TEXT NOT NULL DEFAULT '',
+                    hole_cards TEXT NOT NULL DEFAULT '',
+                    board_cards TEXT NOT NULL DEFAULT '',
+                    timestamp_utc INTEGER NOT NULL DEFAULT 0,
+                    net_bb REAL NOT NULL DEFAULT 0.0,
+                    source TEXT NOT NULL DEFAULT 'evaluate',
+                    worst_zone TEXT NOT NULL DEFAULT 'ok',
+                    primary_topic TEXT NOT NULL DEFAULT '',
+                    primary_street TEXT NOT NULL DEFAULT '',
+                    hero_dec_index INTEGER NOT NULL DEFAULT 0,
+                    min_hero_prob REAL NOT NULL DEFAULT 1.0,
+                    reviewed INTEGER NOT NULL DEFAULT 0,
+                    starred INTEGER NOT NULL DEFAULT 0,
+                    payload_json TEXT NOT NULL,
+                    raw_text TEXT NOT NULL DEFAULT '',
+                    source_db_path TEXT NOT NULL DEFAULT '',
+                    source_hand_uid INTEGER NOT NULL DEFAULT 0,
+                    source_hero_pid INTEGER NOT NULL DEFAULT 0,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE global_study_sets (
+                    set_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    mode TEXT NOT NULL,
+                    subject_label TEXT NOT NULL DEFAULT '',
+                    hero_player_id INTEGER NOT NULL DEFAULT 0,
+                    alias_id INTEGER,
+                    focus_street TEXT NOT NULL DEFAULT '',
+                    stat_id TEXT NOT NULL DEFAULT '',
+                    remote_upload_id TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    total_hands INTEGER NOT NULL DEFAULT 0,
+                    done_hands INTEGER NOT NULL DEFAULT 0,
+                    cached_hands INTEGER NOT NULL DEFAULT 0,
+                    failed_hands INTEGER NOT NULL DEFAULT 0,
+                    charged_hands INTEGER NOT NULL DEFAULT 0,
+                    error_text TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    source_db_path TEXT NOT NULL DEFAULT ''
+                );",
+            )
+            .unwrap();
+        }
+
+        let mut store = BulochkaCabinetStore::open_or_create(&db_path)
+            .expect("upgrade legacy cabinet DB without idx errors");
+        let k1 = compute_global_eval_key(777, "1001", "HeroOne", "db", 1, 1);
+        store
+            .upsert_global_hand_eval(&BulochkaGlobalEvalRecord {
+                eval_key: k1.clone(),
+                dedup_key: 777,
+                room_hand_id: "1001".into(),
+                room: "pokerstars".into(),
+                hero_nick: "HeroOne".into(),
+                position: "BTN".into(),
+                hole_cards: "Ah Kd".into(),
+                board_cards: "Ac 7d 2c".into(),
+                timestamp_utc: 1_700_000_000,
+                net_bb: 5.0,
+                source: "evaluate".into(),
+                worst_zone: "<10%".into(),
+                primary_topic: "CBet".into(),
+                primary_street: "flop".into(),
+                hero_dec_index: 0,
+                min_hero_prob: 0.05,
+                reviewed: false,
+                starred: false,
+                payload_json: "{}".into(),
+                raw_text: "PokerStars Hand #1001".into(),
+                source_db_path: "a.pddb".into(),
+                source_hand_uid: 1,
+                source_hero_pid: 1,
+                updated_at: 100,
+            })
+            .unwrap();
+        assert!(store.set_global_eval_pay_key(&k1, "pay_abc_123", 1_700_000_123_000).unwrap());
+        assert_eq!(
+            store.get_global_eval_by_pay_key("pay_abc_123").unwrap().unwrap().eval_key,
+            k1
+        );
+        assert_eq!(store.list_global_eval_pay_keys().unwrap().get("pay_abc_123").map(String::as_str), Some(k1.as_str()));
+
+        store
+            .upsert_global_study_set(
+                &BulochkaStudySetRecord {
+                    set_id: "s_1".into(),
+                    name: "Set 1".into(),
+                    mode: "sample".into(),
+                    subject_label: "HeroOne".into(),
+                    hero_player_id: 1,
+                    alias_id: None,
+                    focus_street: "flop".into(),
+                    stat_id: "CBET_FLOP".into(),
+                    remote_upload_id: "".into(),
+                    status: "done".into(),
+                    total_hands: 1,
+                    done_hands: 1,
+                    cached_hands: 0,
+                    failed_hands: 0,
+                    charged_hands: 1,
+                    error_text: "".into(),
+                    created_at: 10,
+                    updated_at: 20,
+                },
+                "a.pddb",
+            )
+            .unwrap();
+        assert!(store.create_study_folder("River / BluffCatch").unwrap());
+        assert!(store.set_study_set_folder("s_1", "River / BluffCatch").unwrap());
+        assert_eq!(
+            store.list_study_set_folders_map().unwrap().get("s_1").map(String::as_str),
+            Some("River/BluffCatch")
+        );
+        assert!(store.rename_study_folder("River", "Postflop/River").unwrap() >= 2);
+        assert_eq!(
+            store.list_study_set_folders_map().unwrap().get("s_1").map(String::as_str),
+            Some("Postflop/River/BluffCatch")
+        );
+        assert!(store.delete_study_folder("Postflop").unwrap() >= 1);
+        assert!(store.list_study_set_folders_map().unwrap().is_empty());
+
+        assert!(store.set_study_set_remote_updated_at("s_1", 999_000).unwrap());
+        assert_eq!(store.list_study_set_remote_timestamps().unwrap().get("s_1").copied(), Some(999_000));
+        store.set_cloud_sync_value("scopeX", "evals_since", "1700000000000").unwrap();
+        assert_eq!(
+            store.get_cloud_sync_value("scopeX", "evals_since").unwrap().as_deref(),
+            Some("1700000000000")
+        );
+
+        // Verify SQL LIKE wildcard characters (`_` and `%`) in study folder names do not match sibling folders
+        assert!(store.create_study_folder("a_b/sub").unwrap());
+        assert!(store.create_study_folder("axb/sub").unwrap());
+        assert!(store.create_study_folder("100%/sub").unwrap());
+        assert!(store.create_study_folder("1000/sub").unwrap());
+        store.rename_study_folder("a_b", "a_b_renamed").unwrap();
+        store.delete_study_folder("100%").unwrap();
+        let remaining = store.list_study_folders().unwrap();
+        assert!(remaining.contains(&"a_b_renamed/sub".to_string()));
+        assert!(remaining.contains(&"axb/sub".to_string()));
+        assert!(!remaining.contains(&"100%/sub".to_string()));
+        assert!(remaining.contains(&"1000/sub".to_string()));
     }
 }

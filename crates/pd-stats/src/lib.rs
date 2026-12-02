@@ -4229,6 +4229,113 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn test_v5043_meta_observer_enter_and_after_hero_fold_solo_vs_batched() {
+        let bb = 10_000;
+        let base_events = vec![
+            RawEvent::simple(5, Street::Preflop, ActionKind::PostSb, 5_000),
+            RawEvent::simple(6, Street::Preflop, ActionKind::PostBb, 10_000),
+            raise_ev(1, Street::Preflop, 25_000), // UTG opens
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0), // HJ (Hero) folds
+            raise_ev(3, Street::Preflop, 80_000), // CO 3-bets -> PotType is ThreeBet (not Srp)
+            RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, 55_000),
+            RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Flop, ActionKind::Bet, 60_000),
+            RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 60_000),
+            RawEvent::simple(3, Street::Flop, ActionKind::Collect, 175_000),
+        ];
+
+        // Same hand plus Street::Meta observer events interspersed before blinds & between streets
+        let mut with_meta_events = vec![RawEvent::simple(1, Street::Meta, ActionKind::ObserverEnter, 0)];
+        with_meta_events.extend(base_events.clone());
+        with_meta_events.insert(5, RawEvent::simple(3, Street::Meta, ActionKind::ObserverSitDown, 0));
+
+        // 2nd hand where UTG (Seat 1) opens, calls flop cbet, Hero HJ calls, reaches flop cbet
+        let cbet_events = vec![
+            RawEvent::simple(5, Street::Preflop, ActionKind::PostSb, 5_000),
+            RawEvent::simple(6, Street::Preflop, ActionKind::PostBb, 10_000),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+            raise_ev(2, Street::Preflop, 25_000), // HJ opens
+            RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(6, Street::Preflop, ActionKind::Call, 15_000),
+            RawEvent::simple(6, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(2, Street::Flop, ActionKind::Bet, 30_000),
+            RawEvent::simple(6, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(2, Street::Flop, ActionKind::UncalledReturn, 30_000),
+            RawEvent::simple(2, Street::Flop, ActionKind::Collect, 55_000),
+        ];
+        let mut cbet_meta_events = vec![RawEvent::simple(2, Street::Meta, ActionKind::ObserverEnter, 0)];
+        cbet_meta_events.extend(cbet_events.clone());
+
+        let mk_seats = || {
+            vec![
+                seat(1, "UtgP", 100 * bb, ""),
+                seat(2, "HeroHj", 100 * bb, "As Ks"),
+                seat(3, "CoP", 100 * bb, ""),
+                seat(4, "BtnP", 100 * bb, ""),
+                seat(5, "SbP", 100 * bb, ""),
+                seat(6, "BbP", 100 * bb, ""),
+            ]
+        };
+
+        let dir1 = temp_db_dir("v5043_no_meta");
+        let dir2 = temp_db_dir("v5043_with_meta");
+        let mut db1 = Database::open_or_create(&dir1).unwrap();
+        let mut db2 = Database::open_or_create(&dir2).unwrap();
+        db1.ingest_hands(
+            "a.txt",
+            vec![
+                mk_hand("h1", 1_700_300_001, Room::ClubGG, GameFormat::Cash, bb, mk_seats(), base_events, "Ac 7d 2c", 0),
+                mk_hand("h2", 1_700_300_002, Room::ClubGG, GameFormat::Cash, bb, mk_seats(), cbet_events, "Qs 4d 8c", 0),
+            ],
+            vec![],
+        ).unwrap();
+        db2.ingest_hands(
+            "b.txt",
+            vec![
+                mk_hand("h1", 1_700_300_001, Room::ClubGG, GameFormat::Cash, bb, mk_seats(), with_meta_events, "Ac 7d 2c", 0),
+                mk_hand("h2", 1_700_300_002, Room::ClubGG, GameFormat::Cash, bb, mk_seats(), cbet_meta_events, "Qs 4d 8c", 0),
+            ],
+            vec![],
+        ).unwrap();
+
+        let h1_id = db1.resolve_player_id(Room::ClubGG, "HeroHj").unwrap().unwrap();
+        let h2_id = db2.resolve_player_id(Room::ClubGG, "HeroHj").unwrap().unwrap();
+
+        let mut reg = default_registry();
+        reg.register_plain(PlainStatDef::freq(
+            "PF_SRP_CHECK",
+            StatScope::Preflop,
+            Pred::PotTypeIs(PotType::Srp),
+            Pred::ActionIs(ActionMask::RAISE),
+            "Preflop SRP Check",
+        ));
+
+        let r1 = StatEngine::compute_cancellable(&db1, &reg, &Subject::player(h1_id), &QueryFilter::default(), &["VPIP", "CBET_FLOP"], &|| false).unwrap();
+        let r2 = StatEngine::compute_cancellable(&db2, &reg, &Subject::player(h2_id), &QueryFilter::default(), &["VPIP", "CBET_FLOP"], &|| false).unwrap();
+        assert_eq!(r1["VPIP"].opps, r2["VPIP"].opps);
+        assert_eq!(r1["VPIP"].actions, r2["VPIP"].actions);
+        assert_eq!(r1["CBET_FLOP"].opps, r2["CBET_FLOP"].opps);
+        assert_eq!(r1["CBET_FLOP"].actions, r2["CBET_FLOP"].actions);
+        assert_eq!(r1["CBET_FLOP"].actions, 1);
+
+        // Solo vs batched with Hand-scope WWSF: h1 is ThreeBet pot after Hero folded, so h1 must NOT count as SRP opp in EITHER run
+        let solo = StatEngine::compute_cancellable(&db1, &reg, &Subject::player(h1_id), &QueryFilter::default(), &["PF_SRP_CHECK"], &|| false).unwrap();
+        let batched = StatEngine::compute_cancellable(&db1, &reg, &Subject::player(h1_id), &QueryFilter::default(), &["PF_SRP_CHECK", "WWSF"], &|| false).unwrap();
+        assert_eq!(solo["PF_SRP_CHECK"].opps, 1);
+        assert_eq!(batched["PF_SRP_CHECK"].opps, 1);
+        assert_eq!(solo["PF_SRP_CHECK"].actions, batched["PF_SRP_CHECK"].actions);
+
+        let _ = std::fs::remove_dir_all(&dir1);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
     #[cfg(windows)]
     fn bench_proc_mem_mb() -> (f64, f64) {
         #[repr(C)]

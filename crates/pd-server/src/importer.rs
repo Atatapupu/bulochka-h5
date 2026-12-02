@@ -2762,10 +2762,10 @@ aБВ: folds
 123🔥: raises $4 to $6
 Hero: calls $6
 ";
-        let renamed = crate::handlers_db::replace_hero_in_raw_text(utf8_raw, "TylerRM");
-        assert!(renamed.contains("Seat 2: TylerRM ($200 in chips)"));
-        assert!(renamed.contains("Dealt to TylerRM [As Ah]"));
-        assert!(renamed.contains("TylerRM: calls $6"));
+        let renamed = crate::handlers_db::replace_hero_in_raw_text(utf8_raw, "HeroAlpha");
+        assert!(renamed.contains("Seat 2: HeroAlpha ($200 in chips)"));
+        assert!(renamed.contains("Dealt to HeroAlpha [As Ah]"));
+        assert!(renamed.contains("HeroAlpha: calls $6"));
         assert!(renamed.contains("Seat 1: aБВ ($200 in chips)"));
         assert!(renamed.contains("123🔥: raises $4 to $6"));
 

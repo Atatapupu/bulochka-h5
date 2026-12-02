@@ -171,6 +171,67 @@ const MAX_SINGLE_HAND_BYTES: usize = 512 * 1024;
 /// Hard safety cap for an iPoker `<general>...</general>` header block (256 KiB).
 const MAX_XML_GENERAL_BYTES: usize = 256 * 1024;
 
+/// Hard safety cap for any single decompressed archive entry (4 GiB) + anti-zip-bomb expansion ratio.
+const MAX_DECOMPRESSED_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_DECOMPRESSION_RATIO: u64 = 256;
+const MAX_DECOMPRESSION_RATIO_FLOOR: u64 = 64 * 1024 * 1024;
+
+struct BoundedRead<R: Read> {
+    inner: R,
+    compressed_hint: u64,
+    total_read: u64,
+}
+
+impl<R: Read> BoundedRead<R> {
+    fn new(inner: R, compressed_hint: u64) -> Self {
+        Self {
+            inner,
+            compressed_hint,
+            total_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.total_read = self.total_read.saturating_add(n as u64);
+            if self.total_read > MAX_DECOMPRESSED_ENTRY_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed archive entry exceeded 4 GiB safety limit",
+                ));
+            }
+            if self.compressed_hint > 0
+                && self.total_read > MAX_DECOMPRESSION_RATIO_FLOOR
+                && self.total_read > self.compressed_hint.saturating_mul(MAX_DECOMPRESSION_RATIO)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "decompressed archive entry exceeded safety expansion ratio limit",
+                ));
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Nested `.zip` / `.7z` / `.zip.gz` streams up to 16 MiB decode purely in RAM; larger ones spill
 /// automatically to a self-cleaning temp file inside `extract_base_dir` (never causing multi-GB RAM spikes).
 const NESTED_ARCHIVE_INMEM_LIMIT: usize = 16 * 1024 * 1024;
@@ -494,6 +555,7 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
             if line.starts_with("CoinPoker Hand #")
                 || line.starts_with("ClawPoker Hand #")
                 || line.starts_with("Chico Hand #")
+                || line.starts_with("Chico Network Hand #")
                 || line.starts_with("ClubGG Hand #")
             {
                 return Some((BoundaryKind::Standard, None));
@@ -523,17 +585,24 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
                 && !line.starts_with("Winamax Poker - Tournament summary"))
                 || line.starts_with("Winning Poker Network Hand #")
                 || line.starts_with("WPT Global Hand #")
+                || line.starts_with("WPTGlobal Hand #")
                 || line.starts_with("WPT Hand #")
                 || line.starts_with("WPTG Hand #")
-                || line.starts_with("WPT ")
             {
                 return Some((BoundaryKind::Standard, None));
             }
         }
         b'H' => {
-            // WPN Cash legacy ("Hand #1143192604 - Holdem(No Limit) - ...") or ClubGG/generic "Hand #"
+            // WPN Cash legacy (`Hand #<digits> - Holdem...` / `Omaha...`)
             if let Some(rest) = line.strip_prefix("Hand #") {
-                if rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                if after_digits.len() < rest.len()
+                    && after_digits.starts_with(" - ")
+                    && (after_digits.contains("Holdem")
+                        || after_digits.contains("Hold'em")
+                        || after_digits.contains("Omaha")
+                        || after_digits.contains("Limit"))
+                {
                     return Some((BoundaryKind::Standard, None));
                 }
             }
@@ -546,7 +615,6 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
         b'S' => {
             if line.starts_with("Suprema Hand #")
                 || line.starts_with("SupremaPoker Hand #")
-                || line.starts_with("SPMA_")
                 || line.starts_with("SportsBetting Hand #")
             {
                 return Some((BoundaryKind::Standard, None));
@@ -570,7 +638,43 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
         _ => {}
     }
 
+    // Generic H2N4 / multi-room header fallback: `<Room> Hand #<digits>:` or `<Room> Game #<digits>:`
+    // Reject any line containing `:` before `Hand #`/`Game #` so player actions/chat never split a hand.
+    if is_generic_room_hand_header(line) {
+        return Some((BoundaryKind::Standard, None));
+    }
+
     None
+}
+
+fn is_generic_room_hand_header(line: &str) -> bool {
+    let marker = if let Some(pos) = line.find(" Hand #") {
+        pos
+    } else if let Some(pos) = line.find(" Game #") {
+        pos
+    } else {
+        return false;
+    };
+    let prefix = line[..marker].trim();
+    if prefix.is_empty() || prefix.len() > 64 {
+        return false;
+    }
+    if prefix.contains(':')
+        || prefix.starts_with('*')
+        || prefix.starts_with('[')
+        || prefix.contains(',')
+        || prefix.contains('(')
+        || prefix.contains(')')
+    {
+        return false;
+    }
+    let after_hash = &line[marker + 7..];
+    let after_digits = after_hash.trim_start_matches(|c: char| c.is_ascii_digit());
+    if after_digits.len() == after_hash.len() {
+        return false;
+    }
+    after_digits.starts_with(':')
+        || (prefix.starts_with("WPT") && (after_digits.starts_with(" - ") || after_digits.starts_with(' ')))
 }
 
 /// Stream-split an iPoker XML session/root stream into self-contained single-game XML blocks,
@@ -587,37 +691,63 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
     let mut in_game = false;
     let mut game_buf = String::new();
 
+    let emit_xml_game = |session_open: &str,
+                         general_buf: &str,
+                         game_buf: &mut String,
+                         in_game: &mut bool,
+                         on_hand: &mut F,
+                         emitted: &mut usize| {
+        if !game_buf.trim().is_empty() {
+            let mut doc = String::with_capacity(
+                session_open.len() + general_buf.len() + game_buf.len() + 24,
+            );
+            doc.push_str(session_open);
+            doc.push('\n');
+            if !general_buf.is_empty() {
+                doc.push_str(general_buf);
+                doc.push('\n');
+            }
+            doc.push_str(game_buf);
+            doc.push_str("\n</session>");
+            on_hand(doc);
+            *emitted += 1;
+        }
+        game_buf.clear();
+        *in_game = false;
+    };
+
     let mut process_line = |line: &str| {
         let mut rest = line;
         while !rest.is_empty() {
             if in_game {
                 if let Some(end_idx) = rest.find("</game>") {
                     let close_end = end_idx + "</game>".len();
-                    game_buf.push_str(&rest[..close_end]);
-                    // Emit self-contained XML document for this single game.
-                    let mut doc =
-                        String::with_capacity(session_open.len() + general_buf.len() + game_buf.len() + 24);
-                    doc.push_str(&session_open);
-                    doc.push('\n');
-                    if !general_buf.is_empty() {
-                        doc.push_str(&general_buf);
-                        doc.push('\n');
+                    if game_buf.len() + close_end <= MAX_SINGLE_HAND_BYTES {
+                        game_buf.push_str(&rest[..close_end]);
                     }
-                    doc.push_str(&game_buf);
-                    doc.push_str("\n</session>");
-                    on_hand(doc);
-                    emitted += 1;
-                    game_buf.clear();
-                    in_game = false;
+                    emit_xml_game(
+                        &session_open,
+                        &general_buf,
+                        &mut game_buf,
+                        &mut in_game,
+                        on_hand,
+                        &mut emitted,
+                    );
                     rest = &rest[close_end..];
                 } else {
                     if game_buf.len() + rest.len() + 1 <= MAX_SINGLE_HAND_BYTES {
                         game_buf.push_str(rest);
                         game_buf.push('\n');
                     } else {
-                        // Oversized corrupt XML block without </game>: drop buffer cleanly instead of OOM.
-                        game_buf.clear();
-                        in_game = false;
+                        // Emit truncated/oversized XML block to quarantine instead of silently dropping.
+                        emit_xml_game(
+                            &session_open,
+                            &general_buf,
+                            &mut game_buf,
+                            &mut in_game,
+                            on_hand,
+                            &mut emitted,
+                        );
                     }
                     break;
                 }
@@ -705,6 +835,16 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
     let mut line = String::new();
     while lines.read_line(&mut line)? {
         process_line(&line);
+    }
+    if in_game {
+        emit_xml_game(
+            &session_open,
+            &general_buf,
+            &mut game_buf,
+            &mut in_game,
+            on_hand,
+            &mut emitted,
+        );
     }
     Ok(emitted)
 }
@@ -1069,6 +1209,12 @@ fn run_extractor_with_cancel(
         std::process::id()
     ));
 
+    let safe_archive_path = if archive_path.as_os_str().to_string_lossy().starts_with('-') {
+        Path::new(".").join(archive_path)
+    } else {
+        archive_path.to_path_buf()
+    };
+
     let err_file = File::create(&err_log_path)?;
     let mut cmd = match backend {
         ExternalArchiveBackend::SevenZip(bin) => {
@@ -1081,12 +1227,14 @@ fn run_extractor_with_cancel(
                 .arg("-p")
                 .arg("-aou")
                 .arg(format!("-o{}", dest_dir.display()))
-                .arg(archive_path);
+                .arg("--")
+                .arg(&safe_archive_path);
             c
         }
         ExternalArchiveBackend::Unrar(bin) => {
             let mut c = Command::new(bin);
             // UnRAR requires a trailing path separator on the destination directory.
+            // `-ol-` skips symbolic links during extraction; `--` ends option parsing.
             let mut dest_with_sep = dest_dir.as_os_str().to_os_string();
             let sep = std::path::MAIN_SEPARATOR.to_string();
             if !dest_dir.to_string_lossy().ends_with(std::path::MAIN_SEPARATOR) {
@@ -1097,14 +1245,16 @@ fn run_extractor_with_cancel(
                 .arg("-p-")
                 .arg("-idq")
                 .arg("-or")
-                .arg(archive_path)
+                .arg("-ol-")
+                .arg("--")
+                .arg(&safe_archive_path)
                 .arg(dest_with_sep);
             c
         }
         ExternalArchiveBackend::Bsdtar(bin) => {
             let mut c = Command::new(bin);
             c.arg("-xf")
-                .arg(archive_path)
+                .arg(&safe_archive_path)
                 .arg("-C")
                 .arg(dest_dir);
             c
@@ -1127,12 +1277,28 @@ fn run_extractor_with_cancel(
         )
     })?;
 
+    let started = std::time::Instant::now();
+    const MAX_EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = std::fs::remove_file(&err_log_path);
             return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
+        }
+        if started.elapsed() > MAX_EXTRACT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&err_log_path);
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "{} timed out after {}s extracting {}",
+                    backend.label(),
+                    MAX_EXTRACT_TIMEOUT.as_secs(),
+                    archive_path.display()
+                ),
+            ));
         }
         match child.try_wait()? {
             Some(st) => break st,
@@ -1334,6 +1500,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
             materialize_seekable_nested(
                 entry_reader,
                 entry.size(),
+                0,
                 "zip",
                 extract_base_dir,
                 cancel,
@@ -1354,6 +1521,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
             materialize_seekable_nested(
                 entry_reader,
                 entry.size(),
+                0,
                 "7z",
                 extract_base_dir,
                 cancel,
@@ -1378,7 +1546,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                 let tmp_arch = root.join(format!("h2n5_nested_{}_{seq}.rar", std::process::id()));
                 let _guard = TempFileGuard(tmp_arch.clone());
                 let mut f = File::create(&tmp_arch)?;
-                copy_cancellable(entry_reader, &mut f, cancel)?;
+                copy_cancellable(entry_reader, &mut f, 0, cancel)?;
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
@@ -1394,11 +1562,11 @@ pub fn stream_hands_from_7z_reader_with_cancel<
             })()
         } else if lower.ends_with(".gz") {
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            let gz = MultiGzDecoder::new(entry_reader);
+            let gz = BoundedRead::new(MultiGzDecoder::new(entry_reader), 0);
             split_hands_stream(gz, |h| on_hand(&src_ref, h))
         } else {
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            split_hands_stream(entry_reader, |h| on_hand(&src_ref, h))
+            split_hands_stream(BoundedRead::new(entry_reader, 0), |h| on_hand(&src_ref, h))
         };
 
         match entry_res {
@@ -1471,14 +1639,16 @@ impl Seek for SpillSeekReader {
 fn copy_cancellable(
     src: &mut dyn Read,
     dst: &mut File,
+    compressed_hint: u64,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<()> {
+    let mut bounded = BoundedRead::new(src, compressed_hint);
     let mut buf = vec![0u8; 256 * 1024];
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
         }
-        let n = src.read(&mut buf)?;
+        let n = bounded.read(&mut buf)?;
         if n == 0 {
             break;
         }
@@ -1490,19 +1660,21 @@ fn copy_cancellable(
 fn materialize_seekable_nested(
     reader: &mut dyn Read,
     size_hint: u64,
+    compressed_hint: u64,
     ext: &str,
     extract_base_dir: Option<&Path>,
     cancel: Option<&AtomicBool>,
 ) -> io::Result<SpillSeekReader> {
     static SPILL_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    let mut bounded = BoundedRead::new(reader, compressed_hint);
     if size_hint > NESTED_ARCHIVE_INMEM_LIMIT as u64 {
         let root = resolve_extract_root(extract_base_dir)?;
         let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = root.join(format!("h2n5_nested_{}_{seq}.{ext}", std::process::id()));
         let guard = TempFileGuard(tmp_path.clone());
         let mut f = File::create(&tmp_path)?;
-        copy_cancellable(reader, &mut f, cancel)?;
+        copy_cancellable(&mut bounded, &mut f, 0, cancel)?;
         drop(f);
         let rf = File::open(&tmp_path)?;
         return Ok(SpillSeekReader::Temp {
@@ -1517,7 +1689,7 @@ fn materialize_seekable_nested(
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
         }
-        let n = reader.read(&mut chunk)?;
+        let n = bounded.read(&mut chunk)?;
         if n == 0 {
             return Ok(SpillSeekReader::Mem(Cursor::new(mem)));
         }
@@ -1530,7 +1702,7 @@ fn materialize_seekable_nested(
             std::io::Write::write_all(&mut f, &mem)?;
             drop(mem);
             std::io::Write::write_all(&mut f, &chunk[..n])?;
-            copy_cancellable(reader, &mut f, cancel)?;
+            copy_cancellable(&mut bounded, &mut f, 0, cancel)?;
             drop(f);
             let rf = File::open(&tmp_path)?;
             return Ok(SpillSeekReader::Temp {
@@ -1560,7 +1732,7 @@ pub fn stream_hands_from_zip_gz_reader_in_dir<
     on_entry_err: &mut FE,
 ) -> io::Result<usize> {
     let seekable =
-        materialize_seekable_nested(&mut gz_reader, 0, "zip", extract_base_dir, cancel)?;
+        materialize_seekable_nested(&mut gz_reader, 0, 0, "zip", extract_base_dir, cancel)?;
     stream_hands_from_zip_reader_in_dir(
         seekable,
         container_path,
@@ -1586,7 +1758,8 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
         return Ok(0);
     }
     const MAX_DIR_DEPTH: usize = 32;
-    let mut stack: Vec<(PathBuf, usize)> = vec![(extracted_root.to_path_buf(), 0)];
+    let canon_root = std::fs::canonicalize(extracted_root)?;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(canon_root.clone(), 0)];
     let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut total = 0usize;
     while let Some((dir, dir_depth)) = stack.pop() {
@@ -1599,7 +1772,7 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
         let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
             continue;
         };
-        if !visited.insert(canon_dir) {
+        if !canon_dir.starts_with(&canon_root) || !visited.insert(canon_dir) {
             continue;
         }
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
@@ -1614,7 +1787,13 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
             let Ok(meta) = std::fs::symlink_metadata(&p) else {
                 continue;
             };
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse(&meta) {
+                continue;
+            }
+            let Ok(canon_entry) = std::fs::canonicalize(&p) else {
+                continue;
+            };
+            if !canon_entry.starts_with(&canon_root) {
                 continue;
             }
             if meta.is_dir() {
@@ -1756,7 +1935,8 @@ pub fn stream_hands_from_zip_reader_in_dir<
 
         let entry_res = if lower.ends_with(".zip") {
             let sz = entry.size();
-            materialize_seekable_nested(&mut entry, sz, "zip", extract_base_dir, cancel).and_then(
+            let csz = entry.compressed_size();
+            materialize_seekable_nested(&mut entry, sz, csz, "zip", extract_base_dir, cancel).and_then(
                 |seekable| {
                     stream_hands_from_zip_reader_in_dir(
                         seekable,
@@ -1772,7 +1952,8 @@ pub fn stream_hands_from_zip_reader_in_dir<
             )
         } else if lower.ends_with(".7z") {
             let sz = entry.size();
-            materialize_seekable_nested(&mut entry, sz, "7z", extract_base_dir, cancel).and_then(
+            let csz = entry.compressed_size();
+            materialize_seekable_nested(&mut entry, sz, csz, "7z", extract_base_dir, cancel).and_then(
                 |seekable| {
                     stream_hands_from_7z_reader_with_cancel(
                         seekable,
@@ -1790,11 +1971,12 @@ pub fn stream_hands_from_zip_reader_in_dir<
             static NESTED_SEQ: AtomicU64 = AtomicU64::new(1);
             let seq = NESTED_SEQ.fetch_add(1, Ordering::Relaxed);
             (|| -> io::Result<usize> {
+                let csz = entry.compressed_size();
                 let root = resolve_extract_root(extract_base_dir)?;
                 let tmp_arch = root.join(format!("h2n5_nested_{}_{seq}.rar", std::process::id()));
                 let _guard = TempFileGuard(tmp_arch.clone());
                 let mut f = File::create(&tmp_arch)?;
-                copy_cancellable(&mut entry, &mut f, cancel)?;
+                copy_cancellable(&mut entry, &mut f, csz, cancel)?;
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
@@ -1809,12 +1991,14 @@ pub fn stream_hands_from_zip_reader_in_dir<
                 )
             })()
         } else if lower.ends_with(".gz") {
+            let csz = entry.compressed_size();
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            let gz = MultiGzDecoder::new(entry);
+            let gz = BoundedRead::new(MultiGzDecoder::new(entry), csz);
             split_hands_stream(gz, |h| on_hand(&src_ref, h))
         } else {
+            let csz = entry.compressed_size();
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            split_hands_stream(entry, |h| on_hand(&src_ref, h))
+            split_hands_stream(BoundedRead::new(entry, csz), |h| on_hand(&src_ref, h))
         };
 
         match entry_res {
@@ -2429,5 +2613,34 @@ Registered players : 2205
         assert!(count >= 1 && count < 4, "expected early cancel stop (< 4 hands), got {count}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_chico_wptglobal_h2n4_ignores_nick_and_emits_unclosed_xml() {
+        let txt = "\
+Chico Network Hand #1001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/01/01 12:00:00 UTC
+Seat 1: WPT Shark (100 in chips)
+WPT Shark: bets $2
+
+WPTGlobal Hand #1002: Hold'em No Limit ($0.50/$1.00 USD) - 2026/01/01 12:01:00 UTC
+body2
+
+Pokerdom Hand #1003: Hold'em No Limit (10/20) - 2026/01/01 12:02:00 UTC
+SPMA_bad_nick_line_ignored_as_boundary
+body3
+";
+        let hands = split_hands_str(txt);
+        assert_eq!(hands.len(), 3, "must split Chico Network, WPTGlobal, and H2N4 without splitting on 'WPT Shark:' or 'SPMA_'");
+        assert!(hands[0].contains("WPT Shark: bets $2"));
+        assert!(hands[1].starts_with("WPTGlobal Hand #1002"));
+        assert!(hands[2].starts_with("Pokerdom Hand #1003"));
+
+        let truncated_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<session sessioncode="77">
+  <general><nickname>Hero1</nickname></general>
+  <game gamecode="555"><general><smallblind>10</smallblind></general>"#;
+        let xml_hands = split_hands_str(truncated_xml);
+        assert_eq!(xml_hands.len(), 1, "unclosed XML <game> must be emitted for quarantine instead of dropped");
+        assert!(xml_hands[0].contains("gamecode=\"555\""));
     }
 }

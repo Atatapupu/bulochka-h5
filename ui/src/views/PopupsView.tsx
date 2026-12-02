@@ -4,6 +4,7 @@ import {
   ChevronDown,
   Copy,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   FolderInput,
   LayoutGrid,
@@ -40,6 +41,7 @@ import type {
 import { AnchoredPopover } from '../components/AnchoredPopover';
 import { Modal } from '../components/Modal';
 import { CellInspectorDrawer } from '../components/popups/CellInspectorDrawer';
+import { detachPopupToWindow } from '../components/popups/DetachedPopupWindow';
 import { H2nImportModal } from '../components/popups/H2nImportModal';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
@@ -50,6 +52,13 @@ import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
 
 interface PopupsViewProps {
   visible?: boolean;
+  detachedMode?: boolean;
+  initialPopupId?: number | null;
+  initialPageId?: string | null;
+  initialZoom?: ZoomMode | null;
+  activeDbPath?: string | null;
+  syncTabsEnabled?: boolean;
+  onDetachPopup?: (ctx: { popupId: number; pageId: string | null; zoom: ZoomMode }) => void;
   dbLoaded?: boolean;
   subjectReady?: boolean;
   dbKey: string;
@@ -64,6 +73,7 @@ interface PopupsViewProps {
   catalog: StatCatalogItem[];
   numericFields: string[];
   h2nConfigPath: string;
+  onChangeH2nConfigPath?: (next: string) => void;
   bulochkaStatus?: BulochkaStatusDto | null;
   subjectLabel?: string;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
@@ -76,7 +86,7 @@ interface PopupsViewProps {
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
-type ZoomMode = 'fit' | 'fit-width' | number;
+export type ZoomMode = 'fit' | 'fit-width' | number;
 
 const SHOW_SAMPLES_KEY = 'h2n5:popup-show-samples';
 const ZOOM_MODE_KEY = 'h2n5:popup-zoom-mode';
@@ -182,9 +192,9 @@ function compactSample(value: number): string {
   return `${Math.round(value / 1000)}k`;
 }
 
-function displayPopupName(name?: string | null): string {
+function displayPopupName(name?: string | null, fallback = 'Popup'): string {
   const cleaned = cleanText(name);
-  if (!cleaned) return 'Попап';
+  if (!cleaned) return fallback;
   return cleaned.replace(/\bPokerDesk\b/g, 'Hand2Note 5');
 }
 
@@ -1201,6 +1211,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     onCellMouseMove,
     onCellMouseLeave,
   }) => {
+    const { tr } = useI18n();
     return (
       <div
         className={`pop-grid${isH2nNative ? ' h2n-native' : ''}${grid.panelIsDense ? ' dense-pad' : ''}`}
@@ -1372,12 +1383,12 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
                   <span className="pop-cell-text pop-h2n-badge">{displayLabel || '★'}</span>
                 ) : (
                   <span className="pd-badge gold" style={{ fontSize: 10 }}>
-                    {displayLabel || 'Бейдж'}
+                    {displayLabel || tr('Бейдж', 'Badge')}
                   </span>
                 )
               ) : cell.kind === 'diagram_preflop' || cell.kind === 'diagram_postflop' ? (
                 <span className="pd-badge blue" style={{ fontSize: 10 }}>
-                  {cell.kind === 'diagram_preflop' ? '13×13' : 'Постфлоп'}
+                  {cell.kind === 'diagram_preflop' ? '13×13' : tr('Постфлоп', 'Postflop')}
                 </span>
               ) : (
                 <span className="pop-cell-text">{displayLabel}</span>
@@ -1393,6 +1404,13 @@ PopupSheetGrid.displayName = 'PopupSheetGrid';
 
 export const PopupsView: React.FC<PopupsViewProps> = ({
   visible = true,
+  detachedMode = false,
+  initialPopupId = null,
+  initialPageId = null,
+  initialZoom = null,
+  activeDbPath = null,
+  syncTabsEnabled = true,
+  onDetachPopup,
   dbLoaded = true,
   subjectReady = true,
   dbKey,
@@ -1407,6 +1425,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   catalog,
   numericFields,
   h2nConfigPath,
+  onChangeH2nConfigPath,
   bulochkaStatus,
   subjectLabel,
   onSendHandsToVychitka,
@@ -1423,9 +1442,92 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const [creatingStarter, setCreatingStarter] = useState(false);
   const [importingPack, setImportingPack] = useState(false);
   const [popupsLoaded, setPopupsLoaded] = useState(false);
-  const [activePopupId, setActivePopupId] = useState<number | null>(null);
+  const [popupLoadError, setPopupLoadError] = useState<string | null>(null);
+  const [activePopupId, setActivePopupId] = useState<number | null>(() =>
+    detachedMode && initialPopupId != null ? initialPopupId : null
+  );
   const [popupDetail, setPopupDetail] = useState<PopupDetailDto | null>(null);
-  const [activePageId, setActivePageId] = useState<string | null>(null);
+  const [activePageId, setActivePageId] = useState<string | null>(() =>
+    detachedMode && initialPageId != null ? initialPageId : null
+  );
+  const detachedInitUsedRef = useRef(false);
+  const initialPageAppliedRef = useRef(false);
+  const instanceIdRef = useRef<string>(
+    `pv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+  );
+  const broadcastRef = useRef<BroadcastChannel | null>(null);
+  const activePopupIdRef = useRef<number | null>(activePopupId);
+  activePopupIdRef.current = activePopupId;
+  const popupDetailRef = useRef<PopupDetailDto | null>(popupDetail);
+  popupDetailRef.current = popupDetail;
+
+  const selectPageFromUser = useCallback(
+    (pageId: string) => {
+      setActivePageId(pageId);
+      const pid = activePopupIdRef.current;
+      if (syncTabsEnabled === false || pid == null || typeof BroadcastChannel === 'undefined') {
+        return;
+      }
+      try {
+        const ch = broadcastRef.current ?? new BroadcastChannel('h2n5:popup-sync');
+        broadcastRef.current = ch;
+        ch.postMessage({
+          type: 'select_page',
+          popupId: pid,
+          pageId,
+          sender: instanceIdRef.current,
+        });
+      } catch {
+        // ignore BroadcastChannel errors in restricted webviews
+      }
+    },
+    [syncTabsEnabled]
+  );
+
+  useEffect(() => {
+    if (syncTabsEnabled === false || typeof BroadcastChannel === 'undefined') {
+      if (broadcastRef.current) {
+        broadcastRef.current.close();
+        broadcastRef.current = null;
+      }
+      return;
+    }
+    const ch = new BroadcastChannel('h2n5:popup-sync');
+    broadcastRef.current = ch;
+    const onMsg = (ev: MessageEvent) => {
+      const msg = ev.data as {
+        type?: string;
+        popupId?: number;
+        pageId?: string;
+        sender?: string;
+      } | null;
+      if (
+        !msg ||
+        msg.type !== 'select_page' ||
+        msg.sender === instanceIdRef.current ||
+        typeof msg.popupId !== 'number' ||
+        typeof msg.pageId !== 'string'
+      ) {
+        return;
+      }
+      const curId = activePopupIdRef.current;
+      const curDetail = popupDetailRef.current;
+      if (
+        curId != null &&
+        msg.popupId === curId &&
+        curDetail?.popup_id === curId &&
+        curDetail.pages.some((p) => p.id === msg.pageId)
+      ) {
+        setActivePageId(msg.pageId);
+      }
+    };
+    ch.addEventListener('message', onMsg);
+    return () => {
+      ch.removeEventListener('message', onMsg);
+      if (broadcastRef.current === ch) broadcastRef.current = null;
+      ch.close();
+    };
+  }, [syncTabsEnabled]);
   const [localPopupRev, setLocalPopupRev] = useState(0);
   const pendingAddedPageRef = useRef<{ popupId: number; pageId: string } | null>(null);
   const [popupSearch, setPopupSearch] = useState('');
@@ -1448,11 +1550,18 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const evalSeqRef = useRef(0);
   const evaluatedPagesRef = useRef<Set<string>>(new Set());
 
-  const [zoomMode, setZoomModeState] = useState<ZoomMode>(() => readStoredZoomMode());
-  const setZoomMode = useCallback((next: ZoomMode) => {
-    setZoomModeState(next);
-    writeStoredZoomMode(next);
-  }, []);
+  const [zoomMode, setZoomModeState] = useState<ZoomMode>(() =>
+    detachedMode && initialZoom != null ? normalizeZoomMode(initialZoom) : readStoredZoomMode()
+  );
+  const setZoomMode = useCallback(
+    (next: ZoomMode) => {
+      setZoomModeState(next);
+      if (!detachedMode) {
+        writeStoredZoomMode(next);
+      }
+    },
+    [detachedMode]
+  );
   const [inspectorWide, setInspectorWide] = useState<boolean>(() => {
     const pref = getUiPref<boolean | null>('popup_inspector_wide', null);
     if (typeof pref === 'boolean') return pref;
@@ -1486,13 +1595,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
 
   useEffect(() => {
     return subscribeUiPrefs(() => {
-      setZoomModeState(readStoredZoomMode());
+      if (!detachedMode) {
+        setZoomModeState(readStoredZoomMode());
+      }
       const wide = getUiPref<boolean | null>('popup_inspector_wide', null);
       if (typeof wide === 'boolean') setInspectorWide(wide);
       const samples = getUiPref<boolean | null>('popup_show_samples', null);
       if (typeof samples === 'boolean') setShowSamples(samples);
     });
-  }, []);
+  }, [detachedMode]);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
@@ -1562,9 +1673,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
 
   // Register coordinated LIFO Escape handler for inspected stat modal (AnchoredPopover handles toolbar popovers)
   useEffect(() => {
-    if (!inspected) return;
+    if (!visible || !inspected) return;
     return registerEscapeHandler(() => setInspected(null));
-  }, [Boolean(inspected)]);
+  }, [visible, Boolean(inspected)]);
 
   const toggleSamples = () => {
     setShowSamples((cur) => {
@@ -1620,12 +1731,24 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           setActivePopupId(selectId);
         } else if (res.popups.length > 0) {
           setActivePopupId((prev) => {
+            if (
+              detachedMode &&
+              !detachedInitUsedRef.current &&
+              initialPopupId != null &&
+              res.popups.some((p) => p.popup_id === initialPopupId)
+            ) {
+              detachedInitUsedRef.current = true;
+              return initialPopupId;
+            }
+            detachedInitUsedRef.current = true;
             if (prev != null && res.popups.some((p) => p.popup_id === prev)) {
               return prev;
             }
-            const savedId = readLastPopupId();
-            if (savedId != null && res.popups.some((p) => p.popup_id === savedId)) {
-              return savedId;
+            if (!detachedMode) {
+              const savedId = readLastPopupId();
+              if (savedId != null && res.popups.some((p) => p.popup_id === savedId)) {
+                return savedId;
+              }
             }
             return res.popups[0].popup_id;
           });
@@ -1635,12 +1758,17 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         }
       } catch (err: unknown) {
         if (signal?.aborted) return;
-        onNotify('bad', err instanceof Error ? err.message : 'Не удалось загрузить список попапов');
+        onNotify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : tr('Не удалось загрузить список попапов', 'Failed to load popups list')
+        );
       } finally {
         if (!signal?.aborted) setPopupsLoaded(true);
       }
     },
-    [onNotify]
+    [detachedMode, initialPopupId, onNotify, tr]
   );
 
   useEffect(() => {
@@ -1718,38 +1846,54 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     setPageSearch('');
     setTabSearchOpen(false);
     lastPageByGroupRef.current.clear();
+    setPopupLoadError(null);
     if (activePopupId == null) {
       return;
     }
-    writeLastPopupId(activePopupId);
+    if (!detachedMode) {
+      writeLastPopupId(activePopupId);
+    }
     const ac = new AbortController();
     api
       .getPopup(activePopupId, ac.signal)
       .then((detail) => {
         if (ac.signal.aborted) return;
+        setPopupLoadError(null);
         setPopupDetail(detail);
         const pending = pendingAddedPageRef.current;
         if (pending && pending.popupId === activePopupId) {
           pendingAddedPageRef.current = null;
         }
-        const savedPageId = readLastPageForPopup(activePopupId);
+        const wantInitialPage =
+          detachedMode && !initialPageAppliedRef.current && initialPageId ? initialPageId : null;
+        if (detachedMode && !initialPageAppliedRef.current) {
+          initialPageAppliedRef.current = true;
+        }
+        const savedPageId = detachedMode ? null : readLastPageForPopup(activePopupId);
         const restored =
           pending &&
           pending.popupId === activePopupId &&
           detail.pages.some((p) => p.id === pending.pageId)
             ? pending.pageId
-            : savedPageId && detail.pages.some((p) => p.id === savedPageId)
-              ? savedPageId
-              : (detail.pages[0]?.id ?? null);
+            : wantInitialPage && detail.pages.some((p) => p.id === wantInitialPage)
+              ? wantInitialPage
+              : savedPageId && detail.pages.some((p) => p.id === savedPageId)
+                ? savedPageId
+                : (detail.pages[0]?.id ?? null);
         setActivePageId(restored);
       })
       .catch((err: unknown) => {
         if (!ac.signal.aborted) {
-          onNotify('bad', err instanceof Error ? err.message : 'Ошибка загрузки макета попапа');
+          const msg =
+            err instanceof Error
+              ? err.message
+              : tr('Ошибка загрузки макета попапа', 'Failed to load popup layout');
+          setPopupLoadError(msg);
+          onNotify('bad', msg);
         }
       });
     return () => ac.abort();
-  }, [activePopupId, popupsRev, localPopupRev, onNotify]);
+  }, [activePopupId, popupsRev, localPopupRev, detachedMode, initialPageId, onNotify, tr]);
 
   const activePage: PopupPageLayout | null = useMemo(() => {
     if (!popupDetail || popupDetail.popup_id !== activePopupId) return null;
@@ -1777,28 +1921,33 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       activePageId &&
       popupDetail.pages.some((p) => p.id === activePageId)
     ) {
-      writeLastPageForPopup(activePopupId, activePageId);
+      if (!detachedMode) {
+        writeLastPageForPopup(activePopupId, activePageId);
+      }
       for (const node of activeChain) {
         if (node.children.length > 0) {
           lastPageByGroupRef.current.set(node.key, activePageId);
         }
       }
     }
-  }, [activePopupId, popupDetail, activePageId, activeChain]);
+  }, [detachedMode, activePopupId, popupDetail, activePageId, activeChain]);
 
-  const activateTabNode = useCallback((node: PageTreeNode) => {
-    if (node.children.length === 0 && node.page) {
-      setActivePageId(node.page.id);
-      return;
-    }
-    const remembered = lastPageByGroupRef.current.get(node.key);
-    if (remembered && subtreeContainsPage(node, remembered)) {
-      setActivePageId(remembered);
-      return;
-    }
-    const first = node.page ?? firstLeafPage(node);
-    if (first) setActivePageId(first.id);
-  }, []);
+  const activateTabNode = useCallback(
+    (node: PageTreeNode) => {
+      if (node.children.length === 0 && node.page) {
+        selectPageFromUser(node.page.id);
+        return;
+      }
+      const remembered = lastPageByGroupRef.current.get(node.key);
+      if (remembered && subtreeContainsPage(node, remembered)) {
+        selectPageFromUser(remembered);
+        return;
+      }
+      const first = node.page ?? firstLeafPage(node);
+      if (first) selectPageFromUser(first.id);
+    },
+    [selectPageFromUser]
+  );
 
   const filteredPopups = useMemo(() => {
     const q = popupSearch.trim().toLowerCase();
@@ -1843,7 +1992,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           key: `${node.key}::__self__`,
           label: node.label,
           active: activePage?.id === selfPg.id && !nextInChain,
-          onSelect: () => setActivePageId(selfPg.id),
+          onSelect: () => selectPageFromUser(selfPg.id),
         });
       }
       for (const ch of node.children) {
@@ -1859,7 +2008,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       levels.push({ parentKey: node.key, placement, items });
     }
     return levels;
-  }, [activeChain, activePage, popupDetail, activateTabNode]);
+  }, [activeChain, activePage, popupDetail, activateTabNode, selectPageFromUser]);
 
   const evalContextKey = useMemo(
     () =>
@@ -1882,13 +2031,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const handleStatAddedToPopup = useCallback(
     async (popupId: number, pageId: string) => {
       pendingAddedPageRef.current = { popupId, pageId };
-      writeLastPageForPopup(popupId, pageId);
+      if (!detachedMode) {
+        writeLastPageForPopup(popupId, pageId);
+      }
       setLocalPopupRev((v) => v + 1);
       await loadPopupList(popupId);
       onCatalogChanged?.();
       setStatBuilderOpen(false);
     },
-    [loadPopupList, onCatalogChanged]
+    [detachedMode, loadPopupList, onCatalogChanged]
   );
 
   const openCreatePopup = useCallback((template: PopupTemplateKind = 'blocks') => {
@@ -2079,7 +2230,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           setEvalError(null);
           return;
         }
-        const msg = err instanceof Error ? err.message : 'Ошибка расчёта попапа';
+        const msg = err instanceof Error ? err.message : tr('Ошибка расчёта попапа', 'Popup evaluation failed');
         setEvalError(msg);
         onNotify('bad', msg);
       })
@@ -2261,7 +2412,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [visible, importOpen, statBuilderOpen, stepPopupZoom, setZoomMode]);
+  }, [visible, importOpen, statBuilderOpen, editorState, stepPopupZoom, setZoomMode]);
 
   // Refresh the Auto/Авто label when UI language toggles
   useEffect(() => {
@@ -2347,9 +2498,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     try {
       const niceName = displayPopupName(popupDetail.name);
       await api.exportPopupXlsx(activePopupId, niceName, { subject, filter });
-      onNotify('good', `Экспортирован ${niceName}.xlsx`);
+      onNotify('good', tr(`Экспортирован ${niceName}.xlsx`, `Exported ${niceName}.xlsx`));
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : 'Ошибка экспорта .xlsx');
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка экспорта .xlsx', 'Failed to export .xlsx'));
     } finally {
       setExporting(false);
     }
@@ -2433,6 +2584,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         <section className="pd-panel pop-stage">
           {editorState ? (
             <PopupEditor
+              visible={visible}
               mode={editorState.mode}
               popupId={editorState.popupId ?? null}
               initialRaw={editorState.raw ?? null}
@@ -2716,7 +2868,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                             type="button"
                             className={`pop-menu-item${activePage.id === pg.id ? ' is-current' : ''}`}
                             onClick={() => {
-                              setActivePageId(pg.id);
+                              selectPageFromUser(pg.id);
                               closeTabSearch();
                             }}
                           >
@@ -2819,6 +2971,42 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     </div>
                   </AnchoredPopover>
                 </div>
+
+                {!detachedMode && activePopupId != null ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    title={tr(
+                      'Открыть попап в отдельном окне (чтобы сравнить двух игроков рядом)',
+                      'Pop out popup into a separate window (compare two players side-by-side)'
+                    )}
+                    onClick={() => {
+                      const pid = activePopupId;
+                      if (pid == null) return;
+                      if (onDetachPopup) {
+                        onDetachPopup({
+                          popupId: pid,
+                          pageId: activePage?.id ?? null,
+                          zoom: zoomMode,
+                        });
+                      } else {
+                        void detachPopupToWindow({
+                          popupId: pid,
+                          pageId: activePage?.id ?? null,
+                          subject,
+                          subjectLabel,
+                          filter,
+                          dbPath: activeDbPath,
+                          zoom: zoomMode,
+                          onNotify,
+                        });
+                      }
+                    }}
+                  >
+                    <ExternalLink size={12} />
+                    <span>{tr('В окно', 'Pop out')}</span>
+                  </button>
+                ) : null}
 
                 <button
                   type="button"
@@ -3195,6 +3383,18 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       </button>
                     </div>
                   </div>
+                ) : popupLoadError ? (
+                  <div className="pop-canvas-empty">
+                    <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{popupLoadError}</div>
+                    <button
+                      type="button"
+                      className="pd-btn sm gold"
+                      onClick={() => setLocalPopupRev((v) => v + 1)}
+                    >
+                      <RotateCcw size={13} />
+                      {tr('Повторить', 'Retry')}
+                    </button>
+                  </div>
                 ) : !activePage || !pageCanvas ? (
                   <div className="pd-empty" style={{ margin: 'auto' }}>
                     {tr('Загрузка макета попапа...', 'Loading popup layout...')}
@@ -3305,7 +3505,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         </section>
 
         {/* Floating Overlay 1-Click Cell Inspector with clickable backdrop (NEVER squeezes popup grid!) */}
-        {inspected ? (
+        {visible && inspected ? (
           <>
             <div
               className="pop-inspector-backdrop"
@@ -3315,6 +3515,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
             <div className={`pop-inspector-overlay${inspectorWide ? ' is-wide' : ''}`}>
               <CellInspectorDrawer
                 key={inspected.cellId}
+                visible={visible}
+                dbPath={activeDbPath}
                 dbKey={dbKey}
                 popupId={activePopupId}
                 sizingRev={sizingRev}
@@ -3390,6 +3592,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         open={importOpen}
         defaultConfigPath={h2nConfigPath}
         autoScan={importAutoScan}
+        onChangeH2nConfigPath={onChangeH2nConfigPath}
         onClose={() => setImportOpen(false)}
         onImported={(firstId) => {
           void loadPopupList(firstId);

@@ -20,11 +20,12 @@ use pd_model::{
 };
 
 use crate::group_a::ps_common::{
-    detect_currency, detect_game_type, detect_tournament_format, extract_button_seat,
-    extract_header_timestamp, extract_max_seats, extract_table_name_fast, find_seat_by_name,
-    merge_hole_cards, parse_bracket_cards, parse_buyin_cents, parse_leading_units, parse_level,
-    parse_ps_seat_line, parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line,
-    split_actor_colon, split_actor_space,
+    contains_ascii_ci, detect_currency, detect_game_type, detect_tournament_format,
+    extract_button_seat, extract_header_timestamp, extract_max_seats, extract_table_name_fast,
+    find_seat_by_name, merge_hole_cards, parse_bracket_cards, parse_buyin_cents,
+    parse_leading_units, parse_level, parse_ps_seat_line, parse_ps_table_line,
+    parse_stakes_parens, parse_summary_pot_line, split_actor_colon, split_actor_space,
+    StreetProgression,
 };
 use crate::RoomParser;
 
@@ -75,17 +76,6 @@ struct HeaderInfo {
     tournament_level: i16,
     timestamp_utc: i64,
     title: String,
-}
-
-#[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
-    let hb = haystack.as_bytes();
-    let nl = needle_lower.len();
-    if nl == 0 || hb.len() < nl {
-        return false;
-    }
-    hb.windows(nl)
-        .any(|w| w.iter().zip(needle_lower).all(|(a, b)| a.to_ascii_lowercase() == *b))
 }
 
 fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
@@ -278,6 +268,7 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
 
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
     let mut current_street = Street::Preflop;
     let mut showdown_board_idx: u8 = 0;
     let mut in_summary = false;
@@ -350,11 +341,13 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
         // Street / section markers
         if l.starts_with("*** ") {
             if l == "*** HOLE CARDS ***" {
+                street_prog.on_hole_cards()?;
                 current_street = Street::Preflop;
                 seen_hole_cards = true;
                 continue;
             }
             if let Some(bidx) = parse_showdown_marker(l) {
+                street_prog.on_showdown(bidx as usize)?;
                 current_street = Street::Showdown;
                 showdown_board_idx = bidx;
                 if bidx >= 1 {
@@ -369,10 +362,8 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                         second_flop_seen = true;
                     }
                 }
-                if !cards.is_empty() {
-                    // Each street line carries full board prefix + new card(s), e.g. `[Qs 4s 8c] [Qh]`
-                    boards.set_board(bidx, &cards);
-                }
+                // Each street line carries full board prefix + new card(s), e.g. `[Qs 4s 8c] [Qh]`
+                street_prog.apply_street_board(bidx, st, &cards, &mut boards)?;
                 // Advance street forward (in normal RIT, SECOND FLOP/TURN/RIVER happens after FIRST RIVER
                 // with no further betting; in Bomb Pot, FIRST+SECOND FLOP happen together on Street::Flop).
                 if bidx == 0 && st != current_street {
@@ -934,9 +925,13 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
 
     let mut cashout_fee_units: Units = 0;
     let remaining_gap = (pot_after_fees + splash_dropped_units) - total_collected;
+    let saw_cashout_keyword = contains_ascii_ci(raw_hand, b"cashout")
+        || contains_ascii_ci(raw_hand, b"cashed out")
+        || contains_ascii_ci(raw_hand, b"insurance");
     if !cashouts.is_empty() {
         // Explicit EV Cashout lines (winner or loser): always emit CashOut and close balance cleanly
         let explicit_payout: Units = cashouts.iter().map(|&(_, p, _)| p).sum();
+        let explicit_fee_sum: Units = cashouts.iter().map(|&(_, _, f)| f).sum();
         for &(sidx, payout, _) in &cashouts {
             if payout > 0 {
                 events.push(RawEvent::simple(
@@ -947,11 +942,16 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                 ));
             }
         }
-        cashout_fee_units = remaining_gap - explicit_payout;
-    } else if remaining_gap > 100 && had_allin && total_collected > 0 {
-        // Case 2: CoinPoker 2026 winner EV cashout: winner's `collected` line holds their
-        // cashed-out equity payout while CoinPoker omits the explicit `cashed out` line for the winner.
-        // ONLY apply when reported Total pot matches our exact put_in + drop - returned to <= 1 cent!
+        let delta = remaining_gap - explicit_payout;
+        if delta >= -explicit_payout - 150
+            && delta <= (pot_after_fees + splash_dropped_units).max(0) + 150
+            && (total_collected > 0
+                || explicit_fee_sum == 0
+                || explicit_payout + explicit_fee_sum <= pot_after_fees + splash_dropped_units + 150)
+        {
+            cashout_fee_units = delta;
+        }
+    } else if saw_cashout_keyword && remaining_gap > 100 && had_allin && total_collected > 0 {
         if let Some(reported) = total_pot_reported {
             let pot_check = (base_net_pot + splash_dropped_seen - reported).abs();
             if pot_check <= 150 {

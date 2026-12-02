@@ -5194,6 +5194,9 @@ impl HandScratch {
             let mut sb_seat = 0xFFu8;
             let mut bb_seat = 0xFFu8;
             for ev in events {
+                if ev.street == Street::Meta as u8 {
+                    continue;
+                }
                 let a = ActionKind::from_u8(ev.action);
                 if a == ActionKind::PostSb && sb_seat == 0xFF && ev.actor_seat < 16 {
                     sb_seat = ev.actor_seat;
@@ -5311,6 +5314,9 @@ impl HandScratch {
 
         for (ev_idx, ev) in events.iter().enumerate() {
             let st_u8 = ev.street;
+            if st_u8 == Street::Meta as u8 {
+                continue;
+            }
             if st_u8 > opts.max_street {
                 if cur_street < 4 {
                     self.nb_street[cur_street as usize] = n_bets;
@@ -7765,10 +7771,6 @@ impl CompiledBatch {
                         };
                         min_board_intersection = min_board_intersection.min(h_board);
                     }
-                    if pred_needs_after_hero_fold(&def.opp) || pred_needs_after_hero_fold(&def.act)
-                    {
-                        replay_opts.need_after_hero_fold = true;
-                    }
                 }
                 StatScope::Preflop => {
                     push_street_hot(0, base_hot, req_pos_mask, &def.opp, &mut street_pos_hot);
@@ -7817,6 +7819,10 @@ impl CompiledBatch {
                     has_any_dec_stat = true;
                     replay_opts.max_street = 3;
                 }
+            }
+
+            if pred_needs_after_hero_fold(&def.opp) || pred_needs_after_hero_fold(&def.act) {
+                replay_opts.need_after_hero_fold = true;
             }
 
             if def.scope != StatScope::Hand {
@@ -8299,11 +8305,32 @@ pub(crate) fn load_tombstoned_set(db: &Database) -> Result<HashSet<u32>> {
     Ok(db.tombstoned_uploads().clone())
 }
 
-fn expr_min_street_needed(ast: &ExprAst) -> u8 {
+fn collect_expr_min_street(
+    stat_id: &str,
+    registry: &StatRegistry,
+    visited: &mut HashSet<String>,
+) -> u8 {
+    let key = stat_id.to_ascii_lowercase();
+    if !visited.insert(key) {
+        return 0;
+    }
+    let Some(StatDef::Expression(edef)) = registry.get(stat_id) else {
+        return 0;
+    };
+    let Ok(ast) = parse_expression(&edef.formula) else {
+        return 0;
+    };
+    expr_min_street_needed(&ast, registry, visited)
+}
+
+fn expr_min_street_needed(
+    ast: &ExprAst,
+    registry: &StatRegistry,
+    visited: &mut HashSet<String>,
+) -> u8 {
     match ast {
         ExprAst::Const(_)
         | ExprAst::NoData
-        | ExprAst::Value(_)
         | ExprAst::Cases(_)
         | ExprAst::Opps(_)
         | ExprAst::EvFromNodeBb(_)
@@ -8313,6 +8340,7 @@ fn expr_min_street_needed(ast: &ExprAst) -> u8 {
         | ExprAst::WentToSdCases(_)
         | ExprAst::WonAtSdCases(_)
         | ExprAst::LostAtSdCases(_) => 0,
+        ExprAst::Value(id) => collect_expr_min_street(id, registry, visited),
         ExprAst::EvTotalNetBb { scope, .. } => match scope {
             EvScopeArg::Street(st) => (*st as u8).min(3),
             _ => 0,
@@ -8322,26 +8350,29 @@ fn expr_min_street_needed(ast: &ExprAst) -> u8 {
         | ExprAst::Neg(a)
         | ExprAst::Not(a)
         | ExprAst::Abs(a)
-        | ExprAst::Sqrt(a) => expr_min_street_needed(a),
+        | ExprAst::Sqrt(a) => expr_min_street_needed(a, registry, visited),
         ExprAst::Pow(a, b)
         | ExprAst::And(a, b)
         | ExprAst::Or(a, b)
         | ExprAst::BinArith { lhs: a, rhs: b, .. }
-        | ExprAst::Cmp { lhs: a, rhs: b, .. } => {
-            expr_min_street_needed(a).max(expr_min_street_needed(b))
-        }
+        | ExprAst::Cmp { lhs: a, rhs: b, .. } => expr_min_street_needed(a, registry, visited)
+            .max(expr_min_street_needed(b, registry, visited)),
         ExprAst::Min(v)
         | ExprAst::Max(v)
         | ExprAst::ArgMinIndex(v)
         | ExprAst::ArgMaxIndex(v)
-        | ExprAst::Coalesce(v) => v.iter().map(expr_min_street_needed).max().unwrap_or(0),
+        | ExprAst::Coalesce(v) => v
+            .iter()
+            .map(|sub| expr_min_street_needed(sub, registry, visited))
+            .max()
+            .unwrap_or(0),
         ExprAst::If {
             cond,
             then_branch,
             else_branch,
-        } => expr_min_street_needed(cond)
-            .max(expr_min_street_needed(then_branch))
-            .max(expr_min_street_needed(else_branch)),
+        } => expr_min_street_needed(cond, registry, visited)
+            .max(expr_min_street_needed(then_branch, registry, visited))
+            .max(expr_min_street_needed(else_branch, registry, visited)),
     }
 }
 
@@ -8406,14 +8437,13 @@ impl StatEngine {
             .filter_map(|id| registry.get_plain(id).cloned())
             .collect();
 
-        // Check if any requested expression needs postflop street-level EV (`EVFromStreet(..., flop/turn/river)`).
+        // Check if any requested expression (including nested expression dependencies)
+        // needs postflop street-level EV (`EVFromStreet(..., flop/turn/river)`).
         let mut min_max_street = 0u8;
+        let mut visited_exprs = HashSet::new();
         for eid in &expr_ids {
-            if let Some(StatDef::Expression(edef)) = registry.get(eid) {
-                if let Ok(ast) = parse_expression(&edef.formula) {
-                    min_max_street = min_max_street.max(expr_min_street_needed(&ast));
-                }
-            }
+            min_max_street =
+                min_max_street.max(collect_expr_min_street(eid, registry, &mut visited_exprs));
         }
 
         // 2. Run single-pass parallelized bytecode VM over all plain dependencies
@@ -8570,7 +8600,7 @@ impl StatEngine {
                     if seg_groups.is_empty() {
                         vec![StatAccumulator::default(); n_stats]
                     } else if seg_groups.len() <= 8 {
-                        // Few-segment (including 1-segment DBs like Tyler.pddb) parallel block-aligned path:
+                        // Few-segment (including 1-segment DBs) parallel block-aligned path:
                         // decompresses player blocks in parallel ONCE, sorts by hand_local_idx, and spreads
                         // event-block evaluation across ALL `stats_pool()` threads!
                         let mut totals = vec![StatAccumulator::default(); n_stats];
@@ -9763,12 +9793,10 @@ impl StatEngine {
             .collect();
 
         let mut min_max_street = 0u8;
+        let mut visited_exprs = HashSet::new();
         for eid in &expr_ids {
-            if let Some(StatDef::Expression(edef)) = registry.get(eid) {
-                if let Ok(ast) = parse_expression(&edef.formula) {
-                    min_max_street = min_max_street.max(expr_min_street_needed(&ast));
-                }
-            }
+            min_max_street =
+                min_max_street.max(collect_expr_min_street(eid, registry, &mut visited_exprs));
         }
 
         // 2. Build eligible player_id set via O(1) indexed `player_summary` lookup when `min_hands > 0`.
@@ -10302,6 +10330,7 @@ fn eval_ast(
             };
             Ok(Some(v))
         }
+        // Empty-sum identity `0.0` preserves additive compound H2N3 formulas (`EVFromNodeBB(A) / ... + AmountWon(B)`).
         ExprAst::EvFromNodeBb(id) => {
             let r = lookup_stat(id, results)?;
             Ok(Some(r.ev_from_node_bb_total))

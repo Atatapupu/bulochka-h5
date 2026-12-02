@@ -105,7 +105,7 @@ impl PotTypeFilter {
     }
 }
 
-/// Canonical «Фильтры Стаса» (PokerLens / HM2 `GTFO_HM2_*_V2`) tags evaluated per hero hand.
+/// Canonical quick-filter tags evaluated per hero hand.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum StasFilterTag {
     /// `!allin_pf && saw_flop && |net_bb| in [2, 13]`
@@ -139,7 +139,7 @@ pub enum StasFilterTag {
     /// `!allin_pf && saw_flop && players_on_flop == 3`
     #[serde(rename = "way3_flop", alias = "way3")]
     Way3Flop,
-    /// Canonical preflop all-in runout (`GTFO_HM2_AI_PF_LOCKED_V2`)
+    /// Canonical preflop all-in runout
     #[serde(rename = "allin_pf", alias = "allinpf")]
     AllinPf,
     /// Tournament bust (`is_tourney && starting_stack + net_units <= 100`)
@@ -942,7 +942,7 @@ fn analyze_hand(
     let is_tourney = GameFormat::from_u8(hand.format).is_tournament();
     let busted = is_tourney && (player.starting_stack + player.net_units) <= 100;
 
-    // Canonical PokerLens / HM2 `GTFO_HM2_AI_PF_LOCKED_V2` uses STRICT all-in only (never `H2n15Bb`).
+    // Canonical preflop all-in pot filter uses STRICT all-in only (never `H2n15Bb`).
     let strict_allin_mask = ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
 
     let mut pot: Units = hand.splash_units.max(0);
@@ -1118,7 +1118,7 @@ fn analyze_hand(
     let invested_bb = hero_inv_excl_ante.max(0) as f64 / bb;
 
     let saw_flop = saw_flop_flag || (hand.board_lens[0] >= 3 && !hero_folded_pf);
-    // Exact PokerLens / HM2 `GTFO_HM2_AI_PF_LOCKED_V2` preflop all-in definition:
+    // Strict preflop all-in definition:
     // - Requires `saw_flop` (excludes uncalled preflop shoves!).
     // - Uses strict all-in only (never `H2n15Bb`!).
     // - Captures hero strict all-in preflop AND hero covering all short-stack all-ins (`active_players_at_flop <= 1`).
@@ -1183,7 +1183,7 @@ fn analyze_hand(
         0.0
     };
 
-    // Exact canonical «Фильтры Стаса» (`GTFO_HM2_*_V2`) in exact integer Units (zero float drift):
+    // Canonical quick filters in exact integer Units (zero float drift):
     let bb_u = hand.bb_units.max(1) as i128;
     let abs_net_u = (player.net_units as i128).abs();
     let mut stas_mask = 0u8;
@@ -1964,7 +1964,7 @@ fn pot_poll_cancel(flag: &AtomicBool, cancel: Option<&(dyn Fn() -> bool + Sync)>
     false
 }
 
-/// Compute the native Rust «Банки, позиции и стеки» + «Фильтры Стаса» report in a single
+/// Compute the native Rust «Банки, позиции и стеки» + «Быстрые фильтры» report in a single
 /// bounded-RAM parallel streaming pass over `db` (safe from 10K up to 500M+ hands).
 pub fn compute_pot_report(
     db: &Database,
@@ -3695,7 +3695,7 @@ pub fn pot_report_to_dashboard_json(title: &str, res: &PotReportResult) -> serde
     if !res.by_stas_filters.is_empty() {
         blocks.push(bucket_rows_to_table_block(
             "by_stas",
-            "Фильтры Стаса (PokerLens)",
+            "Быстрые фильтры (Spot Tags)",
             &res.by_stas_filters,
             s,
             is_cash,
@@ -4770,7 +4770,7 @@ mod tests {
     fn canonical_stas_filters_all_six_and_edge_cases() {
         let bb: i64 = 700_000;
 
-        // 1. Tyler's real WPN hand: Hero (31 bb) calls 12.7 bb vs 3 short-stack preflop all-ins (12 bb each).
+        // 1. Real WPN hand pattern: Hero (31 bb) calls 12.7 bb vs 3 short-stack preflop all-ins (12 bb each).
         // `active_players_at_flop == 1` -> `AllinPf = true`, excluded from `Net2To13`/`Net13To30`/`NetGt30`/`Way3Flop`,
         // AND excluded from `postflop_net_bb` / `BucketAcc.saw_flop_count`!
         let mut h1 = zero_hand();
@@ -5261,14 +5261,26 @@ mod tests {
 
         let mk_cash_hand = |hid: &str, ts: i64, hero_wins: bool| {
             let mut bs = BoardSet::EMPTY;
-            bs.set_board(
-                0,
-                &[
-                    Card::parse("As").unwrap(),
-                    Card::parse("7d").unwrap(),
-                    Card::parse("2c").unwrap(),
-                ],
-            );
+            if hero_wins {
+                bs.set_board(
+                    0,
+                    &[
+                        Card::parse("As").unwrap(),
+                        Card::parse("7d").unwrap(),
+                        Card::parse("2c").unwrap(),
+                    ],
+                );
+            } else {
+                bs.set_board(
+                    0,
+                    &[
+                        Card::parse("As").unwrap(),
+                        Card::parse("7d").unwrap(),
+                        Card::parse("2c").unwrap(),
+                        Card::parse("9h").unwrap(),
+                    ],
+                );
+            }
             let events = if hero_wins {
                 // Villain raises to 3bb, Hero calls on BTN, Villain bets 4bb flop, Hero raises 12bb, Villain folds (non-SD)
                 vec![

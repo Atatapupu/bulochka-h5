@@ -4,9 +4,9 @@ use pd_model::{QuarantineReason, RawParsedHand, Room};
 
 /// WPT Global parser (Cash + MTT).
 ///
-/// Resolves `OPEN-GAPS` `wpt-room-by-header`: detects BOTH explicit WPT headers (`WPT ... Hand #`,
-/// headers containing `WPT` like `WPT Passport`) AND `Table 'WPT_...'` / `Table 'PKNG_...'`
-/// table names even when the header says `PokerStars Hand #` or `Poker Hand #` with no `WPT` word!
+/// Detects explicit WPT headers (`WPT ... Hand #`, headers containing `WPT` like `WPT Passport`)
+/// and `Table 'WPT_...'` / `Table 'PKNG_...'` table names even when the header says
+/// `PokerStars Hand #` or `Poker Hand #`.
 pub struct WptParser;
 
 impl RoomParser for WptParser {
@@ -20,7 +20,11 @@ impl RoomParser for WptParser {
             Some(l) => l.trim(),
             None => return false,
         };
-        if first.starts_with("WPT ") || first.starts_with("WPTGlobal") || first.starts_with("WPT Global") {
+        if (first.starts_with("WPT ") && (first.contains(" Hand #") || first.contains(" Game #")))
+            || first.starts_with("WPTGlobal Hand #")
+            || first.starts_with("WPT Global Hand #")
+            || first.starts_with("WPTG Hand #")
+        {
             return true;
         }
         // `Table 'WPT_...'` (MTT / H2N3) or `Table 'PKNG_...'` (WPT Global Cash `WPT ALL.txt`)

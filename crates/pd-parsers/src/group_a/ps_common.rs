@@ -3,7 +3,8 @@
 
 use chrono::{NaiveDate, NaiveTime};
 use pd_model::{
-    parse_units, Card, Currency, GameFormat, GameType, HoleCards, RawSeat, Units, UNIT_SCALE,
+    parse_units, BoardSet, Card, Currency, GameFormat, GameType, HoleCards, QuarantineReason,
+    RawSeat, Street, Units, UNIT_SCALE,
 };
 
 /// Zero-allocation ASCII case-insensitive substring match (`needle_lower` must be lowercase ASCII).
@@ -394,7 +395,7 @@ pub fn extract_table_name_fast(raw_hand: &str) -> Option<&str> {
 }
 
 /// Parse a PokerStars/GG/CoinPoker seat line, preserving leading/trailing spaces and parentheses in nicknames:
-/// `Seat 3:  RFM 89 (10,000 in chips, $4.90 bounty) is sitting out`
+/// `Seat 3:  LeadSpace1 (10,000 in chips, $4.90 bounty) is sitting out`
 pub fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
     let rest = line.strip_prefix("Seat ")?;
     let colon = rest.find(": ")?;
@@ -404,7 +405,7 @@ pub fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
     // Find the LAST " in chips" occurrence and walk back to its opening " ("
     let in_chips_pos = after_colon.rfind(" in chips")?;
     let paren_open = after_colon[..in_chips_pos].rfind(" (")?;
-    // Exact player name (DO NOT trim — PokerStars allows leading/trailing spaces like " RFM 89"!)
+    // Exact player name (DO NOT trim — PokerStars allows leading/trailing spaces like " LeadSpace1"!)
     let player_name = after_colon[..paren_open].to_owned();
     if player_name.is_empty() {
         return None;
@@ -608,6 +609,150 @@ pub fn is_foreign_ps_table_prefix(table_name: &str) -> bool {
 pub fn merge_hole_cards(dst: &mut HoleCards, src: HoleCards) {
     if src.len > dst.len {
         *dst = src;
+    }
+}
+
+/// Validates monotonic street progression, uniqueness, and board card consistency per runout board.
+#[derive(Clone, Debug, Default)]
+pub struct StreetProgression {
+    /// Bitmask per board (`0..3`): bit 0 = HOLE CARDS, 1 = Flop, 2 = Turn, 3 = River, 4 = Showdown.
+    seen_mask: [u8; 3],
+    /// Maximum street index reached per board (`0 = Preflop`, `1 = Flop`, `2 = Turn`, `3 = River`, `4 = Showdown`).
+    max_st: [u8; 3],
+}
+
+impl StreetProgression {
+    pub fn on_hole_cards(&mut self) -> Result<(), QuarantineReason> {
+        if (self.seen_mask[0] & (1 << 0)) != 0 || self.max_st[0] > 0 {
+            return Err(QuarantineReason::InvalidAction(
+                "duplicate or out-of-order HOLE CARDS header".into(),
+            ));
+        }
+        self.seen_mask[0] |= 1 << 0;
+        Ok(())
+    }
+
+    pub fn on_showdown(&mut self, bidx: usize) -> Result<(), QuarantineReason> {
+        let b = bidx.min(2);
+        if (self.seen_mask[b] & (1 << 4)) != 0 {
+            return Err(QuarantineReason::InvalidAction(format!(
+                "duplicate SHOWDOWN header for board {b}"
+            )));
+        }
+        self.seen_mask[b] |= 1 << 4;
+        self.max_st[b] = self.max_st[b].max(4);
+        Ok(())
+    }
+
+    pub fn apply_street_board(
+        &mut self,
+        bidx: usize,
+        st: Street,
+        cards: &[Card],
+        boards: &mut BoardSet,
+    ) -> Result<(), QuarantineReason> {
+        let b = bidx.min(2);
+        let st_u8 = st as u8;
+        if !(1..=3).contains(&st_u8) {
+            return Err(QuarantineReason::InvalidAction(format!(
+                "invalid board street {:?}",
+                st
+            )));
+        }
+        let st_bit = 1u8 << st_u8;
+        if (self.seen_mask[b] & st_bit) != 0 {
+            return Err(QuarantineReason::InvalidAction(format!(
+                "duplicate {:?} header for board {b}",
+                st
+            )));
+        }
+        if st_u8 <= self.max_st[b] {
+            return Err(QuarantineReason::InvalidAction(format!(
+                "out-of-order {:?} header after street {} on board {b}",
+                st, self.max_st[b]
+            )));
+        }
+        if b == 0 {
+            if st == Street::Turn && (self.seen_mask[0] & (1 << 1)) == 0 {
+                return Err(QuarantineReason::InvalidAction(
+                    "TURN header without preceding FLOP on board 0".into(),
+                ));
+            }
+            if st == Street::River && (self.seen_mask[0] & (1 << 2)) == 0 {
+                return Err(QuarantineReason::InvalidAction(
+                    "RIVER header without preceding TURN on board 0".into(),
+                ));
+            }
+        }
+
+        match st {
+            Street::Flop => {
+                if cards.len() != 3 {
+                    return Err(QuarantineReason::InvalidAction(format!(
+                        "invalid FLOP card count {} on board {b}",
+                        cards.len()
+                    )));
+                }
+                boards.set_board(b, cards);
+            }
+            Street::Turn => {
+                if cards.len() == 4 {
+                    if boards.lens[b] >= 3 && boards.board(b)[..3] != cards[..3] {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "TURN board prefix mismatches FLOP on board {b}"
+                        )));
+                    }
+                    boards.set_board(b, cards);
+                } else if cards.len() == 1 {
+                    if b > 0 && boards.lens[b] == 0 && boards.lens[0] >= 3 {
+                        let prefix: Vec<Card> = boards.board(0)[..3].to_vec();
+                        boards.set_board(b, &prefix);
+                    }
+                    if boards.lens[b] != 3 {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "TURN card without 3-card FLOP on board {b}"
+                        )));
+                    }
+                    boards.push_card(b, cards[0]);
+                } else {
+                    return Err(QuarantineReason::InvalidAction(format!(
+                        "invalid TURN card count {} on board {b}",
+                        cards.len()
+                    )));
+                }
+            }
+            Street::River => {
+                if cards.len() == 5 {
+                    if boards.lens[b] >= 4 && boards.board(b)[..4] != cards[..4] {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "RIVER board prefix mismatches TURN on board {b}"
+                        )));
+                    }
+                    boards.set_board(b, cards);
+                } else if cards.len() == 1 {
+                    if b > 0 && boards.lens[b] == 0 && boards.lens[0] >= 4 {
+                        let prefix: Vec<Card> = boards.board(0)[..4].to_vec();
+                        boards.set_board(b, &prefix);
+                    }
+                    if boards.lens[b] != 4 {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "RIVER card without 4-card TURN on board {b}"
+                        )));
+                    }
+                    boards.push_card(b, cards[0]);
+                } else {
+                    return Err(QuarantineReason::InvalidAction(format!(
+                        "invalid RIVER card count {} on board {b}",
+                        cards.len()
+                    )));
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        self.seen_mask[b] |= st_bit;
+        self.max_st[b] = st_u8;
+        Ok(())
     }
 }
 

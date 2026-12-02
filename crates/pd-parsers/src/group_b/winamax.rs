@@ -1,7 +1,8 @@
+use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
     detect_currency, detect_game_type, extract_summary_won_amount, extract_table_name,
     match_player_prefix, parse_blinds_paren, parse_button_seat, parse_buyin_cents,
-    parse_cards_in_brackets, parse_last_bracket_cards, parse_level, parse_table_max,
+    parse_cards_in_brackets, parse_level, parse_table_max,
     parse_timestamp_utc,
 };
 use crate::RoomParser;
@@ -208,6 +209,7 @@ impl RoomParser for WinamaxParser {
 
         let mut events: Vec<RawEvent> = Vec::new();
         let mut boards = BoardSet::EMPTY;
+        let mut street_prog = StreetProgression::default();
         let mut current_street = Street::Preflop;
         let mut in_summary = false;
         let mut rake_units: Units = 0;
@@ -281,7 +283,15 @@ impl RoomParser for WinamaxParser {
                 continue;
             }
             if line.starts_with("*** ") {
-                if line.starts_with("*** ANTE/BLINDS ***") || line.starts_with("*** PRE-FLOP ***") {
+                if line.starts_with("*** ANTE/BLINDS ***") {
+                    if current_street != Street::Preflop {
+                        return Err(QuarantineReason::InvalidAction(
+                            "out-of-order ANTE/BLINDS header".into(),
+                        ));
+                    }
+                    current_street = Street::Preflop;
+                } else if line.starts_with("*** PRE-FLOP ***") {
+                    street_prog.on_hole_cards()?;
                     current_street = Street::Preflop;
                 } else if line.starts_with("*** SUMMARY ***") {
                     flush_uncalled(
@@ -308,8 +318,11 @@ impl RoomParser for WinamaxParser {
                         &mut total_returned,
                         &mut events,
                     );
+                    street_prog.on_showdown(0)?;
                     current_street = Street::Showdown;
                 } else if line.starts_with("*** FLOP ***") {
+                    let cards = parse_cards_in_brackets(line);
+                    street_prog.apply_street_board(0, Street::Flop, &cards, &mut boards)?;
                     flush_uncalled(
                         current_street,
                         &seats,
@@ -324,11 +337,9 @@ impl RoomParser for WinamaxParser {
                     current_street = Street::Flop;
                     street_put.fill(0);
                     max_bet = 0;
-                    let cards = parse_cards_in_brackets(line);
-                    if !cards.is_empty() {
-                        boards.set_board(0, &cards);
-                    }
                 } else if line.starts_with("*** TURN ***") {
+                    let cards = parse_cards_in_brackets(line);
+                    street_prog.apply_street_board(0, Street::Turn, &cards, &mut boards)?;
                     flush_uncalled(
                         current_street,
                         &seats,
@@ -343,15 +354,9 @@ impl RoomParser for WinamaxParser {
                     current_street = Street::Turn;
                     street_put.fill(0);
                     max_bet = 0;
-                    let cards = parse_cards_in_brackets(line);
-                    if cards.len() >= 4 {
-                        boards.set_board(0, &cards);
-                    } else {
-                        for c in parse_last_bracket_cards(line) {
-                            boards.push_card(0, c);
-                        }
-                    }
                 } else if line.starts_with("*** RIVER ***") {
+                    let cards = parse_cards_in_brackets(line);
+                    street_prog.apply_street_board(0, Street::River, &cards, &mut boards)?;
                     flush_uncalled(
                         current_street,
                         &seats,
@@ -366,14 +371,6 @@ impl RoomParser for WinamaxParser {
                     current_street = Street::River;
                     street_put.fill(0);
                     max_bet = 0;
-                    let cards = parse_cards_in_brackets(line);
-                    if cards.len() >= 5 {
-                        boards.set_board(0, &cards);
-                    } else {
-                        for c in parse_last_bracket_cards(line) {
-                            boards.push_card(0, c);
-                        }
-                    }
                 }
                 continue;
             }

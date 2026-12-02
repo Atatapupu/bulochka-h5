@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Eye, EyeOff, Pin, PinOff } from 'lucide-react';
+import { AlertTriangle, ChevronLeft, ChevronRight, Eye, EyeOff, Pin, PinOff } from 'lucide-react';
 import { api } from '../../api/client';
 import type { HandDetailResponse } from '../../api/types';
 import { useI18n } from '../../i18n';
+import { cleanPath, fileBasename } from '../../utils/format';
 import type { HandViewerMode } from './HandViewerModal';
 import { PlainHandCard } from './PlainHandCard';
 import { VisualTableReplayer } from './VisualTableReplayer';
+
+function normalizeDbPath(p: string | null | undefined): string {
+  return cleanPath(p).trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+}
 
 /**
  * Shared helper: spawns an independent floating OS window via `pd-desktop` (`POST /api/windows/hand`),
@@ -18,6 +23,7 @@ export async function detachHandToWindow(opts: {
   mode?: HandViewerMode;
   unitMode?: 'bb' | 'cash';
   maskNames?: boolean;
+  dbPath?: string | null;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }): Promise<void> {
   const mode: HandViewerMode = opts.mode ?? 'plain';
@@ -29,6 +35,7 @@ export async function detachHandToWindow(opts: {
       mode,
       unit: opts.unitMode ?? 'bb',
       mask: Boolean(opts.maskNames),
+      db_path: opts.dbPath ?? null,
       title: `Hand2Note 5 · #${opts.handUid}`,
     });
     if (!res.native) {
@@ -85,6 +92,7 @@ function parseInitialParams() {
   if (handUid != null && !seen.has(handUid)) {
     handList.unshift(handUid);
   }
+  const dbPath = sp.get('db_path')?.trim() || null;
   return {
     handUid,
     targetPlayerId,
@@ -95,6 +103,7 @@ function parseInitialParams() {
     hasSavedSize,
     savedModes,
     handList,
+    dbPath,
   };
 }
 
@@ -111,6 +120,7 @@ export const DetachedHandWindow: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [stepIdx, setStepIdx] = useState(0);
+  const [healthDbPath, setHealthDbPath] = useState<string | null>(initial.dbPath);
   const [toast, setToast] = useState<{ tone: 'info' | 'good' | 'bad'; msg: string } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const modeRef = useRef<HandViewerMode>(initial.initialMode);
@@ -118,6 +128,41 @@ export const DetachedHandWindow: React.FC = () => {
   const userSizedByModeRef = useRef<Set<HandViewerMode>>(new Set(initial.savedModes));
   const ignoreResizeUntilRef = useRef<number>(Date.now() + 550);
   const switchingToPlainRef = useRef<boolean>(false);
+  const switchModeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (switchModeTimerRef.current != null) {
+        window.clearTimeout(switchModeTimerRef.current);
+        switchModeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!initial.dbPath) return;
+    let alive = true;
+    const poll = () => {
+      void api
+        .health()
+        .then((h) => {
+          if (alive) setHealthDbPath(h.active_db_path);
+        })
+        .catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 15_000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [initial.dbPath]);
+
+  const dbMismatch = useMemo(() => {
+    const orig = normalizeDbPath(initial.dbPath);
+    const cur = normalizeDbPath(healthDbPath);
+    return Boolean(orig && cur && orig !== cur);
+  }, [initial.dbPath, healthDbPath]);
 
   // Detect manual user window resize per view mode so auto-fit never fights user's preferred dimensions
   useEffect(() => {
@@ -250,7 +295,11 @@ export const DetachedHandWindow: React.FC = () => {
           .finally(() => {
             ignoreResizeUntilRef.current = Math.max(ignoreResizeUntilRef.current, Date.now() + 450);
             if (nextMode === 'plain') {
-              window.setTimeout(() => {
+              if (switchModeTimerRef.current != null) {
+                window.clearTimeout(switchModeTimerRef.current);
+              }
+              switchModeTimerRef.current = window.setTimeout(() => {
+                switchModeTimerRef.current = null;
                 switchingToPlainRef.current = false;
               }, 120);
             }
@@ -266,9 +315,17 @@ export const DetachedHandWindow: React.FC = () => {
     const next = !pinned;
     setPinned(next);
     if (initial.windowId != null) {
-      void api.pinDetachedWindow(initial.windowId, next).catch(() => {});
+      void api.pinDetachedWindow(initial.windowId, next).catch((err: unknown) => {
+        setPinned(!next);
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : tr('Не удалось изменить закрепление окна', 'Failed to toggle always-on-top')
+        );
+      });
     }
-  }, [pinned, initial.windowId]);
+  }, [pinned, initial.windowId, notify, tr]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -380,6 +437,18 @@ export const DetachedHandWindow: React.FC = () => {
           ) : null}
         </div>
       </header>
+
+      {dbMismatch ? (
+        <div className="dh-warn-banner" role="alert">
+          <AlertTriangle size={14} style={{ flex: 'none' }} />
+          <span>
+            {tr(
+              `Основное окно переключилось на другую базу (${fileBasename(healthDbPath)}). Раздача может быть недоступна или относиться к прежней базе.`,
+              `Main window switched to a different database (${fileBasename(healthDbPath)}). This hand may belong to the previous database.`
+            )}
+          </span>
+        </div>
+      ) : null}
 
       <main className={`dh-body hv-body mode-${mode}`}>
         {loading && !hand ? (

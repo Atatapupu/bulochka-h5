@@ -6,7 +6,6 @@ import {
   FolderOpen,
   FolderPlus,
   Layers,
-  Pencil,
   Plus,
   RotateCcw,
   Settings,
@@ -40,6 +39,9 @@ import {
   roomLabel,
 } from '../utils/format';
 import { AliasEditorModal } from '../components/AliasEditorModal';
+import { AliasListPane } from '../components/AliasListPane';
+import { H2nAliasImportModal } from '../components/H2nAliasImportModal';
+import type { ActiveSubjectInfo } from '../components/SubjectPickerModal';
 import { AutoImportCard } from '../components/database/AutoImportCard';
 import { Modal } from '../components/Modal';
 import { PdSelect } from '../components/PdSelect';
@@ -100,6 +102,8 @@ interface DatabaseViewProps {
   onOpenSettings: () => void;
   onDatabasesChanged: () => Promise<void>;
   onSubjectsChanged: () => Promise<void>;
+  aliases?: AliasDto[];
+  onDetachSubject?: (info: ActiveSubjectInfo) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
@@ -125,6 +129,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   onOpenSettings,
   onDatabasesChanged,
   onSubjectsChanged,
+  aliases = [],
+  onDetachSubject,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
@@ -181,32 +187,29 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [quarantineTotal, setQuarantineTotal] = useState(0);
   const [expandedQId, setExpandedQId] = useState<number | null>(null);
 
-  const [aliases, setAliases] = useState<AliasDto[]>([]);
   const [aliasEditorOpen, setAliasEditorOpen] = useState(false);
   const [editingAlias, setEditingAlias] = useState<AliasDto | null>(null);
-  const [importingAliases, setImportingAliases] = useState(false);
+  const [h2nAliasImportOpen, setH2nAliasImportOpen] = useState(false);
 
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
   const [cohortName, setCohortName] = useState('');
   const [cohortMinHandsText, setCohortMinHandsText] = useState('300');
-  const [cohortConds, setCohortConds] = useState<CohortCondition[]>([
-    { stat_id: 'VPIP', op: '>=', value: 20 },
-    { stat_id: 'VPIP', op: '<=', value: 30 },
+  const [cohortConds, setCohortConds] = useState<Array<CohortCondition & { valueText: string }>>([
+    { stat_id: 'VPIP', op: '>=', value: 20, valueText: '20' },
+    { stat_id: 'VPIP', op: '<=', value: 30, valueText: '30' },
   ]);
 
   const loadOperationalData = useCallback(async () => {
     if (!activeDbPath) return;
     try {
-      const [uRes, qRes, aRes, cRes] = await Promise.all([
+      const [uRes, qRes, cRes] = await Promise.all([
         api.listUploads(),
         api.listQuarantine({ limit: 100 }),
-        api.listAliases(),
         api.listCohorts(),
       ]);
       setUploads(uRes.uploads);
       setQuarantine(qRes.items);
       setQuarantineTotal(qRes.total_live_quarantined);
-      setAliases(aRes.aliases);
       setCohorts(cRes.cohorts);
     } catch {
       // Ignore if DB not initialized
@@ -503,26 +506,6 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     }
   };
 
-  const handleImportH2nAliases = async () => {
-    setImportingAliases(true);
-    try {
-      const res = await api.importH2nAliases(h2nConfigPath.trim(), []);
-      onNotify(
-        'good',
-        tr(
-          `Импортировано алиасов H2N3: ${res.imported} (${res.total_member_links} связей)`,
-          `Imported H2N3 aliases: ${res.imported} (${res.total_member_links} links)`
-        )
-      );
-      await loadOperationalData();
-      await onSubjectsChanged();
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка импорта алиасов H2N3', 'Failed to import H2N3 aliases'));
-    } finally {
-      setImportingAliases(false);
-    }
-  };
-
   const handleCreateCohort = async () => {
     if (!cohortName.trim()) return;
     const parsedMinHands = Math.max(1, Math.floor(Number(cohortMinHandsText) || 1));
@@ -532,7 +515,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         mode: 'dynamic',
         rule: {
           min_hands: parsedMinHands,
-          conditions: cohortConds,
+          conditions: cohortConds.map(({ stat_id, op, valueText }) => {
+            const parsed = parseFloat(valueText);
+            return {
+              stat_id,
+              op,
+              value: Number.isFinite(parsed) ? parsed : 0,
+            };
+          }),
         },
       });
       setCohortName('');
@@ -777,7 +767,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                               .catch(() => {});
                           }
                         }}
-                        placeholder={tr('Ник игрока (например, TylerRM)', 'Player nick (e.g. TylerRM)')}
+                        placeholder={tr('Ник игрока (например, Hero123)', 'Player nick (e.g. Hero123)')}
                         aria-label={tr('Ник для замены Hero', 'Nickname to replace Hero')}
                       />
                       {heroNickPresets.length > 0 ? (
@@ -1561,10 +1551,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   <button
                     type="button"
                     className="pd-btn gold sm"
-                    disabled={importingAliases}
-                    onClick={() => void handleImportH2nAliases()}
+                    onClick={() => setH2nAliasImportOpen(true)}
                   >
-                    {importingAliases ? tr('Импорт...', 'Importing...') : tr('Импорт H2N3', 'Import H2N3')}
+                    {tr('Выбрать и импортировать…', 'Select & Import…')}
                   </button>
                 </div>
               </div>
@@ -1593,63 +1582,31 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               <h3 className="pd-panel-title">{tr('Сохранённые алиасы', 'Saved Aliases')} ({aliases.length})</h3>
             </div>
             <div className="scroll-body">
-              {aliases.length === 0 ? (
-                <div className="pd-empty">{tr('Алиасов пока нет.', 'No aliases yet.')}</div>
-              ) : (
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {aliases.map((a) => (
-                    <div key={a.alias_id} className="db-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                        <b>{a.name}</b>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost"
-                            title={tr('Редактировать состав алиаса', 'Edit alias members')}
-                            onClick={() => {
-                              setEditingAlias(a);
-                              setAliasEditorOpen(true);
-                            }}
-                            aria-label={tr('Редактировать алиас', 'Edit alias')}
-                          >
-                            <Pencil size={13} />
-                          </button>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost-danger"
-                            onClick={async () => {
-                              if (!window.confirm(tr(`Удалить алиас «${a.name}»?`, `Delete alias "${a.name}"?`))) return;
-                              try {
-                                await api.deleteAlias(a.alias_id);
-                                onNotify('info', tr(`Алиас «${a.name}» удалён`, `Alias "${a.name}" deleted`));
-                                await loadOperationalData();
-                                await onSubjectsChanged();
-                              } catch (err: unknown) {
-                                onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления алиаса', 'Failed to delete alias'));
-                              }
-                            }}
-                            aria-label={tr('Удалить алиас', 'Delete alias')}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="dim" style={{ fontSize: 12.5 }}>
-                        {tr('Участников:', 'Members:')} {a.members.length}
-                        {a.total_hands != null
-                          ? ` · ${fmtInt(a.total_hands)} ${tr('рук в этой базе', 'hands in this DB')}`
-                          : ''}{' '}
-                        ·{' '}
-                        {a.members
-                          .slice(0, 6)
-                          .map((m) => (m.room ? `${m.player_name} (${roomLabel(m.room)})` : m.player_name))
-                          .join(', ')}
-                        {a.members.length > 6 ? ` +${a.members.length - 6}` : ''}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
+              <AliasListPane
+                aliases={aliases}
+                onEditAlias={(a) => {
+                  setEditingAlias(a);
+                  setAliasEditorOpen(true);
+                }}
+                onDetachAlias={
+                  onDetachSubject
+                    ? (a) =>
+                        onDetachSubject({
+                          spec: { kind: 'alias', alias_id: a.alias_id },
+                          label: a.name,
+                          kindLabel: tr('Алиас', 'Alias'),
+                          hands: a.total_hands,
+                        })
+                    : undefined
+                }
+                onCreateAlias={() => {
+                  setEditingAlias(null);
+                  setAliasEditorOpen(true);
+                }}
+                onOpenH2nImport={() => setH2nAliasImportOpen(true)}
+                onDeleted={onSubjectsChanged}
+                onNotify={onNotify}
+              />
             </div>
           </div>
         </div>
@@ -1693,7 +1650,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     type="button"
                     className="pd-btn xs"
                     onClick={() =>
-                      setCohortConds((c) => [...c, { stat_id: 'PFR', op: '>=', value: 15 }])
+                      setCohortConds((c) => [...c, { stat_id: 'PFR', op: '>=', value: 15, valueText: '15' }])
                     }
                   >
                     <Plus size={12} />
@@ -1735,14 +1692,18 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       type="number"
                       step="any"
                       style={{ width: 82 }}
-                      value={c.value}
+                      value={c.valueText}
                       onChange={(e) => {
                         const raw = e.target.value;
                         const parsed = parseFloat(raw);
                         setCohortConds((prev) =>
                           prev.map((x, i) =>
                             i === idx
-                              ? { ...x, value: Number.isFinite(parsed) ? parsed : 0 }
+                              ? {
+                                  ...x,
+                                  valueText: raw,
+                                  value: Number.isFinite(parsed) ? parsed : x.value,
+                                }
                               : x
                           )
                         );
@@ -1830,12 +1791,21 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         open={aliasEditorOpen}
         onClose={() => setAliasEditorOpen(false)}
         dbKey={activeDbPath ?? ''}
+        dbIdentity={activeDbPath ?? ''}
         editingAlias={editingAlias}
         onNotify={onNotify}
         onSaved={async () => {
-          await loadOperationalData();
           await onSubjectsChanged();
         }}
+      />
+
+      <H2nAliasImportModal
+        open={h2nAliasImportOpen}
+        onClose={() => setH2nAliasImportOpen(false)}
+        h2nConfigPath={h2nConfigPath}
+        onChangeH2nConfigPath={onChangeH2nConfigPath}
+        onImported={onSubjectsChanged}
+        onNotify={onNotify}
       />
 
       <Modal

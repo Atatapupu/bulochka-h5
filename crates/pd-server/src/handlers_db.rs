@@ -25,6 +25,7 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub active_db_path: Option<String>,
     pub active_db_hands: u64,
+    pub active_db_snapshot_sig: Option<String>,
     pub uptime_secs: u64,
     pub opening_db_path: Option<String>,
     pub opening_segments_done: usize,
@@ -38,29 +39,36 @@ pub struct HealthResponse {
 pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<HealthResponse>> {
     let uptime_secs = state.started_at.elapsed().as_secs();
     let active = state.active_db().ok();
-    let (active_db_path, active_db_hands) = match active {
+    let (active_db_path, active_db_hands, active_db_snapshot_sig) = match active {
         Some((p, db_arc)) => {
             let p_cl = p.clone();
             let st_cl = state.clone();
-            let hands = tokio::task::spawn_blocking(move || {
+            let (hands, sig) = tokio::task::spawn_blocking(move || {
                 // Non-blocking try_read + O(S) header sum (zero SQLite, zero FS walk) so /api/health
                 // ALWAYS responds in < 1 ms and never flashes `0` during a brief write lock!
                 if let Ok(db) = db_arc.try_read() {
                     let h = db.fast_live_hand_count();
-                    st_cl.update_cached_db_meta(&p_cl, h, None);
-                    h
+                    let s = st_cl
+                        .get_cached_db_sig(&p_cl)
+                        .unwrap_or_else(|| db.db_snapshot_sig());
+                    st_cl.update_cached_db_meta(&p_cl, h, Some(s.clone()));
+                    (h, Some(s))
                 } else {
-                    st_cl.get_cached_db_hands(&p_cl)
+                    (
+                        st_cl.get_cached_db_hands(&p_cl),
+                        st_cl.get_cached_db_sig(&p_cl),
+                    )
                 }
             })
             .await
-            .unwrap_or(0);
+            .unwrap_or((0, None));
             (
                 Some(strip_windows_unc_prefix_str(&p.display().to_string())),
                 hands,
+                sig,
             )
         }
-        None => (None, 0),
+        None => (None, 0, None),
     };
 
     let (opening_db_path, opening_segments_done, opening_segments_total, opening_db_error) = state
@@ -94,6 +102,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> ApiResult<Json<Health
         version: env!("H2N5_APP_VERSION"),
         active_db_path,
         active_db_hands,
+        active_db_snapshot_sig,
         uptime_secs,
         opening_db_path,
         opening_segments_done,
@@ -1232,7 +1241,7 @@ pub(crate) fn replace_hero_in_raw_text(raw: &str, target_nick: &str) -> String {
 }
 
 /// Remaps anonymous `"Hero"` seat(s) in imported canonical hands to `target_nick` (and keeps
-/// `raw_text` consistent). Leaves already-named hands (e.g. PokerStars `ggtylerrm`) and non-hero
+/// `raw_text` consistent). Leaves already-named hands (e.g. PokerStars `HeroAlpha`) and non-hero
 /// villains literally named `"Hero"` untouched, and skips renaming if `target_nick` is already seated.
 pub(crate) fn apply_hero_rename_to_chunk(
     hands: &mut [pd_model::CanonicalHand],
@@ -1365,22 +1374,29 @@ pub async fn import_hands(
         .as_deref()
         .map(sanitize_hero_rename_nick)
         .filter(|s| !s.is_empty());
-    if let Some(ref nick) = rename_hero_to {
-        if let Ok(mut cfg) = state.global_config.lock() {
-            let _ = push_hero_nick_preset(&mut cfg, nick);
-        }
-    }
     let state_bg = state.clone();
+    let rename_bg = rename_hero_to.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ImportResponse> {
         let _guard = import_guard;
+        if let Some(ref nick) = rename_bg {
+            if let Ok(mut cfg) = state_bg.global_config.lock() {
+                let _ = push_hero_nick_preset(&mut cfg, nick);
+            }
+        }
         let t0 = Instant::now();
         let (upload_id, dedup_handle) = {
             let mut db = db_arc
                 .write()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
             let id = db.begin_streaming_upload(&source_str, IngestOptions { store_raw_text })?;
-            let prefilter = db.prepare_dedup_prefilter()?;
+            let prefilter = match db.prepare_dedup_prefilter() {
+                Ok(pf) => pf,
+                Err(e) => {
+                    let _ = db.cancel_streaming_upload(id, false);
+                    return Err(e.into());
+                }
+            };
             (id, Arc::new(prefilter))
         };
 
@@ -1519,15 +1535,23 @@ pub async fn start_import_job(
         .as_deref()
         .map(sanitize_hero_rename_nick)
         .filter(|s| !s.is_empty());
-    if let Some(ref nick) = rename_hero_to {
-        if let Ok(mut cfg) = state.global_config.lock() {
-            let _ = push_hero_nick_preset(&mut cfg, nick);
+    let rename_prep = rename_hero_to.clone();
+    let state_prep = state.clone();
+    let db_prep = db_arc.clone();
+    let db_path_prep = db_path.clone();
+    let initial_size = tokio::task::spawn_blocking(move || -> u64 {
+        if let Some(ref nick) = rename_prep {
+            if let Ok(mut cfg) = state_prep.global_config.lock() {
+                let _ = push_hero_nick_preset(&mut cfg, nick);
+            }
         }
-    }
-    let initial_size = db_arc
-        .read()
-        .map(|db| db.fast_disk_bytes())
-        .unwrap_or_else(|_| dir_size_bytes(&db_path));
+        db_prep
+            .read()
+            .map(|db| db.fast_disk_bytes())
+            .unwrap_or_else(|_| dir_size_bytes(&db_path_prep))
+    })
+    .await
+    .unwrap_or(0);
     let job = state.import_jobs.create_job_for_db(
         clean_db_path,
         clean_source.clone(),

@@ -17,7 +17,7 @@ use pd_model::{
 
 use crate::group_a::ps_common::{
     detect_currency, detect_game_type, detect_tournament_format, extract_max_seats,
-    merge_hole_cards, parse_buyin_cents, parse_dmy_hms_utc,
+    merge_hole_cards, parse_buyin_cents, parse_dmy_hms_utc, StreetProgression,
 };
 use crate::RoomParser;
 
@@ -75,6 +75,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut seats: Vec<RawSeat> = Vec::new();
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
 
     let mut in_dealing = false;
     let mut in_summary = false;
@@ -162,6 +163,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         // 3. Section markers (`** Dealing ... **`, `** Summary **`)
         if line.starts_with("** ") {
             if line.starts_with("** Dealing down cards") {
+                street_prog.on_hole_cards()?;
                 in_dealing = true;
                 current_street = Street::Preflop;
             } else if line.starts_with("** Summary") {
@@ -186,10 +188,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     &mut events,
                 );
                 street_bet.fill(0);
+                street_prog.apply_street_board(0, st, &cards, &mut boards)?;
                 current_street = st;
-                for c in cards {
-                    boards.push_card(0, c);
-                }
             }
             continue;
         }
@@ -597,8 +597,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let net_pot = sum_put_in - total_returned;
     let rake_units = if !format.is_tournament() && net_pot > total_collected && total_collected > 0 {
         let diff = net_pot - total_collected;
-        // Guard against corrupt hands: 888 Cash rake is at most ~10% (or up to 1-2 cents on micro pots like $0.03-$0.05)
-        if (diff as i128) * 4 <= net_pot as i128 || diff <= 200 {
+        // Guard against corrupt hands: 888 Cash rake is at most 10% (or up to 2 cents on micro pots)
+        if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
             diff
         } else {
             0

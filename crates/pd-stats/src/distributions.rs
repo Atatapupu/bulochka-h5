@@ -157,7 +157,7 @@ pub fn buckets_from_multiple_edges(edges_x: &[f64]) -> Vec<SizingBucketDef> {
     out
 }
 
-/// Default postflop pot-percentage sizing buckets matching Tyler's `BetSizing.cg2`.
+/// Default postflop pot-percentage sizing buckets (`[lo, hi)` basis-point intervals).
 /// Half-open exact integer intervals `[lo, hi)` so 55.00% (`5500 bp`) falls cleanly into `[55%, 67%)` with zero float drift.
 pub fn default_postflop_pot_buckets() -> Vec<SizingBucketDef> {
     buckets_from_pct_edges(&[0, 25, 35, 45, 55, 67, 80, 100, 130, 200])
@@ -368,6 +368,9 @@ fn scan_next_actions(
 
     for ev in &events[start..] {
         let st = ev.street;
+        if st == Street::Meta as u8 {
+            continue;
+        }
         if st == cur_st {
             if hero_aggr && ev.actor_seat != hero_seat {
                 let act = ActionKind::from_u8(ev.action);

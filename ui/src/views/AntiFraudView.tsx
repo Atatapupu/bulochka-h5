@@ -135,6 +135,7 @@ function countCoveredComponents(c: SimilarityPair['components']): number {
  * ============================================================================ */
 
 export interface FieldScreeningPanelProps {
+  visible?: boolean;
   dbKey: string;
   filter: FilterSpec | null;
   onOpenHand: (handUid: number, handList: number[]) => void;
@@ -143,6 +144,7 @@ export interface FieldScreeningPanelProps {
 }
 
 export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
+  visible = true,
   dbKey,
   filter,
   onOpenHand,
@@ -155,7 +157,8 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const [profileId, setProfileId] = useState<string>('');
   const [customJsonPath, setCustomJsonPath] = useState('');
   const [pickingJson, setPickingJson] = useState(false);
-  const [minHands, setMinHands] = useState(500);
+  const [minHandsText, setMinHandsText] = useState('500');
+  const minHands = Math.max(1, Math.floor(Number(minHandsText) || 500));
 
   const [runData, setRunData] = useState<AntiFraudRunResponse | null>(null);
   const [running, setRunning] = useState(false);
@@ -177,18 +180,24 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   }, [selectedPlayer?.player_id]);
 
   const runAbortRef = useRef<AbortController | null>(null);
+  const lastLoadedProfilesDbKeyRef = useRef<string>('');
 
   useEffect(() => {
-    runAbortRef.current?.abort();
-    runAbortRef.current = null;
-    setRunData(null);
-    setSelectedPlayer(null);
-    setRunning(false);
-    setSearch('');
-    setVerdictFilter('all');
-    setMarkDraft('review');
-    setNoteDraft('');
-    setProfilesLoaded(false);
+    if (lastLoadedProfilesDbKeyRef.current !== dbKey) {
+      runAbortRef.current?.abort();
+      runAbortRef.current = null;
+      setRunData(null);
+      setSelectedPlayer(null);
+      setRunning(false);
+      setSearch('');
+      setVerdictFilter('all');
+      setMarkDraft('review');
+      setNoteDraft('');
+      setProfilesLoaded(false);
+    }
+    if (!visible) return;
+    if (lastLoadedProfilesDbKeyRef.current === dbKey && profilesLoaded) return;
+    lastLoadedProfilesDbKeyRef.current = dbKey;
     const ac = new AbortController();
     api
       .listAntifraudProfiles(ac.signal)
@@ -200,7 +209,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
           setProfileId(picked.id);
           const defMin = profileMinHands(picked);
           if (defMin > 0) {
-            setMinHands(defMin);
+            setMinHandsText(String(defMin));
           }
         } else {
           setProfileId('');
@@ -218,7 +227,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       runAbortRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dbKey]);
+  }, [dbKey, visible]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -306,9 +315,9 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       setSelectedPlayer((p) =>
         p ? { ...p, mark: markDraft === 'clear' ? null : markDraft, note: noteDraft } : p
       );
-      onNotify('good', `Пометка для ${selectedPlayer.player_name} сохранена`);
+      onNotify('good', tr(`Пометка для ${selectedPlayer.player_name} сохранена`, `Mark saved for ${selectedPlayer.player_name}`));
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : 'Ошибка сохранения пометки');
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка сохранения пометки', 'Failed to save mark'));
     } finally {
       setSavingMark(false);
     }
@@ -332,7 +341,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
 
     if (!runData) {
       if (profMin > 0 && minHands < profMin) {
-        return `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; задан порог ${fmtInt(minHands)} рук.`;
+        return tr(
+          `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; задан порог ${fmtInt(minHands)} рук.`,
+          `Profile is calibrated for ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} hands; threshold is ${fmtInt(minHands)} hands.`
+        );
       }
       return null;
     }
@@ -346,13 +358,16 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     const belowMin = profMin > 0 && ((minObserved != null && minObserved < profMin) || minHands < profMin);
 
     if (!roomMismatch && !belowMin) return null;
-    const roomsStr = rosterRooms.map(roomLabel).join(', ') || 'нет игроков';
+    const roomsStr = rosterRooms.map(roomLabel).join(', ') || tr('нет игроков', 'no players');
     const rangeStr =
       minObserved != null && maxObserved != null
-        ? `${fmtInt(minObserved)}–${fmtInt(maxObserved)} рук`
-        : `порог ${fmtInt(minHands)} рук`;
-    return `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; текущая выборка: ${roomsStr}, ${rangeStr}.`;
-  }, [activeProfile, minHands, runData]);
+        ? tr(`${fmtInt(minObserved)}–${fmtInt(maxObserved)} рук`, `${fmtInt(minObserved)}–${fmtInt(maxObserved)} hands`)
+        : tr(`порог ${fmtInt(minHands)} рук`, `threshold ${fmtInt(minHands)} hands`);
+    return tr(
+      `Профиль откалиброван под ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} рук; текущая выборка: ${roomsStr}, ${rangeStr}.`,
+      `Profile is calibrated for ${profRoom ? `${roomLabel(profRoom)} / ` : ''}≥${fmtInt(profMin)} hands; current sample: ${roomsStr}, ${rangeStr}.`
+    );
+  }, [activeProfile, minHands, runData, tr]);
 
   const filteredRoster = useMemo(() => {
     if (!runData) return [];
@@ -430,7 +445,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
           {profiles.length > 0 ? (
             <PdSelect
               size="sm"
-              ariaLabel="JSON-профиль скрининга"
+              ariaLabel={tr('JSON-профиль скрининга', 'JSON screening profile')}
               style={{ minWidth: 220 }}
               value={profileId}
               options={profiles.map((p) => ({
@@ -442,7 +457,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                 setCustomJsonPath('');
                 const found = profiles.find((p) => p.id === val);
                 const defMin = profileMinHands(found);
-                if (defMin > 0) setMinHands(defMin);
+                if (defMin > 0) setMinHandsText(String(defMin));
               }}
             />
           ) : (
@@ -458,9 +473,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             <input
               className="pd-input"
               type="number"
+              min={1}
               style={{ width: 84, height: 29 }}
-              value={minHands}
-              onChange={(e) => setMinHands(Math.max(1, Number(e.target.value) || 100))}
+              value={minHandsText}
+              onChange={(e) => setMinHandsText(e.target.value)}
             />
           </label>
 
@@ -662,7 +678,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                         style={isBelowCalib ? { color: 'var(--faint)' } : undefined}
                         title={
                           isBelowCalib
-                            ? `Ниже порога калибровки профиля (${fmtInt(profileMinDefault)} рук)`
+                            ? tr(
+                                `Ниже порога калибровки профиля (${fmtInt(profileMinDefault)} рук)`,
+                                `Below profile calibration threshold (${fmtInt(profileMinDefault)} hands)`
+                              )
                             : undefined
                         }
                       >
@@ -693,15 +712,15 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                           : leadReason
                             ? `${leadReason.label}: ${fmtNum(leadReason.observed, 1)}`
                             : row.prove_hits > 0
-                              ? `Подтверждений: ${row.prove_hits}`
-                              : 'Без аномалий'}
+                              ? tr(`Подтверждений: ${row.prove_hits}`, `Prove hits: ${row.prove_hits}`)
+                              : tr('Без аномалий', 'No anomalies')}
                       </span>
                       <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                         {mb ? (
                           <span
                             className={`pd-badge ${mb.cls}`}
                             style={{ fontSize: 10.5 }}
-                            title={`Пометка аналитика · профиль: ${vb.label}`}
+                            title={tr(`Пометка аналитика · профиль: ${vb.label}`, `Analyst mark · profile: ${vb.label}`)}
                           >
                             {mb.label}
                           </span>
@@ -937,6 +956,7 @@ function stripPctSign(s: string): string {
 }
 
 export interface PlayerSimilarityPanelProps {
+  visible?: boolean;
   dbKey: string;
   filter: FilterSpec | null;
   initialPlayerId?: number | null;
@@ -944,6 +964,7 @@ export interface PlayerSimilarityPanelProps {
 }
 
 export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
+  visible = true,
   dbKey,
   filter,
   initialPlayerId = null,
@@ -955,7 +976,8 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   const [playerAId, setPlayerAId] = useState<string>(initialPlayerId ? String(initialPlayerId) : '');
   const [playerBId, setPlayerBId] = useState<string>('');
   const [scanTargetId, setScanTargetId] = useState<string>('');
-  const [minHands, setMinHands] = useState(100);
+  const [minHandsText, setMinHandsText] = useState('100');
+  const minHands = Math.max(1, Math.floor(Number(minHandsText) || 100));
 
   const [pairSim, setPairSim] = useState<SimilarityPair | null>(null);
   const [pairSimMs, setPairSimMs] = useState<number | null>(null);
@@ -968,6 +990,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
   // Draggable vertical splitter between "Найденные пары" and "Портрет 102 статов"
   const splitBoxRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [draggingSplit, setDraggingSplit] = useState(false);
   const [scanTopPct, setScanTopPct] = useState<number>(() => {
     const pref = Number(getUiPref<unknown>('antifraud_sim_split_pct', NaN));
@@ -982,6 +1005,13 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   });
 
   useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
     return subscribeUiPrefs(() => {
       const pref = Number(getUiPref<unknown>('antifraud_sim_split_pct', NaN));
       if (Number.isFinite(pref) && pref >= 20 && pref <= 78) setScanTopPct(pref);
@@ -992,6 +1022,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     e.preventDefault();
     const box = splitBoxRef.current;
     if (!box) return;
+    dragCleanupRef.current?.();
     setDraggingSplit(true);
     const updateFromY = (clientY: number) => {
       const rect = box.getBoundingClientRect();
@@ -1002,15 +1033,17 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     };
     updateFromY(e.clientY);
     const onMove = (ev: PointerEvent) => updateFromY(ev.clientY);
-    const onUp = () => {
+    const cleanup = () => {
+      dragCleanupRef.current = null;
       setDraggingSplit(false);
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
     };
+    dragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
-    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
   };
 
   useEffect(() => {
@@ -1056,6 +1089,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
   // Live server-side player search across ALL players in DB (no 150-player blind spot!)
   useEffect(() => {
+    if (!visible) return;
     const ac = new AbortController();
     const id = window.setTimeout(() => {
       api
@@ -1095,7 +1129,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       ac.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dbKey, initialPlayerId, playerQuery]);
+  }, [dbKey, initialPlayerId, playerQuery, visible]);
 
   useEffect(() => {
     if (initialPlayerId) {
@@ -1147,7 +1181,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       })
       .catch((err: unknown) => {
         if (!ac.signal.aborted) {
-          onNotify('bad', err instanceof Error ? err.message : 'Ошибка сравнения пары');
+          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка сравнения пары', 'Pair comparison failed'));
         }
       })
       .finally(() => {
@@ -1254,11 +1288,12 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
   // Auto-run clone scan once when user switches to "Найти двойников" and hasn't scanned yet
   useEffect(() => {
+    if (!visible) return;
     if (mode === 'scan' && !scanRes && !runningScan && players.length >= 2) {
       void handleScanClones();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, players.length]);
+  }, [mode, players.length, visible]);
 
   const playerOptions = useMemo(
     () =>
@@ -1416,9 +1451,10 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
               <input
                 className="pd-input"
                 type="number"
+                min={1}
                 style={{ width: 76, height: 29 }}
-                value={minHands}
-                onChange={(e) => setMinHands(Math.max(1, Number(e.target.value) || 100))}
+                value={minHandsText}
+                onChange={(e) => setMinHandsText(e.target.value)}
               />
             </label>
             <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>

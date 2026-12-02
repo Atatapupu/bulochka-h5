@@ -41,6 +41,7 @@ import {
 } from '../utils/format';
 import { PdSelect } from '../components/PdSelect';
 import { Modal } from '../components/Modal';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { BulochkaVychitkaPanel } from '../components/bulochka/BulochkaVychitkaPanel';
 import { ResearchCompareMatrix } from '../components/research/ResearchCompareMatrix';
 import { PotsReportPanel } from '../components/research/PotsReportPanel';
@@ -899,7 +900,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         </button>
       </div>
 
-      {/* INNER TAB: Native Customizable Pots, Positions, Stacks & Stas Filters Report */}
+      {/* INNER TAB: Native Customizable Pots, Positions, Stacks & Pot Filters Report */}
       {potsMounted ? (
         <div
           className="pots-tab-slot"
@@ -1024,9 +1025,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                     <div className="preset-item-title" title={tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}>
                       {tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}
                     </div>
-                    <div className="preset-item-meta" title={tr('Позиции, стеки, Фильтры Стаса, MTT-входы', 'Positions, stacks, Stas filters, MTT entries')}>
+                    <div className="preset-item-meta" title={tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}>
                       <span style={{ color: 'var(--accent)' }}>
-                        {tr('Позиции, стеки, Фильтры Стаса, MTT-входы', 'Positions, stacks, Stas filters, MTT entries')}
+                        {tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}
                       </span>
                     </div>
                   </div>
@@ -1452,7 +1453,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                             {tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}
                           </b>
                           <span className="faint" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--accent)' }}>
-                            {tr('Позиции, стеки, Фильтры Стаса, MTT-входы', 'Positions, stacks, Stas filters, MTT entries')}
+                            {tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}
                           </span>
                         </div>
                         <button
@@ -1606,16 +1607,18 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                 </div>
 
                 <div className="scroll-body rep-scroll-surface">
-                  <ReportCanvas
-                    key={detail.run_id}
-                    kind={detail.kind}
-                    payload={detail.payload}
-                    onOpenHands={openHandsDirect}
-                    showFractions={showFractions}
-                    showDeltas={showDeltas}
-                    compareTransposed={savedCompareTransposed}
-                    onToggleCompareTransposed={() => setSavedCompareTransposed((v) => !v)}
-                  />
+                  <ErrorBoundary scopeLabel={tr('Отчёт исследования', 'Research Report')} resetKey={detail.run_id} compact>
+                    <ReportCanvas
+                      key={detail.run_id}
+                      kind={detail.kind}
+                      payload={detail.payload}
+                      onOpenHands={openHandsDirect}
+                      showFractions={showFractions}
+                      showDeltas={showDeltas}
+                      compareTransposed={savedCompareTransposed}
+                      onToggleCompareTransposed={() => setSavedCompareTransposed((v) => !v)}
+                    />
+                  </ErrorBoundary>
                 </div>
               </>
             )}
@@ -1671,6 +1674,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             }}
           >
             <FieldScreeningPanel
+              visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'screening'}
               dbKey={dbKey}
               filter={filter}
               onOpenHand={onOpenHand}
@@ -1691,6 +1695,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             }}
           >
             <PlayerSimilarityPanel
+              visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'similarity'}
               dbKey={dbKey}
               filter={filter}
               initialPlayerId={simSeedPlayerId}

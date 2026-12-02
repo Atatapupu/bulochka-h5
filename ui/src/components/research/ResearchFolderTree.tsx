@@ -10,28 +10,28 @@ import {
 } from 'lucide-react';
 import { useI18n } from '../../i18n';
 
-export interface FolderTreeItem {
-  id: number;
+export interface FolderTreeItem<TId extends string | number = number> {
+  id: TId;
   folder: string;
 }
 
-interface TreeNode<T extends FolderTreeItem> {
+interface TreeNode<T extends FolderTreeItem<TId>, TId extends string | number = T['id']> {
   name: string;
   fullPath: string;
-  children: TreeNode<T>[];
+  children: TreeNode<T, TId>[];
   items: T[];
   totalCount: number;
 }
 
-interface ResearchFolderTreeProps<T extends FolderTreeItem> {
-  scope: 'presets' | 'runs';
+interface ResearchFolderTreeProps<T extends FolderTreeItem<TId>, TId extends string | number = T['id']> {
+  scope: 'presets' | 'runs' | 'study-sets';
   folders: string[];
   items: T[];
   renderItem: (item: T) => React.ReactNode;
   onCreateSubfolder: (parentPath: string) => void;
   onRenameFolder: (fullPath: string) => void;
   onDeleteFolder: (fullPath: string) => void;
-  onDropItemToFolder: (itemId: number, targetFolder: string) => void;
+  onDropItemToFolder: (itemId: TId, targetFolder: string) => void;
   emptyText: string;
 }
 
@@ -44,7 +44,7 @@ function normFolder(raw?: string | null): string {
     .join('/');
 }
 
-export function ResearchFolderTree<T extends FolderTreeItem>({
+export function ResearchFolderTree<T extends FolderTreeItem<TId>, TId extends string | number = T['id']>({
   scope,
   folders,
   items,
@@ -54,21 +54,21 @@ export function ResearchFolderTree<T extends FolderTreeItem>({
   onDeleteFolder,
   onDropItemToFolder,
   emptyText,
-}: ResearchFolderTreeProps<T>) {
+}: ResearchFolderTreeProps<T, TId>) {
   const { tr } = useI18n();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [dragOverFolder, setDragOverFolder] = useState<string | null>(null);
   const dragMime = `application/x-h2n5-${scope}-id`;
 
   const { rootItems, rootNodes } = useMemo(() => {
-    const nodeMap = new Map<string, TreeNode<T>>();
+    const nodeMap = new Map<string, TreeNode<T, TId>>();
 
-    const ensureNode = (fullPath: string): TreeNode<T> => {
+    const ensureNode = (fullPath: string): TreeNode<T, TId> => {
       const existing = nodeMap.get(fullPath);
       if (existing) return existing;
       const parts = fullPath.split('/');
       const name = parts[parts.length - 1];
-      const node: TreeNode<T> = {
+      const node: TreeNode<T, TId> = {
         name,
         fullPath,
         children: [],
@@ -101,14 +101,14 @@ export function ResearchFolderTree<T extends FolderTreeItem>({
       }
     }
 
-    const topNodes: TreeNode<T>[] = [];
+    const topNodes: TreeNode<T, TId>[] = [];
     for (const node of nodeMap.values()) {
       if (!node.fullPath.includes('/')) {
         topNodes.push(node);
       }
     }
 
-    const sortAndCount = (node: TreeNode<T>): number => {
+    const sortAndCount = (node: TreeNode<T, TId>): number => {
       node.children.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
       let sum = node.items.length;
       for (const ch of node.children) {
@@ -140,9 +140,13 @@ export function ResearchFolderTree<T extends FolderTreeItem>({
     setDragOverFolder(null);
     if (!rawId) return;
     e.preventDefault();
+    if (scope === 'study-sets') {
+      onDropItemToFolder(rawId as TId, targetPath);
+      return;
+    }
     const numId = Number(rawId);
     if (Number.isFinite(numId) && numId > 0) {
-      onDropItemToFolder(numId, targetPath);
+      onDropItemToFolder(numId as TId, targetPath);
     }
   };
 

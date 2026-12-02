@@ -43,9 +43,9 @@ export function fmtNum(v: number | null | undefined, decimals = 1): string {
   return v.toFixed(decimals);
 }
 
-export function fmtInt(v: number | null | undefined): string {
+export function fmtInt(v: number | null | undefined, lang: UiLang = getActiveUiLang()): string {
   if (v == null || !Number.isFinite(v)) return '--';
-  return Math.round(v).toLocaleString('ru-RU');
+  return Math.round(v).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU');
 }
 
 export function fmtSigned(v: number | null | undefined, decimals = 2, suffix = ''): string {
@@ -89,13 +89,13 @@ export function currencySymbol(currency?: string | null): string {
   }
 }
 
-export function fmtMoney(v: number | null | undefined, currency = 'usd'): string {
+export function fmtMoney(v: number | null | undefined, currency = 'usd', lang: UiLang = getActiveUiLang()): string {
   if (v == null || !Number.isFinite(v)) return '--';
   const sym = currencySymbol(currency);
   const abs = Math.abs(v);
   const sign = v < 0 ? '−' : '';
   if (!sym) {
-    return `${sign}${Math.round(abs).toLocaleString('ru-RU')}`;
+    return `${sign}${Math.round(abs).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')}`;
   }
   const formatted = abs >= 1000 ? abs.toFixed(0) : abs >= 100 ? abs.toFixed(1) : abs.toFixed(2);
   return `${sign}${sym}${formatted}`;
@@ -165,7 +165,7 @@ export function roomLabel(room: string): string {
     clubgg: 'ClubGG',
     suprema: 'Suprema',
     clawpoker: 'ClawPoker',
-    unknown: 'Другой',
+    unknown: getActiveUiLang() === 'en' ? 'Other' : 'Другой',
   };
   return map[key] ?? room;
 }

@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { FolderDown, Pencil, Plus, Search, Trash2, Users } from 'lucide-react';
+import { ExternalLink, Plus, Search, Users } from 'lucide-react';
 import { api } from '../api/client';
 import type { AliasDto, CohortDto, PlayerDto, SubjectSpec } from '../api/types';
 import { useI18n } from '../i18n';
-import { cleanPath, fmtInt, fmtPct, fmtSigned, roomLabel } from '../utils/format';
+import { fmtInt, fmtPct, fmtSigned, roomLabel } from '../utils/format';
 import { ALIAS_ROOM_OPTIONS, AliasEditorModal } from './AliasEditorModal';
+import { AliasListPane } from './AliasListPane';
+import { H2nAliasImportModal } from './H2nAliasImportModal';
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
 
@@ -25,6 +27,7 @@ interface SubjectPickerModalProps {
   aliases: AliasDto[];
   cohorts: CohortDto[];
   onSelect: (info: ActiveSubjectInfo) => void;
+  onDetachSubject?: (info: ActiveSubjectInfo) => void;
   onSubjectsChanged?: () => Promise<void>;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -41,20 +44,20 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   aliases,
   cohorts,
   onSelect,
+  onDetachSubject,
   onSubjectsChanged,
   onNotify,
 }) => {
   const { tr } = useI18n();
   const [tab, setTab] = useState<'players' | 'aliases' | 'cohorts'>('players');
   const [q, setQ] = useState('');
-  const [aliasQ, setAliasQ] = useState('');
   const [roomFilter, setRoomFilter] = useState('');
   const [players, setPlayers] = useState<PlayerDto[]>([]);
   const [total, setTotal] = useState(0);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [importingH2n, setImportingH2n] = useState(false);
+  const [h2nImportOpen, setH2nImportOpen] = useState(false);
   const loadMoreAbortRef = useRef<AbortController | null>(null);
 
   // Built-in multi-room Alias Creator / Editor right inside the Subject Picker
@@ -62,113 +65,29 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   const [editingAlias, setEditingAlias] = useState<AliasDto | null>(null);
 
   const activeAliasId = activeSubject?.spec.kind === 'alias' ? activeSubject.spec.alias_id : null;
+  const activeAliasIdRef = useRef(activeAliasId);
+  activeAliasIdRef.current = activeAliasId;
 
   // Reset search & smart initial tab on fresh open or DB switch
   useEffect(() => {
     if (open) {
       setQ('');
-      setAliasQ('');
       setRoomFilter('');
       setOffset(0);
-      setTab(activeAliasId != null ? 'aliases' : 'players');
+      setTab(activeAliasIdRef.current != null ? 'aliases' : 'players');
       setLoading(true);
     }
-  }, [open, dbKey, activeAliasId]);
+  }, [open, dbKey]);
 
   const selectAlias = (a: AliasDto) => {
     onSelect({
       spec: { kind: 'alias', alias_id: a.alias_id },
       label: a.name,
-      kindLabel: 'Алиас',
+      kindLabel: tr('Алиас', 'Alias'),
       hands: a.total_hands,
     });
     onClose();
   };
-
-  const handleDeleteAlias = async (a: AliasDto) => {
-    const ok = window.confirm(
-      tr(`Удалить алиас «${a.name}»?`, `Delete alias "${a.name}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteAlias(a.alias_id);
-      onNotify?.('info', tr(`Алиас «${a.name}» удалён`, `Alias "${a.name}" deleted`));
-      await onSubjectsChanged?.();
-    } catch (err: unknown) {
-      onNotify?.(
-        'bad',
-        err instanceof Error ? err.message : tr('Ошибка удаления алиаса', 'Failed to delete alias')
-      );
-    }
-  };
-
-  const handleImportH2nAliases = async () => {
-    let targetPath = h2nConfigPath.trim();
-    if (!targetPath) {
-      try {
-        const picked = await api.pickFolder({
-          title: tr('Папка Hand2Note 3 Config', 'Hand2Note 3 Config Folder'),
-        });
-        if (picked.cancelled || !picked.path) return;
-        targetPath = cleanPath(picked.path);
-        onChangeH2nConfigPath?.(targetPath);
-      } catch (err: unknown) {
-        onNotify?.(
-          'bad',
-          err instanceof Error ? err.message : tr('Не удалось выбрать папку H2N3 Config', 'Failed to select H2N3 Config folder')
-        );
-        return;
-      }
-    }
-    setImportingH2n(true);
-    try {
-      const res = await api.importH2nAliases(targetPath, []);
-      await onSubjectsChanged?.();
-      setTab('aliases');
-      onNotify?.(
-        res.imported > 0 ? 'good' : 'info',
-        res.imported > 0
-          ? tr(
-              `Импортировано алиасов: ${res.imported} (${res.total_member_links} связей)`,
-              `Imported ${res.imported} aliases (${res.total_member_links} links)`
-            )
-          : tr(
-              'В указанной папке H2N3 Config не найдено файлов .alias',
-              'No .alias files found in the selected H2N3 Config folder'
-            )
-      );
-    } catch (err: unknown) {
-      onNotify?.(
-        'bad',
-        err instanceof Error ? err.message : tr('Ошибка импорта алиасов H2N3', 'Failed to import H2N3 aliases')
-      );
-    } finally {
-      setImportingH2n(false);
-    }
-  };
-
-  const filteredAliases = useMemo(() => {
-    const needle = aliasQ.trim().toLowerCase();
-    const list = !needle
-      ? [...aliases]
-      : aliases.filter((a) => {
-          if (a.name.toLowerCase().includes(needle)) return true;
-          return a.members.some(
-            (m) =>
-              (m.player_name && m.player_name.toLowerCase().includes(needle)) ||
-              (m.room && m.room.toLowerCase().includes(needle))
-          );
-        });
-    return list.sort((a, b) => {
-      const ha = a.total_hands ?? 0;
-      const hb = b.total_hands ?? 0;
-      if (ha !== hb) return hb - ha;
-      const ma = a.matched_members ?? 0;
-      const mb = b.matched_members ?? 0;
-      if (ma !== mb) return mb - ma;
-      return a.name.localeCompare(b.name);
-    });
-  }, [aliases, aliasQ]);
 
   const quickAliases = useMemo(() => {
     return [...aliases].sort((a, b) => {
@@ -392,34 +311,6 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                   onChange={setRoomFilter}
                 />
               </>
-            ) : tab === 'aliases' ? (
-              <>
-                <div style={{ position: 'relative', flex: '1 1 180px', display: 'flex', alignItems: 'center' }}>
-                  <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)' }} />
-                  <input
-                    className="pd-input"
-                    style={{ width: '100%', paddingLeft: 28 }}
-                    value={aliasQ}
-                    onChange={(e) => setAliasQ(e.target.value)}
-                    placeholder={tr('Поиск алиасов по названию или нику…', 'Filter aliases by name or nick…')}
-                    autoFocus
-                  />
-                </div>
-                <button
-                  type="button"
-                  className="pd-btn sm"
-                  disabled={importingH2n}
-                  onClick={() => void handleImportH2nAliases()}
-                  title={
-                    h2nConfigPath.trim()
-                      ? tr(`Импортировать .alias из ${h2nConfigPath}`, `Import .alias from ${h2nConfigPath}`)
-                      : tr('Выбрать папку Hand2Note 3 Config и импортировать .alias', 'Select Hand2Note 3 Config folder & import .alias')
-                  }
-                >
-                  <FolderDown size={13} />
-                  {importingH2n ? tr('Импорт…', 'Importing…') : tr('Импорт H2N3', 'Import H2N3')}
-                </button>
-              </>
             ) : null}
           </div>
 
@@ -434,6 +325,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                     <th className="num">VPIP / PFR</th>
                     <th className="num">bb/100</th>
                     <th className="num">EV bb/100</th>
+                    {onDetachSubject ? <th style={{ width: 34 }} /> : null}
                   </tr>
                 </thead>
                 <tbody>
@@ -483,23 +375,44 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                       >
                         {fmtSigned(p.ev_bb_per_100, 1)}
                       </td>
+                      {onDetachSubject ? (
+                        <td style={{ textAlign: 'right', paddingRight: 6 }}>
+                          <button
+                            type="button"
+                            className="pd-btn xs ghost icon-only"
+                            title={tr('Открыть попап игрока в отдельном окне', 'Open player popup in separate window')}
+                            aria-label={tr(`Открыть ${p.name} в новом окне`, `Pop out ${p.name}`)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onDetachSubject({
+                                spec: { kind: 'player', player_id: p.player_id },
+                                label: `${p.name} (${roomLabel(p.room)})`,
+                                kindLabel: tr('Игрок', 'Player'),
+                                hands: p.hands,
+                              });
+                            }}
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                        </td>
+                      ) : null}
                     </tr>
                   ))}
                   {loading ? (
                     <tr>
-                      <td colSpan={6} className="dim" style={{ textAlign: 'center', padding: 20 }}>
+                      <td colSpan={onDetachSubject ? 7 : 6} className="dim" style={{ textAlign: 'center', padding: 20 }}>
                         {tr('Поиск игроков по базе…', 'Searching players…')}
                       </td>
                     </tr>
                   ) : players.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="dim" style={{ textAlign: 'center', padding: 20 }}>
+                      <td colSpan={onDetachSubject ? 7 : 6} className="dim" style={{ textAlign: 'center', padding: 20 }}>
                         {tr('Игроки не найдены', 'No players found')}
                       </td>
                     </tr>
                   ) : players.length < total ? (
                     <tr>
-                      <td colSpan={6} style={{ textAlign: 'center', padding: 8 }}>
+                      <td colSpan={onDetachSubject ? 7 : 6} style={{ textAlign: 'center', padding: 8 }}>
                         <button
                           type="button"
                           className="pd-btn xs ghost"
@@ -522,142 +435,88 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
           ) : null}
 
           {tab === 'aliases' ? (
-            <div style={{ display: 'grid', gap: 6, maxHeight: 400, overflowY: 'auto' }}>
-              {filteredAliases.map((a) => {
-                const isAct = a.alias_id === activeAliasId;
-                const matched = a.matched_members ?? a.members.filter((m) => m.player_id != null).length;
-                const totalH = a.total_hands ?? 0;
-                return (
-                  <div
-                    key={a.alias_id}
-                    style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto auto', gap: 5, alignItems: 'center' }}
-                  >
-                    <button
-                      type="button"
-                      className={`hlist-row ${isAct ? 'active' : ''}`}
-                      style={{
-                        gridTemplateColumns: 'minmax(0, 1fr) auto',
-                        borderColor: isAct ? 'var(--accent-border)' : undefined,
-                        background: isAct ? 'var(--accent-bg)' : undefined,
-                      }}
-                      onClick={() => selectAlias(a)}
-                    >
-                      <div className="hlist-meta">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
-                          <b>{a.name}</b>
-                          <span className="faint num" style={{ fontSize: 11.5 }}>
-                            {totalH > 0
-                              ? tr(
-                                  `${matched}/${a.members.length} в базе · ${fmtInt(totalH)} рук`,
-                                  `${matched}/${a.members.length} in DB · ${fmtInt(totalH)} hands`
-                                )
-                              : tr(
-                                  `${a.members.length} ник. · 0 рук в этой базе`,
-                                  `${a.members.length} nicks · 0 hands in this DB`
-                                )}
-                          </span>
-                        </div>
-                        <small>
-                          {a.members
-                            .slice(0, 6)
-                            .map((m) => (m.room ? `${m.player_name} (${roomLabel(m.room)})` : m.player_name))
-                            .join(', ')}
-                          {a.members.length > 6 ? ` +${a.members.length - 6}` : ''}
-                        </small>
-                      </div>
-                      <span className={`pd-badge ${isAct ? 'green' : 'gold'}`}>
-                        {isAct ? tr('Активен', 'Active') : tr('Выбрать', 'Select')}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-btn sm ghost icon-only"
-                      title={tr('Редактировать состав алиаса', 'Edit alias members')}
-                      aria-label={tr(`Редактировать ${a.name}`, `Edit ${a.name}`)}
-                      onClick={() => {
-                        setEditingAlias(a);
-                        setAliasEditorOpen(true);
-                      }}
-                    >
-                      <Pencil size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-btn sm ghost-danger icon-only"
-                      title={tr('Удалить алиас', 'Delete alias')}
-                      aria-label={tr(`Удалить ${a.name}`, `Delete ${a.name}`)}
-                      onClick={() => void handleDeleteAlias(a)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                );
-              })}
-              {aliases.length > 0 && filteredAliases.length === 0 ? (
-                <div className="pd-empty">
-                  {tr('По этому запросу алиасов не найдено.', 'No aliases match your search.')}
-                </div>
-              ) : null}
-              {aliases.length === 0 ? (
-                <div className="pd-empty" style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
-                  <span>
-                    {tr(
-                      'Алиасов пока нет. Объедините несколько ников в один профиль.',
-                      'No aliases yet. Combine multiple nicknames into one profile.'
-                    )}
-                  </span>
-                  <div style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
-                    <button
-                      type="button"
-                      className="pd-btn sm gold"
-                      onClick={() => {
-                        setEditingAlias(null);
-                        setAliasEditorOpen(true);
-                      }}
-                    >
-                      <Plus size={13} />
-                      {tr('Создать первый алиас', 'Create First Alias')}
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-btn sm"
-                      disabled={importingH2n}
-                      onClick={() => void handleImportH2nAliases()}
-                    >
-                      <FolderDown size={13} />
-                      {tr('Импортировать из H2N3', 'Import from H2N3')}
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-            </div>
+            <AliasListPane
+              aliases={aliases}
+              activeAliasId={activeAliasId}
+              maxHeight={360}
+              autoFocusSearch
+              onSelectAlias={selectAlias}
+              onEditAlias={(a) => {
+                setEditingAlias(a);
+                setAliasEditorOpen(true);
+              }}
+              onDetachAlias={
+                onDetachSubject
+                  ? (a) =>
+                      onDetachSubject({
+                        spec: { kind: 'alias', alias_id: a.alias_id },
+                        label: a.name,
+                        kindLabel: tr('Алиас', 'Alias'),
+                        hands: a.total_hands,
+                      })
+                  : undefined
+              }
+              onCreateAlias={() => {
+                setEditingAlias(null);
+                setAliasEditorOpen(true);
+              }}
+              onOpenH2nImport={() => setH2nImportOpen(true)}
+              onDeleted={onSubjectsChanged}
+              onNotify={(tone, msg) => onNotify?.(tone, msg)}
+            />
           ) : null}
 
           {tab === 'cohorts' ? (
             <div style={{ display: 'grid', gap: 6, maxHeight: 400, overflowY: 'auto' }}>
               {cohorts.map((c) => (
-                <button
+                <div
                   key={c.cohort_id}
-                  type="button"
-                  className="hlist-row"
-                  style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}
-                  onClick={() => {
-                    onSelect({
-                      spec: { kind: 'cohort', cohort_id: c.cohort_id },
-                      label: c.name,
-                      kindLabel: 'Когорта',
-                    });
-                    onClose();
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: onDetachSubject ? 'minmax(0, 1fr) auto' : 'minmax(0, 1fr)',
+                    gap: 5,
+                    alignItems: 'center',
                   }}
                 >
-                  <div className="hlist-meta">
-                    <b>{c.name}</b>
-                    <small>
-                      {c.mode === 'dynamic' ? tr('Динамическая', 'Dynamic') : tr('Вручную', 'Manual')} · {fmtInt(c.member_count)} {tr('игроков', 'players')}
-                    </small>
-                  </div>
-                  <span className="pd-badge gold">{tr('Выбрать', 'Select')}</span>
-                </button>
+                  <button
+                    type="button"
+                    className="hlist-row"
+                    style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}
+                    onClick={() => {
+                      onSelect({
+                        spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                        label: c.name,
+                        kindLabel: tr('Когорта', 'Cohort'),
+                      });
+                      onClose();
+                    }}
+                  >
+                    <div className="hlist-meta">
+                      <b>{c.name}</b>
+                      <small>
+                        {c.mode === 'dynamic' ? tr('Динамическая', 'Dynamic') : tr('Вручную', 'Manual')} · {fmtInt(c.member_count)} {tr('игроков', 'players')}
+                      </small>
+                    </div>
+                    <span className="pd-badge gold">{tr('Выбрать', 'Select')}</span>
+                  </button>
+                  {onDetachSubject ? (
+                    <button
+                      type="button"
+                      className="pd-btn sm ghost icon-only"
+                      title={tr('Открыть попап когорты в отдельном окне', 'Open cohort popup in separate window')}
+                      aria-label={tr(`Открыть ${c.name} в новом окне`, `Pop out ${c.name}`)}
+                      onClick={() =>
+                        onDetachSubject({
+                          spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                          label: c.name,
+                          kindLabel: tr('Когорта', 'Cohort'),
+                        })
+                      }
+                    >
+                      <ExternalLink size={13} />
+                    </button>
+                  ) : null}
+                </div>
               ))}
               {cohorts.length === 0 ? (
                 <div className="pd-empty">
@@ -671,6 +530,18 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
           ) : null}
         </div>
       </Modal>
+
+      <H2nAliasImportModal
+        open={h2nImportOpen}
+        onClose={() => setH2nImportOpen(false)}
+        h2nConfigPath={h2nConfigPath}
+        onChangeH2nConfigPath={onChangeH2nConfigPath}
+        onImported={async () => {
+          await onSubjectsChanged?.();
+          setTab('aliases');
+        }}
+        onNotify={(tone, msg) => onNotify?.(tone, msg)}
+      />
 
       <AliasEditorModal
         open={aliasEditorOpen}

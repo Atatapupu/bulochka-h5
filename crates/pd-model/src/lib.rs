@@ -472,4 +472,87 @@ mod tests {
             "BB checked preflop and called/bet only postflop -> must NOT set pf_flags::VPIP"
         );
     }
+
+    #[test]
+    fn canonicalize_quarantines_out_of_order_turn_before_flop() {
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("As").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("2c").unwrap(),
+                Card::parse("9h").unwrap(),
+            ],
+        );
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "turn_before_flop_raw".into(),
+            tournament_id: None,
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Btn".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Bb".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 20_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 50_000),
+            ],
+            boards: bs,
+            raw_text: "turn_before_flop_raw".into(),
+        };
+        let err = canonicalize_and_verify(raw, 4, 1)
+            .expect_err("Turn event preceding Flop event must quarantine");
+        assert!(matches!(err, QuarantineReason::InvalidAction(_)));
+    }
 }

@@ -24,8 +24,35 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
   - `pd-antifraud`: Declarative multi-layer screening profiles with explainable evidence hands (`--` / `NO_DATA` instead of zero-imputation).
   - `pd-ffi` & `bindings/python`: C ABI shared library (`pokerdesk.dll`) and `ctypes` Python SDK.
   - `pd-server` & `pd-desktop`: Local HTTP/WebSocket API + native Windows WebView2 shell.
-- **Frontend (`ui/`):** React + TypeScript UI embedded cleanly into the desktop binary.
+- **Frontend (`ui/`):** React + TypeScript UI (offline bundled Archivo fonts, zero external CDN requests) shipped alongside the native desktop binary in `ui/dist/`.
 - **Native Windows Installer (`crates/pd-installer/`):** Declarative per-user WiX Toolset v5 `.msi` package (`Hand2Note5-Setup-<version>.msi`) installing to `%LOCALAPPDATA%\Programs\Hand2Note 5` without admin elevation.
+
+---
+
+## Network Privacy & Optional Services
+
+- Core application, `.pddb` storage, stat compiler, popup evaluation, Anti-Fraud, and the offline Python SDK run **100% locally with zero telemetry**.
+- Outbound HTTPS traffic happens only on explicit user action:
+  - checking or downloading signed releases from `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`, or `updates.bulochka.gg`;
+  - connecting an optional [bulochka.gg](https://bulochka.gg) account for AI hand evaluation and study-set cloud sync.
+
+---
+
+## Memory Guidance for Very Large Databases (`v5.0.43`)
+
+- Databases up to **50–100M hands** run smoothly on typical 16–32 GB RAM workstations.
+- Importing or compacting very large **>100M–500M+ hand** collections currently holds an in-memory dedup index and requires higher system RAM until `v5.0.44` introduces the disk-backed sharded `DedupStore`.
+
+---
+
+## What's New in `v5.0.43`
+
+- **Security Hardening:** Strict localhost `Host` / `Origin` / `Sec-Fetch-Site` / `Referer` enforcement blocking cross-site browser requests and DNS rebinding, strict `https://bulochka.gg` API allowlist, offline bundled `Archivo 800` fonts, and bundled `AGPL-3.0` `LICENSE`.
+- **Detached Popup Windows:** Pop out any player, alias, cohort, or pool popup into its own window for side-by-side comparison, complete with an independent subject picker and live `BroadcastChannel` **`Sync Tabs`** mode.
+- **Strict Street-Order Quarantine & Math Fixes:** Malformed hand histories with out-of-order streets (e.g. Turn before Flop) or invalid boards now go directly to visible Quarantine; fixed ClubGG `Meta` street replay stops, batch `need_after_hero_fold` independence, `cashout_fee_units` imbalance masking, and multi-room archive framing (`Chico`, `WPTGlobal`, `Suprema`).
+- **Aliases Bulk UX & Selective H2N3 Import:** Unified alias pane with `All` / `With hands` / `Empty` chips, Shift+click range checkboxes, sticky batch delete via dark confirmation modal, multi-line nick entry, and selective `.alias` preview before importing from Hand2Note 3.
+- **Study Spots Folders & `bulochka.gg` Cloud Sync:** Nested folders with drag-and-drop, pinned **Single Evaluations**, and bidirectional cloud sync for `/evaluate` records and thematic study sets.
+- **UI Polish & Full RU/EN Localization:** React `ErrorBoundary`, non-zero `--` honest missing-data rendering, responsive numeric inputs, and complete RU/EN translation sync across windows.
 
 ---
 
@@ -33,7 +60,7 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 Official Windows installers are built publicly on GitHub Actions ([`.github/workflows/release-windows.yml`](.github/workflows/release-windows.yml)) with reproducible build path remapping, SLSA build provenance attestations, and offline Ed25519 manifest signing (`pd-sign`).
 
-- **Auto-updater behavior:** The app checks `latest.json`, verifies the pinned Key ID, checks the Ed25519 signature (`h2n5-update-manifest-v1`), validates HTTPS download origins (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`), and verifies the `.msi` SHA-256 digest before launching `msiexec`. Updates **never** download or install silently without an explicit click.
+- **Auto-updater behavior:** The app checks `latest.json`, verifies the pinned Key ID, checks the Ed25519 signature (`h2n5-update-manifest-v1`), validates HTTPS download origins (`github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`, `updates.bulochka.gg`), and verifies the `.msi` SHA-256 digest before launching `msiexec`. Updates **never** download or install silently without an explicit click.
 - **Pinned Offline Release Signing Key:**
   - Key ID: `c7ade72c`
   - Public Key (Base64): `s2JsC4gXSJ+0pIe0qwA5XxlDZwJvwXFbUEtZ/ILAs/8=`

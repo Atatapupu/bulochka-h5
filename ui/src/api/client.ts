@@ -2,6 +2,7 @@
  * PokerDesk Typed HTTP API Client (matched 100% to docs/API-CONTRACT.md)
  * ============================================================================ */
 
+import { getActiveUiLang } from '../i18n';
 import type {
   AddStatToPopupRequest,
   AddStatToPopupResponse,
@@ -16,6 +17,7 @@ import type {
   AutoImportScanNowResponse,
   AutoImportStatusResponse,
   BackfillTournamentsResponse,
+  BatchDeleteAliasesResponse,
   BulochkaBadgeRecord,
   BulochkaEvaluateHandResponse,
   BulochkaCabinetState,
@@ -24,6 +26,7 @@ import type {
   BulochkaStatusDto,
   BulochkaStudySetRecord,
   BulochkaUploadRecord,
+  CloudStudySyncResponse,
   SyncCabinetResponse,
   CohortDto,
   CohortRule,
@@ -85,6 +88,7 @@ import type {
   StatsInspectResponse,
   StatsPreviewRequest,
   StatsPreviewResponse,
+  StudyFoldersResponse,
   StudySetDetailResponse,
   StudySetPreviewRequest,
   StudySetPreviewResponse,
@@ -123,7 +127,10 @@ async function requestJson<T>(
 
   if (!res.ok) {
     let code = 'HTTP_ERROR';
-    let message = `Ошибка сервера (${res.status})`;
+    let message =
+      getActiveUiLang() === 'en'
+        ? `Server error (${res.status})`
+        : `Ошибка сервера (${res.status})`;
     try {
       const payload = (await res.json()) as {
         error?: { code?: string; message?: string };
@@ -410,6 +417,12 @@ export const api = {
       method: 'DELETE',
     }),
 
+  batchDeleteAliases: (aliasIds: number[]) =>
+    requestJson<BatchDeleteAliasesResponse>('/api/aliases/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ alias_ids: aliasIds }),
+    }),
+
   importH2nAliases: (configPath: string, aliasNames: string[] = []) =>
     requestJson<AliasImportH2nResponse>('/api/aliases/import-h2n', {
       method: 'POST',
@@ -519,7 +532,13 @@ export const api = {
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
-      throw new ApiError(res.status, 'EXPORT_ERROR', `Не удалось экспортировать .xlsx (${res.status})`);
+      throw new ApiError(
+        res.status,
+        'EXPORT_ERROR',
+        getActiveUiLang() === 'en'
+          ? `Failed to export .xlsx (${res.status})`
+          : `Не удалось экспортировать .xlsx (${res.status})`
+      );
     }
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
@@ -602,6 +621,7 @@ export const api = {
     mode?: 'plain' | 'table' | 'both';
     unit?: 'bb' | 'cash';
     mask?: boolean;
+    db_path?: string | null;
     title?: string;
   }) =>
     requestJson<{
@@ -620,8 +640,34 @@ export const api = {
         mode: payload.mode ?? 'plain',
         unit: payload.unit ?? 'bb',
         mask: Boolean(payload.mask),
+        db_path: payload.db_path ?? null,
         title: payload.title,
       }),
+    }),
+
+  openPopupWindow: (payload: {
+    popup_id: number;
+    page_id?: string | null;
+    subject_kind?: string | null;
+    player_id?: number | null;
+    alias_id?: number | null;
+    cohort_id?: number | null;
+    subject_label?: string | null;
+    filter_json?: string | null;
+    db_path?: string | null;
+    zoom?: number | null;
+    title?: string | null;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      native: boolean;
+      window_id: number | null;
+      query: string;
+      width: number;
+      height: number;
+    }>('/api/windows/popup', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>
@@ -634,7 +680,7 @@ export const api = {
     windowId: number,
     width: number,
     height: number,
-    opts?: { mode?: string; auto_fit?: boolean }
+    opts?: { mode?: 'plain' | 'table' | 'both' | 'popup' | string; auto_fit?: boolean }
   ) =>
     requestJson<{ ok: boolean }>(`/api/windows/${windowId}/resize`, {
       method: 'POST',
@@ -1128,6 +1174,39 @@ export const api = {
       `/api/bulochka/study-sets/${encodeURIComponent(setId)}`,
       { method: 'DELETE' }
     ),
+
+  bulochkaStudyFolders: () =>
+    requestJson<StudyFoldersResponse>('/api/bulochka/study-folders'),
+
+  bulochkaCreateStudyFolder: (folder: string) =>
+    requestJson<StudyFoldersResponse>('/api/bulochka/study-folders', {
+      method: 'POST',
+      body: JSON.stringify({ folder }),
+    }),
+
+  bulochkaRenameStudyFolder: (oldFolder: string, newFolder: string) =>
+    requestJson<StudyFoldersResponse>('/api/bulochka/study-folders', {
+      method: 'PUT',
+      body: JSON.stringify({ old_folder: oldFolder, new_folder: newFolder }),
+    }),
+
+  bulochkaDeleteStudyFolder: (folder: string) =>
+    requestJson<StudyFoldersResponse>('/api/bulochka/study-folders', {
+      method: 'DELETE',
+      body: JSON.stringify({ folder }),
+    }),
+
+  bulochkaMoveStudySetFolder: (setId: string, folder: string) =>
+    requestJson<{ updated: boolean; set_id: string; folder: string; folders: string[] }>(
+      `/api/bulochka/study-sets/${encodeURIComponent(setId)}/folder`,
+      { method: 'PATCH', body: JSON.stringify({ folder }) }
+    ),
+
+  bulochkaSyncStudySetsCloud: (force = false) =>
+    requestJson<CloudStudySyncResponse>('/api/bulochka/study-sets/sync', {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
 
   /* Verified Signed Updates (Ed25519 + SHA-256) */
   getUpdateStatus: () => requestJson<UpdateStatusDto>('/api/updates/status'),

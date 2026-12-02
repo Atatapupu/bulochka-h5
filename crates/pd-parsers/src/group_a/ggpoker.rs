@@ -22,7 +22,7 @@ use crate::group_a::ps_common::{
     extract_header_timestamp, extract_table_name_fast, find_seat_by_name, merge_hole_cards,
     parse_bracket_cards, parse_buyin_cents, parse_leading_units, parse_level, parse_ps_seat_line,
     parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
-    split_actor_space,
+    split_actor_space, StreetProgression,
 };
 use crate::RoomParser;
 
@@ -221,6 +221,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
     let mut current_street = Street::Preflop;
     let mut showdown_board_idx: u8 = 0;
     let mut in_summary = false;
@@ -291,10 +292,12 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         // Street markers
         if l.starts_with("*** ") {
             if l == "*** HOLE CARDS ***" {
+                street_prog.on_hole_cards()?;
                 current_street = Street::Preflop;
                 continue;
             }
             if let Some(bidx) = parse_gg_showdown(l) {
+                street_prog.on_showdown(bidx as usize)?;
                 current_street = Street::Showdown;
                 showdown_board_idx = bidx;
                 if bidx >= 1 {
@@ -306,9 +309,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 if bidx >= 1 {
                     is_rit = true;
                 }
-                if !cards.is_empty() {
-                    boards.set_board(bidx, &cards);
-                }
+                street_prog.apply_street_board(bidx, st, &cards, &mut boards)?;
                 if bidx == 0 && st != current_street {
                     current_street = st;
                     street_put.fill(0);
@@ -821,8 +822,12 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     let mut cashout_fee_units: Units = 0;
     let remaining_gap = (pot_after_fees + splash_dropped_units) - total_collected;
+    let saw_cashout_keyword = contains_ascii_ci(raw_hand, b"cashout")
+        || contains_ascii_ci(raw_hand, b"cashed out")
+        || contains_ascii_ci(raw_hand, b"insurance");
     if !cashouts.is_empty() {
         let explicit_payout: Units = cashouts.iter().map(|&(_, p, _)| p).sum();
+        let explicit_fee_sum: Units = cashouts.iter().map(|&(_, _, f)| f).sum();
         for &(sidx, payout, _) in &cashouts {
             if payout > 0 {
                 events.push(RawEvent::simple(
@@ -833,8 +838,17 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 ));
             }
         }
-        cashout_fee_units = remaining_gap - explicit_payout;
-    } else if remaining_gap > 100
+        let delta = remaining_gap - explicit_payout;
+        if delta >= -explicit_payout - 150
+            && delta <= (pot_after_fees + splash_dropped_units).max(0) + 150
+            && (total_collected > 0
+                || explicit_fee_sum == 0
+                || explicit_payout + explicit_fee_sum <= pot_after_fees + splash_dropped_units + 150)
+        {
+            cashout_fee_units = delta;
+        }
+    } else if saw_cashout_keyword
+        && remaining_gap > 100
         && had_allin
         && total_collected > 0
         && remaining_gap < pot_after_fees + splash_dropped_units

@@ -319,7 +319,12 @@ export function canMergeRect(page: RawPopupPage, panelIdx: number, rect: GridRec
   return true;
 }
 
-export function mergeRectCells(page: RawPopupPage, panelIdx: number, rect: GridRect): RawPopupPage {
+export function mergeRectCells(
+  page: RawPopupPage,
+  panelIdx: number,
+  rect: GridRect,
+  lang: 'ru' | 'en' = 'ru'
+): RawPopupPage {
   if (!canMergeRect(page, panelIdx, rect)) return page;
   const inside = page.cells
     .filter((c) => cellPanelIdx(c) === panelIdx && rectContains(rect, cellRect(c)))
@@ -337,7 +342,7 @@ export function mergeRectCells(page: RawPopupPage, panelIdx: number, rect: GridR
         row_span: rect.r1 - rect.r0 + 1,
         col_span: rect.c1 - rect.c0 + 1,
       }
-    : makeTextCell(rect.r0, rect.c0, 'Секция', {
+    : makeTextCell(rect.r0, rect.c0, lang === 'en' ? 'Section' : 'Секция', {
         panelIdx,
         rowSpan: rect.r1 - rect.r0 + 1,
         colSpan: rect.c1 - rect.c0 + 1,
@@ -517,25 +522,27 @@ export function buildBlankPage(index: number, title: string, rows = 8, cols = 6)
 
 export function buildTemplatePopup(
   kind: PopupTemplateKind,
-  customName?: string
+  customName?: string,
+  lang: 'ru' | 'en' = 'ru'
 ): RawPopupLayout {
+  const en = lang === 'en';
   const name =
     customName?.trim() ||
     (kind === 'blocks'
-      ? 'Мой рабочий попап'
+      ? (en ? 'My Working Popup' : 'Мой рабочий попап')
       : kind === 'table'
-        ? 'Таблица по улицам'
+        ? (en ? 'Street Breakdown Table' : 'Таблица по улицам')
         : kind === 'matrix'
-          ? 'Позиционная матрица'
-          : 'Новый попап');
+          ? (en ? 'Position Matrix' : 'Позиционная матрица')
+          : (en ? 'New Popup' : 'Новый попап'));
 
   const pages: RawPopupPage[] = [];
 
   if (kind === 'blocks') {
     const cells: RawPopupCell[] = [
-      makeTextCell(0, 0, 'Общие', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
-      makeTextCell(0, 3, 'Префлоп', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
-      makeTextCell(0, 6, 'Постфлоп', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(0, 0, en ? 'General' : 'Общие', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(0, 3, en ? 'Preflop' : 'Префлоп', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(0, 6, en ? 'Postflop' : 'Постфлоп', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
     ];
     const colA: Array<[string, string, string | null, PopupColorRange[]?]> = [
       ['Hands', 'HANDS', 'count'],
@@ -591,10 +598,11 @@ export function buildTemplatePopup(
       cells.push(makeTextCell(r, 6, lbl));
       cells.push(makeBoundStatCell(r, 7, key, { label: lbl }));
     });
+    const overviewTitle = en ? 'Overview' : 'Обзор';
     pages.push({
       id: 'page_1',
-      title: 'Обзор',
-      path: 'Обзор',
+      title: overviewTitle,
+      path: overviewTitle,
       tab_id: 1,
       rows: 10,
       cols: 8,
@@ -602,11 +610,11 @@ export function buildTemplatePopup(
     });
   } else if (kind === 'table') {
     const cells: RawPopupCell[] = [
-      makeTextCell(0, 0, 'Постфлоп по улицам', {
+      makeTextCell(0, 0, en ? 'Postflop by Street' : 'Постфлоп по улицам', {
         colSpan: 4,
         style: EDITOR_STYLE_PRESETS.header(),
       }),
-      makeTextCell(1, 0, 'Линия', { style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(1, 0, en ? 'Line' : 'Линия', { style: EDITOR_STYLE_PRESETS.header() }),
       makeTextCell(1, 1, 'Flop', { style: EDITOR_STYLE_PRESETS.header() }),
       makeTextCell(1, 2, 'Turn', { style: EDITOR_STYLE_PRESETS.header() }),
       makeTextCell(1, 3, 'River', { style: EDITOR_STYLE_PRESETS.header() }),
@@ -628,10 +636,11 @@ export function buildTemplatePopup(
       if (t) cells.push(makeBoundStatCell(r, 2, t, { label: `${lbl} Turn` }));
       if (rv) cells.push(makeBoundStatCell(r, 3, rv, { label: `${lbl} River` }));
     });
+    const streetsTitle = en ? 'Streets' : 'По улицам';
     pages.push({
       id: 'page_1',
-      title: 'По улицам',
-      path: 'По улицам',
+      title: streetsTitle,
+      path: streetsTitle,
       tab_id: 1,
       rows: 10,
       cols: 4,
@@ -641,11 +650,11 @@ export function buildTemplatePopup(
     const positions = ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
     const rfiKeys = ['RFI_UTG', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null];
     const cells: RawPopupCell[] = [
-      makeTextCell(0, 0, 'Позиции', {
+      makeTextCell(0, 0, en ? 'Positions' : 'Позиции', {
         colSpan: 8,
         style: EDITOR_STYLE_PRESETS.header(),
       }),
-      makeTextCell(1, 0, 'Позиция', { style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(1, 0, en ? 'Position' : 'Позиция', { style: EDITOR_STYLE_PRESETS.header() }),
       makeTextCell(2, 0, 'RFI'),
       makeTextCell(3, 0, 'BB Fold vs Steal'),
       makeTextCell(4, 0, 'BB Call vs Steal'),
@@ -662,17 +671,18 @@ export function buildTemplatePopup(
     cells.push(makeBoundStatCell(3, 7, 'BB_FOLD_VS_STEAL', { label: 'BB Fold vs Steal' }));
     cells.push(makeBoundStatCell(4, 7, 'BB_CALL_VS_STEAL', { label: 'BB Call vs Steal' }));
     cells.push(makeBoundStatCell(5, 7, 'BB_3BET_VS_STEAL', { label: 'BB 3B vs Steal' }));
+    const posTitle = en ? 'Positions' : 'Позиции';
     pages.push({
       id: 'page_1',
-      title: 'Позиции',
-      path: 'Позиции',
+      title: posTitle,
+      path: posTitle,
       tab_id: 1,
       rows: 6,
       cols: 8,
       cells,
     });
   } else {
-    pages.push(buildBlankPage(1, 'Вкладка 1', 8, 6));
+    pages.push(buildBlankPage(1, en ? 'Tab 1' : 'Вкладка 1', 8, 6));
   }
 
   return {
@@ -703,12 +713,15 @@ export function cleanCellStyleForSave(style: PopupCellStyle): PopupCellStyle {
   };
 }
 
-export function describeRawCellContent(content: RawCellKind): string {
+export function describeRawCellContent(
+  content: RawCellKind,
+  lang: 'ru' | 'en' = 'ru'
+): string {
   switch (content.kind) {
     case 'empty':
-      return 'Пусто';
+      return lang === 'en' ? 'Empty' : 'Пусто';
     case 'text':
-      return content.text || 'Текст';
+      return content.text || (lang === 'en' ? 'Text' : 'Текст');
     case 'bound_stat':
       return content.stat_key;
     case 'filter_stat':

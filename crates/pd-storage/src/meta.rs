@@ -319,7 +319,8 @@ CREATE TABLE IF NOT EXISTS quarantine_log (
     room_hint   TEXT NOT NULL,
     reason      TEXT NOT NULL,
     raw_snippet TEXT NOT NULL,
-    created_at  INTEGER NOT NULL
+    created_at  INTEGER NOT NULL,
+    fingerprint INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_quarantine_upload ON quarantine_log(upload_id);
 
@@ -444,6 +445,7 @@ CREATE INDEX IF NOT EXISTS idx_bulochka_study_set_hands_ord ON bulochka_study_se
 pub struct MetaStore {
     conn: Mutex<Connection>,
     has_research_folder_col: bool,
+    has_quarantine_fingerprint_col: bool,
     has_db_settings_table: bool,
     has_player_summary_table: bool,
     has_bulochka_study_tables: bool,
@@ -465,7 +467,7 @@ impl MetaStore {
         if !read_only {
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;
+                 PRAGMA synchronous = FULL;
                  PRAGMA wal_autocheckpoint = 16384;
                  PRAGMA temp_store = MEMORY;
                  PRAGMA cache_size = -65536;
@@ -497,6 +499,21 @@ impl MetaStore {
             )?;
             has_research_folder_col = true;
         }
+        let mut has_quarantine_fingerprint_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(quarantine_log)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "fingerprint")
+        };
+        if !has_quarantine_fingerprint_col && !read_only {
+            conn.execute(
+                "ALTER TABLE quarantine_log ADD COLUMN fingerprint INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            has_quarantine_fingerprint_col = true;
+        }
         let has_db_settings_table = conn
             .query_row(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='db_settings'",
@@ -517,6 +534,7 @@ impl MetaStore {
         Ok(Self {
             conn: Mutex::new(conn),
             has_research_folder_col,
+            has_quarantine_fingerprint_col,
             has_db_settings_table,
             has_player_summary_table,
             has_bulochka_study_tables,
@@ -527,6 +545,14 @@ impl MetaStore {
     #[inline]
     fn conn(&self) -> MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Run a passive SQLite WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`) so `-wal` frames
+    /// flush into `meta.sqlite` without blocking concurrent readers.
+    pub fn checkpoint_passive(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
     }
 
     pub fn journal_mode(&self) -> Result<String> {
@@ -694,11 +720,12 @@ impl MetaStore {
             // hand text is immediately inspectable in UI; full 4KB raw text is ALWAYS in `.jsonl`.
             let mut q_stmt = tx.prepare_cached(
                 "INSERT INTO quarantine_log (
-                    upload_id, source_path, room_hint, reason, raw_snippet, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    upload_id, source_path, room_hint, reason, raw_snippet, created_at, fingerprint
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for (idx, (room_hint, raw_snippet, reason)) in quarantined.iter().enumerate() {
                 let reason_str = reason.to_string();
+                let fp = quarantine_fingerprint(room_hint, &reason_str, raw_snippet) as i64;
                 let compact_snippet: String = if existing_q_count + (idx as u64) < 500 {
                     compact_quarantine_preview(raw_snippet, 2048)
                 } else {
@@ -711,6 +738,7 @@ impl MetaStore {
                     reason_str,
                     compact_snippet,
                     upload.created_at,
+                    fp,
                 ])?;
             }
         }
@@ -766,21 +794,43 @@ impl MetaStore {
     /// re-importing the exact same pack never duplicates already-logged broken hands.
     pub fn load_live_quarantine_fingerprints(&self) -> Result<HashSet<u64>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT q.room_hint, q.reason, q.raw_snippet
-             FROM quarantine_log q
-             JOIN uploads u ON u.upload_id = q.upload_id
-             WHERE u.tombstoned = 0",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let room: String = r.get(0)?;
-            let reason: String = r.get(1)?;
-            let snip: String = r.get(2)?;
-            Ok(quarantine_fingerprint(&room, &reason, &snip))
-        })?;
         let mut set = HashSet::new();
-        for r in rows {
-            set.insert(r?);
+        if self.has_quarantine_fingerprint_col {
+            let mut stmt = conn.prepare(
+                "SELECT q.fingerprint, q.room_hint, q.reason, q.raw_snippet
+                 FROM quarantine_log q
+                 JOIN uploads u ON u.upload_id = q.upload_id
+                 WHERE u.tombstoned = 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let fp_i64: i64 = r.get(0)?;
+                if fp_i64 != 0 {
+                    return Ok(fp_i64 as u64);
+                }
+                let room: String = r.get(1)?;
+                let reason: String = r.get(2)?;
+                let snip: String = r.get(3)?;
+                Ok(quarantine_fingerprint(&room, &reason, &snip))
+            })?;
+            for r in rows {
+                set.insert(r?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT q.room_hint, q.reason, q.raw_snippet
+                 FROM quarantine_log q
+                 JOIN uploads u ON u.upload_id = q.upload_id
+                 WHERE u.tombstoned = 0",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let room: String = r.get(0)?;
+                let reason: String = r.get(1)?;
+                let snip: String = r.get(2)?;
+                Ok(quarantine_fingerprint(&room, &reason, &snip))
+            })?;
+            for r in rows {
+                set.insert(r?);
+            }
         }
         Ok(set)
     }
@@ -825,11 +875,12 @@ impl MetaStore {
                 .unwrap_or(0);
             let mut q_stmt = tx.prepare_cached(
                 "INSERT INTO quarantine_log (
-                    upload_id, source_path, room_hint, reason, raw_snippet, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    upload_id, source_path, room_hint, reason, raw_snippet, created_at, fingerprint
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for (idx, (room_hint, raw_snippet, reason)) in quarantined.iter().enumerate() {
                 let reason_str = reason.to_string();
+                let fp = quarantine_fingerprint(room_hint, &reason_str, raw_snippet) as i64;
                 let compact_snippet: String = if existing_q + (idx as i64) < 250 {
                     compact_quarantine_preview(raw_snippet, 512)
                 } else {
@@ -842,6 +893,7 @@ impl MetaStore {
                     reason_str,
                     compact_snippet,
                     upload.created_at,
+                    fp,
                 ])?;
             }
         }
@@ -2194,24 +2246,30 @@ fn apply_summary_deltas_tx(
 }
 
 /// Stable 64-bit fingerprint for deduplicating repeated quarantine entries across re-imports.
-/// Uses `(room_hint, reason, first_line_trimmed)` so full vs header-truncated SQLite previews hash identically.
+/// Uses `(room_hint, reason, normalized snippet up to 4 KiB)` so distinct broken hands with
+/// identical generic headers do not collide.
 pub fn quarantine_fingerprint(room_hint: &str, reason: &str, raw_snippet: &str) -> u64 {
-    let header = raw_snippet.lines().next().unwrap_or("").trim();
-    let header_capped = if header.len() <= 160 {
-        header
+    const MAX_FP_BYTES: usize = 4096;
+    let trimmed = raw_snippet.trim();
+    let capped = if trimmed.len() <= MAX_FP_BYTES {
+        trimmed
     } else {
-        let mut end = 160;
-        while end > 0 && !header.is_char_boundary(end) {
+        let mut end = MAX_FP_BYTES;
+        while end > 0 && !trimmed.is_char_boundary(end) {
             end -= 1;
         }
-        &header[..end]
+        &trimmed[..end]
     };
-    let mut buf = Vec::with_capacity(room_hint.len() + reason.len() + header_capped.len() + 2);
+    let mut buf = Vec::with_capacity(room_hint.len() + reason.len() + capped.len() + 2);
     buf.extend_from_slice(room_hint.as_bytes());
     buf.push(0x1f);
     buf.extend_from_slice(reason.as_bytes());
     buf.push(0x1f);
-    buf.extend_from_slice(header_capped.as_bytes());
+    for b in capped.bytes() {
+        if b != b'\r' {
+            buf.push(b);
+        }
+    }
     xxhash_rust::xxh3::xxh3_64(&buf)
 }
 

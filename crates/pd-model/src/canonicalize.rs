@@ -227,37 +227,73 @@ pub fn canonicalize_and_verify(
         return Err(QuarantineReason::TooFewSeats);
     }
 
-    // Validate no duplicate dealt cards across seats and primary board
-    let mut seen_cards = [false; 52];
+    // Validate board lengths and duplicate dealt cards across hole cards and all boards
+    let num_boards = (raw.boards.num_boards as usize).clamp(1, 3);
+    for b in 0..num_boards {
+        let len = raw.boards.lens[b];
+        if !matches!(len, 0 | 3 | 4 | 5) {
+            return Err(QuarantineReason::ParseError(format!(
+                "invalid board #{b} card count {len}"
+            )));
+        }
+    }
+
+    let mut hole_seen = [false; 52];
     for s in &raw.seats {
         for &c in s.hole_cards.as_slice() {
             if c.is_valid() {
-                if seen_cards[c.0 as usize] {
+                if hole_seen[c.0 as usize] {
                     return Err(QuarantineReason::DuplicateCard(c.to_string()));
                 }
-                seen_cards[c.0 as usize] = true;
+                hole_seen[c.0 as usize] = true;
             }
         }
     }
-    for &c in raw.boards.board(0) {
-        if c.is_valid() {
-            if seen_cards[c.0 as usize] {
-                return Err(QuarantineReason::DuplicateCard(c.to_string()));
+    if raw.is_two_boards {
+        let mut two_board_seen = hole_seen;
+        for b in 0..num_boards {
+            for &c in raw.boards.board(b) {
+                if c.is_valid() {
+                    if two_board_seen[c.0 as usize] {
+                        return Err(QuarantineReason::DuplicateCard(c.to_string()));
+                    }
+                    two_board_seen[c.0 as usize] = true;
+                }
             }
-            seen_cards[c.0 as usize] = true;
+        }
+    } else {
+        for b in 0..num_boards {
+            let mut board_seen = hole_seen;
+            for &c in raw.boards.board(b) {
+                if c.is_valid() {
+                    if board_seen[c.0 as usize] {
+                        return Err(QuarantineReason::DuplicateCard(c.to_string()));
+                    }
+                    board_seen[c.0 as usize] = true;
+                }
+            }
         }
     }
 
     let n = raw.seats.len();
-    let (positions, pos_extra_flags, is_hu_table, has_dead_sb) = assign_positions(&raw);
-
-    // Map physical seat_no -> dense index `0..n`
     let mut seat_no_to_idx = [0xFFu8; 32];
     for (idx, s) in raw.seats.iter().enumerate() {
-        if (s.seat_no as usize) < seat_no_to_idx.len() {
-            seat_no_to_idx[s.seat_no as usize] = idx as u8;
+        let sno = s.seat_no as usize;
+        if sno >= seat_no_to_idx.len() {
+            return Err(QuarantineReason::ParseError(format!(
+                "seat number out of range: {}",
+                s.seat_no
+            )));
         }
+        if seat_no_to_idx[sno] != 0xFF {
+            return Err(QuarantineReason::ParseError(format!(
+                "duplicate seat number {}",
+                s.seat_no
+            )));
+        }
+        seat_no_to_idx[sno] = idx as u8;
     }
+    let (positions, pos_extra_flags, is_hu_table, has_dead_sb) = assign_positions(&raw);
 
     // Postflop clockwise acting order (first after BTN -> BTN last)
     let mut postflop_order: Vec<usize> = (0..n).collect();
@@ -306,6 +342,7 @@ pub fn canonicalize_and_verify(
     }
 
     let mut current_street = Street::Preflop;
+    let mut seen_showdown = false;
     let mut pot: Units = raw.splash_dropped_units;
     let mut street_initial_pot: Units = raw.splash_dropped_units;
     let mut preflop_voluntary_started = false;
@@ -320,6 +357,7 @@ pub fn canonicalize_and_verify(
     let mut street_last_aggr_ev_idx: [Option<usize>; 4] = [None; 4];
 
     let h2n_allin_threshold = (raw.bb_units * 3) / 2; // 1.5 bb exact integer
+    let chip_tolerance = 100.max(raw.bb_units / 100);
 
     let mut out_events: Vec<EventV2Rec> = Vec::with_capacity(raw.events.len());
 
@@ -328,8 +366,41 @@ pub fn canonicalize_and_verify(
             any_timings = true;
         }
 
+        if ev.street == Street::Showdown {
+            seen_showdown = true;
+        }
+
+        // Strict street transition validation (prevents out-of-order streets like TURN before FLOP)
+        if ev.street.is_betting_street() {
+            if seen_showdown {
+                return Err(QuarantineReason::InvalidAction(format!(
+                    "betting street {:?} event after showdown",
+                    ev.street
+                )));
+            }
+            if (ev.street as u8) < (current_street as u8) {
+                return Err(QuarantineReason::InvalidAction(format!(
+                    "out-of-order street {:?} after {:?}",
+                    ev.street, current_street
+                )));
+            }
+        }
+
         // Street transition resets street bets & action counters
         if ev.street.is_betting_street() && ev.street != current_street {
+            let req_board_len = match ev.street {
+                Street::Flop => 3u8,
+                Street::Turn => 4u8,
+                Street::River => 5u8,
+                _ => 0u8,
+            };
+            let b_len = raw.boards.lens[(ev.board_idx as usize).min(2)].max(raw.boards.lens[0]);
+            if req_board_len > 0 && b_len < req_board_len {
+                return Err(QuarantineReason::InvalidAction(format!(
+                    "missing board cards for {:?} (board len={b_len})",
+                    ev.street
+                )));
+            }
             let prev_st = current_street as usize;
             let next_st = ev.street as usize;
             if next_st > prev_st && next_st < 4 {
@@ -460,12 +531,12 @@ pub fn canonicalize_and_verify(
                 }
             }
         }
-        // Remaining stack-based effective stack at decision = min(own_stack_before, max_other_stack_or_committed_diff)
+        // Remaining stack-based effective stack at decision = min(own_stack_before, max_other_available_vs_actor_bet)
         let max_other_stack = (0..n)
             .filter(|&j| j != idx && !folded[j])
             .map(|j| {
                 let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
-                rem_j + (invested_street[j] - invested_street[idx]).max(0)
+                (rem_j + invested_street[j] - invested_street[idx]).max(0)
             })
             .max()
             .unwrap_or(0);
@@ -475,7 +546,7 @@ pub fn canonicalize_and_verify(
                 .filter(|&j| j != idx && !folded[j] && vpiped[j])
                 .map(|j| {
                     let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
-                    rem_j + (invested_street[j] - invested_street[idx]).max(0)
+                    (rem_j + invested_street[j] - invested_street[idx]).max(0)
                 })
                 .max()
                 .unwrap_or(0);
@@ -494,6 +565,18 @@ pub fn canonicalize_and_verify(
         }
 
         if ev.action.is_decision() {
+            if folded[idx] {
+                return Err(QuarantineReason::InvalidAction(format!(
+                    "seat {} acted after folding on {:?}",
+                    raw.seats[idx].seat_no, current_street
+                )));
+            }
+            if !ev.synthesized && is_allin_seat[idx] && stacks[idx] == 0 {
+                return Err(QuarantineReason::InvalidAction(format!(
+                    "seat {} made voluntary decision after strict all-in on {:?}",
+                    raw.seats[idx].seat_no, current_street
+                )));
+            }
             participated[idx] = true;
             sitting_out[idx] = false;
             if (current_street as usize) < 4 {
@@ -805,7 +888,14 @@ pub fn canonicalize_and_verify(
             }
             ActionKind::UncalledReturn => {
                 let ret = ev.amount.max(0);
+                if returned_total[idx] + ret > invested_total[idx] + chip_tolerance {
+                    return Err(QuarantineReason::InvalidAction(format!(
+                        "uncalled return {ret} exceeds seat {} total invested {}",
+                        raw.seats[idx].seat_no, invested_total[idx]
+                    )));
+                }
                 returned_total[idx] += ret;
+                invested_street[idx] = (invested_street[idx] - ret).max(0);
                 stacks[idx] += ret;
                 pot = (pot - ret).max(0);
                 chips_added = ret;
@@ -943,8 +1033,7 @@ pub fn canonicalize_and_verify(
         - raw.cashout_fee_units;
 
     // Allow <= 1 cent (100 units) for minor split-pot odd-cent rounding; quarantine anything larger.
-    let tolerance = 100.max(raw.bb_units / 100);
-    if imbalance_units.abs() > tolerance {
+    if imbalance_units.abs() > chip_tolerance {
         return Err(QuarantineReason::ChipImbalance {
             imbalance_units,
             bb_units: raw.bb_units,

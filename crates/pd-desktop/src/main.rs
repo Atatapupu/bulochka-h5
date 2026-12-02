@@ -16,8 +16,9 @@ use axum::response::Html;
 use axum::routing::get;
 use clap::Parser;
 use config::{
-    load_settings, remove_runtime_info, resolve_desktop_env, save_last_db_path, save_popout_sizes,
-    write_runtime_info, DesktopCli, ResolvedDesktopEnv, SavedWindowSize,
+    load_settings, remove_runtime_info, resolve_default_runtime_info_path, resolve_desktop_env,
+    save_last_db_path, save_popout_sizes, write_runtime_info, DesktopCli, ResolvedDesktopEnv,
+    RuntimeInfo, SavedWindowSize,
 };
 use pd_server::{build_router, AppState, DesktopWindowHost, OpenHandWindowRequest};
 use std::cell::RefCell;
@@ -26,7 +27,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
@@ -58,6 +59,7 @@ struct EmbeddedServer {
     state: Arc<AppState>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<tokio::task::JoinHandle<()>>,
+    event_proxy: Arc<Mutex<Option<EventLoopProxy<DesktopCommand>>>>,
     bound_addr: SocketAddr,
     settings_path: PathBuf,
     runtime_info_path: PathBuf,
@@ -167,15 +169,30 @@ impl EmbeddedServer {
             Ok::<_, anyhow::Error>((listener, addr))
         })?;
 
+        let event_proxy = Arc::new(Mutex::new(None::<EventLoopProxy<DesktopCommand>>));
+        let proxy_slot = Arc::clone(&event_proxy);
+        let rt_info_bg = env.runtime_info_path.clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let auto_state = state.clone();
         let server_task = runtime.spawn(async move {
             pd_server::handlers_auto_import::spawn_auto_import_worker(auto_state);
-            let _ = axum::serve(listener, router)
+            let serve_res = axum::serve(listener, router)
                 .with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
                 })
                 .await;
+            if !win32::is_shutdown_requested() {
+                remove_runtime_info(&rt_info_bg);
+                let reason = match serve_res {
+                    Ok(()) => "embedded HTTP server exited unexpectedly".to_string(),
+                    Err(err) => format!("embedded HTTP server error: {err}"),
+                };
+                if let Ok(slot) = proxy_slot.lock() {
+                    if let Some(ref proxy) = *slot {
+                        let _ = proxy.send_event(DesktopCommand::ServerStopped { reason });
+                    }
+                }
+            }
         });
 
         write_runtime_info(&env.runtime_info_path, bound_addr, &env.server_config);
@@ -189,10 +206,17 @@ impl EmbeddedServer {
             state,
             shutdown_tx: Some(shutdown_tx),
             server_task: Some(server_task),
+            event_proxy,
             bound_addr,
             settings_path: env.settings_path.clone(),
             runtime_info_path: env.runtime_info_path.clone(),
         })
+    }
+
+    fn set_event_proxy(&self, proxy: EventLoopProxy<DesktopCommand>) {
+        if let Ok(mut slot) = self.event_proxy.lock() {
+            *slot = Some(proxy);
+        }
     }
 
     fn url(&self) -> String {
@@ -298,33 +322,80 @@ async fn missing_ui_fallback_page() -> Html<&'static str> {
     )
 }
 
+fn window_hwnd_raw(win: &Window) -> isize {
+    #[cfg(windows)]
+    {
+        win.hwnd()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win;
+        0
+    }
+}
+
+fn work_area_for_window_or_monitor(
+    hwnd_raw: isize,
+    monitor: Option<&tao::monitor::MonitorHandle>,
+) -> Option<(i32, i32, i32, i32, f64)> {
+    let scale = monitor.map(|m| m.scale_factor().max(0.5)).unwrap_or(1.0);
+    if let Some(wa) = win32::monitor_work_area_for_hwnd(hwnd_raw) {
+        let accept = match monitor {
+            Some(m) if hwnd_raw == 0 => {
+                let mp = m.position();
+                let ms = m.size();
+                wa.left >= mp.x
+                    && wa.top >= mp.y
+                    && wa.left + wa.width <= mp.x + ms.width as i32
+                    && wa.top + wa.height <= mp.y + ms.height as i32
+            }
+            _ => true,
+        };
+        if accept {
+            return Some((wa.left, wa.top, wa.width, wa.height, scale));
+        }
+    }
+    let mon = monitor?;
+    let pos = mon.position();
+    let sz = mon.size();
+    Some((pos.x, pos.y, sz.width as i32, sz.height as i32, scale))
+}
+
 fn compute_centered_geometry(
     monitor: Option<tao::monitor::MonitorHandle>,
-) -> (LogicalSize<f64>, Option<PhysicalPosition<i32>>) {
-    let Some(mon) = monitor else {
+) -> (LogicalSize<f64>, LogicalSize<f64>, Option<PhysicalPosition<i32>>) {
+    let Some((wa_left, wa_top, wa_phys_w, wa_phys_h, scale)) =
+        work_area_for_window_or_monitor(0, monitor.as_ref())
+    else {
         return (
             LogicalSize::new(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT),
+            LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT),
             None,
         );
     };
 
-    let scale = mon.scale_factor().max(0.5);
-    let mon_phys_pos = mon.position();
-    let mon_phys_size = mon.size();
-    let mon_size = mon_phys_size.to_logical::<f64>(scale);
+    let wa_log_w = f64::from(wa_phys_w) / scale;
+    let wa_log_h = f64::from(wa_phys_h) / scale;
 
-    // Respect default 1480x920 while ensuring window fits comfortably on smaller displays
-    let max_w = (mon_size.width - 40.0).max(MIN_WINDOW_WIDTH);
-    let max_h = (mon_size.height - 80.0).max(MIN_WINDOW_HEIGHT);
+    let min_w = MIN_WINDOW_WIDTH.min((wa_log_w - 24.0).max(640.0));
+    let min_h = MIN_WINDOW_HEIGHT.min((wa_log_h - 40.0).max(480.0));
+
+    // Respect default 1480x920 while ensuring window fits comfortably inside usable work area
+    let max_w = (wa_log_w - 24.0).max(min_w);
+    let max_h = (wa_log_h - 40.0).max(min_h);
     let w = DEFAULT_WINDOW_WIDTH.min(max_w);
     let h = DEFAULT_WINDOW_HEIGHT.min(max_h);
 
     let phys_w = (w * scale).round() as i32;
     let phys_h = (h * scale).round() as i32;
-    let x = mon_phys_pos.x + ((mon_phys_size.width as i32 - phys_w) / 2).max(0);
-    let y = mon_phys_pos.y + ((mon_phys_size.height as i32 - phys_h) / 2).max(0);
+    let x = wa_left + ((wa_phys_w - phys_w) / 2).max(0);
+    let y = wa_top + ((wa_phys_h - phys_h) / 2).max(0);
 
-    (LogicalSize::new(w, h), Some(PhysicalPosition::new(x, y)))
+    (
+        LogicalSize::new(w, h),
+        LogicalSize::new(min_w, min_h),
+        Some(PhysicalPosition::new(x, y)),
+    )
 }
 
 #[derive(Debug)]
@@ -344,6 +415,15 @@ enum DesktopCommand {
         mode: Option<String>,
         auto_fit: bool,
     },
+    ServerStopped {
+        reason: String,
+    },
+}
+
+#[derive(Default, Debug, Clone)]
+struct PendingWindowCommands {
+    always_on_top: Option<bool>,
+    resize: Option<(u32, u32, Option<String>, bool)>,
 }
 
 struct TaoWindowHost {
@@ -435,9 +515,8 @@ fn build_detached_webview(
         .with_new_window_req_handler(|uri, _features| {
             if is_external_http_url(&uri) {
                 win32::open_external_url(&uri);
-                return NewWindowResponse::Deny;
             }
-            NewWindowResponse::Allow
+            NewWindowResponse::Deny
         });
     #[cfg(windows)]
     {
@@ -446,6 +525,9 @@ fn build_detached_webview(
     let child_wv = wvb.build(&child_win).ok()?;
     #[cfg(windows)]
     win32::attach_smooth_resize_subclass(child_win.hwnd());
+    if win32::is_shutdown_requested() {
+        return None;
+    }
     child_win.set_visible(true);
     child_win.set_focus();
     Some(DetachedWindowEntry {
@@ -461,39 +543,50 @@ fn mode_min_inner_size(mode: &str) -> (f64, f64) {
     match mode {
         "table" => (520.0, 460.0),
         "both" => (760.0, 480.0),
+        "popup" => (680.0, 480.0),
         _ => (380.0, 400.0),
     }
 }
 
 fn compute_detached_position(
-    monitor: Option<tao::monitor::MonitorHandle>,
+    hwnd_raw: isize,
+    monitor: Option<&tao::monitor::MonitorHandle>,
     width: f64,
     height: f64,
     cascade_idx: u32,
 ) -> Option<PhysicalPosition<i32>> {
-    let mon = monitor?;
-    let scale = mon.scale_factor().max(0.5);
-    let mon_phys_pos = mon.position();
-    let mon_phys_size = mon.size();
-    let mon_size = mon_phys_size.to_logical::<f64>(scale);
+    let (wa_left, wa_top, wa_phys_w, wa_phys_h, scale) =
+        work_area_for_window_or_monitor(hwnd_raw, monitor)?;
+    let wa_log_w = f64::from(wa_phys_w) / scale;
+    let wa_log_h = f64::from(wa_phys_h) / scale;
 
-    // Lay out up to 3–4 compact hand cards side-by-side cleanly before cascading down,
+    let max_x = (wa_log_w - width - 24.0).max(0.0);
+    let max_y = (wa_log_h - height - 48.0).max(0.0);
+
+    // Lay out up to 3-4 compact hand cards OR 2 side-by-side popups cleanly inside rcWork,
     // computing physical pixels directly so mixed-DPI multi-monitor setups NEVER spawn on the wrong screen!
-    let slot = cascade_idx % 4;
-    let step_x = if width <= 500.0 && mon_size.width >= width * 2.5 {
-        width + 18.0
+    let (off_x, off_y) = if width > 500.0 && width <= 1250.0 && wa_log_w >= width * 1.95 {
+        let col = cascade_idx % 2;
+        let row = (cascade_idx / 2) % 4;
+        let raw_x = 24.0 + (col as f64) * (width + 18.0) + (row as f64) * 24.0;
+        let raw_y = 28.0 + (row as f64) * 28.0;
+        (raw_x.min(max_x), raw_y.min(max_y))
     } else {
-        42.0
+        let slot = cascade_idx % 4;
+        let step_x = if width <= 500.0 && wa_log_w >= width * 2.5 {
+            width + 18.0
+        } else {
+            42.0
+        };
+        let raw_x = 24.0 + (slot as f64) * step_x;
+        let raw_y = 28.0 + ((cascade_idx / 4) as f64 * 36.0) + ((slot % 2) as f64 * 14.0);
+        (
+            (raw_x % (max_x.max(1.0) + 1.0)).min(max_x),
+            (raw_y % (max_y.max(1.0) + 1.0)).min(max_y),
+        )
     };
-    let max_x = (mon_size.width - width - 24.0).max(0.0);
-    let max_y = (mon_size.height - height - 56.0).max(0.0);
-
-    let raw_x = 36.0 + (slot as f64) * step_x;
-    let raw_y = 44.0 + ((cascade_idx / 4) as f64 * 36.0) + ((slot % 2) as f64 * 14.0);
-    let off_x = (raw_x % (max_x.max(1.0) + 1.0)).min(max_x);
-    let off_y = (raw_y % (max_y.max(1.0) + 1.0)).min(max_y);
-    let phys_x = mon_phys_pos.x + (off_x * scale).round() as i32;
-    let phys_y = mon_phys_pos.y + (off_y * scale).round() as i32;
+    let phys_x = wa_left + (off_x * scale).round() as i32;
+    let phys_y = wa_top + (off_y * scale).round() as i32;
     Some(PhysicalPosition::new(phys_x, phys_y))
 }
 
@@ -503,22 +596,66 @@ fn clamp_window_onto_monitor(
     logical_w: f64,
     logical_h: f64,
 ) {
-    let Some(mon) = monitor else { return };
+    let hwnd_raw = window_hwnd_raw(win);
+    let Some((wa_left, wa_top, wa_phys_w, wa_phys_h, scale)) =
+        work_area_for_window_or_monitor(hwnd_raw, monitor.as_ref())
+    else {
+        return;
+    };
     let Ok(cur_pos) = win.outer_position() else { return };
-    let scale = mon.scale_factor().max(0.5);
-    let m_pos = mon.position();
-    let m_sz = mon.size();
-    let win_phys_w = (logical_w * scale).round() as i32 + 16;
-    let win_phys_h = (logical_h * scale).round() as i32 + 44;
-    let min_x = m_pos.x;
-    let max_x = (m_pos.x + m_sz.width as i32 - win_phys_w).max(min_x);
-    let min_y = m_pos.y;
-    let max_y = (m_pos.y + m_sz.height as i32 - win_phys_h).max(min_y);
+    let (extra_w, extra_h) = win32::outer_frame_overhead_for_hwnd(hwnd_raw)
+        .unwrap_or_else(|| ((16.0 * scale).round() as i32, (44.0 * scale).round() as i32));
+    let win_phys_w = (logical_w * scale).round() as i32 + extra_w;
+    let win_phys_h = (logical_h * scale).round() as i32 + extra_h;
+    let min_x = wa_left;
+    let max_x = (wa_left + wa_phys_w - win_phys_w).max(min_x);
+    let min_y = wa_top;
+    let max_y = (wa_top + wa_phys_h - win_phys_h).max(min_y);
     let nx = cur_pos.x.clamp(min_x, max_x);
     let ny = cur_pos.y.clamp(min_y, max_y);
     if nx != cur_pos.x || ny != cur_pos.y {
         win.set_outer_position(PhysicalPosition::new(nx, ny));
     }
+}
+
+fn forward_db_open_to_primary_instance(db_path: &Path) -> bool {
+    let rt_path = resolve_default_runtime_info_path();
+    let Ok(raw) = std::fs::read(&rt_path) else {
+        return false;
+    };
+    let Ok(info) = serde_json::from_slice::<RuntimeInfo>(&raw) else {
+        return false;
+    };
+    let addr_str = format!("{}:{}", info.host, info.port);
+    let Ok(addr) = addr_str.parse::<SocketAddr>() else {
+        return false;
+    };
+    let resolved = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let disp = resolved.display().to_string();
+    let clean = disp.strip_prefix(r"\\?\").unwrap_or(&disp).to_string();
+    let body = serde_json::json!({
+        "path": clean,
+        "create_if_missing": true,
+        "activate": true
+    })
+    .to_string();
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500))
+    else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    let req = format!(
+        "POST /api/databases HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    if std::io::Write::write_all(&mut stream, req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    let n = std::io::Read::read(&mut stream, &mut buf).unwrap_or(0);
+    let head = String::from_utf8_lossy(&buf[..n]);
+    head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
 }
 
 struct ServerCleanup(Rc<RefCell<Option<EmbeddedServer>>>);
@@ -533,15 +670,19 @@ impl Drop for ServerCleanup {
 
 fn run() -> Result<()> {
     let cli = DesktopCli::parse();
-    let _single_guard: Option<win32::SingleInstanceGuard> =
-        if cli.port == 0 && cli.db.is_none() && cli.positional_db.is_none() {
-            match win32::acquire_single_instance_or_focus() {
-                Some(g) => Some(g),
-                None => return Ok(()),
+    let _single_guard: Option<win32::SingleInstanceGuard> = if cli.port == 0 {
+        match win32::acquire_single_instance_or_focus() {
+            Some(g) => Some(g),
+            None => {
+                if let Some(db_path) = cli.db.as_ref().or(cli.positional_db.as_ref()) {
+                    let _ = forward_db_open_to_primary_instance(db_path);
+                }
+                return Ok(());
             }
-        } else {
-            None
-        };
+        }
+    } else {
+        None
+    };
     #[cfg(windows)]
     {
         let _ = win32::register_application_restart();
@@ -560,21 +701,22 @@ fn run() -> Result<()> {
     let mut event_loop = event_loop_builder.build();
 
     let proxy = event_loop.create_proxy();
+    server.set_event_proxy(proxy.clone());
     server.state.set_window_host(Arc::new(TaoWindowHost {
-        proxy,
+        proxy: proxy.clone(),
         next_id: AtomicU64::new(1),
     }));
     let server_guard = Rc::new(RefCell::new(Some(server)));
     let _server_cleanup = ServerCleanup(Rc::clone(&server_guard));
 
-    let (win_size, win_pos) = compute_centered_geometry(event_loop.primary_monitor());
+    let (win_size, min_size, win_pos) = compute_centered_geometry(event_loop.primary_monitor());
     let titlebar_icon = icon::build_window_icon(32);
     let taskbar_icon = icon::build_window_icon(64);
 
     let mut window_builder = WindowBuilder::new()
         .with_title(format!("Hand2Note 5 · v{}", env!("H2N5_APP_VERSION")))
         .with_inner_size(win_size)
-        .with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+        .with_min_inner_size(min_size)
         .with_resizable(true)
         .with_theme(Some(Theme::Dark))
         .with_visible(false);
@@ -623,9 +765,8 @@ fn run() -> Result<()> {
         .with_new_window_req_handler(|uri, _features| {
             if is_external_http_url(&uri) {
                 win32::open_external_url(&uri);
-                return NewWindowResponse::Deny;
             }
-            NewWindowResponse::Allow
+            NewWindowResponse::Deny
         });
 
     #[cfg(windows)]
@@ -651,6 +792,8 @@ fn run() -> Result<()> {
     let mut popout_sizes_dirty = false;
     let detached_windows = Rc::new(RefCell::new(HashMap::<WindowId, DetachedWindowEntry>::new()));
     let app_id_to_wid = Rc::new(RefCell::new(HashMap::<u64, WindowId>::new()));
+    let pending_window_cmds = Rc::new(RefCell::new(HashMap::<u64, PendingWindowCommands>::new()));
+    let in_flight_open_id = Rc::new(std::cell::Cell::new(None::<u64>));
     let deferred_queues = Rc::new(RefCell::new(DeferredQueues {
         opening: Vec::new(),
         closing: Vec::new(),
@@ -667,6 +810,9 @@ fn run() -> Result<()> {
         let wc_rc = Rc::clone(&web_context_rc);
         let dw_rc = Rc::clone(&detached_windows);
         let map_rc = Rc::clone(&app_id_to_wid);
+        let pwc_rc = Rc::clone(&pending_window_cmds);
+        let inflight_rc = Rc::clone(&in_flight_open_id);
+        let replay_proxy = proxy.clone();
         win32::set_deferred_ops_handler(Some(Rc::new(move || {
             let to_close = {
                 let mut q = q_rc.borrow_mut();
@@ -688,17 +834,42 @@ fn run() -> Result<()> {
                 let Some(pending) = next_open else {
                     break;
                 };
-                let built = {
-                    let mut ctx_guard = wc_rc.borrow_mut();
-                    let Some(ctx) = ctx_guard.as_mut() else {
-                        continue;
-                    };
-                    build_detached_webview(ctx, pending, devtools_enabled)
+                let pending_id = pending.app_id;
+                let Some(mut ctx) = wc_rc.borrow_mut().take() else {
+                    if !win32::is_shutdown_requested() {
+                        q_rc.borrow_mut().opening.insert(0, pending);
+                    }
+                    break;
                 };
+                inflight_rc.set(Some(pending_id));
+                let built = build_detached_webview(&mut ctx, pending, devtools_enabled);
+                *wc_rc.borrow_mut() = Some(ctx);
                 if let Some(entry) = built {
+                    let app_id = entry.app_id;
                     let wid = entry.window.id();
-                    map_rc.borrow_mut().insert(entry.app_id, wid);
+                    map_rc.borrow_mut().insert(app_id, wid);
                     dw_rc.borrow_mut().insert(wid, entry);
+                    inflight_rc.set(None);
+                    if let Some(cmds) = pwc_rc.borrow_mut().remove(&app_id) {
+                        if let Some(on_top) = cmds.always_on_top {
+                            let _ = replay_proxy.send_event(DesktopCommand::SetAlwaysOnTop {
+                                window_id: app_id,
+                                on_top,
+                            });
+                        }
+                        if let Some((width, height, mode, auto_fit)) = cmds.resize {
+                            let _ = replay_proxy.send_event(DesktopCommand::Resize {
+                                window_id: app_id,
+                                width,
+                                height,
+                                mode,
+                                auto_fit,
+                            });
+                        }
+                    }
+                } else {
+                    inflight_rc.set(None);
+                    pwc_rc.borrow_mut().remove(&pending_id);
                 }
             }
         })));
@@ -715,14 +886,15 @@ fn run() -> Result<()> {
                 let monitor = window
                     .current_monitor()
                     .or_else(|| target.primary_monitor());
-                let (max_mon_w, max_mon_h) = monitor
-                    .as_ref()
-                    .map(|m| {
-                        let s = m.scale_factor().max(0.5);
-                        let sz = m.size().to_logical::<f64>(s);
-                        ((sz.width - 36.0).max(400.0), (sz.height - 72.0).max(420.0))
-                    })
-                    .unwrap_or((1800.0, 1000.0));
+                let main_hwnd_raw = window_hwnd_raw(&window);
+                let (max_mon_w, max_mon_h) =
+                    work_area_for_window_or_monitor(main_hwnd_raw, monitor.as_ref())
+                        .map(|(_, _, w, h, s)| {
+                            let lw = f64::from(w) / s;
+                            let lh = f64::from(h) / s;
+                            ((lw - 24.0).max(400.0), (lh - 48.0).max(420.0))
+                        })
+                        .unwrap_or((1800.0, 1000.0));
 
                 let mode_key = req.mode.clone();
                 let saved_for_mode = saved_popout_sizes.get(&mode_key).copied();
@@ -730,19 +902,24 @@ fn run() -> Result<()> {
                     Some(sz) => (f64::from(sz.width), f64::from(sz.height)),
                     None => (f64::from(req.width), f64::from(req.height)),
                 };
-                let w = raw_w.clamp(340.0, max_mon_w.min(2000.0));
-                let h = raw_h.clamp(360.0, max_mon_h.min(1400.0));
-                let pos = compute_detached_position(monitor, w, h, cascade_idx);
+                let w = raw_w.clamp(340.0, max_mon_w.min(3200.0));
+                let h = raw_h.clamp(360.0, max_mon_h.min(2000.0));
+                let pos = compute_detached_position(
+                    main_hwnd_raw,
+                    monitor.as_ref(),
+                    w,
+                    h,
+                    cascade_idx,
+                );
                 cascade_idx = cascade_idx.wrapping_add(1);
 
                 let (mode_min_w, mode_min_h) = mode_min_inner_size(&mode_key);
+                let eff_min_w = f64::from(req.min_width).max(mode_min_w).clamp(340.0, w);
+                let eff_min_h = f64::from(req.min_height).max(mode_min_h).clamp(360.0, h);
                 let mut wb = WindowBuilder::new()
                     .with_title(&req.title)
                     .with_inner_size(LogicalSize::new(w, h))
-                    .with_min_inner_size(LogicalSize::new(
-                        f64::from(req.min_width).max(mode_min_w).max(340.0),
-                        f64::from(req.min_height).max(mode_min_h).max(360.0),
-                    ))
+                    .with_min_inner_size(LogicalSize::new(eff_min_w, eff_min_h))
                     .with_resizable(true)
                     .with_theme(Some(Theme::Dark))
                     .with_visible(false);
@@ -770,11 +947,17 @@ fn run() -> Result<()> {
                 } else {
                     ""
                 };
-                let saved_modes_csv: String = saved_popout_sizes
+                let mut saved_modes_vec: Vec<&str> = saved_popout_sizes
                     .keys()
                     .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join(",");
+                    .filter(|k| {
+                        !k.is_empty()
+                            && k.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    })
+                    .collect();
+                saved_modes_vec.sort_unstable();
+                let saved_modes_csv = saved_modes_vec.join(",");
                 let saved_modes_q = if saved_modes_csv.is_empty() {
                     String::new()
                 } else {
@@ -813,6 +996,18 @@ fn run() -> Result<()> {
                     if let Some(entry) = detached_windows.borrow().get(&wid) {
                         entry.window.set_always_on_top(on_top);
                     }
+                } else if in_flight_open_id.get() == Some(window_id)
+                    || deferred_queues
+                        .borrow()
+                        .opening
+                        .iter()
+                        .any(|p| p.app_id == window_id)
+                {
+                    pending_window_cmds
+                        .borrow_mut()
+                        .entry(window_id)
+                        .or_default()
+                        .always_on_top = Some(on_top);
                 }
             }
             Event::UserEvent(DesktopCommand::Resize {
@@ -839,20 +1034,16 @@ fn run() -> Result<()> {
                             .window
                             .current_monitor()
                             .or_else(|| target.primary_monitor());
-                        let (max_w, max_h) = cur_mon
-                            .as_ref()
-                            .map(|m| {
-                                let s = m.scale_factor().max(0.5);
-                                let sz = m.size().to_logical::<f64>(s);
-                                ((sz.width - 36.0).max(400.0), (sz.height - 72.0).max(400.0))
-                            })
-                            .unwrap_or((1800.0, 1000.0));
-                        if mode_changed {
-                            let (min_w, min_h) = mode_min_inner_size(&entry.mode);
-                            entry
-                                .window
-                                .set_min_inner_size(Some(LogicalSize::new(min_w, min_h)));
-                        }
+                        let (max_w, max_h) = work_area_for_window_or_monitor(
+                            window_hwnd_raw(&entry.window),
+                            cur_mon.as_ref(),
+                        )
+                        .map(|(_, _, w, h, s)| {
+                            let lw = f64::from(w) / s;
+                            let lh = f64::from(h) / s;
+                            ((lw - 24.0).max(400.0), (lh - 48.0).max(400.0))
+                        })
+                        .unwrap_or((1800.0, 1000.0));
                         let (target_w, target_h) = if mode_changed && !auto_fit {
                             if let Some(saved) = saved_popout_sizes.get(&entry.mode) {
                                 (f64::from(saved.width), f64::from(saved.height))
@@ -862,14 +1053,47 @@ fn run() -> Result<()> {
                         } else {
                             (f64::from(width), f64::from(height))
                         };
-                        let clamped_w = target_w.clamp(340.0, max_w.min(2000.0));
-                        let clamped_h = target_h.clamp(360.0, max_h.min(1400.0));
+                        let clamped_w = target_w.clamp(340.0, max_w.min(3200.0));
+                        let clamped_h = target_h.clamp(360.0, max_h.min(2000.0));
+                        if mode_changed {
+                            let (min_w, min_h) = mode_min_inner_size(&entry.mode);
+                            entry.window.set_min_inner_size(Some(LogicalSize::new(
+                                min_w.clamp(340.0, clamped_w),
+                                min_h.clamp(360.0, clamped_h),
+                            )));
+                        }
                         entry.ignore_resize_until = Instant::now() + Duration::from_millis(380);
                         entry
                             .window
                             .set_inner_size(LogicalSize::new(clamped_w, clamped_h));
                         clamp_window_onto_monitor(&entry.window, cur_mon, clamped_w, clamped_h);
                     }
+                } else if in_flight_open_id.get() == Some(window_id)
+                    || deferred_queues
+                        .borrow()
+                        .opening
+                        .iter()
+                        .any(|p| p.app_id == window_id)
+                {
+                    pending_window_cmds
+                        .borrow_mut()
+                        .entry(window_id)
+                        .or_default()
+                        .resize = Some((width, height, mode, auto_fit));
+                }
+            }
+            Event::UserEvent(DesktopCommand::ServerStopped { reason }) => {
+                if !win32::is_shutdown_requested() {
+                    win32::mark_shutdown_requested();
+                    window.set_visible(false);
+                    for entry in detached_windows.borrow().values() {
+                        entry.window.set_visible(false);
+                    }
+                    let msg = format!(
+                        "Hand2Note 5 local server stopped unexpectedly / локальный сервер неожиданно остановился:\n\n{reason}\n\nThe application will now close / Приложение будет закрыто."
+                    );
+                    win32::show_error_dialog("Hand2Note 5 — Server Stopped", &msg);
+                    *control_flow = ControlFlow::Exit;
                 }
             }
             Event::WindowEvent {
@@ -899,8 +1123,8 @@ fn run() -> Result<()> {
                                 saved_popout_sizes.insert(
                                     entry.mode.clone(),
                                     SavedWindowSize {
-                                        width: logical.width.clamp(340, 2000),
-                                        height: logical.height.clamp(360, 1400),
+                                        width: logical.width.clamp(340, 3200),
+                                        height: logical.height.clamp(360, 2000),
                                     },
                                 );
                                 popout_sizes_dirty = true;
@@ -920,6 +1144,7 @@ fn run() -> Result<()> {
                     let removed = detached_windows.borrow_mut().remove(&window_id);
                     if let Some(entry) = removed {
                         app_id_to_wid.borrow_mut().remove(&entry.app_id);
+                        pending_window_cmds.borrow_mut().remove(&entry.app_id);
                         entry.window.set_visible(false);
                         if cfg!(windows) {
                             deferred_queues.borrow_mut().closing.push(entry);
@@ -977,6 +1202,7 @@ fn run() -> Result<()> {
         q.closing.clear();
         q.opening.clear();
     }
+    pending_window_cmds.borrow_mut().clear();
     app_id_to_wid.borrow_mut().clear();
     detached_windows.borrow_mut().clear();
     let _ = webview_slot.take();
@@ -1033,9 +1259,11 @@ fn install_crash_diagnostics(crash_log_path: PathBuf) {
         {
             let _ = std::io::Write::write_all(&mut f, entry.as_bytes());
         }
-        if thread_name == "main" && !win32::is_shutdown_requested() {
+        if (thread_name == "main" || thread_name.starts_with("pd-desktop-srv"))
+            && !win32::is_shutdown_requested()
+        {
             let msg = format!(
-                "Hand2Note 5 v{ver} столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nЛог сохранён в:\n{}",
+                "Hand2Note 5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nCrash log saved to / Лог сохранён в:\n{}",
                 log_for_hook.display()
             );
             win32::show_error_dialog("Hand2Note 5 — Unexpected Error", &msg);
@@ -1216,5 +1444,47 @@ mod tests {
         assert!(win32::is_shutdown_requested());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn popup_mode_min_size_and_port_isolated_desktop_paths() {
+        assert_eq!(mode_min_inner_size("popup"), (680.0, 480.0));
+
+        let cli_isolated = DesktopCli::try_parse_from(["Hand2Note 5.exe", "--port", "49123"])
+            .expect("--port should parse");
+        let env_isolated = resolve_desktop_env(&cli_isolated);
+        assert_eq!(
+            env_isolated
+                .webview_data_dir
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("WebView2-49123")
+        );
+        assert_eq!(
+            env_isolated
+                .runtime_info_path
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("runtime-49123.json")
+        );
+        let _ = fs::remove_dir(&env_isolated.webview_data_dir);
+
+        let cli_default =
+            DesktopCli::try_parse_from(["Hand2Note 5.exe"]).expect("default CLI should parse");
+        let env_default = resolve_desktop_env(&cli_default);
+        assert_eq!(
+            env_default
+                .webview_data_dir
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("WebView2")
+        );
+        assert_eq!(
+            env_default
+                .runtime_info_path
+                .file_name()
+                .and_then(|s| s.to_str()),
+            Some("runtime.json")
+        );
     }
 }

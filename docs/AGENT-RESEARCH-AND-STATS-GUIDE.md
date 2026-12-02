@@ -50,13 +50,13 @@
   - `db.eval_stats(..., query={...})`, `db.inspect_cell(..., query={...})`, `db.preview_stat(..., query={...})` принимают **`QueryFilter`** со строгими PascalCase-enum:
     - `game_types`: `["Nlh"]` (допустимо `"Nlh"`, `"Plo4"`, `"Plo5"`, `"Plo6"`, `"ShortDeck"`)
     - `rooms`: `["PokerStars"]`, `["Poker888"]`, `["GGPoker"]`, `["Wpn"]`, `["Winamax"]`, `["IPoker"]`, `["CoinPoker"]`, `["Chico"]`, `["ClubGG"]`, `["Suprema"]` и т.д.
-    - `positions`: `["UTG", "LJ", "HJ", "CO", "BTN", "SB", "BB"]`
+    - `positions`: строго PascalCase `["Utg", "Utg1", "Utg2", "Lj", "Hj", "Co", "Btn", "Sb", "Bb"]` (алиасы/верхний регистр `"UTG"`, `"BTN"` допустимы только в `PlainBuilderSpec` → `plain.positions`, но не в `QueryFilter`)
     - Числовые границы и флаги: `min_bb_units`, `max_bb_units`, `min_buyin_cents`, `max_buyin_cents`, `min_timestamp_utc`, `max_timestamp_utc`, `min_table_max`, `max_table_max`, `min_players`, `max_players`, `stack_filters`, `allin_mode`, `exclude_walks`, `only_with_hole_cards`, `board_texture_all/any/none`, `hand_flags_all/none`.
   - HTTP `POST /api/stats/preview` и `/api/stats/inspect` (ключ `filter`, в preview также алиас `query`) принимают **`FilterSpec`**: строки регистронезависимы (`"nlh"`, `"plo4"`, `"888"`, `"ps"`), лимиты задаются в BB (`min_bb`, `max_bb`).
   - **Быстрый список рук (`hands_only: true`):** в `POST /api/stats/inspect` режим `hands_only: true` пропускает тяжёлую агрегацию (возвращает `"stat_skipped": true`, реальный `stat_scope` и точную выборку рук); без `hands_only` также заполняются `stat.won_any_pot`, `stat.went_to_sd`, `stat.won_at_sd`.
-- **Единицы и drilldown в SDK:**
-  - `count` = `actions`, `opps` = `opportunities`, `frequency_pct = actions / opps * 100` (при `opps == 0` значение `None`). Сайзинг задаётся в базисных пунктах (`10_000 bp = 100%` пота), EV/профит — в `bb` (`ev_from_node_bb`, `net_bb`).
-  - Разбивка рук по ячейке: `db.inspect_cell(stat_id, ..., include_hands=True)['drilldown']['hands']` (каждая запись содержит `hand_uid`, `net_bb`, `ev_from_node_bb`, `hole_cards`, `board_cards`).
+- **Единицы и drilldown в SDK (`StatResult` / `DrilldownEntry`):**
+  - `StatResult` содержит точные поля `actions`, `opps`, `pct` (`None` при `opps == 0` или нечастотном стате), `value` (`None` = `NO_DATA`), `ev_net_bb_total`, `ev_from_node_bb_total`, `net_bb_total`, `net_from_node_bb_total`, `won_any_pot_cases`, `went_to_sd_cases`, `won_at_sd_cases`, `lost_at_sd_cases` (полей `count`/`frequency_pct` в `StatResult` нет). Сайзинг задаётся в базисных пунктах (`10_000 bp = 100%` пота), EV/профит — в `bb`.
+  - Разбивка рук по ячейке (`DrilldownEntry`): `db.inspect_cell(stat_id, ..., include_hands=True)['drilldown']['hands']` возвращает `hand_uid`, `player_id`, `position`, `hole_cards` (массив из 6 кодов карт `[u8; 6]` с фактической длиной `hole_len`), `combo_169`, `street`, `action`, `sizing_bp`, `net_bb`, `ev_net_bb`, `ev_from_node_bb`, `is_action`, `matched_stat_id`. Поля `board_cards` в `DrilldownEntry` нет — для полного борда и дерева действий вызовите `db.get_hand(hand_uid)` (или `GET /api/hands/{hand_uid}`).
 
 ---
 
@@ -624,9 +624,9 @@ POST /api/popups
 - `PATCH /api/research/{run_id}/folder` и `PATCH /api/research/presets/{preset_id}/folder` `{ "folder": "Постфлоп" }` — переместить элемент в папку или в корень (`""`).
 - `GET /api/research/{run_id}/export` и `POST /api/research/import` — выгрузка/загрузка отдельного готового отчёта (`.pdreport.json`), который открывается на другой машине даже без исходной `.pddb`.
 
-### 7.3 Нативный отчёт «Банки, позиции и стеки» + «Фильтры Стаса» (`POST /api/research/pots-report`)
+### 7.3 Нативный отчёт «Банки, позиции и стеки» + «Фильтры банков» (`POST /api/research/pots-report`)
 
-Поддерживает кастомные границы стеков (`stack_edges_bb`), банков (`pot_edges_bb`), пороги выигрыша/проигрыша (`min_won_bb`, `min_lost_bb`, `min_abs_net_bb`, `net_scope: "whole_hand" | "postflop"`), вложения без анте (`min_invested_bb`, `max_invested_bb`), мультивей (`flop_players: "hu" | "three_way" | "multiway"`), `allin_preflop`, `pot_types`, канонические «Фильтры Стаса» (`stas_tags`: `inv_2_to_13`, `inv_13_to_24`, `inv_gt_30`, `way3_flop`, `allin_pf`, `bust`), выбор секций (`sections`), сохранение в папку (`save: true, folder: "..."`) и сохранение настроек в общий шаблон (`save_preset_name`).
+Поддерживает кастомные границы стеков (`stack_edges_bb`), банков (`pot_edges_bb`), пороги выигрыша/проигрыша (`min_won_bb`, `min_lost_bb`, `min_abs_net_bb`, `net_scope: "whole_hand" | "postflop"`), вложения без анте (`min_invested_bb`, `max_invested_bb`), мультивей (`flop_players: "hu" | "three_way" | "multiway"`), `allin_preflop`, `pot_types`, канонические фильтры банков по вложению/сценарию (`stas_tags`: `inv_2_to_13`, `inv_13_to_24`, `inv_gt_30`, `way3_flop`, `allin_pf`, `bust`), выбор секций (`sections`), сохранение в папку (`save: true, folder: "..."`) и сохранение настроек в общий шаблон (`save_preset_name`).
 
 ### 7.4 Фоновый автоимпорт из папок (`GET/POST /api/auto-import/*`)
 

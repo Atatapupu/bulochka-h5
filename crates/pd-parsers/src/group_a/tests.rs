@@ -381,29 +381,29 @@ ShortBB collected [ 2,402 ]
     assert_ne!(ch_888.hand_rec.flags & hand_flags::FIXED_SHORT_BB, 0);
     assert_eq!(ch_888.accounting.imbalance_units, 0);
 
-    // 2. PokerStars Zoom Tournament + leading-space nickname (" RFM 89") + ClawPoker
+    // 2. PokerStars Zoom Tournament + leading-space nickname (" LeadSpace1") + ClawPoker
     let raw_ps_space = "\
 PokerStars Hand #261999999999: Zoom Tournament #4009999999, $50+$50+$9 USD Hold'em No Limit - Level IV (100/200) - 2026/06/08 14:00:00 ET
 Table '4009999999 1' 6-max Seat #1 is the button
-Seat 1:  RFM 89 (10000 in chips, $50 bounty)
+Seat 1:  LeadSpace1 (10000 in chips, $50 bounty)
 Seat 2: Villain (10000 in chips, $50 bounty)
- RFM 89: posts small blind 100
+ LeadSpace1: posts small blind 100
 Villain: posts big blind 200
 *** HOLE CARDS ***
-Dealt to  RFM 89 [As Kd]
- RFM 89: raises 300 to 500
+Dealt to  LeadSpace1 [As Kd]
+ LeadSpace1: raises 300 to 500
 Villain: folds
-Uncalled bet (300) returned to  RFM 89
- RFM 89 collected 400 from pot
+Uncalled bet (300) returned to  LeadSpace1
+ LeadSpace1 collected 400 from pot
 *** SUMMARY ***
 Total pot 400 | Rake 0
-Seat 1:  RFM 89 (button) (small blind) collected (400)
+Seat 1:  LeadSpace1 (button) (small blind) collected (400)
 Seat 2: Villain (big blind) folded before Flop
 ";
     let parsed_ps = parse_hand_auto(raw_ps_space).expect("parse PS leading space");
     assert_eq!(parsed_ps.room, Room::PokerStars);
     assert_eq!(parsed_ps.format, GameFormat::Pko);
-    assert_eq!(parsed_ps.seats[0].player_name, " RFM 89");
+    assert_eq!(parsed_ps.seats[0].player_name, " LeadSpace1");
     let ch_ps = canonicalize_and_verify(parsed_ps, 2, 1).expect("verify PS leading space");
     assert_eq!(ch_ps.accounting.imbalance_units, 0);
     assert_eq!(ch_ps.players[0].rec.net_units, 200 * UNIT_SCALE);
@@ -460,8 +460,8 @@ Seat 2: abcd1234 showed [Qc Qd] and lost
     assert_eq!(parsed_gg.boards.num_boards, 2);
     assert_eq!(parsed_gg.table_max, 2);
     assert_eq!(parsed_gg.seats[0].player_name, "Hero");
-    remap_hero_name(&mut parsed_gg, "TylerGG");
-    assert_eq!(parsed_gg.seats[0].player_name, "TylerGG");
+    remap_hero_name(&mut parsed_gg, "HeroAlphaGG");
+    assert_eq!(parsed_gg.seats[0].player_name, "HeroAlphaGG");
     let ch_gg = canonicalize_and_verify(parsed_gg, 3, 1).expect("verify GG Flip&Go");
     assert_eq!(ch_gg.accounting.imbalance_units, 0);
     assert_eq!(ch_gg.players[0].rec.net_units, 1_000 * UNIT_SCALE);
@@ -565,26 +565,26 @@ fn mega_audit_wtsd_clawpoker_cashout_as_hm3_chico_coinmtt_and_888_fixes() {
     let claw_fold = "\
 ClawPoker Hand #930000000001: Tournament #93000000, $10+$0 USD Hold'em No Limit - Level I (50/100) - 2026/09/01 10:00:00 ET
 Table '93000000 2' 8-max Seat #1 is the button
-Seat 1: MIX_Lucas (10000 in chips)
-Seat 2: V5_Serger (10000 in chips)
-Seat 3: V5_Hero (10000 in chips)
-MIX_Lucas: posts the ante 13
-V5_Serger: posts the ante 13
-V5_Hero: posts the ante 13
-V5_Serger: posts small blind 50
-V5_Hero: posts big blind 100
+Seat 1: CpTest1 (10000 in chips)
+Seat 2: CpTest2 (10000 in chips)
+Seat 3: CpHero (10000 in chips)
+CpTest1: posts the ante 13
+CpTest2: posts the ante 13
+CpHero: posts the ante 13
+CpTest2: posts small blind 50
+CpHero: posts big blind 100
 *** HOLE CARDS ***
-MIX_Lucas: folds
-V5_Serger: raises 200 to 300
-V5_Hero: calls 200
+CpTest1: folds
+CpTest2: raises 200 to 300
+CpHero: calls 200
 *** FLOP *** [5d Qc 4d]
-V5_Serger: bets 400
-V5_Hero: folds
-Uncalled bet (400) returned to V5_Serger
-V5_Serger collected 639 from pot
-MIX_Lucas: shows [5c 6d] (a pair of Fives)
-V5_Serger: shows [Kc Qd] (a pair of Queens)
-V5_Hero: shows [Kh Jh] (high card King)
+CpTest2: bets 400
+CpHero: folds
+Uncalled bet (400) returned to CpTest2
+CpTest2 collected 639 from pot
+CpTest1: shows [5c 6d] (a pair of Fives)
+CpTest2: shows [Kc Qd] (a pair of Queens)
+CpHero: shows [Kh Jh] (high card King)
 *** SUMMARY ***
 Total pot 639 | Rake 0
 Board [5d Qc 4d]
@@ -606,29 +606,29 @@ Board [5d Qc 4d]
     let ps_cashout = "\
 PokerStars Hand #253312979192:  Hold'em No Limit ($0.50/$1.00 - $20 Cap -  USD) - 2024/11/08 13:25:20 ET
 Table 'Marion III' 6-max Seat #1 is the button
-Seat 1: CreepyRat ($45.78 in chips)
-Seat 2: Bykladjo ($41.92 in chips)
-Seat 3: realgeo ($20 in chips)
-Bykladjo: posts small blind $0.50
-realgeo: posts big blind $1
+Seat 1: PlayerC1 ($45.78 in chips)
+Seat 2: PlayerB2 ($41.92 in chips)
+Seat 3: PlayerR3 ($20 in chips)
+PlayerB2: posts small blind $0.50
+PlayerR3: posts big blind $1
 *** HOLE CARDS ***
-CreepyRat: raises $2 to $3
-Bykladjo: raises $17 to $20 and has reached the $20 cap
-realgeo: folds
-CreepyRat: calls $17 and has reached the $20 cap
+PlayerC1: raises $2 to $3
+PlayerB2: raises $17 to $20 and has reached the $20 cap
+PlayerR3: folds
+PlayerC1: calls $17 and has reached the $20 cap
 *** FLOP *** [7h Js Ah]
 *** TURN *** [7h Js Ah] [7s]
 *** RIVER *** [7h Js Ah 7s] [4h]
 *** SHOW DOWN ***
-Bykladjo: shows [As Kd] (two pair, Aces and Sevens)
-CreepyRat: shows [Th Qd] (a pair of Sevens)
-Bykladjo cashed out the hand for $25.28 | Cash Out Fee $0.52
+PlayerB2: shows [As Kd] (two pair, Aces and Sevens)
+PlayerC1: shows [Th Qd] (a pair of Sevens)
+PlayerB2 cashed out the hand for $25.28 | Cash Out Fee $0.52
 *** SUMMARY ***
 Total pot $41 | Rake $1
 Board [7h Js Ah 7s 4h]
-Seat 1: CreepyRat (button) showed [Th Qd] and lost with a pair of Sevens
-Seat 2: Bykladjo (small blind) showed [As Kd] and won ($40) with two pair, Aces and Sevens (pot not awarded as player cashed out)
-Seat 3: realgeo (big blind) folded before Flop
+Seat 1: PlayerC1 (button) showed [Th Qd] and lost with a pair of Sevens
+Seat 2: PlayerB2 (small blind) showed [As Kd] and won ($40) with two pair, Aces and Sevens (pot not awarded as player cashed out)
+Seat 3: PlayerR3 (big blind) folded before Flop
 ";
     let p_co = parse_hand_auto(ps_cashout).expect("parse ps cashout");
     let ch_co = canonicalize_and_verify(p_co, 11, 1).expect("verify ps cashout");
@@ -638,16 +638,16 @@ Seat 3: realgeo (big blind) folded before Flop
     let chico_game = "\
 PokerStars Game #01397251721: Hold'em No Limit ($0.5/$1 USD) - 2024/11/01 13:37:51 ET
 Table 'CHC_NLHE USD100: Full Ring ID_7841f334575' 9-max Seat #4 is the button
-Seat 4: Zielgenau ($210.35 in chips)
-Seat 5: Meistern ($102 in chips)
-Seat 8: Topytop ($100 in chips)
-Meistern: posts small blind $0.5
-Topytop: posts big blind $1
+Seat 4: PlayerZ1 ($210.35 in chips)
+Seat 5: PlayerM2 ($102 in chips)
+Seat 8: PlayerT3 ($100 in chips)
+PlayerM2: posts small blind $0.5
+PlayerT3: posts big blind $1
 *** HOLE CARDS ***
-Zielgenau: folds
-Meistern: folds
-Uncalled bet ($0.5) returned to Topytop
-Topytop collected $1 from pot
+PlayerZ1: folds
+PlayerM2: folds
+Uncalled bet ($0.5) returned to PlayerT3
+PlayerT3 collected $1 from pot
 *** SUMMARY ***
 Total pot $1.00 | Rake $0
 ";
@@ -661,46 +661,46 @@ Total pot $1.00 | Rake $0
 GAME #10397841139 Version:23.3.1.4 Uncalled:Y Texas Hold'em NL  Tournament 2023-11-14 20:46:48/GMT
 Table Size 8
 Table €1,000 GTD|Bounty Hunter Turbo, 1072823026, 1072184535 (Tournament: €1,000 GTD|Bounty Hunter Turbo Buy-In: €2.28 + €2.27 + €0.45)
-Seat 1: AAsorymysonKK (€9,471.00 in chips)
-Seat 2: OldZealand (€9,994.00 in chips)
-Seat 5: swisspower1997 (€6,889.00 in chips)
-Seat 6: DangeR242 (€10,852.00 in chips)
-Seat 10: Garnett505 (€9,683.00 in chips)  DEALER
-AAsorymysonKK: Post Ante €6.00
-OldZealand: Post Ante €6.00
-swisspower1997: Post Ante €6.00
-DangeR242: Post Ante €6.00
-Garnett505: Post Ante €6.00
-AAsorymysonKK: Post SB €40.00
-OldZealand: Post BB €80.00
+Seat 1: IpkPlayer1 (€9,471.00 in chips)
+Seat 2: IpkPlayer2 (€9,994.00 in chips)
+Seat 5: IpkPlayer3 (€6,889.00 in chips)
+Seat 6: IpkPlayer4 (€10,852.00 in chips)
+Seat 10: IpkPlayer5 (€9,683.00 in chips)  DEALER
+IpkPlayer1: Post Ante €6.00
+IpkPlayer2: Post Ante €6.00
+IpkPlayer3: Post Ante €6.00
+IpkPlayer4: Post Ante €6.00
+IpkPlayer5: Post Ante €6.00
+IpkPlayer1: Post SB €40.00
+IpkPlayer2: Post BB €80.00
 *** HOLE CARDS ***
-Dealt to OldZealand [SA S8]
-swisspower1997: Raise (NF) €160.00
-DangeR242: Call €160.00
-Garnett505: Fold
-AAsorymysonKK: Raise (NF) €240.00
-OldZealand: Call €160.00
-swisspower1997: Raise (NF) €640.00
-DangeR242: Call €480.00
-AAsorymysonKK: Call €400.00
-OldZealand: Fold
+Dealt to IpkPlayer2 [SA S8]
+IpkPlayer3: Raise (NF) €160.00
+IpkPlayer4: Call €160.00
+IpkPlayer5: Fold
+IpkPlayer1: Raise (NF) €240.00
+IpkPlayer2: Call €160.00
+IpkPlayer3: Raise (NF) €640.00
+IpkPlayer4: Call €480.00
+IpkPlayer1: Call €400.00
+IpkPlayer2: Fold
 *** FLOP *** [H10 HJ D2]
-AAsorymysonKK: Check
-swisspower1997: Check
-DangeR242: Check
+IpkPlayer1: Check
+IpkPlayer3: Check
+IpkPlayer4: Check
 *** TURN *** [S9]
-AAsorymysonKK: Check
-swisspower1997: Check
-DangeR242: Bet €1,633.00
-AAsorymysonKK: Fold
-swisspower1997: Call €1,633.00
+IpkPlayer1: Check
+IpkPlayer3: Check
+IpkPlayer4: Bet €1,633.00
+IpkPlayer1: Fold
+IpkPlayer3: Call €1,633.00
 *** RIVER *** [S4]
-swisspower1997: Check
-DangeR242: Bet €8,573.00
-swisspower1997: Fold
+IpkPlayer3: Check
+IpkPlayer4: Bet €8,573.00
+IpkPlayer3: Fold
 *** SUMMARY ***
 Total pot €5,456.00 Rake €0.00
-DangeR242: wins €5,456.00
+IpkPlayer4: wins €5,456.00
 ";
     assert_eq!(split_hands_str(hm3_ipk).len(), 1);
     let p_hm3 = parse_hand_auto(hm3_ipk).expect("parse hm3 ipoker");
@@ -712,22 +712,22 @@ DangeR242: wins €5,456.00
     let cp_mtt = "\
 PokerStars Hand #99004149790052: Tournament #54136, ₮22.73+₮2.27 USD Hold'em No Limit - Level X (500/1000) - 2026/05/05 20:33:48 UTC
 Table '54136' 9-max Seat #3 is the button
-Seat 1: RunningGood (46084.03 in chips)
-Seat 2: ProfessorStacks (10000 in chips)
-Seat 3: FreeSushi (7850 in chips)
-RunningGood: posts the ante 125
-ProfessorStacks: posts the ante 125
-FreeSushi: posts the ante 125
-RunningGood: posts small blind 500
-ProfessorStacks: posts big blind 1000
+Seat 1: CpPlayer1 (46084.03 in chips)
+Seat 2: CpPlayer2 (10000 in chips)
+Seat 3: CpPlayer3 (7850 in chips)
+CpPlayer1: posts the ante 125
+CpPlayer2: posts the ante 125
+CpPlayer3: posts the ante 125
+CpPlayer1: posts small blind 500
+CpPlayer2: posts big blind 1000
 *** HOLE CARDS ***
-FreeSushi: raises 6725 to 7725 and is all-in
-RunningGood: folds
-ProfessorStacks: posts big blind 1000
-ProfessorStacks: posts big blind 1000
-ProfessorStacks: folds
-Uncalled bet (6725) returned to FreeSushi
-FreeSushi collected 2875 from pot
+CpPlayer3: raises 6725 to 7725 and is all-in
+CpPlayer1: folds
+CpPlayer2: posts big blind 1000
+CpPlayer2: posts big blind 1000
+CpPlayer2: folds
+Uncalled bet (6725) returned to CpPlayer3
+CpPlayer3 collected 2875 from pot
 *** SUMMARY ***
 Total pot 2875 | Rake 0
 ";
@@ -741,51 +741,51 @@ Total pot 2875 | Rake 0
 fn quarantine_corrupted_allin_stack_and_allow_valid_allin_edge_cases() {
     use pd_model::QuarantineReason;
 
-    // 1. Corrupted Chico hand #1610384969: Spuddude has fake 2,000,000 stack, no `and is all-in`,
+    // 1. Corrupted Chico hand #1610384969: ChcPlayer2 has fake 2,000,000 stack, no `and is all-in`,
     //    and FLOP/TURN/RIVER all run out with 0 actions while both players formally hold > 0 chips.
     let corrupted_chico = "\
 PokerStars Hand #1610384969: Tournament #8d7-dc8b6a, $55 USD Hold'em No Limit - Level (22500/45000) - 2026/03/29 22:48:23 UTC
 Table 'CHC_1072703383 53' 8-max Seat #2 is the button
-Seat 1: thebirdman84 (1173773 in chips)
-Seat 2: Spuddude (2000000 in chips)
-Seat 3: 268sniper268 (1904736 in chips)
-Seat 4: jack2bip (1904605 in chips)
-Seat 5: KorsarM (1844874 in chips)
-Seat 6: TinyRick (627680 in chips)
-Seat 7: premgramz (1717613 in chips)
-Seat 8: mahabharata (463356 in chips)
-thebirdman84: posts the ante 5400
-Spuddude: posts the ante 5400
-268sniper268: posts the ante 5400
-jack2bip: posts the ante 5400
-KorsarM: posts the ante 5400
-TinyRick: posts the ante 5400
-premgramz: posts the ante 5400
-mahabharata: posts the ante 5400
-268sniper268: posts small blind 22500
-jack2bip: posts big blind 45000
+Seat 1: ChcPlayer1 (1173773 in chips)
+Seat 2: ChcPlayer2 (2000000 in chips)
+Seat 3: ChcPlayer3 (1904736 in chips)
+Seat 4: ChcPlayer4 (1904605 in chips)
+Seat 5: ChcPlayer5 (1844874 in chips)
+Seat 6: ChcPlayer6 (627680 in chips)
+Seat 7: ChcPlayer7 (1717613 in chips)
+Seat 8: ChcPlayer8 (463356 in chips)
+ChcPlayer1: posts the ante 5400
+ChcPlayer2: posts the ante 5400
+ChcPlayer3: posts the ante 5400
+ChcPlayer4: posts the ante 5400
+ChcPlayer5: posts the ante 5400
+ChcPlayer6: posts the ante 5400
+ChcPlayer7: posts the ante 5400
+ChcPlayer8: posts the ante 5400
+ChcPlayer3: posts small blind 22500
+ChcPlayer4: posts big blind 45000
 *** HOLE CARDS ***
-KorsarM: folds
-TinyRick: folds
-premgramz: folds
-mahabharata: folds
-thebirdman84: raises 45000 to 90000
-Spuddude: raises 73224 to 163224
-268sniper268: folds
-jack2bip: folds
-thebirdman84: calls 73224
+ChcPlayer5: folds
+ChcPlayer6: folds
+ChcPlayer7: folds
+ChcPlayer8: folds
+ChcPlayer1: raises 45000 to 90000
+ChcPlayer2: raises 73224 to 163224
+ChcPlayer3: folds
+ChcPlayer4: folds
+ChcPlayer1: calls 73224
 *** FLOP *** [Ac 7c Kc]
 *** TURN *** [Ac 7c Kc] [2s]
 *** RIVER *** [Ac 7c Kc 2s] [6h]
 *** SHOW DOWN ***
-thebirdman84: shows [Qc Tc] (Flush, A high)
-Spuddude: shows [Kh Qs] (Pair, KK)
-thebirdman84 collected 437148 from main pot
+ChcPlayer1: shows [Qc Tc] (Flush, A high)
+ChcPlayer2: shows [Kh Qs] (Pair, KK)
+ChcPlayer1 collected 437148 from main pot
 *** SUMMARY ***
 Total pot 437148 | Rake 0
 Board [Ac 7c Kc 2s 6h]
-Seat 1: thebirdman84 showed [Qc Tc] and won (437148) with Flush, A high
-Seat 2: Spuddude (button) showed [Kh Qs] and lost with
+Seat 1: ChcPlayer1 showed [Qc Tc] and won (437148) with Flush, A high
+Seat 2: ChcPlayer2 (button) showed [Kh Qs] and lost with
 ";
     let parsed_bad = parse_hand_auto(corrupted_chico).expect("raw parse chico");
     let err = canonicalize_and_verify(parsed_bad, 100, 1)
@@ -799,32 +799,32 @@ Seat 2: Spuddude (button) showed [Kh Qs] and lost with
     let valid_ps_fold_show = "\
 PokerStars Hand #261602389350: Tournament #4018425020, $15+$15+$3 USD Hold'em No Limit - Level XXIV (7500/15000) - 2026/07/31 19:34:00 ET
 Table '4018425020 19' 8-max Seat #5 is the button
-Seat 3: guipioi (94403 in chips)
-Seat 4: amor609 (618486 in chips)
-Seat 5: Feerapoker (218388 in chips)
-Seat 6: jppinheiiro (527612 in chips)
-Seat 7: Kakaoto (133626 in chips)
-guipioi: posts the ante 1850
-amor609: posts the ante 1850
-Feerapoker: posts the ante 1850
-jppinheiiro: posts the ante 1850
-Kakaoto: posts the ante 1850
-jppinheiiro: posts small blind 7500
-Kakaoto: posts big blind 15000
+Seat 3: PsFoldPlayer1 (94403 in chips)
+Seat 4: PsFoldPlayer2 (618486 in chips)
+Seat 5: PsFoldPlayer3 (218388 in chips)
+Seat 6: PsFoldPlayer4 (527612 in chips)
+Seat 7: PsFoldPlayer5 (133626 in chips)
+PsFoldPlayer1: posts the ante 1850
+PsFoldPlayer2: posts the ante 1850
+PsFoldPlayer3: posts the ante 1850
+PsFoldPlayer4: posts the ante 1850
+PsFoldPlayer5: posts the ante 1850
+PsFoldPlayer4: posts small blind 7500
+PsFoldPlayer5: posts big blind 15000
 *** HOLE CARDS ***
-guipioi: raises 77553 to 92553 and is all-in
-amor609: raises 220556 to 313109
-Feerapoker: folds
-jppinheiiro: folds
-Kakaoto: folds [3d Ac]
-Uncalled bet (220556) returned to amor609
+PsFoldPlayer1: raises 77553 to 92553 and is all-in
+PsFoldPlayer2: raises 220556 to 313109
+PsFoldPlayer3: folds
+PsFoldPlayer4: folds
+PsFoldPlayer5: folds [3d Ac]
+Uncalled bet (220556) returned to PsFoldPlayer2
 *** FLOP *** [2c 9c Th]
 *** TURN *** [2c 9c Th] [8h]
 *** RIVER *** [2c 9c Th 8h] [2d]
 *** SHOW DOWN ***
-guipioi: shows [Qs Qd] (two pair, Queens and Deuces)
-amor609: shows [As Qh] (a pair of Deuces)
-guipioi collected 216856 from pot
+PsFoldPlayer1: shows [Qs Qd] (two pair, Queens and Deuces)
+PsFoldPlayer2: shows [As Qh] (a pair of Deuces)
+PsFoldPlayer1 collected 216856 from pot
 *** SUMMARY ***
 Total pot 216856 | Rake 0
 Board [2c 9c Th 8h 2d]
@@ -832,45 +832,45 @@ Board [2c 9c Th 8h 2d]
     let parsed_ps = parse_hand_auto(valid_ps_fold_show).expect("parse ps fold-show");
     let ch_ps = canonicalize_and_verify(parsed_ps, 101, 1)
         .expect("valid PS all-in with `folds [3d Ac]` must NOT be quarantined");
-    let kakaoto = ch_ps.players.iter().find(|p| p.player_name == "Kakaoto").unwrap();
-    assert!(kakaoto.folded_street.is_some(), "Kakaoto fold must be parsed");
-    assert_eq!(kakaoto.rec.hole_len, 2, "Kakaoto shown folded cards [3d Ac] should be preserved");
+    let p5 = ch_ps.players.iter().find(|p| p.player_name == "PsFoldPlayer5").unwrap();
+    assert!(p5.folded_street.is_some(), "PsFoldPlayer5 fold must be parsed");
+    assert_eq!(p5.rec.hole_len, 2, "PsFoldPlayer5 shown folded cards [3d Ac] should be preserved");
 
     // 3. Valid CoinPoker `calls ... and is all-in` with slight stack discrepancy -> MUST mark all-in & pass!
     let valid_cp_call_allin = "\
 CoinPoker Hand #2144860422: Hold'em No Limit (₮1.00/₮2.00 ante ₮0.32 CPCC) - 2026/04/02 20:34:04 GMT
 Table 'NL ₮2 - 214486' 6-max Seat #3 is the button
-Seat 1: NHSIR (₮201.18 in chips)
-Seat 2: VictoryLap (₮205.08 in chips)
-Seat 3: Charlesquinte (₮318.94 in chips)
-Seat 4: coolspz (₮275.74 in chips)
-Seat 5: DJBLAB (₮227.44 in chips)
-Seat 6: Acepolo (₮58.21 in chips)
-NHSIR: posts the ante ₮0.32
-VictoryLap: posts the ante ₮0.32
-Charlesquinte: posts the ante ₮0.32
-coolspz: posts the ante ₮0.32
-DJBLAB: posts the ante ₮0.32
-Acepolo: posts the ante ₮0.32
-coolspz: posts small blind ₮1.00
-DJBLAB: posts big blind ₮2.00
+Seat 1: CpAllinPlayer1 (₮201.18 in chips)
+Seat 2: CpAllinPlayer2 (₮205.08 in chips)
+Seat 3: CpAllinPlayer3 (₮318.94 in chips)
+Seat 4: CpAllinPlayer4 (₮275.74 in chips)
+Seat 5: CpAllinPlayer5 (₮227.44 in chips)
+Seat 6: CpAllinPlayer6 (₮58.21 in chips)
+CpAllinPlayer1: posts the ante ₮0.32
+CpAllinPlayer2: posts the ante ₮0.32
+CpAllinPlayer3: posts the ante ₮0.32
+CpAllinPlayer4: posts the ante ₮0.32
+CpAllinPlayer5: posts the ante ₮0.32
+CpAllinPlayer6: posts the ante ₮0.32
+CpAllinPlayer4: posts small blind ₮1.00
+CpAllinPlayer5: posts big blind ₮2.00
 *** HOLE CARDS ***
-NHSIR: folds
-VictoryLap: folds
-Charlesquinte: folds
-coolspz: raises ₮16.70 to ₮18.70
-DJBLAB: folds
-Acepolo: calls ₮14.70
+CpAllinPlayer1: folds
+CpAllinPlayer2: folds
+CpAllinPlayer3: folds
+CpAllinPlayer4: raises ₮16.70 to ₮18.70
+CpAllinPlayer5: folds
+CpAllinPlayer6: calls ₮14.70
 *** FLOP *** [Jc 7s 8h]
-coolspz: bets ₮41.32
-Acepolo: calls ₮39.19 and is all-in
-Uncalled bet (₮2.13) returned to coolspz
+CpAllinPlayer4: bets ₮41.32
+CpAllinPlayer6: calls ₮39.19 and is all-in
+Uncalled bet (₮2.13) returned to CpAllinPlayer4
 *** TURN *** [Jc 7s 8h] [5c]
 *** RIVER *** [Jc 7s 8h 5c] [3s]
 *** SHOW DOWN ***
-coolspz: shows [Ad Kd] (High Card)
-Acepolo: shows [Js 4h] (One Pair)
-Acepolo collected ₮109.52 from pot
+CpAllinPlayer4: shows [Ad Kd] (High Card)
+CpAllinPlayer6: shows [Js 4h] (One Pair)
+CpAllinPlayer6 collected ₮109.52 from pot
 *** SUMMARY ***
 Total pot ₮119.70 | Rake ₮6.18
 Board [Jc 7s 8h 5c 3s]
@@ -878,8 +878,8 @@ Board [Jc 7s 8h 5c 3s]
     let parsed_cp = parse_hand_auto(valid_cp_call_allin).expect("parse cp call allin");
     let ch_cp = canonicalize_and_verify(parsed_cp, 102, 1)
         .expect("valid CoinPoker call all-in must NOT be quarantined");
-    let acepolo = ch_cp.players.iter().find(|p| p.player_name == "Acepolo").unwrap();
-    assert!(acepolo.is_allin, "Acepolo `calls ... and is all-in` must set is_allin=true");
+    let cp6 = ch_cp.players.iter().find(|p| p.player_name == "CpAllinPlayer6").unwrap();
+    assert!(cp6.is_allin, "CpAllinPlayer6 `calls ... and is all-in` must set is_allin=true");
 }
 
 #[test]
@@ -1097,4 +1097,34 @@ Board [2c 7d 9h Jh 4s]
     let err = canonicalize_and_verify(parsed_missing, 303, 1)
         .expect_err("all-in without any collect/cashout must quarantine");
     assert!(matches!(err, QuarantineReason::ChipImbalance { .. }));
+}
+
+#[test]
+fn quarantines_out_of_order_turn_before_flop_like_254169777228() {
+    let broken_ps = "\
+PokerStars Hand #254169777228: Tournament #999, $20+$2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 12:00:00 UTC
+Table '999 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: raises 150 to 250
+Villain: calls 150
+*** TURN *** [2c 7d 9h] [Jh]
+Villain: checks
+Hero: checks
+*** FLOP *** [2c 7d 9h]
+Villain: checks
+Hero: bets 200
+Villain: folds
+Uncalled bet (200) returned to Hero
+Hero collected 500 from pot
+*** SUMMARY ***
+Total pot 500 | Rake 0
+";
+    let err = parse_hand_auto(broken_ps)
+        .expect_err("TURN appearing before FLOP must fail parser validation for quarantine");
+    assert!(matches!(err, QuarantineReason::InvalidAction(_)));
 }

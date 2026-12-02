@@ -128,11 +128,11 @@ pub fn h2n_pos_mask_to_pd_mask(h2n_mask: u32) -> u16 {
         out |= pos_bit(Position::Co);
     }
     if (h2n_mask & 16) != 0 {
-        // H2N MP2 == HJ (verified in H2N-DECODING-MANUAL §4.1)
+        // H2N MP2 == HJ
         out |= pos_bit(Position::Hj);
     }
     if (h2n_mask & 32) != 0 {
-        // H2N MP1 == LJ (verified in H2N-DECODING-MANUAL §4.1)
+        // H2N MP1 == LJ
         out |= pos_bit(Position::Lj);
     }
     if (h2n_mask & 64) != 0 {
@@ -755,7 +755,7 @@ fn compile_scoring_hero_action(
 
     let has_param = |id: i32| act.params.iter().any(|p| p.id == id);
 
-    // Implicit H2N3 opportunity legality rules (H2N-DECODING-MANUAL §6.4):
+    // Implicit H2N3 opportunity legality rules:
     match act.action_type {
         H2nActionType::Raise => {
             if street != Street::Preflop {

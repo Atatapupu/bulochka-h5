@@ -6,7 +6,6 @@ use thiserror::Error;
 type Aes128CbcDec = cbc::Decryptor<Aes128>;
 
 /// Static AES-128-CBC key for locked Hand2Note 3 config files (`.filter2l`, `.exstl`, `.profilel`, `.hprofilel`).
-/// Documented in `H2N-DECODING-MANUAL.md` §1.1 and `h2n-decode.mjs`.
 pub const H2N_AES_KEY: [u8; 16] = [
     0xFF, 0xFF, 0xEE, 0x04, 0xA2, 0xA6, 0x07, 0x08, 0x19, 0xA2, 0x11, 0x12, 0x65, 0x14, 0x15, 0x16,
 ];

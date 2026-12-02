@@ -443,7 +443,29 @@ fn member_hands_in_db(db: &Database, pid: u64, has_summary_rows: bool, allow_sca
     0
 }
 
-fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto {
+fn member_hands_in_db_cached(
+    db: &Database,
+    pid: u64,
+    has_summary_rows: bool,
+    allow_scan_fallback: bool,
+    hands_cache: &mut HashMap<u64, u64>,
+) -> u64 {
+    if let Some(&h) = hands_cache.get(&pid) {
+        return h;
+    }
+    let h = member_hands_in_db(db, pid, has_summary_rows, allow_scan_fallback);
+    hands_cache.insert(pid, h);
+    h
+}
+
+fn alias_record_to_dto_cached(
+    db_opt: Option<&Database>,
+    rec: AliasRecord,
+    has_summary_rows: bool,
+    allow_scan_fallback: bool,
+    pid_cache: &mut HashMap<(u8, String), Option<u64>>,
+    hands_cache: &mut HashMap<u64, u64>,
+) -> AliasDto {
     let val: serde_json::Value =
         serde_json::from_str(&rec.members_json).unwrap_or(serde_json::json!([]));
     let mut members = Vec::new();
@@ -451,21 +473,19 @@ fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto 
     let mut total_hands = 0u64;
     let mut seen_pids: HashSet<u64> = HashSet::new();
 
-    let (has_summary_rows, allow_scan_fallback) = match db_opt {
-        Some(db) => {
-            let cnt = db.count_player_summaries().unwrap_or(0);
-            (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
-        }
-        None => (false, false),
-    };
-
     if let Some(arr) = val.as_array() {
         for item in arr {
             if let Some(pid) = item.as_u64() {
                 let (room_s, pname, rid, resolved_pid, hands) = match db_opt {
                     Some(db) => match db.player_name(pid) {
                         Some((r, n)) => {
-                            let h = member_hands_in_db(db, pid, has_summary_rows, allow_scan_fallback);
+                            let h = member_hands_in_db_cached(
+                                db,
+                                pid,
+                                has_summary_rows,
+                                allow_scan_fallback,
+                                hands_cache,
+                            );
                             if seen_pids.insert(pid) {
                                 matched_members += 1;
                                 total_hands = total_hands.saturating_add(h);
@@ -515,7 +535,14 @@ fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto 
                         let pid = if let (Some(rid), Some(n)) = (rid_opt, pname.as_deref()) {
                             let room = Room::from_u8(rid);
                             if room != Room::Unknown {
-                                db.resolve_player_id(room, n).ok().flatten()
+                                let cache_key = (rid, n.to_string());
+                                if let Some(&cached_pid) = pid_cache.get(&cache_key) {
+                                    cached_pid
+                                } else {
+                                    let resolved = db.resolve_player_id(room, n).ok().flatten();
+                                    pid_cache.insert(cache_key, resolved);
+                                    resolved
+                                }
                             } else {
                                 None
                             }
@@ -537,7 +564,13 @@ fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto 
                                 room_s.get_or_insert_with(|| r.as_str().to_string());
                                 pname.get_or_insert_with(|| n.to_string());
                             }
-                            let h = member_hands_in_db(db, p, has_summary_rows, allow_scan_fallback);
+                            let h = member_hands_in_db_cached(
+                                db,
+                                p,
+                                has_summary_rows,
+                                allow_scan_fallback,
+                                hands_cache,
+                            );
                             if seen_pids.insert(p) {
                                 matched_members += 1;
                                 total_hands = total_hands.saturating_add(h);
@@ -592,6 +625,26 @@ fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto 
     }
 }
 
+fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto {
+    let (has_summary_rows, allow_scan_fallback) = match db_opt {
+        Some(db) => {
+            let cnt = db.count_player_summaries().unwrap_or(0);
+            (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
+        }
+        None => (false, false),
+    };
+    let mut pid_cache = HashMap::new();
+    let mut hands_cache = HashMap::new();
+    alias_record_to_dto_cached(
+        db_opt,
+        rec,
+        has_summary_rows,
+        allow_scan_fallback,
+        &mut pid_cache,
+        &mut hands_cache,
+    )
+}
+
 #[derive(Serialize)]
 pub struct ListAliasesResponse {
     pub aliases: Vec<AliasDto>,
@@ -620,9 +673,28 @@ pub async fn list_aliases(
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
             cfg.list_aliases()?
         };
+        let db_opt = db_guard.as_deref();
+        let (has_summary_rows, allow_scan_fallback) = match db_opt {
+            Some(db) => {
+                let cnt = db.count_player_summaries().unwrap_or(0);
+                (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
+            }
+            None => (false, false),
+        };
+        let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
+        let mut hands_cache: HashMap<u64, u64> = HashMap::new();
         let mut out: Vec<AliasDto> = recs
             .into_iter()
-            .map(|r| alias_record_to_dto(db_guard.as_deref(), r))
+            .map(|r| {
+                alias_record_to_dto_cached(
+                    db_opt,
+                    r,
+                    has_summary_rows,
+                    allow_scan_fallback,
+                    &mut pid_cache,
+                    &mut hands_cache,
+                )
+            })
             .collect();
         // Sort aliases by total hands descending (same order as Players list!)
         out.sort_by(|a, b| {
@@ -724,7 +796,7 @@ pub async fn upsert_alias(
                 cfg.upsert_alias(&name, &members_json)?
             }
         };
-        state_cl.invalidate_popup_caches();
+        state_cl.invalidate_eval_caches_only();
         Ok(alias_record_to_dto(db_opt, rec))
     })
     .await
@@ -753,7 +825,7 @@ pub async fn delete_alias(
             cfg.delete_alias(alias_id)?
         };
         if deleted {
-            state_cl.invalidate_popup_caches();
+            state_cl.invalidate_eval_caches_only();
         }
         Ok(deleted)
     })
@@ -761,6 +833,47 @@ pub async fn delete_alias(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(DeleteAliasResponse { deleted, alias_id }))
+}
+
+#[derive(Deserialize)]
+pub struct BatchDeleteAliasesRequest {
+    #[serde(default)]
+    pub alias_ids: Vec<i64>,
+}
+
+#[derive(Serialize)]
+pub struct BatchDeleteAliasesResponse {
+    pub deleted_count: usize,
+    pub requested_count: usize,
+}
+
+pub async fn batch_delete_aliases(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchDeleteAliasesRequest>,
+) -> ApiResult<Json<BatchDeleteAliasesResponse>> {
+    let requested_count = req.alias_ids.len();
+    let ids = req.alias_ids;
+    let state_cl = state.clone();
+    let deleted_count = tokio::task::spawn_blocking(move || -> ApiResult<usize> {
+        let deleted_count = {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.delete_aliases_batch(&ids)?
+        };
+        if deleted_count > 0 {
+            state_cl.invalidate_eval_caches_only();
+        }
+        Ok(deleted_count)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(BatchDeleteAliasesResponse {
+        deleted_count,
+        requested_count,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -858,7 +971,7 @@ pub async fn import_h2n_aliases(
         }
 
         if imported > 0 {
-            state_cl.invalidate_popup_caches();
+            state_cl.invalidate_eval_caches_only();
         }
         let out_aliases: Vec<AliasDto> = saved_recs
             .into_iter()

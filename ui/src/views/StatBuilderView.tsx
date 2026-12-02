@@ -49,15 +49,6 @@ interface StatBuilderViewProps {
   onPickSavedStat?: (stat: CustomStatDto) => void;
 }
 
-const ADD_POPUP_METRIC_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: '', label: 'Авто (% / по стату)' },
-  { value: 'bb_per_100', label: 'bb/100' },
-  { value: 'ev_bb_per_100', label: 'EV bb/100' },
-  { value: 'ev_bb_per_case', label: 'EV bb / случай' },
-  { value: 'count', label: 'Количество (Count)' },
-  { value: 'raw_number', label: 'Число (Raw)' },
-];
-
 interface QuickStatPreset {
   id: string;
   labelRu: string;
@@ -544,6 +535,18 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     };
   }, []);
 
+  const addPopupMetricOptions = useMemo<Array<{ value: string; label: string }>>(
+    () => [
+      { value: '', label: tr('Авто (% / по стату)', 'Auto (% / by stat)') },
+      { value: 'bb_per_100', label: 'bb/100' },
+      { value: 'ev_bb_per_100', label: 'EV bb/100' },
+      { value: 'ev_bb_per_case', label: tr('EV bb / случай', 'EV bb / case') },
+      { value: 'count', label: tr('Количество (Count)', 'Count') },
+      { value: 'raw_number', label: tr('Число (Raw)', 'Raw Number') },
+    ],
+    [tr]
+  );
+
   // Saved custom stats state
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
   const [savedSearch, setSavedSearch] = useState('');
@@ -555,7 +558,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   // Builder identity
   const [mode, setMode] = useState<'plain' | 'expression'>('plain');
   const [statName, setStatName] = useState(() => tr('Контбет флопа (тест)', 'Flop CBet (test)'));
-  const [statId, setStatId] = useState('KONTBET_FLOPA_TEST');
+  const [statId, setStatId] = useState(() => slugifyStatId(tr('Контбет флопа (тест)', 'Flop CBet (test)')));
   const [statIdTouched, setStatIdTouched] = useState(false);
   const [statGroup, setStatGroup] = useState(() => tr('Мои статы', 'Custom'));
 
@@ -939,13 +942,15 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       setError(null);
       return;
     }
+    setPreview(null);
+    setError(null);
     void runPreview();
     return () => {
       previewAbortRef.current?.abort();
       previewAbortRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subject]);
+  }, [subject, filter]);
 
   const handleResetDraft = () => {
     setEditingStatId(null);
@@ -2514,7 +2519,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     ariaLabel={tr('Метрика ячейки', 'Cell metric')}
                     value={popupCellMetric}
                     onChange={setPopupCellMetric}
-                    options={ADD_POPUP_METRIC_OPTIONS}
+                    options={addPopupMetricOptions}
                   />
                 </div>
               </div>
@@ -2579,7 +2584,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     : '--'}
                 </b>
                 <span>
-                  {tr('Сделано:', 'Action:')} {fmtInt(preview?.action_total)} · {tr('Пропуск:', 'Miss:')} {fmtInt(preview?.miss_total)}
+                  {tr('Сделано:', 'Action:')} {preview ? fmtInt(preview.action_total) : '--'} · {tr('Пропуск:', 'Miss:')} {preview ? fmtInt(preview.miss_total) : '--'}
                 </span>
               </div>
               <div className="stat-card">
@@ -2620,7 +2625,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               <div className="ins-section" style={{ borderTop: 0, paddingTop: 4 }}>
                 <div className="ins-sec-head">
                   <span className="ins-sec-title" style={{ color: 'var(--hero)' }}>
-                    {tr('Действие', 'Action')} ({fmtInt(preview?.action_total ?? 0)})
+                    {tr('Действие', 'Action')} ({preview ? fmtInt(preview.action_total) : '--'})
                   </span>
                   <span className="faint" style={{ fontSize: 11.5 }}>{tr('до 10 примеров', 'up to 10 hands')}</span>
                 </div>
@@ -2647,7 +2652,14 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         <CardRow cards={h.board_cards.slice(0, 5)} width={17} flat tight />
                         <span
                           className="hlist-net"
-                          style={{ color: h.net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}
+                          style={{
+                            color:
+                              h.net_bb == null
+                                ? 'var(--faint)'
+                                : h.net_bb >= 0
+                                  ? 'var(--hero)'
+                                  : 'var(--a-allin)',
+                          }}
                         >
                           {fmtSignedBb(h.net_bb, 1)}
                         </span>
@@ -2662,7 +2674,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               <div className="ins-section" style={{ borderTop: 0, paddingTop: 4 }}>
                 <div className="ins-sec-head">
                   <span className="ins-sec-title" style={{ color: 'var(--a-fold)' }}>
-                    {tr('Пропуск', 'Miss')} ({fmtInt(preview?.miss_total ?? 0)})
+                    {tr('Пропуск', 'Miss')} ({preview ? fmtInt(preview.miss_total) : '--'})
                   </span>
                   <span className="faint" style={{ fontSize: 11.5 }}>{tr('до 10 примеров', 'up to 10 hands')}</span>
                 </div>
@@ -2688,7 +2700,14 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         <CardRow cards={h.board_cards.slice(0, 5)} width={17} flat tight />
                         <span
                           className="hlist-net"
-                          style={{ color: h.net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}
+                          style={{
+                            color:
+                              h.net_bb == null
+                                ? 'var(--faint)'
+                                : h.net_bb >= 0
+                                  ? 'var(--hero)'
+                                  : 'var(--a-allin)',
+                          }}
                         >
                           {fmtSignedBb(h.net_bb, 1)}
                         </span>

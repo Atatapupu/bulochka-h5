@@ -2,9 +2,8 @@ use crate::group_b::common::{parse_ps_like_hand, table_has_prefix, PsLikeOptions
 use crate::RoomParser;
 use pd_model::{QuarantineReason, RawParsedHand, Room};
 
-/// Chico Network parser (H2N4 `Chico Hand #...` and PlanetConverter/H2N3 `Table 'CHC_...'`).
+/// Chico Network parser (H2N4 `Chico Hand #...` and converted `Table 'CHC_...'`).
 ///
-/// Key invariant (`OPEN-GAPS` `chico-call-as-raise`):
 /// Normalizes 1v1 all-in calls that Chico logs as `raises X to Y [and is all-in]` followed by
 /// `Uncalled bet (X) returned` into canonical `ActionKind::Call` with zero chip imbalance.
 pub struct ChicoParser;

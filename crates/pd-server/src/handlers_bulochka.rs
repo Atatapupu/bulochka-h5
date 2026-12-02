@@ -54,13 +54,67 @@ fn now_unix_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn clean_base_url(raw: &str) -> String {
+fn normalize_study_folder_path(raw: &str) -> String {
+    raw.split(['/', '\\'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn is_valid_cloud_set_id(set_id: &str) -> bool {
+    let s = set_id.trim();
+    !s.is_empty()
+        && s.len() <= 80
+        && s != SINGLE_EVALS_SET_ID
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn validate_and_clean_base_url(raw: &str) -> std::result::Result<String, &'static str> {
     let t = raw.trim().trim_end_matches('/');
-    if t.starts_with("https://") || t.starts_with("http://127.0.0.1") || t.starts_with("http://localhost") {
-        t.to_string()
-    } else {
-        DEFAULT_BULOCHKA_BASE_URL.to_string()
+    if t.is_empty() || t.contains('@') || t.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("Разрешён только официальный сервер https://bulochka.gg");
     }
+    if t.eq_ignore_ascii_case(DEFAULT_BULOCHKA_BASE_URL) {
+        return Ok(DEFAULT_BULOCHKA_BASE_URL.to_string());
+    }
+    let allow_local = cfg!(any(test, debug_assertions))
+        || std::env::var("H2N5_ALLOW_LOCAL_BULOCHKA_URL")
+            .ok()
+            .as_deref()
+            == Some("1");
+    if allow_local {
+        if let Some(auth) = t
+            .strip_prefix("http://")
+            .or_else(|| t.get(..7).filter(|s| s.eq_ignore_ascii_case("http://")).map(|_| &t[7..]))
+        {
+            if !auth.contains(['/', '?', '#']) {
+                if let Some((host, port)) = auth.rsplit_once(':') {
+                    let host_ok =
+                        host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost");
+                    let port_ok = !port.is_empty()
+                        && port.bytes().all(|b| b.is_ascii_digit())
+                        && port.parse::<u16>().is_ok_and(|p| p > 0);
+                    if host_ok && port_ok {
+                        let canon_host = if host.eq_ignore_ascii_case("localhost") {
+                            "localhost"
+                        } else {
+                            "127.0.0.1"
+                        };
+                        return Ok(format!("http://{canon_host}:{port}"));
+                    }
+                }
+            }
+        }
+    }
+    Err("Разрешён только официальный сервер https://bulochka.gg")
+}
+
+fn clean_base_url(raw: &str) -> String {
+    validate_and_clean_base_url(raw).unwrap_or_else(|_| DEFAULT_BULOCHKA_BASE_URL.to_string())
 }
 
 fn mask_last4(key: &str) -> Option<String> {
@@ -1146,19 +1200,44 @@ pub fn migrate_inactive_db_study_data_if_needed(
     Ok((0, 0))
 }
 
+struct StudyMigrateFlightGuard<'a>(&'a std::sync::atomic::AtomicBool);
+impl Drop for StudyMigrateFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub fn ensure_all_known_study_dbs_migrated(state: &AppState) {
-    let Ok(mut done_guard) = state.legacy_study_dbs_migrated.lock() else {
+    if state.legacy_study_dbs_migrated.load(Ordering::Acquire)
+        || state.auto_import.shutdown.load(Ordering::Relaxed)
+    {
         return;
-    };
-    if *done_guard {
+    }
+    if state
+        .legacy_study_migrate_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _flight_guard = StudyMigrateFlightGuard(&state.legacy_study_migrate_in_flight);
+    if state.legacy_study_dbs_migrated.load(Ordering::Acquire) {
         return;
     }
 
+    let mut all_checked = true;
     let mut seen_keys: HashSet<String> = HashSet::new();
     if let Some((active_path, db_arc)) = active_db_opt(state) {
         seen_keys.insert(normalize_study_db_path_key(&active_path));
-        if let Ok(db) = db_arc.read() {
-            let _ = migrate_live_db_study_data_if_needed(state, &db, &active_path);
+        match db_arc.try_read() {
+            Ok(db) => {
+                if migrate_live_db_study_data_if_needed(state, &db, &active_path).is_err() {
+                    all_checked = false;
+                }
+            }
+            Err(_) => {
+                all_checked = false;
+            }
         }
     }
 
@@ -1174,19 +1253,35 @@ pub fn ensure_all_known_study_dbs_migrated(state: &AppState) {
                 candidate_paths.push(PathBuf::from(last));
             }
         }
+    } else {
+        all_checked = false;
     }
 
     for p in candidate_paths {
+        if state.auto_import.shutdown.load(Ordering::Relaxed) {
+            all_checked = false;
+            break;
+        }
         let k = normalize_study_db_path_key(&p);
         if !seen_keys.insert(k) {
             continue;
         }
+        if state.is_db_deleting_public(&p) {
+            all_checked = false;
+            continue;
+        }
         if p.is_dir() && p.join("meta.sqlite").is_file() && p.join("manifest.json").is_file() {
-            let _ = migrate_inactive_db_study_data_if_needed(state, &p);
+            if migrate_inactive_db_study_data_if_needed(state, &p).is_err() {
+                all_checked = false;
+            }
         }
     }
 
-    *done_guard = true;
+    if all_checked && !state.auto_import.shutdown.load(Ordering::Relaxed) {
+        state
+            .legacy_study_dbs_migrated
+            .store(true, Ordering::Release);
+    }
 }
 
 fn build_cabinet_mistake_record(
@@ -1788,11 +1883,10 @@ pub async fn connect_key(
         ));
     }
     let local_before = read_local_config(&state)?;
-    let base_url = req
-        .base_url
-        .as_deref()
-        .map(clean_base_url)
-        .unwrap_or(local_before.base_url);
+    let base_url = match req.base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(u) => validate_and_clean_base_url(u).map_err(ApiError::bad_request)?,
+        None => local_before.base_url,
+    };
 
     // Always verify against bulochka.gg before saving so broken/revoked keys fail loudly right away.
     let acc = fetch_remote_account(&state.bulochka_http, &base_url, &key)
@@ -1881,8 +1975,10 @@ pub async fn update_preferences(
             cfg.set_setting(SETTING_BULOCHKA_SHOW_PROMO, if show { "1" } else { "0" })?;
         }
         if let Some(ref u) = req.base_url {
-            let cleaned = clean_base_url(u);
-            cfg.set_setting(SETTING_BULOCHKA_BASE_URL, &cleaned)?;
+            if !u.trim().is_empty() {
+                let cleaned = validate_and_clean_base_url(u).map_err(ApiError::bad_request)?;
+                cfg.set_setting(SETTING_BULOCHKA_BASE_URL, &cleaned)?;
+            }
         }
     }
     get_status(State(state), Query(StatusQuery { refresh: Some(false) })).await
@@ -2952,15 +3048,21 @@ pub(crate) async fn evaluate_hand_remote_and_save(
     }
 
     let url = format!("{base_url}/api/v1/hands/evaluate");
+    let mut eval_req_body = serde_json::json!({
+        "hand_history": hh,
+        "nick": hero_nick,
+        "client": "h2n5",
+    });
+    let clean_room = snap.room.trim();
+    if !clean_room.is_empty() && !clean_room.eq_ignore_ascii_case("Unknown") {
+        let room_trunc: String = clean_room.chars().take(32).collect();
+        eval_req_body["room"] = serde_json::Value::String(room_trunc);
+    }
     let resp = state
         .bulochka_http
         .post(&url)
         .header("Authorization", format!("Bearer {api_key}"))
-        .json(&serde_json::json!({
-            "hand_history": hh,
-            "nick": hero_nick,
-            "client": "h2n5",
-        }))
+        .json(&eval_req_body)
         .send()
         .await
         .map_err(|e| EvalHandFailure::from(ApiError::internal(format!("bulochka.gg недоступен: {e}"))))?;
@@ -3016,6 +3118,12 @@ pub(crate) async fn evaluate_hand_remote_and_save(
         .map_err(|e| EvalHandFailure::from(ApiError::internal(format!("некорректный JSON /hands/evaluate: {e}"))))?;
 
     let charged = v.get("charged").and_then(|x| x.as_u64()).unwrap_or(0);
+    let pay_key_opt = v
+        .get("pay_key")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
     let hands_left = v.get("hands_left").and_then(|x| x.as_u64());
     let eval_left = v
         .get("eval_left")
@@ -3078,6 +3186,13 @@ pub(crate) async fn evaluate_hand_remote_and_save(
         store
             .upsert_global_hand_eval(&global_rec)
             .map_err(|e| EvalHandFailure::from(ApiError::from(e)))?;
+        if let Some(ref pk) = pay_key_opt {
+            let _ = store.set_global_eval_pay_key(
+                &global_rec.eval_key,
+                pk,
+                now_unix_secs() * 1000,
+            );
+        }
     }
     let db_save = db_arc.clone();
     tokio::task::spawn_blocking(move || -> ApiResult<()> {
@@ -4969,7 +5084,7 @@ fn spawn_upload_poller(
 }
 
 async fn sync_single_upload_inner(
-    state: &AppState,
+    state: &Arc<AppState>,
     db_arc: &Arc<std::sync::RwLock<Database>>,
     base_url: &str,
     api_key: &str,
@@ -5132,8 +5247,9 @@ async fn sync_single_upload_inner(
         let remote_id_cl = remote_id.to_string();
         let scope_key = cabinet_scope_key(base_url, api_key, None);
         let scope_key_cl = scope_key.clone();
-        let cab_recs = tokio::task::spawn_blocking(
-            move || -> ApiResult<Vec<BulochkaCabinetMistakeRecord>> {
+        let state_cab = Arc::clone(state);
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            let cab_recs = {
                 let db = db_w
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -5162,57 +5278,56 @@ async fn sync_single_upload_inner(
                         cab_recs.push(crec);
                     }
                 }
-                Ok(cab_recs)
-            },
-        )
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
-
-        let rec_w2 = rec.clone();
-        let remote_id_cl2 = remote_id.to_string();
-        if let Ok(mut cab) = state.bulochka_cabinet.lock() {
-            if !cab_recs.is_empty() {
-                let _ = cab.upsert_cabinet_mistakes(&cab_recs);
+                cab_recs
+            };
+            if let Ok(mut cab) = state_cab.bulochka_cabinet.lock() {
+                if !cab_recs.is_empty() {
+                    let _ = cab.upsert_cabinet_mistakes(&cab_recs);
+                }
+                let _ = cab.sync_global_study_sets_for_upload(
+                    &remote_id_cl,
+                    &rec_w.status,
+                    rec_w.hands_parsed.max(rec_w.hands_sent),
+                    rec_w.charged_hands,
+                    &rec_w.error_text,
+                );
             }
-            let _ = cab.sync_global_study_sets_for_upload(
-                &remote_id_cl2,
-                &rec_w2.status,
-                rec_w2.hands_parsed.max(rec_w2.hands_sent),
-                rec_w2.charged_hands,
-                &rec_w2.error_text,
-            );
-        }
-    } else {
-        let db_w = db_arc.clone();
-        let rec_w = rec.clone();
-        let remote_id_cl = remote_id.to_string();
-        let rec_w2 = rec.clone();
-        let remote_id_cl2 = remote_id_cl.clone();
-        tokio::task::spawn_blocking(move || -> ApiResult<()> {
-            let db = db_w
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            db.upsert_bulochka_upload(&rec_w)?;
-            let _ = db.sync_bulochka_study_sets_for_upload(
-                &remote_id_cl,
-                &rec_w.status,
-                rec_w.hands_parsed,
-                rec_w.charged_hands,
-                &rec_w.error_text,
-            );
             Ok(())
         })
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
-        if let Ok(mut cab) = state.bulochka_cabinet.lock() {
-            let _ = cab.sync_global_study_sets_for_upload(
-                &remote_id_cl2,
-                &rec_w2.status,
-                rec_w2.hands_parsed,
-                rec_w2.charged_hands,
-                &rec_w2.error_text,
-            );
-        }
+    } else {
+        let db_w = db_arc.clone();
+        let rec_w = rec.clone();
+        let remote_id_cl = remote_id.to_string();
+        let state_cab = Arc::clone(state);
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            {
+                let db = db_w
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.upsert_bulochka_upload(&rec_w)?;
+                let _ = db.sync_bulochka_study_sets_for_upload(
+                    &remote_id_cl,
+                    &rec_w.status,
+                    rec_w.hands_parsed,
+                    rec_w.charged_hands,
+                    &rec_w.error_text,
+                );
+            }
+            if let Ok(mut cab) = state_cab.bulochka_cabinet.lock() {
+                let _ = cab.sync_global_study_sets_for_upload(
+                    &remote_id_cl,
+                    &rec_w.status,
+                    rec_w.hands_parsed,
+                    rec_w.charged_hands,
+                    &rec_w.error_text,
+                );
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
     }
 
     Ok(rec)
@@ -5669,40 +5784,41 @@ pub struct BulochkaCabinetStateResponse {
 pub async fn get_vychitka_cabinet_state(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<BulochkaCabinetStateResponse>> {
-    let cur_key_last4 = read_local_config(&state)
-        .ok()
-        .and_then(|c| c.api_key.as_deref().and_then(mask_last4));
-    let scope_key = cabinet_scope_key_from_state(&state, None).ok().flatten();
-    let global_mistakes_count = scope_key
-        .as_deref()
-        .and_then(|sk| {
-            state
-                .bulochka_cabinet
-                .lock()
-                .ok()?
-                .count_cabinet_mistakes(sk)
-                .ok()
-        })
-        .unwrap_or(0);
-    let global_st = load_cabinet_state_global(&state, None).filter(|c| {
-        c.key_last4
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .is_none_or(|k| cur_key_last4.as_deref() == Some(k))
-    });
-    if let Some(mut st) = global_st {
-        if st.synced_mistakes_total > 0 && global_mistakes_count == 0 {
-            st.synced_mistakes_total = 0;
-            st.last_synced_at = 0;
-            st.month_versions.clear();
-        }
-        return Ok(Json(BulochkaCabinetStateResponse { cabinet: Some(st) }));
-    }
-    let Some((_p, db_arc)) = active_db_opt(&state) else {
-        return Ok(Json(BulochkaCabinetStateResponse { cabinet: None }));
-    };
+    let state_cl = state.clone();
     let cabinet = tokio::task::spawn_blocking(move || -> ApiResult<Option<BulochkaCabinetState>> {
+        let cur_key_last4 = read_local_config(&state_cl)
+            .ok()
+            .and_then(|c| c.api_key.as_deref().and_then(mask_last4));
+        let scope_key = cabinet_scope_key_from_state(&state_cl, None).ok().flatten();
+        let global_mistakes_count = scope_key
+            .as_deref()
+            .and_then(|sk| {
+                state_cl
+                    .bulochka_cabinet
+                    .lock()
+                    .ok()?
+                    .count_cabinet_mistakes(sk)
+                    .ok()
+            })
+            .unwrap_or(0);
+        let global_st = load_cabinet_state_global(&state_cl, None).filter(|c| {
+            c.key_last4
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|k| cur_key_last4.as_deref() == Some(k))
+        });
+        if let Some(mut st) = global_st {
+            if st.synced_mistakes_total > 0 && global_mistakes_count == 0 {
+                st.synced_mistakes_total = 0;
+                st.last_synced_at = 0;
+                st.month_versions.clear();
+            }
+            return Ok(Some(st));
+        }
+        let Some((_p, db_arc)) = active_db_opt(&state_cl) else {
+            return Ok(None);
+        };
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -5750,6 +5866,9 @@ pub struct SyncCabinetResponse {
     pub mistakes_matched_local: u64,
     pub hands_imported: u64,
     pub mistakes_unmatched: u64,
+    pub evals_synced: u64,
+    pub study_sets_pulled: u64,
+    pub study_sets_pushed: u64,
 }
 
 fn url_encode_query_param(raw: &str) -> String {
@@ -5928,6 +6047,9 @@ pub async fn sync_vychitka_cabinet(
             mistakes_matched_local: 0,
             hands_imported: 0,
             mistakes_unmatched: 0,
+            evals_synced: 0,
+            study_sets_pulled: 0,
+            study_sets_pushed: 0,
         }));
     }
 
@@ -5943,6 +6065,13 @@ pub async fn sync_vychitka_cabinet(
         .json()
         .await
         .map_err(|e| ApiError::internal(format!("некорректный JSON /api/v1/cabinet: {e}")))?;
+
+    let remote_hints = RemoteCloudHints {
+        evals_count: cab_json.get("evals_count").and_then(|x| x.as_u64()),
+        evals_updated_at_ms: cab_json.get("evals_updated_at").and_then(|x| x.as_i64()),
+        study_sets_count: cab_json.get("study_sets_count").and_then(|x| x.as_u64()),
+        study_sets_updated_at_ms: cab_json.get("study_sets_updated_at").and_then(|x| x.as_i64()),
+    };
 
     let role = cab_json
         .get("role")
@@ -6391,6 +6520,17 @@ pub async fn sync_vychitka_cabinet(
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
     }
 
+    let cloud_res = sync_cloud_evals_and_study_sets(
+        &state,
+        &local.base_url,
+        &api_key,
+        active_db.as_ref(),
+        req.force,
+        Some(remote_hints),
+    )
+    .await
+    .unwrap_or_default();
+
     Ok(Json(SyncCabinetResponse {
         ok: !any_month_failed,
         supports_cabinet_api: true,
@@ -6401,6 +6541,9 @@ pub async fn sync_vychitka_cabinet(
         mistakes_matched_local,
         hands_imported,
         mistakes_unmatched,
+        evals_synced: cloud_res.evals_synced,
+        study_sets_pulled: cloud_res.study_sets_pulled,
+        study_sets_pushed: cloud_res.study_sets_pushed,
     }))
 }
 
@@ -6852,15 +6995,15 @@ pub async fn mark_vychitka_mistake(
         .filter(|s| !s.is_empty())
         .map(String::from);
 
-    let (updated, flag_keys, month_opt, player_scope_opt) = if let Some(cab_hid) = cab_hid_opt {
+    let (updated, flag_keys, month_opt, player_scope_opt, pay_key_opt) = if let Some(cab_hid) = cab_hid_opt {
         let scope_key = cabinet_scope_key_from_state(&state, player_req.as_deref())?
             .ok_or_else(|| ApiError::bad_request("API-ключ bulochka.gg не подключён"))?;
         let active_db = active_db_opt(&state);
         let state_cl = state.clone();
         let req_player_cl = player_req.clone();
         tokio::task::spawn_blocking(
-            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>)> {
-                let (updated, rec_opt, cab_player_scope) = {
+            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>, Option<String>)> {
+                let (updated, rec_opt, cab_player_scope, pay_key_opt) = {
                     let store = state_cl
                         .bulochka_cabinet
                         .lock()
@@ -6868,17 +7011,32 @@ pub async fn mark_vychitka_mistake(
                     let updated =
                         store.mark_cabinet_mistake(&scope_key, &cab_hid, reviewed, starred)?;
                     let rec_opt = store.get_cabinet_mistake(&scope_key, &cab_hid)?;
+                    let mut pay_key_opt = None;
                     if updated {
                         if let Some(ref rec) = rec_opt {
+                            let hn = (!rec.hero_nick.trim().is_empty())
+                                .then_some(rec.hero_nick.as_str());
                             if rec.dedup_key != 0 {
-                                let hn = (!rec.hero_nick.trim().is_empty())
-                                    .then_some(rec.hero_nick.as_str());
                                 let _ = store.mark_global_hand_eval_by_dedup(
                                     rec.dedup_key,
                                     hn,
                                     reviewed,
                                     starred,
                                 );
+                                if let Ok(Some(gev)) =
+                                    store.find_global_hand_eval_by_dedup(rec.dedup_key, hn, true)
+                                {
+                                    pay_key_opt =
+                                        store.get_global_eval_pay_key(&gev.eval_key).ok().flatten();
+                                }
+                            } else if !rec.room_hand_id.trim().is_empty() {
+                                if let Ok(Some(gev)) = store.find_global_eval_by_room_hand_and_hero(
+                                    &rec.room_hand_id,
+                                    &rec.hero_nick,
+                                ) {
+                                    pay_key_opt =
+                                        store.get_global_eval_pay_key(&gev.eval_key).ok().flatten();
+                                }
                             }
                         }
                     }
@@ -6888,7 +7046,7 @@ pub async fn mark_vychitka_mistake(
                         .and_then(|c| c.player_scope)
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
-                    (updated, rec_opt, pscope)
+                    (updated, rec_opt, pscope, pay_key_opt)
                 };
                 if updated {
                     if let Some((rec, (_, db_arc))) = rec_opt.as_ref().zip(active_db.as_ref()) {
@@ -6931,7 +7089,7 @@ pub async fn mark_vychitka_mistake(
                     rec_opt.as_ref().map(|r| r.timestamp_utc),
                 );
                 let player_scope = req_player_cl.or(cab_player_scope);
-                Ok((updated, flag_keys, month, player_scope))
+                Ok((updated, flag_keys, month, player_scope, pay_key_opt))
             },
         )
         .await
@@ -6944,14 +7102,15 @@ pub async fn mark_vychitka_mistake(
         let state_cl = state.clone();
         let req_player_cl = player_req.clone();
         tokio::task::spawn_blocking(
-            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>)> {
-                let (mut updated, rec_opt, cab_player_scope) = {
+            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>, Option<String>)> {
+                let (mut updated, rec_opt, cab_player_scope, pay_key_opt) = {
                     let store = state_cl
                         .bulochka_cabinet
                         .lock()
                         .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
                     let upd = store.mark_global_hand_eval(&eval_key, reviewed, starred)?;
                     let rec_opt = store.get_global_hand_eval(&eval_key)?;
+                    let mut pay_key_opt = store.get_global_eval_pay_key(&eval_key).ok().flatten();
                     let hand_row_opt = if rec_opt.is_none() {
                         store.get_global_study_set_hand_by_eval_key(&eval_key)?
                     } else {
@@ -6964,6 +7123,12 @@ pub async fn mark_vychitka_mistake(
                     } else {
                         (0, String::new(), String::new())
                     };
+                    if pay_key_opt.is_none() && dk != 0 {
+                        let hn_opt = (!hn.trim().is_empty()).then_some(hn.as_str());
+                        if let Ok(Some(gev)) = store.find_global_hand_eval_by_dedup(dk, hn_opt, true) {
+                            pay_key_opt = store.get_global_eval_pay_key(&gev.eval_key).ok().flatten();
+                        }
+                    }
                     let mut pscope = None;
                     let mut cab_hit_rec: Option<BulochkaCabinetMistakeRecord> = None;
                     if let Some(ref sk) = scope_key_opt {
@@ -6992,7 +7157,7 @@ pub async fn mark_vychitka_mistake(
                     }
                     (upd || cab_hit_rec.is_some(), rec_opt.map(|r| (r.dedup_key, r.room_hand_id, r.hero_nick, r.timestamp_utc, r.payload_json, r.source_db_path, r.source_hand_uid, r.source_hero_pid)).or_else(|| {
                         cab_hit_rec.map(|c| (c.dedup_key, c.room_hand_id, c.hero_nick, c.timestamp_utc, c.payload_json, String::new(), 0, 0))
-                    }), pscope)
+                    }), pscope, pay_key_opt)
                 };
                 if updated {
                     if let (Some((dk, rid, _hn, _ts, _pj, src_db, src_uid, src_pid)), Some((active_path, db_arc))) =
@@ -7032,7 +7197,7 @@ pub async fn mark_vychitka_mistake(
                 );
                 let player_scope = req_player_cl.or(cab_player_scope);
                 let _ = &mut updated;
-                Ok((updated, flag_keys, month, player_scope))
+                Ok((updated, flag_keys, month, player_scope, pay_key_opt))
             },
         )
         .await
@@ -7044,7 +7209,7 @@ pub async fn mark_vychitka_mistake(
         let req_player_cl = player_req.clone();
         let db_key_cl = normalize_study_db_path_key(&active_path);
         tokio::task::spawn_blocking(
-            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>)> {
+            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>, Option<String>)> {
                 let (updated, flag_keys, month, player_scope, dedup_opt, rid_opt, hero_nick_opt, eval_rec_opt, stored_opt) = {
                     let db = db_arc
                         .read()
@@ -7110,6 +7275,7 @@ pub async fn mark_vychitka_mistake(
                         stored_opt.is_some(),
                     )
                 };
+                let mut pay_key_opt = None;
                 if updated {
                     if let Ok(store) = state_cl.bulochka_cabinet.lock() {
                         if let Some(ref sk) = scope_key_opt {
@@ -7128,14 +7294,22 @@ pub async fn mark_vychitka_mistake(
                             }
                         }
                         let marked_global = if let Some(dk) = dedup_opt.filter(|&k| k != 0) {
-                            store
+                            let m = store
                                 .mark_global_hand_eval_by_dedup(
                                     dk,
                                     hero_nick_opt.as_deref(),
                                     reviewed,
                                     starred,
                                 )
-                                .unwrap_or(false)
+                                .unwrap_or(false);
+                            if let Ok(Some(gev)) = store.find_global_hand_eval_by_dedup(
+                                dk,
+                                hero_nick_opt.as_deref(),
+                                true,
+                            ) {
+                                pay_key_opt = store.get_global_eval_pay_key(&gev.eval_key).ok().flatten();
+                            }
+                            m
                         } else {
                             false
                         };
@@ -7144,12 +7318,15 @@ pub async fn mark_vychitka_mistake(
                                 if store.mark_global_hand_eval(&snap.eval_key, reviewed, starred).ok() == Some(false) && ev.source == "evaluate" {
                                     let _ = store.upsert_global_hand_eval(&build_global_eval_record(&ev, &snap, &db_key_cl));
                                 }
+                                if pay_key_opt.is_none() {
+                                    pay_key_opt = store.get_global_eval_pay_key(&snap.eval_key).ok().flatten();
+                                }
                             }
                         }
                     }
                 }
                 let _ = stored_opt;
-                Ok((updated, flag_keys, month, player_scope))
+                Ok((updated, flag_keys, month, player_scope, pay_key_opt))
             },
         )
         .await
@@ -7157,42 +7334,64 @@ pub async fn mark_vychitka_mistake(
     };
 
     // Best-effort two-way sync of `done`/`starred` back to bulochka.gg web cabinet for ALL flag_keys
-    // of multi-mistake hands (including `month` and coach `player` scope when present).
-    if updated && !flag_keys.is_empty() {
+    // AND single `/evaluate` marks (`POST /api/v1/cabinet/evals/marks`).
+    if updated && (!flag_keys.is_empty() || pay_key_opt.is_some()) {
         if let Ok(local) = read_local_config(&state) {
             if let Some(api_key) = local.api_key {
-                let http = state.bulochka_http.clone();
-                let url = match &player_scope_opt {
-                    Some(pl) => format!(
-                        "{}/api/v1/cabinet/marks?player={}",
-                        local.base_url,
-                        url_encode_query_param(pl)
-                    ),
-                    None => format!("{}/api/v1/cabinet/marks", local.base_url),
-                };
-                tokio::spawn(async move {
-                    for flag_key in flag_keys {
-                        let mut body = serde_json::json!({ "flag_key": flag_key });
-                        if let Some(r) = reviewed {
-                            body["done"] = serde_json::Value::Bool(r);
+                if !flag_keys.is_empty() {
+                    let http = state.bulochka_http.clone();
+                    let url = match &player_scope_opt {
+                        Some(pl) => format!(
+                            "{}/api/v1/cabinet/marks?player={}",
+                            local.base_url,
+                            url_encode_query_param(pl)
+                        ),
+                        None => format!("{}/api/v1/cabinet/marks", local.base_url),
+                    };
+                    let key_marks = api_key.clone();
+                    let pscope = player_scope_opt.clone();
+                    let mopt = month_opt.clone();
+                    tokio::spawn(async move {
+                        for flag_key in flag_keys {
+                            let mut body = serde_json::json!({ "flag_key": flag_key });
+                            if let Some(r) = reviewed {
+                                body["done"] = serde_json::Value::Bool(r);
+                            }
+                            if let Some(s) = starred {
+                                body["starred"] = serde_json::Value::Bool(s);
+                            }
+                            if let Some(ref m) = mopt {
+                                body["month"] = serde_json::Value::String(m.clone());
+                            }
+                            if let Some(ref pl) = pscope {
+                                body["player"] = serde_json::Value::String(pl.clone());
+                            }
+                            let _ = http
+                                .post(&url)
+                                .header("Authorization", format!("Bearer {key_marks}"))
+                                .json(&body)
+                                .send()
+                                .await;
                         }
-                        if let Some(s) = starred {
-                            body["starred"] = serde_json::Value::Bool(s);
-                        }
-                        if let Some(ref m) = month_opt {
-                            body["month"] = serde_json::Value::String(m.clone());
-                        }
-                        if let Some(ref pl) = player_scope_opt {
-                            body["player"] = serde_json::Value::String(pl.clone());
-                        }
+                    });
+                }
+                if let Some(pk) = pay_key_opt {
+                    let http = state.bulochka_http.clone();
+                    let eval_marks_url = format!("{}/api/v1/cabinet/evals/marks", local.base_url);
+                    tokio::spawn(async move {
+                        let body = serde_json::json!({
+                            "pay_key": pk,
+                            "reviewed": reviewed,
+                            "starred": starred,
+                        });
                         let _ = http
-                            .post(&url)
+                            .post(&eval_marks_url)
                             .header("Authorization", format!("Bearer {api_key}"))
                             .json(&body)
                             .send()
                             .await;
-                    }
-                });
+                    });
+                }
             }
         }
     }
@@ -7558,6 +7757,8 @@ pub struct StartStudySetRequest {
     pub include_already_sent: bool,
     #[serde(default)]
     pub max_hands: Option<usize>,
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -7582,6 +7783,7 @@ pub async fn start_study_set(
     let db_key_str = normalize_study_db_path_key(&db_path);
     let focus_street = normalize_focus_street(req.focus_street.as_deref());
     let stat_id = req.stat_id.as_deref().unwrap_or("").trim().to_string();
+    let folder_clean = normalize_study_folder_path(req.folder.as_deref().unwrap_or(""));
     let now = now_unix_secs();
     let seq = STUDY_SET_SEQ.fetch_add(1, Ordering::Relaxed);
     let set_id = format!("study_{now}_{seq}");
@@ -7662,6 +7864,7 @@ pub async fn start_study_set(
         let db_w = db_arc.clone();
         let rec_w = rec.clone();
         let db_key_w = db_key_str.clone();
+        let folder_w = folder_clean.clone();
         tokio::task::spawn_blocking(move || -> ApiResult<()> {
             let global_hand_rows: Vec<BulochkaGlobalStudySetHandRecord> = {
                 let db = db_w
@@ -7766,10 +7969,24 @@ pub async fn start_study_set(
                 .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
             store.upsert_global_study_set(&rec_w, &db_key_w)?;
             store.replace_global_study_set_hands(&rec_w.set_id, &global_hand_rows)?;
+            if !folder_w.is_empty() {
+                let _ = store.set_study_set_folder(&rec_w.set_id, &folder_w);
+            }
             Ok(())
         })
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+        if let Ok(local_cfg) = read_local_config(&state) {
+            if let Some(api_key) = local_cfg.api_key {
+                let st_push = state.clone();
+                let bu_push = local_cfg.base_url;
+                let sid_push = set_id.clone();
+                tokio::spawn(async move {
+                    let _ = push_study_set_to_cloud(st_push, bu_push, api_key, sid_push, true).await;
+                });
+            }
+        }
 
         return Ok(Json(StartStudySetResponse {
             set: rec,
@@ -7795,6 +8012,7 @@ pub async fn start_study_set(
     let focus_cl = focus_street.clone();
     let stat_cl = stat_id.clone();
     let db_key_cl = db_key_str.clone();
+    let folder_w = folder_clean.clone();
     let name_opt = req
         .name
         .as_deref()
@@ -7981,6 +8199,9 @@ pub async fn start_study_set(
                 }
                 store.upsert_global_study_set(&rec, &db_key_cl)?;
                 store.replace_global_study_set_hands(&set_id_cl, &global_hand_rows)?;
+                if !folder_w.is_empty() {
+                    let _ = store.set_study_set_folder(&set_id_cl, &folder_w);
+                }
             }
 
             if let Ok(db) = db_cl.read() {
@@ -7999,7 +8220,19 @@ pub async fn start_study_set(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    if !pending_pairs.is_empty() {
+    let base_url_init = local.base_url.clone();
+    let api_key_init = api_key.clone();
+    let set_id_init = set_id.clone();
+    let state_init = state.clone();
+    if pending_pairs.is_empty() {
+        tokio::spawn(async move {
+            let _ = push_study_set_to_cloud(state_init, base_url_init, api_key_init, set_id_init, true).await;
+        });
+    } else {
+        tokio::spawn(async move {
+            let _ = push_study_set_to_cloud(state_init, base_url_init, api_key_init, set_id_init, true).await;
+        });
+
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut m) = state.active_study_cancels.lock() {
             m.insert(set_id.clone(), cancel_flag.clone());
@@ -8183,6 +8416,14 @@ pub async fn start_study_set(
             if let Ok(mut m) = state_bg.active_study_cancels.lock() {
                 m.remove(&cur_rec.set_id);
             }
+            let _ = push_study_set_to_cloud(
+                state_bg,
+                base_url_bg,
+                api_key,
+                cur_rec.set_id,
+                true,
+            )
+            .await;
         });
     }
 
@@ -8193,25 +8434,44 @@ pub async fn start_study_set(
 }
 
 #[derive(Serialize)]
+pub struct StudySetListItemDto {
+    #[serde(flatten)]
+    pub set: BulochkaStudySetRecord,
+    pub folder: String,
+}
+
+#[derive(Serialize)]
 pub struct ListStudySetsResponse {
-    pub sets: Vec<BulochkaStudySetRecord>,
+    pub sets: Vec<StudySetListItemDto>,
+    pub folders: Vec<String>,
 }
 
 pub async fn list_study_sets(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<ListStudySetsResponse>> {
     let state_cl = state.clone();
-    let sets = tokio::task::spawn_blocking(move || -> ApiResult<Vec<BulochkaStudySetRecord>> {
-        ensure_all_known_study_dbs_migrated(&state_cl);
-        let store = state_cl
-            .bulochka_cabinet
-            .lock()
-            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
-        Ok(store.list_global_study_sets(200)?)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
-    Ok(Json(ListStudySetsResponse { sets }))
+    let (sets, folders) =
+        tokio::task::spawn_blocking(move || -> ApiResult<(Vec<StudySetListItemDto>, Vec<String>)> {
+            ensure_all_known_study_dbs_migrated(&state_cl);
+            let store = state_cl
+                .bulochka_cabinet
+                .lock()
+                .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+            let raw_sets = store.list_global_study_sets(500)?;
+            let mut folder_map = store.list_study_set_folders_map()?;
+            let folders = store.list_study_folders()?;
+            let sets = raw_sets
+                .into_iter()
+                .map(|set| {
+                    let folder = folder_map.remove(&set.set_id).unwrap_or_default();
+                    StudySetListItemDto { set, folder }
+                })
+                .collect();
+            Ok((sets, folders))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(ListStudySetsResponse { sets, folders }))
 }
 
 #[derive(Deserialize, Default)]
@@ -8283,6 +8543,7 @@ pub struct StudySetHandItemDto {
 #[derive(Serialize)]
 pub struct StudySetDetailResponse {
     pub set: BulochkaStudySetRecord,
+    pub folder: String,
     pub summary: StudySetSummaryDto,
     pub items: Vec<StudySetHandItemDto>,
 }
@@ -8309,9 +8570,9 @@ pub async fn get_study_set_detail(
     Query(q): Query<StudySetDetailQuery>,
 ) -> ApiResult<Json<StudySetDetailResponse>> {
     let state_cl = state.clone();
-    let scope_key_opt = cabinet_scope_key_from_state(&state, None).ok().flatten();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StudySetDetailResponse> {
         ensure_all_known_study_dbs_migrated(&state_cl);
+        let scope_key_opt = cabinet_scope_key_from_state(&state_cl, None).ok().flatten();
 
         // Optional backwards-compatible pid/alias -> nick resolution ONLY when an explicit filter is passed.
         let explicit_hero_nicks: Option<Vec<String>> = if let Some(ref nick) = q
@@ -8353,7 +8614,7 @@ pub async fn get_study_set_detail(
             None
         };
 
-        let (set_rec, item_rows): (BulochkaStudySetRecord, Vec<GlobalStudyItemRow>) = {
+        let (set_rec, set_folder, item_rows): (BulochkaStudySetRecord, String, Vec<GlobalStudyItemRow>) = {
             let store = state_cl
                 .bulochka_cabinet
                 .lock()
@@ -8418,11 +8679,16 @@ pub async fn get_study_set_detail(
                         }
                     })
                     .collect();
-                (synth, rows)
+                (synth, String::new(), rows)
             } else {
                 let (set_rec, _source_db) = store
                     .get_global_study_set(&set_id)?
                     .ok_or_else(|| ApiError::not_found(format!("study set {set_id} not found")))?;
+                let set_folder = store
+                    .list_study_set_folders_map()
+                    .ok()
+                    .and_then(|mut m| m.remove(&set_id))
+                    .unwrap_or_default();
                 let hand_rows = store.list_global_study_set_hands(&set_id)?;
                 let keys: Vec<String> = hand_rows.iter().map(|h| h.eval_key.clone()).collect();
                 let evals_by_key = store.get_global_hand_evals_by_keys(&keys)?;
@@ -8525,7 +8791,7 @@ pub async fn get_study_set_detail(
                         eval_meta: ev_opt,
                     });
                 }
-                (set_rec, rows)
+                (set_rec, set_folder, rows)
             }
         };
 
@@ -8789,6 +9055,7 @@ pub async fn get_study_set_detail(
 
         Ok(StudySetDetailResponse {
             set: set_rec,
+            folder: set_folder,
             summary,
             items,
         })
@@ -8851,6 +9118,19 @@ pub async fn cancel_study_set(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
+    if set_rec.status == "cancelled" {
+        if let Ok(local) = read_local_config(&state) {
+            if let Some(api_key) = local.api_key {
+                let st_push = state.clone();
+                let bu_push = local.base_url;
+                let sid_push = set_id.clone();
+                tokio::spawn(async move {
+                    let _ = push_study_set_to_cloud(st_push, bu_push, api_key, sid_push, false).await;
+                });
+            }
+        }
+    }
+
     Ok(Json(CancelStudySetResponse {
         cancelled: true,
         set: set_rec,
@@ -8903,7 +9183,1604 @@ pub async fn delete_study_set(
     if !deleted {
         return Err(ApiError::not_found(format!("study set {set_id} not found")));
     }
+
+    if is_valid_cloud_set_id(&set_id) {
+        if let Ok(local) = read_local_config(&state) {
+            if let Some(api_key) = local.api_key {
+                let http = state.bulochka_http.clone();
+                let del_url = format!(
+                    "{}/api/v1/cabinet/study-sets/{}",
+                    local.base_url,
+                    url_encode_query_param(&set_id)
+                );
+                tokio::spawn(async move {
+                    let _ = http
+                        .delete(&del_url)
+                        .header("Authorization", format!("Bearer {api_key}"))
+                        .send()
+                        .await;
+                });
+            }
+        }
+    }
+
     Ok(Json(DeleteStudySetResponse { deleted }))
+}
+
+// ============================================================================
+// Study Sets Folders (`bulochka_cabinet.sqlite`) & `bulochka.gg` §13 Cloud Sync
+// ============================================================================
+
+#[derive(Serialize)]
+pub struct StudyFoldersResponse {
+    pub folders: Vec<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateStudyFolderRequest {
+    #[serde(alias = "name")]
+    pub folder: String,
+}
+
+#[derive(Deserialize)]
+pub struct RenameStudyFolderRequest {
+    #[serde(alias = "old_name")]
+    pub old_folder: String,
+    #[serde(alias = "new_name")]
+    pub new_folder: String,
+}
+
+#[derive(Deserialize)]
+pub struct DeleteStudyFolderRequest {
+    #[serde(alias = "name")]
+    pub folder: String,
+}
+
+#[derive(Deserialize)]
+pub struct MoveStudySetFolderRequest {
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Serialize)]
+pub struct MoveStudySetFolderResponse {
+    pub updated: bool,
+    pub set_id: String,
+    pub folder: String,
+    pub folders: Vec<String>,
+}
+
+pub async fn list_study_folders(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<StudyFoldersResponse>> {
+    let state_cl = state.clone();
+    let folders = tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+        let store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        Ok(store.list_study_folders()?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(StudyFoldersResponse { folders }))
+}
+
+pub async fn create_study_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateStudyFolderRequest>,
+) -> ApiResult<Json<StudyFoldersResponse>> {
+    let norm = normalize_study_folder_path(&req.folder);
+    if norm.is_empty() {
+        return Err(ApiError::bad_request("Название папки не может быть пустым"));
+    }
+    let state_cl = state.clone();
+    let folders = tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+        let store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let _ = store.create_study_folder(&norm)?;
+        Ok(store.list_study_folders()?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(StudyFoldersResponse { folders }))
+}
+
+pub async fn rename_study_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<RenameStudyFolderRequest>,
+) -> ApiResult<Json<StudyFoldersResponse>> {
+    let old_norm = normalize_study_folder_path(&req.old_folder);
+    let new_norm = normalize_study_folder_path(&req.new_folder);
+    if old_norm.is_empty() || new_norm.is_empty() {
+        return Err(ApiError::bad_request(
+            "Укажите старое и новое имя папки",
+        ));
+    }
+    if new_norm.starts_with(&format!("{old_norm}/")) {
+        return Err(ApiError::bad_request(
+            "Нельзя перенести папку внутрь самой себя",
+        ));
+    }
+    let state_cl = state.clone();
+    let folders = tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+        let mut store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let _ = store.rename_study_folder(&old_norm, &new_norm)?;
+        Ok(store.list_study_folders()?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(StudyFoldersResponse { folders }))
+}
+
+pub async fn delete_study_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DeleteStudyFolderRequest>,
+) -> ApiResult<Json<StudyFoldersResponse>> {
+    let norm = normalize_study_folder_path(&req.folder);
+    if norm.is_empty() {
+        return Err(ApiError::bad_request("Укажите папку для удаления"));
+    }
+    let state_cl = state.clone();
+    let folders = tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+        let mut store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let _ = store.delete_study_folder(&norm)?;
+        Ok(store.list_study_folders()?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(StudyFoldersResponse { folders }))
+}
+
+pub async fn move_study_set_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(set_id): AxumPath<String>,
+    Json(req): Json<MoveStudySetFolderRequest>,
+) -> ApiResult<Json<MoveStudySetFolderResponse>> {
+    if set_id == SINGLE_EVALS_SET_ID {
+        return Err(ApiError::bad_request(
+            "«Одиночные разборы» всегда закреплены наверху и не перемещаются в папки",
+        ));
+    }
+    let folder = normalize_study_folder_path(&req.folder);
+    let folder_cl = folder.clone();
+    let sid = set_id.clone();
+    let state_cl = state.clone();
+    let (updated, folders) = tokio::task::spawn_blocking(move || -> ApiResult<(bool, Vec<String>)> {
+        let store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let updated = store.set_study_set_folder(&sid, &folder_cl)?;
+        let folders = store.list_study_folders()?;
+        Ok((updated, folders))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    if !updated {
+        return Err(ApiError::not_found(format!("study set {set_id} not found")));
+    }
+    Ok(Json(MoveStudySetFolderResponse {
+        updated,
+        set_id,
+        folder,
+        folders,
+    }))
+}
+
+#[derive(Deserialize, Default)]
+pub struct SyncStudySetsCloudRequest {
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CloudSyncResult {
+    pub ok: bool,
+    pub evals_synced: u64,
+    pub study_sets_pulled: u64,
+    pub study_sets_deleted: u64,
+    pub study_sets_pushed: u64,
+    pub backfill_queued: u64,
+}
+
+pub async fn sync_study_sets_cloud(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SyncStudySetsCloudRequest>,
+) -> ApiResult<Json<CloudSyncResult>> {
+    let local = read_local_config(&state)?;
+    let api_key = local
+        .api_key
+        .ok_or_else(|| ApiError::bad_request("Сначала подключите API-ключ bulochka.gg в Настройках"))?;
+    let active_db = active_db_opt(&state);
+    let hints = fetch_cloud_hints_from_cabinet(&state.bulochka_http, &local.base_url, &api_key).await?;
+    let res = sync_cloud_evals_and_study_sets(
+        &state,
+        &local.base_url,
+        &api_key,
+        active_db.as_ref(),
+        req.force,
+        hints,
+    )
+    .await?;
+    Ok(Json(res))
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct RemoteCloudHints {
+    evals_count: Option<u64>,
+    evals_updated_at_ms: Option<i64>,
+    study_sets_count: Option<u64>,
+    study_sets_updated_at_ms: Option<i64>,
+}
+
+async fn fetch_cloud_hints_from_cabinet(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+) -> ApiResult<Option<RemoteCloudHints>> {
+    let cab_url = format!("{base_url}/api/v1/cabinet");
+    let resp = http
+        .get(&cab_url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("bulochka.gg недоступен: {e}")))?;
+    let status = resp.status().as_u16();
+    if status == 401 || status == 403 {
+        return Err(ApiError::bad_request(
+            "API-ключ отклонён или отозван на bulochka.gg",
+        ));
+    }
+    if status == 404 {
+        return Ok(None);
+    }
+    if status >= 400 {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(ApiError::bad_request(
+            extract_api_error_message(&body)
+                .unwrap_or_else(|| format!("Ошибка /api/v1/cabinet ({status}): {body}")),
+        ));
+    }
+    let j: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::internal(format!("некорректный JSON /api/v1/cabinet: {e}")))?;
+    Ok(Some(RemoteCloudHints {
+        evals_count: j.get("evals_count").and_then(|x| x.as_u64()),
+        evals_updated_at_ms: j.get("evals_updated_at").and_then(|x| x.as_i64()),
+        study_sets_count: j.get("study_sets_count").and_then(|x| x.as_u64()),
+        study_sets_updated_at_ms: j.get("study_sets_updated_at").and_then(|x| x.as_i64()),
+    }))
+}
+
+struct CloudEvalBackfillCandidate {
+    eval_key: String,
+    hero_nick: String,
+    room: String,
+    raw_text: String,
+    source_hand_uid: u64,
+    source_hero_pid: u64,
+}
+
+fn format_raw_hand_for_backfill(
+    active_db: Option<&(PathBuf, Arc<std::sync::RwLock<Database>>)>,
+    cand: &CloudEvalBackfillCandidate,
+) -> Option<(String, String, String)> {
+    if let Some((_, db_arc)) = active_db {
+        if cand.source_hand_uid > 0 {
+            if let Ok(db) = db_arc.read() {
+                if let Ok(Some(stored)) = db.get_hand_by_uid(cand.source_hand_uid) {
+                    if let Some((_ps_id, nick, hh)) =
+                        format_hand_as_ps_tournament_utc(&db, &stored, cand.source_hero_pid)
+                    {
+                        let rm = Room::from_u8(stored.hand.room_id).as_str().to_string();
+                        return Some((hh, nick, rm));
+                    }
+                }
+            }
+        }
+    }
+    let raw = cand.raw_text.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (mut canonical, _) = crate::importer::process_hand_chunk(vec![raw.to_string()], true, 1);
+    if let Some(ch) = canonical.pop() {
+        let rm = Room::from_u8(ch.hand_rec.room_id).as_str().to_string();
+        let mut pid_names: HashMap<u64, String> = HashMap::new();
+        let mut recs = Vec::with_capacity(ch.players.len());
+        let mut hero_pid = 0u64;
+        for (i, p) in ch.players.into_iter().enumerate() {
+            let pid = (i as u64) + 1;
+            let mut r = p.rec;
+            r.player_id = pid;
+            if !cand.hero_nick.trim().is_empty()
+                && p.player_name.eq_ignore_ascii_case(cand.hero_nick.trim())
+            {
+                hero_pid = pid;
+            }
+            if hero_pid == 0 && (r.preflop_flags & pf_flags::IS_HERO) != 0 {
+                hero_pid = pid;
+            }
+            pid_names.insert(pid, p.player_name);
+            recs.push(r);
+        }
+        let stored = StoredHand {
+            hand: ch.hand_rec,
+            events: ch.events,
+            players: recs,
+            raw_text: ch.raw_text,
+            segment_id: 0,
+            local_idx: 0,
+        };
+        if let Some((_ps_id, nick, hh)) =
+            format_hand_as_ps_tournament_utc_with_names(&stored, hero_pid, |pid| {
+                pid_names.get(&pid).cloned()
+            })
+        {
+            return Some((hh, nick, rm));
+        }
+    }
+    if raw.starts_with("PokerStars Hand #") && raw.contains("Tournament #") {
+        let nick = cand.hero_nick.trim();
+        if !nick.is_empty() {
+            return Some((
+                raw.to_string(),
+                nick.to_string(),
+                cand.room.trim().to_string(),
+            ));
+        }
+    }
+    None
+}
+
+struct BackfillFlightGuard<'a>(&'a AtomicBool);
+impl Drop for BackfillFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+async fn run_silent_raw_text_backfill(
+    state: Arc<AppState>,
+    base_url: String,
+    api_key: String,
+    active_db: Option<(PathBuf, Arc<std::sync::RwLock<Database>>)>,
+    candidates: Vec<CloudEvalBackfillCandidate>,
+) {
+    let _guard = BackfillFlightGuard(&state.bulochka_backfill_running);
+    let url = format!("{base_url}/api/v1/hands/evaluate");
+    let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost");
+    let pacing_ms = if is_local { 10u64 } else { 250u64 };
+
+    for (idx, mut cand) in candidates.into_iter().take(150).enumerate() {
+        if state.auto_import.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if idx > 0 {
+            tokio::time::sleep(Duration::from_millis(pacing_ms)).await;
+            if state.auto_import.shutdown.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        if cand.raw_text.trim().is_empty() && cand.source_hand_uid == 0 {
+            let ek = cand.eval_key.clone();
+            let st_r = state.clone();
+            if let Ok(Some(rec)) = tokio::task::spawn_blocking(move || {
+                st_r.bulochka_cabinet
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get_global_hand_eval(&ek).ok().flatten())
+            })
+            .await
+            {
+                cand.raw_text = rec.raw_text;
+                if cand.source_hand_uid == 0 {
+                    cand.source_hand_uid = rec.source_hand_uid;
+                    cand.source_hero_pid = rec.source_hero_pid;
+                }
+            }
+        }
+        let db_cl = active_db.clone();
+        let formatted =
+            tokio::task::spawn_blocking(move || format_raw_hand_for_backfill(db_cl.as_ref(), &cand))
+                .await
+                .ok()
+                .flatten();
+        let Some((hh, nick, room)) = formatted else {
+            continue;
+        };
+        let mut body = serde_json::json!({
+            "hand_history": hh,
+            "nick": nick,
+            "client": "h2n5",
+        });
+        let rm = room.trim();
+        if !rm.is_empty() && !rm.eq_ignore_ascii_case("Unknown") {
+            let trunc: String = rm.chars().take(32).collect();
+            body["room"] = serde_json::Value::String(trunc);
+        }
+        let Ok(resp) = state
+            .bulochka_http
+            .post(&url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .json(&body)
+            .send()
+            .await
+        else {
+            break;
+        };
+        if !resp.status().is_success() {
+            break;
+        }
+        let Ok(v) = resp.json::<serde_json::Value>().await else {
+            break;
+        };
+        let charged = v.get("charged").and_then(|x| x.as_u64()).unwrap_or(1);
+        let cached = v.get("cached").and_then(|x| x.as_bool()).unwrap_or(false);
+        // Circuit-breaker: NEVER spend quota on background raw_text backfill!
+        if charged > 0 || !cached {
+            break;
+        }
+    }
+}
+
+fn parse_eval_page_into_cabinet(
+    state: &AppState,
+    evals_arr: &[serde_json::Value],
+    backfill_out: &mut Vec<CloudEvalBackfillCandidate>,
+    seen_backfill_pks: &mut HashSet<String>,
+) -> ApiResult<u64> {
+    let mut synced = 0u64;
+    let store = state
+        .bulochka_cabinet
+        .lock()
+        .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+    for item in evals_arr {
+        let Some(pay_key) = item
+            .get("pay_key")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let hand_id = item
+            .get("hand_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let hero = item
+            .get("hero")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let room_raw = item
+            .get("room")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let played_at_ms = item
+            .get("played_at_ms")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let has_raw = item
+            .get("has_raw")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let reviewed = item
+            .get("reviewed")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let starred = item
+            .get("starred")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let updated_at_ms = item
+            .get("updated_at_ms")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0);
+        let payload_missing = item
+            .get("payload_missing")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let raw_hh = item
+            .get("hand_history")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
+
+        let mut dedup_key = 0u64;
+        let mut canon_room = room_raw
+            .and_then(|r| parse_remote_room(Some(r)))
+            .map(|r| r.as_str().to_string())
+            .unwrap_or_else(|| room_raw.unwrap_or("").to_string());
+        let mut canon_rid = hand_id.clone();
+        let mut canon_hero = hero.clone();
+        let mut canon_pos = String::new();
+        let mut canon_hole = String::new();
+        let mut canon_board = String::new();
+        let mut canon_ts = if played_at_ms > 0 {
+            played_at_ms / 1000
+        } else {
+            0
+        };
+        let mut canon_net_bb = 0.0f64;
+
+        if !raw_hh.is_empty() {
+            let (mut canonical, _) =
+                crate::importer::process_hand_chunk(vec![raw_hh.clone()], true, 1);
+            if let Some(ch) = canonical.pop() {
+                let rm = Room::from_u8(ch.hand_rec.room_id);
+                canon_room = rm.as_str().to_string();
+                if !ch.room_hand_id.trim().is_empty() {
+                    canon_rid = ch.room_hand_id.clone();
+                }
+                dedup_key = compute_hand_dedup_key(rm, &canon_rid);
+                if ch.hand_rec.timestamp_utc > 0 {
+                    canon_ts = ch.hand_rec.timestamp_utc;
+                }
+                canon_board =
+                    join_cards(&ch.hand_rec.boards[..5], ch.hand_rec.board_lens[0] as usize);
+                let bb_f = ch.hand_rec.bb_units.max(1) as f64;
+                let hero_p = (!canon_hero.is_empty())
+                    .then(|| {
+                        ch.players
+                            .iter()
+                            .find(|p| p.player_name.eq_ignore_ascii_case(&canon_hero))
+                    })
+                    .flatten()
+                    .or_else(|| {
+                        ch.players
+                            .iter()
+                            .find(|p| (p.rec.preflop_flags & pf_flags::IS_HERO) != 0)
+                    })
+                    .or_else(|| ch.players.iter().find(|p| p.rec.hole_len >= 2));
+                if let Some(hp) = hero_p {
+                    if canon_hero.is_empty() && !hp.player_name.trim().is_empty() {
+                        canon_hero = hp.player_name.trim().to_string();
+                    }
+                    canon_pos = Position::from_u8(hp.rec.position).as_str().to_string();
+                    canon_hole = join_cards(&hp.rec.hole_cards, hp.rec.hole_len as usize);
+                    canon_net_bb = (hp.rec.net_units as f64) / bb_f;
+                }
+            }
+        }
+        if dedup_key == 0 && !canon_rid.is_empty() {
+            if let Some(rm) = parse_remote_room(Some(&canon_room)) {
+                dedup_key = compute_hand_dedup_key(rm, &canon_rid);
+            }
+        }
+
+        let mut existing = store.get_global_eval_by_pay_key(pay_key)?;
+        if existing.is_none() && dedup_key != 0 {
+            existing = store.find_global_hand_eval_by_dedup(
+                dedup_key,
+                (!canon_hero.is_empty()).then_some(canon_hero.as_str()),
+                true,
+            )?;
+        }
+        if existing.is_none() && !canon_rid.is_empty() {
+            existing = store.find_global_eval_by_room_hand_and_hero(&canon_rid, &canon_hero)?;
+        }
+
+        let players_obj = item.get("players").and_then(|x| x.as_object());
+        if payload_missing || players_obj.is_none() {
+            if let Some(ref ex) = existing {
+                let prev_rm = store.get_global_eval_remote_updated_at(&ex.eval_key)?;
+                if updated_at_ms > prev_rm {
+                    let _ = store.mark_global_hand_eval(
+                        &ex.eval_key,
+                        Some(reviewed),
+                        Some(starred),
+                    );
+                }
+                let _ = store.set_global_eval_pay_key(&ex.eval_key, pay_key, updated_at_ms);
+                synced += 1;
+            }
+            continue;
+        }
+        let players_obj = players_obj.expect("checked Some");
+
+        let hero_player_val = players_obj
+            .get(&canon_hero)
+            .or_else(|| {
+                players_obj
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(&canon_hero))
+                    .map(|(_, v)| v)
+            })
+            .or_else(|| {
+                players_obj.values().find(|v| {
+                    v.get("decisions")
+                        .and_then(|d| d.as_array())
+                        .is_some_and(|arr| !arr.is_empty())
+                })
+            });
+
+        let Some(hero_entry) = hero_player_val else {
+            continue;
+        };
+        if canon_pos.is_empty() {
+            if let Some(ps) = hero_entry.get("position").and_then(|x| x.as_str()) {
+                canon_pos = ps.trim().to_string();
+            }
+        }
+        if canon_hole.is_empty() {
+            if let Some(cards) = hero_entry.get("cards").and_then(|x| x.as_array()) {
+                canon_hole = cards
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+            }
+        }
+
+        let size_lo: Vec<f64> = item
+            .get("size_lo")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        let size_hi: Vec<f64> = item
+            .get("size_hi")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        let mut decisions: Vec<BulochkaDecisionDto> = hero_entry
+            .get("decisions")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .unwrap_or_default();
+        normalize_and_sort_eval_decisions(&mut decisions);
+
+        let ex_payload = existing
+            .as_ref()
+            .and_then(|ex| serde_json::from_str::<BulochkaEvalPayload>(&ex.payload_json).ok());
+        let payload = BulochkaEvalPayload {
+            hand_id: if !canon_rid.is_empty() {
+                canon_rid.clone()
+            } else {
+                pay_key.to_string()
+            },
+            source: "evaluate".to_string(),
+            flag_key: ex_payload.as_ref().and_then(|p| p.flag_key.clone()),
+            flag_keys: ex_payload
+                .as_ref()
+                .map(|p| p.flag_keys.clone())
+                .unwrap_or_default(),
+            month: ex_payload.and_then(|p| p.month),
+            size_lo,
+            size_hi,
+            decisions,
+        };
+        let eval_rec = build_eval_record(0, 0, &payload)?;
+
+        let eval_key = if let Some(ref ex) = existing {
+            ex.eval_key.clone()
+        } else if dedup_key != 0 || !canon_rid.is_empty() {
+            compute_global_eval_key(dedup_key, &canon_rid, &canon_hero, "", 0, 0)
+        } else {
+            pay_key.to_string()
+        };
+        let prev_remote_ms = store.get_global_eval_remote_updated_at(&eval_key)?;
+
+        let local_raw = existing
+            .as_ref()
+            .map(|e| e.raw_text.clone())
+            .unwrap_or_default();
+        let final_raw = if !raw_hh.is_empty() {
+            raw_hh.clone()
+        } else {
+            local_raw.clone()
+        };
+        let updated_secs = if updated_at_ms > 0 {
+            updated_at_ms / 1000
+        } else {
+            now_unix_secs()
+        };
+
+        let global_rec = BulochkaGlobalEvalRecord {
+            eval_key: eval_key.clone(),
+            dedup_key: if dedup_key != 0 {
+                dedup_key
+            } else {
+                existing.as_ref().map_or(0, |e| e.dedup_key)
+            },
+            room_hand_id: if !canon_rid.is_empty() {
+                canon_rid
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.room_hand_id.clone())
+                    .unwrap_or_default()
+            },
+            room: if !canon_room.is_empty() {
+                canon_room.clone()
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.room.clone())
+                    .unwrap_or_default()
+            },
+            hero_nick: if !canon_hero.is_empty() {
+                canon_hero.clone()
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.hero_nick.clone())
+                    .unwrap_or_default()
+            },
+            position: if !canon_pos.is_empty() {
+                canon_pos
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.position.clone())
+                    .unwrap_or_default()
+            },
+            hole_cards: if !canon_hole.is_empty() {
+                canon_hole
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.hole_cards.clone())
+                    .unwrap_or_default()
+            },
+            board_cards: if !canon_board.is_empty() {
+                canon_board
+            } else {
+                existing
+                    .as_ref()
+                    .map(|e| e.board_cards.clone())
+                    .unwrap_or_default()
+            },
+            timestamp_utc: if canon_ts > 0 {
+                canon_ts
+            } else {
+                existing.as_ref().map_or(0, |e| e.timestamp_utc)
+            },
+            net_bb: if !raw_hh.is_empty() || existing.is_none() {
+                canon_net_bb
+            } else {
+                existing.as_ref().map_or(0.0, |e| e.net_bb)
+            },
+            source: "evaluate".to_string(),
+            worst_zone: eval_rec.worst_zone,
+            primary_topic: eval_rec.primary_topic,
+            primary_street: eval_rec.primary_street,
+            hero_dec_index: eval_rec.hero_dec_index,
+            min_hero_prob: eval_rec.min_hero_prob,
+            reviewed,
+            starred,
+            payload_json: eval_rec.payload_json,
+            raw_text: final_raw.clone(),
+            source_db_path: existing
+                .as_ref()
+                .map(|e| e.source_db_path.clone())
+                .unwrap_or_default(),
+            source_hand_uid: existing.as_ref().map_or(0, |e| e.source_hand_uid),
+            source_hero_pid: existing.as_ref().map_or(0, |e| e.source_hero_pid),
+            updated_at: updated_secs,
+        };
+        store.upsert_global_hand_eval(&global_rec)?;
+        if prev_remote_ms > 0 && updated_at_ms > prev_remote_ms {
+            let _ = store.mark_global_hand_eval(&eval_key, Some(reviewed), Some(starred));
+        }
+        let _ = store.set_global_eval_pay_key(&eval_key, pay_key, updated_at_ms);
+
+        if (!has_raw || raw_hh.is_empty())
+            && (!final_raw.trim().is_empty() || global_rec.source_hand_uid > 0)
+            && seen_backfill_pks.insert(pay_key.to_string())
+        {
+            backfill_out.push(CloudEvalBackfillCandidate {
+                eval_key,
+                hero_nick: global_rec.hero_nick,
+                room: global_rec.room,
+                raw_text: final_raw,
+                source_hand_uid: global_rec.source_hand_uid,
+                source_hero_pid: global_rec.source_hero_pid,
+            });
+        }
+        synced += 1;
+    }
+    Ok(synced)
+}
+
+async fn push_study_set_to_cloud(
+    state: Arc<AppState>,
+    base_url: String,
+    api_key: String,
+    set_id: String,
+    include_hands: bool,
+) -> bool {
+    if !is_valid_cloud_set_id(&set_id) {
+        return false;
+    }
+    let st_read = state.clone();
+    let sid_read = set_id.clone();
+    let prep = tokio::task::spawn_blocking(move || -> ApiResult<Option<serde_json::Value>> {
+        let store = st_read
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let Some((rec, _)) = store.get_global_study_set(&sid_read)? else {
+            return Ok(None);
+        };
+        let mut body = serde_json::json!({
+            "set_id": rec.set_id,
+            "name": rec.name,
+            "mode": rec.mode,
+            "subject_label": rec.subject_label,
+            "focus_street": rec.focus_street,
+            "stat_id": rec.stat_id,
+            "remote_upload_id": rec.remote_upload_id,
+            "status": rec.status,
+            "total_hands": rec.total_hands,
+            "done_hands": rec.done_hands,
+            "cached_hands": rec.cached_hands,
+            "failed_hands": rec.failed_hands,
+            "charged_hands": rec.charged_hands,
+            "error_text": rec.error_text,
+        });
+        if include_hands {
+            let rows = store.list_global_study_set_hands(&sid_read)?;
+            let pay_keys_map = store.list_global_eval_pay_keys()?;
+            let mut ek_to_pk: HashMap<String, String> = HashMap::with_capacity(pay_keys_map.len());
+            for (pk, ek) in pay_keys_map {
+                ek_to_pk.entry(ek).or_insert(pk);
+            }
+            let hands_json: Vec<serde_json::Value> = rows
+                .into_iter()
+                .take(2_000)
+                .map(|h| {
+                    let ts_sec = if h.timestamp_utc > 4_102_444_800 {
+                        h.timestamp_utc / 1000
+                    } else {
+                        h.timestamp_utc.max(0)
+                    };
+                    let pk = ek_to_pk
+                        .get(&h.eval_key)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if h.eval_key.starts_with("eval:") {
+                                h.eval_key.clone()
+                            } else {
+                                String::new()
+                            }
+                        });
+                    serde_json::json!({
+                        "ord": h.ord,
+                        "pay_key": pk,
+                        "eval_key": h.eval_key,
+                        "hand_id": h.room_hand_id,
+                        "room": h.room,
+                        "hero_nick": h.hero_nick,
+                        "position": h.position,
+                        "hole_cards": h.hole_cards,
+                        "board_cards": h.board_cards,
+                        "timestamp_utc": ts_sec,
+                        "net_bb": h.net_bb,
+                        "status": h.status,
+                        "error_text": h.error_text,
+                    })
+                })
+                .collect();
+            body["hands"] = serde_json::Value::Array(hands_json);
+        }
+        Ok(Some(body))
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .flatten();
+
+    let Some(body) = prep else {
+        return false;
+    };
+    let url = format!("{base_url}/api/v1/cabinet/study-sets");
+    let Ok(resp) = state
+        .bulochka_http
+        .put(&url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&body)
+        .send()
+        .await
+    else {
+        return false;
+    };
+    let status = resp.status().as_u16();
+    if status == 409 {
+        // Tombstone exists in cloud (deleted on another PC) — remove locally, NEVER zombie-revive!
+        if let Ok(mut m) = state.active_study_cancels.lock() {
+            if let Some(flag) = m.remove(&set_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        let st_del = state.clone();
+        let sid_del = set_id.clone();
+        let active_db = active_db_opt(&state);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut store) = st_del.bulochka_cabinet.lock() {
+                let _ = store.delete_global_study_set(&sid_del);
+            }
+            if let Some((_, db_arc)) = active_db {
+                if let Ok(db) = db_arc.read() {
+                    if !db.is_read_only() {
+                        let _ = db.delete_bulochka_study_set(&sid_del);
+                    }
+                }
+            }
+        })
+        .await;
+        return false;
+    }
+    if !resp.status().is_success() {
+        return false;
+    }
+    if let Ok(v) = resp.json::<serde_json::Value>().await {
+        let updated_ms = v
+            .get("updated_at_ms")
+            .and_then(|x| x.as_i64())
+            .unwrap_or_else(|| now_unix_secs() * 1000);
+        let st_u = state.clone();
+        let sid_u = set_id;
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(store) = st_u.bulochka_cabinet.lock() {
+                let _ = store.set_study_set_remote_updated_at(&sid_u, updated_ms);
+            }
+        })
+        .await;
+    }
+    true
+}
+
+async fn sync_cloud_evals_and_study_sets(
+    state: &Arc<AppState>,
+    base_url: &str,
+    api_key: &str,
+    active_db: Option<&(PathBuf, Arc<std::sync::RwLock<Database>>)>,
+    force: bool,
+    hints: Option<RemoteCloudHints>,
+) -> ApiResult<CloudSyncResult> {
+    let cloud_scope = cabinet_scope_key(base_url, api_key, None);
+    let st_init = state.clone();
+    let cs_init = cloud_scope.clone();
+    let (
+        evals_since_ms,
+        evals_last_remote_ms,
+        local_evals_count,
+        sets_since_ms,
+        sets_last_remote_ms,
+        local_sets_count,
+    ) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(i64, i64, usize, i64, i64, usize)> {
+            ensure_all_known_study_dbs_migrated(&st_init);
+            let store = st_init
+                .bulochka_cabinet
+                .lock()
+                .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+            let es = store
+                .get_cloud_sync_value(&cs_init, "evals_since_ms")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let elr = store
+                .get_cloud_sync_value(&cs_init, "evals_last_remote_updated_at_ms")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let le_cnt = store.list_global_single_eval_hands(None, 5)?.len();
+            let ss = store
+                .get_cloud_sync_value(&cs_init, "study_sets_since_ms")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let slr = store
+                .get_cloud_sync_value(&cs_init, "study_sets_last_remote_updated_at_ms")?
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            let ls_cnt = store.list_global_study_sets(5)?.len();
+            Ok((es, elr, le_cnt, ss, slr, ls_cnt))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let mut result = CloudSyncResult {
+        ok: true,
+        ..Default::default()
+    };
+
+    // 1. Pull `/api/v1/cabinet/evals`
+    let skip_evals = !force
+        && evals_since_ms > 0
+        && hints
+            .and_then(|h| h.evals_updated_at_ms)
+            .is_some_and(|rm| rm <= evals_last_remote_ms)
+        && (hints.and_then(|h| h.evals_count).unwrap_or(0) == 0 || local_evals_count > 0);
+
+    let mut backfill_candidates: Vec<CloudEvalBackfillCandidate> = Vec::new();
+    let mut seen_backfill_pks: HashSet<String> = HashSet::new();
+
+    if !skip_evals {
+        let mut cursor: Option<String> = None;
+        let mut evals_all_ok = true;
+        let mut max_updated_ms = evals_since_ms;
+        for _page in 0..200 {
+            let mut url = format!("{base_url}/api/v1/cabinet/evals?limit=50&include_raw=1&include_payload=1");
+            if !force && evals_since_ms > 0 {
+                url.push_str(&format!("&since={evals_since_ms}"));
+            }
+            if let Some(ref c) = cursor {
+                url.push_str(&format!("&cursor={}", url_encode_query_param(c)));
+            }
+            let Ok(resp) = state
+                .bulochka_http
+                .get(&url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .header("Accept", "application/json")
+                .send()
+                .await
+            else {
+                evals_all_ok = false;
+                result.ok = false;
+                break;
+            };
+            let st_code = resp.status().as_u16();
+            if st_code == 401 || st_code == 403 {
+                return Err(ApiError::bad_request(
+                    "API-ключ отклонён или отозван на bulochka.gg",
+                ));
+            }
+            if st_code == 404 {
+                evals_all_ok = false;
+                break;
+            }
+            if st_code >= 400 {
+                evals_all_ok = false;
+                result.ok = false;
+                break;
+            }
+            let Ok(page_json) = resp.json::<serde_json::Value>().await else {
+                evals_all_ok = false;
+                result.ok = false;
+                break;
+            };
+            if let Some(m) = page_json.get("max_updated_at_ms").and_then(|x| x.as_i64()) {
+                max_updated_ms = max_updated_ms.max(m);
+            }
+            let evals_arr = page_json
+                .get("evals")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !evals_arr.is_empty() {
+                let st_p = state.clone();
+                let mut bf_batch = Vec::new();
+                let mut seen_batch = std::mem::take(&mut seen_backfill_pks);
+                let (cnt, new_bf, new_seen) = tokio::task::spawn_blocking(
+                    move || -> ApiResult<(u64, Vec<CloudEvalBackfillCandidate>, HashSet<String>)> {
+                        let c = parse_eval_page_into_cabinet(
+                            &st_p,
+                            &evals_arr,
+                            &mut bf_batch,
+                            &mut seen_batch,
+                        )?;
+                        Ok((c, bf_batch, seen_batch))
+                    },
+                )
+                .await
+                .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+                result.evals_synced += cnt;
+                backfill_candidates.extend(new_bf);
+                seen_backfill_pks = new_seen;
+            }
+            let has_more = page_json
+                .get("has_more")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let next_c = page_json
+                .get("next_cursor")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if !has_more || next_c.is_none() {
+                break;
+            }
+            cursor = next_c;
+        }
+        if evals_all_ok && max_updated_ms > 0 {
+            let st_save = state.clone();
+            let cs_save = cloud_scope.clone();
+            let new_last_rm = hints
+                .and_then(|h| h.evals_updated_at_ms)
+                .unwrap_or(max_updated_ms)
+                .max(max_updated_ms);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = st_save.bulochka_cabinet.lock() {
+                    let _ = store.set_cloud_sync_value(
+                        &cs_save,
+                        "evals_since_ms",
+                        &max_updated_ms.to_string(),
+                    );
+                    let _ = store.set_cloud_sync_value(
+                        &cs_save,
+                        "evals_last_remote_updated_at_ms",
+                        &new_last_rm.to_string(),
+                    );
+                }
+            })
+            .await;
+        }
+    }
+
+    if !backfill_candidates.is_empty()
+        && state
+            .bulochka_backfill_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        let n_q = backfill_candidates.len().min(150) as u64;
+        result.backfill_queued = n_q;
+        let st_bf = state.clone();
+        let bu_bf = base_url.to_string();
+        let key_bf = api_key.to_string();
+        let db_bf = active_db.cloned();
+        tokio::spawn(run_silent_raw_text_backfill(
+            st_bf,
+            bu_bf,
+            key_bf,
+            db_bf,
+            backfill_candidates,
+        ));
+    }
+
+    // 2. Pull `/api/v1/cabinet/study-sets`
+    let skip_sets = !force
+        && sets_since_ms > 0
+        && hints
+            .and_then(|h| h.study_sets_updated_at_ms)
+            .is_some_and(|rm| rm <= sets_last_remote_ms)
+        && (hints.and_then(|h| h.study_sets_count).unwrap_or(0) == 0 || local_sets_count > 0);
+
+    if !skip_sets {
+        let mut cursor: Option<String> = None;
+        let mut sets_all_ok = true;
+        let mut max_sets_ms = sets_since_ms;
+        for _page in 0..100 {
+            let mut url = format!("{base_url}/api/v1/cabinet/study-sets?limit=10&include_hands=1");
+            if !force && sets_since_ms > 0 {
+                url.push_str(&format!("&since={sets_since_ms}"));
+            }
+            if let Some(ref c) = cursor {
+                url.push_str(&format!("&cursor={}", url_encode_query_param(c)));
+            }
+            let Ok(resp) = state
+                .bulochka_http
+                .get(&url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .header("Accept", "application/json")
+                .send()
+                .await
+            else {
+                sets_all_ok = false;
+                result.ok = false;
+                break;
+            };
+            let st_code = resp.status().as_u16();
+            if st_code == 401 || st_code == 403 {
+                return Err(ApiError::bad_request(
+                    "API-ключ отклонён или отозван на bulochka.gg",
+                ));
+            }
+            if st_code == 404 {
+                sets_all_ok = false;
+                break;
+            }
+            if st_code >= 400 {
+                sets_all_ok = false;
+                result.ok = false;
+                break;
+            }
+            let Ok(page_json) = resp.json::<serde_json::Value>().await else {
+                sets_all_ok = false;
+                result.ok = false;
+                break;
+            };
+            if let Some(m) = page_json.get("max_updated_at_ms").and_then(|x| x.as_i64()) {
+                max_sets_ms = max_sets_ms.max(m);
+            }
+            let sets_arr = page_json
+                .get("study_sets")
+                .and_then(|x| x.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if !sets_arr.is_empty() {
+                let st_p = state.clone();
+                let db_p = active_db.cloned();
+                let (pulled, deleted_cnt) =
+                    tokio::task::spawn_blocking(move || -> ApiResult<(u64, u64)> {
+                        let mut pulled = 0u64;
+                        let mut deleted_ids: Vec<String> = Vec::new();
+                        {
+                            let mut store = st_p
+                                .bulochka_cabinet
+                                .lock()
+                                .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+                            let pk_map = store.list_global_eval_pay_keys()?;
+                            for s in &sets_arr {
+                                let Some(set_id) = s
+                                    .get("set_id")
+                                    .and_then(|x| x.as_str())
+                                    .map(str::trim)
+                                    .filter(|id| is_valid_cloud_set_id(id))
+                                    .map(String::from)
+                                else {
+                                    continue;
+                                };
+                                let is_deleted = s
+                                    .get("deleted")
+                                    .and_then(|x| x.as_bool())
+                                    .unwrap_or(false);
+                                if is_deleted {
+                                    if let Ok(mut m) = st_p.active_study_cancels.lock() {
+                                        if let Some(flag) = m.remove(&set_id) {
+                                            flag.store(true, Ordering::Relaxed);
+                                        }
+                                    }
+                                    let _ = store.delete_global_study_set(&set_id)?;
+                                    deleted_ids.push(set_id);
+                                    continue;
+                                }
+                                let created_ms =
+                                    s.get("created_at_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+                                let updated_ms =
+                                    s.get("updated_at_ms").and_then(|x| x.as_i64()).unwrap_or(0);
+                                let rec = BulochkaStudySetRecord {
+                                    set_id: set_id.clone(),
+                                    name: s
+                                        .get("name")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or(&set_id)
+                                        .to_string(),
+                                    mode: s
+                                        .get("mode")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("study_all")
+                                        .to_string(),
+                                    subject_label: s
+                                        .get("subject_label")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    hero_player_id: 0,
+                                    alias_id: None,
+                                    focus_street: s
+                                        .get("focus_street")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    stat_id: s
+                                        .get("stat_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    remote_upload_id: s
+                                        .get("remote_upload_id")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    status: s
+                                        .get("status")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("done")
+                                        .to_string(),
+                                    total_hands: s
+                                        .get("total_hands")
+                                        .and_then(|x| x.as_u64())
+                                        .unwrap_or(0),
+                                    done_hands: s
+                                        .get("done_hands")
+                                        .and_then(|x| x.as_u64())
+                                        .unwrap_or(0),
+                                    cached_hands: s
+                                        .get("cached_hands")
+                                        .and_then(|x| x.as_u64())
+                                        .unwrap_or(0),
+                                    failed_hands: s
+                                        .get("failed_hands")
+                                        .and_then(|x| x.as_u64())
+                                        .unwrap_or(0),
+                                    charged_hands: s
+                                        .get("charged_hands")
+                                        .and_then(|x| x.as_u64())
+                                        .unwrap_or(0),
+                                    error_text: s
+                                        .get("error_text")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string(),
+                                    created_at: (created_ms / 1000).max(0),
+                                    updated_at: (updated_ms / 1000).max(0),
+                                };
+                                store.upsert_global_study_set(&rec, "")?;
+                                let _ =
+                                    store.set_study_set_remote_updated_at(&set_id, updated_ms);
+
+                                if let Some(hands_arr) =
+                                    s.get("hands").and_then(|x| x.as_array())
+                                {
+                                    let existing_rows =
+                                        store.list_global_study_set_hands(&set_id).unwrap_or_default();
+                                    let mut existing_raw_by_ek: HashMap<String, String> =
+                                        HashMap::new();
+                                    let mut existing_ids_by_ek: HashMap<String, (u64, u64)> =
+                                        HashMap::new();
+                                    for er in existing_rows {
+                                        if !er.raw_text.trim().is_empty() {
+                                            existing_raw_by_ek
+                                                .insert(er.eval_key.clone(), er.raw_text);
+                                        }
+                                        if er.hand_uid > 0 {
+                                            existing_ids_by_ek.insert(
+                                                er.eval_key,
+                                                (er.hand_uid, er.hero_player_id),
+                                            );
+                                        }
+                                    }
+                                    let mut rows = Vec::with_capacity(hands_arr.len());
+                                    for (idx, h) in hands_arr.iter().enumerate() {
+                                        let pay_key = h
+                                            .get("pay_key")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .trim();
+                                        let remote_ek = h
+                                            .get("eval_key")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .trim();
+                                        let hand_id = h
+                                            .get("hand_id")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .trim()
+                                            .to_string();
+                                        let room = h
+                                            .get("room")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .trim()
+                                            .to_string();
+                                        let hero_nick = h
+                                            .get("hero_nick")
+                                            .and_then(|x| x.as_str())
+                                            .unwrap_or("")
+                                            .trim()
+                                            .to_string();
+                                        let dk = if !hand_id.is_empty() {
+                                            parse_remote_room(Some(&room))
+                                                .map(|r| compute_hand_dedup_key(r, &hand_id))
+                                                .unwrap_or(0)
+                                        } else {
+                                            0
+                                        };
+                                        let resolved_ek = if !pay_key.is_empty() {
+                                            pk_map
+                                                .get(pay_key)
+                                                .cloned()
+                                                .unwrap_or_else(|| {
+                                                    if !remote_ek.is_empty() {
+                                                        remote_ek.to_string()
+                                                    } else if dk != 0 {
+                                                        compute_global_eval_key(
+                                                            dk,
+                                                            &hand_id,
+                                                            &hero_nick,
+                                                            "",
+                                                            0,
+                                                            0,
+                                                        )
+                                                    } else {
+                                                        pay_key.to_string()
+                                                    }
+                                                })
+                                        } else if !remote_ek.is_empty() {
+                                            remote_ek.to_string()
+                                        } else {
+                                            compute_global_eval_key(
+                                                dk,
+                                                &hand_id,
+                                                &hero_nick,
+                                                "",
+                                                idx as u64 + 1,
+                                                0,
+                                            )
+                                        };
+                                        let existing_raw = existing_raw_by_ek
+                                            .get(&resolved_ek)
+                                            .cloned()
+                                            .or_else(|| {
+                                                store
+                                                    .get_global_hand_eval(&resolved_ek)
+                                                    .ok()
+                                                    .flatten()
+                                                    .map(|e| e.raw_text)
+                                                    .filter(|r| !r.trim().is_empty())
+                                            })
+                                            .unwrap_or_default();
+                                        let (uid_kept, pid_kept) = existing_ids_by_ek
+                                            .get(&resolved_ek)
+                                            .copied()
+                                            .unwrap_or((0, 0));
+                                        let ts_raw = h
+                                            .get("timestamp_utc")
+                                            .and_then(|x| x.as_i64())
+                                            .unwrap_or(0);
+                                        let ts_sec = if ts_raw > 4_102_444_800 {
+                                            ts_raw / 1000
+                                        } else {
+                                            ts_raw.max(0)
+                                        };
+                                        rows.push(BulochkaGlobalStudySetHandRecord {
+                                            set_id: set_id.clone(),
+                                            ord: h
+                                                .get("ord")
+                                                .and_then(|x| x.as_u64())
+                                                .map(|n| n as u32)
+                                                .unwrap_or(idx as u32),
+                                            eval_key: resolved_ek,
+                                            hand_uid: uid_kept,
+                                            hero_player_id: pid_kept,
+                                            dedup_key: dk,
+                                            room_hand_id: hand_id,
+                                            room,
+                                            hero_nick,
+                                            position: h
+                                                .get("position")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            hole_cards: h
+                                                .get("hole_cards")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            board_cards: h
+                                                .get("board_cards")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            timestamp_utc: ts_sec,
+                                            net_bb: h
+                                                .get("net_bb")
+                                                .and_then(|x| x.as_f64())
+                                                .unwrap_or(0.0),
+                                            raw_text: existing_raw,
+                                            status: h
+                                                .get("status")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("done")
+                                                .to_string(),
+                                            error_text: h
+                                                .get("error_text")
+                                                .and_then(|x| x.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                        });
+                                    }
+                                    store.replace_global_study_set_hands(&set_id, &rows)?;
+                                }
+                                pulled += 1;
+                            }
+                        }
+                        if !deleted_ids.is_empty() {
+                            if let Some((_, db_arc)) = db_p {
+                                if let Ok(db) = db_arc.read() {
+                                    if !db.is_read_only() {
+                                        for sid in &deleted_ids {
+                                            let _ = db.delete_bulochka_study_set(sid);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok((pulled, deleted_ids.len() as u64))
+                    })
+                    .await
+                    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+                result.study_sets_pulled += pulled;
+                result.study_sets_deleted += deleted_cnt;
+            }
+            let has_more = page_json
+                .get("has_more")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false);
+            let next_c = page_json
+                .get("next_cursor")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if !has_more || next_c.is_none() {
+                break;
+            }
+            cursor = next_c;
+        }
+        if sets_all_ok && max_sets_ms > 0 {
+            let st_save = state.clone();
+            let cs_save = cloud_scope.clone();
+            let new_last_rm = hints
+                .and_then(|h| h.study_sets_updated_at_ms)
+                .unwrap_or(max_sets_ms)
+                .max(max_sets_ms);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = st_save.bulochka_cabinet.lock() {
+                    let _ = store.set_cloud_sync_value(
+                        &cs_save,
+                        "study_sets_since_ms",
+                        &max_sets_ms.to_string(),
+                    );
+                    let _ = store.set_cloud_sync_value(
+                        &cs_save,
+                        "study_sets_last_remote_updated_at_ms",
+                        &new_last_rm.to_string(),
+                    );
+                }
+            })
+            .await;
+        }
+    }
+
+    // 3. Push unsynced or locally-newer study sets to cloud
+    let st_list = state.clone();
+    let to_push: Vec<(String, bool)> =
+        tokio::task::spawn_blocking(move || -> ApiResult<Vec<(String, bool)>> {
+            let store = st_list
+                .bulochka_cabinet
+                .lock()
+                .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+            let sets = store.list_global_study_sets(500)?;
+            let remote_ts_map = store.list_study_set_remote_timestamps()?;
+            let mut out = Vec::new();
+            for s in sets {
+                if !is_valid_cloud_set_id(&s.set_id) {
+                    continue;
+                }
+                let remote_ms = remote_ts_map.get(&s.set_id).copied().unwrap_or(0);
+                if remote_ms == 0 || s.updated_at.saturating_mul(1000) > remote_ms + 2_000 {
+                    out.push((s.set_id, remote_ms == 0 || force));
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    for (sid, include_hands) in to_push {
+        if push_study_set_to_cloud(
+            state.clone(),
+            base_url.to_string(),
+            api_key.to_string(),
+            sid,
+            include_hands,
+        )
+        .await
+        {
+            result.study_sets_pushed += 1;
+        }
+    }
+
+    Ok(result)
 }
 
 struct LoadedStudyHand {
@@ -9533,7 +11410,7 @@ Hero collected 200 from pot
 Hero 123 collected 50 from pot
 Seat 1: Hero (button) collected (200)
 Seat 3: Hero 123 (big blind) folded on the Flop";
-        let out = crate::handlers_db::replace_hero_in_raw_text(raw, "TylerRM");
+        let out = crate::handlers_db::replace_hero_in_raw_text(raw, "HeroAlpha");
         assert!(out.contains("Table 'Heroic9'"), "table name must NOT be touched");
         assert!(out.contains("Seat 2: HeroFan (10,000 in chips)"), "prefix-matching nick must NOT be touched");
         assert!(out.contains("Seat 3: Hero 123 (10,000 in chips)"), "composite nick 'Hero 123' must NOT be touched");
@@ -9541,12 +11418,12 @@ Seat 3: Hero 123 (big blind) folded on the Flop";
         assert!(out.contains("Hero 123: calls 100"), "composite nick call must NOT be touched");
         assert!(out.contains("Hero 123 collected 50 from pot"), "composite nick collected must NOT be touched");
         assert!(out.contains("Seat 3: Hero 123 (big blind) folded on the Flop"), "composite nick summary must NOT be touched");
-        assert!(out.contains("Seat 1: TylerRM (10,000 in chips)"));
-        assert!(out.contains("Dealt to TylerRM [Ah Kd]"));
-        assert!(out.contains("TylerRM: raises 150 to 200"));
-        assert!(out.contains("returned to TylerRM"));
-        assert!(out.contains("TylerRM collected 200 from pot"));
-        assert!(out.contains("Seat 1: TylerRM (button) collected (200)"));
+        assert!(out.contains("Seat 1: HeroAlpha (10,000 in chips)"));
+        assert!(out.contains("Dealt to HeroAlpha [Ah Kd]"));
+        assert!(out.contains("HeroAlpha: raises 150 to 200"));
+        assert!(out.contains("returned to HeroAlpha"));
+        assert!(out.contains("HeroAlpha collected 200 from pot"));
+        assert!(out.contains("Seat 1: HeroAlpha (button) collected (200)"));
     }
 
     #[test]

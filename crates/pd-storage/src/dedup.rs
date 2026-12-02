@@ -1020,13 +1020,7 @@ impl DedupStore {
 
     /// Rename previously staged `.tmp` dedup/overlay files into place and swap in-memory state.
     pub fn commit_compacted_stage(&mut self, stage: StagedCompactedDedup) -> Result<(u64, u64)> {
-        fs::rename(&stage.dedup_tmp, &self.dedup_path)?;
-        if let Some(ref mt) = stage.masks_tmp {
-            fs::rename(mt, &self.masks_path)?;
-        } else if stage.remove_masks {
-            let _ = fs::remove_file(&self.masks_path);
-        }
-        fs::rename(&stage.overlay_tmp, &self.overlay_path)?;
+        promote_compacted_tmp_files(&self.dedup_path, &self.overlay_path, stage.remove_masks)?;
 
         for shard in self.shards.iter() {
             if let Ok(mut map) = shard.0.write() {
@@ -1077,6 +1071,11 @@ pub struct StagedCompactedDedup {
 }
 
 impl StagedCompactedDedup {
+    /// Whether this stage has no masks file and should remove any stale `dedup_masks.bin`.
+    pub fn remove_masks(&self) -> bool {
+        self.remove_masks
+    }
+
     /// Remove staged temporary files if compaction fails before commit.
     pub fn cleanup_tmp(self) {
         let _ = fs::remove_file(&self.dedup_tmp);
@@ -1085,6 +1084,37 @@ impl StagedCompactedDedup {
         }
         let _ = fs::remove_file(&self.overlay_tmp);
     }
+}
+
+/// Idempotently promote staged compaction `.tmp` dedup/overlay files into place.
+pub fn promote_compacted_tmp_files(
+    dedup_path: &Path,
+    overlay_path: &Path,
+    remove_masks: bool,
+) -> Result<()> {
+    let masks_path = dedup_path.with_file_name("dedup_masks.bin");
+    let dedup_tmp = dedup_path.with_file_name("dedup.idx.tmp");
+    let masks_tmp = dedup_path.with_file_name("dedup_masks.bin.tmp");
+    let overlay_tmp = overlay_path.with_file_name("card_overlay.log.tmp");
+    if dedup_tmp.exists() {
+        fs::rename(&dedup_tmp, dedup_path)?;
+    }
+    if masks_tmp.exists() {
+        fs::rename(&masks_tmp, &masks_path)?;
+    } else if remove_masks && masks_path.exists() {
+        let _ = fs::remove_file(&masks_path);
+    }
+    if overlay_tmp.exists() {
+        fs::rename(&overlay_tmp, overlay_path)?;
+    }
+    Ok(())
+}
+
+/// Remove orphaned uncommitted compaction `.tmp` files when `manifest.json` never committed them.
+pub fn cleanup_orphan_compacted_tmp_files(dedup_path: &Path, overlay_path: &Path) {
+    let _ = fs::remove_file(dedup_path.with_file_name("dedup.idx.tmp"));
+    let _ = fs::remove_file(dedup_path.with_file_name("dedup_masks.bin.tmp"));
+    let _ = fs::remove_file(overlay_path.with_file_name("card_overlay.log.tmp"));
 }
 
 #[inline]
@@ -1277,6 +1307,7 @@ fn append_pod_records<T: Pod>(path: &Path, magic: &[u8; 8], records: &[T]) -> Re
     let mut w = BufWriter::with_capacity(256 * 1024, file);
     w.write_all(bytemuck::cast_slice(records))?;
     w.flush()?;
+    w.get_ref().sync_all()?;
     Ok(())
 }
 

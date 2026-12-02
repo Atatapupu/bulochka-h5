@@ -27,6 +27,7 @@ interface HandViewerModalProps {
   handUid: number | null;
   targetPlayerId?: number | null;
   aliasId?: number | null;
+  activeDbPath?: string | null;
   handList?: number[];
   handPreviews?: HandPreviewItemDto[];
   baseOffset?: number;
@@ -48,6 +49,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   handUid,
   targetPlayerId,
   aliasId,
+  activeDbPath = null,
   handList = [],
   handPreviews,
   baseOffset = 0,
@@ -205,7 +207,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   player_name: '',
                   hole_cards: [],
                   board_cards: [],
-                  net_bb: 0,
+                  net_bb: null,
                 });
               }
             }
@@ -517,9 +519,10 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   handUid,
                   targetPlayerId,
                   handList: uniqueHandList,
-                  mode: mode === 'table' ? 'table' : 'plain',
+                  mode,
                   unitMode,
                   maskNames,
+                  dbPath: activeDbPath,
                   onNotify,
                 })
               }
@@ -579,7 +582,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                           className="hv-rail-net num"
                           style={{
                             color:
-                              p == null
+                              p == null || p.net_bb == null
                                 ? 'var(--faint)'
                                 : p.net_bb >= 0
                                   ? 'var(--hero)'
@@ -621,6 +624,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                           mode: 'plain',
                           unitMode,
                           maskNames,
+                          dbPath: activeDbPath,
                           onNotify,
                         })
                       }
@@ -688,6 +692,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   maskNames={maskNames}
                   onMaskNamesChange={setMaskNames}
                   showTableMeta={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
+                  canBookmark
                   handNav={
                     hasList && currentListIndex >= 0
                       ? {

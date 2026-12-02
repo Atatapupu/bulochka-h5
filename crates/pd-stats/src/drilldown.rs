@@ -1479,7 +1479,7 @@ pub struct BranchClosureReport {
 }
 
 /// Validate branch closure over computed `StatResult`s (e.g. Fold + Call + Raise, or WS + LS + WN + LN).
-/// Explicitly checks whether all sibling branches share the same denominator `opps` (per `POKER-RULES-FOR-STATS.md` §1-2).
+/// Explicitly checks whether all sibling branches share the same denominator `opps`.
 pub fn validate_branch_closure(
     results: &HashMap<String, StatResult>,
     branch_ids: &[&str],
@@ -1544,7 +1544,7 @@ pub fn validate_branch_closure(
             discrepancy_hands == 0,
             format!(
                 "branches have differing denominators (min_opp={min_opps}, max_opp={max_opps}); \
-                 typical when Raise excludes facing-all-in hands (POKER-RULES-FOR-STATS §2.1); \
+                 typical when Raise excludes facing-all-in hands; \
                  raw action sum={sum_actions} vs max_opp={expected_opps}"
             ),
         )

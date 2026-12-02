@@ -107,6 +107,7 @@ export interface HealthResponse {
   version: string;
   active_db_path: string | null;
   active_db_hands: number;
+  active_db_snapshot_sig?: string | null;
   uptime_secs: number;
   opening_db_path?: string | null;
   opening_segments_done?: number;
@@ -425,6 +426,11 @@ export interface AliasImportH2nResponse {
   skipped: number;
   total_member_links: number;
   aliases: AliasDto[];
+}
+
+export interface BatchDeleteAliasesResponse {
+  deleted_count: number;
+  requested_count: number;
 }
 
 export interface CohortCondition {
@@ -1048,7 +1054,7 @@ export interface HandPreviewItemDto {
   hole_cards: string[];
   board_cards: string[];
   pot_bb?: number;
-  net_bb: number;
+  net_bb: number | null;
   action?: string | null;
   sizing_bp?: number | null;
   timestamp_utc?: number;
@@ -2147,6 +2153,9 @@ export interface SyncCabinetResponse {
   mistakes_matched_local: number;
   hands_imported: number;
   mistakes_unmatched: number;
+  evals_synced?: number;
+  study_sets_pulled?: number;
+  study_sets_pushed?: number;
 }
 
 export interface BulochkaUploadRecord {
@@ -2228,6 +2237,7 @@ export interface BulochkaStudySetRecord {
   focus_street: string;
   stat_id: string;
   remote_upload_id: string;
+  folder?: string;
   status: 'running' | 'queued' | 'processing' | 'uploading' | 'done' | 'cancelled' | 'error' | string;
   total_hands: number;
   done_hands: number;
@@ -2287,6 +2297,7 @@ export interface StartStudySetRequest {
   hand_uids?: number[];
   focus_street?: string | null;
   stat_id?: string | null;
+  folder?: string | null;
   coach_player_name?: string | null;
   include_already_sent?: boolean;
   max_hands?: number | null;
@@ -2299,6 +2310,7 @@ export interface StartStudySetResponse {
 
 export interface ListStudySetsResponse {
   sets: BulochkaStudySetRecord[];
+  folders?: string[];
 }
 
 export interface StudySetActionFreqDto {
@@ -2355,8 +2367,22 @@ export interface StudySetHandItemDto {
 
 export interface StudySetDetailResponse {
   set: BulochkaStudySetRecord;
+  folder?: string;
   summary: StudySetSummaryDto;
   items: StudySetHandItemDto[];
+}
+
+export interface StudyFoldersResponse {
+  folders: string[];
+}
+
+export interface CloudStudySyncResponse {
+  ok: boolean;
+  evals_synced: number;
+  study_sets_pulled: number;
+  study_sets_deleted: number;
+  study_sets_pushed: number;
+  backfill_queued: number;
 }
 
 export interface UpdateStatusDto {

@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Ban,
   BookOpen,
+  Cloud,
   Compass,
+  FolderPlus,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
@@ -18,8 +20,10 @@ import type {
 import { useI18n } from '../../i18n';
 import { fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
 import { CardRow } from '../CardTile';
+import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import { VisualTableReplayer } from '../hand/VisualTableReplayer';
+import { ResearchFolderTree } from '../research/ResearchFolderTree';
 import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
@@ -67,6 +71,7 @@ interface BulochkaStudySpotsPaneProps {
   bulochkaStatus: BulochkaStatusDto | null;
   pendingStudySetId?: string | null;
   onConsumedPendingStudySet?: () => void;
+  refreshRev?: number;
   onBulochkaChanged: () => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -77,17 +82,27 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   bulochkaStatus,
   pendingStudySetId,
   onConsumedPendingStudySet,
+  refreshRev = 0,
   onBulochkaChanged,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
   const [sets, setSets] = useState<BulochkaStudySetRecord[]>([]);
+  const [folders, setFolders] = useState<string[]>([]);
   const [loadingSets, setLoadingSets] = useState(false);
+  const [syncingCloud, setSyncingCloud] = useState(false);
   const [selectedSetId, setSelectedSetId] = useState<string>(SINGLE_EVALS_ID);
   const [detail, setDetail] = useState<StudySetDetailResponse | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [confirmDeleteSetOpen, setConfirmDeleteSetOpen] = useState(false);
+  const [folderModal, setFolderModal] = useState<
+    | null
+    | { mode: 'create'; parentPath: string; value: string }
+    | { mode: 'rename'; oldPath: string; value: string }
+  >(null);
+  const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<string | null>(null);
 
   // Local instant filters inside active study set
   const [zoneFilter, setZoneFilter] = useState<'all' | 'ok' | '10-20%' | '<10%'>('all');
@@ -111,9 +126,17 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     async (signal?: AbortSignal) => {
       setLoadingSets(true);
       try {
-        const res = await api.bulochkaStudySets(signal);
+        const [res, fRes] = await Promise.all([
+          api.bulochkaStudySets(signal),
+          api.bulochkaStudyFolders().catch(() => ({ folders: [] as string[] })),
+        ]);
         if (signal?.aborted) return;
         setSets(res.sets);
+        const mergedFolders = new Set<string>([...(res.folders ?? []), ...(fRes.folders ?? [])]);
+        for (const s of res.sets) {
+          if (s.folder && s.folder.trim()) mergedFolders.add(s.folder.trim());
+        }
+        setFolders(Array.from(mergedFolders).sort((a, b) => a.localeCompare(b)));
         if (pendingStudySetId) {
           setSelectedSetId(pendingStudySetId);
           onConsumedPendingStudySet?.();
@@ -132,7 +155,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [dbKey]
+    [dbKey, refreshRev]
   );
 
   useEffect(() => {
@@ -349,6 +372,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     try {
       const targetId = detail.set.set_id;
       await api.bulochkaStudySetDelete(targetId);
+      setConfirmDeleteSetOpen(false);
       setSets((prev) => prev.filter((s) => s.set_id !== targetId));
       const remaining = sets.filter((s) => s.set_id !== targetId);
       setSelectedSetId(remaining[0]?.set_id ?? SINGLE_EVALS_ID);
@@ -368,6 +392,143 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
       setDeleting(false);
     }
   };
+
+  const handleMoveSetFolder = async (setId: string, targetFolder: string) => {
+    try {
+      const res = await api.bulochkaMoveStudySetFolder(setId, targetFolder);
+      setSets((prev) =>
+        prev.map((s) => (s.set_id === setId ? { ...s, folder: res.folder } : s))
+      );
+      if (detail?.set.set_id === setId) {
+        setDetail((prev) =>
+          prev ? { ...prev, set: { ...prev.set, folder: res.folder } } : prev
+        );
+      }
+      const merged = new Set<string>(res.folders ?? []);
+      if (res.folder) merged.add(res.folder);
+      setFolders(Array.from(merged).sort((a, b) => a.localeCompare(b)));
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось переместить спот-набор в папку', 'Failed to move study set to folder')
+      );
+    }
+  };
+
+  const handleSyncCloud = async () => {
+    if (syncingCloud) return;
+    setSyncingCloud(true);
+    try {
+      const res = await api.bulochkaSyncStudySetsCloud(false);
+      await loadSets();
+      if (selectedSetId) {
+        void loadDetail(selectedSetId, undefined, true);
+      }
+      onBulochkaChanged();
+      const parts: string[] = [];
+      if (res.evals_synced > 0) {
+        parts.push(tr(`разборов: ${fmtInt(res.evals_synced)}`, `evals: ${fmtInt(res.evals_synced)}`));
+      }
+      if (res.study_sets_pulled > 0) {
+        parts.push(tr(`загружено: ${fmtInt(res.study_sets_pulled)}`, `pulled: ${fmtInt(res.study_sets_pulled)}`));
+      }
+      if (res.study_sets_pushed > 0) {
+        parts.push(tr(`отправлено: ${fmtInt(res.study_sets_pushed)}`, `pushed: ${fmtInt(res.study_sets_pushed)}`));
+      }
+      if (res.study_sets_deleted > 0) {
+        parts.push(tr(`удалено: ${fmtInt(res.study_sets_deleted)}`, `deleted: ${fmtInt(res.study_sets_deleted)}`));
+      }
+      onNotify(
+        'good',
+        parts.length > 0
+          ? `${tr('Облачная синхронизация спотов:', 'Cloud spot sync:')} ${parts.join(' · ')}`
+          : tr('Споты синхронизированы с облаком.', 'Study spots are in sync with cloud.')
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось синхронизировать споты с облаком', 'Cloud spot sync failed')
+      );
+    } finally {
+      setSyncingCloud(false);
+    }
+  };
+
+  const handleSubmitFolderModal = async () => {
+    if (!folderModal) return;
+    const raw = folderModal.value.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!raw) return;
+    try {
+      if (folderModal.mode === 'create') {
+        const fullPath = folderModal.parentPath ? `${folderModal.parentPath}/${raw}` : raw;
+        const res = await api.bulochkaCreateStudyFolder(fullPath);
+        setFolders(res.folders);
+        onNotify('good', tr(`Папка «${fullPath}» создана`, `Folder "${fullPath}" created`));
+      } else {
+        const oldPath = folderModal.oldPath;
+        const parts = oldPath.split('/');
+        parts[parts.length - 1] = raw;
+        const newPath = parts.join('/');
+        if (newPath !== oldPath) {
+          const res = await api.bulochkaRenameStudyFolder(oldPath, newPath);
+          setFolders(res.folders);
+          await loadSets();
+          if (detail && detail.set.set_id !== SINGLE_EVALS_ID) {
+            void loadDetail(detail.set.set_id, undefined, true);
+          }
+          onNotify('good', tr(`Папка переименована в «${newPath}»`, `Folder renamed to "${newPath}"`));
+        }
+      }
+      setFolderModal(null);
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка операции с папкой', 'Folder operation failed')
+      );
+    }
+  };
+
+  const handleConfirmDeleteFolder = async () => {
+    if (!confirmDeleteFolder) return;
+    const target = confirmDeleteFolder;
+    try {
+      const res = await api.bulochkaDeleteStudyFolder(target);
+      setFolders(res.folders);
+      setConfirmDeleteFolder(null);
+      await loadSets();
+      if (detail && detail.set.set_id !== SINGLE_EVALS_ID) {
+        void loadDetail(detail.set.set_id, undefined, true);
+      }
+      onNotify('info', tr(`Папка «${target}» удалена`, `Folder "${target}" deleted`));
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Не удалось удалить папку', 'Failed to delete folder')
+      );
+    }
+  };
+
+  const studyTreeItems = useMemo(
+    () =>
+      sets.map((s) => ({
+        ...s,
+        id: s.set_id,
+        folder: s.folder ?? '',
+      })),
+    [sets]
+  );
+
+  const folderSelectOptions = useMemo(
+    () => [
+      { value: '', label: tr('Без папки (корень)', 'Root folder') },
+      ...folders.map((f) => ({ value: f, label: f })),
+    ],
+    [folders, tr]
+  );
 
   const handleMarkMetaOptimistic = useCallback(
     (
@@ -404,53 +565,47 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
 
   return (
     <div className="bul-study-layout">
-      {/* Left Sidebar: Saved Spot Sets + Virtual Single Evals */}
+      {/* Left Sidebar: Pinned Single Evals + Folder Tree of Saved Spot Sets */}
       <aside className="bul-study-sidebar pd-panel" aria-label={tr('Наборы разбора спотов', 'Spot study sets')}>
         <div className="bul-study-side-head">
           <span>{tr('Сохранённые споты', 'Saved Spots')}</span>
-          <button
-            type="button"
-            className="pd-btn xs ghost icon-only"
-            disabled={loadingSets}
-            onClick={() => void loadSets()}
-            title={tr('Обновить список наборов', 'Refresh study sets')}
-          >
-            <RefreshCw size={12} className={loadingSets ? 'spin' : undefined} />
-          </button>
+          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+            <button
+              type="button"
+              className="pd-btn xs ghost icon-only"
+              onClick={() => setFolderModal({ mode: 'create', parentPath: '', value: '' })}
+              title={tr('Создать папку для спотов', 'Create study folder')}
+              aria-label={tr('Создать папку', 'Create folder')}
+            >
+              <FolderPlus size={12} />
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost icon-only"
+              disabled={syncingCloud || !bulochkaStatus?.connected}
+              onClick={() => void handleSyncCloud()}
+              title={tr('Облачная синхронизация спотов и разборов с bulochka.gg', 'Cloud sync study spots & evals with bulochka.gg')}
+              aria-label={tr('Облачная синхронизация спотов', 'Cloud sync study spots')}
+            >
+              <Cloud size={12} className={syncingCloud ? 'spin' : undefined} />
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost icon-only"
+              disabled={loadingSets}
+              onClick={() => void loadSets()}
+              title={tr('Обновить список наборов', 'Refresh study sets')}
+              aria-label={tr('Обновить список наборов', 'Refresh study sets')}
+            >
+              <RefreshCw size={12} className={loadingSets ? 'spin' : undefined} />
+            </button>
+          </div>
         </div>
         <div className="bul-study-side-scroll">
-          {sets.map((s) => {
-            const active = selectedSetId === s.set_id;
-            const isRun = isStudyActiveStatus(s.status);
-            return (
-              <button
-                key={s.set_id}
-                type="button"
-                className={`bul-study-set-item ${active ? 'active' : ''}`}
-                onClick={() => setSelectedSetId(s.set_id)}
-              >
-                <div className="bul-study-set-top">
-                  <span className="bul-study-set-name" title={s.name}>
-                    {s.name}
-                  </span>
-                  {isRun ? <span className="pop-eval-dot" /> : null}
-                </div>
-                <div className="bul-study-set-meta">
-                  <span className="pd-badge" style={{ fontSize: 10 }}>
-                    {s.mode === 'study_all' ? tr('Все ходы', 'All actions') : tr('Ошибки', 'Mistakes')}
-                  </span>
-                  <span className="num faint">
-                    {fmtInt(s.done_hands)}/{fmtInt(s.total_hands)}
-                  </span>
-                  <span className="faint">{fmtDateCompact(s.created_at)}</span>
-                </div>
-              </button>
-            );
-          })}
-
           <button
             type="button"
             className={`bul-study-set-item ${selectedSetId === SINGLE_EVALS_ID ? 'active' : ''}`}
+            style={{ marginBottom: 4, borderColor: selectedSetId === SINGLE_EVALS_ID ? undefined : 'var(--accent-border)' }}
             onClick={() => setSelectedSetId(SINGLE_EVALS_ID)}
           >
             <div className="bul-study-set-top">
@@ -461,10 +616,55 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
             </div>
             <div className="bul-study-set-meta">
               <span className="faint">
-                {tr('Все /evaluate', 'All /evaluate')}
+                {tr('Все /evaluate (закреплено)', 'All /evaluate (pinned)')}
               </span>
             </div>
           </button>
+
+          <ResearchFolderTree
+            scope="study-sets"
+            folders={folders}
+            items={studyTreeItems}
+            emptyText={tr('Сохранённых спот-наборов пока нет.', 'No saved spot sets yet.')}
+            onCreateSubfolder={(parent) => setFolderModal({ mode: 'create', parentPath: parent, value: '' })}
+            onRenameFolder={(fullPath) =>
+              setFolderModal({
+                mode: 'rename',
+                oldPath: fullPath,
+                value: fullPath.split('/').pop() ?? fullPath,
+              })
+            }
+            onDeleteFolder={(fullPath) => setConfirmDeleteFolder(fullPath)}
+            onDropItemToFolder={(setId, targetFolder) => void handleMoveSetFolder(setId, targetFolder)}
+            renderItem={(s) => {
+              const active = selectedSetId === s.set_id;
+              const isRun = isStudyActiveStatus(s.status);
+              return (
+                <button
+                  key={s.set_id}
+                  type="button"
+                  className={`bul-study-set-item ${active ? 'active' : ''}`}
+                  onClick={() => setSelectedSetId(s.set_id)}
+                >
+                  <div className="bul-study-set-top">
+                    <span className="bul-study-set-name" title={s.name}>
+                      {s.name}
+                    </span>
+                    {isRun ? <span className="pop-eval-dot" /> : null}
+                  </div>
+                  <div className="bul-study-set-meta">
+                    <span className="pd-badge" style={{ fontSize: 10 }}>
+                      {s.mode === 'study_all' ? tr('Все ходы', 'All actions') : tr('Ошибки', 'Mistakes')}
+                    </span>
+                    <span className="num faint">
+                      {fmtInt(s.done_hands)}/{fmtInt(s.total_hands)}
+                    </span>
+                    <span className="faint">{fmtDateCompact(s.created_at)}</span>
+                  </div>
+                </button>
+              );
+            }}
+          />
         </div>
       </aside>
 
@@ -516,7 +716,15 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
               </div>
 
               {curSet.set_id !== SINGLE_EVALS_ID ? (
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none', flexWrap: 'wrap' }}>
+                  <PdSelect
+                    size="xs"
+                    ariaLabel={tr('Папка спот-набора', 'Spot set folder')}
+                    style={{ minWidth: 145, maxWidth: 210 }}
+                    value={curSet.folder ?? ''}
+                    options={folderSelectOptions}
+                    onChange={(nextFolder) => void handleMoveSetFolder(curSet.set_id, nextFolder)}
+                  />
                   {isStudyActiveStatus(curSet.status) ? (
                     <button
                       type="button"
@@ -532,7 +740,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                     type="button"
                     className="pd-btn xs ghost-danger"
                     disabled={deleting}
-                    onClick={() => void handleDeleteSet()}
+                    onClick={() => setConfirmDeleteSetOpen(true)}
                     title={tr('Удалить этот набор (оценённые руки останутся в кэше)', 'Delete study set (keeps cached evals)')}
                   >
                     <Trash2 size={12} />
@@ -838,6 +1046,118 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
           </div>
         )}
       </div>
+
+      {/* Create / Rename Folder Modal */}
+      <Modal
+        open={folderModal !== null}
+        onClose={() => setFolderModal(null)}
+        title={
+          folderModal?.mode === 'rename'
+            ? tr('Переименовать папку', 'Rename Folder')
+            : tr('Новая папка для спотов', 'New Spot Folder')
+        }
+        footer={
+          <>
+            <button type="button" className="pd-btn" onClick={() => setFolderModal(null)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn gold"
+              disabled={!folderModal?.value.trim()}
+              onClick={() => void handleSubmitFolderModal()}
+            >
+              {folderModal?.mode === 'rename' ? tr('Сохранить', 'Save') : tr('Создать', 'Create')}
+            </button>
+          </>
+        }
+      >
+        <div className="form-grid">
+          {folderModal?.mode === 'create' && folderModal.parentPath ? (
+            <div className="dim" style={{ fontSize: 12 }}>
+              {tr('Внутри папки:', 'Inside folder:')} <b>{folderModal.parentPath}</b>
+            </div>
+          ) : null}
+          <input
+            className="pd-input"
+            autoFocus
+            value={folderModal?.value ?? ''}
+            onChange={(e) =>
+              setFolderModal((prev) => (prev ? { ...prev, value: e.target.value } : prev))
+            }
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && folderModal?.value.trim()) {
+                void handleSubmitFolderModal();
+              }
+            }}
+            placeholder={tr('Например: 3Bet Pots / BTN', 'e.g. 3Bet Pots / BTN')}
+          />
+        </div>
+      </Modal>
+
+      {/* Delete Folder Modal */}
+      <Modal
+        open={confirmDeleteFolder !== null}
+        onClose={() => setConfirmDeleteFolder(null)}
+        title={tr('Удалить папку?', 'Delete Folder?')}
+        footer={
+          <>
+            <button type="button" className="pd-btn" onClick={() => setConfirmDeleteFolder(null)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn danger"
+              onClick={() => void handleConfirmDeleteFolder()}
+            >
+              {tr('Удалить папку', 'Delete Folder')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {tr(
+            `Удалить папку «${confirmDeleteFolder ?? ''}»? Все спот-наборы внутри поднимутся в корень.`,
+            `Delete folder "${confirmDeleteFolder ?? ''}"? Study sets inside will move up to root.`
+          )}
+        </p>
+      </Modal>
+
+      {/* Delete Study Set Modal */}
+      <Modal
+        open={confirmDeleteSetOpen}
+        onClose={() => {
+          if (!deleting) setConfirmDeleteSetOpen(false);
+        }}
+        title={tr('Удалить набор спотов?', 'Delete Study Set?')}
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn"
+              disabled={deleting}
+              onClick={() => setConfirmDeleteSetOpen(false)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn danger"
+              disabled={deleting}
+              onClick={() => void handleDeleteSet()}
+            >
+              {deleting ? tr('Удаление…', 'Deleting…') : tr('Удалить', 'Delete')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {tr(
+            `Удалить набор «${detail?.set.name ?? ''}»? Оценённые раздачи сохранятся в локальном кэше.`,
+            `Delete set "${detail?.set.name ?? ''}"? Cached hand evaluations will remain preserved.`
+          )}
+        </p>
+      </Modal>
     </div>
   );
 };

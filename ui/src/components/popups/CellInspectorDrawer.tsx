@@ -37,6 +37,8 @@ import { PdSelect } from '../PdSelect';
 import { RangeMatrix13x13, summarizeComboSelection } from '../RangeMatrix13x13';
 
 interface CellInspectorDrawerProps {
+  visible?: boolean;
+  dbPath?: string | null;
   dbKey: string;
   subjectsRev?: number;
   popupId?: number | null;
@@ -172,6 +174,8 @@ const StackedStrengthBar: React.FC<{
 };
 
 export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
+  visible = true,
+  dbPath = null,
   dbKey,
   subjectsRev = 0,
   popupId,
@@ -262,7 +266,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   }, [statId, statTitle, subjectFilterKey]);
 
   useEffect(() => {
-    if (!moreBasesOpen) return;
+    if (!visible || !moreBasesOpen) return;
     const onDown = (e: MouseEvent) => {
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
         setMoreBasesOpen(false);
@@ -274,7 +278,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
       unregEsc();
       window.removeEventListener('mousedown', onDown);
     };
-  }, [moreBasesOpen]);
+  }, [visible, moreBasesOpen]);
 
   const activeHist = useMemo(() => {
     if (!data?.histograms.length) return null;
@@ -292,6 +296,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   );
 
   useEffect(() => {
+    if (!visible) return;
     // `dist` (summary, sizing histograms, 13x13 matrix, postflop diagram) does NOT depend on
     // `handSet` (Action/Miss/Opp) — switching tabs only updates the hand list via `hands_only: true`!
     const coreKey = JSON.stringify({
@@ -369,6 +374,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    visible,
     dbKey,
     subjectsRev,
     popupId,
@@ -578,8 +584,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   const [bulBadges, setBulBadges] = useState<Record<string, BulochkaBadgeRecord>>({});
 
   useEffect(() => {
-    if (!handUidsKey) {
-      setBulBadges({});
+    if (!visible || !handUidsKey) {
+      if (!handUidsKey) setBulBadges({});
       return;
     }
     const ac = new AbortController();
@@ -595,7 +601,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
       });
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dbKey, handUidsKey, subject]);
+  }, [visible, dbKey, handUidsKey, subject]);
 
   const isMttNlhFilter = useMemo(() => {
     const gt = filter?.game_types ?? [];
@@ -1521,6 +1527,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                                 h.player_id || (subject.kind === 'player' ? subject.player_id : null),
                               handList: handUids,
                               mode: 'plain',
+                              dbPath,
+                              onNotify,
                             })
                           }
                         >

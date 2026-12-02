@@ -1280,6 +1280,22 @@ pub async fn batch_hand_summaries(
 // Detached Floating Native Hand Windows (`POST /api/windows/hand`, pin, resize)
 // ============================================================================
 
+fn url_encode_win_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 #[derive(Deserialize)]
 pub struct OpenHandWindowApiRequest {
     pub hand_uid: u64,
@@ -1293,6 +1309,33 @@ pub struct OpenHandWindowApiRequest {
     pub unit: Option<String>,
     #[serde(default)]
     pub mask: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub db_path: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct OpenPopupWindowApiRequest {
+    pub popup_id: i64,
+    #[serde(default)]
+    pub page_id: Option<String>,
+    #[serde(default)]
+    pub subject_kind: Option<String>,
+    #[serde(default)]
+    pub player_id: Option<u64>,
+    #[serde(default)]
+    pub alias_id: Option<i64>,
+    #[serde(default)]
+    pub cohort_id: Option<i64>,
+    #[serde(default)]
+    pub subject_label: Option<String>,
+    #[serde(default)]
+    pub filter_json: Option<String>,
+    #[serde(default)]
+    pub db_path: Option<String>,
+    #[serde(default)]
+    pub zoom: Option<u32>,
     #[serde(default)]
     pub title: Option<String>,
 }
@@ -1356,6 +1399,23 @@ pub async fn open_hand_window(
         q.push_str(&csv.join(","));
     }
 
+    let resolved_db_path = req
+        .db_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            state
+                .active_db()
+                .ok()
+                .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
+        });
+    if let Some(ref dp) = resolved_db_path {
+        q.push_str("&db_path=");
+        q.push_str(&url_encode_win_param(dp));
+    }
+
     let title = req
         .title
         .filter(|s| !s.trim().is_empty())
@@ -1375,6 +1435,128 @@ pub async fn open_hand_window(
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))?
             .map_err(|e| ApiError::internal(format!("failed to open hand window: {e}")))?;
+        return Ok(Json(OpenHandWindowApiResponse {
+            ok: true,
+            native: true,
+            window_id: Some(win_id),
+            query: q,
+            width,
+            height,
+        }));
+    }
+
+    Ok(Json(OpenHandWindowApiResponse {
+        ok: true,
+        native: false,
+        window_id: None,
+        query: q,
+        width,
+        height,
+    }))
+}
+
+pub async fn open_popup_window(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OpenPopupWindowApiRequest>,
+) -> ApiResult<Json<OpenHandWindowApiResponse>> {
+    if req.popup_id <= 0 {
+        return Err(ApiError::bad_request("popup_id must be positive"));
+    }
+    let width = 1160u32;
+    let height = 760u32;
+    let min_width = 680u32;
+    let min_height = 480u32;
+
+    let mut q = format!("popout=popup&popup_id={}", req.popup_id);
+    if let Some(ref pid_str) = req.page_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        q.push_str("&page_id=");
+        q.push_str(&url_encode_win_param(pid_str));
+    }
+    if let Some(ref sk) = req
+        .subject_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        q.push_str("&subject_kind=");
+        q.push_str(&url_encode_win_param(sk));
+    }
+    if let Some(pid) = req.player_id {
+        q.push_str(&format!("&player_id={pid}"));
+    }
+    if let Some(aid) = req.alias_id {
+        q.push_str(&format!("&alias_id={aid}"));
+    }
+    if let Some(cid) = req.cohort_id {
+        q.push_str(&format!("&cohort_id={cid}"));
+    }
+    if let Some(ref lbl) = req
+        .subject_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let trunc: String = lbl.chars().take(128).collect();
+        q.push_str("&subject_label=");
+        q.push_str(&url_encode_win_param(&trunc));
+    }
+    if let Some(ref fjson) = req
+        .filter_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if fjson.len() > 4096 {
+            return Err(ApiError::bad_request("filter_json exceeds 4096 bytes"));
+        }
+        q.push_str("&filter_json=");
+        q.push_str(&url_encode_win_param(fjson));
+    }
+    let resolved_db_path = req
+        .db_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            state
+                .active_db()
+                .ok()
+                .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
+        });
+    if let Some(ref dp) = resolved_db_path {
+        q.push_str("&db_path=");
+        q.push_str(&url_encode_win_param(dp));
+    }
+    if let Some(z) = req.zoom {
+        q.push_str(&format!("&zoom={}", z.clamp(50, 200)));
+    }
+
+    let title = req
+        .title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if let Some(ref lbl) = req.subject_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("Hand2Note 5 · Popup · {lbl}")
+            } else {
+                format!("Hand2Note 5 · Popup #{}", req.popup_id)
+            }
+        });
+
+    if let Some(host) = state.window_host() {
+        let req_host = crate::state::OpenHandWindowRequest {
+            url_query: q.clone(),
+            title,
+            mode: "popup".to_string(),
+            width,
+            height,
+            min_width,
+            min_height,
+        };
+        let win_id = tokio::task::spawn_blocking(move || host.open_hand_window(req_host))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed to open popup window: {e}")))?;
         return Ok(Json(OpenHandWindowApiResponse {
             ok: true,
             native: true,
@@ -1439,10 +1621,10 @@ pub async fn resize_detached_window(
     AxumPath(window_id): AxumPath<u64>,
     Json(req): Json<ResizeWindowRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let w = req.width.clamp(340, 2000);
-    let h = req.height.clamp(360, 1400);
+    let w = req.width.clamp(340, 3200);
+    let h = req.height.clamp(360, 2000);
     let sanitized_mode = req.mode.and_then(|m| match m.as_str() {
-        "plain" | "table" | "both" => Some(m),
+        "plain" | "table" | "both" | "popup" => Some(m),
         _ => None,
     });
     if let Some(host) = state.window_host() {

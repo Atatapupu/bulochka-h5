@@ -729,6 +729,18 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const [startingBrowser, setStartingBrowser] = useState(false);
 
   const pollTimerRef = useRef<number | null>(null);
+  const browserPollRef = useRef<number | null>(null);
+  const activeHandUidRef = useRef<number>(hand.hand_uid);
+  activeHandUidRef.current = hand.hand_uid;
+
+  useEffect(() => {
+    return () => {
+      if (browserPollRef.current != null) {
+        window.clearInterval(browserPollRef.current);
+        browserPollRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (bulochkaStatus?.ask_model) {
@@ -862,17 +874,26 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         )
       );
       // Light check after user completes browser step
+      if (browserPollRef.current != null) {
+        window.clearInterval(browserPollRef.current);
+      }
       let tries = 0;
-      const check = window.setInterval(async () => {
+      browserPollRef.current = window.setInterval(async () => {
         tries += 1;
         if (tries > 45) {
-          window.clearInterval(check);
+          if (browserPollRef.current != null) {
+            window.clearInterval(browserPollRef.current);
+            browserPollRef.current = null;
+          }
           return;
         }
         try {
           const st = await api.bulochkaStatus(true);
           if (st.connected) {
-            window.clearInterval(check);
+            if (browserPollRef.current != null) {
+              window.clearInterval(browserPollRef.current);
+              browserPollRef.current = null;
+            }
             onBulochkaChanged?.();
             onNotify?.('good', tr('Bulochka.gg успешно подключена!', 'Bulochka.gg connected!'));
           }
@@ -895,26 +916,33 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         'info',
         tr('Кнопка Bulochka.gg скрыта (можно вернуть в Настройках)', 'Bulochka.gg button hidden (re-enable in Settings)')
       );
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      onNotify?.(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось сохранить настройку скрытия промо', 'Failed to save promo preference')
+      );
     }
   };
 
   const handleEvaluate = async (force = false) => {
     if (cabinetHandId?.trim() || studyEvalKey?.trim()) return;
+    const reqUid = hand.hand_uid;
     setEvaluating(true);
     try {
-      const res = await api.bulochkaEvaluateHand(hand.hand_uid, {
+      const res = await api.bulochkaEvaluateHand(reqUid, {
         target_player_id: targetPlayerId,
         alias_id: aliasId,
         force,
       });
+      if (activeHandUidRef.current !== reqUid) return;
       const normalizedEval = normalizeEvalPayload(res.eval) ?? res.eval;
       setHandState((prev) =>
         prev
           ? { ...prev, eval: normalizedEval }
           : {
-              hand_uid: hand.hand_uid,
+              hand_uid: reqUid,
               eligibility: {
                 is_mtt_nlh: true,
                 has_hero_cards: true,
@@ -947,15 +975,20 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         );
       }
     } catch (err: unknown) {
-      onNotify?.('bad', err instanceof Error ? err.message : tr('Ошибка разбора моделей', 'Model evaluation failed'));
+      if (activeHandUidRef.current === reqUid) {
+        onNotify?.('bad', err instanceof Error ? err.message : tr('Ошибка разбора моделей', 'Model evaluation failed'));
+      }
     } finally {
-      setEvaluating(false);
+      if (activeHandUidRef.current === reqUid) {
+        setEvaluating(false);
+      }
     }
   };
 
   const handleAsk = async (threadId?: string | null, customText?: string) => {
     const q = (customText ?? question).trim();
     if (threadId && !q) return;
+    const reqUid = hand.hand_uid;
     setAsking(true);
     try {
       const cabId = cabinetHandId?.trim() || null;
@@ -979,7 +1012,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               thread_id: threadId ?? null,
               focus_dec_index: activeDec?.hero_dec_index ?? null,
             })
-          : await api.bulochkaAskHand(hand.hand_uid, {
+          : await api.bulochkaAskHand(reqUid, {
               target_player_id: targetPlayerId,
               alias_id: aliasId,
               question: q || null,
@@ -989,6 +1022,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               thread_id: threadId ?? null,
               focus_dec_index: activeDec?.hero_dec_index ?? null,
             });
+      if (activeHandUidRef.current !== reqUid) return;
       setHandState((prev) =>
         prev ? { ...prev, asks: [...prev.asks, rec] } : prev
       );
@@ -996,9 +1030,13 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       else setQuestion('');
       onNotify?.('info', tr('Вопрос отправлен Булочке — ответ придёт сюда автоматически', 'Sent to Bulochka — answer will appear here'));
     } catch (err: unknown) {
-      onNotify?.('bad', err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka'));
+      if (activeHandUidRef.current === reqUid) {
+        onNotify?.('bad', err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka'));
+      }
     } finally {
-      setAsking(false);
+      if (activeHandUidRef.current === reqUid) {
+        setAsking(false);
+      }
     }
   };
 
@@ -1030,8 +1068,13 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           : prev
       );
       onMarkMetaChanged?.(hand.hand_uid, patch, cabId, studyKey);
-    } catch {
-      // ignore
+    } catch (err: unknown) {
+      onNotify?.(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось сохранить статус раздачи', 'Failed to save hand status')
+      );
     }
   };
 

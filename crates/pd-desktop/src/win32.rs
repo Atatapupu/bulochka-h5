@@ -16,7 +16,10 @@ mod imp {
         INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
     };
     use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateSolidBrush, DeleteObject, FillRect, GetMonitorInfoW, MonitorFromWindow, HBRUSH, HDC,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, SetFilePointer, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_END, FILE_SHARE_READ,
         FILE_SHARE_WRITE, OPEN_ALWAYS,
@@ -40,11 +43,11 @@ mod imp {
         DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, ShellExecuteW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, SetForegroundWindow, SetTimer,
-        ShowWindow, MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY,
-        WM_SIZE, WM_TIMER,
+        EnumWindows, GetClientRect, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, SetForegroundWindow,
+        SetTimer, ShowWindow, MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW,
+        SW_SHOWNORMAL, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING,
+        WM_NCDESTROY, WM_SIZE, WM_TIMER,
     };
 
     const RESTART_NO_CRASH: u32 = 1;
@@ -551,7 +554,7 @@ mod imp {
                         &mut written,
                         std::ptr::null_mut(),
                     );
-                    if code != 0xC000_00FD {
+                    if code != 0xC000_00FD && code != 0xC000_0409 {
                         let mem = system_memory_summary();
                         let extra = format!("Memory:     {mem}\r\n===========================================\r\n");
                         let _ = WriteFile(
@@ -567,14 +570,14 @@ mod imp {
             }
         }
 
-        if !is_shutdown_requested() && code != 0xC000_00FD {
+        if !is_shutdown_requested() && code != 0xC000_00FD && code != 0xC000_0409 {
             let mem = system_memory_summary();
             let log_path = CRASH_LOG_DISPLAY
                 .get()
                 .map(String::as_str)
                 .unwrap_or("%LOCALAPPDATA%\\Hand2Note 5\\logs\\crash.log");
             let dialog_msg = format!(
-                "Hand2Note 5 v{ver} столкнулся с внутренней ошибкой:\n\nКод: 0x{code:08X} ({label})\n{mem}\n\nПодробный отчёт записан в файл:\n{log_path}\n\nОтправьте этот файл разработчику, чтобы мы мгновенно исправили причину."
+                "Hand2Note 5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\nCode / Код: 0x{code:08X} ({label})\n{mem}\n\nCrash report saved to / Отчёт записан в файл:\n{log_path}\n\nPlease send this report to support / Отправьте этот файл разработчику."
             );
             show_error_dialog("Hand2Note 5 — Crash Report", &dialog_msg);
         }
@@ -755,6 +758,58 @@ mod imp {
             (hinst as isize) > 32
         }
     }
+
+    /// Returns the usable work area (`rcWork`, excluding taskbar and docked toolbars)
+    /// in physical screen pixels for the monitor containing `hwnd_raw`.
+    pub fn monitor_work_area_for_hwnd(hwnd_raw: isize) -> Option<super::WorkAreaRect> {
+        let hwnd = hwnd_raw as HWND;
+        let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } == 0 {
+            return None;
+        }
+        let rc = mi.rcWork;
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        Some(super::WorkAreaRect {
+            left: rc.left,
+            top: rc.top,
+            width: w,
+            height: h,
+        })
+    }
+
+    /// Returns `(extra_width, extra_height)` between the outer window frame (`GetWindowRect`)
+    /// and its client area (`GetClientRect`) in physical pixels for `hwnd_raw`.
+    pub fn outer_frame_overhead_for_hwnd(hwnd_raw: isize) -> Option<(i32, i32)> {
+        if hwnd_raw == 0 {
+            return None;
+        }
+        let hwnd = hwnd_raw as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                return None;
+            }
+            let mut wr: RECT = std::mem::zeroed();
+            let mut cr: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut wr) == 0 || GetClientRect(hwnd, &mut cr) == 0 {
+                return None;
+            }
+            let extra_w = (wr.right - wr.left) - (cr.right - cr.left);
+            let extra_h = (wr.bottom - wr.top) - (cr.bottom - cr.top);
+            if !(0..=128).contains(&extra_w) || !(0..=200).contains(&extra_h) {
+                return None;
+            }
+            Some((extra_w, extra_h))
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -801,11 +856,26 @@ mod imp {
     pub fn show_error_dialog(title: &str, message: &str) {
         eprintln!("{title}: {message}");
     }
+    pub fn monitor_work_area_for_hwnd(_hwnd_raw: isize) -> Option<super::WorkAreaRect> {
+        None
+    }
+    pub fn outer_frame_overhead_for_hwnd(_hwnd_raw: isize) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 pub use imp::{
     acquire_single_instance_or_focus, apply_dark_titlebar, attach_smooth_resize_subclass,
     install_unhandled_exception_filter, is_shutdown_requested, mark_shutdown_requested,
-    open_external_url, post_deferred_ops, register_application_restart, set_deferred_ops_handler,
-    show_error_dialog, system_memory_summary, SingleInstanceGuard,
+    monitor_work_area_for_hwnd, open_external_url, outer_frame_overhead_for_hwnd,
+    post_deferred_ops, register_application_restart, set_deferred_ops_handler, show_error_dialog,
+    system_memory_summary, SingleInstanceGuard,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkAreaRect {
+    pub left: i32,
+    pub top: i32,
+    pub width: i32,
+    pub height: i32,
+}

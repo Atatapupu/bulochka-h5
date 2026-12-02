@@ -659,7 +659,13 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                     },
                 )
                 .map_err(|e| e.to_string())?;
-            let prefilter = db.prepare_dedup_prefilter().map_err(|e| e.to_string())?;
+            let prefilter = match db.prepare_dedup_prefilter() {
+                Ok(pf) => pf,
+                Err(e) => {
+                    let _ = db.cancel_streaming_upload(uid, false);
+                    return Err(e.to_string());
+                }
+            };
             Ok((uid, Arc::new(prefilter)))
         })();
 

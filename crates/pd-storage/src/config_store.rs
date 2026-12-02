@@ -1130,6 +1130,22 @@ impl GlobalConfigStore {
         )?;
         Ok(changed > 0)
     }
+
+    pub fn delete_aliases_batch(&mut self, alias_ids: &[i64]) -> Result<usize> {
+        if alias_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM aliases WHERE alias_id = ?1")?;
+            for &aid in alias_ids {
+                deleted += stmt.execute(params![aid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
 }
 
 struct RawCompressedPopup {

@@ -34,6 +34,7 @@ import { registerEscapeHandler } from './utils/escapeStack';
 import { DateRangeControl } from './components/DateRangeControl';
 import { HandViewerModal } from './components/hand/HandViewerModal';
 import { ToastStack, type ToastMessage } from './components/Modal';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { PdSelect } from './components/PdSelect';
 import { PlayerGraphModal } from './components/PlayerGraphModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -43,6 +44,7 @@ import {
 } from './components/SubjectPickerModal';
 import { useI18n } from './i18n';
 import { DatabaseView } from './views/DatabaseView';
+import { detachPopupToWindow } from './components/popups/DetachedPopupWindow';
 import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
 import { fileBasename, fmtInt, formatLabel, gameTypeLabel, roomLabel } from './utils/format';
@@ -227,6 +229,7 @@ export const App: React.FC = () => {
   const [activeDbPath, setActiveDbPath] = useState<string | null>(null);
   const [dbLoaded, setDbLoaded] = useState(false);
   const [dbLoadError, setDbLoadError] = useState<string | null>(null);
+  const [serverOffline, setServerOffline] = useState(false);
   const [openingDb, setOpeningDb] = useState<{
     path: string | null;
     done: number;
@@ -236,6 +239,8 @@ export const App: React.FC = () => {
   const [autoImportEnabled, setAutoImportEnabled] = useState<boolean>(false);
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [numericFields, setNumericFields] = useState<string[]>([]);
+  const activateDbSeqRef = useRef(0);
+  const refreshSubjectsSeqRef = useRef(0);
   const trRef = useRef(tr);
   trRef.current = tr;
 
@@ -304,6 +309,15 @@ export const App: React.FC = () => {
       setAllinModeState(srvAllin === 'h2n_15bb' ? 'h2n_15bb' : 'strict');
     });
   }, []);
+
+  useEffect(() => {
+    if (dateRange.mode !== 'rolling') return;
+    setDateRangeStampMs(Date.now());
+    const id = window.setInterval(() => {
+      setDateRangeStampMs(Date.now());
+    }, 60_000);
+    return () => window.clearInterval(id);
+  }, [dateRange.mode]);
 
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -419,14 +433,18 @@ export const App: React.FC = () => {
   const activateDatabaseFlow = useCallback(
     async (path: string) => {
       if (!path || path === activeDbPathRef.current) return;
+      const seq = ++activateDbSeqRef.current;
       try {
         setSubjectReady(false);
         setRoomFilter('');
         const info = await api.activateDatabase(path);
+        if (activateDbSeqRef.current !== seq) return;
         await refreshDatabases();
+        if (activateDbSeqRef.current !== seq) return;
         const dbName = info?.name || fileBasename(path).replace(/\.pddb$/i, '');
         notify('good', trRef.current(`Активна база «${dbName}»`, `Active database: "${dbName}"`));
       } catch (err: unknown) {
+        if (activateDbSeqRef.current !== seq) return;
         setSubjectReady(true);
         notify(
           'bad',
@@ -442,8 +460,10 @@ export const App: React.FC = () => {
   const lastSubjectsSigRef = useRef<string>('');
 
   const refreshSubjects = useCallback(async () => {
+    const seq = ++refreshSubjectsSeqRef.current;
     try {
       const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
+      if (refreshSubjectsSeqRef.current !== seq) return;
       setAliases(aRes.aliases);
       setCohorts(cRes.cohorts);
 
@@ -455,7 +475,11 @@ export const App: React.FC = () => {
         const aid = cur.spec.alias_id;
         const found = aRes.aliases.find((a) => a.alias_id === aid);
         if (!found) {
-          const fallback: ActiveSubjectInfo = { spec: { kind: 'all' }, label: 'Вся база', kindLabel: 'Пул' };
+          const fallback: ActiveSubjectInfo = {
+            spec: { kind: 'all' },
+            label: trRef.current('Вся база', 'All Hands'),
+            kindLabel: trRef.current('Пул', 'Pool'),
+          };
           setSubjectInfoState(fallback);
           if (curDb) persistSubjectForDb(curDb, fallback);
           subjectChanged = true;
@@ -473,7 +497,11 @@ export const App: React.FC = () => {
         const cid = cur.spec.cohort_id;
         const found = cRes.cohorts.find((c) => c.cohort_id === cid);
         if (!found) {
-          const fallback: ActiveSubjectInfo = { spec: { kind: 'all' }, label: 'Вся база', kindLabel: 'Пул' };
+          const fallback: ActiveSubjectInfo = {
+            spec: { kind: 'all' },
+            label: trRef.current('Вся база', 'All Hands'),
+            kindLabel: trRef.current('Пул', 'Pool'),
+          };
           setSubjectInfoState(fallback);
           if (curDb) persistSubjectForDb(curDb, fallback);
           subjectChanged = true;
@@ -488,6 +516,7 @@ export const App: React.FC = () => {
         const bareName = cur.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
         if (bareName) {
           const qRes = await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }));
+          if (refreshSubjectsSeqRef.current !== seq) return;
           const pl = qRes.players.find((p) => p.player_id === pid);
           if (pl) {
             const nextLabel = `${pl.name} (${roomLabel(pl.room)})`;
@@ -495,7 +524,7 @@ export const App: React.FC = () => {
               const refreshed: ActiveSubjectInfo = {
                 spec: { kind: 'player', player_id: pl.player_id },
                 label: nextLabel,
-                kindLabel: 'Игрок',
+                kindLabel: trRef.current('Игрок', 'Player'),
                 hands: pl.hands,
               };
               setSubjectInfoState(refreshed);
@@ -505,6 +534,7 @@ export const App: React.FC = () => {
           }
         }
       }
+      if (refreshSubjectsSeqRef.current !== seq) return;
       const nextSig = JSON.stringify({
         db: curDb ?? '',
         aliases: aRes.aliases.map((a) => [a.alias_id, a.name, a.total_hands ?? null]),
@@ -515,8 +545,7 @@ export const App: React.FC = () => {
         setSubjectsRev((r) => r + 1);
       }
     } catch {
-      setAliases([]);
-      setCohorts([]);
+      // Preserve existing aliases/cohorts on transient fetch failure
     }
   }, [persistSubjectForDb]);
 
@@ -548,12 +577,21 @@ export const App: React.FC = () => {
             if (st.status === 'done') {
               notify(
                 'good',
-                `Импорт завершён: +${fmtInt(st.hands_inserted)} рук (${Math.round(st.hands_per_sec).toLocaleString('ru-RU')} рук/с)`
+                trRef.current(
+                  `Импорт завершён: +${fmtInt(st.hands_inserted)} рук (${fmtInt(Math.round(st.hands_per_sec))} рук/с)`,
+                  `Import finished: +${fmtInt(st.hands_inserted)} hands (${fmtInt(Math.round(st.hands_per_sec))} hands/s)`
+                )
               );
             } else if (st.status === 'cancelled') {
-              notify('info', `Импорт остановлен: сохранено ${fmtInt(st.hands_inserted)} рук`);
+              notify(
+                'info',
+                trRef.current(
+                  `Импорт остановлен: сохранено ${fmtInt(st.hands_inserted)} рук`,
+                  `Import stopped: saved ${fmtInt(st.hands_inserted)} hands`
+                )
+              );
             } else if (st.status === 'error') {
-              notify('bad', st.error || 'Ошибка потокового импорта');
+              notify('bad', st.error || trRef.current('Ошибка потокового импорта', 'Streaming import failed'));
             }
             await refreshDatabases();
             await refreshSubjects();
@@ -572,12 +610,16 @@ export const App: React.FC = () => {
           } else {
             stopImportPolling();
             setCancellingImport(false);
+            const lostMsg = trRef.current(
+              'Потеряна связь с сервером при опросе статуса импорта',
+              'Lost connection to server while polling import status'
+            );
             setActiveImportJob((prev) =>
               prev && prev.status === 'running'
-                ? { ...prev, status: 'error', error: 'Потеряна связь с сервером при опросе статуса импорта' }
+                ? { ...prev, status: 'error', error: lostMsg }
                 : prev
             );
-            notify('bad', 'Потеряна связь с сервером при опросе статуса импорта');
+            notify('bad', lostMsg);
           }
         }
       };
@@ -600,7 +642,7 @@ export const App: React.FC = () => {
         );
         beginImportPolling(started.job_id);
       } catch (err: unknown) {
-        notify('bad', err instanceof Error ? err.message : 'Не удалось запустить импорт');
+        notify('bad', err instanceof Error ? err.message : trRef.current('Не удалось запустить импорт', 'Failed to start import'));
       } finally {
         setStartingImport(false);
       }
@@ -615,7 +657,7 @@ export const App: React.FC = () => {
       await api.cancelImportJob(activeImportJob.job_id);
     } catch (err: unknown) {
       setCancellingImport(false);
-      notify('bad', err instanceof Error ? err.message : 'Ошибка остановки импорта');
+      notify('bad', err instanceof Error ? err.message : trRef.current('Ошибка остановки импорта', 'Failed to stop import'));
     }
   }, [activeImportJob, notify]);
 
@@ -647,12 +689,15 @@ export const App: React.FC = () => {
             if (st.status === 'done') {
               notify(
                 'good',
-                `Компакция завершена: ${st.segments_total} → ${st.segments_after} сегм., очищено ${fmtInt(st.hands_purged)} рук`
+                trRef.current(
+                  `Компакция завершена: ${st.segments_total} → ${st.segments_after} сегм., очищено ${fmtInt(st.hands_purged)} рук`,
+                  `Compaction finished: ${st.segments_total} → ${st.segments_after} segs, purged ${fmtInt(st.hands_purged)} hands`
+                )
               );
             } else if (st.status === 'cancelled') {
-              notify('info', 'Компакция остановлена, временные файлы удалены');
+              notify('info', trRef.current('Компакция остановлена, временные файлы удалены', 'Compaction stopped, temporary files removed'));
             } else if (st.status === 'error') {
-              notify('bad', st.error || 'Ошибка компакции');
+              notify('bad', st.error || trRef.current('Ошибка компакции', 'Compaction failed'));
             }
             await refreshDatabases();
             return;
@@ -670,12 +715,16 @@ export const App: React.FC = () => {
           } else {
             stopCompactPolling();
             setCancellingCompact(false);
+            const lostMsg = trRef.current(
+              'Потеряна связь с сервером при опросе статуса компакции',
+              'Lost connection to server while polling compaction status'
+            );
             setActiveCompactJob((prev) =>
               prev && prev.status === 'running'
-                ? { ...prev, status: 'error', error: 'Потеряна связь с сервером при опросе статуса компакции' }
+                ? { ...prev, status: 'error', error: lostMsg }
                 : prev
             );
-            notify('bad', 'Потеряна связь с сервером при опросе статуса компакции');
+            notify('bad', lostMsg);
           }
         }
       };
@@ -692,7 +741,7 @@ export const App: React.FC = () => {
       const started = await api.startCompactJob();
       beginCompactPolling(started.job_id);
     } catch (err: unknown) {
-      notify('bad', err instanceof Error ? err.message : 'Не удалось запустить компакцию');
+      notify('bad', err instanceof Error ? err.message : trRef.current('Не удалось запустить компакцию', 'Failed to start compaction'));
     } finally {
       setStartingCompact(false);
     }
@@ -705,7 +754,7 @@ export const App: React.FC = () => {
       await api.cancelCompactJob(activeCompactJob.job_id);
     } catch (err: unknown) {
       setCancellingCompact(false);
-      notify('bad', err instanceof Error ? err.message : 'Ошибка остановки компакции');
+      notify('bad', err instanceof Error ? err.message : trRef.current('Ошибка остановки компакции', 'Failed to stop compaction'));
     }
   }, [activeCompactJob, notify]);
 
@@ -800,6 +849,7 @@ export const App: React.FC = () => {
       try {
         const h = await api.health();
         if (cancelled) return;
+        setServerOffline(false);
         if (h.opening_db_path) {
           setOpeningDb({
             path: h.opening_db_path,
@@ -831,6 +881,33 @@ export const App: React.FC = () => {
       window.clearInterval(id);
     };
   }, [openingDbPathActive, notify, refreshDatabases]);
+
+  // Passive 15s server heartbeat when idle
+  const serverOfflineRef = useRef(false);
+  serverOfflineRef.current = serverOffline;
+  useEffect(() => {
+    if (openingDbPathActive) return;
+    let cancelled = false;
+    const ping = async () => {
+      try {
+        await api.health();
+        if (cancelled) return;
+        if (serverOfflineRef.current) {
+          setServerOffline(false);
+          void refreshDatabases();
+        }
+      } catch {
+        if (!cancelled) {
+          setServerOffline(true);
+        }
+      }
+    };
+    const id = window.setInterval(() => void ping(), 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [openingDbPathActive, refreshDatabases]);
 
   useEffect(() => {
     if (!activeDbPath) {
@@ -1362,7 +1439,53 @@ export const App: React.FC = () => {
     };
   }, [activeDbPath, autoImportEnabled, refreshDatabases, refreshSubjects, notify, tr]);
 
+  const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : 'none';
   const dbKey = `${activeDbPath ?? 'none'}:${activeDb?.db_snapshot_sig ?? '0'}`;
+
+  const handleDetachSubject = useCallback(
+    async (info: ActiveSubjectInfo) => {
+      try {
+        let popupId: number | null = null;
+        try {
+          const raw = Number(window.localStorage.getItem('h2n5:last-popup-id') ?? '');
+          if (Number.isFinite(raw) && raw > 0) popupId = Math.floor(raw);
+        } catch {
+          // ignore storage read error
+        }
+        if (popupId == null) {
+          const res = await api.listPopups();
+          popupId = res.popups[0]?.popup_id ?? null;
+        }
+        if (popupId == null) {
+          notify(
+            'info',
+            trRef.current(
+              'Нет попапов для открытия в отдельном окне — создайте или импортируйте попап',
+              'No popups installed yet — create or import a popup first'
+            )
+          );
+          return;
+        }
+        await detachPopupToWindow({
+          popupId,
+          subject: info.spec,
+          subjectLabel:
+            info.spec.kind === 'all' ? trRef.current('Вся база', 'All Hands') : info.label,
+          filter: activeFilter,
+          dbPath: activeDbPathRef.current,
+          onNotify: notify,
+        });
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось открыть отдельное окно попапа', 'Failed to open detached popup window')
+        );
+      }
+    },
+    [activeFilter, notify]
+  );
 
   return (
     <div className="pd-shell">
@@ -1869,6 +1992,15 @@ export const App: React.FC = () => {
         </div>
       ) : null}
 
+      {serverOffline ? (
+        <div className="dh-warn-banner" role="alert">
+          {tr(
+            'Локальный сервер временно недоступен — повторяем подключение…',
+            'Local server temporarily unreachable — retrying connection…'
+          )}
+        </div>
+      ) : null}
+
       {/* Explicit DB connection / timeout error banner (NEVER mask under empty DB!) */}
       {dbLoadError ? (
         <div
@@ -1938,35 +2070,39 @@ export const App: React.FC = () => {
             height: '100%',
           }}
         >
-          <PopupsView
-            visible={nav === 'popups'}
-            dbLoaded={dbLoaded}
-            subjectReady={subjectReady}
-            dbKey={dbKey}
-            subjectsRev={subjectsRev}
-            totalHands={activeDb?.total_hands ?? 0}
-            popupsRev={popupsRev}
-            sizingRev={sizingRev}
-            pendingSelectPopupId={pendingPopupSelectId}
-            onConsumedSelectPopupId={() => setPendingPopupSelectId(null)}
-            subject={subjectInfo.spec}
-            filter={activeFilter}
-            catalog={catalog}
-            numericFields={numericFields}
-            h2nConfigPath={h2nConfigPath}
-            bulochkaStatus={bulochkaStatus}
-            subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
-            onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
-            onOpenStudySet={openVychitkaStudySet}
-            onCatalogChanged={() => {
-              void refreshCatalog();
-            }}
-            onSizingChanged={() => setSizingRev((r) => r + 1)}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onOpenDatabase={() => setNav('database')}
-            onOpenHand={openHand}
-            onNotify={notify}
-          />
+          <ErrorBoundary scopeLabel={tr('Попапы', 'Popups')} resetKey={activeDbPath ?? 'none'}>
+            <PopupsView
+              visible={nav === 'popups'}
+              activeDbPath={activeDbPath}
+              dbLoaded={dbLoaded}
+              subjectReady={subjectReady}
+              dbKey={dbKey}
+              subjectsRev={subjectsRev}
+              totalHands={activeDb?.total_hands ?? 0}
+              popupsRev={popupsRev}
+              sizingRev={sizingRev}
+              pendingSelectPopupId={pendingPopupSelectId}
+              onConsumedSelectPopupId={() => setPendingPopupSelectId(null)}
+              subject={subjectInfo.spec}
+              filter={activeFilter}
+              catalog={catalog}
+              numericFields={numericFields}
+              h2nConfigPath={h2nConfigPath}
+              onChangeH2nConfigPath={setH2nConfigPath}
+              bulochkaStatus={bulochkaStatus}
+              subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+              onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenStudySet={openVychitkaStudySet}
+              onCatalogChanged={() => {
+                void refreshCatalog();
+              }}
+              onSizingChanged={() => setSizingRev((r) => r + 1)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenDatabase={() => setNav('database')}
+              onOpenHand={openHand}
+              onNotify={notify}
+            />
+          </ErrorBoundary>
         </div>
 
         <div
@@ -1980,40 +2116,42 @@ export const App: React.FC = () => {
             height: '100%',
           }}
         >
-          <ResearchView
-            visible={nav === 'research'}
-            subjectReady={subjectReady}
-            dbKey={dbKey}
-            totalHands={activeDb?.total_hands ?? 0}
-            agentGuidePath={agentGuidePath}
-            subjectsRev={subjectsRev}
-            presetsRev={presetsRev}
-            sizingRev={sizingRev}
-            catalog={catalog}
-            subject={subjectInfo.spec}
-            subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
-            filter={activeFilter}
-            bulochkaStatus={bulochkaStatus}
-            pendingInnerTab={pendingResearchTab}
-            onConsumedPendingInnerTab={() => setPendingResearchTab(null)}
-            pendingVychitkaHands={pendingVychitkaSpot?.handUids ?? null}
-            pendingVychitkaLabel={pendingVychitkaSpot?.label ?? null}
-            onClearPendingVychitka={() => setPendingVychitkaSpot(null)}
-            pendingStudySetId={pendingStudySetId}
-            pendingVychitkaMode={pendingVychitkaMode}
-            onConsumedPendingStudySet={() => {
-              setPendingStudySetId(null);
-              setPendingVychitkaMode(null);
-            }}
-            onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
-            onOpenStudySet={openVychitkaStudySet}
-            onBulochkaChanged={() => void refreshBulochkaStatus(true)}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onOpenHand={openHand}
-            onPresetsChanged={() => setPresetsRev((r) => r + 1)}
-            onSubjectsChanged={refreshSubjects}
-            onNotify={notify}
-          />
+          <ErrorBoundary scopeLabel={tr('Ресерчи', 'Research')} resetKey={activeDbPath ?? 'none'}>
+            <ResearchView
+              visible={nav === 'research'}
+              subjectReady={subjectReady}
+              dbKey={dbKey}
+              totalHands={activeDb?.total_hands ?? 0}
+              agentGuidePath={agentGuidePath}
+              subjectsRev={subjectsRev}
+              presetsRev={presetsRev}
+              sizingRev={sizingRev}
+              catalog={catalog}
+              subject={subjectInfo.spec}
+              subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+              filter={activeFilter}
+              bulochkaStatus={bulochkaStatus}
+              pendingInnerTab={pendingResearchTab}
+              onConsumedPendingInnerTab={() => setPendingResearchTab(null)}
+              pendingVychitkaHands={pendingVychitkaSpot?.handUids ?? null}
+              pendingVychitkaLabel={pendingVychitkaSpot?.label ?? null}
+              onClearPendingVychitka={() => setPendingVychitkaSpot(null)}
+              pendingStudySetId={pendingStudySetId}
+              pendingVychitkaMode={pendingVychitkaMode}
+              onConsumedPendingStudySet={() => {
+                setPendingStudySetId(null);
+                setPendingVychitkaMode(null);
+              }}
+              onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenStudySet={openVychitkaStudySet}
+              onBulochkaChanged={() => void refreshBulochkaStatus(true)}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onOpenHand={openHand}
+              onPresetsChanged={() => setPresetsRev((r) => r + 1)}
+              onSubjectsChanged={refreshSubjects}
+              onNotify={notify}
+            />
+          </ErrorBoundary>
         </div>
 
         <div
@@ -2027,30 +2165,34 @@ export const App: React.FC = () => {
             height: '100%',
           }}
         >
-          <DatabaseView
-            visible={nav === 'database'}
-            databases={databases}
-            activeDbPath={activeDbPath}
-            h2nConfigPath={h2nConfigPath}
-            activeImportJob={activeImportJob}
-            startingImport={startingImport}
-            cancellingImport={cancellingImport}
-            onStartImport={handleStartImportJob}
-            onCancelImport={handleCancelImportJob}
-            activeCompactJob={activeCompactJob}
-            startingCompact={startingCompact}
-            cancellingCompact={cancellingCompact}
-            onStartCompact={handleStartCompactJob}
-            onCancelCompact={handleCancelCompactJob}
-            onDismissCompactJob={() => setActiveCompactJob(null)}
-            onChangeH2nConfigPath={setH2nConfigPath}
-            onActivateDatabase={activateDatabaseFlow}
-            onAutoImportEnabledChanged={setAutoImportEnabled}
-            onOpenSettings={() => setSettingsOpen(true)}
-            onDatabasesChanged={refreshDatabases}
-            onSubjectsChanged={refreshSubjects}
-            onNotify={notify}
-          />
+          <ErrorBoundary scopeLabel={tr('Базы', 'Databases')} resetKey={activeDbPath ?? 'none'}>
+            <DatabaseView
+              visible={nav === 'database'}
+              databases={databases}
+              activeDbPath={activeDbPath}
+              h2nConfigPath={h2nConfigPath}
+              activeImportJob={activeImportJob}
+              startingImport={startingImport}
+              cancellingImport={cancellingImport}
+              onStartImport={handleStartImportJob}
+              onCancelImport={handleCancelImportJob}
+              activeCompactJob={activeCompactJob}
+              startingCompact={startingCompact}
+              cancellingCompact={cancellingCompact}
+              onStartCompact={handleStartCompactJob}
+              onCancelCompact={handleCancelCompactJob}
+              onDismissCompactJob={() => setActiveCompactJob(null)}
+              onChangeH2nConfigPath={setH2nConfigPath}
+              onActivateDatabase={activateDatabaseFlow}
+              onAutoImportEnabledChanged={setAutoImportEnabled}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onDatabasesChanged={refreshDatabases}
+              onSubjectsChanged={refreshSubjects}
+              aliases={aliases}
+              onDetachSubject={handleDetachSubject}
+              onNotify={notify}
+            />
+          </ErrorBoundary>
         </div>
       </main>
 
@@ -2094,13 +2236,14 @@ export const App: React.FC = () => {
       <SubjectPickerModal
         open={subjectPickerOpen}
         onClose={() => setSubjectPickerOpen(false)}
-        dbKey={dbKey}
+        dbKey={dbIdentity}
         activeSubject={subjectInfo}
         h2nConfigPath={h2nConfigPath}
         onChangeH2nConfigPath={setH2nConfigPath}
         aliases={aliases}
         cohorts={cohorts}
         onSelect={setSubjectInfo}
+        onDetachSubject={handleDetachSubject}
         onSubjectsChanged={refreshSubjects}
         onNotify={notify}
       />
@@ -2108,6 +2251,7 @@ export const App: React.FC = () => {
       {/* Global Dual Hand Viewer Modal (Список раздач + Текст + Стол) */}
       <HandViewerModal
         handUid={viewerHand?.uid ?? null}
+        activeDbPath={activeDbPath}
         targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
         aliasId={
           viewerHand?.aliasId ??

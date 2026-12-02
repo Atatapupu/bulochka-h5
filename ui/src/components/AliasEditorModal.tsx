@@ -28,6 +28,8 @@ interface DraftMember {
   room: string;
   player_name: string;
   hands?: number | null;
+  min_timestamp_utc?: number | null;
+  max_timestamp_utc?: number | null;
 }
 
 function memberKey(room: string, name: string, playerId?: number | null): string {
@@ -39,6 +41,7 @@ interface AliasEditorModalProps {
   open: boolean;
   onClose: () => void;
   dbKey: string;
+  dbIdentity?: string;
   editingAlias?: AliasDto | null;
   allowSelectOnSave?: boolean;
   selectButtonLabel?: string;
@@ -52,6 +55,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   open,
   onClose,
   dbKey,
+  dbIdentity,
   editingAlias = null,
   allowSelectOnSave = false,
   selectButtonLabel,
@@ -79,8 +83,11 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   const [manualRoom, setManualRoom] = useState('wpn');
   const [manualText, setManualText] = useState('');
 
+  const effectiveDbKey = dbIdentity ?? dbKey;
   const [saving, setSaving] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const initialSigRef = useRef<string>('');
+  const initialDatesRef = useRef<{ min: string; max: string }>({ min: '', max: '' });
 
   const buildDraftSig = (nm: string, ms: DraftMember[], d1: string, d2: string) =>
     `${nm.trim()}|${d1}|${d2}|${ms.map((m) => `${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`).sort().join(',')}`;
@@ -93,6 +100,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     setOffset(0);
     setManualOpen(false);
     setManualText('');
+    setDiscardConfirmOpen(false);
 
     if (editingAlias) {
       setName(editingAlias.name);
@@ -107,6 +115,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
             room: r,
             player_name: pn,
             hands: m.hands ?? null,
+            min_timestamp_utc: m.min_timestamp_utc ?? null,
+            max_timestamp_utc: m.max_timestamp_utc ?? null,
           };
         });
       setMembers(mapped);
@@ -119,6 +129,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       setMinDate(d1);
       setMaxDate(d2);
       setShowDates(Boolean(firstMin || firstMax));
+      initialDatesRef.current = { min: d1, max: d2 };
       initialSigRef.current = buildDraftSig(editingAlias.name, mapped, d1, d2);
     } else {
       setName('');
@@ -126,9 +137,10 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       setMinDate('');
       setMaxDate('');
       setShowDates(false);
+      initialDatesRef.current = { min: '', max: '' };
       initialSigRef.current = buildDraftSig('', [], '', '');
     }
-  }, [open, editingAlias, dbKey]);
+  }, [open, editingAlias, effectiveDbKey]);
 
   // Debounced live server search across the entire database
   useEffect(() => {
@@ -168,7 +180,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       ac.abort();
       loadMoreAbortRef.current?.abort();
     };
-  }, [open, dbKey, searchQ, roomFilter]);
+  }, [open, effectiveDbKey, searchQ, roomFilter]);
 
   const loadMoreAbortRef = useRef<AbortController | null>(null);
 
@@ -275,13 +287,15 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     setSaving(true);
     const minTs = minDate ? Math.floor(new Date(`${minDate}T00:00:00Z`).getTime() / 1000) : null;
     const maxTs = maxDate ? Math.floor(new Date(`${maxDate}T23:59:59Z`).getTime() / 1000) : null;
+    const minChanged = minDate !== initialDatesRef.current.min;
+    const maxChanged = maxDate !== initialDatesRef.current.max;
 
     const payloadMembers: AliasMemberDto[] = members.map((m) => ({
       player_id: m.player_id ?? undefined,
       room: m.room,
       player_name: m.player_name,
-      min_timestamp_utc: minTs,
-      max_timestamp_utc: maxTs,
+      min_timestamp_utc: minChanged ? minTs : (m.min_timestamp_utc ?? null),
+      max_timestamp_utc: maxChanged ? maxTs : (m.max_timestamp_utc ?? null),
     }));
 
     try {
@@ -329,13 +343,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   const attemptClose = () => {
     if (saving) return;
     if (isDirty && members.length > 0) {
-      const ok = window.confirm(
-        tr(
-          'Закрыть редактор без сохранения изменений алиаса?',
-          'Close editor without saving alias changes?'
-        )
-      );
-      if (!ok) return;
+      setDiscardConfirmOpen(true);
+      return;
     }
     onClose();
   };
@@ -640,12 +649,16 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
                   options={ALIAS_ROOM_OPTIONS}
                   onChange={setManualRoom}
                 />
-                <input
+                <textarea
                   className="pd-input"
-                  style={{ flex: '1 1 200px' }}
+                  rows={2}
+                  style={{ flex: '1 1 220px', resize: 'vertical', minHeight: 34 }}
                   value={manualText}
                   onChange={(e) => setManualText(e.target.value)}
-                  placeholder={tr('Nick1, Nick2, Nick3…', 'Nick1, Nick2, Nick3…')}
+                  placeholder={tr(
+                    'Ники через запятую или с новой строки (Nick1, Nick2…)',
+                    'Nicknames separated by comma or newline (Nick1, Nick2…)'
+                  )}
                 />
                 <button
                   type="button"
@@ -661,6 +674,36 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
           ) : null}
         </div>
       </div>
+
+      <Modal
+        open={discardConfirmOpen}
+        onClose={() => setDiscardConfirmOpen(false)}
+        title={tr('Несохранённые изменения', 'Unsaved Changes')}
+        footer={
+          <>
+            <button type="button" className="pd-btn" onClick={() => setDiscardConfirmOpen(false)}>
+              {tr('Продолжить редактирование', 'Keep Editing')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn danger"
+              onClick={() => {
+                setDiscardConfirmOpen(false);
+                onClose();
+              }}
+            >
+              {tr('Закрыть без сохранения', 'Discard Changes')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {tr(
+            'Закрыть редактор без сохранения изменений алиаса?',
+            'Close editor without saving alias changes?'
+          )}
+        </p>
+      </Modal>
     </Modal>
   );
 };

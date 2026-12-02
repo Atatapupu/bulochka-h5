@@ -88,23 +88,27 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
 
   const lastRevRef = useRef<number | null>(null);
   const prevVisibleRef = useRef<boolean>(visible);
+  const onAutoImportedRef = useRef(onAutoImported);
+  onAutoImportedRef.current = onAutoImported;
+  const onAutoImportEnabledChangedRef = useRef(onAutoImportEnabledChanged);
+  onAutoImportEnabledChangedRef.current = onAutoImportEnabledChanged;
 
   const loadStatus = useCallback(
     async (notifyOnNewHands = false) => {
       try {
         const res = await api.getAutoImportStatus();
         setData(res);
-        onAutoImportEnabledChanged?.(Boolean(res.config.enabled));
+        onAutoImportEnabledChangedRef.current?.(Boolean(res.config.enabled));
         const rev = res.status.revision;
         if (lastRevRef.current != null && rev > lastRevRef.current && notifyOnNewHands) {
-          await onAutoImported();
+          await onAutoImportedRef.current();
         }
         lastRevRef.current = rev;
       } catch {
         // ignore transient polling error
       }
     },
-    [onAutoImported, onAutoImportEnabledChanged]
+    []
   );
 
   useEffect(() => {
@@ -443,7 +447,7 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                     <b>{d.label}</b>
                     {d.suggests_hero_rename ? (
-                      <span className="pd-badge" style={{ fontSize: 10 }}>Hero → ник</span>
+                      <span className="pd-badge" style={{ fontSize: 10 }}>{tr('Hero → ник', 'Hero → nick')}</span>
                     ) : null}
                   </div>
                   <span className="faint mono" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -643,7 +647,7 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
                 className="pd-input"
                 value={formRenameHeroNick}
                 onChange={(e) => setFormRenameHeroNick(e.target.value)}
-                placeholder={tr('Ваш ник, например TylerRM', 'Your nick, e.g. TylerRM')}
+                placeholder={tr('Ваш ник, например Hero123', 'Your nick, e.g. Hero123')}
               />
               {heroNickPresets.length > 0 ? (
                 <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>

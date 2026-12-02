@@ -1475,7 +1475,7 @@ pub async fn import_research_run(
 }
 
 // ============================================================================
-// POST /api/research/pots-report — Native Rust «Банки, позиции и стеки» + «Фильтры Стаса»
+// POST /api/research/pots-report — Native Rust «Банки, позиции и стеки» + «Быстрые фильтры (Spot Tags)»
 // ============================================================================
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

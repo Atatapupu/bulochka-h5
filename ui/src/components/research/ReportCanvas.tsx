@@ -358,32 +358,32 @@ function clampSpan(span?: number): number {
 function looksLikeEvCol(col: MatrixColShape, cells: Record<string, ResearchCellShape>, firstRowId?: string): boolean {
   if (col.format === 'ev' || col.heat === 'ev') return true;
   if (col.format && col.format !== 'num') return false;
-  const id = col.id.toLowerCase();
-  const lbl = col.label.toLowerCase();
+  const id = String(col.id ?? '').toLowerCase();
+  const lbl = String(col.label ?? '').toLowerCase();
   if (id.startsWith('ev_') || id.endsWith('_ev') || lbl.includes('ev ') || lbl.includes('(bb)') || lbl.includes('bb/100')) {
     return true;
   }
   if (firstRowId) {
     const disp = cells[`${firstRowId}::${col.id}`]?.display ?? '';
-    if (disp.endsWith('bb')) return true;
+    if (typeof disp === 'string' && disp.endsWith('bb')) return true;
   }
   return false;
 }
 
 function looksLikeIntCol(col: MatrixColShape): boolean {
   if (col.format === 'int') return true;
-  const id = col.id.toLowerCase();
-  const lbl = col.label.trim().toLowerCase();
+  const id = String(col.id ?? '').toLowerCase();
+  const lbl = String(col.label ?? '').trim().toLowerCase();
   return id === 'n' || id === 'opps' || id === 'count' || id === 'hands' || lbl === 'n' || lbl === 'рук';
 }
 
 function looksLikePctCol(col: MatrixColShape, cells: Record<string, ResearchCellShape>, firstRowId?: string): boolean {
   if (col.format === 'pct') return true;
   if (col.format && col.format !== 'num') return false;
-  if (col.label.includes('%')) return true;
+  if (String(col.label ?? '').includes('%')) return true;
   if (firstRowId) {
     const disp = cells[`${firstRowId}::${col.id}`]?.display ?? '';
-    if (disp.endsWith('%')) return true;
+    if (typeof disp === 'string' && disp.endsWith('%')) return true;
   }
   return false;
 }
@@ -391,8 +391,8 @@ function looksLikePctCol(col: MatrixColShape, cells: Record<string, ResearchCell
 function inferRowKind(row: MatrixRowShape, idx: number, baselineRowId?: string): 'normal' | 'baseline' | 'total' | 'section' {
   if (row.kind) return row.kind;
   if (baselineRowId && row.id === baselineRowId) return 'baseline';
-  const idL = row.id.toLowerCase();
-  const lbL = row.label.trim().toLowerCase();
+  const idL = String(row.id ?? '').toLowerCase();
+  const lbL = String(row.label ?? '').trim().toLowerCase();
   if (idL === 'total' || idL === 'baseline' || idL === 'pool' || (idx === 0 && (lbL.startsWith('всего') || lbL.startsWith('итого') || lbL.startsWith('total')))) {
     return 'baseline';
   }
@@ -470,18 +470,29 @@ const KpiBlockView: React.FC<{
             <div className="rep-kpi-val" style={accent ? { color: accent } : undefined}>
               {it.value}
             </div>
-            {it.segments && it.segments.length > 0 ? (
-              <div className="rep-kpi-stack" title={it.segments.map((s) => `${s.label ?? s.key ?? ''}: ${s.pct.toFixed(1)}%`).join(' · ')}>
-                {it.segments.map((seg, sIdx) => (
-                  <div
-                    key={sIdx}
-                    className="rep-kpi-stack-seg"
-                    style={{
-                      width: `${Math.max(0, seg.pct)}%`,
-                      background: seg.color || toneColor(seg.tone, 'var(--accent)'),
-                    }}
-                  />
-                ))}
+            {Array.isArray(it.segments) && it.segments.length > 0 ? (
+              <div
+                className="rep-kpi-stack"
+                title={it.segments
+                  .map((s) => {
+                    const p = typeof s?.pct === 'number' && Number.isFinite(s.pct) ? s.pct : null;
+                    return `${s?.label ?? s?.key ?? ''}: ${p != null ? `${p.toFixed(1)}%` : '--'}`;
+                  })
+                  .join(' · ')}
+              >
+                {it.segments.map((seg, sIdx) => {
+                  const p = typeof seg?.pct === 'number' && Number.isFinite(seg.pct) ? Math.max(0, seg.pct) : 0;
+                  return (
+                    <div
+                      key={sIdx}
+                      className="rep-kpi-stack-seg"
+                      style={{
+                        width: `${p}%`,
+                        background: seg?.color || toneColor(seg?.tone, 'var(--accent)'),
+                      }}
+                    />
+                  );
+                })}
               </div>
             ) : null}
             {it.sub ? <div className="rep-kpi-sub">{it.sub}</div> : null}
@@ -590,7 +601,7 @@ const MatrixBlockView: React.FC<{
       }
 
       const groupStart = Boolean(col.group_start) || groupBoundaries.has(cIdx);
-      const headerHasPct = col.label.includes('%');
+      const headerHasPct = String(col.label ?? '').includes('%');
       return { col, isEv, isInt, isPct, isStack, heat, maxVal, colDeltaScale, colEvScale, groupStart, headerHasPct };
     });
   }, [data.cols, data.col_groups, data.cells, data.rows, firstDataRowId, baselineRowId]);
@@ -751,7 +762,7 @@ const MatrixBlockView: React.FC<{
                       tooltipParts.push(`EV ${fmtSignedBb(cell.ev_from_node_bb_mean, 2)}`);
                     }
                     if (delta != null && !isBaseline && isPct) {
-                      tooltipParts.push(`Δ ${fmtSigned(delta, 1)} п.п.`);
+                      tooltipParts.push(`Δ ${fmtSigned(delta, 1)} ${tr('п.п.', 'pp')}`);
                     }
                     if (uids.length > 0) {
                       tooltipParts.push(tr(`клик → ${uids.length} раздач`, `click → ${uids.length} hands`));
@@ -777,18 +788,22 @@ const MatrixBlockView: React.FC<{
                         if (clickable) onOpenHands(`${row.label} · ${col.label}`, uids);
                       }}
                     >
-                      {isStack && cell?.segments && cell.segments.length > 0 ? (
+                      {isStack && Array.isArray(cell?.segments) && cell.segments.length > 0 ? (
                         <div className="rep-cell-stack">
-                          {cell.segments.map((seg, sIdx) => (
-                            <div
-                              key={sIdx}
-                              style={{
-                                width: `${Math.max(0, seg.pct)}%`,
-                                background: seg.color || toneColor(seg.tone, 'var(--accent)'),
-                              }}
-                              title={`${seg.label ?? seg.key ?? ''}: ${seg.pct.toFixed(1)}%`}
-                            />
-                          ))}
+                          {cell.segments.map((seg, sIdx) => {
+                            const sp = typeof seg?.pct === 'number' && Number.isFinite(seg.pct) ? Math.max(0, seg.pct) : 0;
+                            const spDisp = typeof seg?.pct === 'number' && Number.isFinite(seg.pct) ? `${seg.pct.toFixed(1)}%` : '--';
+                            return (
+                              <div
+                                key={sIdx}
+                                style={{
+                                  width: `${sp}%`,
+                                  background: seg?.color || toneColor(seg?.tone, 'var(--accent)'),
+                                }}
+                                title={`${seg?.label ?? seg?.key ?? ''}: ${spDisp}`}
+                              />
+                            );
+                          })}
                         </div>
                       ) : (
                         <>
@@ -918,10 +933,11 @@ const StackedBarsBlockView: React.FC<{
               </div>
 
               <div className="rep-sbar-track">
-                {row.segments.map((seg, sIdx) => {
-                  const segUids = seg.sample_hand_uids ?? [];
-                  const segColor = seg.color || toneColor(seg.tone, 'var(--accent)');
-                  const showNum = seg.pct >= 12.5;
+                {(Array.isArray(row.segments) ? row.segments : []).map((seg, sIdx) => {
+                  const segUids = Array.isArray(seg?.sample_hand_uids) ? seg.sample_hand_uids : [];
+                  const segColor = seg?.color || toneColor(seg?.tone, 'var(--accent)');
+                  const segPctNum = typeof seg?.pct === 'number' && Number.isFinite(seg.pct) ? seg.pct : 0;
+                  const showNum = segPctNum >= 12.5;
                   return (
                     <button
                       key={sIdx}
@@ -929,19 +945,19 @@ const StackedBarsBlockView: React.FC<{
                       disabled={segUids.length === 0}
                       className={`rep-sbar-seg ${segUids.length > 0 ? 'clickable' : ''}`}
                       style={{
-                        width: `${Math.max(0, seg.pct)}%`,
+                        width: `${Math.max(0, segPctNum)}%`,
                         background: segColor,
                       }}
-                      title={`${row.label} · ${seg.label ?? seg.key ?? ''}: ${seg.pct.toFixed(1)}%${
+                      title={`${row.label} · ${seg?.label ?? seg?.key ?? ''}: ${segPctNum.toFixed(1)}%${
                         segUids.length > 0 ? ` (${tr(`клик → ${segUids.length} раздач`, `click → ${segUids.length} hands`)})` : ''
                       }`}
                       onClick={() => {
                         if (segUids.length > 0) {
-                          onOpenHands(`${row.label} · ${seg.label ?? seg.key ?? ''}`, segUids);
+                          onOpenHands(`${row.label} · ${seg?.label ?? seg?.key ?? ''}`, segUids);
                         }
                       }}
                     >
-                      {showNum ? <span>{seg.pct.toFixed(0)}%</span> : null}
+                      {showNum ? <span>{segPctNum.toFixed(0)}%</span> : null}
                     </button>
                   );
                 })}
@@ -1011,7 +1027,7 @@ const BarsBlockView: React.FC<{
           const fillColor = it.color || toneColor(it.tone, 'var(--accent)');
           const disp =
             it.display ??
-            (it.value != null ? `${it.value.toFixed(1)}${unit}` : '--');
+            (typeof it.value === 'number' && Number.isFinite(it.value) ? `${it.value.toFixed(1)}${unit}` : '--');
           return (
             <div
               key={it.id ?? idx}
@@ -1394,7 +1410,7 @@ function prettyColLabel(key: string, lang: 'ru' | 'en'): React.ReactNode {
   }
 }
 
-function renderGenericCell(colKey: string, val: unknown): string {
+function renderGenericCell(colKey: string, val: unknown, lang: 'ru' | 'en' = 'ru'): string {
   if (val === null || val === undefined) return '--';
   if (typeof val === 'number') {
     if (!Number.isFinite(val)) return '--';
@@ -1414,15 +1430,15 @@ function renderGenericCell(colKey: string, val: unknown): string {
     }
     return Number.isInteger(val) ? fmtInt(val) : fmtNum(val, 2);
   }
-  if (typeof val === 'boolean') return val ? 'Да' : 'Нет';
+  if (typeof val === 'boolean') return val ? (lang === 'en' ? 'Yes' : 'Да') : lang === 'en' ? 'No' : 'Нет';
   if (typeof val === 'string') return val;
   if (Array.isArray(val)) return `[${val.length}]`;
   if (typeof val === 'object') {
     const r = val as Record<string, unknown>;
     if (typeof r.display === 'string') return r.display;
-    if (typeof r.pct === 'number') return `${r.pct.toFixed(1)}%`;
-    if (typeof r.mean === 'number') return fmtNum(r.mean, 2);
-    if (typeof r.value === 'number') return fmtNum(r.value, 2);
+    if (typeof r.pct === 'number' && Number.isFinite(r.pct)) return `${r.pct.toFixed(1)}%`;
+    if (typeof r.mean === 'number' && Number.isFinite(r.mean)) return fmtNum(r.mean, 2);
+    if (typeof r.value === 'number' && Number.isFinite(r.value)) return fmtNum(r.value, 2);
     return JSON.stringify(val);
   }
   return String(val);
@@ -1441,6 +1457,7 @@ const DistributionBlockView: React.FC<{
   const { allCols, hasSecondaryCols } = useMemo(() => {
     const sampleKeys = new Set<string>();
     for (const r of rows) {
+      if (!r || typeof r !== 'object') continue;
       for (const k of Object.keys(r)) {
         if (!IGNORED_TABLE_KEYS.has(k)) sampleKeys.add(k);
       }
@@ -1728,7 +1745,7 @@ const DistributionBlockView: React.FC<{
                                 color,
                               }}
                             >
-                              {renderGenericCell(col.key, v)}
+                              {renderGenericCell(col.key, v, lang)}
                             </td>
                           );
                         })}

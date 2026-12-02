@@ -60,6 +60,7 @@ if (-not $SkipUi) {
     if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }
     Pop-Location
     if (Test-Path "dist\ui\dist") { Remove-Item "dist\ui\dist" -Recurse -Force }
+    New-Item -ItemType Directory -Path "dist\ui" -Force | Out-Null
     Copy-Item "ui\dist" "dist\ui\dist" -Recurse -Force
 }
 
@@ -86,6 +87,7 @@ if (-not $SkipCoreBuild) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    New-Item -ItemType Directory -Path "dist" -Force | Out-Null
     Copy-Item "target\release\pokerdesk.dll" "dist\pokerdesk.dll" -Force
     Copy-Item "target\release\pokerdesk.exe" "dist\pokerdesk.exe" -Force
     Copy-Item "crates\pd-desktop\target\release\Hand2Note5.exe" "dist\Hand2Note 5.exe" -Force

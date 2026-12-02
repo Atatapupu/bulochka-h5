@@ -193,9 +193,20 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [cabinetState, setCabinetState] = useState<BulochkaCabinetState | null>(null);
   const [syncingCabinet, setSyncingCabinet] = useState(false);
+  const [studySpotsRefreshRev, setStudySpotsRefreshRev] = useState(0);
+  const browserPollRef = useRef<number | null>(null);
   const autoSyncedKeyRef = useRef<string>('');
   const [historyOpen, setHistoryOpen] = useState(false);
   const historyBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (browserPollRef.current != null) {
+        window.clearInterval(browserPollRef.current);
+        browserPollRef.current = null;
+      }
+    };
+  }, []);
 
   // Upload Confirmation Modal state (replaces unsafe 1-click upload)
   const [confirmOpen, setConfirmOpen] = useState(false);
@@ -434,6 +445,24 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                 )
               );
             }
+            if ((res.evals_synced ?? 0) > 0) {
+              parts.push(
+                tr(
+                  `разборов: ${fmtInt(res.evals_synced ?? 0)}`,
+                  `evals: ${fmtInt(res.evals_synced ?? 0)}`
+                )
+              );
+            }
+            if ((res.study_sets_pulled ?? 0) > 0 || (res.study_sets_pushed ?? 0) > 0) {
+              const pulled = res.study_sets_pulled ?? 0;
+              const pushed = res.study_sets_pushed ?? 0;
+              parts.push(
+                tr(
+                  `спот-наборы: ↓${fmtInt(pulled)} / ↑${fmtInt(pushed)}`,
+                  `study sets: ↓${fmtInt(pulled)} / ↑${fmtInt(pushed)}`
+                )
+              );
+            }
             if (res.cabinet.last_day) {
               parts.push(
                 tr(
@@ -442,6 +471,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                 )
               );
             }
+            setStudySpotsRefreshRev((v) => v + 1);
             onNotify(
               'good',
               parts.length > 0
@@ -943,17 +973,26 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           'Opened bulochka.gg — sign in via email code and your key links automatically.'
         )
       );
+      if (browserPollRef.current != null) {
+        window.clearInterval(browserPollRef.current);
+      }
       let tries = 0;
-      const timer = window.setInterval(async () => {
+      browserPollRef.current = window.setInterval(async () => {
         tries += 1;
         if (tries > 45) {
-          window.clearInterval(timer);
+          if (browserPollRef.current != null) {
+            window.clearInterval(browserPollRef.current);
+            browserPollRef.current = null;
+          }
           return;
         }
         try {
           const st = await api.bulochkaStatus(true);
           if (st.connected) {
-            window.clearInterval(timer);
+            if (browserPollRef.current != null) {
+              window.clearInterval(browserPollRef.current);
+              browserPollRef.current = null;
+            }
             onBulochkaChanged();
             onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
           }
@@ -1376,7 +1415,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   onClick={() => void handleSyncCabinet({ force: true, silent: false })}
                 >
                   <RefreshCw size={13} />
-                  {syncingCabinet ? tr('Синхронизация…', 'Syncing…') : tr('Синхронизировать кабинет GTFO', 'Sync GTFO Cabinet')}
+                  {syncingCabinet ? tr('Синхронизация…', 'Syncing…') : tr('Синхронизировать кабинет Bulochka', 'Sync Bulochka Cabinet')}
                 </button>
               ) : (
                 <button
@@ -1448,6 +1487,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           bulochkaStatus={bulochkaStatus}
           pendingStudySetId={pendingStudySetId}
           onConsumedPendingStudySet={onConsumedPendingStudySet}
+          refreshRev={studySpotsRefreshRev}
           onBulochkaChanged={onBulochkaChanged}
           onNotify={onNotify}
         />

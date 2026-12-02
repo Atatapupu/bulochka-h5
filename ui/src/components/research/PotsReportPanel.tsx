@@ -424,9 +424,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const closeColsMenu = useCallback(() => setColsMenuOpen(false), []);
   const closeDatePopover = useCallback(() => setDatePopoverOpen(false), []);
 
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    return () => {
+      resizeCleanupRef.current?.();
+      resizeCleanupRef.current = null;
+    };
+  }, []);
+
   const startColResize = (col: HandColDef, e: React.PointerEvent<HTMLSpanElement>) => {
     e.preventDefault();
     e.stopPropagation();
+    resizeCleanupRef.current?.();
     const startX = e.clientX;
     const startW = colWidthsRef.current[col.id] ?? col.defaultWidth;
     let latestW = startW;
@@ -434,12 +443,19 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       latestW = Math.max(col.minWidth, Math.min(420, Math.round(startW + (ev.clientX - startX))));
       setColWidthsState((prev) => ({ ...prev, [col.id]: latestW }));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
+    };
+    const onUp = () => {
+      cleanup();
       persistColWidths({ ...colWidthsRef.current, [col.id]: latestW });
     };
+    resizeCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -1361,9 +1377,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             ))}
           </div>
 
-          {/* Compact Quick Filters Row 2: Canonical «Фильтры Стаса» (PokerLens canon) */}
+          {/* Compact Quick Filters Row 2: Canonical «Фильтры банков» */}
           <div className="pots-quick-row">
-            <span className="pots-quick-label">{tr('Стас:', 'Stas:')}</span>
+            <span className="pots-quick-label">{tr('Фильтры банков:', 'Pot filters:')}</span>
             {[
               {
                 id: 'net_2_13',
@@ -1793,7 +1809,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     ['position', tr('Позиции', 'Positions')],
                     ['stack', tr('Стеки', 'Stacks')],
                     ['pot', tr('Размер банка', 'Pot Size')],
-                    ['stas', tr('Фильтры Стаса', 'Stas Filters')],
+                    ['stas', tr('Фильтры банков', 'Pot Filters')],
                     ['spot', tr('Типы банков', 'Pot Types')],
                     ...(result.mtt_entries
                       ? ([['mtt_entries', tr('MTT входы', 'MTT Entries')]] as const)

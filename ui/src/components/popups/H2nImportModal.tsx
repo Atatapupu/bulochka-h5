@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FolderOpen, FolderSearch, Lock, Search } from 'lucide-react';
 import { api } from '../../api/client';
 import type { H2nScanResponse } from '../../api/types';
@@ -9,6 +9,7 @@ import { Modal } from '../Modal';
 interface H2nImportModalProps {
   open: boolean;
   defaultConfigPath?: string;
+  onChangeH2nConfigPath?: (next: string) => void;
   autoScan?: boolean;
   onClose: () => void;
   onImported: (firstPopupId?: number) => void;
@@ -18,6 +19,7 @@ interface H2nImportModalProps {
 export const H2nImportModal: React.FC<H2nImportModalProps> = ({
   open,
   defaultConfigPath = '',
+  onChangeH2nConfigPath,
   autoScan = false,
   onClose,
   onImported,
@@ -33,6 +35,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const autoScannedRef = useRef(false);
 
   useEffect(() => {
     setConfigPath(defaultConfigPath);
@@ -47,6 +50,9 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
         const res = await api.scanH2nConfig(target);
         setScanResult(res);
         setSelected(new Set());
+        if (target && onChangeH2nConfigPath && target !== defaultConfigPath.trim()) {
+          onChangeH2nConfigPath(target);
+        }
         onNotify(
           'good',
           tr(
@@ -60,11 +66,16 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
         setScanning(false);
       }
     },
-    [configPath, onNotify, tr]
+    [configPath, defaultConfigPath, onChangeH2nConfigPath, onNotify, tr]
   );
 
   useEffect(() => {
-    if (open && autoScan && defaultConfigPath.trim() && !scanResult && !scanning) {
+    if (!open) {
+      autoScannedRef.current = false;
+      return;
+    }
+    if (!autoScannedRef.current && autoScan && defaultConfigPath.trim() && !scanResult && !scanning) {
+      autoScannedRef.current = true;
       void handleScan(defaultConfigPath);
     }
   }, [open, autoScan, scanResult, scanning, defaultConfigPath, handleScan]);
@@ -158,7 +169,10 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
               className="pd-input mono"
               style={{ flex: '1 1 280px', fontSize: 12.5 }}
               value={configPath}
-              onChange={(e) => setConfigPath(e.target.value)}
+              onChange={(e) => {
+                setConfigPath(e.target.value);
+                onChangeH2nConfigPath?.(e.target.value);
+              }}
               placeholder={tr('Укажите папку Hand2Note 3 Config...', 'Choose Hand2Note 3 Config folder...')}
             />
             <button
@@ -173,6 +187,7 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
                   if (!res.cancelled && res.path) {
                     const picked = cleanPath(res.path);
                     setConfigPath(picked);
+                    onChangeH2nConfigPath?.(picked);
                     void handleScan(picked);
                   }
                 } catch (err: unknown) {

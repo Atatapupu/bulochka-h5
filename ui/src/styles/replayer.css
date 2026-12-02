@@ -341,6 +341,26 @@
   color: var(--a-allin);
 }
 
+.dh-warn-banner {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--warn-bg);
+  border-bottom: 1px solid var(--warn-border);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.dpw-body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+}
+
 .h2n-card {
   padding: 15px 16px 12px;
   background: var(--surface-sheet);

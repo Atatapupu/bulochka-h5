@@ -569,7 +569,11 @@ pub struct AppState {
     /// Global database-independent Bulochka Vychitka cabinet store (`bulochka_cabinet.sqlite`).
     pub bulochka_cabinet: Mutex<BulochkaCabinetStore>,
     /// One-time guard ensuring known `.pddb` DBs' legacy study sets & `/evaluate` cache migrated globally.
-    pub legacy_study_dbs_migrated: Mutex<bool>,
+    pub legacy_study_dbs_migrated: AtomicBool,
+    /// Non-blocking single-flight guard for `ensure_all_known_study_dbs_migrated`.
+    pub legacy_study_migrate_in_flight: AtomicBool,
+    /// Single-flight guard for silent background `bulochka.gg` `raw_text` backfill.
+    pub bulochka_backfill_running: AtomicBool,
     /// Background auto-import watch-folders runtime status & scan lock.
     pub auto_import: Arc<crate::handlers_auto_import::AutoImportRuntime>,
     /// Verified signed updates cache (`GET/POST /api/updates/*`).
@@ -666,7 +670,9 @@ impl AppState {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             bulochka_account_cache: Mutex::new(None),
             bulochka_cabinet: Mutex::new(cabinet_store),
-            legacy_study_dbs_migrated: Mutex::new(false),
+            legacy_study_dbs_migrated: AtomicBool::new(false),
+            legacy_study_migrate_in_flight: AtomicBool::new(false),
+            bulochka_backfill_running: AtomicBool::new(false),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),
             last_config_data_version: AtomicI64::new(initial_config_data_version),
@@ -765,6 +771,11 @@ impl AppState {
             .lock()
             .ok()
             .is_some_and(|g| g.iter().any(|p| Self::same_db_path(p, norm)))
+    }
+
+    pub fn is_db_deleting_public(&self, path: &Path) -> bool {
+        let norm = Self::normalize_db_path(path);
+        self.is_db_deleting(&norm)
     }
 
     pub fn update_cached_db_meta(&self, db_path: &Path, hands: u64, sig: Option<String>) {
@@ -908,7 +919,7 @@ impl AppState {
         if let Ok(mut c) = self.inactive_db_cache.lock() {
             c.remove(&canonical_norm);
         }
-        let is_active_after_insert = {
+        let (final_arc, is_active_after_insert) = {
             // Lock ordering: `deleting_dbs` -> `db_mgr`.
             let del = self
                 .deleting_dbs
@@ -929,21 +940,27 @@ impl AppState {
                 .db_mgr
                 .write()
                 .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
-            mgr.databases
-                .insert(canonical_norm.clone(), arc_db.clone());
-            if activate || mgr.active_path.is_none() {
+            let chosen = if let Some(existing) = mgr.databases.get(&canonical_norm).cloned() {
+                existing
+            } else {
+                mgr.databases
+                    .insert(canonical_norm.clone(), arc_db.clone());
+                arc_db
+            };
+            let act = if activate || mgr.active_path.is_none() {
                 mgr.active_path = Some(canonical_norm.clone());
                 true
             } else {
                 false
-            }
+            };
+            (chosen, act)
         };
         if is_active_after_insert {
             self.record_recent_db_best_effort(&canonical_norm);
         } else {
             self.remember_recent_db_best_effort(&canonical_norm);
         }
-        Ok((canonical_norm, arc_db))
+        Ok((canonical_norm, final_arc))
     }
 
     /// Cancels any in-flight background database open and clears `opening_db`.
@@ -1676,21 +1693,14 @@ impl AppState {
         }
 
         let legacy_aliases = db.list_aliases()?;
-        let mut cfg = self
-            .global_config
-            .lock()
-            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-        let mut migrated = 0usize;
+        // Resolve all `db.player_name(...)` member enrichments BEFORE acquiring `global_config.lock()`,
+        // because `player_name()` may trigger a one-time `players` table read on `db`.
+        let mut prepared_aliases: Vec<(String, String)> = Vec::with_capacity(legacy_aliases.len());
         for rec in legacy_aliases {
             let clean_name = strip_nul(&rec.name).trim().to_string();
             if clean_name.is_empty() {
                 continue;
             }
-            if cfg.get_alias_by_name(&clean_name)?.is_some() {
-                continue;
-            }
-            // Enrich legacy members with `(room_id, room, name)` from `db` so the migrated global
-            // alias resolves cleanly across ALL other databases regardless of numeric `player_id`.
             let val: serde_json::Value =
                 serde_json::from_str(&rec.members_json).unwrap_or_else(|_| serde_json::json!([]));
             let mut normalized = Vec::new();
@@ -1744,6 +1754,18 @@ impl AppState {
                 }
             }
             let norm_json = serde_json::to_string(&normalized).unwrap_or(rec.members_json);
+            prepared_aliases.push((clean_name, norm_json));
+        }
+
+        let mut cfg = self
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let mut migrated = 0usize;
+        for (clean_name, norm_json) in prepared_aliases {
+            if cfg.get_alias_by_name(&clean_name)?.is_some() {
+                continue;
+            }
             cfg.upsert_alias(&clean_name, &norm_json)?;
             migrated += 1;
         }
@@ -1779,6 +1801,18 @@ impl AppState {
         }
         if let Ok(mut c) = self.mtt_entries_cache.lock() {
             c.invalidate_db(&clean);
+        }
+    }
+
+    /// Invalidates ONLY evaluated popup & cell-inspector caches (e.g. after alias edits)
+    /// without throwing away parsed/compiled popup definitions (`popup_cache`, `popup_meta_cache`).
+    pub fn invalidate_eval_caches_only(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut e) = self.popup_eval_cache.lock() {
+            e.clear();
+        }
+        if let Ok(mut ic) = self.inspect_stat_cache.lock() {
+            ic.clear();
         }
     }
 

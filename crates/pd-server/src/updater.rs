@@ -485,13 +485,34 @@ pub async fn check_updates(State(state): State<Arc<AppState>>) -> ApiResult<Json
     let current_ver = env!("H2N5_APP_VERSION");
     let dir = updates_dir(&state);
 
+    let outcome = raw.and_then(|txt| verify_signed_envelope(&txt, current_ver, TRUSTED_UPDATE_PUBLIC_KEYS));
+    let pre_verified = match &outcome {
+        Ok(VerifyOutcome::UpdateAvailable(m)) => {
+            let candidate = dir.join(&m.windows_x64_msi.filename);
+            let exp_size = m.windows_x64_msi.size_bytes;
+            let exp_sha = m.windows_x64_msi.sha256.clone();
+            tokio::task::spawn_blocking(move || {
+                if candidate.is_file() {
+                    if let Ok(actual_sha) = verify_file_sha256_and_size(&candidate, exp_size, &exp_sha) {
+                        return Some((candidate, actual_sha));
+                    }
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        _ => None,
+    };
+
     let mut guard = state
         .updater
         .lock()
         .map_err(|_| ApiError::internal("updater lock poisoned"))?;
     guard.last_checked_at = Some(now_iso);
 
-    match raw.and_then(|txt| verify_signed_envelope(&txt, current_ver, TRUSTED_UPDATE_PUBLIC_KEYS)) {
+    match outcome {
         Ok(VerifyOutcome::NotConfigured) => {
             guard.status = "not_configured".to_string();
             guard.verified_manifest = None;
@@ -505,19 +526,9 @@ pub async fn check_updates(State(state): State<Arc<AppState>>) -> ApiResult<Json
             guard.error = None;
         }
         Ok(VerifyOutcome::UpdateAvailable(m)) => {
-            let candidate = dir.join(&m.windows_x64_msi.filename);
-            if candidate.is_file() {
-                if let Ok(actual_sha) = verify_file_sha256_and_size(
-                    &candidate,
-                    m.windows_x64_msi.size_bytes,
-                    &m.windows_x64_msi.sha256,
-                ) {
-                    guard.downloaded_path = Some(candidate);
-                    guard.downloaded_sha256 = Some(actual_sha);
-                } else {
-                    guard.downloaded_path = None;
-                    guard.downloaded_sha256 = None;
-                }
+            if let Some((candidate, actual_sha)) = pre_verified {
+                guard.downloaded_path = Some(candidate);
+                guard.downloaded_sha256 = Some(actual_sha);
             } else {
                 guard.downloaded_path = None;
                 guard.downloaded_sha256 = None;
@@ -730,13 +741,14 @@ pub async fn launch_installer(
         return Err(ApiError::bad_request("Refusing to launch non-MSI installer"));
     }
 
-    // Re-verify SHA-256 and exact byte length immediately before launch (TOCTOU protection).
-    verify_file_sha256_and_size(
-        &msi_path,
-        manifest.windows_x64_msi.size_bytes,
-        &manifest.windows_x64_msi.sha256,
-    )
-    .map_err(ApiError::bad_request)?;
+    // Re-verify SHA-256 and exact byte length immediately before launch (TOCTOU protection) off the async executor.
+    let msi_verify_path = msi_path.clone();
+    let exp_size = manifest.windows_x64_msi.size_bytes;
+    let exp_sha = manifest.windows_x64_msi.sha256.clone();
+    tokio::task::spawn_blocking(move || verify_file_sha256_and_size(&msi_verify_path, exp_size, &exp_sha))
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))?
+        .map_err(ApiError::bad_request)?;
 
     #[cfg(windows)]
     {

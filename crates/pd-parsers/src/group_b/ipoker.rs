@@ -1,3 +1,4 @@
+use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
     detect_currency, detect_game_type, parse_buyin_cents, parse_ps_like_hand, parse_timestamp_utc,
     table_has_prefix, PsLikeOptions,
@@ -491,6 +492,7 @@ fn build_ipoker_hand(
     let mut current_street = Street::Preflop;
     let mut ante_units = game.ante;
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
     let mut events: Vec<RawEvent> = Vec::new();
     let mut showed_other: HashSet<usize> = HashSet::new();
 
@@ -557,6 +559,8 @@ fn build_ipoker_hand(
                     }
                 }
             } else if ct.eq_ignore_ascii_case("Flop") {
+                let parsed: Vec<Card> = c.text.split_whitespace().filter_map(Card::parse).collect();
+                street_prog.apply_street_board(0, Street::Flop, &parsed, &mut boards)?;
                 flush_uncalled(
                     current_street,
                     &seats,
@@ -570,11 +574,9 @@ fn build_ipoker_hand(
                 current_street = Street::Flop;
                 street_put.fill(0);
                 max_bet = 0;
-                let parsed: Vec<Card> = c.text.split_whitespace().filter_map(Card::parse).collect();
-                if !parsed.is_empty() {
-                    boards.set_board(0, &parsed);
-                }
             } else if ct.eq_ignore_ascii_case("Turn") {
+                let parsed: Vec<Card> = c.text.split_whitespace().filter_map(Card::parse).collect();
+                street_prog.apply_street_board(0, Street::Turn, &parsed, &mut boards)?;
                 flush_uncalled(
                     current_street,
                     &seats,
@@ -588,10 +590,9 @@ fn build_ipoker_hand(
                 current_street = Street::Turn;
                 street_put.fill(0);
                 max_bet = 0;
-                for card in c.text.split_whitespace().filter_map(Card::parse) {
-                    boards.push_card(0, card);
-                }
             } else if ct.eq_ignore_ascii_case("River") {
+                let parsed: Vec<Card> = c.text.split_whitespace().filter_map(Card::parse).collect();
+                street_prog.apply_street_board(0, Street::River, &parsed, &mut boards)?;
                 flush_uncalled(
                     current_street,
                     &seats,
@@ -605,9 +606,6 @@ fn build_ipoker_hand(
                 current_street = Street::River;
                 street_put.fill(0);
                 max_bet = 0;
-                for card in c.text.split_whitespace().filter_map(Card::parse) {
-                    boards.push_card(0, card);
-                }
             }
         }
 
@@ -833,7 +831,7 @@ fn build_ipoker_hand(
     let net_pot = total_put - uncalled_amt;
     if !is_tournament && rake_units == 0 && net_pot > total_win && total_win > 0 {
         let diff = net_pot - total_win;
-        if (diff as i128) * 4 <= net_pot as i128 || diff <= 200 {
+        if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
             rake_units = diff;
         }
     }
@@ -1042,6 +1040,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut rake_units: Units = 0;
     let mut total_pot_reported: Option<Units> = None;
     let mut boards = BoardSet::EMPTY;
+    let mut street_prog = StreetProgression::default();
     let mut events: Vec<RawEvent> = Vec::new();
     let mut current_street = Street::Preflop;
     let mut in_summary = false;
@@ -1098,31 +1097,26 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         }
         if l.starts_with("*** ") {
             if l.starts_with("*** HOLE CARDS ***") {
+                street_prog.on_hole_cards()?;
                 current_street = Street::Preflop;
             } else if l.starts_with("*** FLOP ***") {
+                let hc = HoleCards::parse_tokens(l);
+                street_prog.apply_street_board(0, Street::Flop, hc.as_slice(), &mut boards)?;
                 flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
                 street_put.fill(0);
                 current_street = Street::Flop;
-                let hc = HoleCards::parse_tokens(l);
-                if !hc.is_empty() {
-                    boards.set_board(0, hc.as_slice());
-                }
             } else if l.starts_with("*** TURN ***") {
+                let hc = HoleCards::parse_tokens(l);
+                street_prog.apply_street_board(0, Street::Turn, hc.as_slice(), &mut boards)?;
                 flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
                 street_put.fill(0);
                 current_street = Street::Turn;
-                let hc = HoleCards::parse_tokens(l);
-                for &c in hc.as_slice() {
-                    boards.push_card(0, c);
-                }
             } else if l.starts_with("*** RIVER ***") {
+                let hc = HoleCards::parse_tokens(l);
+                street_prog.apply_street_board(0, Street::River, hc.as_slice(), &mut boards)?;
                 flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
                 street_put.fill(0);
                 current_street = Street::River;
-                let hc = HoleCards::parse_tokens(l);
-                for &c in hc.as_slice() {
-                    boards.push_card(0, c);
-                }
             } else if l.starts_with("*** SUMMARY ***") {
                 flush_uncalled(current_street, &seats, &mut street_put, &mut rem_stacks, &mut total_returned, &mut events);
                 in_summary = true;
@@ -1379,7 +1373,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     }
     if !is_tournament && rake_units == 0 && net_pot > total_collected && total_collected > 0 {
         let diff = net_pot - total_collected;
-        if (diff as i128) * 4 <= net_pot as i128 || diff <= 200 {
+        if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
             rake_units = diff;
         }
     }

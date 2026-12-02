@@ -50,6 +50,8 @@ interface VisualTableReplayerProps {
   onMaskNamesChange: (m: boolean) => void;
   /** Show blinds / room / compact timestamp inside the table sub-bar (used when PlainHandCard is not visible). */
   showTableMeta?: boolean;
+  /** Whether the parent container handles `M` / Star bookmarking hotkeys. */
+  canBookmark?: boolean;
   /** Optional hand-list navigation rendered in its own visually isolated capsule on the bottom-left anchor. */
   handNav?: ReplayerHandNav | null;
 }
@@ -172,6 +174,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
   maskNames,
   onMaskNamesChange,
   showTableMeta = false,
+  canBookmark = false,
   handNav = null,
 }) => {
   const { lang, tr } = useI18n();
@@ -1027,10 +1030,12 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                     <span className="dim">{tr('Текст / Стол / Оба', 'Text / Table / Split')}</span>
                     <kbd className="tbl-kbd">P</kbd>
                   </div>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
-                    <span className="dim">{tr('Звёздочка', 'Star')}</span>
-                    <kbd className="tbl-kbd">M</kbd>
-                  </div>
+                  {canBookmark ? (
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10 }}>
+                      <span className="dim">{tr('Звёздочка', 'Star')}</span>
+                      <kbd className="tbl-kbd">M</kbd>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>

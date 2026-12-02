@@ -339,11 +339,14 @@ pub extern "C" fn pd_abi_version() -> u32 {
 /// Returns the last thread-local error message (borrowed; do NOT pass to `pd_free_string`), or `NULL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_last_error() -> *const c_char {
-    LAST_ERROR.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map_or(ptr::null(), |cs| cs.as_ptr())
-    })
+    catch_unwind(AssertUnwindSafe(|| {
+        LAST_ERROR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map_or(ptr::null(), |cs| cs.as_ptr())
+        })
+    }))
+    .unwrap_or(ptr::null())
 }
 
 /// Free a UTF-8 JSON string returned by any `pd_*_json` function. Safe to call with `NULL`.
@@ -746,7 +749,11 @@ pub extern "C" fn pd_iter_player_hands(
                     };
                     batch.push(PdPlayerHandBatchItem {
                         hand: hand as *const HandRec,
-                        events: ev_slice.as_ptr(),
+                        events: if ev_slice.is_empty() {
+                            ptr::null()
+                        } else {
+                            ev_slice.as_ptr()
+                        },
                         event_count: ev_slice.len() as u32,
                         segment_id: seg_id,
                         player: rec,
@@ -825,7 +832,11 @@ pub extern "C" fn pd_iter_player_hands(
                                 db_guard.apply_card_overlay(&mut rec);
                                 batch.push(PdPlayerHandBatchItem {
                                     hand: hand as *const HandRec,
-                                    events: ev_slice.as_ptr(),
+                                    events: if ev_slice.is_empty() {
+                                        ptr::null()
+                                    } else {
+                                        ev_slice.as_ptr()
+                                    },
                                     event_count: ev_slice.len() as u32,
                                     segment_id: seg_id,
                                     player: rec,
@@ -896,7 +907,11 @@ pub extern "C" fn pd_iter_player_hands(
                             };
                             batch.push(PdPlayerHandBatchItem {
                                 hand: hand as *const HandRec,
-                                events: ev_slice.as_ptr(),
+                                events: if ev_slice.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    ev_slice.as_ptr()
+                                },
                                 event_count: ev_slice.len() as u32,
                                 segment_id: seg_id,
                                 player: rec,
@@ -1858,14 +1873,11 @@ pub extern "C" fn pd_scan_h2n_config_json(config_dir: *const c_char) -> *mut c_c
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_import_h2n_popup_json(
-    db: *mut PdDbHandle,
+    _db: *mut PdDbHandle,
     config_dir: *const c_char,
     popup_name_or_all: *const c_char,
 ) -> *mut c_char {
     ffi_guard_json("pd_import_h2n_popup_json", || {
-        if db.is_null() {
-            return err_json("pd_import_h2n_popup_json: null db handle");
-        }
         let Some(dir) = cstr_to_str(config_dir) else {
             return err_json("pd_import_h2n_popup_json: config_dir is null");
         };
@@ -1887,16 +1899,21 @@ pub extern "C" fn pd_import_h2n_popup_json(
             vec![target.to_string()]
         };
 
-        let mut db_guard = match write_db(db, "pd_import_h2n_popup_json") {
-            Ok(g) => g,
-            Err(e) => return err_json(e),
+        let cfg_path = resolve_config_path_opt(None);
+        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
         };
 
         let mut imported_summaries = Vec::new();
         let mut errors = Vec::new();
         for q in targets {
             match import_popup_from_config(&cat, &q) {
-                Ok(popup) => {
+                Ok(mut popup) => {
+                    let clean_name = strip_nul(&popup.name);
+                    if !clean_name.is_empty() {
+                        popup.name = clean_name;
+                    }
                     let layout_json = match serde_json::to_string(&popup) {
                         Ok(j) => j,
                         Err(e) => {
@@ -1904,7 +1921,7 @@ pub extern "C" fn pd_import_h2n_popup_json(
                             continue;
                         }
                     };
-                    match db_guard.upsert_popup(&popup.name, "h2n3", &layout_json, "{}") {
+                    match cfg.upsert_popup(&popup.name, "h2n3", &layout_json, "{}") {
                         Ok(rec) => imported_summaries.push(serde_json::json!({
                             "popup_id": rec.popup_id,
                             "name": rec.name,
@@ -1960,7 +1977,7 @@ fn impl_run_antifraud_json(
         let id_or_path = req
             .get("profile")
             .and_then(|v| v.as_str())
-            .unwrap_or("pd-core-screen");
+            .unwrap_or("wpn-mtt-v4");
         match load_or_builtin_profile(id_or_path) {
             Ok(p) => p,
             Err(e) => return err_json(e.to_string()),

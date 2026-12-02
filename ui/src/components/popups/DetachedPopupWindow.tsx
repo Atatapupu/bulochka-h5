@@ -1,0 +1,654 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Filter,
+  Layers,
+  Link2,
+  Pin,
+  PinOff,
+  User,
+  Users,
+  X,
+} from 'lucide-react';
+import { api } from '../../api/client';
+import type {
+  AliasDto,
+  BulochkaStatusDto,
+  CohortDto,
+  FilterSpec,
+  HandListPager,
+  HandPreviewItemDto,
+  OpenHandFn,
+  StatCatalogItem,
+  SubjectSpec,
+} from '../../api/types';
+import { useI18n } from '../../i18n';
+import { cleanPath, fileBasename } from '../../utils/format';
+import { ToastStack, type ToastMessage } from '../Modal';
+import { SubjectPickerModal, type ActiveSubjectInfo } from '../SubjectPickerModal';
+import { HandViewerModal } from '../hand/HandViewerModal';
+import { PopupsView, type ZoomMode } from '../../views/PopupsView';
+
+const H2N_CONFIG_KEY = 'h2n5:config-path';
+
+function normalizeDbPath(p: string | null | undefined): string {
+  return cleanPath(p).trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+}
+
+export async function detachPopupToWindow(opts: {
+  popupId: number;
+  pageId?: string | null;
+  subject: SubjectSpec;
+  subjectLabel?: string | null;
+  filter?: FilterSpec | null;
+  dbPath?: string | null;
+  zoom?: ZoomMode;
+  onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}): Promise<void> {
+  const subjectLabel = (opts.subjectLabel ?? '').trim();
+  const titleLabel = subjectLabel || `Popup #${opts.popupId}`;
+  try {
+    const res = await api.openPopupWindow({
+      popup_id: opts.popupId,
+      page_id: opts.pageId ?? null,
+      subject_kind: opts.subject.kind,
+      player_id: opts.subject.kind === 'player' ? opts.subject.player_id : null,
+      alias_id: opts.subject.kind === 'alias' ? opts.subject.alias_id : null,
+      cohort_id: opts.subject.kind === 'cohort' ? opts.subject.cohort_id : null,
+      subject_label: subjectLabel || null,
+      filter_json: opts.filter ? JSON.stringify(opts.filter) : null,
+      db_path: opts.dbPath ?? null,
+      zoom: typeof opts.zoom === 'number' ? opts.zoom : null,
+      title: `Hand2Note 5 · ${titleLabel}`,
+    });
+    if (!res.native) {
+      const url = `${window.location.origin}/?${res.query}`;
+      const left = Math.max(40, Math.round(window.screenX + 48 + ((opts.popupId % 4) * 32)));
+      const top = Math.max(40, Math.round(window.screenY + 42 + ((opts.popupId % 4) * 26)));
+      window.open(
+        url,
+        `h2n5_popup_${opts.popupId}_${Date.now()}`,
+        `popup=yes,width=${res.width},height=${res.height},left=${left},top=${top},resizable=yes`
+      );
+    }
+  } catch (err: unknown) {
+    opts.onNotify?.(
+      'bad',
+      err instanceof Error ? err.message : 'Failed to open detached popup window'
+    );
+  }
+}
+
+interface ParsedPopupParams {
+  popupId: number | null;
+  pageId: string | null;
+  subjectKind: SubjectSpec['kind'];
+  playerId: number | null;
+  aliasId: number | null;
+  cohortId: number | null;
+  subjectLabel: string;
+  initialFilter: FilterSpec | null;
+  dbPath: string | null;
+  initialZoom: ZoomMode | null;
+  windowId: number | null;
+}
+
+function parsePositiveInt(raw: string | null): number | null {
+  if (!raw || !raw.trim()) return null;
+  const n = Number(raw.trim());
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : null;
+}
+
+function parseInitialParams(): ParsedPopupParams {
+  const sp = new URLSearchParams(window.location.search);
+  const popupId = parsePositiveInt(sp.get('popup_id'));
+  const pageId = sp.get('page_id')?.trim() || null;
+  const rawKind = (sp.get('subject_kind') || 'all').trim();
+  const subjectKind: SubjectSpec['kind'] =
+    rawKind === 'player' || rawKind === 'alias' || rawKind === 'cohort' || rawKind === 'all'
+      ? rawKind
+      : 'all';
+  const playerId = parsePositiveInt(sp.get('player_id'));
+  const aliasId = parsePositiveInt(sp.get('alias_id'));
+  const cohortId = parsePositiveInt(sp.get('cohort_id'));
+  const subjectLabel = sp.get('subject_label')?.trim() || '';
+  const windowId = parsePositiveInt(sp.get('win_id'));
+  const dbPath = sp.get('db_path')?.trim() || null;
+
+  let initialFilter: FilterSpec | null = null;
+  const filterRaw = sp.get('filter_json');
+  if (filterRaw && filterRaw.trim()) {
+    try {
+      const parsed = JSON.parse(filterRaw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        initialFilter = parsed as FilterSpec;
+      }
+    } catch {
+      initialFilter = null;
+    }
+  }
+
+  let initialZoom: ZoomMode | null = null;
+  const zoomRaw = sp.get('zoom');
+  if (zoomRaw && zoomRaw.trim()) {
+    const z = Number(zoomRaw.trim());
+    if (Number.isFinite(z) && z >= 0.5 && z <= 1.4) {
+      initialZoom = Math.round(z * 100) / 100;
+    }
+  }
+
+  return {
+    popupId,
+    pageId,
+    subjectKind,
+    playerId,
+    aliasId,
+    cohortId,
+    subjectLabel,
+    initialFilter,
+    dbPath,
+    initialZoom,
+    windowId,
+  };
+}
+
+function buildInitialSubject(p: ParsedPopupParams): ActiveSubjectInfo {
+  if (p.subjectKind === 'player' && p.playerId != null) {
+    return {
+      spec: { kind: 'player', player_id: p.playerId },
+      label: p.subjectLabel || `#${p.playerId}`,
+      kindLabel: 'Player',
+    };
+  }
+  if (p.subjectKind === 'alias' && p.aliasId != null) {
+    return {
+      spec: { kind: 'alias', alias_id: p.aliasId },
+      label: p.subjectLabel || `Alias #${p.aliasId}`,
+      kindLabel: 'Alias',
+    };
+  }
+  if (p.subjectKind === 'cohort' && p.cohortId != null) {
+    return {
+      spec: { kind: 'cohort', cohort_id: p.cohortId },
+      label: p.subjectLabel || `Cohort #${p.cohortId}`,
+      kindLabel: 'Cohort',
+    };
+  }
+  return {
+    spec: { kind: 'all' },
+    label: p.subjectLabel || 'All Hands',
+    kindLabel: 'Base',
+  };
+}
+
+interface ViewerHandState {
+  uid: number;
+  list: number[];
+  previews?: HandPreviewItemDto[];
+  targetPlayerId: number | null;
+  aliasId: number | null;
+  pager?: HandListPager | null;
+}
+
+export const DetachedPopupWindow: React.FC = () => {
+  const { tr } = useI18n();
+  const initial = useMemo(() => parseInitialParams(), []);
+  const [subjectInfo, setSubjectInfo] = useState<ActiveSubjectInfo>(() =>
+    buildInitialSubject(initial)
+  );
+  const [filter, setFilter] = useState<FilterSpec | null>(() => initial.initialFilter);
+  const [syncTabs, setSyncTabs] = useState<boolean>(true);
+  const [pinned, setPinned] = useState<boolean>(false);
+  const [pickerOpen, setPickerOpen] = useState<boolean>(false);
+
+  const [healthDbPath, setHealthDbPath] = useState<string | null>(initial.dbPath);
+  const [healthHands, setHealthHands] = useState<number>(0);
+  const [healthSig, setHealthSig] = useState<string>('0');
+  const [serverOffline, setServerOffline] = useState<boolean>(false);
+
+  const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const [subjectsRev, setSubjectsRev] = useState<number>(0);
+  const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
+  const [numericFields, setNumericFields] = useState<string[]>([]);
+  const [bulochkaStatus, setBulochkaStatus] = useState<BulochkaStatusDto | null>(null);
+  const [h2nConfigPath, setH2nConfigPathState] = useState<string>(() => {
+    try {
+      return window.localStorage.getItem(H2N_CONFIG_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const toastIdRef = useRef<number>(1);
+  const notify = useCallback((tone: 'info' | 'good' | 'bad', text: string) => {
+    const id = toastIdRef.current++;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 3600);
+  }, []);
+
+  const [viewerHand, setViewerHand] = useState<ViewerHandState | null>(null);
+  const viewerHandRef = useRef<ViewerHandState | null>(viewerHand);
+  viewerHandRef.current = viewerHand;
+  const viewerSessionRef = useRef<number>(0);
+  const viewerLoadLockRef = useRef<boolean>(false);
+  const [loadingMoreViewerHands, setLoadingMoreViewerHands] = useState<boolean>(false);
+
+  const setH2nConfigPath = useCallback((next: string) => {
+    const trimmed = next.trim();
+    setH2nConfigPathState(trimmed);
+    try {
+      window.localStorage.setItem(H2N_CONFIG_KEY, trimmed);
+    } catch {
+      // ignore storage errors
+    }
+    api.saveSettings({ h2n_config_dir: trimmed }).catch(() => {});
+  }, []);
+
+  const refreshSubjects = useCallback(async () => {
+    try {
+      const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
+      setAliases(aRes.aliases);
+      setCohorts(cRes.cohorts);
+      setSubjectsRev((r) => r + 1);
+    } catch {
+      // keep existing aliases/cohorts on transient error
+    }
+  }, []);
+
+  const refreshBulochka = useCallback(async (force = false) => {
+    try {
+      const st = await api.bulochkaStatus(force);
+      setBulochkaStatus(st);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    const subjectLabelText =
+      subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
+    document.title = `Hand2Note 5 · ${subjectLabelText}`;
+  }, [subjectInfo, tr]);
+
+  // Initial load + periodic server health check (detects DB switch in main window)
+  useEffect(() => {
+    let alive = true;
+    const pollHealth = async () => {
+      try {
+        const h = await api.health();
+        if (!alive) return;
+        setServerOffline(false);
+        setHealthDbPath(h.active_db_path);
+        setHealthHands(h.active_db_hands ?? 0);
+        setHealthSig(h.active_db_snapshot_sig ?? '0');
+      } catch {
+        if (!alive) return;
+        setServerOffline(true);
+      }
+    };
+
+    void pollHealth();
+    void refreshSubjects();
+    void refreshBulochka(false);
+    void api
+      .getStatsCatalog()
+      .then((res) => {
+        if (!alive) return;
+        setCatalog(res.stats);
+        setNumericFields(res.numeric_fields);
+      })
+      .catch(() => {});
+    void api
+      .getSettings()
+      .then((s) => {
+        if (!alive) return;
+        if (s.h2n_config_dir) {
+          setH2nConfigPathState(s.h2n_config_dir);
+        }
+      })
+      .catch(() => {});
+
+    const timer = window.setInterval(() => {
+      void pollHealth();
+    }, 15_000);
+
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [refreshSubjects, refreshBulochka]);
+
+  const dbMismatch = useMemo(() => {
+    const orig = normalizeDbPath(initial.dbPath);
+    const cur = normalizeDbPath(healthDbPath);
+    return Boolean(orig && cur && orig !== cur);
+  }, [initial.dbPath, healthDbPath]);
+
+  const togglePin = useCallback(() => {
+    if (initial.windowId == null) return;
+    const next = !pinned;
+    setPinned(next);
+    void api.pinDetachedWindow(initial.windowId, next).catch((err: unknown) => {
+      setPinned(!next);
+      notify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось изменить закрепление окна', 'Failed to update always-on-top state')
+      );
+    });
+  }, [pinned, initial.windowId, notify, tr]);
+
+  const openHand: OpenHandFn = useCallback(
+    (handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId) => {
+      viewerSessionRef.current += 1;
+      viewerLoadLockRef.current = false;
+      setLoadingMoreViewerHands(false);
+      setViewerHand({
+        uid: handUid,
+        list: handList.length ? handList : [handUid],
+        previews,
+        targetPlayerId: overrideTargetPlayerId ?? null,
+        aliasId: overrideAliasId ?? null,
+        pager: pager ?? null,
+      });
+    },
+    []
+  );
+
+  const handleLoadMoreViewerHands = useCallback(
+    async (navigateToFirstNew = false): Promise<number | null> => {
+      const cur = viewerHandRef.current;
+      if (!cur?.pager || !cur.pager.hasMore || viewerLoadLockRef.current) return null;
+      const session = viewerSessionRef.current;
+      viewerLoadLockRef.current = true;
+      setLoadingMoreViewerHands(true);
+      try {
+        let nextOffset = cur.pager.nextOffset;
+        let firstNewUid: number | null = null;
+        const maxSteps = navigateToFirstNew ? 3 : 1;
+        const seen = new Set(cur.list);
+        const allAddedUids: number[] = [];
+        const allAddedPreviews: HandPreviewItemDto[] = [];
+        let lastPage: Awaited<ReturnType<HandListPager['loadMore']>> | null = null;
+
+        for (let step = 0; step < maxSteps; step += 1) {
+          const page = await cur.pager.loadMore(nextOffset);
+          if (viewerSessionRef.current !== session) return null;
+          lastPage = page;
+          nextOffset += page.fetchedRawCount;
+          for (const uid of page.uids) {
+            if (!seen.has(uid)) {
+              seen.add(uid);
+              allAddedUids.push(uid);
+              if (firstNewUid == null) firstNewUid = uid;
+            }
+          }
+          allAddedPreviews.push(...page.previews);
+          if (!navigateToFirstNew || firstNewUid != null || !page.hasMore || page.fetchedRawCount === 0) {
+            break;
+          }
+        }
+
+        if (viewerSessionRef.current !== session) return null;
+        if (lastPage) {
+          const finalPage = lastPage;
+          const finalNextOffset = nextOffset;
+          setViewerHand((prev) => {
+            if (!prev || !prev.pager) return prev;
+            const prevSeen = new Set(prev.list);
+            const uniqueNew = allAddedUids.filter((u) => !prevSeen.has(u));
+            const mergedPreviews = prev.previews ? [...prev.previews] : [];
+            const prevPreSeen = new Set(mergedPreviews.map((p) => p.hand_uid));
+            for (const p of allAddedPreviews) {
+              if (!prevPreSeen.has(p.hand_uid)) {
+                prevPreSeen.add(p.hand_uid);
+                mergedPreviews.push(p);
+              }
+            }
+            const nextTotal =
+              prev.pager.totalIsLowerBound || finalPage.totalIsLowerBound
+                ? Math.max(prev.pager.totalCount, finalPage.totalCount)
+                : finalPage.totalCount;
+            const nextIsLowerBound =
+              prev.pager.totalIsLowerBound === false ? false : Boolean(finalPage.totalIsLowerBound);
+            return {
+              ...prev,
+              uid: navigateToFirstNew && firstNewUid != null ? firstNewUid : prev.uid,
+              list: [...prev.list, ...uniqueNew],
+              previews: mergedPreviews.length > 0 ? mergedPreviews : prev.previews,
+              pager: {
+                ...prev.pager,
+                nextOffset: finalNextOffset,
+                totalCount: nextTotal,
+                totalIsLowerBound: nextIsLowerBound,
+                hasMore: finalPage.hasMore,
+              },
+            };
+          });
+        }
+        return firstNewUid;
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error ? err.message : tr('Не удалось догрузить раздачи', 'Failed to load more hands')
+        );
+        return null;
+      } finally {
+        if (viewerSessionRef.current === session) {
+          viewerLoadLockRef.current = false;
+          setLoadingMoreViewerHands(false);
+        }
+      }
+    },
+    [notify, tr]
+  );
+
+  const dbKey = `${healthDbPath ?? 'none'}:${healthSig}`;
+  const dbIdentity = cleanPath(healthDbPath).trim() || 'none';
+  const subjectLabelDisplay =
+    subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
+
+  const targetPlayerId =
+    subjectInfo.spec.kind === 'player' ? subjectInfo.spec.player_id : null;
+
+  const SubjectIcon =
+    subjectInfo.spec.kind === 'alias'
+      ? Users
+      : subjectInfo.spec.kind === 'cohort'
+        ? Layers
+        : User;
+
+  return (
+    <div className="dh-root">
+      <header className="dh-bar">
+        <div className="dh-bar-left" style={{ minWidth: 0, flexShrink: 1 }}>
+          <button
+            type="button"
+            className="pd-btn xs"
+            onClick={() => setPickerOpen(true)}
+            title={tr('Сменить игрока / алиас в этом окне', 'Switch player / alias in this window')}
+          >
+            <SubjectIcon size={12} />
+            <span
+              style={{
+                maxWidth: 220,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {subjectLabelDisplay}
+            </span>
+          </button>
+
+          {filter ? (
+            <span
+              className="pd-badge gold"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+              title={tr('Активный фильтр из основного окна', 'Active filter inherited from main window')}
+            >
+              <Filter size={10} />
+              <span>{tr('Фильтр', 'Filter')}</span>
+              <button
+                type="button"
+                className="pd-btn xs ghost icon-only"
+                style={{ width: 14, height: 14, padding: 0 }}
+                onClick={() => setFilter(null)}
+                aria-label={tr('Сбросить фильтр', 'Clear filter')}
+                title={tr('Сбросить фильтр', 'Clear filter')}
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ) : null}
+        </div>
+
+        <div className="dh-bar-right">
+          <button
+            type="button"
+            className={`pd-btn xs ${syncTabs ? 'active' : 'ghost'}`}
+            aria-pressed={syncTabs}
+            onClick={() => setSyncTabs((v) => !v)}
+            title={tr(
+              'Синхронизировать переключение вкладок попапа между окнами',
+              'Sync popup tab switches across open windows'
+            )}
+          >
+            <Link2 size={12} />
+            <span>{tr('Синхр. вкладок', 'Sync Tabs')}</span>
+          </button>
+
+          {initial.windowId != null ? (
+            <button
+              type="button"
+              className={`pd-btn xs ${pinned ? 'active' : 'ghost'}`}
+              aria-pressed={pinned}
+              onClick={togglePin}
+              title={
+                pinned
+                  ? tr('Открепить поверх всех окон', 'Unpin always on top')
+                  : tr('Закрепить поверх всех окон', 'Pin always on top')
+              }
+            >
+              {pinned ? <PinOff size={13} /> : <Pin size={13} />}
+            </button>
+          ) : null}
+        </div>
+      </header>
+
+      {dbMismatch ? (
+        <div className="dh-warn-banner" role="alert">
+          <AlertTriangle size={14} style={{ flex: 'none' }} />
+          <span>
+            {tr(
+              `Основное окно переключилось на другую базу (${fileBasename(healthDbPath)}). Это окно показывает данные активной базы сервера.`,
+              `Main window switched to a different database (${fileBasename(healthDbPath)}). This window displays data from the active server database.`
+            )}
+          </span>
+        </div>
+      ) : serverOffline ? (
+        <div className="dh-warn-banner" role="alert">
+          <AlertTriangle size={14} style={{ flex: 'none' }} />
+          <span>
+            {tr(
+              'Нет связи с локальным сервером Hand2Note 5 — повторная попытка каждые 15 сек.',
+              'Lost connection to local Hand2Note 5 server — retrying every 15s.'
+            )}
+          </span>
+        </div>
+      ) : null}
+
+      <main className="dh-body dpw-body">
+        <PopupsView
+          visible
+          detachedMode
+          initialPopupId={initial.popupId}
+          initialPageId={initial.pageId}
+          initialZoom={initial.initialZoom}
+          activeDbPath={healthDbPath}
+          syncTabsEnabled={syncTabs}
+          dbLoaded
+          subjectReady
+          dbKey={dbKey}
+          subjectsRev={subjectsRev}
+          totalHands={healthHands}
+          subject={subjectInfo.spec}
+          filter={filter}
+          catalog={catalog}
+          numericFields={numericFields}
+          h2nConfigPath={h2nConfigPath}
+          bulochkaStatus={bulochkaStatus}
+          subjectLabel={subjectLabelDisplay}
+          onCatalogChanged={() => {
+            void api
+              .getStatsCatalog()
+              .then((res) => {
+                setCatalog(res.stats);
+                setNumericFields(res.numeric_fields);
+              })
+              .catch(() => {});
+          }}
+          onOpenHand={openHand}
+          onNotify={notify}
+        />
+      </main>
+
+      <SubjectPickerModal
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        dbKey={dbIdentity}
+        activeSubject={subjectInfo}
+        h2nConfigPath={h2nConfigPath}
+        onChangeH2nConfigPath={setH2nConfigPath}
+        aliases={aliases}
+        cohorts={cohorts}
+        onSelect={setSubjectInfo}
+        onSubjectsChanged={refreshSubjects}
+        onNotify={notify}
+      />
+
+      <HandViewerModal
+        handUid={viewerHand?.uid ?? null}
+        targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
+        aliasId={
+          viewerHand?.aliasId ??
+          (subjectInfo.spec.kind === 'alias' ? subjectInfo.spec.alias_id : null)
+        }
+        activeDbPath={healthDbPath}
+        handList={viewerHand?.list ?? []}
+        handPreviews={viewerHand?.previews}
+        baseOffset={viewerHand?.pager?.baseOffset ?? 0}
+        totalCount={viewerHand?.pager?.totalCount}
+        totalIsLowerBound={viewerHand?.pager?.totalIsLowerBound ?? false}
+        hasMoreHands={viewerHand?.pager?.hasMore ?? false}
+        loadMoreBatchSize={viewerHand?.pager?.pageSize ?? 50}
+        loadingMoreHands={loadingMoreViewerHands}
+        onLoadMoreHands={viewerHand?.pager ? handleLoadMoreViewerHands : undefined}
+        bulochkaStatus={bulochkaStatus}
+        onBulochkaChanged={() => void refreshBulochka(true)}
+        onNavigateHand={(uid) =>
+          setViewerHand((prev) =>
+            prev ? { ...prev, uid } : { uid, list: [uid], targetPlayerId: null, aliasId: null }
+          )
+        }
+        onClose={() => {
+          viewerSessionRef.current += 1;
+          viewerLoadLockRef.current = false;
+          setLoadingMoreViewerHands(false);
+          setViewerHand(null);
+        }}
+        onNotify={notify}
+      />
+
+      <ToastStack
+        toasts={toasts}
+        onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+    </div>
+  );
+};

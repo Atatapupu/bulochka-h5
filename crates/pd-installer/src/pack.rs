@@ -212,6 +212,10 @@ fn collect_clean_app_files(root: &Path, uninstaller: Option<&Path>) -> Vec<(Stri
         "docs/AGENT-RESEARCH-AND-STATS-GUIDE.md".to_string(),
         root.join("docs").join("AGENT-RESEARCH-AND-STATS-GUIDE.md"),
     ));
+    files.push((
+        "LICENSE".to_string(),
+        root.join("LICENSE"),
+    ));
 
     let ui_dist = dist.join("ui").join("dist");
     if !ui_dist.join("index.html").is_file() {

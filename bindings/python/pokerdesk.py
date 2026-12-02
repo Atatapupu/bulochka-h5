@@ -17,7 +17,9 @@ import hashlib
 import json
 import math
 import os
+import queue
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
@@ -547,7 +549,7 @@ def _consume_json(lib: ctypes.CDLL, ptr: Any) -> Dict[str, Any]:
         raw = ctypes.cast(ptr, ctypes.c_char_p).value
         if raw is None:
             raise PokerDeskError("native FFI returned empty string")
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8", errors="replace"))
     finally:
         lib.pd_free_string(ptr)
     if isinstance(data, dict) and data.get("ok") is False:
@@ -696,7 +698,7 @@ class PokerDesk:
         rc = int(self._lib.pd_rollback_upload(h, upload_id))
         if rc < 0:
             err = self._lib.pd_last_error()
-            raise PokerDeskError(err.decode("utf-8") if err else "rollback failed")
+            raise PokerDeskError(err.decode("utf-8", errors="replace") if err else "rollback failed")
         return rc == 1
 
     def compact(self) -> Dict[str, Any]:
@@ -736,7 +738,7 @@ class PokerDesk:
             raise exc_box[0]
         if visited < 0:
             err = self._lib.pd_last_error()
-            raise PokerDeskError(err.decode("utf-8") if err else "pd_iter_player_hands failed")
+            raise PokerDeskError(err.decode("utf-8", errors="replace") if err else "pd_iter_player_hands failed")
         return visited
 
     def scan_hands_raw(
@@ -783,7 +785,7 @@ class PokerDesk:
             raise exc_box[0]
         if visited < 0:
             err = self._lib.pd_last_error()
-            raise PokerDeskError(err.decode("utf-8") if err else "pd_iter_hands failed")
+            raise PokerDeskError(err.decode("utf-8", errors="replace") if err else "pd_iter_hands failed")
         return visited
 
     def iter_player_hands(
@@ -792,24 +794,71 @@ class PokerDesk:
         *,
         batch_size: int = 1024,
     ) -> Iterator[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]]:
-        """Ergonomic Python generator yielding `(HandRec, PlayerHandRec, [EventV2Rec])` tuples.
+        """Streaming Python generator yielding `(HandRec, PlayerHandRec, [EventV2Rec])` tuples.
 
         For maximum throughput over millions of hands, prefer [`scan_player_hands_raw`].
         """
-        buffered: List[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]] = []
+        self._require_open()
+        q: queue.Queue[Any] = queue.Queue(maxsize=4)
+        stop_ev = threading.Event()
+        sentinel = object()
+        worker_err: List[BaseException] = []
 
-        def _collect(items_ptr: Any, count: int) -> bool:
+        def _on_batch(items_ptr: Any, count: int) -> bool:
+            if stop_ev.is_set():
+                return True
+            batch: List[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]] = []
             for i in range(count):
                 it = items_ptr[i]
                 hand_copy = HandRec.from_buffer_copy(it.hand.contents)
                 player_copy = PlayerHandRec.from_buffer_copy(it.player)
                 ev_n = int(it.event_count)
                 evs = [EventV2Rec.from_buffer_copy(it.events[j]) for j in range(ev_n)]
-                buffered.append((hand_copy, player_copy, evs))
-            return False
+                batch.append((hand_copy, player_copy, evs))
+            while not stop_ev.is_set():
+                try:
+                    q.put(batch, timeout=0.05)
+                    return False
+                except queue.Full:
+                    continue
+            return True
 
-        self.scan_player_hands_raw(player_id, _collect, batch_size=batch_size)
-        yield from buffered
+        def _worker() -> None:
+            try:
+                self.scan_player_hands_raw(player_id, _on_batch, batch_size=batch_size)
+            except BaseException as exc:  # pragma: no cover
+                worker_err.append(exc)
+            finally:
+                while True:
+                    try:
+                        q.put(sentinel, timeout=0.05)
+                        break
+                    except queue.Full:
+                        if stop_ev.is_set():
+                            try:
+                                q.get_nowait()
+                            except queue.Empty:
+                                pass
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        try:
+            while True:
+                item = q.get()
+                if item is sentinel:
+                    break
+                for row in item:
+                    yield row
+            if worker_err:
+                raise worker_err[0]
+        finally:
+            stop_ev.set()
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            t.join()
 
     def eval_stats(
         self,
@@ -1164,7 +1213,7 @@ class PokerDesk:
 
     def run_antifraud(
         self,
-        profile: str = "pd-core-screen",
+        profile: str = "wpn-mtt-v4",
         *,
         min_hands: Optional[int] = None,
         options: Optional[Dict[str, Any]] = None,
