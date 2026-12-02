@@ -14,9 +14,9 @@ use crate::error::{AntiFraudError, Result};
 use crate::stats_math::HonestSummary;
 use pd_model::{Room, Street};
 use pd_stats::{
-    default_registry, portrait_cubes_pack, query_stat_hands, ActionMask, CmpOp, DrilldownFilter,
-    ExpressionStatDef, HandSet, NumericField, PlainStatDef, PortraitGroup, Pred, QueryFilter,
-    StatEngine, StatRegistry, StatResult, StatScope, Subject,
+    default_registry, portrait_cubes_pack, ActionMask, CmpOp, DrilldownFilter, ExpressionStatDef,
+    HandSet, NumericField, PlainStatDef, PortraitGroup, Pred, QueryFilter, StatEngine,
+    StatRegistry, StatResult, StatScope, Subject,
 };
 use pd_storage::Database;
 use serde::{Deserialize, Serialize};
@@ -1149,6 +1149,23 @@ pub fn run_profile(
     registry_override: Option<&StatRegistry>,
     opts: &RunProfileOptions,
 ) -> Result<AntiFraudRunReport> {
+    run_profile_cancellable(db, profile, registry_override, opts, &|| false)
+}
+
+/// Cancellable variant of [`run_profile`] checking `is_cancelled()` across stats, candidates, and evidence fetch.
+pub fn run_profile_cancellable<F>(
+    db: &Database,
+    profile: &AntiFraudProfile,
+    registry_override: Option<&StatRegistry>,
+    opts: &RunProfileOptions,
+    is_cancelled: &F,
+) -> Result<AntiFraudRunReport>
+where
+    F: Fn() -> bool + Sync,
+{
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let compiled = compile_profile(profile)?;
     let default_reg = antifraud_registry();
     let reg = registry_override.unwrap_or(&default_reg);
@@ -1179,6 +1196,9 @@ pub fn run_profile(
     let mut candidates = Vec::new();
     let mut players_scanned = 0u64;
     for p in all_players {
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+        }
         if let Some(set) = &filter_set {
             if !set.contains(&p.player_id) {
                 continue;
@@ -1208,19 +1228,23 @@ pub fn run_profile(
     let batch_stats = if stat_ids.is_empty() || candidates.is_empty() {
         HashMap::new()
     } else {
-        StatEngine::compute_per_player(
+        StatEngine::compute_per_player_cancellable(
             db,
             reg,
             query,
             &stat_ids,
             min_hands,
             Some(&cand_id_set),
+            is_cancelled,
         )?
     };
     let empty_stats: HashMap<String, StatResult> = HashMap::new();
 
     let mut rows: Vec<PlayerLayerVerdict> = Vec::with_capacity(candidates.len());
     for (p, hc) in candidates {
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+        }
         let stats = batch_stats.get(&p.player_id).unwrap_or(&empty_stats);
         let values = extract_profile_values(&compiled, stats);
         let verdict = evaluate_layers(&values, &compiled.layers);
@@ -1229,7 +1253,7 @@ pub fn run_profile(
         let mut evidence_hand_uids = Vec::new();
         if max_ev > 0 && (verdict.passed_all_layers || verdict.reduce) {
             if let Some(ev_stat) = evidence_stat_id {
-                if let Ok(dd) = query_stat_hands(
+                match pd_stats::query_stat_hands_cancellable(
                     db,
                     reg,
                     &Subject::player(p.player_id),
@@ -1240,9 +1264,19 @@ pub fn run_profile(
                     &DrilldownFilter::none(),
                     max_ev,
                     0,
+                    is_cancelled,
                 ) {
-                    evidence_hand_uids = dd.hands.into_iter().map(|e| e.hand_uid).collect();
+                    Ok(dd) => {
+                        evidence_hand_uids = dd.hands.into_iter().map(|e| e.hand_uid).collect();
+                    }
+                    Err(pd_stats::StatsError::Cancelled) => {
+                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                    }
+                    Err(_) => {}
                 }
+            }
+            if is_cancelled() {
+                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
             }
             if evidence_hand_uids.is_empty() {
                 evidence_hand_uids =
@@ -1344,12 +1378,31 @@ pub fn evaluate_player_portrait(
     player_id: u64,
     query: &QueryFilter,
 ) -> Result<PlayerPortrait> {
+    evaluate_player_portrait_cancellable(db, player_id, query, &|| false)
+}
+
+pub fn evaluate_player_portrait_cancellable<F: Fn() -> bool + Sync>(
+    db: &Database,
+    player_id: u64,
+    query: &QueryFilter,
+    is_cancelled: &F,
+) -> Result<PlayerPortrait> {
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let info = db
         .get_player(player_id)?
         .ok_or_else(|| AntiFraudError::PlayerNotFound(format!("player_id={player_id}")))?;
     let pack = portrait_cubes_pack();
     let key_refs: Vec<&str> = pack.stat_keys.iter().map(String::as_str).collect();
-    let results = StatEngine::compute(db, &pack.registry, &Subject::player(player_id), query, &key_refs)?;
+    let results = StatEngine::compute_cancellable(
+        db,
+        &pack.registry,
+        &Subject::player(player_id),
+        query,
+        &key_refs,
+        is_cancelled,
+    )?;
     let hands = db.player_hand_count(player_id);
     let room = Room::from_u8(info.room_id);
     let mark = db.get_player_mark(room, &info.name)?;

@@ -1169,4 +1169,62 @@ Seat 2: Villain (big blind) folded on the pre-flop
         let raw_wmx = crate::parse_hand_auto(wmx_mtt).expect("parse winamax Kokoro MTT");
         assert_eq!(raw_wmx.format, GameFormat::Mtt);
     }
+
+    #[test]
+    fn wave4_parser_utf8_bounds_overflow_and_blinds_perf() {
+        assert!(!common::table_has_prefix("Я", "ABC"));
+        assert!(!common::table_has_prefix("Table 'Я'", "ABC"));
+        assert!(!common::table_has_prefix("Table: 'é'", "EUR"));
+        assert!(common::table_has_prefix("Table 'Яблоко 1'", "Яблоко"));
+
+        assert_eq!(common::parse_level(&"M".repeat(100)), i16::MAX);
+        assert_eq!(
+            common::parse_timestamp_utc("2026/05/01 12:00:00 +99:99"),
+            common::parse_timestamp_utc("2026/05/01 12:00:00 UTC")
+        );
+
+        let t0 = std::time::Instant::now();
+        let evil = format!("{}(50/100)", "(".repeat(50_000));
+        assert_eq!(
+            common::parse_blinds_paren(&evil),
+            Some((50 * UNIT_SCALE, 100 * UNIT_SCALE, 0))
+        );
+        assert!(
+            t0.elapsed().as_millis() < 200,
+            "parse_blinds_paren took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let mut extra_seats = String::new();
+        for s in 3..=34u8 {
+            extra_seats.push_str(&format!("Seat {s}: Extra{s} (10000)\n"));
+        }
+        let wmx_malformed = format!(
+            "Winamax Poker - Tournament \"Hardening\" buyIn: 9€ + 1€ level: 1 - HandId: #999000111-1-1777636800 - Holdem no limit (50/100) - 2026/05/01 12:00:00 UTC\n\
+Table: 'Hardening(999000111)#001' 6-max (real money) Seat #1 is the button\n\
+Seat 1: Hero (10000)\n\
+Seat 1: Dup (10000)\n\
+Seat 99: Ghost (10000)\n\
+Seat 2: Villain (10000)\n\
+{extra_seats}\
+*** ANTE/BLINDS ***\n\
+Hero posts small blind 50\n\
+Villain posts big blind 100\n\
+Dealt to Hero [As Ah]\n\
+*** PRE-FLOP ***\n\
+Hero raises 150 to 250\n\
+Villain folds\n\
+*** SUMMARY ***\n\
+Total pot 350 | No rake\n\
+Seat 1: Hero (small blind) (button) won 350\n\
+Seat 2: Villain (big blind) folded on the pre-flop\n"
+        );
+        let parsed = crate::parse_hand_auto(&wmx_malformed)
+            .expect("malformed Winamax seat numbers must parse without panicking");
+        assert!(parsed.seats.len() <= 31, "seats must be capped <= 31, got {}", parsed.seats.len());
+        assert!(
+            parsed.seats.iter().all(|s| s.seat_no > 0 && s.seat_no < 32 && s.player_name != "Ghost" && s.player_name != "Dup"),
+            "Seat 99 and duplicate Seat 1 must be ignored"
+        );
+    }
 }

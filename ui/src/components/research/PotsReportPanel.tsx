@@ -347,6 +347,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [result, setResult] = useState<PotReportResult | null>(null);
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
+  const saveAbortRef = useRef<AbortController | null>(null);
   const reportSeqRef = useRef(0);
   const handsSeqRef = useRef(0);
   const loadingRef = useRef(false);
@@ -538,10 +539,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     handsSeqRef.current += 1;
     reportAbortRef.current?.abort();
     reportAbortRef.current = null;
+    saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
     handsAbortRef.current?.abort();
     handsAbortRef.current = null;
     appendAbortRef.current?.abort();
     appendAbortRef.current = null;
+    setSaving(false);
     setHandsLoading(false);
     setHandsLoadingMore(false);
   }, []);
@@ -1121,6 +1125,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     e.preventDefault();
     const nm = saveName.trim();
     if (!nm) return;
+    saveAbortRef.current?.abort();
+    const ac = new AbortController();
+    saveAbortRef.current = ac;
     setSaving(true);
     try {
       if (saveModalMode === 'run') {
@@ -1132,7 +1139,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           title: nm,
           folder: saveFolder.trim(),
         });
-        const res = await api.computePotsReport(req);
+        const res = await api.computePotsReport(req, ac.signal);
+        if (ac.signal.aborted) return;
         if (res.saved_run_id != null) {
           onSavedRun?.(res.saved_run_id);
         }
@@ -1152,6 +1160,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           description: saveDesc.trim(),
           folder: saveFolder.trim(),
         });
+        if (ac.signal.aborted) return;
         onSavedPreset?.();
         onNotify(
           'good',
@@ -1163,12 +1172,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       }
       setSaveModalMode(null);
     } catch (err: unknown) {
+      if (ac.signal.aborted) return;
       onNotify(
         'bad',
         err instanceof Error ? err.message : tr('Ошибка сохранения', 'Save failed')
       );
     } finally {
-      setSaving(false);
+      if (saveAbortRef.current === ac) {
+        saveAbortRef.current = null;
+        setSaving(false);
+      }
     }
   };
 
@@ -1277,6 +1290,20 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 <Play size={12} />
                 {loading ? tr('Считаю…', 'Running…') : tr('Обновить', 'Run')}
               </button>
+              {loading ? (
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  onClick={() => {
+                    abortAllRequests();
+                    setLoading(false);
+                  }}
+                  title={tr('Отменить расчёт отчёта', 'Cancel report calculation')}
+                >
+                  <X size={12} />
+                  {tr('Отмена', 'Cancel')}
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="pd-btn xs"

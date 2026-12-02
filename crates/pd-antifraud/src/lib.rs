@@ -18,34 +18,37 @@ pub mod similarity;
 pub mod stats_math;
 
 pub use behavioral::{
-    detect_account_changes, detect_chipdump_softplay, detect_coseat, AccountChangeCandidate,
-    AccountChangeConfig, AccountChangeReport, ChipdumpCandidate, ChipdumpSoftplayConfig,
-    ChipdumpSoftplayReport, CoseatComponent, CoseatConfig, CoseatEdge, CoseatReport,
-    SoftplayCandidate,
+    detect_account_changes, detect_chipdump_softplay, detect_chipdump_softplay_cancellable,
+    detect_coseat, detect_coseat_cancellable, AccountChangeCandidate, AccountChangeConfig,
+    AccountChangeReport, ChipdumpCandidate, ChipdumpSoftplayConfig, ChipdumpSoftplayReport,
+    CoseatComponent, CoseatConfig, CoseatEdge, CoseatReport, SoftplayCandidate,
 };
 pub use cohorts::{
-    evaluate_and_save_dynamic_cohort, evaluate_dynamic_cohort, parse_cohort_rule_expr,
+    evaluate_and_save_dynamic_cohort, evaluate_and_save_dynamic_cohort_cancellable,
+    evaluate_dynamic_cohort, evaluate_dynamic_cohort_cancellable, parse_cohort_rule_expr,
     CohortEvalReport, CohortMemberSummary, CohortMetric, CohortRule,
 };
 pub use error::{AntiFraudError, Result};
 pub use layers::{
     antifraud_registry, builtin_profiles, compile_profile, evaluate_layers,
-    evaluate_player_portrait, extract_profile_values, extract_value, load_or_builtin_profile,
-    run_profile, validate_profile, AntiFraudProfile, AntiFraudRunReport, CompiledProfile, LayerOp,
-    LayerRule, LayerVerdict, LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict, PlayerPortrait,
-    PortraitAxisValue, ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec, ValueSpec,
-    ValueSpecObj,
+    evaluate_player_portrait, evaluate_player_portrait_cancellable, extract_profile_values,
+    extract_value, load_or_builtin_profile, run_profile, run_profile_cancellable, validate_profile,
+    AntiFraudProfile, AntiFraudRunReport, CompiledProfile, LayerOp, LayerRule, LayerVerdict,
+    LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict, PlayerPortrait, PortraitAxisValue,
+    ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec, ValueSpec, ValueSpecObj,
 };
 pub use research::{
-    build_spot_map, build_subjects_compare, save_research_run, CompareStatRowSpec,
-    CompareSubjectSpec, ResearchCell, SpotMapAxisItem, SpotMapBinding, SpotMapPayload, SpotMapSpec,
-    SubjectsComparePayload, SubjectsCompareRow, SubjectsCompareSpec,
+    build_spot_map, build_subjects_compare, build_subjects_compare_cancellable, save_research_run,
+    CompareStatRowSpec, CompareSubjectSpec, ResearchCell, SpotMapAxisItem, SpotMapBinding,
+    SpotMapPayload, SpotMapSpec, SubjectsComparePayload, SubjectsCompareRow, SubjectsCompareSpec,
 };
 pub use similarity::{
     chi2_mixed_cells, compare_players, compare_players_in_db, extract_fingerprints_batch,
-    extract_player_fingerprint, thin_cells_to_match, thinning_null_test, ComponentSimilarity,
-    MixedCellTestResult, PairwiseSimilarityReport, PlayerFingerprint, SimilarityConfig,
-    ThinningConfig, ThinningModule, ThinningNullReport, POST_STAT_KEYS, PRE_STAT_KEYS,
+    extract_fingerprints_batch_cancellable, extract_player_fingerprint,
+    extract_player_fingerprint_cancellable, thin_cells_to_match, thinning_null_test,
+    ComponentSimilarity, MixedCellTestResult, PairwiseSimilarityReport, PlayerFingerprint,
+    SimilarityConfig, ThinningConfig, ThinningModule, ThinningNullReport, POST_STAT_KEYS,
+    PRE_STAT_KEYS,
 };
 pub use stats_math::{
     chi2_sf, ln_gamma, normal_p_two_sided, round_opt, sample_hypergeometric,
@@ -638,5 +641,62 @@ mod tests {
         )
         .unwrap();
         assert!(af_rep.players_meeting_min_hands >= 4);
+
+        // Regression checks for cooperative cancellation across all AntiFraud entrypoints.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        assert!(matches!(
+            evaluate_player_portrait_cancellable(&db, old_id, &QueryFilter::new(), &|| true),
+            Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
+        ));
+        assert!(matches!(
+            extract_player_fingerprint_cancellable(&db, old_id, &QueryFilter::new(), &|| true),
+            Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
+        ));
+        let fp_calls = AtomicUsize::new(0);
+        let fp_batch_res = extract_fingerprints_batch_cancellable(
+            &db,
+            &[old_id, new_id, donor_id],
+            &QueryFilter::new(),
+            &|| fp_calls.fetch_add(1, Ordering::Relaxed) >= 2,
+        );
+        assert!(matches!(
+            fp_batch_res,
+            Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
+        ));
+
+        for focus in [Some(vec![donor_id, recv_id]), None] {
+            let cs_calls = AtomicUsize::new(0);
+            let cs_res = detect_coseat_cancellable(
+                &db,
+                &CoseatConfig {
+                    min_shared_hands: 1,
+                    min_ratio: 0.0,
+                    focus_player_ids: focus.clone(),
+                    ..Default::default()
+                },
+                &|| cs_calls.fetch_add(1, Ordering::Relaxed) >= 1,
+            );
+            assert!(
+                matches!(cs_res, Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))),
+                "expected detect_coseat_cancellable cancel for focus={focus:?}"
+            );
+
+            let cd_calls = AtomicUsize::new(0);
+            let cd_res = detect_chipdump_softplay_cancellable(
+                &db,
+                &ChipdumpSoftplayConfig {
+                    min_shared_hands: 1,
+                    min_h2h_pots: 1,
+                    min_chipdump_z: 0.0,
+                    focus_player_ids: focus.clone(),
+                    ..Default::default()
+                },
+                &|| cd_calls.fetch_add(1, Ordering::Relaxed) >= 1,
+            );
+            assert!(
+                matches!(cd_res, Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))),
+                "expected detect_chipdump_softplay_cancellable cancel for focus={focus:?}"
+            );
+        }
     }
 }

@@ -4,7 +4,7 @@ use crate::dto::{
     sizing_basis_str, street_str, FilterSpec, StatSummaryDto, SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::state::AppState;
+use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, State};
 use axum::Json;
 pub use pd_h2n::resolve_stat_id_in_registry;
@@ -14,14 +14,16 @@ pub use pd_stats::{
     compile_custom_stats_two_pass, CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
 };
 use pd_stats::{
-    combo_169_label, compute_cell_distribution_with_hands, is_identity_value_expr,
-    query_stat_hands_with_minus_set, BxCounts, CellDistributionRequest, DrilldownEntry,
-    DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec, InlineDrilldownSpec,
-    Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, SizingBasis, StatDef, StatEngine,
-    StatRegistry, StatScope, StatValueMode, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
+    combo_169_label, compute_cell_distribution_with_hands_cancellable, is_identity_value_expr,
+    query_stat_hands_with_minus_set_cancellable, BxCounts, CellDistributionRequest,
+    DrilldownEntry, DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec,
+    InlineDrilldownSpec, Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, SizingBasis,
+    StatDef, StatEngine, StatRegistry, StatScope, StatValueMode, H2N_STRENGTH_META,
+    H2N_STRENGTH_SLOTS,
 };
 use pd_storage::Database;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -48,72 +50,78 @@ pub struct StatsCatalogResponse {
 pub async fn stats_catalog(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<StatsCatalogResponse>> {
-    let reg = state.build_registry_with_custom_stats();
-    let mut stats = Vec::with_capacity(reg.len());
-    for id in reg.all_ids() {
-        if let Some(def) = reg.get(id) {
-            match def {
-                StatDef::Plain(p) => {
-                    let vm = match p.value_mode {
-                        StatValueMode::Frequency => "frequency_pct",
-                        StatValueMode::Mean { .. } => "mean",
-                        StatValueMode::Count => "count",
-                    };
-                    stats.push(CatalogStatDto {
-                        id: p.id.clone(),
-                        group: p.group.clone(),
-                        kind: "plain",
-                        scope: Some(format!("{:?}", p.scope)),
-                        value_mode: vm,
-                        description: p.description.clone(),
-                    });
-                }
-                StatDef::Expression(e) => {
-                    stats.push(CatalogStatDto {
-                        id: e.id.clone(),
-                        group: e.group.clone(),
-                        kind: "expression",
-                        scope: None,
-                        value_mode: "expression",
-                        description: e.description.clone(),
-                    });
+    let resp = tokio::task::spawn_blocking(move || -> StatsCatalogResponse {
+        let reg = state.build_registry_with_custom_stats();
+        let mut stats = Vec::with_capacity(reg.len());
+        for id in reg.all_ids() {
+            if let Some(def) = reg.get(id) {
+                match def {
+                    StatDef::Plain(p) => {
+                        let vm = match p.value_mode {
+                            StatValueMode::Frequency => "frequency_pct",
+                            StatValueMode::Mean { .. } => "mean",
+                            StatValueMode::Count => "count",
+                        };
+                        stats.push(CatalogStatDto {
+                            id: p.id.clone(),
+                            group: p.group.clone(),
+                            kind: "plain",
+                            scope: Some(format!("{:?}", p.scope)),
+                            value_mode: vm,
+                            description: p.description.clone(),
+                        });
+                    }
+                    StatDef::Expression(e) => {
+                        stats.push(CatalogStatDto {
+                            id: e.id.clone(),
+                            group: e.group.clone(),
+                            kind: "expression",
+                            scope: None,
+                            value_mode: "expression",
+                            description: e.description.clone(),
+                        });
+                    }
                 }
             }
         }
-    }
 
-    let numeric_fields = vec![
-        "eff_stack",
-        "own_stack",
-        "eff_stack_vpiped",
-        "pairwise_stack",
-        "starting_stack",
-        "pot_before_bb",
-        "street_initial_pot_bb",
-        "spr",
-        "to_call_bb",
-        "amount_bb",
-        "effective_amount_bb",
-        "open_to_bb",
-        "size_to_pot_pct",
-        "size_to_pot_bp",
-        "raise_x",
-        "facing_bet_bb",
-        "n_bets",
-        "n_callers",
-        "n_players",
-        "n_flop",
-        "n_active",
-        "time_ms",
-        "net_bb",
-        "ev_net_bb",
-        "ev_from_node_bb",
-    ];
+        let numeric_fields = vec![
+            "eff_stack",
+            "own_stack",
+            "eff_stack_vpiped",
+            "pairwise_stack",
+            "starting_stack",
+            "pot_before_bb",
+            "street_initial_pot_bb",
+            "spr",
+            "to_call_bb",
+            "amount_bb",
+            "effective_amount_bb",
+            "open_to_bb",
+            "size_to_pot_pct",
+            "size_to_pot_bp",
+            "raise_x",
+            "facing_bet_bb",
+            "n_bets",
+            "n_callers",
+            "n_players",
+            "n_flop",
+            "n_active",
+            "time_ms",
+            "net_bb",
+            "ev_net_bb",
+            "ev_from_node_bb",
+        ];
 
-    Ok(Json(StatsCatalogResponse {
-        stats,
-        numeric_fields,
-    }))
+        StatsCatalogResponse {
+            stats,
+            numeric_fields,
+        }
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
+
+    Ok(Json(resp))
 }
 
 // ============================================================================
@@ -984,9 +992,26 @@ pub async fn inspect_stat(
     };
     let limit = req.limit.unwrap_or(50).clamp(1, 2000);
     let offset = req.offset.unwrap_or(0);
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("stat inspect cancelled by client"));
+    }
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<InspectStatResponse> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("stat inspect cancelled by client"));
+        }
         state_cl.sync_external_config_changes();
+        let start_epoch = state_cl.cache_epoch.load(Ordering::Acquire);
         // Resolve the compiled popup registry (supports ALL H2N3 popup filters & expressions,
         // canonical stats, and saved custom stats — even if caller omitted `popup_id` for an H2N3 stat!).
         let cached_popup = match req.popup_id {
@@ -1074,7 +1099,14 @@ pub async fn inspect_stat(
         };
 
         if !has_plain_deps {
-            let results = StatEngine::compute(&db, registry, &subject, &qf, &[resolved_stat_id.as_str()])?;
+            let results = StatEngine::compute_cancellable(
+                &db,
+                registry,
+                &subject,
+                &qf,
+                &[resolved_stat_id.as_str()],
+                &is_aborted,
+            )?;
             let stat_res = results
                 .get(&resolved_stat_id)
                 .ok_or_else(|| ApiError::internal("expression stat produced no result"))?;
@@ -1131,7 +1163,7 @@ pub async fn inspect_stat(
             .map(|mid| (mid, minus_hand_set.unwrap_or(hand_set)));
 
         if req.hands_only {
-            let dd = query_stat_hands_with_minus_set(
+            let dd = query_stat_hands_with_minus_set_cancellable(
                 &db,
                 registry,
                 &subject,
@@ -1142,6 +1174,7 @@ pub async fn inspect_stat(
                 &dd_filter,
                 limit,
                 offset,
+                &is_aborted,
             )?;
             let items: Vec<DrilldownHandDto> = dd
                 .hands
@@ -1190,8 +1223,10 @@ pub async fn inspect_stat(
                 expression_formula: None,
                 expression_components: Vec::new(),
             };
-            if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
-                icache.insert(inspect_cache_key, resp.clone());
+            if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
+                if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
+                    icache.insert(inspect_cache_key, resp.clone());
+                }
             }
             return Ok(resp);
         }
@@ -1215,7 +1250,7 @@ pub async fn inspect_stat(
                     }
                 }
                 let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
-                let res_map = StatEngine::compute(&db, registry, &subject, &qf, &refs)?;
+                let res_map = StatEngine::compute_cancellable(&db, registry, &subject, &qf, &refs, &is_aborted)?;
                 let main_res = res_map.get(&resolved_stat_id).cloned().unwrap_or_else(|| {
                     pd_stats::StatResult::from_expression(resolved_stat_id.clone(), None)
                 });
@@ -1275,8 +1310,10 @@ pub async fn inspect_stat(
                     }),
                     expression_components: components,
                 };
-                if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
-                    icache.insert(inspect_cache_key, resp.clone());
+                if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
+                    if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
+                        icache.insert(inspect_cache_key, resp.clone());
+                    }
                 }
                 return Ok(resp);
             }
@@ -1303,7 +1340,7 @@ pub async fn inspect_stat(
             None
         };
 
-        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands(
+        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_cancellable(
             &db,
             registry,
             &subject,
@@ -1311,6 +1348,7 @@ pub async fn inspect_stat(
             &resolved_stat_id,
             &build_h2n_distribution_request(&sizing_cfg),
             inline_spec.as_ref(),
+            &is_aborted,
         )?;
 
         // Automatically align drilldown sizing direction with the exact histogram mode computed by `dist`.
@@ -1325,7 +1363,7 @@ pub async fn inspect_stat(
 
         let dd = match inline_dd_opt {
             Some(dd) => dd,
-            None => query_stat_hands_with_minus_set(
+            None => query_stat_hands_with_minus_set_cancellable(
                 &db,
                 registry,
                 &subject,
@@ -1336,6 +1374,7 @@ pub async fn inspect_stat(
                 &dd_filter,
                 limit,
                 offset,
+                &is_aborted,
             )?,
         };
 
@@ -1547,8 +1586,10 @@ pub async fn inspect_stat(
             expression_formula: None,
             expression_components: Vec::new(),
         };
-        if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
-            icache.insert(inspect_cache_key, resp.clone());
+        if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
+            if let Ok(mut icache) = state_cl.inspect_stat_cache.lock() {
+                icache.insert(inspect_cache_key, resp.clone());
+            }
         }
         Ok(resp)
     })
@@ -1597,10 +1638,26 @@ pub async fn preview_stat(
     Json(req): Json<PreviewStatRequest>,
 ) -> ApiResult<Json<PreviewStatResponse>> {
     let (_p, db_arc) = state.active_db()?;
-    let state_cl = state.clone();
     let sample_limit = req.sample_limit.unwrap_or(10).clamp(1, 100);
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("stat preview cancelled by client"));
+    }
+    let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PreviewStatResponse> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("stat preview cancelled by client"));
+        }
         let t0 = Instant::now();
         let mut reg = state_cl.build_registry_with_custom_stats();
         let db = db_arc
@@ -1638,13 +1695,14 @@ pub async fn preview_stat(
             (id, "frequency_pct")
         };
 
-        let results = StatEngine::compute(&db, &reg, &subject, &qf, &[stat_id.as_str()])?;
+        let results =
+            StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &[stat_id.as_str()], &is_aborted)?;
         let res = results
             .get(&stat_id)
             .ok_or_else(|| ApiError::internal("stat preview produced no result"))?;
         let stat_dto = StatSummaryDto::from_result(res, metric, 2);
 
-        let (action_hands, miss_hands, action_total, miss_total) = match query_stat_hands_with_minus_set(
+        let (action_hands, miss_hands, action_total, miss_total) = match query_stat_hands_with_minus_set_cancellable(
             &db,
             &reg,
             &subject,
@@ -1655,9 +1713,10 @@ pub async fn preview_stat(
             &DrilldownFilter::none(),
             sample_limit,
             0,
+            &is_aborted,
         ) {
             Ok(act_dd) => {
-                let miss_dd = query_stat_hands_with_minus_set(
+                let miss_dd = query_stat_hands_with_minus_set_cancellable(
                     &db,
                     &reg,
                     &subject,
@@ -1668,6 +1727,7 @@ pub async fn preview_stat(
                     &DrilldownFilter::none(),
                     sample_limit,
                     0,
+                    &is_aborted,
                 )?;
                 let act_items = act_dd
                     .hands
@@ -1686,6 +1746,7 @@ pub async fn preview_stat(
                 };
                 (act_items, miss_items, act_tot, miss_tot)
             }
+            Err(e @ pd_stats::StatsError::Cancelled) => return Err(e.into()),
             Err(_) => {
                 let (act_tot, miss_tot) = if is_expr_mode {
                     (0, 0)
@@ -1927,6 +1988,92 @@ pub struct StatsByPlayerResponse {
     pub players: Vec<PlayerStatsRowDto>,
 }
 
+fn try_stats_by_player_summary_fast_path(
+    db: &Database,
+    resolved_ids: &[(String, String)],
+    query_filter: &pd_stats::QueryFilter,
+    min_hands: u64,
+    only_pids: Option<&std::collections::HashSet<u64>>,
+) -> Option<Vec<PlayerStatsRowDto>> {
+    if !query_filter.is_unfiltered_for_summary() || db.count_player_summaries().unwrap_or(0) == 0 {
+        return None;
+    }
+    let all_supported = resolved_ids.iter().all(|(_, rid)| {
+        rid.eq_ignore_ascii_case("HANDS")
+            || rid.eq_ignore_ascii_case("BB_PER_100")
+            || rid.eq_ignore_ascii_case("EV_BB_PER_100")
+    });
+    if !all_supported {
+        return None;
+    }
+
+    let summary_rows: Vec<(u64, pd_storage::PlayerSummaryRecord)> = if let Some(pids) = only_pids {
+        let mut out = Vec::with_capacity(pids.len());
+        for &pid in pids {
+            if let Ok(Some(s)) = db.get_player_summary(pid) {
+                if s.hands > 0 && s.hands >= min_hands {
+                    out.push((pid, s));
+                }
+            }
+        }
+        out
+    } else {
+        let page = db
+            .query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                room_id: None,
+                name_contains: None,
+                min_hands: Some(min_hands.max(1)),
+                sort_by: "hands",
+                limit: 5_000_000,
+                offset: 0,
+            })
+            .ok()?;
+        page.rows
+            .into_iter()
+            .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
+            .map(|r| (r.player_id, r.summary))
+            .collect()
+    };
+
+    let mut rows = Vec::with_capacity(summary_rows.len());
+    for (pid, s) in summary_rows {
+        let (room, name) = db
+            .player_name(pid)
+            .map(|(r, n)| (r.as_str().to_string(), n.to_string()))
+            .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
+        let mut stats_out = std::collections::BTreeMap::new();
+        for (raw_key, rid) in resolved_ids {
+            let val = if rid.eq_ignore_ascii_case("HANDS") {
+                Some(s.hands as f64)
+            } else if rid.eq_ignore_ascii_case("BB_PER_100") {
+                Some((s.net_bb_sum / (s.hands as f64)) * 100.0)
+            } else {
+                Some((s.ev_bb_sum / (s.hands as f64)) * 100.0)
+            };
+            stats_out.insert(
+                raw_key.clone(),
+                PlayerStatCellDto {
+                    value: val,
+                    pct: None,
+                    actions: s.hands,
+                    opps: s.hands,
+                    ev_from_node_bb_total: s.ev_bb_sum,
+                    net_bb_total: s.net_bb_sum,
+                },
+            );
+        }
+        rows.push(PlayerStatsRowDto {
+            player_id: pid,
+            room,
+            name,
+            hands: s.hands,
+            stats: stats_out,
+        });
+    }
+    rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+    Some(rows)
+}
+
 pub async fn stats_by_player(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StatsByPlayerRequest>,
@@ -1938,9 +2085,25 @@ pub async fn stats_by_player(
         return Err(ApiError::bad_request("maximum 200 stats per by-player scan"));
     }
     let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
+    }
     let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StatsByPlayerResponse> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
+        }
         let t0 = Instant::now();
         let (reg, resolved_ids): (StatRegistry, Vec<(String, String)>) =
             if let Some(pid) = req.popup_id {
@@ -1978,6 +2141,9 @@ pub async fn stats_by_player(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        if is_aborted() {
+            return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
+        }
         let query_filter = build_query_filter(req.filter.as_ref())?;
         let min_hands = req.min_hands.unwrap_or(0);
         let only_pids: Option<std::collections::HashSet<u64>> = req
@@ -1986,14 +2152,30 @@ pub async fn stats_by_player(
             .filter(|v| !v.is_empty())
             .map(|v| v.iter().copied().collect());
 
+        if let Some(rows) = try_stats_by_player_summary_fast_path(
+            &db,
+            &resolved_ids,
+            &query_filter,
+            min_hands,
+            only_pids.as_ref(),
+        ) {
+            let total_players = rows.len();
+            return Ok(StatsByPlayerResponse {
+                eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                total_players,
+                players: rows,
+            });
+        }
+
         let id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
-        let by_player = StatEngine::compute_per_player(
+        let by_player = StatEngine::compute_per_player_cancellable(
             &db,
             &reg,
             &query_filter,
             &id_refs,
             min_hands,
             only_pids.as_ref(),
+            &is_aborted,
         )?;
 
         // Fetch total hands per player for ONLY the returned player_ids when small (avoids 5M full-table read!)

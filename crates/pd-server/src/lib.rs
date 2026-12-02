@@ -5988,4 +5988,462 @@ Board [Ts 7s 2c 4d Jd]
 
         srv_handle.abort();
     }
+
+    #[tokio::test]
+    async fn wave3a_evaluate_popup_no_hands_injection_and_exact_totals() {
+        let tmp = TempDir::new("w3a_pop_no_hands");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("w3a.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+        let create_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true
+            })),
+        )
+        .await;
+        assert_eq!(create_db.status, 200);
+
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["hands_inserted"], 3);
+
+        // Create a popup containing ONLY a postflop stat (CBET_FLOP) — no HandsCounter!
+        let add_pop = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "new_popup_name": "PostflopOnly",
+                "new_page_title": "FlopTab",
+                "stat_id": "CBET_FLOP"
+            })),
+        )
+        .await;
+        assert_eq!(add_pop.status, 200);
+        let popup_id = add_pop.json()["popup_id"].as_i64().unwrap();
+
+        // Direct invariant check: collect_popup_stat_ids must NOT inject "HANDS".
+        let check_state =
+            AppState::new_with_config_path(ServerConfig::default(), cfg_path.clone()).unwrap();
+        let cached = check_state.load_cached_popup(popup_id).unwrap();
+        let collected = crate::handlers_popups::collect_popup_stat_ids(&cached, None);
+        assert!(
+            !collected.iter().any(|s| s.eq_ignore_ascii_case("HANDS")),
+            "collect_popup_stat_ids must not inject HANDS unconditionally: {collected:?}"
+        );
+        assert_eq!(collected, vec!["CBET_FLOP".to_string()]);
+
+        let pl = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        let hero_id = pl.json()["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Hero")
+            .unwrap()["player_id"]
+            .as_u64()
+            .unwrap();
+
+        // Unfiltered evaluate: exact O(1) total_hands == 3 + exact CBET_FLOP cell (1/2 = 50%).
+        let ev_unfiltered = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{popup_id}/evaluate"),
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_id }
+            })),
+        )
+        .await;
+        assert_eq!(ev_unfiltered.status, 200);
+        let ev_u_j = ev_unfiltered.json();
+        assert_eq!(ev_u_j["total_hands"], 3);
+        let cells_u = ev_u_j["cells"].as_object().unwrap();
+        assert!(
+            cells_u
+                .values()
+                .any(|c| c["stat_id"] == "CBET_FLOP" && c["actions"] == 1 && c["opps"] == 2),
+            "expected CBET_FLOP 1/2 in unfiltered cells: {cells_u:?}"
+        );
+
+        // Filtered evaluate (high stakes): falls back to HANDS for exact filtered total_hands == 0.
+        let ev_filtered_zero = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{popup_id}/evaluate"),
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_id },
+                "filter": { "min_bb": 5.0 }
+            })),
+        )
+        .await;
+        assert_eq!(ev_filtered_zero.status, 200);
+        assert_eq!(ev_filtered_zero.json()["total_hands"], 0);
+
+        // Filtered evaluate (Hero on BTN): exact filtered total_hands == 3.
+        let ev_filtered_btn = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{popup_id}/evaluate"),
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_id },
+                "filter": { "positions": ["BTN"] }
+            })),
+        )
+        .await;
+        assert_eq!(ev_filtered_btn.status, 200);
+        assert_eq!(ev_filtered_btn.json()["total_hands"], 3);
+
+        srv_handle.abort();
+    }
+
+    #[test]
+    fn wave3a_cache_epoch_and_delete_vs_opening_conflict() {
+        let tmp = TempDir::new("w3a_epoch_del");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db1 = tmp.0.join("active.pddb");
+        let db2 = tmp.0.join("victim.pddb");
+
+        let state = AppState::new_with_config_path(ServerConfig::default(), cfg_path.clone()).unwrap();
+        state.open_or_create_db(&db1, true, true).unwrap();
+        state.open_or_create_db(&db2, true, false).unwrap();
+
+        let e0 = state.cache_epoch.load(Ordering::Acquire);
+        state.invalidate_popup_caches();
+        let e1 = state.cache_epoch.load(Ordering::Acquire);
+        assert!(e1 > e0, "invalidate_popup_caches must bump cache_epoch");
+
+        // External config write invalidates caches and advances `cache_epoch` via `sync_external_config_changes()`.
+        {
+            let mut ext_cfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            let pop = make_synthetic_popup("ExternalEpochTest");
+            ext_cfg
+                .create_popup("ExternalEpochTest", "custom", &serde_json::to_string(&pop).unwrap(), "{}")
+                .unwrap();
+        }
+        state.sync_external_config_changes();
+        let e2 = state.cache_epoch.load(Ordering::Acquire);
+        assert!(e2 > e1, "sync_external_config_changes must bump cache_epoch on external write");
+
+        // Deleting a DB whose normalized path is currently in `opening_db_paths` must fail with 409 Conflict.
+        let norm_db2 = AppState::normalize_db_path(&db2);
+        {
+            let mut opening = state.opening_db_paths.lock().unwrap();
+            opening.insert(norm_db2.clone());
+        }
+        let err = state.delete_database(&db2).unwrap_err();
+        assert_eq!(err.status, axum::http::StatusCode::CONFLICT);
+        assert!(db2.join("manifest.json").is_file(), "victim.pddb must remain intact after 409");
+
+        {
+            let mut opening = state.opening_db_paths.lock().unwrap();
+            opening.remove(&norm_db2);
+        }
+        let _freed = state.delete_database(&db2).unwrap();
+        assert!(!db2.exists(), "victim.pddb should be deleted once opening finishes");
+    }
+
+    #[tokio::test]
+    async fn wave3a_stats_by_player_summary_fast_path_matches_stat_engine() {
+        let tmp = TempDir::new("w3a_by_player_fp");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("by_player.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({ "path": db_path.display().to_string(), "create_if_missing": true })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string(), "threads": 2 })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let fast_res = http_request(
+            addr,
+            "POST",
+            "/api/stats/by-player",
+            Some(&serde_json::json!({
+                "stat_ids": ["HANDS", "BB_PER_100", "EV_BB_PER_100"]
+            })),
+        )
+        .await;
+        assert_eq!(fast_res.status, 200);
+        let fast_j = fast_res.json();
+
+        // Adding VPIP bypasses summary fast-path and computes via `StatEngine::compute_per_player_cancellable`.
+        let full_res = http_request(
+            addr,
+            "POST",
+            "/api/stats/by-player",
+            Some(&serde_json::json!({
+                "stat_ids": ["HANDS", "BB_PER_100", "EV_BB_PER_100", "VPIP"]
+            })),
+        )
+        .await;
+        assert_eq!(full_res.status, 200);
+        let full_j = full_res.json();
+
+        let fp_rows = fast_j["players"].as_array().unwrap();
+        let ex_rows = full_j["players"].as_array().unwrap();
+        assert_eq!(fp_rows.len(), ex_rows.len());
+        assert_eq!(fp_rows.len(), 3);
+
+        for (fp, ex) in fp_rows.iter().zip(ex_rows.iter()) {
+            assert_eq!(fp["player_id"], ex["player_id"]);
+            assert_eq!(fp["hands"], ex["hands"]);
+            for key in ["HANDS", "BB_PER_100", "EV_BB_PER_100"] {
+                let fc = &fp["stats"][key];
+                let ec = &ex["stats"][key];
+                assert_eq!(fc["actions"], ec["actions"], "actions mismatch on {key}");
+                assert_eq!(fc["opps"], ec["opps"], "opps mismatch on {key}");
+                assert!(
+                    (fc["value"].as_f64().unwrap() - ec["value"].as_f64().unwrap()).abs() < 1e-9,
+                    "value mismatch on {key}: {fc:?} vs {ec:?}"
+                );
+                assert!(
+                    (fc["net_bb_total"].as_f64().unwrap() - ec["net_bb_total"].as_f64().unwrap()).abs() < 1e-9,
+                    "net_bb_total mismatch on {key}"
+                );
+                assert!(
+                    (fc["ev_from_node_bb_total"].as_f64().unwrap()
+                        - ec["ev_from_node_bb_total"].as_f64().unwrap())
+                    .abs()
+                        < 1e-9,
+                    "ev_from_node_bb_total mismatch on {key}"
+                );
+            }
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn wave3a_python_script_timeout_kills_child_cleanly() {
+        let py_ok = std::process::Command::new("python")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !py_ok {
+            eprintln!("SKIP: python executable not found on PATH");
+            return;
+        }
+
+        let tmp = TempDir::new("w3a_py_timeout");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("py_to.pddb");
+        let py_file = tmp.0.join("sleep_long.py");
+        fs::write(&py_file, "import time\ntime.sleep(30)\nprint('SHOULD_NOT_FINISH')\n").unwrap();
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({ "path": db_path.display().to_string(), "create_if_missing": true })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let t0 = std::time::Instant::now();
+        let res = http_request(
+            addr,
+            "POST",
+            "/api/research/run-script",
+            Some(&serde_json::json!({
+                "script_path": py_file.display().to_string(),
+                "timeout_secs": 1
+            })),
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert_eq!(res.status, 400);
+        let msg = res.json()["error"]["message"].as_str().unwrap_or("").to_string();
+        assert!(msg.contains("timed out after 1 seconds"), "unexpected timeout message: {msg}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "python timeout took too long ({elapsed:?}), child was not killed cleanly"
+        );
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn auditor_popup_eval_gen_isolation_cache_hit_and_config_sync() {
+        let tmp = TempDir::new("auditor_gen_sync");
+        let cfg_path = tmp.0.join("config.sqlite");
+        let db_path = tmp.0.join("auditor_gen.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(&hh_file, SAMPLE_PS_HANDS).unwrap();
+
+        let state = AppState::new_with_config_path(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: None,
+                ui_dist_dir: None,
+                ..Default::default()
+            },
+            cfg_path.clone(),
+        )
+        .unwrap();
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({ "path": db_path.display().to_string(), "create_if_missing": true })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string(), "threads": 2 })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let add_pop = http_request(
+            addr,
+            "POST",
+            "/api/popups/add-stat",
+            Some(&serde_json::json!({
+                "new_popup_name": "AuditorGenPopup",
+                "new_page_title": "Main",
+                "stat_id": "VPIP"
+            })),
+        )
+        .await;
+        assert_eq!(add_pop.status, 200);
+        let p1 = add_pop.json()["popup_id"].as_i64().unwrap();
+
+        let eval_all = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{p1}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+        )
+        .await;
+        assert_eq!(eval_all.status, 200);
+
+        let (c1, t1) = state.next_popup_eval_gen(p1);
+        let (c2, t2) = state.next_popup_eval_gen(p1 + 999);
+        assert_eq!(
+            c1.load(Ordering::Relaxed),
+            t1,
+            "next_popup_eval_gen on another popup must not advance p1"
+        );
+
+        let eval_hit = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{p1}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+        )
+        .await;
+        assert_eq!(eval_hit.status, 200);
+        assert_eq!(
+            c1.load(Ordering::Relaxed),
+            t1,
+            "cache-hit evaluation must not bump popup_eval_gens[p1]"
+        );
+
+        let eval_miss = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{p1}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "room", "rooms": ["pokerstars"] } })),
+        )
+        .await;
+        assert_eq!(eval_miss.status, 200);
+        assert_eq!(
+            c1.load(Ordering::Relaxed),
+            t1 + 1,
+            "cache-miss evaluation must advance popup_eval_gens[p1]"
+        );
+        assert_eq!(
+            c2.load(Ordering::Relaxed),
+            t2,
+            "cache-miss on p1 must not touch popup_eval_gens[p2]"
+        );
+
+        {
+            let mut ext_cfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            let pop = make_synthetic_popup("AuditorExternalSyncPopup");
+            ext_cfg
+                .create_popup(
+                    "AuditorExternalSyncPopup",
+                    "custom",
+                    &serde_json::to_string(&pop).unwrap(),
+                    "{}",
+                )
+                .unwrap();
+        }
+        let e_before = state.cache_epoch.load(Ordering::Acquire);
+        state.sync_external_config_changes();
+        let e_after = state.cache_epoch.load(Ordering::Acquire);
+        assert!(
+            e_after > e_before,
+            "sync_external_config_changes must invalidate cache_epoch after external write"
+        );
+        state.sync_external_config_changes();
+        assert_eq!(
+            state.cache_epoch.load(Ordering::Acquire),
+            e_after,
+            "redundant sync_external_config_changes must be a no-op"
+        );
+
+        srv_handle.abort();
+    }
 }

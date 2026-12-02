@@ -1,16 +1,16 @@
 use crate::dto::{build_query_filter, resolve_subject_global, FilterSpec, SubjectSpec};
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_stats::{looks_like_h2n_stat_id, resolve_stat_id_in_registry};
-use crate::state::{AppState, CachedPopup};
+use crate::state::{AppState, CachedPopup, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_antifraud::{
-    build_subjects_compare, CompareStatRowSpec, CompareSubjectSpec, SubjectsComparePayload,
-    SubjectsCompareSpec,
+    build_subjects_compare_cancellable, CompareStatRowSpec, CompareSubjectSpec,
+    SubjectsComparePayload, SubjectsCompareSpec,
 };
 use pd_stats::{
     compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json, query_cached_pot_hands,
-    query_pot_report_hands, FlopPlayersFilter, NetThresholdScope, PotBucketDrill,
+    query_pot_report_hands_cancellable, FlopPlayersFilter, NetThresholdScope, PotBucketDrill,
     PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections, PotReportSpec,
     PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry, TriFilter,
 };
@@ -18,6 +18,7 @@ use pd_storage::{normalize_folder_path, ResearchRunRecord, ScriptPresetRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -394,6 +395,114 @@ pub struct RunPresetRequest {
     pub folder: Option<String>,
 }
 
+#[cfg(windows)]
+struct WindowsJobGuard(isize);
+
+#[cfg(windows)]
+impl WindowsJobGuard {
+    fn attach_pid(pid: u32) -> Option<Self> {
+        #[repr(C)]
+        #[derive(Default)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+        #[repr(C)]
+        #[derive(Default)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+        #[cfg(target_pointer_width = "64")]
+        const _: () = assert!(std::mem::size_of::<JobObjectExtendedLimitInformation>() == 144);
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const PROCESS_SET_QUOTA_AND_TERMINATE: u32 = 0x0101;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(lp_job_attributes: *const std::ffi::c_void, lp_name: *const u16) -> isize;
+            fn SetInformationJobObject(
+                h_job: isize,
+                job_object_information_class: u32,
+                lp_job_object_information: *const std::ffi::c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+            fn AssignProcessToJobObject(h_job: isize, h_process: isize) -> i32;
+            fn CloseHandle(h_object: isize) -> i32;
+        }
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job == 0 {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok_set = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const info).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok_set == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc = OpenProcess(PROCESS_SET_QUOTA_AND_TERMINATE, 0, pid);
+            if proc == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let ok_assign = AssignProcessToJobObject(job, proc);
+            CloseHandle(proc);
+            if ok_assign == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn CloseHandle(h_object: isize) -> i32;
+            }
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 async fn execute_python_research_script(
     state: &Arc<AppState>,
     script_path: PathBuf,
@@ -428,6 +537,9 @@ async fn execute_python_research_script(
     let t0 = Instant::now();
     let mut cmd = tokio::process::Command::new("python");
     cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -453,7 +565,13 @@ async fn execute_python_research_script(
     }
     cmd.env("PYTHONIOENCODING", "utf-8");
 
-    let output = tokio::time::timeout(timeout, cmd.output())
+    let child = cmd
+        .spawn()
+        .map_err(|e| ApiError::internal(format!("failed to spawn python: {e}")))?;
+    #[cfg(windows)]
+    let _job_guard = child.id().and_then(WindowsJobGuard::attach_pid);
+
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| {
             ApiError::bad_request(format!(
@@ -461,7 +579,7 @@ async fn execute_python_research_script(
                 timeout.as_secs()
             ))
         })?
-        .map_err(|e| ApiError::internal(format!("failed to spawn python: {e}")))?;
+        .map_err(|e| ApiError::internal(format!("failed to await python: {e}")))?;
 
     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let exit_code = output.status.code().unwrap_or(-1);
@@ -749,9 +867,25 @@ pub async fn compare_subjects(
     }
 
     let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("subjects comparison cancelled by client"));
+    }
     let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<CompareSubjectsResponse> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("subjects comparison cancelled by client"));
+        }
         let t0 = Instant::now();
         let mut reg = state_cl.build_registry_with_custom_stats();
         let mut loaded_popups: HashMap<i64, Arc<CachedPopup>> = HashMap::new();
@@ -876,7 +1010,7 @@ pub async fn compare_subjects(
                 max_sample_hands: req.max_sample_hands.unwrap_or(25).min(60),
             };
 
-            let payload = build_subjects_compare(&db, &reg, &spec)?;
+            let payload = build_subjects_compare_cancellable(&db, &reg, &spec, &is_aborted)?;
             (title, payload)
         };
         let saved_run_id = if req.save {
@@ -1488,10 +1622,31 @@ pub async fn compute_pots_report(
 ) -> ApiResult<Json<PotsReportResponse>> {
     let (db_path, db_arc) = state.active_db()?;
     let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let my_gen = state.pots_report_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed)
+        || state.pots_report_gen.load(Ordering::Relaxed) != my_gen
+    {
+        return Err(ApiError::cancelled("pots report cancelled or superseded"));
+    }
     let state_cl = state.clone();
-    let my_gen = state.pots_report_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PotsReportResponse> {
+        let _permit = permit;
+        let is_aborted = || {
+            client_cancelled.load(Ordering::Relaxed)
+                || state_cl.pots_report_gen.load(Ordering::Relaxed) != my_gen
+        };
+        if is_aborted() {
+            return Err(ApiError::cancelled("pots report cancelled or superseded"));
+        }
         let mut spec = PotReportSpec {
             filter: build_query_filter(req.filter.as_ref())?,
             stack_basis: req.stack_basis,
@@ -1550,7 +1705,7 @@ pub async fn compute_pots_report(
                 &subject_label,
                 &spec,
                 cached_mtt,
-                || state_cl.pots_report_gen.load(std::sync::atomic::Ordering::Relaxed) != my_gen,
+                &is_aborted,
             )?;
 
             if !had_cached_mtt {
@@ -1573,7 +1728,16 @@ pub async fn compute_pots_report(
                 Some(if let Some(ref idx) = arc_idx {
                     query_cached_pot_hands(&db, idx, drill, sort, 0, limit)?
                 } else {
-                    query_pot_report_hands(&db, &subject, &spec, drill, sort, 0, limit)?
+                    query_pot_report_hands_cancellable(
+                        &db,
+                        &subject,
+                        &spec,
+                        drill,
+                        sort,
+                        0,
+                        limit,
+                        &is_aborted,
+                    )?
                 })
             } else {
                 None
@@ -1712,9 +1876,25 @@ pub async fn query_pots_report_hands(
 ) -> ApiResult<Json<PotHandsPageResult>> {
     let (db_path, db_arc) = state.active_db()?;
     let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("pots report hands query cancelled by client"));
+    }
     let state_cl = state.clone();
 
     let page = tokio::task::spawn_blocking(move || -> ApiResult<PotHandsPageResult> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("pots report hands query cancelled by client"));
+        }
         let r = &req.report_req;
         let spec = PotReportSpec {
             filter: build_query_filter(r.filter.as_ref())?,
@@ -1761,7 +1941,7 @@ pub async fn query_pots_report_hands(
                 req.limit,
             )?);
         }
-        Ok(query_pot_report_hands(
+        Ok(query_pot_report_hands_cancellable(
             &db,
             &subject,
             &spec,
@@ -1769,6 +1949,7 @@ pub async fn query_pots_report_hands(
             req.sort,
             req.offset,
             req.limit,
+            &is_aborted,
         )?)
     })
     .await

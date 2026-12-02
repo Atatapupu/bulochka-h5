@@ -10,6 +10,7 @@
 
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -19,7 +20,7 @@ use ed25519_dalek::{Signature, Verifier as _, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -563,29 +564,40 @@ pub async fn download_update(
         .map_err(ApiError::bad_request)?;
 
     let dir = updates_dir(&state);
-    fs::create_dir_all(&dir)
-        .map_err(|e| ApiError::internal(format!("create updates dir '{}': {e}", dir.display())))?;
-
+    let dir_init = dir.clone();
     let final_path = dir.join(&manifest.windows_x64_msi.filename);
-    if final_path.is_file() {
-        if let Ok(actual_sha) = verify_file_sha256_and_size(
-            &final_path,
-            manifest.windows_x64_msi.size_bytes,
-            &manifest.windows_x64_msi.sha256,
-        ) {
-            let mut guard = state
-                .updater
-                .lock()
-                .map_err(|_| ApiError::internal("updater lock poisoned"))?;
-            guard.downloaded_path = Some(final_path);
-            guard.downloaded_sha256 = Some(actual_sha);
-            guard.error = None;
-            return Ok(Json(build_status_dto(&state, &guard)));
+    let final_check = final_path.clone();
+    let exp_size_pre = manifest.windows_x64_msi.size_bytes;
+    let exp_sha_pre = manifest.windows_x64_msi.sha256.clone();
+
+    let already_sha = tokio::task::spawn_blocking(move || -> ApiResult<Option<String>> {
+        fs::create_dir_all(&dir_init).map_err(|e| {
+            ApiError::internal(format!("create updates dir '{}': {e}", dir_init.display()))
+        })?;
+        if final_check.is_file() {
+            if let Ok(actual_sha) =
+                verify_file_sha256_and_size(&final_check, exp_size_pre, &exp_sha_pre)
+            {
+                return Ok(Some(actual_sha));
+            }
         }
+        Ok(None)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    if let Some(actual_sha) = already_sha {
+        let mut guard = state
+            .updater
+            .lock()
+            .map_err(|_| ApiError::internal("updater lock poisoned"))?;
+        guard.downloaded_path = Some(final_path);
+        guard.downloaded_sha256 = Some(actual_sha);
+        guard.error = None;
+        return Ok(Json(build_status_dto(&state, &guard)));
     }
 
     let part_path = dir.join(format!("{}.part", manifest.windows_x64_msi.filename));
-    let _ = fs::remove_file(&part_path);
 
     let client = build_update_http_client(180)?;
     let mut resp = client
@@ -601,63 +613,86 @@ pub async fn download_update(
     }
 
     let expected_size = manifest.windows_x64_msi.size_bytes;
-    let mut out_file = File::create(&part_path)
-        .map_err(|e| ApiError::internal(format!("create '{}': {e}", part_path.display())))?;
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
+    let expected_sha = manifest.windows_x64_msi.sha256.clone();
+    let part_bg = part_path.clone();
+    let final_bg = final_path.clone();
 
-    let stream_res: Result<(), String> = async {
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("ошибка чтения потока загрузки: {e}"))?
-        {
-            let next_total = total.saturating_add(chunk.len() as u64);
-            if next_total > expected_size {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(16);
+    let writer_task = tokio::task::spawn_blocking(move || -> std::result::Result<String, String> {
+        let _ = fs::remove_file(&part_bg);
+        let run = (|| -> std::result::Result<String, String> {
+            let out_file = File::create(&part_bg)
+                .map_err(|e| format!("create '{}': {e}", part_bg.display()))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+            let mut hasher = Sha256::new();
+            let mut total: u64 = 0;
+
+            while let Some(chunk) = rx.blocking_recv() {
+                let next_total = total.saturating_add(chunk.len() as u64);
+                if next_total > expected_size {
+                    return Err(format!(
+                        "размер файла превысил подписанный ({next_total} > {expected_size})"
+                    ));
+                }
+                writer
+                    .write_all(&chunk)
+                    .map_err(|e| format!("запись файла обновления: {e}"))?;
+                hasher.update(&chunk);
+                total = next_total;
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("сброс буфера файла обновления: {e}"))?;
+            drop(writer);
+
+            if total != expected_size {
                 return Err(format!(
-                    "размер файла превысил подписанный ({next_total} > {expected_size})"
+                    "размер файла не совпал: получено {total} байт вместо {expected_size}"
                 ));
             }
-            out_file
-                .write_all(&chunk)
-                .map_err(|e| format!("запись файла обновления: {e}"))?;
-            hasher.update(&chunk);
-            total = next_total;
+            let actual_sha = hex_lower(&hasher.finalize());
+            if actual_sha != expected_sha {
+                return Err(format!(
+                    "контрольная сумма SHA-256 не совпала! Файл удалён ({actual_sha} != {expected_sha})"
+                ));
+            }
+            if final_bg.exists() {
+                let _ = fs::remove_file(&final_bg);
+            }
+            fs::rename(&part_bg, &final_bg).map_err(|e| format!("rename verified MSI: {e}"))?;
+            Ok(actual_sha)
+        })();
+        if run.is_err() {
+            let _ = fs::remove_file(&part_bg);
         }
-        out_file
-            .flush()
-            .map_err(|e| format!("сброс буфера файла обновления: {e}"))?;
-        if total != expected_size {
-            return Err(format!(
-                "размер файла не совпал: получено {total} байт вместо {expected_size}"
-            ));
-        }
-        Ok(())
-    }
-    .await;
+        run
+    });
 
-    drop(out_file);
-    if let Err(err) = stream_res {
+    let mut stream_err: Option<String> = None;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if tx.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                stream_err = Some(format!("ошибка чтения потока загрузки: {e}"));
+                break;
+            }
+        }
+    }
+    drop(tx);
+
+    let writer_res = writer_task
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
+    if let Some(err) = stream_err {
         let _ = fs::remove_file(&part_path);
         return Err(upstream_err(err));
     }
-
-    let actual_sha = hex_lower(&hasher.finalize());
-    if actual_sha != manifest.windows_x64_msi.sha256 {
-        let _ = fs::remove_file(&part_path);
-        return Err(upstream_err(format!(
-            "контрольная сумма SHA-256 не совпала! Файл удалён ({actual_sha} != {})",
-            manifest.windows_x64_msi.sha256
-        )));
-    }
-
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
-    fs::rename(&part_path, &final_path).map_err(|e| {
-        let _ = fs::remove_file(&part_path);
-        ApiError::internal(format!("rename verified MSI: {e}"))
-    })?;
+    let actual_sha = writer_res.map_err(upstream_err)?;
 
     let mut guard = state
         .updater

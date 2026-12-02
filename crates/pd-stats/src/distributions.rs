@@ -2,9 +2,10 @@ use crate::drilldown::{DrilldownEntry, HandDrilldownResult, HandSet};
 use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, QueryFilter, Subject};
 use crate::vm::{
-    db_has_live_overlays, load_tombstoned_set, stats_pool, CompiledBatch, DecisionCtx, EvalView,
-    HandScratch, PlainStatDef, StatAccumulator, StatDef, StatEngine, StatRegistry, StatResult,
-    StatScope, StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP, DTAG_IS_PFA,
+    db_has_live_overlays, load_tombstoned_set, poll_cancel, stats_pool, CompiledBatch,
+    DecisionCtx, EvalView, HandScratch, PlainStatDef, StatAccumulator, StatDef, StatEngine,
+    StatRegistry, StatResult, StatScope, StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP,
+    DTAG_IS_PFA,
 };
 use pd_equity::classify::{
     classify_hand, unpack_draws, unpack_hand_class, unpack_postflop_category, HandClass,
@@ -19,6 +20,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 
 /// Canonical sizing bases computed strictly in exact integer basis points (`10_000 = 100%` or `1.00x` or `1.00 bb`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -1317,11 +1319,13 @@ pub struct InlineDrilldownSpec {
     pub offset: usize,
 }
 
+const MAX_UNBOUNDED_INLINE_DD_CAP: usize = 50_000;
+
 impl InlineDrilldownSpec {
     #[inline]
     fn retain_cap(&self) -> usize {
         if self.limit == 0 {
-            0
+            self.offset.saturating_add(MAX_UNBOUNDED_INLINE_DD_CAP)
         } else {
             self.offset.saturating_add(self.limit)
         }
@@ -1337,7 +1341,26 @@ pub fn compute_cell_distribution(
     stat_id: &str,
     req: &CellDistributionRequest,
 ) -> Result<CellDistribution> {
-    let (dist, _) = compute_cell_distribution_with_hands(db, registry, subject, query, stat_id, req, None)?;
+    let (dist, _) =
+        compute_cell_distribution_with_hands_cancellable(db, registry, subject, query, stat_id, req, None, &|| false)?;
+    Ok(dist)
+}
+
+/// Cooperatively cancellable variant of [`compute_cell_distribution`].
+pub fn compute_cell_distribution_cancellable<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    subject: &Subject,
+    query: &QueryFilter,
+    stat_id: &str,
+    req: &CellDistributionRequest,
+    is_cancelled: &F,
+) -> Result<CellDistribution>
+where
+    F: Fn() -> bool + Sync,
+{
+    let (dist, _) =
+        compute_cell_distribution_with_hands_cancellable(db, registry, subject, query, stat_id, req, None, is_cancelled)?;
     Ok(dist)
 }
 
@@ -1352,6 +1375,36 @@ pub fn compute_cell_distribution_with_hands(
     req: &CellDistributionRequest,
     inline_dd: Option<&InlineDrilldownSpec>,
 ) -> Result<(CellDistribution, Option<HandDrilldownResult>)> {
+    compute_cell_distribution_with_hands_cancellable(
+        db,
+        registry,
+        subject,
+        query,
+        stat_id,
+        req,
+        inline_dd,
+        &|| false,
+    )
+}
+
+/// Cooperatively cancellable variant of [`compute_cell_distribution_with_hands`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cell_distribution_with_hands_cancellable<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    subject: &Subject,
+    query: &QueryFilter,
+    stat_id: &str,
+    req: &CellDistributionRequest,
+    inline_dd: Option<&InlineDrilldownSpec>,
+    is_cancelled: &F,
+) -> Result<(CellDistribution, Option<HandDrilldownResult>)>
+where
+    F: Fn() -> bool + Sync,
+{
+    if is_cancelled() {
+        return Err(StatsError::Cancelled);
+    }
     let def = registry
         .get(stat_id)
         .ok_or_else(|| StatsError::UnknownStat(stat_id.to_string()))?;
@@ -1364,7 +1417,7 @@ pub fn compute_cell_distribution_with_hands(
                 // Direct single-dependency identity wrapper (`Value(X)`):
                 // inspect `X` and preserve its exact raw `actions`/`opps`/EV/extended totals!
                 let primary = &deps[0];
-                let (mut dist, mut dd_opt) = compute_plain_cell_distribution_with_hands(
+                let (mut dist, mut dd_opt) = compute_plain_cell_distribution_with_hands_cancellable(
                     db,
                     subject,
                     query,
@@ -1373,6 +1426,7 @@ pub fn compute_cell_distribution_with_hands(
                         .ok_or_else(|| StatsError::UnknownStat(primary.clone()))?,
                     req,
                     inline_dd,
+                    is_cancelled,
                 )?;
                 dist.stat.id = e.id.clone();
                 if let Some(ref mut dd) = dd_opt {
@@ -1382,7 +1436,7 @@ pub fn compute_cell_distribution_with_hands(
             }
             // Transformed or composite multi-stat expression (e.g. `100 - Value(Fold)`, cluster argmin, Barr Index):
             // NEVER fabricate a fake 13x13 matrix or sizing histogram from a wrapped/first dependency!
-            let expr_map = StatEngine::compute(db, registry, subject, query, &[stat_id])?;
+            let expr_map = StatEngine::compute_cancellable(db, registry, subject, query, &[stat_id], is_cancelled)?;
             let stat = expr_map
                 .get(stat_id)
                 .cloned()
@@ -1413,7 +1467,15 @@ pub fn compute_cell_distribution_with_hands(
         }
     };
 
-    compute_plain_cell_distribution_with_hands(db, subject, query, &plain_def, req, inline_dd)
+    compute_plain_cell_distribution_with_hands_cancellable(
+        db,
+        subject,
+        query,
+        &plain_def,
+        req,
+        inline_dd,
+        is_cancelled,
+    )
 }
 
 #[inline]
@@ -1633,6 +1695,20 @@ fn eval_dist_hand(
             );
         if !stack_ok {
             return;
+        }
+        if let Some(pf) = &compiled_stat.per_stat_filter {
+            if pf.has_any_stack_filter
+                && !pf.matches_hand_level_stacks(
+                    scratch.first_dec_own_stack as f64 / bb,
+                    scratch.first_dec_eff_stack as f64 / bb,
+                    scratch.first_dec_eff_vpip as f64 / bb,
+                    scratch.first_dec_pairwise as f64 / bb,
+                    player.starting_stack as f64 / bb,
+                    scratch.starting_eff_stack as f64 / bb,
+                )
+            {
+                return;
+            }
         }
         let view = EvalView {
             hand,
@@ -2194,8 +2270,15 @@ pub fn compute_plain_cell_distribution(
     def: &PlainStatDef,
     req: &CellDistributionRequest,
 ) -> Result<CellDistribution> {
-    let (dist, _) =
-        compute_plain_cell_distribution_with_hands(db, subject, query, def, req, None)?;
+    let (dist, _) = compute_plain_cell_distribution_with_hands_cancellable(
+        db,
+        subject,
+        query,
+        def,
+        req,
+        None,
+        &|| false,
+    )?;
     Ok(dist)
 }
 
@@ -2208,11 +2291,40 @@ pub fn compute_plain_cell_distribution_with_hands(
     req: &CellDistributionRequest,
     inline_dd: Option<&InlineDrilldownSpec>,
 ) -> Result<(CellDistribution, Option<HandDrilldownResult>)> {
+    compute_plain_cell_distribution_with_hands_cancellable(
+        db,
+        subject,
+        query,
+        def,
+        req,
+        inline_dd,
+        &|| false,
+    )
+}
+
+/// Cooperatively cancellable variant of [`compute_plain_cell_distribution_with_hands`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_plain_cell_distribution_with_hands_cancellable<F>(
+    db: &Database,
+    subject: &Subject,
+    query: &QueryFilter,
+    def: &PlainStatDef,
+    req: &CellDistributionRequest,
+    inline_dd: Option<&InlineDrilldownSpec>,
+    is_cancelled: &F,
+) -> Result<(CellDistribution, Option<HandDrilldownResult>)>
+where
+    F: Fn() -> bool + Sync,
+{
+    if is_cancelled() {
+        return Err(StatsError::Cancelled);
+    }
     let batch = CompiledBatch::compile(std::slice::from_ref(def));
     let global_filter = query.compile(subject);
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
     let has_overlays = db_has_live_overlays(db);
+    let cancel_flag = AtomicBool::new(false);
     let dd_cap = inline_dd.map_or(0, InlineDrilldownSpec::retain_cap);
 
     let req_pf_flags: u64 = {
@@ -2280,12 +2392,16 @@ pub fn compute_plain_cell_distribution_with_hands(
             } else if seg_groups.len() <= 8 {
                 let mut total_st = DistState::new(req, dd_cap);
                 for (seg, seg_members) in seg_groups {
+                    if poll_cancel(&cancel_flag, is_cancelled) {
+                        return Err(StatsError::Cancelled);
+                    }
                     let seg_id = seg.header().segment_id;
                     let hands = seg.hands();
-                    let mut recs = seg.read_multi_player_hands_ephemeral(
+                    let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
                         &seg_members,
                         req_pf_flags,
                         true,
+                        Some(&cancel_flag),
                         |raw_rec, min_ts, max_ts| {
                             if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                 return false;
@@ -2313,7 +2429,11 @@ pub fn compute_plain_cell_distribution_with_hands(
                             {
                                 return false;
                             }
-                            if !has_overlays && !global_filter.matches_hand(hand, raw_rec) {
+                            if has_overlays {
+                                if !global_filter.matches_hand_non_card(hand, raw_rec) {
+                                    return false;
+                                }
+                            } else if !global_filter.matches_hand(hand, raw_rec) {
                                 return false;
                             }
                             true
@@ -2360,15 +2480,21 @@ pub fn compute_plain_cell_distribution_with_hands(
                                 .try_fold(
                                     || (DistState::new(req, dd_cap), HandScratch::new(), Vec::<EventV2Rec>::new()),
                                     |(mut st, mut scratch, mut ev_buf), (rs, re)| -> Result<_> {
+                                        if poll_cancel(&cancel_flag, is_cancelled) {
+                                            return Err(StatsError::Cancelled);
+                                        }
                                         let mut cur_blk: Option<(usize, u64, usize)> = None;
-                                        for &raw_rec in &recs[rs..re] {
+                                        for (idx_r, &raw_rec) in recs[rs..re].iter().enumerate() {
+                                            if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
+                                                return Err(StatsError::Cancelled);
+                                            }
                                             let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
                                                 continue;
                                             };
                                             let mut rec = raw_rec;
                                             if has_overlays {
                                                 overlays.apply(&mut rec);
-                                                if !global_filter.matches_hand(hand, &rec) {
+                                                if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                                     continue;
                                                 }
                                             }
@@ -2379,6 +2505,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                                             } else {
                                                 let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
                                                 if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+                                                    if poll_cancel(&cancel_flag, is_cancelled) {
+                                                        return Err(StatsError::Cancelled);
+                                                    }
                                                     cur_blk = seg
                                                         .read_event_block_into(b_idx, &mut ev_buf)?
                                                         .map(|(_, _, base_off, len)| (b_idx, base_off, len));
@@ -2422,14 +2551,17 @@ pub fn compute_plain_cell_distribution_with_hands(
                         let mut scratch = HandScratch::new();
                         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
                         let mut cur_blk: Option<(usize, u64, usize)> = None;
-                        for raw_rec in recs {
+                        for (idx_r, raw_rec) in recs.into_iter().enumerate() {
+                            if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
+                                return Err(StatsError::Cancelled);
+                            }
                             let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
                                 continue;
                             };
                             let mut rec = raw_rec;
                             if has_overlays {
                                 overlays.apply(&mut rec);
-                                if !global_filter.matches_hand(hand, &rec) {
+                                if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                     continue;
                                 }
                             }
@@ -2440,6 +2572,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                             } else {
                                 let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
                                 if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+                                    if poll_cancel(&cancel_flag, is_cancelled) {
+                                        return Err(StatsError::Cancelled);
+                                    }
                                     cur_blk = seg
                                         .read_event_block_into(b_idx, &mut ev_buf)?
                                         .map(|(_, _, base_off, len)| (b_idx, base_off, len));
@@ -2476,14 +2611,18 @@ pub fn compute_plain_cell_distribution_with_hands(
                         .try_fold(
                             || (DistState::new(req, dd_cap), HandScratch::new(), Vec::<EventV2Rec>::new()),
                             |(mut st, mut scratch, mut ev_buf), (seg, seg_members)| -> Result<_> {
+                                if poll_cancel(&cancel_flag, is_cancelled) {
+                                    return Err(StatsError::Cancelled);
+                                }
                                 let seg_id = seg.header().segment_id;
                                 let hands = seg.hands();
                                 let is_v2 = seg.is_v2();
                                 let mut cur_blk: Option<(usize, u64, usize)> = None;
-                                let mut recs = seg.read_multi_player_hands_ephemeral(
+                                let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
                                     &seg_members,
                                     req_pf_flags,
                                     false,
+                                    Some(&cancel_flag),
                                     |raw_rec, min_ts, max_ts| {
                                         if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                             return false;
@@ -2511,7 +2650,11 @@ pub fn compute_plain_cell_distribution_with_hands(
                                         {
                                             return false;
                                         }
-                                        if !has_overlays && !global_filter.matches_hand(hand, raw_rec) {
+                                        if has_overlays {
+                                            if !global_filter.matches_hand_non_card(hand, raw_rec) {
+                                                return false;
+                                            }
+                                        } else if !global_filter.matches_hand(hand, raw_rec) {
                                             return false;
                                         }
                                         true
@@ -2525,14 +2668,17 @@ pub fn compute_plain_cell_distribution_with_hands(
                                         (r.hand_local_idx, r.player_id, r.seat_idx)
                                     });
                                 }
-                                for raw_rec in recs {
+                                for (idx_r, raw_rec) in recs.into_iter().enumerate() {
+                                    if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
+                                        return Err(StatsError::Cancelled);
+                                    }
                                     let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
                                         continue;
                                     };
                                     let mut rec = raw_rec;
                                     if has_overlays {
                                         overlays.apply(&mut rec);
-                                        if !global_filter.matches_hand(hand, &rec) {
+                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                             continue;
                                         }
                                     }
@@ -2543,6 +2689,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                                     } else {
                                         let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
                                         if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+                                            if poll_cancel(&cancel_flag, is_cancelled) {
+                                                return Err(StatsError::Cancelled);
+                                            }
                                             cur_blk = seg
                                                 .read_event_block_into(b_idx, &mut ev_buf)?
                                                 .map(|(_, _, base_off, len)| (b_idx, base_off, len));
@@ -2606,38 +2755,53 @@ pub fn compute_plain_cell_distribution_with_hands(
             let mut st = DistState::new(req, dd_cap);
             if (req_pf_flags != 0 || req_min_board != 0 || req_pos_mask != 0) && live_segs.len() >= 4
             {
-                let (small_segs, big_segs): (Vec<&SegmentReader>, Vec<&SegmentReader>) =
-                    live_segs.into_iter().partition(|s| s.header().n_hands <= 250_000);
-                if !small_segs.is_empty() {
-                    let part_st = stats_pool().install(|| {
-                        small_segs
-                            .par_iter()
-                            .try_fold(
-                                || {
-                                    (
-                                        DistState::new(req, dd_cap),
-                                        HandScratch::new(),
-                                        Vec::<PlayerHandRec>::new(),
-                                        Vec::<PlayerHandRec>::new(),
-                                        Vec::<EventV2Rec>::new(),
-                                    )
-                                },
-                                |(
-                                    mut local_st,
-                                    mut scratch,
-                                    mut blk_buf,
-                                    mut matched_recs,
-                                    mut ev_buf,
-                                ),
-                                 &seg|
-                                 -> Result<_> {
-                                    let seg_id = seg.header().segment_id;
-                                    let hands = seg.hands();
-                                    let is_v2 = seg.is_v2();
-                                    matched_recs.clear();
-                                    seg.for_each_player_block_into(&mut blk_buf, |blk| {
-                                        for &raw_rec in blk {
-                                            if (raw_rec.preflop_flags & req_pf_flags) != req_pf_flags
+                let part_st = stats_pool().install(|| {
+                    live_segs
+                        .par_iter()
+                        .try_fold(
+                            || {
+                                (
+                                    DistState::new(req, dd_cap),
+                                    HandScratch::new(),
+                                    Vec::<PlayerHandRec>::new(),
+                                    Vec::<PlayerHandRec>::new(),
+                                    Vec::<EventV2Rec>::new(),
+                                )
+                            },
+                            |(
+                                mut local_st,
+                                mut scratch,
+                                mut blk_buf,
+                                mut matched_recs,
+                                mut ev_buf,
+                            ),
+                             &seg|
+                             -> Result<_> {
+                                if poll_cancel(&cancel_flag, is_cancelled) {
+                                    return Err(StatsError::Cancelled);
+                                }
+                                let seg_id = seg.header().segment_id;
+                                let hands = seg.hands();
+                                let is_v2 = seg.is_v2();
+                                matched_recs.clear();
+                                let mut cancelled = false;
+                                seg.for_each_player_block_into_cancellable(
+                                    Some(&cancel_flag),
+                                    &mut blk_buf,
+                                    |blk| {
+                                        if cancelled || poll_cancel(&cancel_flag, is_cancelled) {
+                                            cancelled = true;
+                                            return;
+                                        }
+                                        for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                            if (idx_b & 63) == 0
+                                                && poll_cancel(&cancel_flag, is_cancelled)
+                                            {
+                                                cancelled = true;
+                                                return;
+                                            }
+                                            if (raw_rec.preflop_flags & req_pf_flags)
+                                                != req_pf_flags
                                             {
                                                 continue;
                                             }
@@ -2668,97 +2832,116 @@ pub fn compute_plain_cell_distribution_with_hands(
                                             {
                                                 continue;
                                             }
-                                            if !has_overlays
-                                                && !global_filter.matches_hand(hand, &raw_rec)
-                                            {
+                                            if has_overlays {
+                                                if !global_filter
+                                                    .matches_hand_non_card(hand, &raw_rec)
+                                                {
+                                                    continue;
+                                                }
+                                            } else if !global_filter.matches_hand(hand, &raw_rec) {
                                                 continue;
                                             }
                                             matched_recs.push(raw_rec);
                                         }
-                                    })?;
-                                    if matched_recs.is_empty() {
-                                        return Ok((
-                                            local_st,
-                                            scratch,
-                                            blk_buf,
-                                            matched_recs,
-                                            ev_buf,
-                                        ));
+                                    },
+                                )?;
+                                if cancelled {
+                                    return Err(StatsError::Cancelled);
+                                }
+                                if matched_recs.is_empty() {
+                                    return Ok((
+                                        local_st,
+                                        scratch,
+                                        blk_buf,
+                                        matched_recs,
+                                        ev_buf,
+                                    ));
+                                }
+                                matched_recs
+                                    .sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
+                                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                for (idx_r, &raw_rec) in matched_recs.iter().enumerate() {
+                                    if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled)
+                                    {
+                                        return Err(StatsError::Cancelled);
                                     }
-                                    matched_recs
-                                        .sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
-                                    let mut cur_blk: Option<(usize, u64, usize)> = None;
-                                    for &raw_rec in &matched_recs {
-                                        let hand = &hands[raw_rec.hand_local_idx as usize];
-                                        let mut rec = raw_rec;
-                                        if has_overlays {
-                                            overlays.apply(&mut rec);
-                                            if !global_filter.matches_hand(hand, &rec) {
-                                                continue;
-                                            }
+                                    let hand = &hands[raw_rec.hand_local_idx as usize];
+                                    let mut rec = raw_rec;
+                                    if has_overlays {
+                                        overlays.apply(&mut rec);
+                                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                            continue;
                                         }
-                                        let ev_slice: &[pd_model::EventV2Rec] =
-                                            if hand.event_count == 0 {
-                                                &[]
-                                            } else if !is_v2 {
-                                                seg.hand_events(hand)
-                                            } else {
-                                                let b_idx = seg
-                                                    .event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                    cur_blk = seg
-                                                        .read_event_block_into(b_idx, &mut ev_buf)?
-                                                        .map(|(_, _, boff, len)| (b_idx, boff, len));
-                                                }
-                                                if let Some((_, boff, elen)) = cur_blk {
-                                                    let rs = hand
-                                                        .event_offset
-                                                        .saturating_sub(boff)
-                                                        as usize;
-                                                    let re = rs
-                                                        .saturating_add(hand.event_count as usize);
-                                                    ev_buf[..elen].get(rs..re).unwrap_or(&[])
-                                                } else {
-                                                    &[]
-                                                }
-                                            };
-                                        eval_dist_hand(
-                                            seg_id,
-                                            hand,
-                                            &rec,
-                                            ev_slice,
-                                            def,
-                                            &batch,
-                                            &global_filter,
-                                            req,
-                                            inline_dd,
-                                            &mut scratch,
-                                            &mut local_st,
-                                        );
                                     }
-                                    Ok((local_st, scratch, blk_buf, matched_recs, ev_buf))
-                                },
-                            )
-                            .map(|res| res.map(|(s, _, _, _, _)| s))
-                            .try_reduce(
-                                || DistState::new(req, dd_cap),
-                                |mut a, b| {
-                                    a.merge(&b, req.max_sample_hands);
-                                    Ok(a)
-                                },
-                            )
-                    })?;
-                    st.merge(&part_st, req.max_sample_hands);
-                }
-                live_segs = big_segs;
+                                    let ev_slice: &[pd_model::EventV2Rec] =
+                                        if hand.event_count == 0 {
+                                            &[]
+                                        } else if !is_v2 {
+                                            seg.hand_events(hand)
+                                        } else {
+                                            let b_idx = seg
+                                                .event_block_for_hand_idx(raw_rec.hand_local_idx);
+                                            if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+                                                if poll_cancel(&cancel_flag, is_cancelled) {
+                                                    return Err(StatsError::Cancelled);
+                                                }
+                                                cur_blk = seg
+                                                    .read_event_block_into(b_idx, &mut ev_buf)?
+                                                    .map(|(_, _, boff, len)| (b_idx, boff, len));
+                                            }
+                                            if let Some((_, boff, elen)) = cur_blk {
+                                                let rs = hand
+                                                    .event_offset
+                                                    .saturating_sub(boff)
+                                                    as usize;
+                                                let re = rs.saturating_add(hand.event_count as usize);
+                                                ev_buf[..elen].get(rs..re).unwrap_or(&[])
+                                            } else {
+                                                &[]
+                                            }
+                                        };
+                                    eval_dist_hand(
+                                        seg_id,
+                                        hand,
+                                        &rec,
+                                        ev_slice,
+                                        def,
+                                        &batch,
+                                        &global_filter,
+                                        req,
+                                        inline_dd,
+                                        &mut scratch,
+                                        &mut local_st,
+                                    );
+                                }
+                                Ok((local_st, scratch, blk_buf, matched_recs, ev_buf))
+                            },
+                        )
+                        .map(|res| res.map(|(s, _, _, _, _)| s))
+                        .try_reduce(
+                            || DistState::new(req, dd_cap),
+                            |mut a, b| {
+                                a.merge(&b, req.max_sample_hands);
+                                Ok(a)
+                            },
+                        )
+                })?;
+                st.merge(&part_st, req.max_sample_hands);
+                live_segs.clear();
             }
 
             let mut players_buf_reuse: Vec<PlayerHandRec> = Vec::new();
             for seg in live_segs {
+                if poll_cancel(&cancel_flag, is_cancelled) {
+                    return Err(StatsError::Cancelled);
+                }
                 let seg_id = seg.header().segment_id;
                 let hands = seg.hands();
                 if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
-                    let players_len = seg.read_all_player_hands_into(&mut players_buf_reuse)?;
+                    let players_len = seg.read_all_player_hands_into_cancellable(
+                        Some(&cancel_flag),
+                        &mut players_buf_reuse,
+                    )?;
                     let players_buf = &players_buf_reuse[..players_len];
                     let n_blocks = seg.event_block_count();
                     if n_blocks == 0 || players_buf.is_empty() {
@@ -2773,6 +2956,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                                 .try_fold(
                                     || (DistState::new(req, dd_cap), HandScratch::new(), Vec::<EventV2Rec>::new()),
                                     |(mut local_st, mut scratch, mut ev_buf), blk_idx| -> Result<_> {
+                                        if poll_cancel(&cancel_flag, is_cancelled) {
+                                            return Err(StatsError::Cancelled);
+                                        }
                                         let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx) else {
                                             return Ok((local_st, scratch, ev_buf));
                                         };
@@ -2780,6 +2966,11 @@ pub fn compute_plain_cell_distribution_with_hands(
                                         let mut base_ev_off = 0u64;
                                         let mut ev_len = 0usize;
                                         for h_idx in h_start..h_end {
+                                            if ((h_idx - h_start) & 63) == 0
+                                                && poll_cancel(&cancel_flag, is_cancelled)
+                                            {
+                                                return Err(StatsError::Cancelled);
+                                            }
                                             let hand = &hands[h_idx];
                                             if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                                 continue;
@@ -2807,11 +2998,14 @@ pub fn compute_plain_cell_distribution_with_hands(
                                                 {
                                                     continue;
                                                 }
+                                                if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                                    continue;
+                                                }
                                                 let mut rec = raw_rec;
                                                 if has_overlays {
                                                     overlays.apply(&mut rec);
                                                 }
-                                                if !global_filter.matches_hand(hand, &rec) {
+                                                if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                                     continue;
                                                 }
                                                 let ev_slice: &[pd_model::EventV2Rec] = if hand.event_count == 0 {
@@ -2820,6 +3014,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                                                     seg.hand_events(hand)
                                                 } else {
                                                     if !blk_loaded {
+                                                        if poll_cancel(&cancel_flag, is_cancelled) {
+                                                            return Err(StatsError::Cancelled);
+                                                        }
                                                         if let Some((_, _, boff, len)) =
                                                             seg.read_event_block_into(blk_idx, &mut ev_buf)?
                                                         {
@@ -2864,6 +3061,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                         let mut scratch = HandScratch::new();
                         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
                         for blk_idx in 0..n_blocks {
+                            if poll_cancel(&cancel_flag, is_cancelled) {
+                                return Err(StatsError::Cancelled);
+                            }
                             let Some((h_start, h_end)) = seg.event_block_hand_range(blk_idx) else {
                                 continue;
                             };
@@ -2871,6 +3071,11 @@ pub fn compute_plain_cell_distribution_with_hands(
                             let mut base_ev_off = 0u64;
                             let mut ev_len = 0usize;
                             for h_idx in h_start..h_end {
+                                if ((h_idx - h_start) & 63) == 0
+                                    && poll_cancel(&cancel_flag, is_cancelled)
+                                {
+                                    return Err(StatsError::Cancelled);
+                                }
                                 let hand = &hands[h_idx];
                                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                                     continue;
@@ -2897,11 +3102,14 @@ pub fn compute_plain_cell_distribution_with_hands(
                                     {
                                         continue;
                                     }
+                                    if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                                        continue;
+                                    }
                                     let mut rec = raw_rec;
                                     if has_overlays {
                                         db.apply_card_overlay(&mut rec);
                                     }
-                                    if !global_filter.matches_hand(hand, &rec) {
+                                    if global_filter.only_with_hole_cards && rec.hole_len == 0 {
                                         continue;
                                     }
                                     let ev_slice: &[pd_model::EventV2Rec] = if hand.event_count == 0 {
@@ -2910,6 +3118,9 @@ pub fn compute_plain_cell_distribution_with_hands(
                                         seg.hand_events(hand)
                                     } else {
                                         if !blk_loaded {
+                                            if poll_cancel(&cancel_flag, is_cancelled) {
+                                                return Err(StatsError::Cancelled);
+                                            }
                                             if let Some((_, _, boff, len)) =
                                                 seg.read_event_block_into(blk_idx, &mut ev_buf)?
                                             {
@@ -2943,17 +3154,30 @@ pub fn compute_plain_cell_distribution_with_hands(
                     st.merge(&seg_st, req.max_sample_hands);
                 } else {
                     let mut scratch = HandScratch::new();
-                    seg.for_each_all_player_hands(|raw_rec| {
+                    let players_len = seg.read_all_player_hands_into_cancellable(
+                        Some(&cancel_flag),
+                        &mut players_buf_reuse,
+                    )?;
+                    for (idx_r, &raw_rec) in players_buf_reuse[..players_len].iter().enumerate() {
+                        if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
+                            return Err(StatsError::Cancelled);
+                        }
                         if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                            return;
+                            continue;
+                        }
+                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                            continue;
+                        };
+                        if !global_filter.matches_hand_non_card(hand, &raw_rec) {
+                            continue;
                         }
                         let mut rec = raw_rec;
                         if has_overlays {
                             db.apply_card_overlay(&mut rec);
                         }
-                        let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                            return;
-                        };
+                        if global_filter.only_with_hole_cards && rec.hole_len == 0 {
+                            continue;
+                        }
                         seg.with_hand_events(hand, |events| {
                             eval_dist_hand(
                                 seg_id,
@@ -2969,7 +3193,7 @@ pub fn compute_plain_cell_distribution_with_hands(
                                 &mut st,
                             );
                         });
-                    });
+                    }
                 }
             }
             st
@@ -3048,8 +3272,43 @@ pub fn compute_stats_and_distribution(
     dist_stat_id: &str,
     req: &CellDistributionRequest,
 ) -> Result<(HashMap<String, StatResult>, CellDistribution)> {
-    let stats = StatEngine::compute(db, registry, subject, query, stat_ids)?;
-    let dist = compute_cell_distribution(db, registry, subject, query, dist_stat_id, req)?;
+    compute_stats_and_distribution_cancellable(
+        db,
+        registry,
+        subject,
+        query,
+        stat_ids,
+        dist_stat_id,
+        req,
+        &|| false,
+    )
+}
+
+/// Cooperatively cancellable variant of [`compute_stats_and_distribution`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_stats_and_distribution_cancellable<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    subject: &Subject,
+    query: &QueryFilter,
+    stat_ids: &[&str],
+    dist_stat_id: &str,
+    req: &CellDistributionRequest,
+    is_cancelled: &F,
+) -> Result<(HashMap<String, StatResult>, CellDistribution)>
+where
+    F: Fn() -> bool + Sync,
+{
+    let stats = StatEngine::compute_cancellable(db, registry, subject, query, stat_ids, is_cancelled)?;
+    let dist = compute_cell_distribution_cancellable(
+        db,
+        registry,
+        subject,
+        query,
+        dist_stat_id,
+        req,
+        is_cancelled,
+    )?;
     Ok((stats, dist))
 }
 

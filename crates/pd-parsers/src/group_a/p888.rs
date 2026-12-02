@@ -410,7 +410,9 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             }
         }
         if bb_units <= 0 && sb_units > 0 {
-            bb_units = sb_units * 2;
+            bb_units = sb_units
+                .checked_mul(2)
+                .ok_or(QuarantineReason::InvalidBigBlind)?;
         }
     }
     // Detect 888 MTT server dumps where `Table  0 Max (Real Money)` has empty table name and tournament antes/chips
@@ -448,31 +450,38 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut fixed_short_bb = false;
     if let Some((sb_idx, sb_amt)) = sb_post {
         let sb_stack = seats[sb_idx].starting_stack;
-        let sb_short = sb_stack <= sb_amt + max_ante_posted;
+        let sb_short = sb_stack <= sb_amt.saturating_add(max_ante_posted);
         if !sb_short && sb_amt > 0 && sb_amt < bb_units && sb_amt != sb_units {
             sb_units = sb_amt;
         }
     }
     if let Some((bb_idx, bb_amt)) = bb_post {
         let bb_stack = seats[bb_idx].starting_stack;
-        let is_short_bb = bb_stack <= bb_amt + max_ante_posted || bb_units < sb_units;
+        let is_short_bb =
+            bb_stack <= bb_amt.saturating_add(max_ante_posted) || bb_units < sb_units;
         if is_short_bb {
             if let Some((sb_idx, sb_amt)) = sb_post {
                 let sb_stack = seats[sb_idx].starting_stack;
-                let sb_short = sb_stack <= sb_amt + max_ante_posted;
+                let sb_short = sb_stack <= sb_amt.saturating_add(max_ante_posted);
                 if !sb_short && sb_amt > 0 {
-                    let real_bb = sb_amt * 2;
+                    let real_bb = sb_amt
+                        .checked_mul(2)
+                        .ok_or(QuarantineReason::InvalidBigBlind)?;
                     if real_bb != bb_units {
                         sb_units = sb_amt;
                         bb_units = real_bb;
                         fixed_short_bb = true;
                     }
                 } else if bb_units < sb_units && sb_units > 0 {
-                    bb_units = sb_units * 2;
+                    bb_units = sb_units
+                        .checked_mul(2)
+                        .ok_or(QuarantineReason::InvalidBigBlind)?;
                     fixed_short_bb = true;
                 }
             } else if bb_units < sb_units && sb_units > 0 {
-                bb_units = sb_units * 2;
+                bb_units = sb_units
+                    .checked_mul(2)
+                    .ok_or(QuarantineReason::InvalidBigBlind)?;
                 fixed_short_bb = true;
             }
         }
@@ -560,7 +569,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     // Reconcile 888 PLO4 exports where BB walks include the uncalled blind inside `collected`
     // (e.g., SB $0.50 + BB $1 -> `BB collected [$1.50]` while we also emitted `UncalledReturn($0.50)`).
-    let sum_put_in: Units = total_put.iter().sum();
+    let sum_put_in: Units = total_put
+        .iter()
+        .copied()
+        .try_fold(0i64, i64::checked_add)
+        .ok_or_else(|| QuarantineReason::ParseError("888: pot overflow".into()))?;
     if total_returned > 0 && total_collected > sum_put_in - total_returned && total_collected <= sum_put_in {
         let excess_in_collected = total_collected - (sum_put_in - total_returned);
         if let Some(last_uncalled_seat) = events
@@ -585,7 +598,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let rake_units = if !format.is_tournament() && net_pot > total_collected && total_collected > 0 {
         let diff = net_pot - total_collected;
         // Guard against corrupt hands: 888 Cash rake is at most ~10% (or up to 1-2 cents on micro pots like $0.03-$0.05)
-        if diff * 4 <= net_pot || diff <= 200 {
+        if (diff as i128) * 4 <= net_pot as i128 || diff <= 200 {
             diff
         } else {
             0

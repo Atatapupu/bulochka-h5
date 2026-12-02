@@ -10,10 +10,12 @@ import {
   Minus,
   MoreHorizontal,
   Plus,
+  RotateCcw,
   Search,
   Settings,
   Sparkles,
   Upload,
+  X,
   ZoomIn,
 } from 'lucide-react';
 import { api, ApiError } from '../api/client';
@@ -1164,6 +1166,7 @@ interface PopupSheetGridProps {
   grid: CompactGridMetrics;
   isH2nNative: boolean;
   evaluatedCells: Record<string, EvaluatedCellDto>;
+  evaluating?: boolean;
   showSamples: boolean;
   inspectedCellId: string | null;
   popupIdsSet: Set<number>;
@@ -1184,6 +1187,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     grid,
     isH2nNative,
     evaluatedCells,
+    evaluating = false,
     showSamples,
     inspectedCellId,
     popupIdsSet,
@@ -1340,7 +1344,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
             >
               {statLike ? (
                 (() => {
-                  const formattedVal = ev ? formatStatDisplay(ev.display) : '--';
+                  const formattedVal = ev ? formatStatDisplay(ev.display) : evaluating ? '…' : '--';
                   const isLongVal = formattedVal.length >= 7 && colSpan === 1;
                   return (
                     <span
@@ -1431,6 +1435,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     subjectLabel: string;
   } | null>(null);
   const [evaluating, setEvaluating] = useState(false);
+  const [evalCancelled, setEvalCancelled] = useState(false);
+  const [evalError, setEvalError] = useState<string | null>(null);
+  const [evalElapsedSec, setEvalElapsedSec] = useState(0);
+  const [evalRetryNonce, setEvalRetryNonce] = useState(0);
+  const evalAbortRef = useRef<AbortController | null>(null);
+  const evalSeqRef = useRef(0);
+  const evaluatedPagesRef = useRef<Set<string>>(new Set());
 
   const [zoomMode, setZoomModeState] = useState<ZoomMode>(() => readStoredZoomMode());
   const setZoomMode = useCallback((next: ZoomMode) => {
@@ -1584,9 +1595,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   }, [inspected?.cellId]);
 
   const loadPopupList = useCallback(
-    async (selectId?: number) => {
+    async (selectId?: number, signal?: AbortSignal) => {
       try {
-        const res = await api.listPopups();
+        const res = await api.listPopups(signal);
+        if (signal?.aborted) return;
         setPopups(res.popups);
         if (selectId != null) {
           setActivePopupId(selectId);
@@ -1606,19 +1618,22 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           setPopupDetail(null);
         }
       } catch (err: unknown) {
+        if (signal?.aborted) return;
         onNotify('bad', err instanceof Error ? err.message : 'Не удалось загрузить список попапов');
       } finally {
-        setPopupsLoaded(true);
+        if (!signal?.aborted) setPopupsLoaded(true);
       }
     },
     [onNotify]
   );
 
   useEffect(() => {
-    void loadPopupList(pendingSelectPopupId ?? undefined);
+    const ac = new AbortController();
+    void loadPopupList(pendingSelectPopupId ?? undefined, ac.signal);
     if (pendingSelectPopupId != null) {
       onConsumedSelectPopupId?.();
     }
+    return () => ac.abort();
   }, [dbKey, popupsRev, pendingSelectPopupId, onConsumedSelectPopupId, loadPopupList]);
 
   const handleInstallStarter = async () => {
@@ -1691,11 +1706,11 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       return;
     }
     writeLastPopupId(activePopupId);
-    let cancelled = false;
+    const ac = new AbortController();
     api
-      .getPopup(activePopupId)
+      .getPopup(activePopupId, ac.signal)
       .then((detail) => {
-        if (cancelled) return;
+        if (ac.signal.aborted) return;
         setPopupDetail(detail);
         const pending = pendingAddedPageRef.current;
         if (pending && pending.popupId === activePopupId) {
@@ -1713,13 +1728,11 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         setActivePageId(restored);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!ac.signal.aborted) {
           onNotify('bad', err instanceof Error ? err.message : 'Ошибка загрузки макета попапа');
         }
       });
-    return () => {
-      cancelled = true;
-    };
+    return () => ac.abort();
   }, [activePopupId, popupsRev, localPopupRev, onNotify]);
 
   const activePage: PopupPageLayout | null = useMemo(() => {
@@ -1832,7 +1845,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     return levels;
   }, [activeChain, activePage, popupDetail, activateTabNode]);
 
-  const lastEvalSigRef = useRef<string>('');
   const evalContextKey = useMemo(
     () =>
       JSON.stringify({
@@ -1863,28 +1875,81 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     [loadPopupList, onCatalogChanged]
   );
 
+  const handleCancelEval = useCallback(() => {
+    evalSeqRef.current += 1;
+    evalAbortRef.current?.abort();
+    evalAbortRef.current = null;
+    setEvaluating(false);
+    setEvalCancelled(true);
+    setEvalError(null);
+  }, []);
+
+  const handleRetryEval = useCallback(() => {
+    if (activePage) {
+      evaluatedPagesRef.current.delete(`${evalContextKey}::${activePage.id}`);
+    }
+    setEvalCancelled(false);
+    setEvalError(null);
+    setEvalRetryNonce((n) => n + 1);
+  }, [activePage, evalContextKey]);
+
+  useEffect(() => {
+    if (!evaluating) {
+      setEvalElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    setEvalElapsedSec(0);
+    const id = window.setInterval(() => {
+      setEvalElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [evaluating]);
+
   // Clear ALL cached evaluated cells whenever DB, popup, subject, or filter changes so
   // switching tabs never flashes stale numbers from the previous player/format!
   useEffect(() => {
-    lastEvalSigRef.current = '';
+    evalSeqRef.current += 1;
+    evalAbortRef.current?.abort();
+    evalAbortRef.current = null;
+    evaluatedPagesRef.current.clear();
+    setEvaluating(false);
+    setEvalCancelled(false);
+    setEvalError(null);
     setEvaluatedCells({});
     setEvalMeta(null);
   }, [evalContextKey]);
 
   useEffect(() => {
     if (!visible || !subjectReady) {
+      evalSeqRef.current += 1;
+      evalAbortRef.current?.abort();
+      evalAbortRef.current = null;
       setEvaluating(false);
       return;
     }
-    if (activePopupId == null || !activePage || popupDetail?.popup_id !== activePopupId) return;
-    const evalSig = JSON.stringify({
-      evalContextKey,
-      pageId: activePage.id,
-    });
-    if (lastEvalSigRef.current === evalSig) return;
+    if (activePopupId == null || !activePage || popupDetail?.popup_id !== activePopupId) {
+      evalSeqRef.current += 1;
+      evalAbortRef.current?.abort();
+      evalAbortRef.current = null;
+      setEvaluating(false);
+      return;
+    }
+    const evalSig = `${evalContextKey}::${activePage.id}`;
+    if (evaluatedPagesRef.current.has(evalSig)) {
+      evalSeqRef.current += 1;
+      evalAbortRef.current = null;
+      setEvaluating(false);
+      return;
+    }
 
+    evalAbortRef.current?.abort();
     const ac = new AbortController();
+    evalAbortRef.current = ac;
+    const seq = ++evalSeqRef.current;
     setEvaluating(true);
+    setEvalCancelled(false);
+    setEvalError(null);
     api
       .evaluatePopup(
         activePopupId,
@@ -1896,8 +1961,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         ac.signal
       )
       .then((res) => {
-        if (ac.signal.aborted) return;
-        lastEvalSigRef.current = evalSig;
+        if (ac.signal.aborted || evalSeqRef.current !== seq) return;
+        evaluatedPagesRef.current.add(evalSig);
         setEvaluatedCells((prev) => ({ ...prev, ...res.cells }));
         setEvalMeta({
           evalMs: res.eval_ms,
@@ -1906,17 +1971,38 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         });
       })
       .catch((err: unknown) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || evalSeqRef.current !== seq) return;
         if (err instanceof ApiError && (err.code === 'CANCELLED' || err.status === 499)) {
+          setEvalCancelled(true);
+          setEvalError(null);
           return;
         }
-        onNotify('bad', err instanceof Error ? err.message : 'Ошибка расчёта попапа');
+        const msg = err instanceof Error ? err.message : 'Ошибка расчёта попапа';
+        setEvalError(msg);
+        onNotify('bad', msg);
       })
       .finally(() => {
-        if (!ac.signal.aborted) setEvaluating(false);
+        if (evalSeqRef.current === seq) {
+          if (evalAbortRef.current === ac) evalAbortRef.current = null;
+          setEvaluating(false);
+        }
       });
-    return () => ac.abort();
-  }, [visible, subjectReady, evalContextKey, activePopupId, popupDetail, activePage, subject, filter, onNotify]);
+    return () => {
+      ac.abort();
+      if (evalAbortRef.current === ac) evalAbortRef.current = null;
+    };
+  }, [
+    visible,
+    subjectReady,
+    evalContextKey,
+    evalRetryNonce,
+    activePopupId,
+    popupDetail,
+    activePage,
+    subject,
+    filter,
+    onNotify,
+  ]);
 
   const isH2nNative = popupDetail?.source === 'h2n3';
 
@@ -2367,7 +2453,62 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     </span>
                   </>
                 ) : null}
-                {evaluating ? <span className="pop-eval-dot" title={tr('Расчёт...', 'Evaluating...')} /> : null}
+                {evaluating ? (
+                  <>
+                    <span className="pop-eval-dot" title={tr('Расчёт...', 'Evaluating...')} />
+                    <span className="pop-toolbar-stats">
+                      {evalElapsedSec > 0
+                        ? tr(`Расчёт ${evalElapsedSec}с`, `Eval ${evalElapsedSec}s`)
+                        : tr('Расчёт…', 'Eval…')}
+                    </span>
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      style={{ marginLeft: 4, padding: '2px 7px', height: 22 }}
+                      onClick={handleCancelEval}
+                      title={tr('Отменить расчёт попапа', 'Cancel popup evaluation')}
+                    >
+                      <X size={11} />
+                      {tr('Отмена', 'Cancel')}
+                    </button>
+                  </>
+                ) : evalCancelled ? (
+                  <>
+                    <span className="pop-toolbar-sep">·</span>
+                    <span className="pop-toolbar-stats">{tr('Расчёт отменён', 'Cancelled')}</span>
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      style={{ marginLeft: 4, padding: '2px 7px', height: 22 }}
+                      onClick={handleRetryEval}
+                      title={tr('Повторить расчёт страницы', 'Retry page evaluation')}
+                    >
+                      <RotateCcw size={11} />
+                      {tr('Повтор', 'Retry')}
+                    </button>
+                  </>
+                ) : evalError ? (
+                  <>
+                    <span className="pop-toolbar-sep">·</span>
+                    <span
+                      className="pop-toolbar-stats"
+                      style={{ color: 'var(--a-allin, #e06c75)' }}
+                      title={evalError}
+                    >
+                      {tr('Ошибка расчёта', 'Eval failed')}
+                    </span>
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      style={{ marginLeft: 4, padding: '2px 7px', height: 22 }}
+                      onClick={handleRetryEval}
+                      title={tr('Повторить расчёт страницы', 'Retry page evaluation')}
+                    >
+                      <RotateCcw size={11} />
+                      {tr('Повтор', 'Retry')}
+                    </button>
+                  </>
+                ) : null}
               </div>
 
               {/* Clean right toolbar: Quick Tab Jump (if >8 tabs) + Zoom + Overflow ⋯ menu */}
@@ -2856,6 +2997,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                                 grid={panel.grid}
                                 isH2nNative={isH2nNative}
                                 evaluatedCells={evaluatedCells}
+                                evaluating={evaluating}
                                 showSamples={showSamples}
                                 inspectedCellId={inspected?.cellId ?? null}
                                 popupIdsSet={popupIdsSet}
@@ -2874,6 +3016,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           grid={pageCanvas.panels[0].grid}
                           isH2nNative={isH2nNative}
                           evaluatedCells={evaluatedCells}
+                          evaluating={evaluating}
                           showSamples={showSamples}
                           inspectedCellId={inspected?.cellId ?? null}
                           popupIdsSet={popupIdsSet}

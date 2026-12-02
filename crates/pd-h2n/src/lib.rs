@@ -2155,4 +2155,115 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wave4_h2n_utf8_color_depth_limits_and_xlsx_hardening() {
+        assert!(normalize_h2n_color("#ЯЯЯЯЯЯ").is_none());
+        assert!(normalize_h2n_color("#FFЯЯЯЯ").is_none());
+
+        let mut group_buf = vec![0x0Bu8; 70];
+        group_buf.extend(std::iter::repeat_n(0x0Cu8, 70));
+        assert!(matches!(
+            ProtoMessage::parse(&group_buf),
+            Err(ProtoError::MaxNestDepthExceeded(_))
+        ));
+
+        let mut nested: Vec<u8> = vec![0x08, 0x01];
+        for _ in 0..70 {
+            let mut len = nested.len();
+            let mut wrapped = vec![0x0A];
+            loop {
+                let mut byte = (len & 0x7F) as u8;
+                len >>= 7;
+                if len > 0 {
+                    byte |= 0x80;
+                }
+                wrapped.push(byte);
+                if len == 0 {
+                    break;
+                }
+            }
+            wrapped.extend_from_slice(&nested);
+            nested = wrapped;
+        }
+        let mut cur = ProtoMessage::parse(&nested).expect("top-level protobuf must parse");
+        let mut hit_depth_limit = false;
+        for depth in 0..70 {
+            match cur.submessage_with_depth(1, depth) {
+                Ok(Some(next)) => cur = next,
+                Ok(None) => break,
+                Err(ProtoError::MaxNestDepthExceeded(_)) => {
+                    hit_depth_limit = true;
+                    break;
+                }
+                Err(e) => panic!("unexpected proto error at depth {depth}: {e}"),
+            }
+        }
+        assert!(hit_depth_limit, "70-deep submessage walk must return MaxNestDepthExceeded");
+
+        let mut tree = BoardTreeNode::Predicate {
+            hand_flop: Some(1),
+            hand_turn: None,
+            hand_river: None,
+            board_flop: None,
+            board_turn: None,
+            board_river: None,
+        };
+        for _ in 0..80 {
+            tree = BoardTreeNode::Group { items: vec![tree] };
+        }
+        assert!(compile_board_tree(&tree).is_none());
+
+        let mut popup = new_empty_custom_popup("XlsxHarden");
+        popup.pages.push(ImportedPage {
+            id: "p1".into(),
+            title: "Hardened".into(),
+            path: "Hardened".into(),
+            tab_id: 1,
+            rows: 2,
+            cols: 2,
+            background: Some("#ЯЯЯЯЯЯ".into()),
+            theme: None,
+            layout: None,
+            panels: Vec::new(),
+            cells: vec![ImportedCell {
+                panel_idx: 0,
+                row: 1_100_000,
+                col: 20_000,
+                row_span: 1_000_000,
+                col_span: 500,
+                label: Some("BadCell".into()),
+                content: ImportedCellKind::BoundStat {
+                    stat_key: "VPIP".into(),
+                    display: None,
+                    display_metric: None,
+                    ev_street: None,
+                    omit_unit: false,
+                },
+                style: ResolvedCellStyle {
+                    fg: Some("#ЯЯЯЯЯЯ".into()),
+                    bg: Some("not-a-color".into()),
+                    color_ranges: vec![ResolvedColorBand {
+                        from: Some(0.0),
+                        to: Some(100.0),
+                        fg: "#ЯЯЯЯЯЯ".into(),
+                    }],
+                    ..ResolvedCellStyle::default()
+                },
+                color_ranges_dependency_id: None,
+                assigned_popup_id: None,
+                display_options: None,
+            }],
+        });
+        let bytes_empty = export_popup_xlsx_bytes(&popup, &PopupEvalContext::default())
+            .expect("xlsx export with empty eval ctx must succeed");
+        assert!(bytes_empty.starts_with(b"PK"));
+        let mut live_ctx = PopupEvalContext::default();
+        live_ctx
+            .by_stat_key
+            .insert("VPIP".into(), StatEvalValue::frequency(25, 100));
+        let bytes_live = export_popup_xlsx_bytes(&popup, &live_ctx)
+            .expect("xlsx export with invalid color_ranges must succeed");
+        assert!(bytes_live.starts_with(b"PK"));
+    }
 }

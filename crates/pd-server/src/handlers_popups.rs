@@ -4,7 +4,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_players::get_or_scan_h2n_catalog;
-use crate::state::{sanitize_imported_popup, AppState, CachedPopup, CachedPopupListMeta};
+use crate::state::{sanitize_imported_popup, AppState, CachedPopup, CachedPopupListMeta, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -465,9 +465,7 @@ pub async fn list_popups(
                 created_at: rec.created_at,
                 updated_at: rec.updated_at,
             };
-            if let Ok(mut mcache) = state_cl.popup_meta_cache.lock() {
-                mcache.insert(key, meta);
-            }
+            state_cl.cache_popup_meta(key, meta);
             out.push(PopupListItemDto {
                 popup_id: rec.popup_id,
                 name: clean_name,
@@ -1868,12 +1866,12 @@ fn format_cell_value(value: Option<f64>, metric: &str, decimals: usize, _omit_un
     }
 }
 
-fn collect_popup_stat_ids(
+pub(crate) fn collect_popup_stat_ids(
     cached: &CachedPopup,
     page_filter: Option<&HashSet<String>>,
 ) -> Vec<String> {
-    let mut ids: Vec<String> = vec!["HANDS".to_string()];
-    let mut seen: HashSet<String> = HashSet::from(["hands".to_string()]);
+    let mut ids: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
 
     let mut push_if_registered = |sid: &str| {
         let key = sid.to_ascii_lowercase();
@@ -1900,7 +1898,9 @@ fn collect_popup_stat_ids(
                     push_if_registered(&h2n_expr_stat_id(*expression_id));
                 }
                 ImportedCellKind::HandsCounter { filter_id } => {
-                    if *filter_id != 0 {
+                    if *filter_id == 0 {
+                        push_if_registered("HANDS");
+                    } else {
                         push_if_registered(&h2n_filter_stat_id(*filter_id));
                     }
                 }
@@ -2251,11 +2251,50 @@ fn build_eval_cell_from_result(
     }
 }
 
-struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
+    if db.count_player_summaries().unwrap_or(0) > 0 {
+        Some(db.get_player_summary(pid).ok().flatten().map_or(0, |s| s.hands))
+    } else if db.tombstoned_uploads().is_empty() {
+        Some(db.player_hand_count(pid))
+    } else {
+        None
+    }
+}
 
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+fn exact_subject_hands_o1(db: &pd_storage::Database, subject: &pd_stats::Subject) -> Option<u64> {
+    match subject {
+        pd_stats::Subject::SinglePlayer(pid) => exact_player_hands_o1(db, *pid),
+        pd_stats::Subject::Alias { members, .. } => {
+            if members.is_empty() {
+                return Some(0);
+            }
+            if !members
+                .iter()
+                .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
+            {
+                return None;
+            }
+            let mut seen = HashSet::new();
+            let mut sum = 0u64;
+            for m in members {
+                if seen.insert(m.player_id) {
+                    sum = sum.saturating_add(exact_player_hands_o1(db, m.player_id)?);
+                }
+            }
+            Some(sum)
+        }
+        pd_stats::Subject::Cohort { player_ids, .. } => {
+            let mut seen = HashSet::new();
+            let mut sum = 0u64;
+            for &pid in player_ids {
+                if seen.insert(pid) {
+                    sum = sum.saturating_add(exact_player_hands_o1(db, pid)?);
+                }
+            }
+            Some(sum)
+        }
+        pd_stats::Subject::AllPlayers => Some(db.fast_live_hand_count()),
+        pd_stats::Subject::RoomFilter(_) => None,
     }
 }
 
@@ -2264,29 +2303,49 @@ pub async fn evaluate_popup(
     AxumPath(popup_id): AxumPath<i64>,
     body: Option<Json<EvaluatePopupRequest>>,
 ) -> ApiResult<Json<EvaluatePopupResponse>> {
+    use std::sync::atomic::Ordering;
+
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let (db_path, db_arc) = state.active_db()?;
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
-    let state_cl = state.clone();
 
-    let resp = tokio::task::spawn_blocking(move || -> ApiResult<EvaluatePopupResponse> {
+    let state_pre = state.clone();
+    let db_path_pre = db_path.clone();
+    let req_pre = req;
+    let cancel_pre = client_cancelled.clone();
+
+    enum PreEval {
+        Hit(EvaluatePopupResponse),
+        Miss {
+            cached: Arc<CachedPopup>,
+            start_epoch: u64,
+            qf: pd_stats::QueryFilter,
+            sorted_pages: Vec<String>,
+            db_path_str: String,
+            req: EvaluatePopupRequest,
+        },
+    }
+
+    let pre = tokio::task::spawn_blocking(move || -> ApiResult<PreEval> {
         let t0 = Instant::now();
-        if client_cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancel_pre.load(Ordering::Relaxed) {
             return Err(ApiError::cancelled("popup evaluation cancelled by client"));
         }
-        let cached = state_cl.load_cached_popup(popup_id)?;
-        let qf = build_query_filter(req.filter.as_ref())?;
+        state_pre.sync_external_config_changes();
+        let start_epoch = state_pre.cache_epoch.load(Ordering::Acquire);
+        let cached = state_pre.load_cached_popup(popup_id)?;
+        let qf = build_query_filter(req_pre.filter.as_ref())?;
 
-        let mut sorted_pages: Vec<String> = req.page_ids.unwrap_or_default();
+        let mut sorted_pages: Vec<String> = req_pre.page_ids.clone().unwrap_or_default();
         sorted_pages.sort_unstable();
         sorted_pages.dedup();
 
-        let db_path_str = db_path.display().to_string();
+        let db_path_str = db_path_pre.display().to_string();
 
         // Lock-free cache pre-check for Pool / Room / SinglePlayer subjects so cached popup tabs
-        // return in <1 ms even during active imports without touching `db_arc.read()`!
-        let lock_free_subject: Option<pd_stats::Subject> = match &req.subject {
+        // return in <1 ms without touching `db_arc.read()` or waiting on `heavy_query_sem`!
+        let lock_free_subject: Option<pd_stats::Subject> = match &req_pre.subject {
             SubjectSpec::All => Some(pd_stats::Subject::AllPlayers),
             SubjectSpec::Player { player_id } => Some(pd_stats::Subject::SinglePlayer(*player_id)),
             SubjectSpec::Room { rooms } => {
@@ -2303,7 +2362,7 @@ pub async fn evaluate_popup(
             SubjectSpec::Alias { .. } | SubjectSpec::Cohort { .. } => None,
         };
         if let (Some(pre_subj), Some(cached_sig)) =
-            (&lock_free_subject, state_cl.get_cached_db_sig(&db_path))
+            (&lock_free_subject, state_pre.get_cached_db_sig(&db_path_pre))
         {
             let pre_key = serde_json::to_string(&(
                 &db_path_str,
@@ -2315,17 +2374,68 @@ pub async fn evaluate_popup(
                 &qf,
             ))
             .unwrap_or_default();
-            if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
+            if let Ok(mut ecache) = state_pre.popup_eval_cache.lock() {
                 if let Some(mut hit) = ecache.get(&pre_key) {
                     hit.eval_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    return Ok(hit);
+                    return Ok(PreEval::Hit(hit));
                 }
             }
+        }
+        Ok(PreEval::Miss {
+            cached,
+            start_epoch,
+            qf,
+            sorted_pages,
+            db_path_str,
+            req: req_pre,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let (cached, start_epoch, qf, sorted_pages, db_path_str, req) = match pre {
+        PreEval::Hit(hit) => return Ok(Json(hit)),
+        PreEval::Miss {
+            cached,
+            start_epoch,
+            qf,
+            sorted_pages,
+            db_path_str,
+            req,
+        } => (cached, start_epoch, qf, sorted_pages, db_path_str, req),
+    };
+
+    let (eval_gen_counter, my_gen) = state.next_popup_eval_gen(popup_id);
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed)
+        || eval_gen_counter.load(Ordering::Relaxed) != my_gen
+    {
+        return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
+    }
+
+    let state_cl = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<EvaluatePopupResponse> {
+        let _permit = permit;
+        let t0 = Instant::now();
+        let is_aborted = || {
+            client_cancelled.load(Ordering::Relaxed)
+                || eval_gen_counter.load(Ordering::Relaxed) != my_gen
+        };
+        if is_aborted() {
+            return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
         }
 
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        if is_aborted() {
+            return Err(ApiError::cancelled("popup evaluation cancelled or superseded"));
+        }
         let db_sig = db.db_snapshot_sig();
         state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
         let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
@@ -2356,17 +2466,38 @@ pub async fn evaluate_popup(
             Some(sorted_pages.into_iter().collect())
         };
 
-        let stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
-        let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
-        let results = StatEngine::compute_cancellable(
-            &db,
-            &cached.registry,
-            &subject,
-            &qf,
-            &stat_refs,
-            &|| client_cancelled.load(std::sync::atomic::Ordering::Relaxed),
-        )?;
-        let total_hands = results.get("HANDS").map_or(0, |r| r.actions);
+        let o1_total_hands = if qf.is_unfiltered_for_summary() {
+            exact_subject_hands_o1(&db, &subject)
+        } else {
+            None
+        };
+
+        let mut stat_ids = collect_popup_stat_ids(&cached, page_filter.as_ref());
+        if o1_total_hands.is_none()
+            && cached.registry.get("HANDS").is_some()
+            && !stat_ids.iter().any(|s| s.eq_ignore_ascii_case("HANDS"))
+        {
+            stat_ids.push("HANDS".to_string());
+        }
+
+        let results = if stat_ids.is_empty() {
+            HashMap::new()
+        } else {
+            let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+            StatEngine::compute_cancellable(
+                &db,
+                &cached.registry,
+                &subject,
+                &qf,
+                &stat_refs,
+                &is_aborted,
+            )?
+        };
+        let total_hands = results
+            .get("HANDS")
+            .map(|r| r.actions)
+            .or(o1_total_hands)
+            .unwrap_or(0);
         let cells = evaluate_popup_cells(&cached, &results, page_filter.as_ref());
 
         let resp = EvaluatePopupResponse {
@@ -2376,8 +2507,10 @@ pub async fn evaluate_popup(
             total_hands,
             cells,
         };
-        if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
-            ecache.insert(cache_key, resp.clone());
+        if state_cl.cache_epoch.load(Ordering::Acquire) == start_epoch {
+            if let Ok(mut ecache) = state_cl.popup_eval_cache.lock() {
+                ecache.insert(cache_key, resp.clone());
+            }
         }
         Ok(resp)
     })
@@ -2429,10 +2562,27 @@ async fn do_export_popup_xlsx(
     subject_spec: SubjectSpec,
     filter_spec: Option<FilterSpec>,
 ) -> ApiResult<Response> {
+    use std::sync::atomic::Ordering;
+
     let (_db_path, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("popup export cancelled by client"));
+    }
     let state_cl = state.clone();
 
     let (filename, bytes) = tokio::task::spawn_blocking(move || -> ApiResult<(String, Vec<u8>)> {
+        let _permit = permit;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("popup export cancelled by client"));
+        }
         let cached = state_cl.load_cached_popup(popup_id)?;
         let db = db_arc
             .read()
@@ -2442,7 +2592,18 @@ async fn do_export_popup_xlsx(
 
         let stat_ids = collect_popup_stat_ids(&cached, None);
         let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
-        let results = StatEngine::compute(&db, &cached.registry, &subject, &qf, &stat_refs)?;
+        let results = if stat_refs.is_empty() {
+            HashMap::new()
+        } else {
+            StatEngine::compute_cancellable(
+                &db,
+                &cached.registry,
+                &subject,
+                &qf,
+                &stat_refs,
+                &|| client_cancelled.load(Ordering::Relaxed),
+            )?
+        };
 
         let mut eval_ctx: PopupEvalContext = if let Some(ref bundle) = cached.compiled_h2n {
             popup_eval_context_from_results(bundle, &results)

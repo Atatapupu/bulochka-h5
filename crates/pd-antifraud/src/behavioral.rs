@@ -9,7 +9,7 @@
 //!
 //! Strictly NO medians and NO automated "bot" / "colluder" verdict labels — evidence & metrics only.
 
-use crate::error::Result;
+use crate::error::{AntiFraudError, Result};
 use crate::similarity::{
     compare_players, extract_fingerprints_batch, PlayerFingerprint, SimilarityConfig,
 };
@@ -181,6 +181,18 @@ struct CoseatSegmentAcc {
 /// Detect pairs of players sharing tables significantly more often than random seating predicts.
 /// Runs lock-free and parallel across segments with bounded ephemeral RAM (zero LRU thrash / OnceLock leak).
 pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> {
+    detect_coseat_cancellable(db, cfg, &|| false)
+}
+
+/// Cancellable variant of [`detect_coseat`].
+pub fn detect_coseat_cancellable(
+    db: &Database,
+    cfg: &CoseatConfig,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<CoseatReport> {
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let compiled = cfg.query.compile(&Subject::AllPlayers);
     let has_player_filter = compiled.has_player_level_filters();
 
@@ -219,6 +231,9 @@ pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> 
         candidate_segs
             .par_iter()
             .map(|seg| -> Result<CoseatSegmentAcc> {
+                if is_cancelled() {
+                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                }
                 let mut acc = CoseatSegmentAcc::default();
                 let hands = seg.hands();
                 if hands.is_empty() {
@@ -230,7 +245,12 @@ pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> 
                 // 2) Ephemeral per-player CSR reads ONLY for focus_ids!
                 if let Some(ref f_ids) = focus_ids {
                     if !has_player_filter {
-                        for hand in hands {
+                        for (h_loop_idx, hand) in hands.iter().enumerate() {
+                            if (h_loop_idx & 0xFF) == 0 && is_cancelled() {
+                                return Err(AntiFraudError::Stats(
+                                    pd_stats::StatsError::Cancelled,
+                                ));
+                            }
                             if db.is_upload_tombstoned(hand.upload_id) {
                                 continue;
                             }
@@ -252,11 +272,21 @@ pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> 
 
                         let mut focus_entries: Vec<(u32, u64)> = Vec::new();
                         for &pid in f_ids {
+                            if is_cancelled() {
+                                return Err(AntiFraudError::Stats(
+                                    pd_stats::StatsError::Cancelled,
+                                ));
+                            }
                             if seg.player_csr_entry(pid).is_none() {
                                 continue;
                             }
                             let recs = seg.read_player_hands_ephemeral(pid)?;
-                            for rec in recs {
+                            for (rec_idx, rec) in recs.into_iter().enumerate() {
+                                if (rec_idx & 0xFF) == 0 && is_cancelled() {
+                                    return Err(AntiFraudError::Stats(
+                                        pd_stats::StatsError::Cancelled,
+                                    ));
+                                }
                                 if db.is_upload_tombstoned(rec.upload_id) {
                                     continue;
                                 }
@@ -278,8 +308,15 @@ pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> 
                             focus_entries.sort_unstable();
                             focus_entries.dedup();
 
+                            let mut group_idx = 0usize;
                             let mut i = 0usize;
                             while i < focus_entries.len() {
+                                if (group_idx & 0xFF) == 0 && is_cancelled() {
+                                    return Err(AntiFraudError::Stats(
+                                        pd_stats::StatsError::Cancelled,
+                                    ));
+                                }
+                                group_idx += 1;
                                 let h_idx = focus_entries[i].0;
                                 let start = i;
                                 i += 1;
@@ -315,6 +352,9 @@ pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> 
 
                 // Full-DB (or focused with player-level filter) single-pass ephemeral segment scan:
                 // Decompresses `player_hands.zst` ONCE per segment (0 LRU thrash, 0 OnceLock RAM).
+                if is_cancelled() {
+                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                }
                 let all_ph = seg.read_all_player_hands_ephemeral()?;
                 let hp_idx = seg.hand_players_index();
                 let fallback_groups = if hp_idx.is_none() {
@@ -325,6 +365,9 @@ pub fn detect_coseat(db: &Database, cfg: &CoseatConfig) -> Result<CoseatReport> 
 
                 let mut hand_pids: Vec<u64> = Vec::with_capacity(10);
                 for (local_idx, hand) in hands.iter().enumerate() {
+                    if (local_idx & 0xFF) == 0 && is_cancelled() {
+                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                    }
                     if db.is_upload_tombstoned(hand.upload_id) {
                         continue;
                     }
@@ -1032,6 +1075,18 @@ pub fn detect_chipdump_softplay(
     db: &Database,
     cfg: &ChipdumpSoftplayConfig,
 ) -> Result<ChipdumpSoftplayReport> {
+    detect_chipdump_softplay_cancellable(db, cfg, &|| false)
+}
+
+/// Cancellable variant of [`detect_chipdump_softplay`].
+pub fn detect_chipdump_softplay_cancellable(
+    db: &Database,
+    cfg: &ChipdumpSoftplayConfig,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Result<ChipdumpSoftplayReport> {
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let compiled = cfg.query.compile(&Subject::AllPlayers);
     let focus_ids: Option<Vec<u64>> = cfg.focus_player_ids.as_ref().map(|ids| {
         let mut v = ids.clone();
@@ -1069,6 +1124,9 @@ pub fn detect_chipdump_softplay(
         candidate_segs
             .par_iter()
             .map(|seg| -> Result<ChipdumpSegAcc> {
+                if is_cancelled() {
+                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                }
                 let mut acc = ChipdumpSegAcc::default();
                 let hands = seg.hands();
                 if hands.is_empty() {
@@ -1083,11 +1141,19 @@ pub fn detect_chipdump_softplay(
                     let fset = focus_set.as_ref().unwrap();
                     let mut focus_recs: Vec<PlayerHandRec> = Vec::new();
                     for &pid in f_ids {
+                        if is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
                         if seg.player_csr_entry(pid).is_none() {
                             continue;
                         }
                         let recs = seg.read_player_hands_ephemeral(pid)?;
-                        for rec in recs {
+                        for (rec_idx, rec) in recs.into_iter().enumerate() {
+                            if (rec_idx & 0xFF) == 0 && is_cancelled() {
+                                return Err(AntiFraudError::Stats(
+                                    pd_stats::StatsError::Cancelled,
+                                ));
+                            }
                             if db.is_upload_tombstoned(rec.upload_id) {
                                 continue;
                             }
@@ -1156,8 +1222,13 @@ pub fn detect_chipdump_softplay(
                     let mut cur_ev_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
                     let mut full_seats_buf: Vec<PlayerHandRec> = Vec::with_capacity(10);
 
+                    let mut group_idx = 0usize;
                     let mut i = 0usize;
                     while i < focus_recs.len() {
+                        if (group_idx & 0xFF) == 0 && is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        group_idx += 1;
                         let h_idx = focus_recs[i].hand_local_idx;
                         let start = i;
                         i += 1;
@@ -1281,6 +1352,9 @@ pub fn detect_chipdump_softplay(
 
                 // Full-DB ephemeral scan: decode `player_hands.zst` ONCE per segment + each 256-hand
                 // event block AT MOST ONCE (only if a hand in the block saw a flop). 0 OnceLock RAM!
+                if is_cancelled() {
+                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                }
                 let all_ph = seg.read_all_player_hands_ephemeral()?;
                 let hp_idx = seg.hand_players_index();
                 let fallback_groups = if hp_idx.is_none() {
@@ -1293,6 +1367,9 @@ pub fn detect_chipdump_softplay(
                 let mut seats_buf: Vec<PlayerHandRec> = Vec::with_capacity(10);
 
                 for (local_idx, hand) in hands.iter().enumerate() {
+                    if (local_idx & 0xFF) == 0 && is_cancelled() {
+                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                    }
                     if db.is_upload_tombstoned(hand.upload_id) {
                         continue;
                     }

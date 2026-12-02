@@ -109,6 +109,7 @@ type SeenMap = HashMap<String, [u64; 2]>; // key -> [size_bytes, mtime_secs]
 
 pub struct AutoImportRuntime {
     pub scanning: AtomicBool,
+    pub shutdown: Arc<AtomicBool>,
     pub status: Mutex<AutoImportRuntimeDto>,
     pub id_seq: AtomicU64,
     /// In-memory cache of `config.sqlite::auto_import_seen` so background polls never re-parse
@@ -122,6 +123,7 @@ impl Default for AutoImportRuntime {
     fn default() -> Self {
         Self {
             scanning: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
             status: Mutex::new(AutoImportRuntimeDto::default()),
             id_seq: AtomicU64::new(1),
             seen_cache: Mutex::new(None),
@@ -441,6 +443,16 @@ pub struct CycleSummary {
 /// Execute one bounded incremental auto-import pass over all enabled watch folders.
 /// Safe to call from both the background tokio worker and `POST /api/auto-import/scan-now`.
 pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> CycleSummary {
+    if state.auto_import.shutdown.load(Ordering::Relaxed) {
+        return CycleSummary {
+            ran: false,
+            skipped_reason: Some("server shutting down".to_string()),
+            hands_inserted: 0,
+            hands_deduped: 0,
+            cards_merged: 0,
+            files_processed: 0,
+        };
+    }
     let cfg = load_auto_import_config(state);
     if !force_immediate && !cfg.enabled {
         return CycleSummary {
@@ -545,6 +557,9 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
     let mut total_files = 0u64;
 
     for folder in enabled_folders {
+        if state.auto_import.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
         let explicit_target = folder
             .target_db_path
             .as_deref()
@@ -662,7 +677,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             }
         };
 
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&state.auto_import.shutdown);
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let tmp_guard = DbImportTmpGuard::for_db(&active_db_path);
         let state_bg = state.clone();
@@ -887,7 +902,15 @@ pub fn spawn_auto_import_worker(state: Arc<AppState>) {
     tokio::spawn(async move {
         let mut secs_since_last = 0u64;
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            for _ in 0..8 {
+                if state.auto_import.shutdown.load(Ordering::Relaxed) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if state.auto_import.shutdown.load(Ordering::Relaxed) {
+                return;
+            }
             secs_since_last = secs_since_last.saturating_add(2);
             let cfg = load_auto_import_config(&state);
             if !cfg.enabled || cfg.folders.is_empty() {

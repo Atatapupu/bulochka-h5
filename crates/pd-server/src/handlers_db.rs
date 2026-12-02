@@ -565,17 +565,13 @@ pub async fn list_databases(
             }
             if let Some(entry) = persisted_cache.get(&key).filter(|e| e.stamp == stamp) {
                 let dto = entry.to_dto();
-                if let Ok(mut c) = state_cl.inactive_db_cache.lock() {
-                    c.insert(p.clone(), (stamp, dto.clone()));
-                }
+                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
                 by_key.insert(key, dto);
                 continue;
             }
             if let Ok(lw) = Database::read_lightweight_summary(p) {
                 let dto = summarize_lightweight_db(lw, p, false);
-                if let Ok(mut c) = state_cl.inactive_db_cache.lock() {
-                    c.insert(p.clone(), (stamp, dto.clone()));
-                }
+                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
                 persisted_cache.insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
                 persisted_dirty = true;
                 by_key.insert(key, dto);

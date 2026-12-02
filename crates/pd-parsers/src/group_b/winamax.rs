@@ -153,11 +153,22 @@ impl RoomParser for WinamaxParser {
             }
             if line.starts_with("Seat ") {
                 if let Some((seat, saw_bounty)) = parse_winamax_seat_line(line) {
+                    if seat.seat_no == 0 || (seat.seat_no as usize) >= 32 {
+                        continue;
+                    }
+                    if seats.len() >= 32 {
+                        return Err(QuarantineReason::ParseError(
+                            "winamax: too many seats".into(),
+                        ));
+                    }
+                    let sno = seat.seat_no;
+                    if seats.iter().any(|s| s.seat_no == sno) {
+                        continue;
+                    }
                     if saw_bounty {
                         has_bounty_in_seats = true;
                     }
                     let sidx = seats.len();
-                    let sno = seat.seat_no;
                     let sname = seat.player_name.clone();
                     seat_map.insert(sname.clone(), sidx);
                     names_desc.push((sname, sno));
@@ -435,7 +446,14 @@ impl RoomParser for WinamaxParser {
             let Some((sno, rest_after)) = match_player_prefix(line, &names_desc) else {
                 continue;
             };
-            let idx = seat_to_idx[sno as usize] as usize;
+            let Some(idx) = seat_to_idx
+                .get(sno as usize)
+                .copied()
+                .map(usize::from)
+                .filter(|&i| i < stacks.len())
+            else {
+                continue;
+            };
             let rest = rest_after.trim_start().trim_start_matches(':').trim();
             let is_allin = rest.contains("and is all-in");
             let clean = rest.trim_end_matches("and is all-in").trim();
@@ -820,6 +838,9 @@ fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool)> {
     let rest = line.strip_prefix("Seat ")?;
     let colon = rest.find(':')?;
     let seat_no = rest[..colon].trim().parse::<u8>().ok()?;
+    if seat_no == 0 || seat_no >= 32 {
+        return None;
+    }
     let after_colon = &rest[colon + 1..];
     let open = after_colon.rfind('(')?;
     let close = after_colon[open + 1..].find(')')? + open + 1;

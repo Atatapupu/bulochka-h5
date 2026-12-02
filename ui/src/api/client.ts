@@ -449,9 +449,11 @@ export const api = {
     }),
 
   /* 5. Popups & Evaluation & XLSX Export */
-  listPopups: () => requestJson<{ popups: PopupSummaryDto[] }>('/api/popups'),
+  listPopups: (signal?: AbortSignal) =>
+    requestJson<{ popups: PopupSummaryDto[] }>('/api/popups', { signal }),
 
-  getPopup: (popupId: number) => requestJson<PopupDetailDto>(`/api/popups/${popupId}`),
+  getPopup: (popupId: number, signal?: AbortSignal) =>
+    requestJson<PopupDetailDto>(`/api/popups/${popupId}`, { signal }),
 
   listPopupStats: (
     popupId: number,
@@ -682,18 +684,22 @@ export const api = {
       }
     ),
 
-  runResearchScript: (payload: {
-    script_path: string;
-    args?: string[];
-    timeout_secs?: number;
-    folder?: string;
-    save_preset_name?: string | null;
-    save_preset_description?: string | null;
-    save_preset_folder?: string | null;
-  }) =>
+  runResearchScript: (
+    payload: {
+      script_path: string;
+      args?: string[];
+      timeout_secs?: number;
+      folder?: string;
+      save_preset_name?: string | null;
+      save_preset_description?: string | null;
+      save_preset_folder?: string | null;
+    },
+    signal?: AbortSignal
+  ) =>
     requestJson<ScriptRunResponse>('/api/research/run-script', {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     }),
 
   listResearchPresets: (kind?: 'script' | 'compare_matrix' | 'pots_report') =>
@@ -724,11 +730,13 @@ export const api = {
 
   runResearchPreset: (
     presetId: number,
-    opts?: { args?: string[]; timeout_secs?: number; folder?: string }
+    opts?: { args?: string[]; timeout_secs?: number; folder?: string },
+    signal?: AbortSignal
   ) =>
     requestJson<ScriptRunResponse>(`/api/research/presets/${presetId}/run`, {
       method: 'POST',
       body: JSON.stringify(opts ?? {}),
+      signal,
     }),
 
   listResearchFolders: (scope: ResearchFolderScope) =>
@@ -753,8 +761,8 @@ export const api = {
     }),
 
   /* 9. AntiFraud & Marks */
-  listAntifraudProfiles: () =>
-    requestJson<{ profiles: AntiFraudProfileSummary[] }>('/api/antifraud/profiles'),
+  listAntifraudProfiles: (signal?: AbortSignal) =>
+    requestJson<{ profiles: AntiFraudProfileSummary[] }>('/api/antifraud/profiles', { signal }),
 
   runAntifraud: (
     payload: {
@@ -772,8 +780,8 @@ export const api = {
       signal,
     }),
 
-  getAntifraudPortrait: (playerId: number) =>
-    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`),
+  getAntifraudPortrait: (playerId: number, signal?: AbortSignal) =>
+    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`, { signal }),
 
   runSimilarity: (
     payload: {

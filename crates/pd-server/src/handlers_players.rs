@@ -3,7 +3,7 @@ use crate::dto::{
     SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::state::AppState;
+use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_h2n::scan_h2n3_config;
@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -111,6 +112,16 @@ impl From<PlayerSummaryRecord> for PlayerQuickStats {
 }
 
 pub fn aggregate_all_player_quick_stats(db: &Database) -> HashMap<u64, PlayerQuickStats> {
+    aggregate_all_player_quick_stats_cancellable(db, &AtomicBool::new(false)).unwrap_or_default()
+}
+
+pub fn aggregate_all_player_quick_stats_cancellable(
+    db: &Database,
+    cancel: &AtomicBool,
+) -> ApiResult<HashMap<u64, PlayerQuickStats>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("player quick stats scan cancelled"));
+    }
     // Fast O(P) indexed read from incremental `meta.sqlite::player_summary` (< 5 ms even on 90M hands!)
     if let Ok(page) = db.query_player_summaries(&PlayerSummaryQuery {
         room_id: None,
@@ -125,45 +136,52 @@ pub fn aggregate_all_player_quick_stats(db: &Database) -> HashMap<u64, PlayerQui
             for row in page.rows {
                 map.insert(row.player_id, PlayerQuickStats::from(row.summary));
             }
-            return map;
+            return Ok(map);
         }
     }
 
     // Legacy fallback only when opening an old read-only v1 DB without `player_summary`
     let mut map: HashMap<u64, PlayerQuickStats> = HashMap::new();
     for seg in db.segments() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("player quick stats scan cancelled"));
+        }
         let hdr = seg.header();
         if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
             continue;
         }
         let hands = seg.hands();
-        seg.for_each_all_player_hands(|rec| {
-            if db.is_upload_tombstoned(rec.upload_id) {
-                return;
-            }
-            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                return;
-            };
-            seg.with_hand_events(hand, |events| {
-                let (acted, vpip, pfr) = preflop_acted_vpip_pfr(events, rec.seat_idx);
-                let bb = hand.bb_units.max(1) as f64;
-                let entry = map.entry(rec.player_id).or_default();
-                entry.hands += 1;
-                if acted {
-                    entry.vpip_opps += 1;
-                    if vpip {
-                        entry.vpip_acts += 1;
-                    }
-                    if pfr {
-                        entry.pfr_acts += 1;
-                    }
+        if let Err(err) = seg.for_each_player_block_serial_cancellable(Some(cancel), |blk| {
+            for rec in blk {
+                if db.is_upload_tombstoned(rec.upload_id) {
+                    continue;
                 }
-                entry.net_bb += (rec.net_units as f64) / bb;
-                entry.ev_bb += (rec.ev_net_units as f64) / bb;
-            });
-        });
+                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                    continue;
+                };
+                seg.with_hand_events(hand, |events| {
+                    let (acted, vpip, pfr) = preflop_acted_vpip_pfr(events, rec.seat_idx);
+                    let bb = hand.bb_units.max(1) as f64;
+                    let entry = map.entry(rec.player_id).or_default();
+                    entry.hands += 1;
+                    if acted {
+                        entry.vpip_opps += 1;
+                        if vpip {
+                            entry.vpip_acts += 1;
+                        }
+                        if pfr {
+                            entry.pfr_acts += 1;
+                        }
+                    }
+                    entry.net_bb += (rec.net_units as f64) / bb;
+                    entry.ev_bb += (rec.ev_net_units as f64) / bb;
+                });
+            }
+        }) {
+            return Err(err.into());
+        }
     }
-    map
+    Ok(map)
 }
 
 pub fn quick_stats_for_player(db: &Database, player_id: u64) -> PlayerQuickStats {
@@ -873,9 +891,7 @@ pub fn get_or_scan_h2n_catalog(
         }
     }
     let scanned = Arc::new(scan_h2n3_config(&norm)?);
-    if let Ok(mut cache) = state.h2n_cache.lock() {
-        cache.insert(norm, scanned.clone());
-    }
+    state.cache_h2n_catalog(norm, scanned.clone());
     Ok(scanned)
 }
 
@@ -996,8 +1012,30 @@ pub async fn create_cohort(
 
     let (_p, db_arc) = state.active_db()?;
     let registry = state.default_registry.clone();
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = if mode == "dynamic" {
+        Some(
+            state
+                .heavy_query_sem
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ApiError::internal("query semaphore closed"))?,
+        )
+    } else {
+        None
+    };
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("cohort creation cancelled by client"));
+    }
 
     let dto = tokio::task::spawn_blocking(move || -> ApiResult<CohortDto> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("cohort creation cancelled by client"));
+        }
         let (mut player_ids, rule_json) = if mode == "dynamic" {
             let db = db_arc
                 .read()
@@ -1016,7 +1054,7 @@ pub async fn create_cohort(
             let stat_ids: Vec<&str> = rule.conditions.iter().map(|c| c.stat_id.as_str()).collect();
             let mut matched = Vec::new();
             if stat_ids.is_empty() {
-                let quick = aggregate_all_player_quick_stats(&db);
+                let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
                 matched = quick
                     .iter()
                     .filter(|(_, st)| st.hands >= rule.min_hands)
@@ -1025,13 +1063,14 @@ pub async fn create_cohort(
                 matched.sort_unstable();
             } else {
                 // Single-pass parallel per-player evaluation (eliminates O(P) full DB scans!)
-                let per_player = StatEngine::compute_per_player(
+                let per_player = StatEngine::compute_per_player_cancellable(
                     &db,
                     &registry,
                     &qf,
                     &stat_ids,
                     rule.min_hands,
                     None,
+                    &is_aborted,
                 )?;
                 for (pid, res) in per_player {
                     let mut ok = true;
@@ -1200,8 +1239,24 @@ pub async fn player_graph(
     }
     .to_string();
 
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("player graph cancelled by client"));
+    }
+
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PlayerGraphResponse> {
+        let _permit = permit;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("player graph cancelled by client"));
+        }
         let t0 = Instant::now();
         let db = db_arc
             .read()
@@ -1212,6 +1267,7 @@ pub async fn player_graph(
         let scale = UNIT_SCALE as f64;
         let compiled_qf = qf.compile(&subject);
         let is_pool_mode = matches!(&subject, Subject::AllPlayers | Subject::RoomFilter(_));
+        let apply_overlays = compiled_qf.only_with_hole_cards && db.has_overlays();
         let overlays = db.card_overlay_view();
 
         if is_pool_mode {
@@ -1250,6 +1306,9 @@ pub async fn player_graph(
             let mut total_matching_hands: u64 = 0;
             if !has_fine_filter {
                 for &si in &seg_order {
+                    if client_cancelled.load(Ordering::Relaxed) {
+                        return Err(ApiError::cancelled("player graph cancelled by client"));
+                    }
                     let seg = &db.segments()[si];
                     let hdr = seg.header();
                     if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
@@ -1281,7 +1340,10 @@ pub async fn player_graph(
                         total_matching_hands += hdr.n_hands;
                         continue;
                     }
-                    for h in seg.hands() {
+                    for (hi, h) in seg.hands().iter().enumerate() {
+                        if (hi & 1023) == 0 && client_cancelled.load(Ordering::Relaxed) {
+                            return Err(ApiError::cancelled("player graph cancelled by client"));
+                        }
                         if has_tombstones && tombstoned.contains(&h.upload_id) {
                             continue;
                         }
@@ -1526,11 +1588,14 @@ pub async fn player_graph(
             };
 
             let eval_segment_deltas = |si: usize| -> ApiResult<Vec<OrderedHandDelta>> {
+                if client_cancelled.load(Ordering::Relaxed) {
+                    return Err(ApiError::cancelled("player graph cancelled by client"));
+                }
                 let seg = &segments[si];
                 let hands = seg.hands();
                 let mut aggs = vec![HandAgg::default(); hands.len()];
                 let inv_scale = 1.0 / scale;
-                seg.for_each_player_block_serial(|blk| {
+                seg.for_each_player_block_serial_cancellable(Some(&client_cancelled), |blk| {
                     for raw_rec in blk {
                         if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                             continue;
@@ -1540,7 +1605,9 @@ pub async fn player_graph(
                             continue;
                         };
                         let mut rec = *raw_rec;
-                        overlays.apply(&mut rec);
+                        if apply_overlays {
+                            overlays.apply(&mut rec);
+                        }
                         if !compiled_qf.matches_hand(hand, &rec) {
                             continue;
                         }
@@ -1626,6 +1693,9 @@ pub async fn player_graph(
             // Execute disjoint singleton runs in parallel chunks of 8; merge-sort overlapping clusters chronologically!
             let mut idx = 0usize;
             while idx < clusters.len() {
+                if client_cancelled.load(Ordering::Relaxed) {
+                    return Err(ApiError::cancelled("player graph cancelled by client"));
+                }
                 if clusters[idx].len() == 1 {
                     let mut run = Vec::with_capacity(8);
                     while idx < clusters.len() && clusters[idx].len() == 1 && run.len() < 8 {
@@ -1771,6 +1841,9 @@ pub async fn player_graph(
         let mut currency_counts: [u64; 16] = [0; 16];
 
         for seg in db.segments() {
+            if client_cancelled.load(Ordering::Relaxed) {
+                return Err(ApiError::cancelled("player graph cancelled by client"));
+            }
             let hdr = seg.header();
             if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
                 continue;
@@ -1816,7 +1889,9 @@ pub async fn player_graph(
                     Subject::AllPlayers | Subject::RoomFilter(_) => {}
                 }
                 let mut rec = *raw_rec;
-                overlays.apply(&mut rec);
+                if apply_overlays {
+                    overlays.apply(&mut rec);
+                }
                 if !compiled_qf.matches_hand(hand, &rec) {
                     return;
                 }
@@ -1864,30 +1939,53 @@ pub async fn player_graph(
 
             match &subject {
                 Subject::SinglePlayer(pid) => {
-                    for rec in seg.read_player_hands_ephemeral(*pid)? {
+                    for rec in seg.read_multi_player_hands_ephemeral_cancellable(
+                        &[(*pid, None, None)],
+                        0,
+                        false,
+                        Some(&client_cancelled),
+                        |_, _, _| true,
+                    )? {
                         visit_rec(&rec);
                     }
                 }
                 Subject::Cohort { player_ids, .. } if player_ids.len() <= 32 => {
-                    for &pid in player_ids {
-                        for rec in seg.read_player_hands_ephemeral(pid)? {
-                            visit_rec(&rec);
-                        }
+                    let members: Vec<(u64, Option<i64>, Option<i64>)> =
+                        player_ids.iter().map(|&pid| (pid, None, None)).collect();
+                    for rec in seg.read_multi_player_hands_ephemeral_cancellable(
+                        &members,
+                        0,
+                        false,
+                        Some(&client_cancelled),
+                        |_, _, _| true,
+                    )? {
+                        visit_rec(&rec);
                     }
                 }
                 Subject::Alias { .. } if alias_map.as_ref().is_some_and(|m| m.len() <= 32) => {
                     if let Some(ref m) = alias_map {
-                        for &pid in m.keys() {
-                            for rec in seg.read_player_hands_ephemeral(pid)? {
-                                visit_rec(&rec);
-                            }
+                        let members: Vec<(u64, Option<i64>, Option<i64>)> =
+                            m.keys().map(|&pid| (pid, None, None)).collect();
+                        for rec in seg.read_multi_player_hands_ephemeral_cancellable(
+                            &members,
+                            0,
+                            false,
+                            Some(&client_cancelled),
+                            |_, _, _| true,
+                        )? {
+                            visit_rec(&rec);
                         }
                     }
                 }
                 _ => {
-                    for rec in seg.read_all_player_hands_ephemeral()? {
-                        visit_rec(&rec);
-                    }
+                    seg.for_each_player_block_serial_cancellable(
+                        Some(&client_cancelled),
+                        |blk| {
+                            for rec in blk {
+                                visit_rec(rec);
+                            }
+                        },
+                    )?;
                 }
             }
         }

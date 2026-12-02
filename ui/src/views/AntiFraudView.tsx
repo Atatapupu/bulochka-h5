@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, FolderOpen, GitCompare, Play, Save, Search } from 'lucide-react';
+import { AlertTriangle, FolderOpen, GitCompare, Play, Save, Search, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AntiFraudPortraitResponse,
@@ -180,6 +180,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
 
   useEffect(() => {
     runAbortRef.current?.abort();
+    runAbortRef.current = null;
     setRunData(null);
     setSelectedPlayer(null);
     setRunning(false);
@@ -190,7 +191,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     setProfilesLoaded(false);
     const ac = new AbortController();
     api
-      .listAntifraudProfiles()
+      .listAntifraudProfiles(ac.signal)
       .then((res) => {
         if (ac.signal.aborted) return;
         setProfiles(res.profiles);
@@ -214,6 +215,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
     return () => {
       ac.abort();
       runAbortRef.current?.abort();
+      runAbortRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbKey]);
@@ -272,7 +274,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       if (ac.signal.aborted) return;
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска скрининга', 'Screening failed'));
     } finally {
-      if (!ac.signal.aborted) setRunning(false);
+      if (runAbortRef.current === ac) {
+        runAbortRef.current = null;
+        setRunning(false);
+      }
     }
   };
 
@@ -486,16 +491,32 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             {pickingJson ? tr('Выбор...', 'Picking...') : tr('Файл JSON…', 'JSON File…')}
           </button>
 
-          <button
-            type="button"
-            className="pd-btn sm gold"
-            disabled={running || (!profileId && !customJsonPath.trim())}
-            onClick={() => void handleRunScreening()}
-            style={{ marginLeft: 'auto' }}
-          >
-            <Play size={13} />
-            {running ? tr('Проверка...', 'Running...') : tr('Запустить профиль', 'Run Profile')}
-          </button>
+          <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+            {running ? (
+              <button
+                type="button"
+                className="pd-btn sm"
+                onClick={() => {
+                  runAbortRef.current?.abort();
+                  runAbortRef.current = null;
+                  setRunning(false);
+                }}
+                title={tr('Отменить проверку профиля', 'Cancel profile screening')}
+              >
+                <X size={13} />
+                {tr('Отмена', 'Cancel')}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              disabled={running || (!profileId && !customJsonPath.trim())}
+              onClick={() => void handleRunScreening()}
+            >
+              <Play size={13} />
+              {running ? tr('Проверка...', 'Running...') : tr('Запустить профиль', 'Run Profile')}
+            </button>
+          </div>
         </div>
 
         {customJsonPath.trim() || profiles.length === 0 ? (
@@ -1007,15 +1028,29 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   const [onlyDivergent, setOnlyDivergent] = useState(false);
   const [playerQuery, setPlayerQuery] = useState('');
   const scanAbortRef = useRef<AbortController | null>(null);
+  const pairAbortRef = useRef<AbortController | null>(null);
+  const portraitAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    pairAbortRef.current?.abort();
+    pairAbortRef.current = null;
+    portraitAbortRef.current?.abort();
+    portraitAbortRef.current = null;
     setScanRes(null);
     setSelectedScanPair(null);
     setRunningScan(false);
+    setRunningPair(false);
+    setLoadingPortraits(false);
     setPlayerQuery('');
     return () => {
       scanAbortRef.current?.abort();
+      scanAbortRef.current = null;
+      pairAbortRef.current?.abort();
+      pairAbortRef.current = null;
+      portraitAbortRef.current?.abort();
+      portraitAbortRef.current = null;
     };
   }, [dbKey]);
 
@@ -1075,65 +1110,91 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
   // Auto-compute 6-component pair similarity whenever Player A & B change in Pair mode
   useEffect(() => {
-    if (mode !== 'pair') return;
+    if (mode !== 'pair') {
+      pairAbortRef.current?.abort();
+      pairAbortRef.current = null;
+      setRunningPair(false);
+      return;
+    }
     const idA = Number(playerAId) || null;
     const idB = Number(playerBId) || null;
     if (!idA || !idB || idA === idB) {
+      pairAbortRef.current?.abort();
+      pairAbortRef.current = null;
+      setRunningPair(false);
       setPairSim(null);
       return;
     }
-    let cancelled = false;
+    pairAbortRef.current?.abort();
+    const ac = new AbortController();
+    pairAbortRef.current = ac;
     setRunningPair(true);
     api
-      .runSimilarity({
-        player_ids: [idA, idB],
-        min_hands: 1,
-        top_pairs: 5,
-        include_detectors: true,
-        filter,
-      })
+      .runSimilarity(
+        {
+          player_ids: [idA, idB],
+          min_hands: 1,
+          top_pairs: 5,
+          include_detectors: true,
+          filter,
+        },
+        ac.signal
+      )
       .then((res) => {
-        if (cancelled) return;
+        if (ac.signal.aborted) return;
         setPairSim(res.pairs[0] ?? null);
         setPairSimMs(res.run_ms);
       })
       .catch((err: unknown) => {
-        if (!cancelled) {
+        if (!ac.signal.aborted) {
           onNotify('bad', err instanceof Error ? err.message : 'Ошибка сравнения пары');
         }
       })
       .finally(() => {
-        if (!cancelled) setRunningPair(false);
+        if (pairAbortRef.current === ac) {
+          pairAbortRef.current = null;
+          setRunningPair(false);
+        }
       });
     return () => {
-      cancelled = true;
+      ac.abort();
+      if (pairAbortRef.current === ac) pairAbortRef.current = null;
     };
   }, [mode, playerAId, playerBId, filter, dbKey, onNotify]);
 
   // Auto-load 102-stat portraits for the currently active pair (works in BOTH Pair & Scan modes!)
   useEffect(() => {
     if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
+      portraitAbortRef.current?.abort();
+      portraitAbortRef.current = null;
+      setLoadingPortraits(false);
       setPortraitA(null);
       setPortraitB(null);
       return;
     }
-    let cancelled = false;
+    portraitAbortRef.current?.abort();
+    const ac = new AbortController();
+    portraitAbortRef.current = ac;
     setLoadingPortraits(true);
     Promise.all([
-      api.getAntifraudPortrait(activeIdA).catch(() => null),
-      api.getAntifraudPortrait(activeIdB).catch(() => null),
+      api.getAntifraudPortrait(activeIdA, ac.signal).catch(() => null),
+      api.getAntifraudPortrait(activeIdB, ac.signal).catch(() => null),
     ])
       .then(([pA, pB]) => {
-        if (!cancelled) {
+        if (!ac.signal.aborted) {
           setPortraitA(pA);
           setPortraitB(pB);
         }
       })
       .finally(() => {
-        if (!cancelled) setLoadingPortraits(false);
+        if (portraitAbortRef.current === ac) {
+          portraitAbortRef.current = null;
+          setLoadingPortraits(false);
+        }
       });
     return () => {
-      cancelled = true;
+      ac.abort();
+      if (portraitAbortRef.current === ac) portraitAbortRef.current = null;
     };
   }, [activeIdA, activeIdB, dbKey]);
 
@@ -1184,7 +1245,10 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       if (ac.signal.aborted) return;
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка поиска двойников', 'Failed to scan clones'));
     } finally {
-      if (!ac.signal.aborted) setRunningScan(false);
+      if (scanAbortRef.current === ac) {
+        scanAbortRef.current = null;
+        setRunningScan(false);
+      }
     }
   };
 
@@ -1357,16 +1421,32 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
                 onChange={(e) => setMinHands(Math.max(1, Number(e.target.value) || 100))}
               />
             </label>
-            <button
-              type="button"
-              className="pd-btn sm gold"
-              style={{ marginLeft: 'auto' }}
-              disabled={runningScan}
-              onClick={() => void handleScanClones()}
-            >
-              <Play size={13} />
-              {runningScan ? tr('Поиск...', 'Scanning...') : tr('Запустить скан', 'Run Scan')}
-            </button>
+            <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+              {runningScan ? (
+                <button
+                  type="button"
+                  className="pd-btn sm"
+                  onClick={() => {
+                    scanAbortRef.current?.abort();
+                    scanAbortRef.current = null;
+                    setRunningScan(false);
+                  }}
+                  title={tr('Отменить поиск двойников', 'Cancel clone scan')}
+                >
+                  <X size={13} />
+                  {tr('Отмена', 'Cancel')}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="pd-btn sm gold"
+                disabled={runningScan}
+                onClick={() => void handleScanClones()}
+              >
+                <Play size={13} />
+                {runningScan ? tr('Поиск...', 'Scanning...') : tr('Запустить скан', 'Run Scan')}
+              </button>
+            </div>
           </div>
         )}
       </div>

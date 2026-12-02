@@ -371,6 +371,14 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   );
 
   const previewSeqRef = useRef(0);
+  const previewAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+    };
+  }, []);
 
   // Saved custom stats state
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
@@ -617,35 +625,44 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
 
   const runPreviewWithSpec = useCallback(
     async (overrideMode?: 'plain' | 'expression', overridePlain?: PlainStatPreviewSpec, overrideFormula?: string) => {
+      previewAbortRef.current?.abort();
+      const ac = new AbortController();
+      previewAbortRef.current = ac;
       const seq = ++previewSeqRef.current;
       const effMode = overrideMode ?? mode;
       setLoading(true);
       setError(null);
       try {
-        const res = await api.previewStat({
-          subject,
-          filter,
-          mode: effMode,
-          plain: effMode === 'plain' ? (overridePlain ?? buildPlainSpec('CUSTOM_PREVIEW')) : null,
-          expression:
-            effMode === 'expression'
-              ? {
-                  id: 'CUSTOM_EXPR',
-                  formula: overrideFormula ?? exprFormula,
-                }
-              : null,
-          sample_limit: 10,
-        });
-        if (previewSeqRef.current !== seq) return;
+        const res = await api.previewStat(
+          {
+            subject,
+            filter,
+            mode: effMode,
+            plain: effMode === 'plain' ? (overridePlain ?? buildPlainSpec('CUSTOM_PREVIEW')) : null,
+            expression:
+              effMode === 'expression'
+                ? {
+                    id: 'CUSTOM_EXPR',
+                    formula: overrideFormula ?? exprFormula,
+                  }
+                : null,
+            sample_limit: 10,
+          },
+          ac.signal
+        );
+        if (ac.signal.aborted || previewSeqRef.current !== seq) return;
         setPreview(res);
       } catch (err: unknown) {
-        if (previewSeqRef.current !== seq) return;
+        if (ac.signal.aborted || previewSeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : tr('Ошибка расчёта стата', 'Failed to evaluate stat');
         setPreview(null);
         setError(msg);
         onNotify('bad', msg);
       } finally {
-        if (previewSeqRef.current === seq) setLoading(false);
+        if (previewSeqRef.current === seq) {
+          if (previewAbortRef.current === ac) previewAbortRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [buildPlainSpec, exprFormula, filter, mode, onNotify, subject, tr]
@@ -654,7 +671,20 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   const runPreview = useCallback(() => runPreviewWithSpec(), [runPreviewWithSpec]);
 
   useEffect(() => {
+    if (subject.kind === 'all') {
+      previewSeqRef.current += 1;
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+      setLoading(false);
+      setPreview(null);
+      setError(null);
+      return;
+    }
     void runPreview();
+    return () => {
+      previewAbortRef.current?.abort();
+      previewAbortRef.current = null;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [subject]);
 

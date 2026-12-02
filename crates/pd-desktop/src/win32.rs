@@ -3,9 +3,11 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::path::Path;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::OnceLock;
     use windows_sys::core::BOOL;
@@ -39,20 +41,56 @@ mod imp {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-        IsWindowVisible, KillTimer, MessageBoxW, SetForegroundWindow, SetTimer, ShowWindow,
-        MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_ENTERSIZEMOVE,
-        WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY, WM_SIZE, WM_TIMER,
+        IsWindowVisible, KillTimer, MessageBoxW, PostMessageW, SetForegroundWindow, SetTimer,
+        ShowWindow, MB_ICONERROR, MB_OK, SIZE_MINIMIZED, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_MOVE, WM_MOVING, WM_NCDESTROY,
+        WM_SIZE, WM_TIMER,
     };
 
     const RESTART_NO_CRASH: u32 = 1;
     const RESTART_NO_HANG: u32 = 2;
     const RESTART_NO_REBOOT: u32 = 8;
     const WM_QUERYENDSESSION: u32 = 0x0011;
+    const WM_ENDSESSION: u32 = 0x0016;
     const ENDSESSION_CLOSEAPP: u32 = 0x0000_0001;
+    pub const WM_APP_DEFERRED_OPS: u32 = 0x8000 + 0x4852;
 
     static CRASH_LOG_PATH_W: OnceLock<Vec<u16>> = OnceLock::new();
     static CRASH_LOG_DISPLAY: OnceLock<String> = OnceLock::new();
     static CRASH_HANDLED: AtomicBool = AtomicBool::new(false);
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static CURRENT_EXE_LOWER: OnceLock<Option<String>> = OnceLock::new();
+
+    #[inline]
+    pub fn is_shutdown_requested() -> bool {
+        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_shutdown_requested() {
+        SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    }
+
+    thread_local! {
+        static DEFERRED_OPS_HANDLER: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+        static IN_DEFERRED_OPS: Cell<bool> = const { Cell::new(false) };
+        static DEFERRED_OPS_REPOST: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn set_deferred_ops_handler(handler: Option<Rc<dyn Fn()>>) {
+        DEFERRED_OPS_HANDLER.with(|slot| {
+            *slot.borrow_mut() = handler;
+        });
+    }
+
+    pub fn post_deferred_ops(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let _ = PostMessageW(hwnd_raw as HWND, WM_APP_DEFERRED_OPS, 0, 0);
+        }
+    }
 
     /// `DWMWA_USE_IMMERSIVE_DARK_MODE` (Windows 10 20H1+ & Windows 11).
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
@@ -77,14 +115,15 @@ mod imp {
     }
 
     struct SmoothResizeState {
-        in_sizemove: bool,
-        pending_size: bool,
-        pending_move: bool,
-        timer_active: bool,
-        last_size_tick: u64,
-        last_move_tick: u64,
-        last_size_wparam: WPARAM,
-        last_move_lparam: LPARAM,
+        in_sizemove: Cell<bool>,
+        pending_size: Cell<bool>,
+        pending_move: Cell<bool>,
+        timer_active: Cell<bool>,
+        destroying: Cell<bool>,
+        last_size_tick: Cell<u64>,
+        last_move_tick: Cell<u64>,
+        last_size_wparam: Cell<WPARAM>,
+        last_move_lparam: Cell<LPARAM>,
         bg_brush: HBRUSH,
     }
 
@@ -107,7 +146,9 @@ mod imp {
         if state_ptr.is_null() {
             return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
         }
-        let state = unsafe { &mut *state_ptr };
+        // Shared reference only (Cell fields) so re-entrant Win32 calls across DefSubclassProc
+        // never violate &mut aliasing rules.
+        let state: &SmoothResizeState = unsafe { &*state_ptr };
 
         match msg {
             WM_ERASEBKGND => {
@@ -127,72 +168,68 @@ mod imp {
                 }
             }
             WM_ENTERSIZEMOVE => {
-                state.in_sizemove = true;
-                state.pending_size = false;
-                state.pending_move = false;
-                state.last_size_tick = 0;
-                state.last_move_tick = 0;
+                state.in_sizemove.set(true);
+                state.pending_size.set(false);
+                state.pending_move.set(false);
+                state.last_size_tick.set(0);
+                state.last_move_tick.set(0);
             }
             WM_SIZE if wparam == SIZE_MINIMIZED as usize => {
-                if state.timer_active {
+                if state.timer_active.replace(false) {
                     unsafe {
                         let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
                     }
-                    state.timer_active = false;
                 }
-                state.pending_size = false;
+                state.pending_size.set(false);
             }
-            WM_SIZE if state.in_sizemove => {
+            WM_SIZE if state.in_sizemove.get() => {
                 let now = unsafe { GetTickCount64() };
-                state.last_size_wparam = wparam;
-                if now.saturating_sub(state.last_size_tick) < RESIZE_THROTTLE_MS {
-                    state.pending_size = true;
-                    if !state.timer_active {
+                state.last_size_wparam.set(wparam);
+                if now.saturating_sub(state.last_size_tick.get()) < RESIZE_THROTTLE_MS {
+                    state.pending_size.set(true);
+                    if !state.timer_active.replace(true) {
                         unsafe {
                             let _ = SetTimer(hwnd, RESIZE_FLUSH_TIMER_ID, 36, None);
                         }
-                        state.timer_active = true;
                     }
                     // Swallow intermediate high-Hz WM_SIZE before wry calls blocking SetBounds COM IPC
                     return 0;
                 }
-                if state.timer_active {
+                if state.timer_active.replace(false) {
                     unsafe {
                         let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
                     }
-                    state.timer_active = false;
                 }
-                state.last_size_tick = now;
-                state.pending_size = false;
+                state.last_size_tick.set(now);
+                state.pending_size.set(false);
             }
-            WM_MOVING if state.in_sizemove => {
+            WM_MOVING if state.in_sizemove.get() => {
                 let now = unsafe { GetTickCount64() };
-                if now.saturating_sub(state.last_move_tick) < RESIZE_THROTTLE_MS {
+                if now.saturating_sub(state.last_move_tick.get()) < RESIZE_THROTTLE_MS {
                     // Let Win32/tao keep the drag smooth without spamming NotifyParentWindowPositionChanged
                     return 1;
                 }
-                state.last_move_tick = now;
+                state.last_move_tick.set(now);
             }
-            WM_MOVE if state.in_sizemove => {
+            WM_MOVE if state.in_sizemove.get() => {
                 // `wry` invokes `NotifyParentWindowPositionChanged()` on BOTH WM_MOVE and WM_MOVING;
                 // throttle WM_MOVE during active drag too and flush exact client origin on WM_EXITSIZEMOVE!
                 let now = unsafe { GetTickCount64() };
-                state.last_move_lparam = lparam;
-                if now.saturating_sub(state.last_move_tick) < RESIZE_THROTTLE_MS {
-                    state.pending_move = true;
+                state.last_move_lparam.set(lparam);
+                if now.saturating_sub(state.last_move_tick.get()) < RESIZE_THROTTLE_MS {
+                    state.pending_move.set(true);
                     return 0;
                 }
-                state.last_move_tick = now;
-                state.pending_move = false;
+                state.last_move_tick.set(now);
+                state.pending_move.set(false);
             }
             WM_TIMER if wparam == RESIZE_FLUSH_TIMER_ID => {
                 unsafe {
                     let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
                 }
-                state.timer_active = false;
-                if state.pending_size {
-                    state.pending_size = false;
-                    state.last_size_tick = unsafe { GetTickCount64() };
+                state.timer_active.set(false);
+                if state.pending_size.replace(false) {
+                    state.last_size_tick.set(unsafe { GetTickCount64() });
                     let mut rc = RECT {
                         left: 0,
                         top: 0,
@@ -202,22 +239,20 @@ mod imp {
                     unsafe {
                         if GetClientRect(hwnd, &mut rc) != 0 {
                             let lp = pack_size_lparam(rc.right - rc.left, rc.bottom - rc.top);
-                            let _ = DefSubclassProc(hwnd, WM_SIZE, state.last_size_wparam, lp);
+                            let _ = DefSubclassProc(hwnd, WM_SIZE, state.last_size_wparam.get(), lp);
                         }
                     }
                 }
                 return 0;
             }
             WM_EXITSIZEMOVE => {
-                if state.timer_active {
+                if state.timer_active.replace(false) {
                     unsafe {
                         let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
                     }
-                    state.timer_active = false;
                 }
-                state.in_sizemove = false;
-                if state.pending_size {
-                    state.pending_size = false;
+                state.in_sizemove.set(false);
+                if state.pending_size.replace(false) {
                     let mut rc = RECT {
                         left: 0,
                         top: 0,
@@ -227,39 +262,80 @@ mod imp {
                     unsafe {
                         if GetClientRect(hwnd, &mut rc) != 0 {
                             let lp = pack_size_lparam(rc.right - rc.left, rc.bottom - rc.top);
-                            let _ = DefSubclassProc(hwnd, WM_SIZE, state.last_size_wparam, lp);
+                            let _ = DefSubclassProc(hwnd, WM_SIZE, state.last_size_wparam.get(), lp);
                         }
                     }
                 }
-                if state.pending_move {
-                    state.pending_move = false;
-                    let move_lp = state.last_move_lparam;
+                if state.pending_move.replace(false) {
+                    let move_lp = state.last_move_lparam.get();
                     unsafe {
                         let _ = DefSubclassProc(hwnd, WM_MOVE, 0, move_lp);
                     }
                 }
             }
+            WM_APP_DEFERRED_OPS => {
+                let already_running = IN_DEFERRED_OPS.with(|flag| {
+                    if flag.get() {
+                        DEFERRED_OPS_REPOST.with(|rp| rp.set(true));
+                        true
+                    } else {
+                        flag.set(true);
+                        false
+                    }
+                });
+                if already_running {
+                    return 0;
+                }
+                struct InOpsGuard;
+                impl Drop for InOpsGuard {
+                    fn drop(&mut self) {
+                        IN_DEFERRED_OPS.with(|flag| flag.set(false));
+                    }
+                }
+                let _guard = InOpsGuard;
+                loop {
+                    DEFERRED_OPS_REPOST.with(|rp| rp.set(false));
+                    let cb_opt = DEFERRED_OPS_HANDLER.with(|slot| slot.borrow().clone());
+                    if let Some(cb) = cb_opt {
+                        cb();
+                    }
+                    if !DEFERRED_OPS_REPOST.with(|rp| rp.get()) {
+                        break;
+                    }
+                }
+                return 0;
+            }
             WM_QUERYENDSESSION if (lparam as u32 & ENDSESSION_CLOSEAPP) != 0 => {
                 // Tell Windows Restart Manager it is safe to shut down for MSI in-use upgrades.
-                // Do NOT intercept WM_ENDSESSION here: `tao`'s thread_msg_target already invokes
-                // `loop_destroyed()` -> `Event::LoopDestroyed` and exits cleanly without re-entrancy.
+                // Do NOT set `SHUTDOWN_REQUESTED` prematurely in case another app or the user vetoes shutdown.
                 return 1;
             }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    mark_shutdown_requested();
+                } else {
+                    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+                }
+            }
             WM_NCDESTROY => {
-                if state.timer_active {
+                if state.destroying.replace(true) {
+                    return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                }
+                if state.timer_active.replace(false) {
                     unsafe {
                         let _ = KillTimer(hwnd, RESIZE_FLUSH_TIMER_ID);
                     }
-                    state.timer_active = false;
                 }
                 let brush = state.bg_brush;
-                let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
                 unsafe {
                     let _ = RemoveWindowSubclass(
                         hwnd,
                         Some(smooth_resize_subclass_proc),
                         SMOOTH_RESIZE_SUBCLASS_ID,
                     );
+                }
+                let res = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                unsafe {
                     if !brush.is_null() {
                         let _ = DeleteObject(brush as _);
                     }
@@ -280,14 +356,15 @@ mod imp {
         let hwnd: HWND = hwnd_raw as HWND;
         let bg_brush = unsafe { CreateSolidBrush(colorref(0x11, 0x13, 0x15)) };
         let boxed = Box::new(SmoothResizeState {
-            in_sizemove: false,
-            pending_size: false,
-            pending_move: false,
-            timer_active: false,
-            last_size_tick: 0,
-            last_move_tick: 0,
-            last_size_wparam: 0,
-            last_move_lparam: 0,
+            in_sizemove: Cell::new(false),
+            pending_size: Cell::new(false),
+            pending_move: Cell::new(false),
+            timer_active: Cell::new(false),
+            destroying: Cell::new(false),
+            last_size_tick: Cell::new(0),
+            last_move_tick: Cell::new(0),
+            last_size_wparam: Cell::new(0),
+            last_move_lparam: Cell::new(0),
             bg_brush,
         });
         let raw_ptr = Box::into_raw(boxed);
@@ -400,6 +477,24 @@ mod imp {
         }
     }
 
+    struct StackWriter<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+
+    impl<'a> std::fmt::Write for StackWriter<'a> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.pos);
+            let n = bytes.len().min(avail);
+            if n > 0 {
+                self.buf[self.pos..self.pos + n].copy_from_slice(&bytes[..n]);
+                self.pos += n;
+            }
+            Ok(())
+        }
+    }
+
     unsafe extern "system" fn unhandled_exception_filter(info: *const EXCEPTION_POINTERS) -> i32 {
         if CRASH_HANDLED.swap(true, Ordering::SeqCst) {
             return 1; // EXCEPTION_EXECUTE_HANDLER
@@ -413,15 +508,27 @@ mod imp {
             }
         };
         let label = exception_code_label(code);
-        let mem = system_memory_summary();
         let pid = std::process::id();
         let tid = unsafe { GetCurrentThreadId() };
         let base = unsafe { GetModuleHandleW(std::ptr::null()) as usize };
         let rva = addr.saturating_sub(base);
         let ver = env!("H2N5_APP_VERSION");
-        let entry = format!(
-            "\n=== FATAL OS CRASH (v{ver}, pid={pid}) ===\nException:  0x{code:08X} ({label})\nThread:     {tid}\nAddress:    0x{addr:016X}\nModuleBase: 0x{base:016X} (RVA +0x{rva:X})\nMemory:     {mem}\n===========================================\n"
-        );
+
+        // Format and write minimal emergency crash entry strictly from a stack buffer BEFORE
+        // allocating on the heap (safe on OOM aborts and STACK_OVERFLOW).
+        let mut stack_buf = [0u8; 512];
+        let stack_len = {
+            use std::fmt::Write as _;
+            let mut w = StackWriter {
+                buf: &mut stack_buf,
+                pos: 0,
+            };
+            let _ = write!(
+                w,
+                "\r\n=== FATAL OS CRASH (v{ver}, pid={pid}, tid={tid}) ===\r\nException:  0x{code:08X} ({label})\r\nAddress:    0x{addr:016X}\r\nModuleBase: 0x{base:016X} (RVA +0x{rva:X})\r\n"
+            );
+            w.pos
+        };
 
         if let Some(path_w) = CRASH_LOG_PATH_W.get() {
             unsafe {
@@ -437,27 +544,40 @@ mod imp {
                 if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
                     let _ = SetFilePointer(handle, 0, std::ptr::null_mut(), FILE_END);
                     let mut written: u32 = 0;
-                    let bytes = entry.as_bytes();
                     let _ = WriteFile(
                         handle,
-                        bytes.as_ptr(),
-                        bytes.len() as u32,
+                        stack_buf.as_ptr(),
+                        stack_len as u32,
                         &mut written,
                         std::ptr::null_mut(),
                     );
+                    if code != 0xC000_00FD {
+                        let mem = system_memory_summary();
+                        let extra = format!("Memory:     {mem}\r\n===========================================\r\n");
+                        let _ = WriteFile(
+                            handle,
+                            extra.as_ptr(),
+                            extra.len() as u32,
+                            &mut written,
+                            std::ptr::null_mut(),
+                        );
+                    }
                     let _ = CloseHandle(handle);
                 }
             }
         }
 
-        let log_path = CRASH_LOG_DISPLAY
-            .get()
-            .map(String::as_str)
-            .unwrap_or("%LOCALAPPDATA%\\Hand2Note 5\\logs\\crash.log");
-        let dialog_msg = format!(
-            "Hand2Note 5 v{ver} неожиданно завершился из-за системной ошибки:\n\nКод: 0x{code:08X} ({label})\n{mem}\n\nПодробный отчёт записан в файл:\n{log_path}\n\nОтправьте этот файл разработчику, чтобы мы мгновенно исправили причину."
-        );
-        show_error_dialog("Hand2Note 5 — Crash Report", &dialog_msg);
+        if !is_shutdown_requested() && code != 0xC000_00FD {
+            let mem = system_memory_summary();
+            let log_path = CRASH_LOG_DISPLAY
+                .get()
+                .map(String::as_str)
+                .unwrap_or("%LOCALAPPDATA%\\Hand2Note 5\\logs\\crash.log");
+            let dialog_msg = format!(
+                "Hand2Note 5 v{ver} столкнулся с внутренней ошибкой:\n\nКод: 0x{code:08X} ({label})\n{mem}\n\nПодробный отчёт записан в файл:\n{log_path}\n\nОтправьте этот файл разработчику, чтобы мы мгновенно исправили причину."
+            );
+            show_error_dialog("Hand2Note 5 — Crash Report", &dialog_msg);
+        }
         1 // EXCEPTION_EXECUTE_HANDLER
     }
 
@@ -525,7 +645,15 @@ mod imp {
                 .and_then(|s| s.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            file_name == "hand2note 5.exe" || file_name == "hand2note5.exe"
+            let self_exe = CURRENT_EXE_LOWER.get_or_init(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            });
+            file_name == "hand2note 5.exe"
+                || file_name == "hand2note5.exe"
+                || file_name == "pd-desktop.exe"
+                || self_exe.as_deref() == Some(file_name.as_str())
         }
     }
 
@@ -632,7 +760,18 @@ mod imp {
 #[cfg(not(windows))]
 mod imp {
     use std::path::Path;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
     pub struct SingleInstanceGuard;
+    pub fn is_shutdown_requested() -> bool {
+        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+    }
+    pub fn mark_shutdown_requested() {
+        SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+    }
+    pub fn set_deferred_ops_handler(_handler: Option<Rc<dyn Fn()>>) {}
+    pub fn post_deferred_ops(_hwnd_raw: isize) {}
     pub fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
         Some(SingleInstanceGuard)
     }
@@ -666,6 +805,7 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance_or_focus, apply_dark_titlebar, attach_smooth_resize_subclass,
-    install_unhandled_exception_filter, open_external_url, register_application_restart,
+    install_unhandled_exception_filter, is_shutdown_requested, mark_shutdown_requested,
+    open_external_url, post_deferred_ops, register_application_restart, set_deferred_ops_handler,
     show_error_dialog, system_memory_summary, SingleInstanceGuard,
 };

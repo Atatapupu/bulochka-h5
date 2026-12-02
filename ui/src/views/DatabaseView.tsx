@@ -134,6 +134,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [newDbName, setNewDbName] = useState('');
   const [newDbParentDir, setNewDbParentDir] = useState(() => parentDirOf(activeDbPath));
   const [openingDb, setOpeningDb] = useState(false);
+  const [activatingDbPath, setActivatingDbPath] = useState<string | null>(null);
   const [deleteTargetDb, setDeleteTargetDb] = useState<DatabaseInfo | null>(null);
   const [deletingDb, setDeletingDb] = useState(false);
 
@@ -245,7 +246,15 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   };
 
   const handleCreateDb = async () => {
-    if (!resolvedNewDbPath || activeImportJob?.status === 'running') return;
+    if (
+      !resolvedNewDbPath ||
+      openingDb ||
+      deletingDb ||
+      Boolean(activatingDbPath) ||
+      activeImportJob?.status === 'running'
+    ) {
+      return;
+    }
     setOpeningDb(true);
     try {
       const info = await api.openOrCreateDatabase(resolvedNewDbPath, true, true);
@@ -262,7 +271,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   };
 
   const handleOpenExistingDbViaPicker = async () => {
-    if (activeImportJob?.status === 'running') return;
+    if (openingDb || deletingDb || Boolean(activatingDbPath) || activeImportJob?.status === 'running') return;
     setOpeningDb(true);
     try {
       const res = await api.pickFolder({
@@ -356,13 +365,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   };
 
   const handleActivateDb = async (path: string) => {
-    if (activeImportJob?.status === 'running') return;
-    if (onActivateDatabase) {
-      await onActivateDatabase(path);
-      await loadOperationalData();
-      return;
-    }
+    if (activatingDbPath || openingDb || deletingDb || activeImportJob?.status === 'running') return;
+    setActivatingDbPath(path);
     try {
+      if (onActivateDatabase) {
+        await onActivateDatabase(path);
+        await loadOperationalData();
+        return;
+      }
       const info = await api.activateDatabase(path);
       const dbName = info?.name || fileBasename(path).replace(/\.pddb$/i, '');
       onNotify('good', tr(`Активна база «${dbName}»`, `Active database: "${dbName}"`));
@@ -371,11 +381,21 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       await loadOperationalData();
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка переключения базы', 'Failed to switch database'));
+    } finally {
+      setActivatingDbPath(null);
     }
   };
 
   const handleConfirmDeleteDb = async () => {
-    if (!deleteTargetDb || deletingDb || activeImportJob?.status === 'running') return;
+    if (
+      !deleteTargetDb ||
+      deletingDb ||
+      openingDb ||
+      Boolean(activatingDbPath) ||
+      activeImportJob?.status === 'running'
+    ) {
+      return;
+    }
     setDeletingDb(true);
     try {
       const res = await api.deleteDatabase(deleteTargetDb.path);
@@ -841,7 +861,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                 <button
                   type="button"
                   className="pd-btn xs"
-                  disabled={openingDb || isJobRunning}
+                  disabled={openingDb || deletingDb || Boolean(activatingDbPath) || isJobRunning}
                   onClick={() => void handleOpenExistingDbViaPicker()}
                   title={tr('Выбрать существующую папку .pddb в Проводнике Windows', 'Pick existing .pddb folder in File Explorer')}
                 >
@@ -905,7 +925,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   type="button"
                   className="pd-btn sm gold"
                   style={{ flex: 'none' }}
-                  disabled={openingDb || isJobRunning || !resolvedNewDbPath}
+                  disabled={openingDb || deletingDb || Boolean(activatingDbPath) || isJobRunning || !resolvedNewDbPath}
                   onClick={() => void handleCreateDb()}
                 >
                   <Plus size={13} />
@@ -1338,15 +1358,17 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                           <button
                             type="button"
                             className="pd-btn sm gold"
-                            disabled={isJobRunning}
+                            disabled={openingDb || deletingDb || Boolean(activatingDbPath) || isJobRunning}
                             onClick={() => void handleActivateDb(db.path)}
                           >
-                            {tr('Активировать', 'Activate')}
+                            {activatingDbPath === db.path
+                              ? tr('Открываю...', 'Opening...')
+                              : tr('Активировать', 'Activate')}
                           </button>
                           <button
                             type="button"
                             className="pd-btn sm ghost-danger"
-                            disabled={isJobRunning}
+                            disabled={openingDb || deletingDb || Boolean(activatingDbPath) || isJobRunning}
                             title={tr('Удалить базу данных с диска навсегда', 'Permanently delete database from disk')}
                             onClick={() => setDeleteTargetDb(db)}
                           >

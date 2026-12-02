@@ -28,7 +28,11 @@ pub enum ProtoError {
     },
     #[error("missing required field f{0}")]
     MissingField(u32),
+    #[error("maximum protobuf nesting depth ({0}) exceeded")]
+    MaxNestDepthExceeded(usize),
 }
+
+pub const MAX_NEST_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireType {
@@ -161,10 +165,18 @@ impl<'a> ProtoField<'a> {
 
     /// Parse a length-delimited field as a nested protobuf message.
     pub fn as_message(&self) -> Result<ProtoMessage<'a>, ProtoError> {
+        self.as_message_with_depth(0)
+    }
+
+    /// Parse a length-delimited field as a nested protobuf message with an explicit depth guard.
+    pub fn as_message_with_depth(&self, depth: usize) -> Result<ProtoMessage<'a>, ProtoError> {
+        if depth > MAX_NEST_DEPTH {
+            return Err(ProtoError::MaxNestDepthExceeded(depth));
+        }
         let bytes = self
             .as_bytes()
             .ok_or(ProtoError::MissingField(self.field_number))?;
-        ProtoMessage::parse(bytes)
+        ProtoMessage::parse_with_depth(bytes, depth)
     }
 }
 
@@ -292,7 +304,14 @@ impl<'a> ProtoReader<'a> {
                             self.read_fixed64()?;
                         }
                         2 => {
-                            let l = self.read_varint()? as usize;
+                            let l_raw = self.read_varint()?;
+                            let l = usize::try_from(l_raw).map_err(|_| {
+                                ProtoError::TruncatedLengthDelimited {
+                                    need: usize::MAX,
+                                    remain: self.buf.len() - self.pos,
+                                    offset: self.pos,
+                                }
+                            })?;
                             if l > self.buf.len() - self.pos {
                                 return Err(ProtoError::TruncatedLengthDelimited {
                                     need: l,
@@ -302,7 +321,12 @@ impl<'a> ProtoReader<'a> {
                             }
                             self.pos += l;
                         }
-                        3 => depth += 1,
+                        3 => {
+                            depth += 1;
+                            if depth > MAX_NEST_DEPTH {
+                                return Err(ProtoError::MaxNestDepthExceeded(depth));
+                            }
+                        }
                         4 => {
                             depth -= 1;
                             if depth == 0 {
@@ -380,6 +404,13 @@ pub struct ProtoMessage<'a> {
 
 impl<'a> ProtoMessage<'a> {
     pub fn parse(buf: &'a [u8]) -> Result<Self, ProtoError> {
+        Self::parse_with_depth(buf, 0)
+    }
+
+    pub fn parse_with_depth(buf: &'a [u8], depth: usize) -> Result<Self, ProtoError> {
+        if depth > MAX_NEST_DEPTH {
+            return Err(ProtoError::MaxNestDepthExceeded(depth));
+        }
         Ok(Self {
             fields: parse_fields(buf)?,
         })
@@ -493,8 +524,17 @@ impl<'a> ProtoMessage<'a> {
 
     /// Parses a nested protobuf-net submessage at field `num` if present.
     pub fn submessage(&self, num: u32) -> Result<Option<ProtoMessage<'a>>, ProtoError> {
+        self.submessage_with_depth(num, 0)
+    }
+
+    /// Parses a nested protobuf-net submessage at field `num` with an explicit depth guard.
+    pub fn submessage_with_depth(
+        &self,
+        num: u32,
+        depth: usize,
+    ) -> Result<Option<ProtoMessage<'a>>, ProtoError> {
         match self.get(num) {
-            Some(f) => Ok(Some(f.as_message()?)),
+            Some(f) => Ok(Some(f.as_message_with_depth(depth + 1)?)),
             None => Ok(None),
         }
     }

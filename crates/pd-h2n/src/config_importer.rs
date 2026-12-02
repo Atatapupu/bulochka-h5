@@ -5,8 +5,20 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use thiserror::Error;
 use walkdir::WalkDir;
+
+fn h2n_rayon_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigImportError {
@@ -284,18 +296,25 @@ pub fn scan_h2n3_config_with_options(
     let total_files_seen = files.len();
 
     let threads = options.max_threads.clamp(1, 8);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .expect("failed to build rayon pool");
-
     let eager = options.eager_decode_stats;
-    let items: Vec<ScannedItem> = pool.install(|| {
+    let items: Vec<ScannedItem> = if threads == 1 {
         files
-            .into_par_iter()
+            .into_iter()
             .map(|path| classify_and_scan_file(path, eager))
             .collect()
-    });
+    } else if let Some(pool) = h2n_rayon_pool() {
+        pool.install(|| {
+            files
+                .into_par_iter()
+                .map(|path| classify_and_scan_file(path, eager))
+                .collect()
+        })
+    } else {
+        files
+            .into_iter()
+            .map(|path| classify_and_scan_file(path, eager))
+            .collect()
+    };
 
     let mut catalog = H2nConfigCatalog {
         root_dir: root.to_path_buf(),
@@ -760,11 +779,6 @@ fn resolve_popup_tree(
 
     walk_popup_pages(catalog, popup, "", None, &mut acc);
 
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .build()
-        .expect("failed to build rayon pool");
-
     let mut expressions = BTreeMap::new();
     let mut missing_expression_ids = Vec::new();
     let mut visited_exprs: BTreeSet<i32> = BTreeSet::new();
@@ -775,15 +789,26 @@ fn resolve_popup_tree(
 
     while !pending_exprs.is_empty() {
         let batch = std::mem::take(&mut pending_exprs);
-        let resolved_exprs: Vec<(i32, Option<ExpressionStatEntity>)> = pool.install(|| {
-            batch
-                .into_par_iter()
-                .map(|id| match catalog.resolve_expression(id) {
-                    Some(Ok(ex)) => (id, Some(ex)),
-                    _ => (id, None),
+        let resolved_exprs: Vec<(i32, Option<ExpressionStatEntity>)> =
+            if let Some(pool) = h2n_rayon_pool() {
+                pool.install(|| {
+                    batch
+                        .into_par_iter()
+                        .map(|id| match catalog.resolve_expression(id) {
+                            Some(Ok(ex)) => (id, Some(ex)),
+                            _ => (id, None),
+                        })
+                        .collect()
                 })
-                .collect()
-        });
+            } else {
+                batch
+                    .into_iter()
+                    .map(|id| match catalog.resolve_expression(id) {
+                        Some(Ok(ex)) => (id, Some(ex)),
+                        _ => (id, None),
+                    })
+                    .collect()
+            };
 
         for (id, maybe_ex) in resolved_exprs {
             match maybe_ex {
@@ -815,15 +840,25 @@ fn resolve_popup_tree(
     }
 
     let filter_ids: Vec<i32> = acc.referenced_filters.iter().copied().collect();
-    let resolved_filters: Vec<(i32, Option<FilterEntity>)> = pool.install(|| {
+    let resolved_filters: Vec<(i32, Option<FilterEntity>)> = if let Some(pool) = h2n_rayon_pool() {
+        pool.install(|| {
+            filter_ids
+                .into_par_iter()
+                .map(|id| match catalog.resolve_filter(id) {
+                    Some(Ok(f)) => (id, Some(f)),
+                    _ => (id, None),
+                })
+                .collect()
+        })
+    } else {
         filter_ids
-            .into_par_iter()
+            .into_iter()
             .map(|id| match catalog.resolve_filter(id) {
                 Some(Ok(f)) => (id, Some(f)),
                 _ => (id, None),
             })
             .collect()
-    });
+    };
 
     let mut filters = BTreeMap::new();
     let mut missing_filter_ids = Vec::new();
@@ -906,6 +941,13 @@ fn resolve_popup_tree(
 }
 
 fn count_popup_leaf_pages(popup: &Popup) -> usize {
+    count_popup_leaf_pages_depth(popup, 0)
+}
+
+fn count_popup_leaf_pages_depth(popup: &Popup, depth: usize) -> usize {
+    if depth > crate::proto::MAX_NEST_DEPTH {
+        return 0;
+    }
     let mut count = 0;
     for sp in &popup.stat_pages {
         if is_divider_tab_title(&sp.title)
@@ -921,7 +963,9 @@ fn count_popup_leaf_pages(popup: &Popup) -> usize {
         for item in &sp.items {
             match &item.content {
                 StatPageItemContent::StatsTable(_) => has_table = true,
-                StatPageItemContent::NestedPopup(nested) => count += count_popup_leaf_pages(nested),
+                StatPageItemContent::NestedPopup(nested) => {
+                    count += count_popup_leaf_pages_depth(nested, depth + 1);
+                }
                 _ => {}
             }
         }
@@ -939,6 +983,20 @@ fn walk_popup_pages(
     inherited_bg: Option<&str>,
     acc: &mut ResolveAccumulator,
 ) {
+    walk_popup_pages_depth(catalog, popup, parent_path, inherited_bg, acc, 0);
+}
+
+fn walk_popup_pages_depth(
+    catalog: &H2nConfigCatalog,
+    popup: &Popup,
+    parent_path: &str,
+    inherited_bg: Option<&str>,
+    acc: &mut ResolveAccumulator,
+    depth: usize,
+) {
+    if depth > crate::proto::MAX_NEST_DEPTH {
+        return;
+    }
     let popup_bg = popup
         .background
         .as_deref()
@@ -995,7 +1053,14 @@ fn walk_popup_pages(
                     }
                     acc.group_tabs_placement
                         .insert(full_path.clone(), nested.tabs_placement);
-                    walk_popup_pages(catalog, nested, &full_path, popup_bg.as_deref(), acc);
+                    walk_popup_pages_depth(
+                        catalog,
+                        nested,
+                        &full_path,
+                        popup_bg.as_deref(),
+                        acc,
+                        depth + 1,
+                    );
                 }
                 StatPageItemContent::PreflopDiagram(pd) => {
                     if pd.filter_id != 0 {
@@ -1102,16 +1167,16 @@ fn append_stats_table_cells(
     cells: &mut Vec<ImportedCell>,
     acc: &mut ResolveAccumulator,
 ) -> (u32, u32) {
-    let mut max_row = table.row_count.max(0) as u32;
-    let mut max_col = table.column_count.max(0) as u32;
+    let mut max_row = table.row_count.clamp(0, 1_048_576) as u32;
+    let mut max_col = table.column_count.clamp(0, 16_384) as u32;
 
     for c in &table.cells {
-        let row = c.row.max(0) as u32;
-        let col = c.col.max(0) as u32;
-        let row_span = c.row_span.max(1) as u32;
-        let col_span = c.col_span.max(1) as u32;
-        max_row = max_row.max(row + row_span);
-        max_col = max_col.max(col + col_span);
+        let row = c.row.clamp(0, 1_048_575) as u32;
+        let col = c.col.clamp(0, 16_383) as u32;
+        let row_span = c.row_span.clamp(1, 256) as u32;
+        let col_span = c.col_span.clamp(1, 256) as u32;
+        max_row = max_row.max(row.saturating_add(row_span).min(1_048_576));
+        max_col = max_col.max(col.saturating_add(col_span).min(16_384));
 
         let padding = c.padding.as_ref().map(|p| {
             let clean = |v: f64| {

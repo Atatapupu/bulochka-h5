@@ -310,6 +310,19 @@ pub fn extract_player_fingerprint(
     player_id: u64,
     query: &QueryFilter,
 ) -> Result<PlayerFingerprint> {
+    extract_player_fingerprint_cancellable(db, player_id, query, &|| false)
+}
+
+/// Extract a player's 6-component behavioral fingerprint with cooperative cancellation.
+pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
+    db: &Database,
+    player_id: u64,
+    query: &QueryFilter,
+    is_cancelled: &F,
+) -> Result<PlayerFingerprint> {
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let info = db
         .get_player(player_id)?
         .ok_or_else(|| AntiFraudError::PlayerNotFound(format!("player_id={player_id}")))?;
@@ -318,7 +331,14 @@ pub fn extract_player_fingerprint(
     stat_keys.extend_from_slice(&PRE_STAT_KEYS);
     stat_keys.extend_from_slice(&POST_STAT_KEYS);
 
-    let stat_res = StatEngine::compute(db, &reg, &Subject::player(player_id), query, &stat_keys)?;
+    let stat_res = StatEngine::compute_cancellable(
+        db,
+        &reg,
+        &Subject::player(player_id),
+        query,
+        &stat_keys,
+        is_cancelled,
+    )?;
 
     let mut fp = PlayerFingerprint {
         player_id,
@@ -360,6 +380,9 @@ pub fn extract_player_fingerprint(
         candidate_segs
             .par_iter()
             .map(|seg| -> Result<PlayerFingerprint> {
+                if is_cancelled() {
+                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                }
                 let mut part = PlayerFingerprint::default();
                 let mut recs = seg.read_player_hands_ephemeral(player_id)?;
                 if recs.is_empty() {
@@ -370,7 +393,10 @@ pub fn extract_player_fingerprint(
                 let is_v2 = seg.is_v2();
                 let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
 
-                for mut rec in recs {
+                for (rec_idx, mut rec) in recs.into_iter().enumerate() {
+                    if (rec_idx & 0xFF) == 0 && is_cancelled() {
+                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                    }
                     if db.is_upload_tombstoned(rec.upload_id) {
                         continue;
                     }
@@ -462,9 +488,27 @@ pub fn extract_fingerprints_batch(
     player_ids: &[u64],
     query: &QueryFilter,
 ) -> Result<Vec<PlayerFingerprint>> {
+    extract_fingerprints_batch_cancellable(db, player_ids, query, &|| false)
+}
+
+/// Extract fingerprints for a list of player IDs with cooperative cancellation.
+pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
+    db: &Database,
+    player_ids: &[u64],
+    query: &QueryFilter,
+    is_cancelled: &F,
+) -> Result<Vec<PlayerFingerprint>> {
     let mut out = Vec::with_capacity(player_ids.len());
     for &pid in player_ids {
-        out.push(extract_player_fingerprint(db, pid, query)?);
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+        }
+        out.push(extract_player_fingerprint_cancellable(
+            db,
+            pid,
+            query,
+            is_cancelled,
+        )?);
     }
     Ok(out)
 }

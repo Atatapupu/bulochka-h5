@@ -452,6 +452,34 @@ impl QueryFilter {
         self
     }
 
+    /// True when no hand/player/position/board/flag/stack/walk/hole-card filter is active
+    /// (allowing unfiltered per-player summary lookups like `player_summary` for summary endpoints).
+    #[inline]
+    pub fn is_unfiltered_for_summary(&self) -> bool {
+        self.rooms.is_empty()
+            && self.game_types.is_empty()
+            && self.game_formats.is_empty()
+            && self.min_bb_units.is_none()
+            && self.max_bb_units.is_none()
+            && self.min_buyin_cents.is_none()
+            && self.max_buyin_cents.is_none()
+            && self.min_timestamp_utc.is_none()
+            && self.max_timestamp_utc.is_none()
+            && self.min_table_max.is_none()
+            && self.max_table_max.is_none()
+            && self.min_players.is_none()
+            && self.max_players.is_none()
+            && self.positions.is_empty()
+            && self.stack_filters.is_empty()
+            && !self.exclude_walks
+            && !self.only_with_hole_cards
+            && self.board_texture_all == 0
+            && self.board_texture_any == 0
+            && self.board_texture_none == 0
+            && self.hand_flags_all == 0
+            && self.hand_flags_none == 0
+    }
+
     /// Precompiled fast masks for tight inner-loop filtering.
     pub fn compile(&self, subject: &Subject) -> CompiledFilter {
         let mut room_mask = 0u32;
@@ -636,6 +664,11 @@ impl CompiledFilter {
             || !self.hand_stack_filters.is_empty()
     }
 
+    #[inline]
+    pub fn has_decision_stack_filter(&self) -> bool {
+        !self.decision_stack_filters.is_empty()
+    }
+
     /// Hand-header-only predicate check (room, game, format, stakes, time, table/player counts, board & hand flags).
     #[inline]
     pub fn matches_hand_header(&self, hand: &HandRec) -> bool {
@@ -724,6 +757,14 @@ impl CompiledFilter {
 
     #[inline]
     pub fn matches_hand(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
+        self.matches_hand_non_card(hand, player)
+            && (!self.only_with_hole_cards || player.hole_len > 0)
+    }
+
+    /// All hand- and pre-overlay player-level filter checks EXCEPT `only_with_hole_cards`
+    /// (so card-overlay scans can still skip non-matching hands before overlay lookup & event reads).
+    #[inline]
+    pub fn matches_hand_non_card(&self, hand: &HandRec, player: &PlayerHandRec) -> bool {
         if self.impossible {
             return false;
         }
@@ -792,9 +833,6 @@ impl CompiledFilter {
             }
         }
         if self.exclude_walks && (player.preflop_flags & pf_flags::BB_WALK) != 0 {
-            return false;
-        }
-        if self.only_with_hole_cards && player.hole_len == 0 {
             return false;
         }
         if self.board_texture_all != 0

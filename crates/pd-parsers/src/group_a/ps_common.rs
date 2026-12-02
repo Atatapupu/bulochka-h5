@@ -127,14 +127,23 @@ pub fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
                 if let Some((hh, mm)) = rest.split_once(':') {
                     let h = hh.parse::<i64>().ok()?;
                     let m = mm.parse::<i64>().ok()?;
+                    if !(0..=14).contains(&h) || !(0..=59).contains(&m) {
+                        return None;
+                    }
                     return Some(sign * (h * 3600 + m * 60));
                 }
                 if rest.len() == 4 && rest.is_ascii() {
                     let h = rest[..2].parse::<i64>().ok()?;
                     let m = rest[2..].parse::<i64>().ok()?;
+                    if !(0..=14).contains(&h) || !(0..=59).contains(&m) {
+                        return None;
+                    }
                     return Some(sign * (h * 3600 + m * 60));
                 }
                 let h = rest.parse::<i64>().ok()?;
+                if !(0..=14).contains(&h) {
+                    return None;
+                }
                 return Some(sign * h * 3600);
             }
             None
@@ -184,8 +193,8 @@ pub fn parse_level(raw: &str) -> i16 {
     if let Ok(v) = s.parse::<i16>() {
         return v;
     }
-    let mut total = 0i16;
-    let mut prev = 0i16;
+    let mut total: i32 = 0;
+    let mut prev: i32 = 0;
     for b in s.bytes().rev() {
         let val = match b.to_ascii_uppercase() {
             b'I' => 1,
@@ -198,13 +207,13 @@ pub fn parse_level(raw: &str) -> i16 {
             _ => return 0,
         };
         if val < prev {
-            total -= val;
+            total = total.saturating_sub(val);
         } else {
-            total += val;
+            total = total.saturating_add(val);
         }
         prev = val;
     }
-    total
+    total.clamp(0, i16::MAX as i32) as i16
 }
 
 /// Detect `Currency` from a stakes or buy-in string.

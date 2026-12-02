@@ -20,9 +20,11 @@ use config::{
     write_runtime_info, DesktopCli, ResolvedDesktopEnv, SavedWindowSize,
 };
 use pd_server::{build_router, AppState, DesktopWindowHost, OpenHandWindowRequest};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -198,10 +200,15 @@ impl EmbeddedServer {
     }
 
     /// Gracefully shuts down Axum + Tokio, persists `last_db_path`, closes all open `.pddb`
-    /// handles, and explicitly checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`).
+    /// handles, and explicitly checkpoints SQLite WAL (`PRAGMA wal_checkpoint(TRUNCATE)`) under
+    /// a strict deadline so Restart Manager `WM_ENDSESSION` never stalls.
     fn shutdown(mut self) {
-        // 0. Cancel any in-flight background database open so shutdown finishes promptly
-        self.state.cancel_background_open_db();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+
+        // 0. Cooperatively cancel auto-import, studies, import/compact jobs, and background DB open.
+        self.state.signal_shutdown();
+        self.state
+            .cancel_and_join_background_open_db(Duration::from_millis(400));
 
         // 1. Persist the currently active database path ONLY if a DB is actually active
         // (closing while a large DB is still opening in background must NOT overwrite `last_db_path`).
@@ -224,11 +231,11 @@ impl EmbeddedServer {
         if let Some(task) = self.server_task.take() {
             let _ = self
                 .runtime
-                .block_on(async { tokio::time::timeout(Duration::from_millis(600), task).await });
+                .block_on(async { tokio::time::timeout(Duration::from_millis(400), task).await });
         }
 
         // 4. Shut down Tokio worker pool cleanly
-        self.runtime.shutdown_timeout(Duration::from_millis(500));
+        self.runtime.shutdown_timeout(Duration::from_millis(300));
 
         // 5. Release every `Database` handle held by `AppState` so SQLite connections close
         if let Ok(mut mgr) = self.state.db_mgr.write() {
@@ -237,23 +244,23 @@ impl EmbeddedServer {
         }
         drop(self.state);
 
-        // 6. Explicitly checkpoint & truncate SQLite WAL for every opened database AND global config.sqlite
+        // 6. Explicitly checkpoint & truncate SQLite WAL under shared budget
         for db_dir in opened_db_paths {
-            checkpoint_sqlite_file(&db_dir.join("meta.sqlite"));
+            checkpoint_sqlite_file_bounded(&db_dir.join("meta.sqlite"), deadline);
         }
-        checkpoint_sqlite_file(&config_sqlite_path);
+        checkpoint_sqlite_file_bounded(&config_sqlite_path, deadline);
 
         // 7. Remove ephemeral runtime info file
         remove_runtime_info(&self.runtime_info_path);
     }
 }
 
-fn checkpoint_sqlite_file(sqlite_path: &Path) {
-    if !sqlite_path.is_file() {
+fn checkpoint_sqlite_file_bounded(sqlite_path: &Path, deadline: Instant) {
+    if Instant::now() >= deadline || !sqlite_path.is_file() {
         return;
     }
     if let Ok(conn) = rusqlite::Connection::open(sqlite_path) {
-        let _ = conn.busy_timeout(Duration::from_millis(1500));
+        let _ = conn.busy_timeout(Duration::from_millis(200));
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
 }
@@ -389,6 +396,67 @@ struct DetachedWindowEntry {
     window: Window,
 }
 
+struct PendingDetachedOpen {
+    app_id: u64,
+    mode_key: String,
+    child_url: String,
+    window: Window,
+}
+
+struct DeferredQueues {
+    opening: Vec<PendingDetachedOpen>,
+    closing: Vec<DetachedWindowEntry>,
+}
+
+fn build_detached_webview(
+    ctx: &mut WebContext,
+    pending: PendingDetachedOpen,
+    devtools_enabled: bool,
+) -> Option<DetachedWindowEntry> {
+    let PendingDetachedOpen {
+        app_id,
+        mode_key,
+        child_url,
+        window: child_win,
+    } = pending;
+    let mut wvb = WebViewBuilder::new_with_web_context(ctx)
+        .with_url(&child_url)
+        .with_background_color(GRAPHITE_BG_RGBA)
+        .with_hotkeys_zoom(true)
+        .with_focused(true)
+        .with_devtools(devtools_enabled)
+        .with_navigation_handler(|uri| {
+            if is_external_http_url(&uri) {
+                win32::open_external_url(&uri);
+                return false;
+            }
+            true
+        })
+        .with_new_window_req_handler(|uri, _features| {
+            if is_external_http_url(&uri) {
+                win32::open_external_url(&uri);
+                return NewWindowResponse::Deny;
+            }
+            NewWindowResponse::Allow
+        });
+    #[cfg(windows)]
+    {
+        wvb = wvb.with_theme(wry::Theme::Dark);
+    }
+    let child_wv = wvb.build(&child_win).ok()?;
+    #[cfg(windows)]
+    win32::attach_smooth_resize_subclass(child_win.hwnd());
+    child_win.set_visible(true);
+    child_win.set_focus();
+    Some(DetachedWindowEntry {
+        app_id,
+        mode: mode_key,
+        ignore_resize_until: Instant::now() + Duration::from_millis(400),
+        _webview: child_wv,
+        window: child_win,
+    })
+}
+
 fn mode_min_inner_size(mode: &str) -> (f64, f64) {
     match mode {
         "table" => (520.0, 460.0),
@@ -453,17 +521,31 @@ fn clamp_window_onto_monitor(
     }
 }
 
+struct ServerCleanup(Rc<RefCell<Option<EmbeddedServer>>>);
+
+impl Drop for ServerCleanup {
+    fn drop(&mut self) {
+        if let Some(srv) = self.0.borrow_mut().take() {
+            srv.shutdown();
+        }
+    }
+}
+
 fn run() -> Result<()> {
     let cli = DesktopCli::parse();
     let _single_guard: Option<win32::SingleInstanceGuard> =
         if cli.port == 0 && cli.db.is_none() && cli.positional_db.is_none() {
-        match win32::acquire_single_instance_or_focus() {
-            Some(g) => Some(g),
-            None => return Ok(()),
-        }
-    } else {
-        None
-    };
+            match win32::acquire_single_instance_or_focus() {
+                Some(g) => Some(g),
+                None => return Ok(()),
+            }
+        } else {
+            None
+        };
+    #[cfg(windows)]
+    {
+        let _ = win32::register_application_restart();
+    }
     let env = resolve_desktop_env(&cli);
 
     // Ensure embedded HTTP server is bound and ready before opening the native window
@@ -482,6 +564,8 @@ fn run() -> Result<()> {
         proxy,
         next_id: AtomicU64::new(1),
     }));
+    let server_guard = Rc::new(RefCell::new(Some(server)));
+    let _server_cleanup = ServerCleanup(Rc::clone(&server_guard));
 
     let (win_size, win_pos) = compute_centered_geometry(event_loop.primary_monitor());
     let titlebar_icon = icon::build_window_icon(32);
@@ -506,6 +590,10 @@ fn run() -> Result<()> {
         .build(&event_loop)
         .context("failed to create native Hand2Note 5 window")?;
     let main_window_id = window.id();
+    #[cfg(windows)]
+    let main_hwnd: isize = window.hwnd();
+    #[cfg(not(windows))]
+    let main_hwnd: isize = 0;
 
     #[cfg(windows)]
     {
@@ -554,10 +642,6 @@ fn run() -> Result<()> {
     // Reveal the window only after dark titlebar & graphite WebView2 surface are ready (zero flash)
     window.set_visible(true);
     window.set_focus();
-    #[cfg(windows)]
-    {
-        let _ = win32::register_application_restart();
-    }
 
     let base_url = url;
     let devtools_enabled = env.devtools;
@@ -565,23 +649,69 @@ fn run() -> Result<()> {
     let mut saved_popout_sizes: HashMap<String, SavedWindowSize> =
         load_settings(&settings_path).popout_sizes;
     let mut popout_sizes_dirty = false;
-    let mut detached_windows: HashMap<WindowId, DetachedWindowEntry> = HashMap::new();
-    let mut app_id_to_wid: HashMap<u64, WindowId> = HashMap::new();
+    let detached_windows = Rc::new(RefCell::new(HashMap::<WindowId, DetachedWindowEntry>::new()));
+    let app_id_to_wid = Rc::new(RefCell::new(HashMap::<u64, WindowId>::new()));
+    let deferred_queues = Rc::new(RefCell::new(DeferredQueues {
+        opening: Vec::new(),
+        closing: Vec::new(),
+    }));
     let mut cascade_idx: u32 = 0;
 
     let mut webview_slot = Some(webview);
-    let mut context_slot = Some(web_context);
-    let mut server_slot = Some(server);
+    let web_context_rc = Rc::new(RefCell::new(Some(web_context)));
     let mut single_guard_slot = _single_guard;
+
+    #[cfg(windows)]
+    {
+        let q_rc = Rc::clone(&deferred_queues);
+        let wc_rc = Rc::clone(&web_context_rc);
+        let dw_rc = Rc::clone(&detached_windows);
+        let map_rc = Rc::clone(&app_id_to_wid);
+        win32::set_deferred_ops_handler(Some(Rc::new(move || {
+            let to_close = {
+                let mut q = q_rc.borrow_mut();
+                std::mem::take(&mut q.closing)
+            };
+            drop(to_close);
+            loop {
+                if win32::is_shutdown_requested() {
+                    break;
+                }
+                let next_open = {
+                    let mut q = q_rc.borrow_mut();
+                    if q.opening.is_empty() {
+                        None
+                    } else {
+                        Some(q.opening.remove(0))
+                    }
+                };
+                let Some(pending) = next_open else {
+                    break;
+                };
+                let built = {
+                    let mut ctx_guard = wc_rc.borrow_mut();
+                    let Some(ctx) = ctx_guard.as_mut() else {
+                        continue;
+                    };
+                    build_detached_webview(ctx, pending, devtools_enabled)
+                };
+                if let Some(entry) = built {
+                    let wid = entry.window.id();
+                    map_rc.borrow_mut().insert(entry.app_id, wid);
+                    dw_rc.borrow_mut().insert(wid, entry);
+                }
+            }
+        })));
+    }
 
     let exit_code = event_loop.run_return(|event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
             Event::UserEvent(DesktopCommand::OpenHandWindow { window_id, req }) => {
-                let Some(ctx) = context_slot.as_mut() else {
+                if win32::is_shutdown_requested() {
                     return;
-                };
+                }
                 let monitor = window
                     .current_monitor()
                     .or_else(|| target.primary_monitor());
@@ -654,53 +784,33 @@ fn run() -> Result<()> {
                     "{base_url}/?{}&win_id={window_id}{saved_flag}{saved_modes_q}",
                     req.url_query
                 );
-                let mut wvb = WebViewBuilder::new_with_web_context(ctx)
-                    .with_url(&child_url)
-                    .with_background_color(GRAPHITE_BG_RGBA)
-                    .with_hotkeys_zoom(true)
-                    .with_focused(true)
-                    .with_devtools(devtools_enabled)
-                    .with_navigation_handler(|uri| {
-                        if is_external_http_url(&uri) {
-                            win32::open_external_url(&uri);
-                            return false;
-                        }
-                        true
-                    })
-                    .with_new_window_req_handler(|uri, _features| {
-                        if is_external_http_url(&uri) {
-                            win32::open_external_url(&uri);
-                            return NewWindowResponse::Deny;
-                        }
-                        NewWindowResponse::Allow
-                    });
-                #[cfg(windows)]
-                {
-                    wvb = wvb.with_theme(wry::Theme::Dark);
-                }
-
-                if let Ok(child_wv) = wvb.build(&child_win) {
-                    #[cfg(windows)]
-                    win32::attach_smooth_resize_subclass(child_win.hwnd());
-                    let wid = child_win.id();
-                    child_win.set_visible(true);
-                    child_win.set_focus();
-                    app_id_to_wid.insert(window_id, wid);
-                    detached_windows.insert(
-                        wid,
-                        DetachedWindowEntry {
-                            app_id: window_id,
-                            mode: mode_key,
-                            ignore_resize_until: Instant::now() + Duration::from_millis(400),
-                            _webview: child_wv,
-                            window: child_win,
-                        },
-                    );
+                let pending = PendingDetachedOpen {
+                    app_id: window_id,
+                    mode_key,
+                    child_url,
+                    window: child_win,
+                };
+                if cfg!(windows) {
+                    deferred_queues.borrow_mut().opening.push(pending);
+                    win32::post_deferred_ops(main_hwnd);
+                } else {
+                    let built = {
+                        let mut ctx_guard = web_context_rc.borrow_mut();
+                        ctx_guard
+                            .as_mut()
+                            .and_then(|ctx| build_detached_webview(ctx, pending, devtools_enabled))
+                    };
+                    if let Some(entry) = built {
+                        let wid = entry.window.id();
+                        app_id_to_wid.borrow_mut().insert(window_id, wid);
+                        detached_windows.borrow_mut().insert(wid, entry);
+                    }
                 }
             }
             Event::UserEvent(DesktopCommand::SetAlwaysOnTop { window_id, on_top }) => {
-                if let Some(wid) = app_id_to_wid.get(&window_id) {
-                    if let Some(entry) = detached_windows.get(wid) {
+                let wid_opt = app_id_to_wid.borrow().get(&window_id).copied();
+                if let Some(wid) = wid_opt {
+                    if let Some(entry) = detached_windows.borrow().get(&wid) {
                         entry.window.set_always_on_top(on_top);
                     }
                 }
@@ -712,8 +822,9 @@ fn run() -> Result<()> {
                 mode,
                 auto_fit,
             }) => {
-                if let Some(wid) = app_id_to_wid.get(&window_id).copied() {
-                    if let Some(entry) = detached_windows.get_mut(&wid) {
+                let wid_opt = app_id_to_wid.borrow().get(&window_id).copied();
+                if let Some(wid) = wid_opt {
+                    if let Some(entry) = detached_windows.borrow_mut().get_mut(&wid) {
                         let mode_changed = mode
                             .as_deref()
                             .is_some_and(|m| !m.is_empty() && m != entry.mode);
@@ -768,7 +879,7 @@ fn run() -> Result<()> {
             } => {
                 // Cross-monitor DPI transitions trigger a synthetic Resized event; never mistake it
                 // for a manual user resize!
-                if let Some(entry) = detached_windows.get_mut(&window_id) {
+                if let Some(entry) = detached_windows.borrow_mut().get_mut(&window_id) {
                     entry.ignore_resize_until = Instant::now() + Duration::from_millis(500);
                 }
             }
@@ -778,7 +889,7 @@ fn run() -> Result<()> {
                 ..
             } => {
                 if window_id != main_window_id && phys_size.width > 0 && phys_size.height > 0 {
-                    if let Some(entry) = detached_windows.get(&window_id) {
+                    if let Some(entry) = detached_windows.borrow().get(&window_id) {
                         if !entry.window.is_maximized()
                             && Instant::now() >= entry.ignore_resize_until
                         {
@@ -804,11 +915,18 @@ fn run() -> Result<()> {
                 ..
             } => {
                 if window_id != main_window_id {
-                    // Close ONLY this floating hand window; persist remembered size if user resized it
-                    if let Some(entry) = detached_windows.remove(&window_id) {
-                        app_id_to_wid.remove(&entry.app_id);
+                    // Close ONLY this floating hand window; defer WebView2 drop outside tao's
+                    // event_handler on Windows so COM message pumping never re-enters tao.
+                    let removed = detached_windows.borrow_mut().remove(&window_id);
+                    if let Some(entry) = removed {
+                        app_id_to_wid.borrow_mut().remove(&entry.app_id);
                         entry.window.set_visible(false);
-                        drop(entry);
+                        if cfg!(windows) {
+                            deferred_queues.borrow_mut().closing.push(entry);
+                            win32::post_deferred_ops(main_hwnd);
+                        } else {
+                            drop(entry);
+                        }
                     }
                     if popout_sizes_dirty {
                         save_popout_sizes(&settings_path, &saved_popout_sizes);
@@ -816,34 +934,36 @@ fn run() -> Result<()> {
                     }
                     return;
                 }
+                win32::mark_shutdown_requested();
                 if popout_sizes_dirty {
                     save_popout_sizes(&settings_path, &saved_popout_sizes);
                     popout_sizes_dirty = false;
                 }
                 window.set_visible(false);
-                for entry in detached_windows.values() {
+                for entry in detached_windows.borrow().values() {
                     entry.window.set_visible(false);
                 }
                 // Do NOT drop WebView2 controllers inside `CloseRequested` (COM `Close()` pumps Win32
                 // messages and would re-enter `tao` if `WM_ENDSESSION` arrives mid-teardown).
-                // Full WebView2 teardown runs cleanly after `run_return` returns.
                 *control_flow = ControlFlow::Exit;
             }
             Event::LoopDestroyed => {
+                win32::mark_shutdown_requested();
+                win32::set_deferred_ops_handler(None);
                 if popout_sizes_dirty {
                     save_popout_sizes(&settings_path, &saved_popout_sizes);
                     popout_sizes_dirty = false;
                 }
                 window.set_visible(false);
-                for entry in detached_windows.values() {
+                for entry in detached_windows.borrow().values() {
                     entry.window.set_visible(false);
                 }
                 // Pure-Rust server shutdown (flushes SQLite WAL, persists `last_db_path`, removes
-                // `runtime.json`) and mutex release with ZERO Win32 COM message pumping.
-                if let Some(srv) = server_slot.take() {
+                // `runtime.json`) with ZERO Win32 COM message pumping.
+                // Keep `single_guard_slot` until after WebView2 teardown (or OS process exit on WM_ENDSESSION).
+                if let Some(srv) = server_guard.borrow_mut().take() {
                     srv.shutdown();
                 }
-                let _ = single_guard_slot.take();
             }
             _ => {}
         }
@@ -851,13 +971,20 @@ fn run() -> Result<()> {
 
     // Clean WebView2 teardown strictly outside `tao`'s event handler (on Restart Manager
     // `WM_ENDSESSION`, `tao` calls `std::process::exit(0)` right after `Event::LoopDestroyed`).
-    app_id_to_wid.clear();
-    detached_windows.clear();
+    win32::set_deferred_ops_handler(None);
+    {
+        let mut q = deferred_queues.borrow_mut();
+        q.closing.clear();
+        q.opening.clear();
+    }
+    app_id_to_wid.borrow_mut().clear();
+    detached_windows.borrow_mut().clear();
     let _ = webview_slot.take();
-    let _ = context_slot.take();
-    if let Some(srv) = server_slot.take() {
+    let _ = web_context_rc.borrow_mut().take();
+    if let Some(srv) = server_guard.borrow_mut().take() {
         srv.shutdown();
     }
+    drop(_server_cleanup);
     let _ = single_guard_slot.take();
     drop(window);
 
@@ -906,7 +1033,7 @@ fn install_crash_diagnostics(crash_log_path: PathBuf) {
         {
             let _ = std::io::Write::write_all(&mut f, entry.as_bytes());
         }
-        if thread_name == "main" {
+        if thread_name == "main" && !win32::is_shutdown_requested() {
             let msg = format!(
                 "Hand2Note 5 v{ver} столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nЛог сохранён в:\n{}",
                 log_for_hook.display()
@@ -1044,5 +1171,50 @@ mod tests {
             win32::register_application_restart(),
             "RegisterApplicationRestart should succeed on Windows"
         );
+    }
+
+    #[test]
+    fn wave4_shutdown_flag_and_bounded_server_shutdown() {
+        let tmp = std::env::temp_dir().join(format!("pd_desktop_wave4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let db_path = tmp.join("wave4_shutdown.pddb");
+        let ui_dir = tmp.join("ui_dist");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(ui_dir.join("index.html"), "<!doctype html><title>PokerDesk</title>").unwrap();
+
+        let env = ResolvedDesktopEnv {
+            server_config: pd_server::ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: Some(db_path),
+                ui_dist_dir: Some(ui_dir),
+                default_h2n_config: PathBuf::from(pd_server::DEFAULT_H2N_CONFIG_DIR),
+                dll_path: None,
+            },
+            webview_data_dir: tmp.join("wv2"),
+            settings_path: tmp.join("settings.json"),
+            runtime_info_path: tmp.join("runtime.json"),
+            ui_dist_found: true,
+            devtools: false,
+        };
+
+        let server = EmbeddedServer::start(&env).expect("embedded server should start");
+        assert!(env.runtime_info_path.is_file());
+
+        let t0 = std::time::Instant::now();
+        server.shutdown();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 1500,
+            "bounded shutdown took too long: {elapsed:?}"
+        );
+        assert!(!env.runtime_info_path.exists());
+
+        win32::mark_shutdown_requested();
+        assert!(win32::is_shutdown_requested());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

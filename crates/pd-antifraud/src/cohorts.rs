@@ -460,6 +460,24 @@ pub fn evaluate_dynamic_cohort(
     query: &QueryFilter,
     registry_override: Option<&StatRegistry>,
 ) -> Result<CohortEvalReport> {
+    evaluate_dynamic_cohort_cancellable(db, name, rule, query, registry_override, &|| false)
+}
+
+/// Cancellable variant of [`evaluate_dynamic_cohort`].
+pub fn evaluate_dynamic_cohort_cancellable<F>(
+    db: &Database,
+    name: impl Into<String>,
+    rule: &CohortRule,
+    query: &QueryFilter,
+    registry_override: Option<&StatRegistry>,
+    is_cancelled: &F,
+) -> Result<CohortEvalReport>
+where
+    F: Fn() -> bool + Sync,
+{
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let name = name.into();
     let default_reg = antifraud_registry();
     let reg = registry_override.unwrap_or(&default_reg);
@@ -501,10 +519,20 @@ pub fn evaluate_dynamic_cohort(
 
     let mut matched: Vec<CohortMemberSummary> = Vec::new();
     for (p, hc) in pre_candidates {
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+        }
         let stats = if stat_ids.is_empty() {
             HashMap::new()
         } else {
-            StatEngine::compute(db, reg, &Subject::player(p.player_id), query, &stat_ids)?
+            StatEngine::compute_cancellable(
+                db,
+                reg,
+                &Subject::player(p.player_id),
+                query,
+                &stat_ids,
+                is_cancelled,
+            )?
         };
         let room = Room::from_u8(p.room_id);
         let mark = marks_map
@@ -544,8 +572,40 @@ pub fn evaluate_and_save_dynamic_cohort(
     query: &QueryFilter,
     registry_override: Option<&StatRegistry>,
 ) -> Result<CohortEvalReport> {
+    evaluate_and_save_dynamic_cohort_cancellable(
+        db,
+        name,
+        rule,
+        query,
+        registry_override,
+        &|| false,
+    )
+}
+
+/// Cancellable variant of [`evaluate_and_save_dynamic_cohort`].
+pub fn evaluate_and_save_dynamic_cohort_cancellable<F>(
+    db: &mut Database,
+    name: impl Into<String>,
+    rule: &CohortRule,
+    query: &QueryFilter,
+    registry_override: Option<&StatRegistry>,
+    is_cancelled: &F,
+) -> Result<CohortEvalReport>
+where
+    F: Fn() -> bool + Sync,
+{
     let name = name.into();
-    let mut report = evaluate_dynamic_cohort(db, &name, rule, query, registry_override)?;
+    let mut report = evaluate_dynamic_cohort_cancellable(
+        db,
+        &name,
+        rule,
+        query,
+        registry_override,
+        is_cancelled,
+    )?;
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let rule_json = serde_json::to_string(rule)?;
     let members_json = serde_json::to_string(&report.member_ids)?;
 

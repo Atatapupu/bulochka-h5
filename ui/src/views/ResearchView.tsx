@@ -222,8 +222,24 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [runningLabel, setRunningLabel] = useState<string>('');
   const [runningElapsedSec, setRunningElapsedSec] = useState<number>(0);
   const [scriptResult, setScriptResult] = useState<ScriptRunResponse | null>(null);
+  const scriptAbortRef = useRef<AbortController | null>(null);
 
   const isAnyScriptRunning = running || runningPresetId != null;
+
+  const handleCancelScript = useCallback(() => {
+    scriptAbortRef.current?.abort();
+    scriptAbortRef.current = null;
+    setRunning(false);
+    setRunningPresetId(null);
+    setRunningLabel('');
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      scriptAbortRef.current?.abort();
+      scriptAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isAnyScriptRunning) {
@@ -287,6 +303,11 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   );
 
   useEffect(() => {
+    scriptAbortRef.current?.abort();
+    scriptAbortRef.current = null;
+    setRunning(false);
+    setRunningPresetId(null);
+    setRunningLabel('');
     setKindFilter('');
     setRuns([]);
     setSelectedRunId(null);
@@ -386,19 +407,26 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     if (!trimmedPath) return;
     const autoName =
       presetName.trim() || fileBasename(trimmedPath).replace(/\.py$/i, '') || 'Python research';
+    scriptAbortRef.current?.abort();
+    const ac = new AbortController();
+    scriptAbortRef.current = ac;
     setRunning(true);
     setRunningLabel(autoName);
     setScriptResult(null);
     try {
       const parsedArgs = scriptArgs.trim().split(/\s+/).filter(Boolean);
-      const res = await api.runResearchScript({
-        script_path: trimmedPath,
-        args: parsedArgs,
-        timeout_secs: 300,
-        folder: scriptFolder.trim() || undefined,
-        save_preset_name: saveAsPreset ? autoName : null,
-        save_preset_folder: scriptFolder.trim() || undefined,
-      });
+      const res = await api.runResearchScript(
+        {
+          script_path: trimmedPath,
+          args: parsedArgs,
+          timeout_secs: 300,
+          folder: scriptFolder.trim() || undefined,
+          save_preset_name: saveAsPreset ? autoName : null,
+          save_preset_folder: scriptFolder.trim() || undefined,
+        },
+        ac.signal
+      );
+      if (ac.signal.aborted) return;
       setScriptResult(res);
       if (res.saved_preset) {
         await loadScriptPresets();
@@ -417,10 +445,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         onNotify('bad', tr(`Скрипт завершился с кодом ${res.exit_code}`, `Script exited with code ${res.exit_code}`));
       }
     } catch (err: unknown) {
+      if (ac.signal.aborted) return;
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска скрипта', 'Failed to run script'));
     } finally {
-      setRunning(false);
-      setRunningLabel('');
+      if (scriptAbortRef.current === ac) {
+        scriptAbortRef.current = null;
+        setRunning(false);
+        setRunningLabel('');
+      }
     }
   };
 
@@ -435,11 +467,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       setInnerTab('pots');
       return;
     }
+    scriptAbortRef.current?.abort();
+    const ac = new AbortController();
+    scriptAbortRef.current = ac;
     setRunningPresetId(preset.preset_id);
     setRunningLabel(preset.name);
     setScriptResult(null);
     try {
-      const res = await api.runResearchPreset(preset.preset_id, { timeout_secs: 300 });
+      const res = await api.runResearchPreset(preset.preset_id, { timeout_secs: 300 }, ac.signal);
+      if (ac.signal.aborted) return;
       setScriptResult(res);
       if (res.success) {
         onNotify(
@@ -461,10 +497,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         );
       }
     } catch (err: unknown) {
+      if (ac.signal.aborted) return;
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска шаблона', 'Failed to run template'));
     } finally {
-      setRunningPresetId(null);
-      setRunningLabel('');
+      if (scriptAbortRef.current === ac) {
+        scriptAbortRef.current = null;
+        setRunningPresetId(null);
+        setRunningLabel('');
+      }
     }
   };
 
@@ -1185,6 +1225,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                   {tr(`Выполняется «${runningLabel || 'Python'}»`, `Running "${runningLabel || 'Python'}"`)}
                 </b>
                 <span className="mono dim">{runningElapsedSec} {tr('с', 's')}</span>
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  style={{ marginLeft: 'auto' }}
+                  onClick={handleCancelScript}
+                  title={tr('Прервать выполнение скрипта', 'Cancel running script')}
+                >
+                  <X size={12} />
+                  {tr('Отмена', 'Cancel')}
+                </button>
               </div>
             ) : null}
 

@@ -1289,16 +1289,18 @@ pub async fn open_hand_window(
         .unwrap_or_else(|| format!("Hand2Note 5 · #{}", req.hand_uid));
 
     if let Some(host) = state.window_host() {
-        let win_id = host
-            .open_hand_window(crate::state::OpenHandWindowRequest {
-                url_query: q.clone(),
-                title,
-                mode: mode.to_string(),
-                width,
-                height,
-                min_width,
-                min_height,
-            })
+        let req_host = crate::state::OpenHandWindowRequest {
+            url_query: q.clone(),
+            title,
+            mode: mode.to_string(),
+            width,
+            height,
+            min_width,
+            min_height,
+        };
+        let win_id = tokio::task::spawn_blocking(move || host.open_hand_window(req_host))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
             .map_err(|e| ApiError::internal(format!("failed to open hand window: {e}")))?;
         return Ok(Json(OpenHandWindowApiResponse {
             ok: true,
@@ -1331,7 +1333,10 @@ pub async fn pin_detached_window(
     Json(req): Json<PinWindowRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     if let Some(host) = state.window_host() {
-        host.set_window_always_on_top(window_id, req.always_on_top)
+        let always_on_top = req.always_on_top;
+        tokio::task::spawn_blocking(move || host.set_window_always_on_top(window_id, always_on_top))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
             .map_err(|e| ApiError::internal(format!("pin window failed: {e}")))?;
         return Ok(Json(serde_json::json!({
             "ok": true,
@@ -1368,7 +1373,10 @@ pub async fn resize_detached_window(
         _ => None,
     });
     if let Some(host) = state.window_host() {
-        host.resize_window(window_id, w, h, sanitized_mode, req.auto_fit)
+        let auto_fit = req.auto_fit;
+        tokio::task::spawn_blocking(move || host.resize_window(window_id, w, h, sanitized_mode, auto_fit))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
             .map_err(|e| ApiError::internal(format!("resize window failed: {e}")))?;
         return Ok(Json(serde_json::json!({
             "ok": true,

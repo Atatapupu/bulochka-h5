@@ -7,11 +7,11 @@
 //! - Clickable `sample_hand_uids` per cell for 1-click drilldown to the Hand Viewer & Replayer.
 //! - ZERO medians anywhere (only `HonestSummary`: n, sum, mean, min..max, std_dev).
 
-use crate::error::Result;
+use crate::error::{AntiFraudError, Result};
 use crate::stats_math::HonestSummary;
 use pd_stats::{
-    collect_stat_sample_uids_batch, query_stat_hands, DrilldownFilter, HandSet, QueryFilter,
-    StatEngine, StatRegistry, StatResult, Subject,
+    collect_stat_sample_uids_batch_cancellable, query_stat_hands, DrilldownFilter, HandSet,
+    QueryFilter, StatEngine, StatRegistry, StatResult, Subject,
 };
 use pd_storage::{Database, ResearchRunRecord};
 use serde::{Deserialize, Serialize};
@@ -375,6 +375,22 @@ pub fn build_subjects_compare(
     registry: &StatRegistry,
     spec: &SubjectsCompareSpec,
 ) -> Result<SubjectsComparePayload> {
+    build_subjects_compare_cancellable(db, registry, spec, &|| false)
+}
+
+/// Cooperatively cancellable variant of [`build_subjects_compare`].
+pub fn build_subjects_compare_cancellable<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    spec: &SubjectsCompareSpec,
+    is_cancelled: &F,
+) -> Result<SubjectsComparePayload>
+where
+    F: Fn() -> bool + Sync,
+{
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
     let stat_ids: Vec<&str> = spec.stats.iter().map(|s| s.stat_id.as_str()).collect();
 
     // Compute each subject in a single batched StatEngine pass + single-pass sample UID collector
@@ -386,18 +402,27 @@ pub fn build_subjects_compare(
         ),
     > = BTreeMap::new();
     for s in &spec.subjects {
+        if is_cancelled() {
+            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+        }
         let q = merge_filters(&spec.base_filter, s.filter_override.as_ref());
-        let computed = StatEngine::compute(db, registry, &s.subject, &q, &stat_ids)?;
+        let computed = StatEngine::compute_cancellable(db, registry, &s.subject, &q, &stat_ids, is_cancelled)?;
         let sample_map = if spec.max_sample_hands > 0 {
-            collect_stat_sample_uids_batch(
+            match collect_stat_sample_uids_batch_cancellable(
                 db,
                 registry,
                 &s.subject,
                 &q,
                 &stat_ids,
                 spec.max_sample_hands,
-            )
-            .unwrap_or_default()
+                is_cancelled,
+            ) {
+                Ok(m) => m,
+                Err(pd_stats::StatsError::Cancelled) => {
+                    return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                }
+                Err(_) => std::collections::HashMap::new(),
+            }
         } else {
             std::collections::HashMap::new()
         };

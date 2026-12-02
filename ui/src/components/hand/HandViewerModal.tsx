@@ -154,8 +154,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return m;
   }, [handPreviews]);
 
+  const fetchedUidsRef = useRef<Set<number>>(new Set());
+
   // Reset fetched preview cache when modal closes or target player changes
   useEffect(() => {
+    fetchedUidsRef.current.clear();
     if (!isOpen) {
       setFetchedPreviews(new Map());
       return;
@@ -169,24 +172,16 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return m;
   }, [fetchedPreviews, inlinePreviewMap]);
 
-  const missingPreviewUids = useMemo(() => {
-    if (!isOpen || !hasList) return [];
-    const out: number[] = [];
-    for (const uid of uniqueHandList) {
-      if (!inlinePreviewMap.has(uid) && !fetchedPreviews.has(uid)) {
-        out.push(uid);
-      }
-    }
-    return out;
-  }, [isOpen, hasList, uniqueHandList, inlinePreviewMap, fetchedPreviews]);
+  const uniqueHandListKey = useMemo(() => uniqueHandList.join(','), [uniqueHandList]);
 
-  const missingKey = useMemo(() => missingPreviewUids.join(','), [missingPreviewUids]);
-
-  // Incrementally hydrate ALL missing hand previews in 200-hand batches (zero 120-hand cap!)
+  // Incrementally hydrate ALL missing hand previews in 200-hand batches without self-aborting on each chunk
   useEffect(() => {
-    if (!isOpen || !hasList || missingPreviewUids.length === 0) return;
+    if (!isOpen || !hasList) return;
+    const uidsToFetch = uniqueHandList.filter(
+      (uid) => !inlinePreviewMap.has(uid) && !fetchedUidsRef.current.has(uid)
+    );
+    if (uidsToFetch.length === 0) return;
     const ac = new AbortController();
-    const uidsToFetch = [...missingPreviewUids];
     const CHUNK = 200;
     (async () => {
       for (let i = 0; i < uidsToFetch.length; i += CHUNK) {
@@ -195,6 +190,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         try {
           const res = await api.getHandSummaries(chunk, targetPlayerId, ac.signal);
           if (ac.signal.aborted) return;
+          for (const uid of chunk) fetchedUidsRef.current.add(uid);
           setFetchedPreviews((prev) => {
             const next = new Map(prev);
             for (const item of res.items) {
@@ -223,7 +219,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     })();
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, hasList, missingKey, targetPlayerId]);
+  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId]);
 
   useEffect(() => {
     if (handUid == null) {

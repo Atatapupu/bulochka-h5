@@ -19,6 +19,19 @@ pub struct PopupSummaryRecord {
     pub updated_at: i64,
 }
 
+/// Stored popup metadata plus raw zstd-compressed `layout_json_zst` BLOB (for zero-decompression server caching).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompressedPopupRow {
+    pub popup_id: i64,
+    pub name: String,
+    pub source: String,
+    pub layout_json_zst: Vec<u8>,
+    pub layout_uncomp_len: usize,
+    pub theme_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 /// Shared custom stat definition stored in [`GlobalConfigStore`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CustomStatRecord {
@@ -432,6 +445,31 @@ impl GlobalConfigStore {
         row_opt.map(|r| decode_compressed_popup(r, &self.path)).transpose()
     }
 
+    /// Return the stored zstd-compressed popup layout BLOB without decompressing it
+    /// (zero 12+ MB JSON decode/re-encode overhead on cached server endpoints).
+    pub fn get_popup_raw_compressed(&self, popup_id: i64) -> Result<Option<CompressedPopupRow>> {
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT popup_id, name, source, layout_json_zst, layout_uncomp_len,
+                        theme_json, created_at, updated_at
+                 FROM popups WHERE popup_id = ?1",
+                params![popup_id],
+                extract_compressed_popup_row,
+            )
+            .optional()?;
+        Ok(row_opt.map(|r| CompressedPopupRow {
+            popup_id: r.popup_id,
+            name: r.name,
+            source: r.source,
+            layout_json_zst: r.layout_json_zst,
+            layout_uncomp_len: r.layout_uncomp_len.max(0) as usize,
+            theme_json: r.theme_json,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }))
+    }
+
     /// Fast metadata-only timestamp check for cache validation (avoids decompressing 12+ MB `layout_json_zst`!).
     pub fn get_popup_updated_at(&self, popup_id: i64) -> Result<Option<i64>> {
         let ts: Option<i64> = self
@@ -825,41 +863,63 @@ impl GlobalConfigStore {
         if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
             return self.list_preset_folders();
         }
-        // Remap script_presets rows
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
-            let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            let mut acc = Vec::new();
-            for row in mapped {
-                acc.push(row?);
+        {
+            let tx = self.conn.transaction()?;
+            // Remap script_presets rows
+            let rows: Vec<(i64, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
+                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut acc = Vec::new();
+                for row in mapped {
+                    acc.push(row?);
+                }
+                acc
+            };
+            let now = now_unix_secs();
+            for (pid, f) in rows {
+                let fn_norm = normalize_folder_path(&f);
+                if let Some(updated) = remap_folder_prefix(&fn_norm, &old_norm, &new_norm) {
+                    tx.execute(
+                        "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
+                        params![updated, now, pid],
+                    )?;
+                }
             }
-            acc
-        };
-        let now = now_unix_secs();
-        for (pid, f) in rows {
-            let fn_norm = normalize_folder_path(&f);
-            if let Some(updated) = remap_folder_prefix(&fn_norm, &old_norm, &new_norm) {
-                self.conn.execute(
-                    "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
-                    params![updated, now, pid],
-                )?;
+            let saved_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![SETTING_RESEARCH_PRESET_FOLDERS],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let saved_folders: Vec<String> = saved_raw
+                .filter(|raw| !raw.trim().is_empty())
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default();
+            let mut set = std::collections::BTreeSet::new();
+            for f in saved_folders {
+                let fn_norm = normalize_folder_path(&f);
+                let target = remap_folder_prefix(&fn_norm, &old_norm, &new_norm).unwrap_or(fn_norm);
+                for anc in folder_ancestors(&target) {
+                    set.insert(anc);
+                }
             }
-        }
-        let mut set = std::collections::BTreeSet::new();
-        for f in self.read_saved_preset_folders()? {
-            let fn_norm = normalize_folder_path(&f);
-            let target = remap_folder_prefix(&fn_norm, &old_norm, &new_norm).unwrap_or(fn_norm);
-            for anc in folder_ancestors(&target) {
+            for anc in folder_ancestors(&new_norm) {
                 set.insert(anc);
             }
+            let out: Vec<String> = set.into_iter().collect();
+            let json = serde_json::to_string(&out)?;
+            tx.execute(
+                "INSERT INTO settings (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at = excluded.updated_at",
+                params![SETTING_RESEARCH_PRESET_FOLDERS, json, now],
+            )?;
+            tx.commit()?;
         }
-        for anc in folder_ancestors(&new_norm) {
-            set.insert(anc);
-        }
-        let out: Vec<String> = set.into_iter().collect();
-        self.write_saved_preset_folders(&out)?;
         self.list_preset_folders()
     }
 
@@ -869,40 +929,62 @@ impl GlobalConfigStore {
             return self.list_preset_folders();
         }
         let parent = parent_folder(&target);
-        let rows: Vec<(i64, String)> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
-            let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            let mut acc = Vec::new();
-            for row in mapped {
-                acc.push(row?);
+        {
+            let tx = self.conn.transaction()?;
+            let rows: Vec<(i64, String)> = {
+                let mut stmt = tx
+                    .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
+                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut acc = Vec::new();
+                for row in mapped {
+                    acc.push(row?);
+                }
+                acc
+            };
+            let now = now_unix_secs();
+            for (pid, f) in rows {
+                let fn_norm = normalize_folder_path(&f);
+                if let Some(updated) = remap_folder_prefix(&fn_norm, &target, &parent) {
+                    tx.execute(
+                        "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
+                        params![updated, now, pid],
+                    )?;
+                }
             }
-            acc
-        };
-        let now = now_unix_secs();
-        for (pid, f) in rows {
-            let fn_norm = normalize_folder_path(&f);
-            if let Some(updated) = remap_folder_prefix(&fn_norm, &target, &parent) {
-                self.conn.execute(
-                    "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
-                    params![updated, now, pid],
-                )?;
+            let saved_raw: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![SETTING_RESEARCH_PRESET_FOLDERS],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let saved_folders: Vec<String> = saved_raw
+                .filter(|raw| !raw.trim().is_empty())
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default();
+            let mut set = std::collections::BTreeSet::new();
+            for f in saved_folders {
+                let fn_norm = normalize_folder_path(&f);
+                if fn_norm == target {
+                    continue;
+                }
+                let updated = remap_folder_prefix(&fn_norm, &target, &parent).unwrap_or(fn_norm);
+                for anc in folder_ancestors(&updated) {
+                    set.insert(anc);
+                }
             }
+            let out: Vec<String> = set.into_iter().collect();
+            let json = serde_json::to_string(&out)?;
+            tx.execute(
+                "INSERT INTO settings (key, value, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET
+                     value = excluded.value,
+                     updated_at = excluded.updated_at",
+                params![SETTING_RESEARCH_PRESET_FOLDERS, json, now],
+            )?;
+            tx.commit()?;
         }
-        let mut set = std::collections::BTreeSet::new();
-        for f in self.read_saved_preset_folders()? {
-            let fn_norm = normalize_folder_path(&f);
-            if fn_norm == target {
-                continue;
-            }
-            let updated = remap_folder_prefix(&fn_norm, &target, &parent).unwrap_or(fn_norm);
-            for anc in folder_ancestors(&updated) {
-                set.insert(anc);
-            }
-        }
-        let out: Vec<String> = set.into_iter().collect();
-        self.write_saved_preset_folders(&out)?;
         self.list_preset_folders()
     }
 

@@ -1,12 +1,13 @@
 use crate::dto::{build_query_filter, parse_room, strip_windows_unc_prefix_str, FilterSpec};
 use crate::error::{ApiError, ApiResult};
-use crate::handlers_players::aggregate_all_player_quick_stats;
-use crate::state::AppState;
+use crate::handlers_players::{aggregate_all_player_quick_stats_cancellable, PlayerQuickStats};
+use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_antifraud::{
-    compare_players, compile_profile, detect_chipdump_softplay, detect_coseat,
-    evaluate_player_portrait, extract_fingerprints_batch, run_profile, AntiFraudProfile,
+    compare_players, compile_profile, detect_chipdump_softplay_cancellable,
+    detect_coseat_cancellable, evaluate_player_portrait_cancellable,
+    extract_fingerprints_batch_cancellable, run_profile_cancellable, AntiFraudProfile,
     ChipdumpSoftplayConfig, CompiledProfile, CoseatConfig, HonestSummary, LayerOp, LayerRule,
     RunProfileOptions, SimilarityConfig,
 };
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -744,8 +746,23 @@ pub async fn run_antifraud(
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let (_p, db_arc) = state.active_db()?;
     let extra_dirs = state.antifraud_profile_dirs();
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("antifraud scan cancelled by client"));
+    }
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<RunAntiFraudResponse> {
+        let _permit = permit;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("antifraud scan cancelled by client"));
+        }
         let t0 = Instant::now();
         let profile = resolve_requested_profile(&req, &extra_dirs)?;
         let compiled = compile_profile(&profile)?;
@@ -759,16 +776,38 @@ pub async fn run_antifraud(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let quick = aggregate_all_player_quick_stats(&db);
-        let report = run_profile(&db, &profile, None, &opts)?;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("antifraud scan cancelled by client"));
+        }
+        let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
+        let report = run_profile_cancellable(&db, &profile, None, &opts, &is_cancelled)?;
 
         let hand_counts_f: Vec<f64> = report.rows.iter().map(|r| r.hands as f64).collect();
         let hand_sum = HonestSummary::from_slice(&hand_counts_f);
 
+        let use_point_lookup =
+            report.rows.len() <= 2_000 && db.count_player_summaries().unwrap_or(0) > 0;
+        let quick_map = if use_point_lookup {
+            None
+        } else {
+            Some(aggregate_all_player_quick_stats_cancellable(
+                &db,
+                &client_cancelled,
+            )?)
+        };
+
         let mut roster = Vec::with_capacity(report.rows.len());
 
         for row in report.rows {
-            let qs = quick.get(&row.player_id).copied().unwrap_or_default();
+            let qs = if let Some(ref quick) = quick_map {
+                quick.get(&row.player_id).copied().unwrap_or_default()
+            } else {
+                db.get_player_summary(row.player_id)
+                    .ok()
+                    .flatten()
+                    .map(PlayerQuickStats::from)
+                    .unwrap_or_default()
+            };
             let veto_triggered = !row.veto.is_empty();
             let needs_review = row.passed_all_layers;
             let verdict = if needs_review {
@@ -882,12 +921,33 @@ pub async fn get_player_portrait(
     AxumPath(player_id): AxumPath<u64>,
 ) -> ApiResult<Json<PortraitResponse>> {
     let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("portrait scan cancelled by client"));
+    }
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<PortraitResponse> {
+        let _permit = permit;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("portrait scan cancelled by client"));
+        }
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let portrait = evaluate_player_portrait(&db, player_id, &QueryFilter::new())?;
+        let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
+        let portrait = evaluate_player_portrait_cancellable(
+            &db,
+            player_id,
+            &QueryFilter::new(),
+            &is_cancelled,
+        )?;
 
         let by_key: HashMap<&str, &pd_antifraud::PortraitAxisValue> = portrait
             .axes
@@ -1025,8 +1085,23 @@ pub async fn compute_similarity(
 ) -> ApiResult<Json<SimilarityResponse>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("similarity scan cancelled by client"));
+    }
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<SimilarityResponse> {
+        let _permit = permit;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("similarity scan cancelled by client"));
+        }
         let t0 = Instant::now();
         let qf = build_query_filter(req.filter.as_ref())?;
         let min_hands = req.min_hands.unwrap_or(50);
@@ -1057,7 +1132,7 @@ pub async fn compute_similarity(
             if !indexed_ids.is_empty() || db.count_player_summaries().unwrap_or(0) > 0 {
                 indexed_ids
             } else {
-                let quick = aggregate_all_player_quick_stats(&db);
+                let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
                 let mut eligible: Vec<(u64, u64)> = quick
                     .into_iter()
                     .filter(|(_, st)| st.hands >= min_hands)
@@ -1068,7 +1143,8 @@ pub async fn compute_similarity(
             }
         };
 
-        let fps = extract_fingerprints_batch(&db, &target_ids, &qf)?;
+        let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
+        let fps = extract_fingerprints_batch_cancellable(&db, &target_ids, &qf, &is_cancelled)?;
         let players_compared = fps.len();
 
         // Optional behavioral detectors for shared tables + H2H transfer enrichment
@@ -1076,7 +1152,7 @@ pub async fn compute_similarity(
         let mut coseat_map: HashMap<(u64, u64), (u64, Option<f64>)> = HashMap::new();
         let mut h2h_map: HashMap<(u64, u64), (u64, f64, bool)> = HashMap::new();
         if req.include_detectors && players_compared >= 2 {
-            if let Ok(cs) = detect_coseat(
+            match detect_coseat_cancellable(
                 &db,
                 &CoseatConfig {
                     min_shared_hands: 1,
@@ -1085,15 +1161,25 @@ pub async fn compute_similarity(
                     query: qf.clone(),
                     ..Default::default()
                 },
+                &is_cancelled,
             ) {
-                for edge in cs.edges {
-                    coseat_map.insert(
-                        ordered_pair(edge.player_a_id, edge.player_b_id),
-                        (edge.shared_hands, edge.ratio_o_over_e),
-                    );
+                Ok(cs) => {
+                    for edge in cs.edges {
+                        coseat_map.insert(
+                            ordered_pair(edge.player_a_id, edge.player_b_id),
+                            (edge.shared_hands, edge.ratio_o_over_e),
+                        );
+                    }
                 }
+                Err(
+                    pd_antifraud::AntiFraudError::Stats(pd_stats::StatsError::Cancelled)
+                    | pd_antifraud::AntiFraudError::Storage(pd_storage::StorageError::Cancelled),
+                ) => {
+                    return Err(ApiError::cancelled("similarity scan cancelled by client"));
+                }
+                Err(_) => {}
             }
-            if let Ok(cd) = detect_chipdump_softplay(
+            match detect_chipdump_softplay_cancellable(
                 &db,
                 &ChipdumpSoftplayConfig {
                     min_shared_hands: 1,
@@ -1103,17 +1189,27 @@ pub async fn compute_similarity(
                     query: qf.clone(),
                     ..Default::default()
                 },
+                &is_cancelled,
             ) {
-                for cand in cd.chipdump_candidates {
-                    let key = ordered_pair(cand.donor_player_id, cand.receiver_player_id);
-                    let signed = if cand.donor_player_id == key.0 {
-                        -cand.net_transfer_bb
-                    } else {
-                        cand.net_transfer_bb
-                    };
-                    let flagged = cand.z_score.is_some_and(|z| z.abs() >= 2.5);
-                    h2h_map.insert(key, (cand.h2h_pots, signed, flagged));
+                Ok(cd) => {
+                    for cand in cd.chipdump_candidates {
+                        let key = ordered_pair(cand.donor_player_id, cand.receiver_player_id);
+                        let signed = if cand.donor_player_id == key.0 {
+                            -cand.net_transfer_bb
+                        } else {
+                            cand.net_transfer_bb
+                        };
+                        let flagged = cand.z_score.is_some_and(|z| z.abs() >= 2.5);
+                        h2h_map.insert(key, (cand.h2h_pots, signed, flagged));
+                    }
                 }
+                Err(
+                    pd_antifraud::AntiFraudError::Stats(pd_stats::StatsError::Cancelled)
+                    | pd_antifraud::AntiFraudError::Storage(pd_storage::StorageError::Cancelled),
+                ) => {
+                    return Err(ApiError::cancelled("similarity scan cancelled by client"));
+                }
+                Err(_) => {}
             }
         }
 

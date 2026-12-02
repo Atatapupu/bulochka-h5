@@ -220,6 +220,9 @@ const DEFAULT_TOTAL_FG: &str = "#e8b873";
 
 fn parse_rgb_u32(hex: &str) -> Option<u32> {
     let h = hex.trim().strip_prefix('#')?;
+    if !h.is_ascii() {
+        return None;
+    }
     if h.len() == 6 {
         u32::from_str_radix(h, 16).ok()
     } else if h.len() == 3 {
@@ -238,6 +241,12 @@ fn parse_rgb_u32(hex: &str) -> Option<u32> {
 
 fn color_from_hex(hex: &str) -> Option<Color> {
     parse_rgb_u32(hex).map(Color::RGB)
+}
+
+fn color_from_hex_or(raw: &str, fallback_rgb: u32) -> Color {
+    color_from_hex(raw)
+        .or_else(|| crate::decoder::normalize_h2n_color(raw).and_then(|c| color_from_hex(&c.hex)))
+        .unwrap_or(Color::RGB(fallback_rgb))
 }
 
 /// Sanitizes an Excel worksheet name (<= 31 chars, strips forbidden chars, ensures uniqueness).
@@ -551,9 +560,14 @@ fn render_popup_page_to_worksheet(
     let grid_lines = theme.and_then(|t| t.grid_lines).unwrap_or(false);
     ws.set_screen_gridlines(grid_lines);
 
-    // Apply layout column widths & row heights when present.
+    // Apply layout column widths & row heights when present (clamped to Excel sheet bounds).
+    const EXCEL_MAX_ROWS: u32 = 1_048_576;
+    const EXCEL_MAX_COLS: u32 = 16_384;
+    const MAX_MERGE_CELLS: u64 = 4_096;
+
     if let Some(layout) = &page.layout {
-        for col in 0..page.cols {
+        let max_layout_cols = page.cols.min(EXCEL_MAX_COLS);
+        for col in 0..max_layout_cols {
             let px = layout
                 .col_widths
                 .get(col as usize)
@@ -563,7 +577,8 @@ fn render_popup_page_to_worksheet(
             let width = ((px as f64) / 6.5).clamp(4.0, 64.0);
             ws.set_column_width(col as u16, width)?;
         }
-        for row in 0..page.rows {
+        let max_layout_rows = page.rows.min(EXCEL_MAX_ROWS);
+        for row in 0..max_layout_rows {
             let px = layout
                 .row_heights
                 .get(row as usize)
@@ -625,15 +640,28 @@ fn render_popup_page_to_worksheet(
 
     for cell in &page.cells {
         let (row_off, col_off) = panel_offsets.get(&cell.panel_idx).copied().unwrap_or((0, 0));
-        let abs_row = cell.row + row_off;
-        let abs_col = cell.col + col_off;
+        let Some(abs_row) = cell.row.checked_add(row_off) else {
+            continue;
+        };
+        let Some(abs_col) = cell.col.checked_add(col_off) else {
+            continue;
+        };
+        if abs_row >= EXCEL_MAX_ROWS || abs_col >= EXCEL_MAX_COLS {
+            continue;
+        }
         if merged_covered.contains(&(abs_row, abs_col)) {
             continue;
         }
         let r0 = abs_row;
         let c0 = abs_col as u16;
-        let r_span = cell.row_span.max(1);
-        let c_span = cell.col_span.max(1);
+        let raw_r_span = cell.row_span.max(1).min(EXCEL_MAX_ROWS - abs_row);
+        let raw_c_span = cell.col_span.max(1).min(EXCEL_MAX_COLS - abs_col);
+        let (r_span, c_span) =
+            if (raw_r_span as u64).saturating_mul(raw_c_span as u64) > MAX_MERGE_CELLS {
+                (1, 1)
+            } else {
+                (raw_r_span, raw_c_span)
+            };
         let r1 = r0 + r_span - 1;
         let c1 = (abs_col + c_span - 1) as u16;
         let is_merged = r_span > 1 || c_span > 1;
@@ -791,16 +819,16 @@ fn build_research_matrix_workbook(
         .set_font_name("Segoe UI")
         .set_font_size(14.0)
         .set_bold()
-        .set_font_color(color_from_hex("#e8b873").unwrap())
-        .set_background_color(color_from_hex("#111315").unwrap())
+        .set_font_color(color_from_hex_or("#e8b873", 0xe8b873))
+        .set_background_color(color_from_hex_or("#111315", 0x111315))
         .set_align(FormatAlign::Left)
         .set_align(FormatAlign::VerticalCenter);
 
     let sub_fmt = Format::new()
         .set_font_name("Segoe UI")
         .set_font_size(9.5)
-        .set_font_color(color_from_hex("#aaa8a3").unwrap())
-        .set_background_color(color_from_hex("#1a1d20").unwrap())
+        .set_font_color(color_from_hex_or("#aaa8a3", 0xaaa8a3))
+        .set_background_color(color_from_hex_or("#1a1d20", 0x1a1d20))
         .set_align(FormatAlign::Left)
         .set_align(FormatAlign::VerticalCenter);
 
@@ -809,8 +837,8 @@ fn build_research_matrix_workbook(
             .set_font_name("Segoe UI")
             .set_font_size(10.0)
             .set_bold()
-            .set_font_color(color_from_hex(DEFAULT_HEADER_FG).unwrap())
-            .set_background_color(color_from_hex(DEFAULT_HEADER_BG).unwrap())
+            .set_font_color(color_from_hex_or(DEFAULT_HEADER_FG, 0xefebe4))
+            .set_background_color(color_from_hex_or(DEFAULT_HEADER_BG, 0x202427))
             .set_align(FormatAlign::Center)
             .set_align(FormatAlign::VerticalCenter),
         DEFAULT_BORDER,
@@ -874,8 +902,8 @@ fn build_research_matrix_workbook(
             Format::new()
                 .set_font_name("Segoe UI")
                 .set_font_size(10.0)
-                .set_font_color(color_from_hex(label_fg).unwrap())
-                .set_background_color(color_from_hex(row_bg).unwrap())
+                .set_font_color(color_from_hex_or(label_fg, 0xefebe4))
+                .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                 .set_align(FormatAlign::Left)
                 .set_align(FormatAlign::VerticalCenter),
             DEFAULT_BORDER,
@@ -920,8 +948,8 @@ fn build_research_matrix_workbook(
                         Format::new()
                             .set_font_name("Segoe UI")
                             .set_font_size(10.0)
-                            .set_font_color(color_from_hex(fg).unwrap())
-                            .set_background_color(color_from_hex(row_bg).unwrap())
+                            .set_font_color(color_from_hex_or(fg, 0xefebe4))
+                            .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                             .set_align(FormatAlign::Right)
                             .set_align(FormatAlign::VerticalCenter)
                             .set_num_format(&num_fmt),
@@ -939,8 +967,8 @@ fn build_research_matrix_workbook(
                         Format::new()
                             .set_font_name("Segoe UI")
                             .set_font_size(10.0)
-                            .set_font_color(color_from_hex(DEFAULT_MUTED_FG).unwrap())
-                            .set_background_color(color_from_hex(row_bg).unwrap())
+                            .set_font_color(color_from_hex_or(DEFAULT_MUTED_FG, 0x8d8b86))
+                            .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                             .set_align(FormatAlign::Center)
                             .set_align(FormatAlign::VerticalCenter),
                         DEFAULT_BORDER,
@@ -958,8 +986,8 @@ fn build_research_matrix_workbook(
                 Format::new()
                     .set_font_name("Segoe UI")
                     .set_font_size(10.0)
-                    .set_font_color(color_from_hex("#e8b873").unwrap())
-                    .set_background_color(color_from_hex(row_bg).unwrap())
+                    .set_font_color(color_from_hex_or("#e8b873", 0xe8b873))
+                    .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                     .set_align(FormatAlign::Right)
                     .set_align(FormatAlign::VerticalCenter)
                     .set_num_format(&num_fmt),
@@ -970,8 +998,8 @@ fn build_research_matrix_workbook(
                 Format::new()
                     .set_font_name("Segoe UI")
                     .set_font_size(10.0)
-                    .set_font_color(color_from_hex("#aaa8a3").unwrap())
-                    .set_background_color(color_from_hex(row_bg).unwrap())
+                    .set_font_color(color_from_hex_or("#aaa8a3", 0xaaa8a3))
+                    .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                     .set_align(FormatAlign::Right)
                     .set_align(FormatAlign::VerticalCenter)
                     .set_num_format("#,##0"),
@@ -982,8 +1010,8 @@ fn build_research_matrix_workbook(
                 Format::new()
                     .set_font_name("Segoe UI")
                     .set_font_size(10.0)
-                    .set_font_color(color_from_hex(DEFAULT_MUTED_FG).unwrap())
-                    .set_background_color(color_from_hex(row_bg).unwrap())
+                    .set_font_color(color_from_hex_or(DEFAULT_MUTED_FG, 0x8d8b86))
+                    .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                     .set_align(FormatAlign::Center)
                     .set_align(FormatAlign::VerticalCenter),
                 DEFAULT_BORDER,
@@ -1023,8 +1051,8 @@ fn build_research_matrix_workbook(
                 Format::new()
                     .set_font_name("Segoe UI")
                     .set_font_size(8.0)
-                    .set_font_color(color_from_hex(DEFAULT_MUTED_FG).unwrap())
-                    .set_background_color(color_from_hex(row_bg).unwrap())
+                    .set_font_color(color_from_hex_or(DEFAULT_MUTED_FG, 0x8d8b86))
+                    .set_background_color(color_from_hex_or(row_bg, 0x1a1d20))
                     .set_align(FormatAlign::Right)
                     .set_align(FormatAlign::Top),
                 DEFAULT_BORDER,

@@ -2663,6 +2663,14 @@ impl ImportJobManager {
         handles.sort_by(|a, b| b.seq.cmp(&a.seq));
         handles.into_iter().map(|h| h.snapshot()).collect()
     }
+
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.jobs.read() {
+            for h in map.values() {
+                h.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 impl Default for ImportJobManager {

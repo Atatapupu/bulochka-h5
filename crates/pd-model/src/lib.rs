@@ -366,4 +366,110 @@ mod tests {
         let ch_ai = canonicalize_and_verify(raw_ai_open, 2, 1).unwrap();
         assert_eq!(ch_ai.players[1].rec.preflop_flags & pf_flags::THREE_BET_OPP, 0);
     }
+
+    #[test]
+    fn canonicalize_vpip_is_strictly_preflop_only() {
+        // 3-handed limped pot: UTG/BTN fold, SB completes to 1 BB, BB checks preflop.
+        // Flop: SB bets 10_000, BB calls 10_000; Turn: BB bets 20_000, SB folds.
+        // BB never voluntarily put money in preflop -> pf_flags::VPIP MUST stay 0!
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("As").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("2c").unwrap(),
+                Card::parse("9h").unwrap(),
+            ],
+        );
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "limp_bb_postflop".into(),
+            tournament_id: None,
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_700_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Btn".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Sb".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "Bb".into(),
+                    starting_stack: 500_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::Bet, 10_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 10_000),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Bet, 20_000),
+                RawEvent::simple(2, Street::Turn, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Collect, 40_000),
+            ],
+            boards: bs,
+            raw_text: "limp_bb_postflop".into(),
+        };
+        let ch = canonicalize_and_verify(raw, 3, 1).unwrap();
+        let sb_pf = ch.players[1].rec.preflop_flags;
+        let bb_pf = ch.players[2].rec.preflop_flags;
+        assert_ne!(sb_pf & pf_flags::VPIP, 0, "SB limped preflop -> VPIP");
+        assert_eq!(
+            bb_pf & pf_flags::VPIP,
+            0,
+            "BB checked preflop and called/bet only postflop -> must NOT set pf_flags::VPIP"
+        );
+    }
 }

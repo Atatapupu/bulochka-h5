@@ -34,8 +34,9 @@ pub fn extract_table_name(raw_hand: &str) -> Option<&str> {
 pub fn table_has_prefix(raw_hand: &str, prefix: &str) -> bool {
     extract_table_name(raw_hand)
         .map(|name| {
-            name.len() >= prefix.len()
-                && name[..prefix.len()].eq_ignore_ascii_case(prefix)
+            name.as_bytes()
+                .get(..prefix.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
         })
         .unwrap_or(false)
 }
@@ -150,53 +151,59 @@ pub fn parse_timestamp_utc(s: &str) -> i64 {
         if i + 15 > len {
             break;
         }
-        // Look for 4 digits followed by '/' or '-'
-        if bytes[i].is_ascii_digit()
+        // Look for 4 ASCII digits followed by '/' or '-' and a month digit
+        if !(bytes[i].is_ascii_digit()
             && bytes[i + 1].is_ascii_digit()
             && bytes[i + 2].is_ascii_digit()
             && bytes[i + 3].is_ascii_digit()
             && (bytes[i + 4] == b'/' || bytes[i + 4] == b'-')
+            && bytes[i + 5].is_ascii_digit())
         {
-            let sep = bytes[i + 4] as char;
-            let rest = &s[i..];
-            // Extract date token and time token
-            let mut parts = rest.split_whitespace();
-            let Some(date_tok) = parts.next() else {
-                continue;
-            };
-            let Some(time_tok) = parts.next() else {
-                continue;
-            };
-            let tz_tok = parts.next().unwrap_or("UTC");
-            let dparts: Vec<&str> = date_tok.split(sep).collect();
-            let tparts: Vec<&str> = time_tok.trim_end_matches(']').split(':').collect();
-            if dparts.len() != 3 || tparts.len() < 2 {
-                continue;
-            }
-            let (Ok(y), Ok(m), Ok(d)) = (
-                dparts[0].parse::<i32>(),
-                dparts[1].parse::<u32>(),
-                dparts[2].parse::<u32>(),
-            ) else {
-                continue;
-            };
-            let (Ok(hh), Ok(mm)) = (tparts[0].parse::<u32>(), tparts[1].parse::<u32>()) else {
-                continue;
-            };
-            let ss = tparts
-                .get(2)
-                .and_then(|x| x.parse::<u32>().ok())
-                .unwrap_or(0);
-            let Some(date) = NaiveDate::from_ymd_opt(y, m, d) else {
-                continue;
-            };
-            let Some(time) = NaiveTime::from_hms_opt(hh, mm, ss) else {
-                continue;
-            };
-            let dt = NaiveDateTime::new(date, time);
-            let tz_offset_secs = tz_offset_seconds(tz_tok);
-            return dt.and_utc().timestamp() - tz_offset_secs;
+            continue;
         }
+        let sep = bytes[i + 4] as char;
+        let rest = &s[i..];
+        let mut parts = rest.split_whitespace();
+        let Some(date_tok) = parts.next() else {
+            continue;
+        };
+        let Some(time_tok) = parts.next() else {
+            continue;
+        };
+        let tz_tok = parts.next().unwrap_or("UTC");
+        let mut dparts = date_tok.split(sep);
+        let (Some(y_s), Some(m_s), Some(d_s), None) =
+            (dparts.next(), dparts.next(), dparts.next(), dparts.next())
+        else {
+            continue;
+        };
+        let (Ok(y), Ok(m), Ok(d)) = (
+            y_s.parse::<i32>(),
+            m_s.parse::<u32>(),
+            d_s.parse::<u32>(),
+        ) else {
+            continue;
+        };
+        let mut tparts = time_tok.trim_end_matches(']').split(':');
+        let (Some(hh_s), Some(mm_s)) = (tparts.next(), tparts.next()) else {
+            continue;
+        };
+        let (Ok(hh), Ok(mm)) = (hh_s.parse::<u32>(), mm_s.parse::<u32>()) else {
+            continue;
+        };
+        let ss = tparts
+            .next()
+            .and_then(|x| x.parse::<u32>().ok())
+            .unwrap_or(0);
+        let Some(date) = NaiveDate::from_ymd_opt(y, m, d) else {
+            continue;
+        };
+        let Some(time) = NaiveTime::from_hms_opt(hh, mm, ss) else {
+            continue;
+        };
+        let dt = NaiveDateTime::new(date, time);
+        let tz_offset_secs = tz_offset_seconds(tz_tok);
+        return dt.and_utc().timestamp() - tz_offset_secs;
     }
     0
 }
@@ -220,8 +227,26 @@ fn tz_offset_seconds(tz: &str) -> i64 {
         _ => {
             if let Some(sign) = clean.chars().next().filter(|&c| c == '+' || c == '-') {
                 let digits = &clean[1..];
+                if let Some((hh, mm)) = digits.split_once(':') {
+                    if let (Ok(h), Ok(m)) = (hh.parse::<i64>(), mm.parse::<i64>()) {
+                        if (0..=14).contains(&h) && (0..=59).contains(&m) {
+                            let secs = h * 3600 + m * 60;
+                            return if sign == '-' { -secs } else { secs };
+                        }
+                    }
+                    return 0;
+                }
+                if digits.len() == 4 && digits.is_ascii() {
+                    if let (Ok(h), Ok(m)) = (digits[..2].parse::<i64>(), digits[2..].parse::<i64>()) {
+                        if (0..=14).contains(&h) && (0..=59).contains(&m) {
+                            let secs = h * 3600 + m * 60;
+                            return if sign == '-' { -secs } else { secs };
+                        }
+                    }
+                    return 0;
+                }
                 if let Ok(h) = digits.parse::<i64>() {
-                    if (-14..=14).contains(&h) {
+                    if (0..=14).contains(&h) {
                         return if sign == '-' { -h * 3600 } else { h * 3600 };
                     }
                 }
@@ -363,38 +388,23 @@ fn extract_first_currency_units(s: &str) -> Option<Units> {
 /// Parse blinds (and optional ante) from a parenthesized expression like:
 /// `($2.50/$5.00 USD)`, `(4000/8000 - Ante 960)`, `(25/100/200)`, `(1,500/3,000(350))`.
 pub fn parse_blinds_paren(s: &str) -> Option<(Units, Units, Units)> {
-    // Search parenthesized groups from right to left (the blinds group is usually near the end before date)
+    // Single O(L) stack pass: handles nested groups like `(1,500/3,000(350))` without
+    // quadratic rescanning on unmatched `'('`.
     let mut best: Option<(Units, Units, Units)> = None;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'(' {
-            // Find matching ')' allowing 1 level of nested parens like (1500/3000(350))
-            let mut depth = 0usize;
-            let mut end = None;
-            for j in i..bytes.len() {
-                if bytes[j] == b'(' {
-                    depth += 1;
-                } else if bytes[j] == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(j);
-                        break;
-                    }
-                }
-            }
-            if let Some(e) = end {
-                let inner = &s[i + 1..e];
+    let mut open_stack: Vec<usize> = Vec::with_capacity(8);
+    for (idx, &b) in s.as_bytes().iter().enumerate() {
+        if b == b'(' {
+            open_stack.push(idx);
+        } else if b == b')' {
+            if let Some(start) = open_stack.pop() {
+                let inner = &s[start + 1..idx];
                 if inner.contains('/') {
                     if let Some(parsed) = parse_blinds_inner(inner) {
                         best = Some(parsed);
                     }
                 }
-                i = e + 1;
-                continue;
             }
         }
-        i += 1;
     }
     best
 }

@@ -159,8 +159,21 @@ pub struct CachedPopup {
     pub registry: StatRegistry,
 }
 
+pub const POPUP_CACHE_CAP: usize = 16;
+pub const POPUP_META_CACHE_CAP: usize = 128;
+pub const H2N_CACHE_CAP: usize = 4;
+pub const INACTIVE_DB_CACHE_CAP: usize = 64;
 pub const POPUP_EVAL_CACHE_CAP: usize = 128;
 pub const INSPECT_STAT_CACHE_CAP: usize = 32;
+
+/// RAII cancellation flag set on HTTP client disconnect (`Drop` sets the flag to `true`).
+pub struct CancelOnDrop(pub Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 
 /// Bounded LRU cache for evaluated popup pages (invalidated automatically via `db_snapshot_sig`,
 /// `popup.updated_at`, subject membership JSON, and `invalidate_popup_caches()`).
@@ -517,8 +530,12 @@ pub struct AppState {
         Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>,
     /// Live background database open status surfaced via `GET /api/health`.
     pub opening_db: Mutex<Option<OpeningDbStatus>>,
+    /// JoinHandle for the active background `h2n5-db-open` thread (bounded join on shutdown).
+    pub opening_db_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Active DB-deletion lockout set keyed by canonical DB path (blocks concurrent open/activate/import).
     pub deleting_dbs: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Active DB-open paths set (blocks concurrent `delete_database` across TOCTOU window).
+    pub opening_db_paths: Arc<Mutex<HashSet<PathBuf>>>,
     /// Last observed live hand count per DB path so `/api/health` never reports fake `0` on write-lock hit.
     pub cached_db_hands: Mutex<HashMap<PathBuf, u64>>,
     /// Lock-free cached DB snapshot signatures per DB path so `PopupEvalCache` hits never stall on `db_arc.read()`.
@@ -532,8 +549,12 @@ pub struct AppState {
     pub inspect_stat_cache: Mutex<InspectStatCache>,
     pub pots_report_index_cache: Mutex<LruDbCache<Arc<CachedPotHandIndex>>>,
     pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
-    /// Monotonic generation counter for cooperative cancellation of superseded popup evaluations.
-    pub popup_eval_gen: AtomicU64,
+    /// Monotonic epoch bumped by `invalidate_popup_caches()` so stale background evaluations cannot repopulate caches.
+    pub cache_epoch: AtomicU64,
+    /// Bounded semaphore capping concurrent heavy `.pddb` scans (prevents 38-thread pool thrash).
+    pub heavy_query_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-popup monotonic generation counters for cooperative cancellation of superseded popup evaluations.
+    pub popup_eval_gens: Mutex<HashMap<i64, Arc<AtomicU64>>>,
     /// Monotonic generation counter for cooperative cancellation of superseded Pots Report scans.
     pub pots_report_gen: AtomicU64,
     /// Cached summary DTOs for inactive saved databases (`recent_dbs`) keyed by canonical path
@@ -604,7 +625,9 @@ impl AppState {
             active_bulochka_uploads: Mutex::new(HashSet::new()),
             active_study_cancels: Mutex::new(std::collections::HashMap::new()),
             opening_db: Mutex::new(None),
+            opening_db_thread: Mutex::new(None),
             deleting_dbs: Arc::new(Mutex::new(HashSet::new())),
+            opening_db_paths: Arc::new(Mutex::new(HashSet::new())),
             cached_db_hands: Mutex::new(HashMap::new()),
             cached_db_sigs: RwLock::new(HashMap::new()),
             default_registry: Arc::new(default_registry()),
@@ -616,7 +639,15 @@ impl AppState {
             inspect_stat_cache: Mutex::new(InspectStatCache::default()),
             pots_report_index_cache: Mutex::new(LruDbCache::with_cap(2)),
             mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
-            popup_eval_gen: AtomicU64::new(0),
+            cache_epoch: AtomicU64::new(0),
+            heavy_query_sem: Arc::new(tokio::sync::Semaphore::new(
+                std::env::var("POKERDESK_MAX_CONCURRENT_SCANS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(2)
+                    .clamp(1, 4),
+            )),
+            popup_eval_gens: Mutex::new(HashMap::new()),
             pots_report_gen: AtomicU64::new(0),
             inactive_db_cache: Mutex::new(HashMap::new()),
             window_host: RwLock::new(None),
@@ -658,10 +689,29 @@ impl AppState {
         self.window_host.read().ok().and_then(|g| g.clone())
     }
 
+    /// Bumps and returns the per-popup evaluation generation counter + assigned ticket.
+    pub fn next_popup_eval_gen(&self, popup_id: i64) -> (Arc<AtomicU64>, u64) {
+        let counter = if let Ok(mut map) = self.popup_eval_gens.lock() {
+            Arc::clone(
+                map.entry(popup_id)
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+            )
+        } else {
+            Arc::new(AtomicU64::new(0))
+        };
+        let ticket = counter.fetch_add(1, Ordering::AcqRel) + 1;
+        (counter, ticket)
+    }
+
     /// Acquire exclusive import lock for `db_path`, returning `409 Conflict` if an import or delete is already active.
     pub fn try_acquire_import_lock(&self, db_path: &Path) -> ApiResult<ActiveImportGuard> {
         let norm = Self::normalize_db_path(db_path);
-        if self.is_db_deleting(&norm) {
+        // Lock ordering: `deleting_dbs` -> `active_import_dbs`.
+        let del = self
+            .deleting_dbs
+            .lock()
+            .map_err(|_| ApiError::internal("delete lock poisoned"))?;
+        if del.iter().any(|p| Self::same_db_path(p, &norm)) {
             return Err(ApiError::conflict(
                 "База данных сейчас удаляется — дождитесь завершения операции.",
             ));
@@ -769,11 +819,27 @@ impl AppState {
             }
         }
         let norm = Self::normalize_db_path(path);
-        if self.is_db_deleting(&norm) {
-            return Err(ApiError::conflict(
-                "База данных сейчас удаляется — дождитесь завершения операции.",
-            ));
-        }
+        // Lock ordering: `deleting_dbs` -> `opening_db_paths`.
+        let _open_guard = {
+            let del = self
+                .deleting_dbs
+                .lock()
+                .map_err(|_| ApiError::internal("delete lock poisoned"))?;
+            if del.iter().any(|p| Self::same_db_path(p, &norm)) {
+                return Err(ApiError::conflict(
+                    "База данных сейчас удаляется — дождитесь завершения операции.",
+                ));
+            }
+            let mut opening = self
+                .opening_db_paths
+                .lock()
+                .map_err(|_| ApiError::internal("opening lock poisoned"))?;
+            opening.insert(norm.clone());
+            ActiveImportGuard {
+                set: Arc::clone(&self.opening_db_paths),
+                path: norm.clone(),
+            }
+        };
         if !create_if_missing && !norm.join("manifest.json").exists() {
             return Err(ApiError::not_found(format!(
                 "database not found at {}",
@@ -782,16 +848,25 @@ impl AppState {
         }
 
         {
-            let mut mgr = self
-                .db_mgr
-                .write()
-                .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
-            if let Some(existing) = mgr.databases.get(&norm).cloned() {
-                if activate || mgr.active_path.is_none() {
-                    mgr.active_path = Some(norm.clone());
-                    self.record_recent_db_best_effort(&norm);
+            let mut record_recent = false;
+            let existing_res = {
+                let mut mgr = self
+                    .db_mgr
+                    .write()
+                    .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+                mgr.databases.get(&norm).cloned().map(|existing| {
+                    if activate || mgr.active_path.is_none() {
+                        mgr.active_path = Some(norm.clone());
+                        record_recent = true;
+                    }
+                    (norm.clone(), existing)
+                })
+            };
+            if let Some((p, existing)) = existing_res {
+                if record_recent {
+                    self.record_recent_db_best_effort(&p);
                 }
-                return Ok((norm, existing));
+                return Ok((p, existing));
             }
         }
 
@@ -816,20 +891,37 @@ impl AppState {
         if let Ok(mut c) = self.inactive_db_cache.lock() {
             c.remove(&canonical_norm);
         }
-        let mut mgr = self
-            .db_mgr
-            .write()
-            .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
-        if progress
-            .as_ref()
-            .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
-        {
-            return Err(ApiError::cancelled("database open cancelled"));
-        }
-        mgr.databases
-            .insert(canonical_norm.clone(), arc_db.clone());
-        if activate || mgr.active_path.is_none() {
-            mgr.active_path = Some(canonical_norm.clone());
+        let is_active_after_insert = {
+            // Lock ordering: `deleting_dbs` -> `db_mgr`.
+            let del = self
+                .deleting_dbs
+                .lock()
+                .map_err(|_| ApiError::internal("delete lock poisoned"))?;
+            if del.iter().any(|p| Self::same_db_path(p, &canonical_norm)) {
+                return Err(ApiError::conflict(
+                    "База данных сейчас удаляется — дождитесь завершения операции.",
+                ));
+            }
+            if progress
+                .as_ref()
+                .is_some_and(|p| p.cancel.load(Ordering::Relaxed))
+            {
+                return Err(ApiError::cancelled("database open cancelled"));
+            }
+            let mut mgr = self
+                .db_mgr
+                .write()
+                .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+            mgr.databases
+                .insert(canonical_norm.clone(), arc_db.clone());
+            if activate || mgr.active_path.is_none() {
+                mgr.active_path = Some(canonical_norm.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if is_active_after_insert {
             self.record_recent_db_best_effort(&canonical_norm);
         } else {
             self.remember_recent_db_best_effort(&canonical_norm);
@@ -847,12 +939,51 @@ impl AppState {
         }
     }
 
+    /// Signals cooperative shutdown across background workers, DB open, studies, imports, and compactions.
+    pub fn signal_shutdown(&self) {
+        self.auto_import.shutdown.store(true, Ordering::Relaxed);
+        self.cancel_background_open_db();
+        if let Ok(map) = self.active_study_cancels.lock() {
+            for flag in map.values() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+        self.import_jobs.cancel_all();
+        self.compact_jobs.cancel_all();
+    }
+
+    /// Cancels any active background database open and joins its worker thread up to `timeout`.
+    pub fn cancel_and_join_background_open_db(&self, timeout: Duration) {
+        self.cancel_background_open_db();
+        let handle = self
+            .opening_db_thread
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(h) = handle {
+            let deadline = Instant::now() + timeout;
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+    }
+
     /// Starts opening a large `.pddb` asynchronously on a dedicated OS thread (`h2n5-db-open`),
     /// exposing live progress via `/api/health`. Only activates the DB on completion if the user
     /// has not already activated another DB in the meantime.
     pub fn start_background_open_db(self: &Arc<Self>, db_path: PathBuf) {
         let progress = Arc::new(pd_storage::DbOpenProgress::default());
         {
+            if let Ok(mut prev_h) = self.opening_db_thread.lock() {
+                if let Some(old) = prev_h.take() {
+                    if old.is_finished() {
+                        let _ = old.join();
+                    }
+                }
+            }
             if let Ok(mut g) = self.opening_db.lock() {
                 if let Some(ref prev) = *g {
                     prev.progress.cancel.store(true, Ordering::Relaxed);
@@ -901,13 +1032,20 @@ impl AppState {
                     }
                 }
             });
-        if let Err(err) = spawn_res {
-            if let Ok(mut g) = self.opening_db.lock() {
-                if g.as_ref()
-                    .is_some_and(|st| Arc::ptr_eq(&st.progress, &progress))
-                {
-                    if let Some(ref mut st) = *g {
-                        st.error = Some(format!("failed to spawn db open thread: {err}"));
+        match spawn_res {
+            Ok(join_handle) => {
+                if let Ok(mut g) = self.opening_db_thread.lock() {
+                    *g = Some(join_handle);
+                }
+            }
+            Err(err) => {
+                if let Ok(mut g) = self.opening_db.lock() {
+                    if g.as_ref()
+                        .is_some_and(|st| Arc::ptr_eq(&st.progress, &progress))
+                    {
+                        if let Some(ref mut st) = *g {
+                            st.error = Some(format!("failed to spawn db open thread: {err}"));
+                        }
                     }
                 }
             }
@@ -1008,7 +1146,8 @@ impl AppState {
 
         let same_path = |p: &Path| -> bool { Self::same_db_path(p, &norm) };
 
-        // 0. Acquire exclusive deletion lockout (blocks concurrent open/activate/import)
+        // 0. Acquire exclusive deletion lockout atomically across `opening_db_paths` & `active_import_dbs`.
+        // Lock ordering: `deleting_dbs` -> `opening_db_paths`, `deleting_dbs` -> `active_import_dbs`.
         let _del_guard = {
             let mut del = self
                 .deleting_dbs
@@ -1019,25 +1158,34 @@ impl AppState {
                     "Удаление этой базы данных уже выполняется.",
                 ));
             }
+            {
+                let opening = self
+                    .opening_db_paths
+                    .lock()
+                    .map_err(|_| ApiError::internal("opening lock poisoned"))?;
+                if opening.iter().any(|p| same_path(p)) {
+                    return Err(ApiError::conflict(
+                        "База сейчас открывается — дождитесь завершения или отмените открытие.",
+                    ));
+                }
+            }
+            {
+                let imports = self
+                    .active_import_dbs
+                    .lock()
+                    .map_err(|_| ApiError::internal("import lock poisoned"))?;
+                if imports.iter().any(|p| same_path(p)) {
+                    return Err(ApiError::conflict(
+                        "Нельзя удалить базу во время активного импорта — сначала остановите импорт.",
+                    ));
+                }
+            }
             del.insert(norm.clone());
             ActiveImportGuard {
                 set: Arc::clone(&self.deleting_dbs),
                 path: norm.clone(),
             }
         };
-
-        // 1. Refuse if an import job currently owns this DB
-        {
-            let imports = self
-                .active_import_dbs
-                .lock()
-                .map_err(|_| ApiError::internal("import lock poisoned"))?;
-            if imports.iter().any(|p| same_path(p)) {
-                return Err(ApiError::conflict(
-                    "Нельзя удалить базу во время активного импорта — сначала остановите импорт.",
-                ));
-            }
-        }
 
         // 2. Validate that the target is a genuine `.pddb` folder (if it still exists on disk)
         let exists_on_disk = norm.exists();
@@ -1236,12 +1384,17 @@ impl AppState {
             ));
         }
         {
-            let mut mgr = self
-                .db_mgr
-                .write()
-                .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
-            if let Some(existing) = mgr.databases.get(&norm).cloned() {
-                mgr.active_path = Some(norm.clone());
+            let existing = {
+                let mut mgr = self
+                    .db_mgr
+                    .write()
+                    .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+                mgr.databases.get(&norm).cloned().map(|existing| {
+                    mgr.active_path = Some(norm.clone());
+                    existing
+                })
+            };
+            if let Some(existing) = existing {
                 self.record_recent_db_best_effort(&norm);
                 return Ok((norm, existing));
             }
@@ -1613,6 +1766,7 @@ impl AppState {
     }
 
     pub fn invalidate_popup_caches(&self) {
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
         if let Ok(mut c) = self.popup_cache.lock() {
             c.clear();
         }
@@ -1633,18 +1787,64 @@ impl AppState {
         }
     }
 
+    pub fn cache_popup_meta(&self, key: (i64, i64), meta: CachedPopupListMeta) {
+        if let Ok(mut mcache) = self.popup_meta_cache.lock() {
+            mcache.retain(|&(pid, _), _| pid != key.0);
+            while !mcache.contains_key(&key) && mcache.len() >= POPUP_META_CACHE_CAP {
+                let Some(evict) = mcache.keys().min_by_key(|k| (k.1, k.0)).copied() else {
+                    break;
+                };
+                mcache.remove(&evict);
+            }
+            mcache.insert(key, meta);
+        }
+    }
+
+    pub fn cache_h2n_catalog(&self, path: PathBuf, catalog: Arc<H2nConfigCatalog>) {
+        if let Ok(mut cache) = self.h2n_cache.lock() {
+            if !cache.contains_key(&path) && cache.len() >= H2N_CACHE_CAP {
+                if let Some(evict) = cache.keys().next().cloned() {
+                    cache.remove(&evict);
+                }
+            }
+            cache.insert(path, catalog);
+        }
+    }
+
+    pub fn cache_inactive_db_summary(
+        &self,
+        path: PathBuf,
+        stamp: u64,
+        dto: crate::handlers_db::DatabaseInfoDto,
+    ) {
+        if let Ok(mut c) = self.inactive_db_cache.lock() {
+            if !c.contains_key(&path) && c.len() >= INACTIVE_DB_CACHE_CAP {
+                if let Some(evict) = c.iter().min_by_key(|(_, (st, _))| *st).map(|(k, _)| k.clone()) {
+                    c.remove(&evict);
+                }
+            }
+            c.insert(path, (stamp, dto));
+        }
+    }
+
     /// Checks SQLite `PRAGMA data_version` on `global_config` and invalidates popup/stat caches
     /// immediately whenever an external connection (such as offline `pokerdesk.dll`) commits edits.
     pub fn sync_external_config_changes(&self) {
-        let ver_opt = self
-            .global_config
-            .lock()
-            .ok()
-            .and_then(|cfg| cfg.data_version().ok());
+        let ver_opt = if let Ok(cfg) = self.global_config.lock() {
+            cfg.data_version().ok()
+        } else {
+            None
+        };
         if let Some(ver) = ver_opt {
-            let prev = self.last_config_data_version.swap(ver, Ordering::AcqRel);
+            let prev = self.last_config_data_version.load(Ordering::Acquire);
             if prev != ver {
                 self.invalidate_popup_caches();
+                let _ = self.last_config_data_version.compare_exchange(
+                    prev,
+                    ver,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
         }
     }
@@ -1665,6 +1865,7 @@ impl AppState {
     }
 
     fn compile_cached_popup_record(&self, mut rec: PopupRecord) -> ApiResult<Arc<CachedPopup>> {
+        let start_epoch = self.cache_epoch.load(Ordering::Acquire);
         let key = (rec.popup_id, rec.updated_at);
         if let Ok(cache) = self.popup_cache.lock() {
             if let Some(hit) = cache.get(&key) {
@@ -1767,8 +1968,17 @@ impl AppState {
             registry,
         });
 
-        if let Ok(mut cache) = self.popup_cache.lock() {
-            cache.insert(final_key, cached.clone());
+        if self.cache_epoch.load(Ordering::Acquire) == start_epoch {
+            if let Ok(mut cache) = self.popup_cache.lock() {
+                cache.retain(|&(pid, _), _| pid != final_key.0);
+                while !cache.contains_key(&final_key) && cache.len() >= POPUP_CACHE_CAP {
+                    let Some(evict_key) = cache.keys().min_by_key(|k| (k.1, k.0)).copied() else {
+                        break;
+                    };
+                    cache.remove(&evict_key);
+                }
+                cache.insert(final_key, cached.clone());
+            }
         }
         Ok(cached)
     }
@@ -2006,6 +2216,14 @@ impl CompactJobManager {
         ids.iter()
             .filter_map(|id| map.get(id).map(|h| h.snapshot()))
             .collect()
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.jobs.read() {
+            for h in map.values() {
+                h.cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 

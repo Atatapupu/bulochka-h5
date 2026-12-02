@@ -271,9 +271,12 @@ pub fn compile_preflop_range_169(range: &[bool]) -> Option<Pred> {
     Some(Pred::Combo169In(mask))
 }
 
-/// Returns `true` iff any descendant predicate in `node` constrains Hero's private hand strength
-/// (`hand_flop` / `hand_turn` / `hand_river`).
-fn board_tree_has_hand_mask(node: &BoardTreeNode) -> bool {
+const MAX_BOARD_TREE_DEPTH: usize = 64;
+
+fn board_tree_has_hand_mask_depth(node: &BoardTreeNode, depth: usize) -> bool {
+    if depth > MAX_BOARD_TREE_DEPTH {
+        return false;
+    }
     match node {
         BoardTreeNode::Predicate {
             hand_flop,
@@ -285,7 +288,9 @@ fn board_tree_has_hand_mask(node: &BoardTreeNode) -> bool {
                 || hand_turn.is_some_and(|v| v != 0)
                 || hand_river.is_some_and(|v| v != 0)
         }
-        BoardTreeNode::Group { items } => items.iter().any(board_tree_has_hand_mask),
+        BoardTreeNode::Group { items } => items
+            .iter()
+            .any(|it| board_tree_has_hand_mask_depth(it, depth + 1)),
         BoardTreeNode::Operator { .. } => false,
     }
 }
@@ -294,6 +299,13 @@ fn board_tree_has_hand_mask(node: &BoardTreeNode) -> bool {
 /// texture filters remain opportunity-side while private Hero hand-strength conditions become the
 /// H2N3 action-side predicate (matching `HandStrengthFilter.ContainsHandStrengthConditions`).
 fn split_board_tree(node: &BoardTreeNode) -> (Vec<Pred>, Vec<Pred>) {
+    split_board_tree_depth(node, 0)
+}
+
+fn split_board_tree_depth(node: &BoardTreeNode, depth: usize) -> (Vec<Pred>, Vec<Pred>) {
+    if depth > MAX_BOARD_TREE_DEPTH {
+        return (Vec::new(), Vec::new());
+    }
     match node {
         BoardTreeNode::Predicate {
             hand_flop,
@@ -348,13 +360,13 @@ fn split_board_tree(node: &BoardTreeNode) -> (Vec<Pred>, Vec<Pred>) {
                     if matches!(it, BoardTreeNode::Operator { .. }) {
                         continue;
                     }
-                    let (bp, hp) = split_board_tree(it);
+                    let (bp, hp) = split_board_tree_depth(it, depth + 1);
                     board_parts.extend(bp);
                     hand_parts.extend(hp);
                 }
                 (board_parts, hand_parts)
-            } else if let Some(compiled) = compile_board_tree(node) {
-                if board_tree_has_hand_mask(node) {
+            } else if let Some(compiled) = compile_board_tree_depth(node, depth) {
+                if board_tree_has_hand_mask_depth(node, depth) {
                     (Vec::new(), vec![compiled])
                 } else {
                     (vec![compiled], Vec::new())
@@ -370,6 +382,13 @@ fn split_board_tree(node: &BoardTreeNode) -> (Vec<Pred>, Vec<Pred>) {
 /// Recursively compiles an H2N3 `BoardTreeNode` (`Group` / `Predicate` / `Operator`) into exact `Pred`
 /// using native H2N3 `RelevantFlopType` / `RelevantTurnType` / `RelevantRiverType` / `RelevantHandValue` bitmasks.
 pub fn compile_board_tree(node: &BoardTreeNode) -> Option<Pred> {
+    compile_board_tree_depth(node, 0)
+}
+
+fn compile_board_tree_depth(node: &BoardTreeNode, depth: usize) -> Option<Pred> {
+    if depth > MAX_BOARD_TREE_DEPTH {
+        return None;
+    }
     match node {
         BoardTreeNode::Predicate {
             hand_flop,
@@ -447,7 +466,7 @@ pub fn compile_board_tree(node: &BoardTreeNode) -> Option<Pred> {
                         has_pending_op = true;
                     }
                     other => {
-                        let Some(rhs) = compile_board_tree(other) else {
+                        let Some(rhs) = compile_board_tree_depth(other, depth + 1) else {
                             continue;
                         };
                         acc = Some(match acc {

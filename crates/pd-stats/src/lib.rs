@@ -16,11 +16,13 @@ pub use custom_spec::{
 };
 pub use distributions::{
     buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges, combo_169_label,
-    compute_cell_distribution, compute_cell_distribution_with_hands,
+    compute_cell_distribution, compute_cell_distribution_cancellable,
+    compute_cell_distribution_with_hands, compute_cell_distribution_with_hands_cancellable,
     compute_plain_cell_distribution, compute_plain_cell_distribution_with_hands,
-    compute_stats_and_distribution, default_buckets_for_basis, default_postflop_pot_buckets,
-    default_preflop_bb_buckets, default_raise_multiple_buckets, find_bucket_index,
-    h2n_postflop_pot_buckets, is_identity_value_expr, is_weak_strength_slot,
+    compute_plain_cell_distribution_with_hands_cancellable, compute_stats_and_distribution,
+    compute_stats_and_distribution_cancellable, default_buckets_for_basis,
+    default_postflop_pot_buckets, default_preflop_bb_buckets, default_raise_multiple_buckets,
+    find_bucket_index, h2n_postflop_pot_buckets, is_identity_value_expr, is_weak_strength_slot,
     parse_combo_169_label, resolve_postflop_strength_slot, BxCounts, CategoryBucket, Cell169,
     CellDistribution, CellDistributionRequest, ExtendedStatSummary, FcrCounts,
     HandStrengthClassBucket, HistogramSpec, InlineDrilldownSpec, Matrix13x13,
@@ -28,19 +30,20 @@ pub use distributions::{
     SizingHistogram, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
 };
 pub use drilldown::{
-    audit_branch_closure_hands, collect_stat_sample_uids_batch, query_stat_hands,
-    query_stat_hands_with_minus_set, validate_branch_closure, BranchClosureAudit,
-    BranchClosureReport, BranchSummary, DrilldownEntry, DrilldownFilter, HandDrilldownResult,
-    HandSet,
+    audit_branch_closure_hands, collect_stat_sample_uids_batch,
+    collect_stat_sample_uids_batch_cancellable, query_stat_hands, query_stat_hands_cancellable,
+    query_stat_hands_with_minus_set, query_stat_hands_with_minus_set_cancellable,
+    validate_branch_closure, BranchClosureAudit, BranchClosureReport, BranchSummary,
+    DrilldownEntry, DrilldownFilter, HandDrilldownResult, HandSet,
 };
 pub use error::{Result, StatsError};
 pub use pot_report::{
     compute_pot_report, compute_pot_report_with_index, compute_pot_report_with_index_cancellable,
-    pot_report_to_dashboard_json,
-    query_cached_pot_hands, query_pot_report_hands, CachedPotHand, CachedPotHandIndex,
-    FlopPlayersFilter, NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult,
-    PotHandsSort, PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis,
-    PotTopHand, PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
+    pot_report_to_dashboard_json, query_cached_pot_hands, query_pot_report_hands,
+    query_pot_report_hands_cancellable, CachedPotHand, CachedPotHandIndex, FlopPlayersFilter,
+    NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult, PotHandsSort,
+    PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis, PotTopHand,
+    PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };
 pub use query::{
     canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, StackBasis,
@@ -3355,5 +3358,849 @@ mod tests {
         assert_eq!(res["PF_ALLIN_RAISE_ONLY"].opps, 4);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_deep_nested_pred_and_arith_stacks_do_not_panic() {
+        let bb = 10_000;
+        let h1 = mk_hand(
+            "deep_1",
+            1_700_100_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroDeep", 100 * bb, "As Ks"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 50_000),
+            ],
+            "2d 7c 9h 4s Jd",
+            0,
+        );
+        let h2 = mk_hand(
+            "deep_2",
+            1_700_100_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroDeep", 100 * bb, "Ah Qh"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 20_000),
+            ],
+            "",
+            0,
+        );
+
+        let dir = temp_db_dir("wave2_deep_stacks");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("deep.txt", vec![h1, h2], vec![]).unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroDeep")
+            .unwrap()
+            .unwrap();
+
+        // > 24 right-heavy ArithExpr nesting (`SmallF64Stack` spill) + > 32 Pred::Or nesting (`SmallBoolStack` spill).
+        let mut expr = ArithExpr::Const(1.0);
+        for _ in 0..35 {
+            expr = ArithExpr::Add(Box::new(ArithExpr::Const(1.0)), Box::new(expr));
+        }
+        let mut opp = Pred::ArithCmp {
+            lhs: expr,
+            op: CmpOp::Ge,
+            rhs: ArithExpr::Const(30.0),
+        };
+        for _ in 0..45 {
+            opp = Pred::Or(vec![Pred::StreetIs(Street::Flop), opp]);
+        }
+
+        let mut reg = StatRegistry::new();
+        reg.register_plain(PlainStatDef::freq(
+            "DEEP_STACK_TEST",
+            StatScope::Preflop,
+            opp,
+            Pred::ActionIs(ActionMask::ANY),
+            "Deeply nested arith + bool predicate",
+        ));
+
+        let res = StatEngine::compute_cancellable(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["DEEP_STACK_TEST"],
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(res["DEEP_STACK_TEST"].opps, 2);
+        assert_eq!(res["DEEP_STACK_TEST"].actions, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_hand_scratch_reset_for_no_replay_has_no_stale_leak() {
+        use crate::vm::{HandScratch, ReplayOpts};
+
+        let bb = 10_000;
+        // Hand 1: Villain limps, Hero raises preflop (PFA + opener) and bets flop -> Villain folds.
+        let h1 = mk_hand(
+            "noleak_1",
+            1_700_200_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroNoLeak", 100 * bb, "Ad Kd"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 5_000),
+                raise_ev(2, Street::Preflop, 35_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 25_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Bet, 35_000),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::UncalledReturn, 35_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Collect, 70_000),
+            ],
+            "As 7d 2c",
+            0,
+        );
+        // Hand 2: Villain raises preflop, Hero folds preflop (different stack, hits !need_replay path).
+        let h2 = mk_hand(
+            "noleak_2",
+            1_700_200_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 50 * bb, ""),
+                seat(2, "HeroNoLeak", 60 * bb, "7h 2s"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 20_000),
+            ],
+            "",
+            0,
+        );
+
+        let dir = temp_db_dir("wave2_no_replay_leak");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("noleak.txt", vec![h1, h2], vec![]).unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroNoLeak")
+            .unwrap()
+            .unwrap();
+
+        // Part A: Direct check on `HandScratch::reset_for_no_replay`.
+        let seg = &db.segments()[0];
+        let hands = seg.hands();
+        let mut recs = seg
+            .read_multi_player_hands_ephemeral(&[(hero_id, None, None)], 0, true, |_, _, _| true)
+            .unwrap();
+        recs.sort_by_key(|r| r.hand_local_idx);
+        assert_eq!(recs.len(), 2);
+
+        let hand1 = &hands[recs[0].hand_local_idx as usize];
+        let rec1 = recs[0];
+        let rec2 = recs[1];
+        let ev1 = seg.read_hand_events(hand1).unwrap();
+
+        let mut scratch = HandScratch::new();
+        scratch.replay_with_opts(hand1, &rec1, &ev1, ReplayOpts::FULL);
+        assert_ne!(scratch.pfa_seat, 0xFF);
+        assert_ne!(scratch.opener_seat, 0xFF);
+        assert!(scratch.pf_raises > 0);
+        assert!(scratch.acted_pre);
+        assert!(scratch.acted_flop);
+        assert!(!scratch.decisions.is_empty());
+        assert!(scratch.first_dec_own_stack > 0);
+        assert!(scratch.starting_eff_stack > 0);
+
+        scratch.reset_for_no_replay(&rec2);
+        assert!(!scratch.acted_pre);
+        assert!(!scratch.acted_flop);
+        assert_eq!(scratch.pfa_seat, 0xFF);
+        assert_eq!(scratch.opener_seat, 0xFF);
+        assert_eq!(scratch.pf_raises, 0);
+        assert_eq!(scratch.n_street_start, [0; 4]);
+        assert_eq!(scratch.first_dec_own_stack, 0);
+        assert_eq!(scratch.starting_eff_stack, 0);
+        assert!(scratch.decisions.is_empty());
+
+        // Part B: End-to-end StatEngine batch forcing Hand 1 replay + Hand 2 !need_replay.
+        let reg = canonical_pack();
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["CBET_FLOP", "HANDS", "VPIP", "WTSD", "WWSF"],
+        )
+        .unwrap();
+        assert_eq!(res["HANDS"].opps, 2);
+        assert_eq!(res["VPIP"].actions, 1);
+        assert_eq!(res["VPIP"].opps, 2);
+        assert_eq!(res["CBET_FLOP"].actions, 1);
+        assert_eq!(res["CBET_FLOP"].opps, 1);
+        assert_eq!(res["WTSD"].actions, 0);
+        assert_eq!(res["WTSD"].opps, 1);
+        assert_eq!(res["WWSF"].actions, 1);
+        assert_eq!(res["WWSF"].opps, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_hand_scope_per_stat_stack_filter_parity_across_engines() {
+        let bb = 10_000;
+        let h_deep = mk_hand(
+            "pstack_100bb",
+            1_700_300_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroStack", 100 * bb, "As Qh"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 50_000),
+            ],
+            "2s 7d 9c Jd 4h",
+            0,
+        );
+        let h_short = mk_hand(
+            "pstack_20bb",
+            1_700_300_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Villain", 100 * bb, ""),
+                seat(2, "HeroStack", 20 * bb, "Kc Qd"),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 50_000),
+            ],
+            "2h 7c 9s Td 3s",
+            0,
+        );
+
+        let dir = temp_db_dir("wave2_per_stat_hand_stack");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("pstack.txt", vec![h_deep, h_short], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroStack")
+            .unwrap()
+            .unwrap();
+
+        let mut stat_def = PlainStatDef::freq(
+            "HAND_PER_STAT_STACK_50BB",
+            StatScope::Hand,
+            Pred::True,
+            Pred::True,
+            "Hand-scope per-stat >=50bb stack filter",
+        );
+        stat_def.filter = Some(QueryFilter {
+            stack_filters: vec![StackFilter::between(
+                StackBasis::StartingOwnStack,
+                Some(50.0),
+                None,
+            )],
+            ..Default::default()
+        });
+
+        let mut reg = StatRegistry::new();
+        reg.register_plain(stat_def);
+
+        let subj = Subject::player(hero_id);
+        let qf = QueryFilter::default();
+
+        let vm_res =
+            StatEngine::compute_cancellable(&db, &reg, &subj, &qf, &["HAND_PER_STAT_STACK_50BB"], &|| false)
+                .unwrap();
+        assert_eq!(vm_res["HAND_PER_STAT_STACK_50BB"].actions, 1);
+        assert_eq!(vm_res["HAND_PER_STAT_STACK_50BB"].opps, 1);
+
+        let dd_res = query_stat_hands_cancellable(
+            &db,
+            &reg,
+            &subj,
+            &qf,
+            "HAND_PER_STAT_STACK_50BB",
+            HandSet::Action,
+            None,
+            &DrilldownFilter::none(),
+            20,
+            0,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(dd_res.total_count, 1);
+        assert_eq!(dd_res.hands.len(), 1);
+        assert_eq!(dd_res.hands[0].timestamp_utc, 1_700_300_001);
+
+        let dist_res = compute_cell_distribution_cancellable(
+            &db,
+            &reg,
+            &subj,
+            &qf,
+            "HAND_PER_STAT_STACK_50BB",
+            &CellDistributionRequest::default(),
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(dist_res.stat.actions, 1);
+        assert_eq!(dist_res.stat.opps, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_cancellation_propagates_across_all_engines_and_storage_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(matches!(
+            StatsError::from(pd_storage::StorageError::Cancelled),
+            StatsError::Cancelled
+        ));
+
+        let bb = 10_000;
+        let hands: Vec<_> = (0..200)
+            .map(|i| {
+                mk_hand(
+                    &format!("cancel_{i}"),
+                    1_700_400_000 + i,
+                    Room::PokerStars,
+                    GameFormat::Cash,
+                    bb,
+                    vec![
+                        seat(1, "Villain", 100 * bb, ""),
+                        seat(2, "HeroCancel", 100 * bb, "As Kd"),
+                    ],
+                    vec![
+                        RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                        raise_ev(1, Street::Preflop, 25_000),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::Call, 15_000),
+                        RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Flop, ActionKind::Bet, 25_000),
+                        RawEvent::simple(2, Street::Flop, ActionKind::Call, 25_000),
+                        RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                        RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                        RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 100_000),
+                    ],
+                    "Ac 7d 2h Js 4c",
+                    0,
+                )
+            })
+            .collect();
+
+        let dir = temp_db_dir("wave2_cancel_all");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        db.ingest_hands("cancel.txt", hands, vec![]).unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroCancel")
+            .unwrap()
+            .unwrap();
+
+        let reg = canonical_pack();
+        let subj = Subject::player(hero_id);
+        let qf = QueryFilter::default();
+        let dist_req = CellDistributionRequest::default();
+        let pot_spec = PotReportSpec::default();
+
+        // Pre-cancelled (&|| true) + mid-scan cancelled (trip after first poll).
+        for mid_scan in [false, true] {
+            let assert_cancelled = |name: &str, run: &dyn Fn(&(dyn Fn() -> bool + Sync)) -> bool| {
+                if !mid_scan {
+                    assert!(run(&|| true), "{name} should return Cancelled when pre-cancelled");
+                } else {
+                    let polls = AtomicUsize::new(0);
+                    let cancel_mid = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
+                    assert!(
+                        run(&cancel_mid),
+                        "{name} should return Cancelled mid-scan (polls={})",
+                        polls.load(Ordering::Relaxed)
+                    );
+                }
+            };
+
+            assert_cancelled("StatEngine::compute_cancellable", &|c| {
+                matches!(
+                    StatEngine::compute_cancellable(&db, &reg, &subj, &qf, &["VPIP", "CBET_FLOP"], &|| c()),
+                    Err(StatsError::Cancelled)
+                )
+            });
+            assert_cancelled("StatEngine::compute_per_player_cancellable", &|c| {
+                matches!(
+                    StatEngine::compute_per_player_cancellable(
+                        &db,
+                        &reg,
+                        &qf,
+                        &["VPIP", "CBET_FLOP"],
+                        1,
+                        None,
+                        &|| c(),
+                    ),
+                    Err(StatsError::Cancelled)
+                )
+            });
+            assert_cancelled("query_stat_hands_cancellable", &|c| {
+                matches!(
+                    query_stat_hands_cancellable(
+                        &db,
+                        &reg,
+                        &subj,
+                        &qf,
+                        "CBET_FLOP",
+                        HandSet::Opportunity,
+                        None,
+                        &DrilldownFilter::none(),
+                        50,
+                        0,
+                        &|| c(),
+                    ),
+                    Err(StatsError::Cancelled)
+                )
+            });
+            assert_cancelled("compute_cell_distribution_cancellable", &|c| {
+                matches!(
+                    compute_cell_distribution_cancellable(&db, &reg, &subj, &qf, "CBET_FLOP", &dist_req, &|| c()),
+                    Err(StatsError::Cancelled)
+                )
+            });
+            assert_cancelled("compute_pot_report_with_index_cancellable", &|c| {
+                matches!(
+                    compute_pot_report_with_index_cancellable(
+                        &db,
+                        &subj,
+                        "HeroCancel",
+                        &pot_spec,
+                        None,
+                        &|| c(),
+                    ),
+                    Err(StatsError::Cancelled)
+                )
+            });
+            assert_cancelled("query_pot_report_hands_cancellable", &|c| {
+                matches!(
+                    query_pot_report_hands_cancellable(
+                        &db,
+                        &subj,
+                        &pot_spec,
+                        None,
+                        PotHandsSort::WonDesc,
+                        0,
+                        50,
+                        &|| c(),
+                    ),
+                    Err(StatsError::Cancelled)
+                )
+            });
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2_pot_report_inline_mtt_stubs_parity() {
+        let bb = 10_000;
+        let mk_mtt_hand =
+            |hid: &str, tid: &str, ts: i64, hero_stack: i64, hero_loses_all: bool| -> CanonicalHand {
+                let mut bs = BoardSet::EMPTY;
+                bs.set_board(
+                    0,
+                    &[
+                        Card::parse("As").unwrap(),
+                        Card::parse("Kd").unwrap(),
+                        Card::parse("7c").unwrap(),
+                        Card::parse("2h").unwrap(),
+                        Card::parse("9s").unwrap(),
+                    ],
+                );
+                let opp_stack = hero_stack * 2;
+                let events = if hero_loses_all {
+                    vec![
+                        RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                        RawEvent {
+                            actor_seat: 1,
+                            street: Street::Preflop,
+                            action: ActionKind::Raise,
+                            amount: hero_stack,
+                            is_raise_to: true,
+                            is_allin_marked: true,
+                            board_idx: 0,
+                            time_ms: 0,
+                            synthesized: false,
+                        },
+                        RawEvent::simple(2, Street::Preflop, ActionKind::Call, hero_stack - bb),
+                        RawEvent::simple(2, Street::Showdown, ActionKind::Collect, hero_stack * 2),
+                    ]
+                } else {
+                    vec![
+                        RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                        RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                        RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                        RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                        RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                        RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                        RawEvent::simple(1, Street::Showdown, ActionKind::Collect, bb * 2),
+                    ]
+                };
+                let (hero_cards, opp_cards) = if hero_loses_all {
+                    ("Qc Qd", "Ah Kh")
+                } else {
+                    ("Ah Kh", "Qc Qd")
+                };
+                let raw = RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: hid.to_string(),
+                    tournament_id: Some(tid.to_string()),
+                    table_name: "MTT1".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Mtt,
+                    currency: Currency::Chips,
+                    table_max: 2,
+                    button_seat: 1,
+                    timestamp_utc: ts,
+                    sb_units: bb / 2,
+                    bb_units: bb,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 10_900,
+                    bounty_pool_cents: 0,
+                    tournament_level: 1,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: None,
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        seat(1, "HeroMtt", hero_stack, hero_cards),
+                        seat(2, "VillainMtt", opp_stack, opp_cards),
+                    ],
+                    events,
+                    boards: bs,
+                    raw_text: format!("MTT Hand #{hid}"),
+                };
+                let mut ch = canonicalize_and_verify(raw, 1, 1).expect("mtt hand must verify");
+                enrich_hand(&mut ch);
+                ch
+            };
+
+        let dir = temp_db_dir("wave2_pot_mtt_inline");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let hands = vec![
+            // T100: initial entry -> bust -> re-entry
+            mk_mtt_hand("mtt_1", "T100", 1_700_500_000, 100 * bb, false),
+            mk_mtt_hand("mtt_2", "T100", 1_700_500_120, 20 * bb, true),
+            mk_mtt_hand("mtt_3", "T100", 1_700_500_300, 100 * bb, false),
+            // T200: single entry
+            mk_mtt_hand("mtt_4", "T200", 1_700_501_000, 100 * bb, false),
+        ];
+        db.ingest_hands("mtt.txt", hands, vec![]).unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroMtt")
+            .unwrap()
+            .unwrap();
+        let subj = Subject::player(hero_id);
+
+        // Spec 1: default spec -> uses `collect_mtt_inline` (`mtt_stubs`).
+        let spec_inline = PotReportSpec::default();
+        // Spec 2: explicit timestamp lower bound matching all hands -> forces `compute_mtt_entries_with_tombstones`.
+        let mut spec_fallback = PotReportSpec::default();
+        spec_fallback.filter.min_timestamp_utc = Some(1);
+
+        let (r_inline, _) = compute_pot_report_with_index_cancellable(
+            &db,
+            &subj,
+            "HeroMtt",
+            &spec_inline,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let (r_fallback, _) = compute_pot_report_with_index_cancellable(
+            &db,
+            &subj,
+            "HeroMtt",
+            &spec_fallback,
+            None,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(r_inline.matched_hands, 4);
+        assert_eq!(r_inline.matched_hands, r_fallback.matched_hands);
+        assert!((r_inline.summary.net_bb - r_fallback.summary.net_bb).abs() < 1e-9);
+        assert!((r_inline.summary.ev_bb - r_fallback.summary.ev_bb).abs() < 1e-9);
+
+        let m_in = r_inline.mtt_entries.expect("inline mtt_entries must be Some");
+        let m_fb = r_fallback
+            .mtt_entries
+            .expect("fallback mtt_entries must be Some");
+        assert_eq!(m_in.unique_tournaments, 2);
+        assert_eq!(m_in.total_reentries, 1);
+        assert_eq!(m_in.total_entries, 3);
+        assert_eq!(m_in.unique_tournaments, m_fb.unique_tournaments);
+        assert_eq!(m_in.tournaments_with_reentry, m_fb.tournaments_with_reentry);
+        assert_eq!(m_in.total_reentries, m_fb.total_reentries);
+        assert_eq!(m_in.total_entries, m_fb.total_entries);
+        assert_eq!(m_in.initial_entries.n, m_fb.initial_entries.n);
+        assert_eq!(m_in.reentries.n, m_fb.reentries.n);
+        assert_eq!(m_in.all_entries.n, m_fb.all_entries.n);
+        assert_eq!(m_in.all_entries.hands, m_fb.all_entries.hands);
+        assert_eq!(m_in.all_entries.bb_per_100, m_fb.all_entries.bb_per_100);
+        assert_eq!(m_in.all_entries.ev_bb_per_100, m_fb.all_entries.ev_bb_per_100);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    fn bench_proc_mem_mb() -> (f64, f64) {
+        #[repr(C)]
+        #[derive(Default)]
+        #[allow(non_snake_case)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            PageFaultCount: u32,
+            PeakWorkingSetSize: usize,
+            WorkingSetSize: usize,
+            QuotaPeakPagedPoolUsage: usize,
+            QuotaPagedPoolUsage: usize,
+            QuotaPeakNonPagedPoolUsage: usize,
+            QuotaNonPagedPoolUsage: usize,
+            PagefileUsage: usize,
+            PeakPagefileUsage: usize,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn K32GetProcessMemoryInfo(
+                process: isize,
+                ppsmem_counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let mut pmc = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            ..Default::default()
+        };
+        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+        if ok != 0 {
+            (
+                pmc.WorkingSetSize as f64 / (1024.0 * 1024.0),
+                pmc.PagefileUsage as f64 / (1024.0 * 1024.0),
+            )
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn bench_proc_mem_mb() -> (f64, f64) {
+        (0.0, 0.0)
+    }
+
+    #[test]
+    #[ignore = "external large .pddb player benchmark (set PD_BENCH_DB_PATH and PD_BENCH_PLAYER)"]
+    fn bench_external_db_player_wave2() {
+        let Ok(raw_path) = std::env::var("PD_BENCH_DB_PATH") else {
+            eprintln!("SKIP: PD_BENCH_DB_PATH not set");
+            return;
+        };
+        let Ok(player_name) = std::env::var("PD_BENCH_PLAYER") else {
+            eprintln!("SKIP: PD_BENCH_PLAYER not set");
+            return;
+        };
+        let path = std::path::Path::new(&raw_path);
+        if !path.is_dir() {
+            eprintln!("SKIP: {} not found", path.display());
+            return;
+        }
+        let (ws0, priv0) = bench_proc_mem_mb();
+        let t_open = Instant::now();
+        let db = Database::open_read_only(path).unwrap();
+        let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+        let (ws_open, priv_open) = bench_proc_mem_mb();
+
+        let candidates = db
+            .list_players(None, Some(player_name.as_str()), 50, 0)
+            .unwrap();
+        let exact: Vec<_> = candidates
+            .into_iter()
+            .filter(|p| p.name.eq_ignore_ascii_case(player_name.as_str()))
+            .collect();
+        assert!(
+            !exact.is_empty(),
+            "{player_name} not found in {}",
+            path.display()
+        );
+        let total_indexed_hands: u64 = exact.iter().map(|p| db.player_hand_count(p.player_id)).sum();
+        let member_desc: Vec<String> = exact
+            .iter()
+            .map(|p| {
+                format!(
+                    "room={} id={} name={} hands={}",
+                    p.room_id,
+                    p.player_id,
+                    p.name,
+                    db.player_hand_count(p.player_id)
+                )
+            })
+            .collect();
+        let subject = if exact.len() == 1 {
+            Subject::player(exact[0].player_id)
+        } else {
+            Subject::alias(
+                player_name.as_str(),
+                exact
+                    .iter()
+                    .map(|p| AliasMember::unbounded(p.player_id))
+                    .collect(),
+            )
+        };
+
+        let summarize = |times_ms: &[f64]| -> (f64, f64, f64) {
+            let mean = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
+            let min = times_ms.iter().copied().fold(f64::INFINITY, f64::min);
+            let max = times_ms.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            (mean, min, max)
+        };
+
+        let reg = canonical_pack();
+        let qf = QueryFilter::default();
+        let core5 = ["HANDS", "VPIP", "PFR", "BB_PER_100", "EV_BB_PER_100"];
+        let canon_ids: Vec<&str> = reg.all_ids();
+
+        let mut core_ms = Vec::with_capacity(3);
+        let mut core_hands = 0u64;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let res = StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &core5, &|| false)
+                .unwrap();
+            core_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            core_hands = res["HANDS"].opps;
+        }
+        let (ws_core, priv_core) = bench_proc_mem_mb();
+
+        let mut canon_ms = Vec::with_capacity(3);
+        let mut canon_hands = 0u64;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let res =
+                StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &canon_ids, &|| false)
+                    .unwrap();
+            canon_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            canon_hands = res["HANDS"].opps;
+        }
+        let (ws_canon, priv_canon) = bench_proc_mem_mb();
+
+        let pot_spec = PotReportSpec::default();
+        let mut pot_ms = Vec::with_capacity(3);
+        let mut pot_matched = 0u64;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let (pot_res, _) = compute_pot_report_with_index_cancellable(
+                &db,
+                &subject,
+                player_name.as_str(),
+                &pot_spec,
+                None,
+                &|| false,
+            )
+            .unwrap();
+            pot_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            pot_matched = pot_res.matched_hands;
+        }
+        let (ws_pot, priv_pot) = bench_proc_mem_mb();
+
+        let t_cancel = Instant::now();
+        let cancel_res = StatEngine::compute_cancellable(&db, &reg, &subject, &qf, &canon_ids, &|| {
+            t_cancel.elapsed() >= std::time::Duration::from_millis(100)
+        });
+        let cancel_ms = t_cancel.elapsed().as_secs_f64() * 1000.0;
+        let cancel_status = match cancel_res {
+            Err(StatsError::Cancelled) => "Cancelled".to_string(),
+            Ok(_) => "CompletedUnder100ms".to_string(),
+            Err(e) => panic!("unexpected cancel error: {e}"),
+        };
+        let (ws_end, priv_end) = bench_proc_mem_mb();
+
+        let (c_mean, c_min, c_max) = summarize(&core_ms);
+        let (k_mean, k_min, k_max) = summarize(&canon_ms);
+        let (p_mean, p_min, p_max) = summarize(&pot_ms);
+        eprintln!(
+            "[External DB Wave2 Bench] members=[{}] indexed_hands={total_indexed_hands} | open={open_ms:.1} ms | \
+            core5(n=3, hands={core_hands}): mean={c_mean:.1} ms ({c_min:.1}..{c_max:.1}) | \
+            canon({} stats, n=3, hands={canon_hands}): mean={k_mean:.1} ms ({k_min:.1}..{k_max:.1}) | \
+            pot_report(n=3, matched={pot_matched}): mean={p_mean:.1} ms ({p_min:.1}..{p_max:.1}) | \
+            cancel_100ms={cancel_status} ({cancel_ms:.1} ms) | \
+            WS(MB): {ws0:.1}->{ws_open:.1}->{ws_core:.1}->{ws_canon:.1}->{ws_pot:.1}->{ws_end:.1} | \
+            Priv(MB): {priv0:.1}->{priv_open:.1}->{priv_core:.1}->{priv_canon:.1}->{priv_pot:.1}->{priv_end:.1}",
+            member_desc.join("; "),
+            canon_ids.len(),
+        );
     }
 }

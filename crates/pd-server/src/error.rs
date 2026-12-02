@@ -141,6 +141,10 @@ impl From<pd_h2n::ExportXlsxError> for ApiError {
 impl From<pd_antifraud::AntiFraudError> for ApiError {
     fn from(e: pd_antifraud::AntiFraudError) -> Self {
         match &e {
+            pd_antifraud::AntiFraudError::Stats(pd_stats::StatsError::Cancelled)
+            | pd_antifraud::AntiFraudError::Storage(pd_storage::StorageError::Cancelled) => {
+                Self::cancelled(e.to_string())
+            }
             pd_antifraud::AntiFraudError::PlayerNotFound(_) => Self::not_found(e.to_string()),
             pd_antifraud::AntiFraudError::InvalidProfile(_)
             | pd_antifraud::AntiFraudError::InvalidCohortRule(_) => Self::bad_request(e.to_string()),

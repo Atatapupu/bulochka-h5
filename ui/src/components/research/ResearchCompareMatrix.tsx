@@ -307,13 +307,18 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   useEffect(() => {
     let cancelled = false;
     runAbortRef.current?.abort();
+    runAbortRef.current = null;
     saveAbortRef.current?.abort();
+    saveAbortRef.current = null;
+    popupStatsAbortRef.current?.abort();
+    popupStatsAbortRef.current = null;
     evaluatedSpecsRef.current = {};
     evaluatedFilterRef.current = null;
     setMatrix(null);
     setEvalMs(null);
     setLastRunKey(null);
     setLoading(false);
+    setSaving(false);
     setInspectedCell(null);
 
     Promise.all([
@@ -598,7 +603,10 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           : tr('Ошибка расчёта матрицы сравнения', 'Failed to compute comparison matrix')
       );
     } finally {
-      if (!ac.signal.aborted) setLoading(false);
+      if (runAbortRef.current === ac) {
+        runAbortRef.current = null;
+        setLoading(false);
+      }
     }
   }, [subjects, activeStats, effectiveRefId, filter, paramsKey, onNotify, tr]);
 
@@ -752,7 +760,10 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           : tr('Не удалось сохранить отчёт', 'Failed to save report')
       );
     } finally {
-      if (!ac.signal.aborted) setSaving(false);
+      if (saveAbortRef.current === ac) {
+        saveAbortRef.current = null;
+        setSaving(false);
+      }
     }
   };
 
@@ -1241,6 +1252,21 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
               <Play size={13} />
               {loading ? tr('Расчёт...', 'Running...') : tr('Рассчитать', 'Run')}
             </button>
+            {loading ? (
+              <button
+                type="button"
+                className="pd-btn sm"
+                onClick={() => {
+                  runAbortRef.current?.abort();
+                  runAbortRef.current = null;
+                  setLoading(false);
+                }}
+                title={tr('Отменить расчёт матрицы', 'Cancel comparison calculation')}
+              >
+                <X size={13} />
+                {tr('Отмена', 'Cancel')}
+              </button>
+            ) : null}
 
             <button
               type="button"

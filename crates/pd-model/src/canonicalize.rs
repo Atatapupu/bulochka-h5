@@ -656,11 +656,13 @@ pub fn canonicalize_and_verify(
                     current_bet = invested_street[idx];
                 }
                 pot += chips_added;
-                vpiped[idx] = true;
-                pf_bits[idx] |= pf_flags::VPIP;
-                if current_street == Street::Preflop && preflop_raise_count == 0 {
-                    preflop_limp_seen = true;
-                    pf_bits[idx] |= pf_flags::LIMP;
+                if current_street == Street::Preflop {
+                    vpiped[idx] = true;
+                    pf_bits[idx] |= pf_flags::VPIP;
+                    if preflop_raise_count == 0 {
+                        preflop_limp_seen = true;
+                        pf_bits[idx] |= pf_flags::LIMP;
+                    }
                 }
                 acted_since_full_raise[idx] = true;
                 flags |= ev_flags::IS_VOLUNTARY;
@@ -736,8 +738,10 @@ pub fn canonicalize_and_verify(
                 invested_total[idx] += chips_added;
                 invested_street[idx] = new_street_bet;
                 pot += chips_added;
-                vpiped[idx] = true;
-                pf_bits[idx] |= pf_flags::VPIP;
+                if current_street == Street::Preflop {
+                    vpiped[idx] = true;
+                    pf_bits[idx] |= pf_flags::VPIP;
+                }
                 flags |= ev_flags::IS_VOLUNTARY;
 
                 let is_strict_ai = stacks[idx] == 0 || ev.is_allin_marked;

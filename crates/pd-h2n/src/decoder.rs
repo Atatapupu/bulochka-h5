@@ -33,6 +33,9 @@ pub fn normalize_h2n_color(raw: &str) -> Option<NormalizedColor> {
         return None;
     }
     if let Some(hex_part) = trimmed.strip_prefix('#') {
+        if !hex_part.is_ascii() {
+            return None;
+        }
         let bytes: Vec<u8> = match hex_part.len() {
             3 => {
                 let mut out = Vec::with_capacity(4);
@@ -471,10 +474,10 @@ fn decode_cell_content(holder: &ProtoMessage<'_>) -> Result<CellContent, DecodeE
 }
 
 fn decode_stats_table_cell(msg: &ProtoMessage<'_>) -> Result<StatsTableCell, DecodeError> {
-    let row = msg.i32_or_zero(1).max(0);
-    let col = msg.i32_or_zero(2).max(0);
-    let row_span = msg.i32_opt(3).unwrap_or(1).max(1);
-    let col_span = msg.i32_opt(4).unwrap_or(1).max(1);
+    let row = msg.i32_or_zero(1).clamp(0, 1_048_575);
+    let col = msg.i32_or_zero(2).clamp(0, 16_383);
+    let row_span = msg.i32_opt(3).unwrap_or(1).clamp(1, 256);
+    let col_span = msg.i32_opt(4).unwrap_or(1).clamp(1, 256);
 
     let background = match msg.submessage(5)? {
         Some(bm) => Some(decode_templatable_background(&bm)?),
@@ -520,8 +523,8 @@ fn decode_stats_table(msg: &ProtoMessage<'_>) -> Result<StatsTable, DecodeError>
         cells.push(decode_stats_table_cell(&cm)?);
     }
     Ok(StatsTable {
-        row_count: msg.i32_or_zero(1),
-        column_count: msg.i32_or_zero(2),
+        row_count: msg.i32_or_zero(1).clamp(0, 1_048_576),
+        column_count: msg.i32_or_zero(2).clamp(0, 16_384),
         cells,
         display_as_table_in_hud: msg.bool_or_false(4),
         show_on_hero: msg.bool_or_false(5),
@@ -537,7 +540,13 @@ fn decode_rect(msg: &ProtoMessage<'_>) -> RectF64 {
     }
 }
 
-fn decode_stat_page_item(wrapper: &ProtoMessage<'_>) -> Result<StatPageItem, DecodeError> {
+fn decode_stat_page_item_depth(
+    wrapper: &ProtoMessage<'_>,
+    depth: usize,
+) -> Result<StatPageItem, DecodeError> {
+    if depth > crate::proto::MAX_NEST_DEPTH {
+        return Err(DecodeError::Proto(ProtoError::MaxNestDepthExceeded(depth)));
+    }
     let msg = match wrapper.submessage(103)? {
         Some(inner) => inner,
         None => wrapper.clone(),
@@ -553,7 +562,7 @@ fn decode_stat_page_item(wrapper: &ProtoMessage<'_>) -> Result<StatPageItem, Dec
             if let Some(table_msg) = c.submessage(102)? {
                 StatPageItemContent::StatsTable(decode_stats_table(&table_msg)?)
             } else if let Some(popup_msg) = c.submessage(110)? {
-                StatPageItemContent::NestedPopup(decode_popup(&popup_msg)?)
+                StatPageItemContent::NestedPopup(decode_popup_depth(&popup_msg, depth + 1)?)
             } else if let Some(pd) = c.submessage(109)? {
                 StatPageItemContent::PreflopDiagram(PreflopDiagramOptions {
                     size_id: pd.i32_or_zero(1),
@@ -591,7 +600,10 @@ fn decode_stat_page_item(wrapper: &ProtoMessage<'_>) -> Result<StatPageItem, Dec
     })
 }
 
-fn decode_stat_page(wrapper: &ProtoMessage<'_>) -> Result<StatPage, DecodeError> {
+fn decode_stat_page_depth(wrapper: &ProtoMessage<'_>, depth: usize) -> Result<StatPage, DecodeError> {
+    if depth > crate::proto::MAX_NEST_DEPTH {
+        return Err(DecodeError::Proto(ProtoError::MaxNestDepthExceeded(depth)));
+    }
     let top = unwrap_multi_entity(wrapper)?;
     let header = decode_multi_entity_header(&top);
     let body = match top.submessage(12)? {
@@ -611,8 +623,8 @@ fn decode_stat_page(wrapper: &ProtoMessage<'_>) -> Result<StatPage, DecodeError>
 
     let mut items = Vec::new();
     for item_f in body.all(3) {
-        let item_msg = item_f.as_message()?;
-        items.push(decode_stat_page_item(&item_msg)?);
+        let item_msg = item_f.as_message_with_depth(depth)?;
+        items.push(decode_stat_page_item_depth(&item_msg, depth + 1)?);
     }
 
     Ok(StatPage {
@@ -623,10 +635,17 @@ fn decode_stat_page(wrapper: &ProtoMessage<'_>) -> Result<StatPage, DecodeError>
 }
 
 fn decode_popup(msg: &ProtoMessage<'_>) -> Result<Popup, DecodeError> {
+    decode_popup_depth(msg, 0)
+}
+
+fn decode_popup_depth(msg: &ProtoMessage<'_>, depth: usize) -> Result<Popup, DecodeError> {
+    if depth > crate::proto::MAX_NEST_DEPTH {
+        return Err(DecodeError::Proto(ProtoError::MaxNestDepthExceeded(depth)));
+    }
     let mut stat_pages = Vec::new();
     for page_f in msg.all(1) {
-        let page_msg = page_f.as_message()?;
-        stat_pages.push(decode_stat_page(&page_msg)?);
+        let page_msg = page_f.as_message_with_depth(depth)?;
+        stat_pages.push(decode_stat_page_depth(&page_msg, depth + 1)?);
     }
     Ok(Popup {
         id: msg.i32_or_zero(7),
@@ -689,11 +708,21 @@ pub fn decode_hud_profile(raw: &[u8], path: Option<&Path>) -> Result<HudProfile,
 // ============================================================================
 
 fn decode_board_tree_item(msg: &ProtoMessage<'_>) -> Result<Option<BoardTreeNode>, ProtoError> {
+    decode_board_tree_item_depth(msg, 0)
+}
+
+fn decode_board_tree_item_depth(
+    msg: &ProtoMessage<'_>,
+    depth: usize,
+) -> Result<Option<BoardTreeNode>, ProtoError> {
+    if depth > crate::proto::MAX_NEST_DEPTH {
+        return Err(ProtoError::MaxNestDepthExceeded(depth));
+    }
     if let Some(group_msg) = msg.submessage(114)? {
         let mut items = Vec::new();
         for f in group_msg.all(1) {
-            let sub = f.as_message()?;
-            if let Some(node) = decode_board_tree_item(&sub)? {
+            let sub = f.as_message_with_depth(depth)?;
+            if let Some(node) = decode_board_tree_item_depth(&sub, depth + 1)? {
                 items.push(node);
             }
         }

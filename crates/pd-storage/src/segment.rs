@@ -13,8 +13,10 @@ use std::fs::{self, File};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[derive(Copy, Clone, Default)]
 pub(crate) struct HandSummaryMasks {
     pub(crate) acted_mask: u16,
     pub(crate) vpip_mask: u16,
@@ -121,15 +123,34 @@ type FastSummaryMap = HashMap<u64, PlayerSummaryDelta, BuildHasherDefault<SegFxU
 /// Legacy v1 segment version (uncompressed `events.bin` & `player_hands.bin`).
 pub const SEGMENT_VERSION_V1: u32 = 1;
 
-/// Current v2 segment version (zstd-compressed 256-hand event blocks & 4,096-record player_hands blocks,
+/// Compressed v2 segment version (zstd-compressed 256-hand event blocks & 4,096-record player_hands blocks,
 /// plus optional raw text storage).
 pub const SEGMENT_VERSION_V2: u32 = 2;
 
-/// Default segment format version written by [`SegmentWriter`].
-pub const SEGMENT_VERSION: u32 = SEGMENT_VERSION_V2;
+/// Current v3 segment version (zstd-compressed 64-hand event blocks & 4,096-record player_hands blocks,
+/// 4x finer event random-access blocks for faster drilldown and replay).
+pub const SEGMENT_VERSION_V3: u32 = 3;
 
-/// Number of hands grouped into each v2 zstd-compressed `events.zst` block.
-pub const EVENT_BLOCK_HANDS: usize = 256;
+/// Default segment format version written by [`SegmentWriter`].
+pub const SEGMENT_VERSION: u32 = SEGMENT_VERSION_V3;
+
+/// Event block hand count in legacy v1/v2 segments.
+pub const EVENT_BLOCK_HANDS_V2: usize = 256;
+
+/// Event block hand count in current v3 segments.
+pub const EVENT_BLOCK_HANDS_V3: usize = 64;
+
+/// Default number of hands grouped into each zstd-compressed `events.zst` block for new segments.
+pub const EVENT_BLOCK_HANDS: usize = EVENT_BLOCK_HANDS_V3;
+
+#[inline]
+pub(crate) fn event_block_hands_for_version(version: u32) -> usize {
+    if version >= SEGMENT_VERSION_V3 {
+        EVENT_BLOCK_HANDS_V3
+    } else {
+        EVENT_BLOCK_HANDS_V2
+    }
+}
 
 /// Number of `PlayerHandRec` records grouped into each v2 zstd-compressed `player_hands.zst` block.
 pub const PLAYER_BLOCK_RECS: usize = 4_096;
@@ -192,6 +213,86 @@ fn compression_pool() -> &'static rayon::ThreadPool {
 thread_local! {
     static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
     static ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> = const { RefCell::new(None) };
+    static COMPRESSED_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+#[cfg(windows)]
+fn read_file_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8], path: &Path) -> Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !dst.is_empty() {
+        let n = file.seek_read(dst, offset)?;
+        if n == 0 {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "unexpected EOF at offset {offset} ({} bytes remaining)",
+                    dst.len()
+                ),
+            });
+        }
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_file_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8], path: &Path) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    while !dst.is_empty() {
+        let n = file.read_at(dst, offset)?;
+        if n == 0 {
+            return Err(StorageError::Corrupt {
+                path: path.to_path_buf(),
+                detail: format!(
+                    "unexpected EOF at offset {offset} ({} bytes remaining)",
+                    dst.len()
+                ),
+            });
+        }
+        offset += n as u64;
+        dst = &mut dst[n..];
+    }
+    Ok(())
+}
+
+fn with_compressed_block<R, F>(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    comp_len: u32,
+    path: &Path,
+    f: F,
+) -> Result<R>
+where
+    F: FnOnce(&[u8]) -> Result<R>,
+{
+    let n = comp_len as usize;
+    let end = offset.checked_add(n as u64).ok_or_else(|| StorageError::Corrupt {
+        path: path.to_path_buf(),
+        detail: format!("block offset overflow: {offset} + {n}"),
+    })?;
+    if end > file_len {
+        return Err(StorageError::Corrupt {
+            path: path.to_path_buf(),
+            detail: format!("block slice {offset}..{end} exceeds file len {file_len}"),
+        });
+    }
+    if n == 0 {
+        return f(&[]);
+    }
+    COMPRESSED_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < n {
+            buf.resize(n, 0);
+        }
+        read_file_exact_at(file, offset, &mut buf[..n], path)?;
+        let res = f(&buf[..n]);
+        if buf.capacity() > 8 * 1024 * 1024 {
+            *buf = Vec::new();
+        }
+        res
+    })
 }
 
 pub(crate) fn compress_block(data: &[u8], level: i32) -> Result<Vec<u8>> {
@@ -277,6 +378,55 @@ fn decompress_pod_block_into<T: Pod>(
     }
     decompress_pod_into_slice(compressed, &mut buf[..expected_count], path)?;
     Ok(expected_count)
+}
+
+fn decompress_block_from_file(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    comp_len: u32,
+    uncompressed_len: usize,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    if uncompressed_len == 0 {
+        return Ok(Vec::new());
+    }
+    with_compressed_block(file, file_len, offset, comp_len, path, |comp| {
+        decompress_block(comp, uncompressed_len)
+    })
+}
+
+fn decompress_pod_from_file_into_slice<T: Pod>(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    comp_len: u32,
+    dst: &mut [T],
+    path: &Path,
+) -> Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    with_compressed_block(file, file_len, offset, comp_len, path, |comp| {
+        decompress_pod_into_slice(comp, dst, path)
+    })
+}
+
+fn decompress_pod_from_file_into<T: Pod>(
+    file: &File,
+    file_len: u64,
+    offset: u64,
+    comp_len: u32,
+    expected_count: usize,
+    path: &Path,
+    buf: &mut Vec<T>,
+) -> Result<usize> {
+    if expected_count == 0 {
+        return Ok(0);
+    }
+    with_compressed_block(file, file_len, offset, comp_len, path, |comp| {
+        decompress_pod_block_into(comp, expected_count, path, buf)
+    })
 }
 
 /// Format segment directory name `seg_XXXXXX`.
@@ -573,7 +723,7 @@ impl SegmentWriter {
         // 2. Build header metadata + player CSR + 2048-bit Bloom filter
         let mut header = SegmentHeader::zeroed();
         header.magic = SEGMENT_MAGIC;
-        header.version = SEGMENT_VERSION_V2;
+        header.version = SEGMENT_VERSION_V3;
         header.segment_id = self.segment_id;
         header.n_hands = self.hands.len() as u64;
         header.n_events = self.events.len() as u64;
@@ -675,15 +825,15 @@ impl SegmentWriter {
             }
         }
 
-        // 4. Compress EventV2Rec blocks (256 hands per zstd level-1 block) -> `events.zst` + `event_blocks.idx`
+        // 4. Compress EventV2Rec blocks (64 hands per zstd level-1 block on v3) -> `events.zst` + `event_blocks.idx`
         // Explicitly move & drop `events`, `player_hands`, and `raw_blocks` right after writing each
         // file so peak RAM during multi-million-hand imports stays ~50% lower!
         let events = std::mem::take(&mut self.events);
         let mut event_block_ranges: Vec<(usize, usize)> =
-            Vec::with_capacity(n_hands.div_ceil(EVENT_BLOCK_HANDS));
+            Vec::with_capacity(n_hands.div_ceil(EVENT_BLOCK_HANDS_V3));
         let mut h_start = 0usize;
         while h_start < n_hands {
-            let h_end = (h_start + EVENT_BLOCK_HANDS).min(n_hands);
+            let h_end = (h_start + EVENT_BLOCK_HANDS_V3).min(n_hands);
             let ev_start = self.hands[h_start].event_offset as usize;
             let last_h = &self.hands[h_end - 1];
             let ev_end = (last_h.event_offset as usize).saturating_add(last_h.event_count as usize);
@@ -1010,9 +1160,11 @@ enum SegmentPayload {
         player_hands_mmap: MmapFile,
     },
     V2 {
-        events_zst_mmap: MmapFile,
+        events_zst_file: File,
+        events_zst_len: u64,
         event_blocks_mmap: MmapFile,
-        player_hands_zst_mmap: MmapFile,
+        player_hands_zst_file: File,
+        player_hands_zst_len: u64,
         player_blocks_mmap: MmapFile,
         /// Bounded 16-slot LRU cache for streaming/block event reads (used by `for_each_player_hand`,
         /// `for_each_hand`, `get_hand_by_uid`, `compact_segments`, `read_hand_events`).
@@ -1027,22 +1179,25 @@ enum SegmentPayload {
         player_slice_slots: Vec<OnceLock<Arc<[PlayerHandRec]>>>,
         /// Lock-free lazy slots for players spanning >= 2 player blocks (at most 1 per block boundary).
         player_span_slots: Vec<OnceLock<Box<[PlayerHandRec]>>>,
-        /// Fallback lazy full-segment slice ONLY if someone explicitly calls `seg.events()` on v2.
+        /// Fallback lazy full-segment slice ONLY if someone explicitly calls `seg.events()` on v2/v3.
         all_events_slot: OnceLock<Box<[EventV2Rec]>>,
-        /// Fallback lazy full-segment slice ONLY if someone explicitly calls `seg.player_hands()` on v2.
+        /// Fallback lazy full-segment slice ONLY if someone explicitly calls `seg.player_hands()` on v2/v3.
         all_player_hands_slot: OnceLock<Box<[PlayerHandRec]>>,
     },
 }
 
-/// Read-only `mmap` reader over an immutable v1 or v2 segment directory (`segments/seg_XXXXXX/`).
+/// Read-only reader over an immutable v1, v2, or v3 segment directory (`segments/seg_XXXXXX/`).
+/// Metadata indices stay memory-mapped while compressed `.zst` payloads use positional file I/O
+/// so large 500M+ hand databases keep minimal kernel WorkingSet and page-table overhead.
 pub struct SegmentReader {
     dir: PathBuf,
     header: SegmentHeader,
+    event_block_hands: usize,
     hands_mmap: MmapFile,
     player_csr_mmap: MmapFile,
     payload: SegmentPayload,
     has_raw_text: bool,
-    raw_blocks_mmap: OnceLock<MmapFile>,
+    raw_blocks_file: OnceLock<(File, u64)>,
     raw_index_mmap: OnceLock<MmapFile>,
     hand_players_mmap: OnceLock<Option<MmapFile>>,
     tournament_hashes_mmap: OnceLock<Option<MmapFile>>,
@@ -1055,8 +1210,8 @@ const _: () = {
     let _ = _assert_send_sync::<SegmentReader>;
 };
 
-/// Read and validate ONLY the 128-byte `header.bin` of an existing v1/v2 segment directory
-/// without `mmap`-ing any payload files (`hands.bin`, `events.zst`, `player_hands.zst`, `raw_blocks.zst`).
+/// Read and validate ONLY the 128-byte `header.bin` of an existing v1/v2/v3 segment directory
+/// without opening or mapping any payload files (`hands.bin`, `events.zst`, `player_hands.zst`, `raw_blocks.zst`).
 pub fn read_segment_header(segment_dir: &Path) -> Result<SegmentHeader> {
     let header_path = segment_dir.join("header.bin");
     let header_bytes = fs::read(&header_path)?;
@@ -1081,22 +1236,26 @@ pub fn read_segment_header(segment_dir: &Path) -> Result<SegmentHeader> {
             detail: "invalid segment magic".into(),
         });
     }
-    if header.version != SEGMENT_VERSION_V1 && header.version != SEGMENT_VERSION_V2 {
+    if !matches!(
+        header.version,
+        SEGMENT_VERSION_V1 | SEGMENT_VERSION_V2 | SEGMENT_VERSION_V3
+    ) {
         return Err(StorageError::UnsupportedVersion {
             path: header_path,
             found: header.version,
-            expected: SEGMENT_VERSION_V2,
+            expected: SEGMENT_VERSION_V3,
         });
     }
     Ok(header)
 }
 
 impl SegmentReader {
-    /// Open and validate an existing immutable v1 or v2 segment directory via `memmap2`.
-    /// Decompresses zero bytes on open.
+    /// Open and validate an existing immutable v1, v2, or v3 segment directory.
+    /// Decompresses zero bytes and avoids `mmap`-ing compressed `.zst` payloads on open.
     pub fn open(segment_dir: impl Into<PathBuf>) -> Result<Self> {
         let dir = segment_dir.into();
         let header = read_segment_header(&dir)?;
+        let event_block_hands = event_block_hands_for_version(header.version);
 
         let hands_path = dir.join("hands.bin");
         let player_csr_path = dir.join("player_csr.idx");
@@ -1137,19 +1296,21 @@ impl SegmentReader {
                 raw_index_path.is_file(),
             )
         } else {
-            // v2 compressed segment — validate exact file sizes via metadata without faulting
-            // cold index pages off disk (block bounds are strictly checked during decompression).
+            // v2/v3 compressed segment — open positional File handles for `.zst` payloads and
+            // validate metadata sizes on index files without faulting cold pages off disk.
             let events_zst_path = dir.join("events.zst");
             let event_blocks_path = dir.join("event_blocks.idx");
             let player_hands_zst_path = dir.join("player_hands.zst");
             let player_blocks_path = dir.join("player_blocks.idx");
 
-            let events_zst_mmap = MmapFile::open(&events_zst_path)?;
+            let events_zst_file = File::open(&events_zst_path)?;
+            let events_zst_len = events_zst_file.metadata()?.len();
             let event_blocks_mmap = MmapFile::open(&event_blocks_path)?;
-            let player_hands_zst_mmap = MmapFile::open(&player_hands_zst_path)?;
+            let player_hands_zst_file = File::open(&player_hands_zst_path)?;
+            let player_hands_zst_len = player_hands_zst_file.metadata()?.len();
             let player_blocks_mmap = MmapFile::open(&player_blocks_path)?;
 
-            let n_event_blocks = (header.n_hands as usize).div_ceil(EVENT_BLOCK_HANDS);
+            let n_event_blocks = (header.n_hands as usize).div_ceil(event_block_hands);
             let n_player_blocks = (header.n_player_hands as usize).div_ceil(PLAYER_BLOCK_RECS);
 
             validate_pod_mmap::<EventBlockEntry>(
@@ -1174,9 +1335,11 @@ impl SegmentReader {
 
             (
                 SegmentPayload::V2 {
-                    events_zst_mmap,
+                    events_zst_file,
+                    events_zst_len,
                     event_blocks_mmap,
-                    player_hands_zst_mmap,
+                    player_hands_zst_file,
+                    player_hands_zst_len,
                     player_blocks_mmap,
                     event_lru: Mutex::new(TypedBlockLru::new()),
                     player_lru: Mutex::new(TypedBlockLru::new()),
@@ -1193,11 +1356,12 @@ impl SegmentReader {
         Ok(Self {
             dir,
             header,
+            event_block_hands,
             hands_mmap,
             player_csr_mmap,
             payload,
             has_raw_text,
-            raw_blocks_mmap: OnceLock::new(),
+            raw_blocks_file: OnceLock::new(),
             raw_index_mmap: OnceLock::new(),
             hand_players_mmap: OnceLock::new(),
             tournament_hashes_mmap: OnceLock::new(),
@@ -1224,7 +1388,9 @@ impl SegmentReader {
     #[inline]
     pub fn event_block_count(&self) -> usize {
         match &self.payload {
-            SegmentPayload::V1 { .. } => (self.header.n_hands as usize).div_ceil(EVENT_BLOCK_HANDS),
+            SegmentPayload::V1 { .. } => {
+                (self.header.n_hands as usize).div_ceil(self.event_block_hands.max(1))
+            }
             SegmentPayload::V2 {
                 event_blocks_mmap, ..
             } => bytemuck::cast_slice::<u8, EventBlockEntry>(event_blocks_mmap.as_bytes()).len(),
@@ -1330,10 +1496,10 @@ impl SegmentReader {
 
     #[inline]
     pub(crate) fn is_raw_blocks_mapped(&self) -> bool {
-        self.raw_blocks_mmap.get().is_some()
+        self.raw_blocks_file.get().is_some()
     }
 
-    /// Exact byte size of core segment files already resident in mmap / known from header (0 syscalls).
+    /// Exact byte size of core segment files already resident in memory / open handles (0 syscalls).
     pub(crate) fn core_disk_bytes_no_io(&self) -> u64 {
         let mut sum = std::mem::size_of::<SegmentHeader>() as u64;
         sum = sum.saturating_add(self.hands_mmap.as_bytes().len() as u64);
@@ -1347,15 +1513,15 @@ impl SegmentReader {
                 sum = sum.saturating_add(player_hands_mmap.as_bytes().len() as u64);
             }
             SegmentPayload::V2 {
-                events_zst_mmap,
+                events_zst_len,
                 event_blocks_mmap,
-                player_hands_zst_mmap,
+                player_hands_zst_len,
                 player_blocks_mmap,
                 ..
             } => {
-                sum = sum.saturating_add(events_zst_mmap.as_bytes().len() as u64);
+                sum = sum.saturating_add(*events_zst_len);
                 sum = sum.saturating_add(event_blocks_mmap.as_bytes().len() as u64);
-                sum = sum.saturating_add(player_hands_zst_mmap.as_bytes().len() as u64);
+                sum = sum.saturating_add(*player_hands_zst_len);
                 sum = sum.saturating_add(player_blocks_mmap.as_bytes().len() as u64);
                 sum = sum.saturating_add(
                     24u64
@@ -1380,26 +1546,27 @@ impl SegmentReader {
                     .n_hands
                     .saturating_mul(std::mem::size_of::<RawIndexEntry>() as u64),
             );
-            if let Some(rb) = self.raw_blocks_mmap.get() {
-                sum = sum.saturating_add(rb.as_bytes().len() as u64);
+            if let Some((_, rb_len)) = self.raw_blocks_file.get() {
+                sum = sum.saturating_add(*rb_len);
             }
         }
         sum
     }
 
-    /// Hand index range `(h_start, h_end)` covered by `block_idx` (256 hands per block, O(1), zero decompression).
+    /// Hand index range `(h_start, h_end)` covered by `block_idx` (`256` on v2, `64` on v3; O(1), zero decompression).
     #[inline]
     pub fn event_block_hand_range(&self, block_idx: usize) -> Option<(usize, usize)> {
         let n_hands = self.header.n_hands as usize;
-        let h_start = block_idx.saturating_mul(EVENT_BLOCK_HANDS);
+        let step = self.event_block_hands.max(1);
+        let h_start = block_idx.saturating_mul(step);
         if h_start >= n_hands {
             return None;
         }
-        let h_end = (h_start + EVENT_BLOCK_HANDS).min(n_hands);
+        let h_end = (h_start + step).min(n_hands);
         Some((h_start, h_end))
     }
 
-    /// Lock-free, bounded-RAM ephemeral decompression of a single 256-hand event block into a reusable
+    /// Lock-free, bounded-RAM ephemeral decompression of a single event block into a reusable
     /// caller-owned buffer `buf` (zero per-block allocation or zero-fill once `buf` reaches block capacity).
     /// Returns `Ok(Some((hand_start_idx, hand_end_idx, first_event_offset, event_len)))`;
     /// valid events live in `&buf[..event_len]`.
@@ -1445,7 +1612,7 @@ impl SegmentReader {
         }
     }
 
-    /// Lock-free, bounded-RAM ephemeral decompression of a single 256-hand event block.
+    /// Lock-free, bounded-RAM ephemeral decompression of a single event block.
     /// Returns `Ok(Some((hand_start_idx, hand_end_idx, first_event_offset, events)))` without pinning
     /// any memory in `OnceLock` caches (flat ~30 MB peak RAM even across 500M-hand databases).
     /// Propagates decompression/corruption errors explicitly (zero silent drops).
@@ -1453,12 +1620,9 @@ impl SegmentReader {
         &self,
         block_idx: usize,
     ) -> Result<Option<(usize, usize, u64, Vec<EventV2Rec>)>> {
-        let n_hands = self.header.n_hands as usize;
-        let h_start = block_idx.saturating_mul(EVENT_BLOCK_HANDS);
-        if h_start >= n_hands {
+        let Some((h_start, h_end)) = self.event_block_hand_range(block_idx) else {
             return Ok(None);
-        }
-        let h_end = (h_start + EVENT_BLOCK_HANDS).min(n_hands);
+        };
         match &self.payload {
             SegmentPayload::V1 { events_mmap, .. } => {
                 let all: &[EventV2Rec] = bytemuck::cast_slice(events_mmap.as_bytes());
@@ -1494,6 +1658,18 @@ impl SegmentReader {
     /// and demand-zero page faults across multi-segment scans!).
     /// Returns the number of valid `PlayerHandRec`s written into `&buf[..len]`.
     pub fn read_all_player_hands_into(&self, buf: &mut Vec<PlayerHandRec>) -> Result<usize> {
+        self.read_all_player_hands_into_cancellable(None, buf)
+    }
+
+    /// Cancellable variant of [`SegmentReader::read_all_player_hands_into`].
+    pub fn read_all_player_hands_into_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+        buf: &mut Vec<PlayerHandRec>,
+    ) -> Result<usize> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
         match &self.payload {
             SegmentPayload::V1 {
                 player_hands_mmap, ..
@@ -1540,10 +1716,16 @@ impl SegmentReader {
                             dst.par_chunks_mut(PLAYER_BLOCK_RECS)
                                 .enumerate()
                                 .try_for_each(|(b, chunk)| {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                        return Err(StorageError::Cancelled);
+                                    }
                                     self.decompress_player_block_into_slice(b, chunk)
                                 })
                         })?;
                     } else {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(StorageError::Cancelled);
+                        }
                         self.decompress_player_block_into_slice(0, dst)?;
                     }
                     return Ok(total_len);
@@ -1552,10 +1734,18 @@ impl SegmentReader {
                     compression_pool().install(|| {
                         (0..n_blocks)
                             .into_par_iter()
-                            .map(|b| self.decompress_player_block_raw(b))
+                            .map(|b| {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                self.decompress_player_block_raw(b)
+                            })
                             .collect()
                     })
                 } else {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
                     vec![self.decompress_player_block_raw(0)]
                 };
                 let mut decoded = Vec::with_capacity(parts.len());
@@ -1593,16 +1783,38 @@ impl SegmentReader {
     pub fn for_each_player_block_into<F>(
         &self,
         blk_buf: &mut Vec<PlayerHandRec>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[PlayerHandRec]),
+    {
+        self.for_each_player_block_into_cancellable(None, blk_buf, f)
+    }
+
+    /// Cancellable variant of [`SegmentReader::for_each_player_block_into`].
+    pub fn for_each_player_block_into_cancellable<F>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        blk_buf: &mut Vec<PlayerHandRec>,
         mut f: F,
     ) -> Result<()>
     where
         F: FnMut(&[PlayerHandRec]),
     {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
         match &self.payload {
             SegmentPayload::V1 {
                 player_hands_mmap, ..
             } => {
-                f(bytemuck::cast_slice(player_hands_mmap.as_bytes()));
+                let slice: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
+                for chunk in slice.chunks(PLAYER_BLOCK_RECS) {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
+                    f(chunk);
+                }
                 Ok(())
             }
             SegmentPayload::V2 {
@@ -1611,12 +1823,20 @@ impl SegmentReader {
                 ..
             } => {
                 if let Some(existing) = all_player_hands_slot.get() {
-                    f(existing);
+                    for chunk in existing.chunks(PLAYER_BLOCK_RECS) {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(StorageError::Cancelled);
+                        }
+                        f(chunk);
+                    }
                     return Ok(());
                 }
                 let blocks: &[PlayerBlockEntry] =
                     bytemuck::cast_slice(player_blocks_mmap.as_bytes());
                 for b in 0..blocks.len() {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
                     let len = self.decompress_player_block_into(b, blk_buf)?;
                     f(&blk_buf[..len]);
                 }
@@ -1632,8 +1852,20 @@ impl SegmentReader {
     where
         F: FnMut(&[PlayerHandRec]),
     {
+        self.for_each_player_block_serial_cancellable(None, f)
+    }
+
+    /// Cancellable variant of [`SegmentReader::for_each_player_block_serial`].
+    pub fn for_each_player_block_serial_cancellable<F>(
+        &self,
+        cancel: Option<&AtomicBool>,
+        f: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&[PlayerHandRec]),
+    {
         let mut blk_buf = Vec::new();
-        self.for_each_player_block_into(&mut blk_buf, f)
+        self.for_each_player_block_into_cancellable(cancel, &mut blk_buf, f)
     }
 
     #[inline]
@@ -1734,10 +1966,10 @@ impl SegmentReader {
         let blocks_path = self.dir.join("raw_blocks.zst");
         let idx_mm = MmapFile::open(&idx_path)?;
         validate_pod_mmap::<RawIndexEntry>(&idx_path, &idx_mm, self.header.n_hands as usize)?;
-        let blocks_mm = MmapFile::open(&blocks_path)?;
+        let blocks_file = File::open(&blocks_path)?;
+        let blocks_len = blocks_file.metadata()?.len();
 
         let index: &[RawIndexEntry] = bytemuck::cast_slice(idx_mm.as_bytes());
-        let blocks_bytes = blocks_mm.as_bytes();
         let n = index.len();
         let mut i = 0usize;
         let mut wanted_in_block: Vec<usize> = Vec::with_capacity(RAW_BLOCK_HANDS);
@@ -1758,20 +1990,14 @@ impl SegmentReader {
                 j += 1;
             }
             if !wanted_in_block.is_empty() && blk_uncomp > 0 {
-                let start = blk_off as usize;
-                let end = start.saturating_add(blk_comp as usize);
-                if end > blocks_bytes.len() {
-                    return Err(StorageError::Corrupt {
-                        path: blocks_path.clone(),
-                        detail: format!(
-                            "block slice {}..{} exceeds file size {}",
-                            start,
-                            end,
-                            blocks_bytes.len()
-                        ),
-                    });
-                }
-                let decompressed = decompress_block(&blocks_bytes[start..end], blk_uncomp as usize)?;
+                let decompressed = decompress_block_from_file(
+                    &blocks_file,
+                    blocks_len,
+                    blk_off,
+                    blk_comp,
+                    blk_uncomp as usize,
+                    &blocks_path,
+                )?;
                 for &h_idx in &wanted_in_block {
                     let e = &index[h_idx];
                     let s = e.in_block_offset as usize;
@@ -1794,7 +2020,7 @@ impl SegmentReader {
 
     /// Release any lazily materialized v2 slice, LRU caches, and lazy auxiliary mmaps to reclaim heap RAM and kernel VA.
     pub fn release_slice_caches(&mut self) {
-        let _ = self.raw_blocks_mmap.take();
+        let _ = self.raw_blocks_file.take();
         let _ = self.raw_index_mmap.take();
         let _ = self.hand_players_mmap.take();
         let _ = self.tournament_hashes_mmap.take();
@@ -1882,7 +2108,9 @@ impl SegmentReader {
                 ..
             } => {
                 let blocks: &[EventBlockEntry] = bytemuck::cast_slice(event_blocks_mmap.as_bytes());
-                let Some((block_idx, rel_start, rel_end)) = locate_event_block(blocks, hand) else {
+                let Some((block_idx, rel_start, rel_end)) =
+                    locate_event_block(blocks, hand, self.event_block_hands)
+                else {
                     return &[];
                 };
                 let block_arc = event_slice_slots[block_idx]
@@ -1914,7 +2142,9 @@ impl SegmentReader {
                 ..
             } => {
                 let blocks: &[EventBlockEntry] = bytemuck::cast_slice(event_blocks_mmap.as_bytes());
-                let Some((block_idx, rel_start, rel_end)) = locate_event_block(blocks, hand) else {
+                let Some((block_idx, rel_start, rel_end)) =
+                    locate_event_block(blocks, hand, self.event_block_hands)
+                else {
                     return f(&[]);
                 };
                 if let Some(existing) = event_slice_slots[block_idx].get() {
@@ -1945,7 +2175,9 @@ impl SegmentReader {
                 ..
             } => {
                 let blocks: &[EventBlockEntry] = bytemuck::cast_slice(event_blocks_mmap.as_bytes());
-                let Some((block_idx, rel_start, rel_end)) = locate_event_block(blocks, hand) else {
+                let Some((block_idx, rel_start, rel_end)) =
+                    locate_event_block(blocks, hand, self.event_block_hands)
+                else {
                     return Ok(Vec::new());
                 };
                 if let Some(existing) = event_slice_slots[block_idx].get() {
@@ -2124,8 +2356,32 @@ impl SegmentReader {
     where
         F: Fn(&PlayerHandRec, Option<i64>, Option<i64>) -> bool + Sync,
     {
+        self.read_multi_player_hands_ephemeral_cancellable(
+            members,
+            req_pf_flags,
+            parallel_blocks,
+            None,
+            accept,
+        )
+    }
+
+    /// Cancellable variant of [`SegmentReader::read_multi_player_hands_ephemeral`].
+    pub fn read_multi_player_hands_ephemeral_cancellable<F>(
+        &self,
+        members: &[(u64, Option<i64>, Option<i64>)],
+        req_pf_flags: u64,
+        parallel_blocks: bool,
+        cancel: Option<&AtomicBool>,
+        accept: F,
+    ) -> Result<Vec<PlayerHandRec>>
+    where
+        F: Fn(&PlayerHandRec, Option<i64>, Option<i64>) -> bool + Sync,
+    {
         if members.is_empty() {
             return Ok(Vec::new());
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
         }
         let n_ph = self.header.n_player_hands as usize;
         let mut ranges: Vec<(usize, usize, Option<i64>, Option<i64>)> =
@@ -2157,6 +2413,9 @@ impl SegmentReader {
                 let all: &[PlayerHandRec] = bytemuck::cast_slice(player_hands_mmap.as_bytes());
                 let mut out = Vec::with_capacity(if req_pf_flags == 0 { est_total } else { (est_total / 4).max(64) });
                 for (start, end, min_ts, max_ts) in ranges {
+                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Err(StorageError::Cancelled);
+                    }
                     for &rec in &all[start..end] {
                         if (rec.preflop_flags & req_pf_flags) == req_pf_flags
                             && accept(&rec, min_ts, max_ts)
@@ -2175,6 +2434,9 @@ impl SegmentReader {
                 if let Some(all) = all_player_hands_slot.get() {
                     let mut out = Vec::with_capacity(if req_pf_flags == 0 { est_total } else { (est_total / 4).max(64) });
                     for (start, end, min_ts, max_ts) in ranges {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(StorageError::Cancelled);
+                        }
                         for &rec in &all[start..end] {
                             if (rec.preflop_flags & req_pf_flags) == req_pf_flags
                                 && accept(&rec, min_ts, max_ts)
@@ -2226,6 +2488,9 @@ impl SegmentReader {
                             .map_init(
                                 || Vec::<PlayerHandRec>::with_capacity(PLAYER_BLOCK_RECS),
                                 |blk_buf, &(b, gs, ge)| -> Result<Vec<PlayerHandRec>> {
+                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                        return Err(StorageError::Cancelled);
+                                    }
                                     let mut local = Vec::new();
                                     let slice_ref: &[PlayerHandRec] = if let Some(existing) =
                                         player_slice_slots.get(b).and_then(|s| s.get())
@@ -2273,6 +2538,9 @@ impl SegmentReader {
                     });
                     let mut blk_buf: Vec<PlayerHandRec> = Vec::new();
                     for (b, gs, ge) in groups {
+                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                            return Err(StorageError::Cancelled);
+                        }
                         let slice_ref: &[PlayerHandRec] = if let Some(existing) =
                             player_slice_slots.get(b).and_then(|s| s.get())
                         {
@@ -2301,10 +2569,10 @@ impl SegmentReader {
         }
     }
 
-    /// Block index (`0..event_block_count()`) containing `hand_local_idx` on v2 segments (256 hands/block).
+    /// Block index (`0..event_block_count()`) containing `hand_local_idx` (`256` on v2, `64` on v3).
     #[inline]
     pub fn event_block_for_hand_idx(&self, hand_local_idx: u32) -> usize {
-        (hand_local_idx as usize) / EVENT_BLOCK_HANDS
+        (hand_local_idx as usize) / self.event_block_hands.max(1)
     }
 
     /// Bounded-RAM streaming callback over all `PlayerHandRec` for `player_id` in this segment
@@ -2633,7 +2901,8 @@ impl SegmentReader {
         buf: &mut Vec<EventV2Rec>,
     ) -> Result<usize> {
         let SegmentPayload::V2 {
-            events_zst_mmap,
+            events_zst_file,
+            events_zst_len,
             event_blocks_mmap,
             ..
         } = &self.payload
@@ -2650,17 +2919,11 @@ impl SegmentReader {
         if entry.event_count == 0 {
             return Ok(0);
         }
-        let zst = events_zst_mmap.as_bytes();
-        let start = entry.block_offset as usize;
-        let end = start.saturating_add(entry.compressed_len as usize);
-        if end > zst.len() {
-            return Err(StorageError::Corrupt {
-                path: self.dir.join("events.zst"),
-                detail: format!("event block {start}..{end} exceeds file len {}", zst.len()),
-            });
-        }
-        decompress_pod_block_into::<EventV2Rec>(
-            &zst[start..end],
+        decompress_pod_from_file_into::<EventV2Rec>(
+            events_zst_file,
+            *events_zst_len,
+            entry.block_offset,
+            entry.compressed_len,
             entry.event_count as usize,
             &self.dir.join("events.zst"),
             buf,
@@ -2697,7 +2960,8 @@ impl SegmentReader {
         dst: &mut [PlayerHandRec],
     ) -> Result<()> {
         let SegmentPayload::V2 {
-            player_hands_zst_mmap,
+            player_hands_zst_file,
+            player_hands_zst_len,
             player_blocks_mmap,
             ..
         } = &self.payload
@@ -2724,20 +2988,11 @@ impl SegmentReader {
         if entry.rec_count == 0 {
             return Ok(());
         }
-        let zst = player_hands_zst_mmap.as_bytes();
-        let start = entry.block_offset as usize;
-        let end = start.saturating_add(entry.compressed_len as usize);
-        if end > zst.len() {
-            return Err(StorageError::Corrupt {
-                path: self.dir.join("player_hands.zst"),
-                detail: format!(
-                    "player block {start}..{end} exceeds file len {}",
-                    zst.len()
-                ),
-            });
-        }
-        decompress_pod_into_slice::<PlayerHandRec>(
-            &zst[start..end],
+        decompress_pod_from_file_into_slice::<PlayerHandRec>(
+            player_hands_zst_file,
+            *player_hands_zst_len,
+            entry.block_offset,
+            entry.compressed_len,
             dst,
             &self.dir.join("player_hands.zst"),
         )
@@ -2749,7 +3004,8 @@ impl SegmentReader {
         buf: &mut Vec<PlayerHandRec>,
     ) -> Result<usize> {
         let SegmentPayload::V2 {
-            player_hands_zst_mmap,
+            player_hands_zst_file,
+            player_hands_zst_len,
             player_blocks_mmap,
             ..
         } = &self.payload
@@ -2766,20 +3022,11 @@ impl SegmentReader {
         if entry.rec_count == 0 {
             return Ok(0);
         }
-        let zst = player_hands_zst_mmap.as_bytes();
-        let start = entry.block_offset as usize;
-        let end = start.saturating_add(entry.compressed_len as usize);
-        if end > zst.len() {
-            return Err(StorageError::Corrupt {
-                path: self.dir.join("player_hands.zst"),
-                detail: format!(
-                    "player block {start}..{end} exceeds file len {}",
-                    zst.len()
-                ),
-            });
-        }
-        decompress_pod_block_into::<PlayerHandRec>(
-            &zst[start..end],
+        decompress_pod_from_file_into::<PlayerHandRec>(
+            player_hands_zst_file,
+            *player_hands_zst_len,
+            entry.block_offset,
+            entry.compressed_len,
             entry.rec_count as usize,
             &self.dir.join("player_hands.zst"),
             buf,
@@ -2829,36 +3076,37 @@ impl SegmentReader {
         out.into_boxed_slice()
     }
 
-    fn decompress_raw_block(&self, entry: &RawIndexEntry) -> Result<Vec<u8>> {
-        let blocks_mm = if let Some(mm) = self.raw_blocks_mmap.get() {
-            mm
-        } else {
-            let p = self.dir.join("raw_blocks.zst");
-            let mm = MmapFile::open(&p)?;
-            let _ = self.raw_blocks_mmap.set(mm);
-            self.raw_blocks_mmap.get().unwrap()
-        };
-        let blocks = blocks_mm.as_bytes();
-        let start = entry.block_offset as usize;
-        let end = start.saturating_add(entry.block_compressed_len as usize);
-        if end > blocks.len() {
-            return Err(StorageError::Corrupt {
-                path: self.dir.join("raw_blocks.zst"),
-                detail: format!(
-                    "block slice {}..{} exceeds file size {}",
-                    start,
-                    end,
-                    blocks.len()
-                ),
-            });
+    fn raw_blocks_file_handle(&self) -> Result<&(File, u64)> {
+        if let Some(pair) = self.raw_blocks_file.get() {
+            return Ok(pair);
         }
-        decompress_block(&blocks[start..end], entry.block_uncompressed_len as usize)
+        let p = self.dir.join("raw_blocks.zst");
+        let file = File::open(&p)?;
+        let len = file.metadata()?.len();
+        let _ = self.raw_blocks_file.set((file, len));
+        Ok(self.raw_blocks_file.get().unwrap())
+    }
+
+    fn decompress_raw_block(&self, entry: &RawIndexEntry) -> Result<Vec<u8>> {
+        let (file, file_len) = self.raw_blocks_file_handle()?;
+        decompress_block_from_file(
+            file,
+            *file_len,
+            entry.block_offset,
+            entry.block_compressed_len,
+            entry.block_uncompressed_len as usize,
+            &self.dir.join("raw_blocks.zst"),
+        )
     }
 }
 
-/// Locate the 256-hand event block containing `hand`, returning `(block_idx, rel_start, rel_end)`.
+/// Locate the event block containing `hand`, returning `(block_idx, rel_start, rel_end)`.
 #[inline]
-fn locate_event_block(blocks: &[EventBlockEntry], hand: &HandRec) -> Option<(usize, usize, usize)> {
+fn locate_event_block(
+    blocks: &[EventBlockEntry],
+    hand: &HandRec,
+    event_block_hands: usize,
+) -> Option<(usize, usize, usize)> {
     if blocks.is_empty() || hand.event_count == 0 {
         return None;
     }
@@ -2866,7 +3114,7 @@ fn locate_event_block(blocks: &[EventBlockEntry], hand: &HandRec) -> Option<(usi
     let ev_end = ev_start.saturating_add(hand.event_count as u64);
 
     // Fast path O(1): `raw_entry_idx` equals `local_idx` in every segment written by SegmentWriter
-    let cand = (hand.raw_entry_idx as usize) / EVENT_BLOCK_HANDS;
+    let cand = (hand.raw_entry_idx as usize) / event_block_hands.max(1);
     if let Some(b) = blocks.get(cand) {
         let b_end = b.first_event_offset.saturating_add(b.event_count as u64);
         if ev_start >= b.first_event_offset && ev_end <= b_end {

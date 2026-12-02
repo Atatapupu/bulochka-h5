@@ -1245,7 +1245,7 @@ fn repair_wpn_mined_stacks(
             // observed seats whose actual stack was not captured; an explicit `and is all-in` proves
             // their exact real starting stack was `ai_total`.
             if bb_units > 0
-                && seats[i].starting_stack == bb_units * 100
+                && bb_units.checked_mul(100).is_some_and(|x| seats[i].starting_stack == x)
                 && ai_total < seats[i].starting_stack
             {
                 seats[i].starting_stack = ai_total;
@@ -1389,16 +1389,18 @@ fn reconcile_wpn_gross_collects(
         } else if !is_tournament
             && sum_col > 0
             && last_pot_state_rake > *rake_units
-            && gross_pot > sum_col + jackpot_units
+            && gross_pot > sum_col.saturating_add(jackpot_units)
         {
-            let implied_rake = gross_pot - sum_col - jackpot_units;
-            if implied_rake >= last_pot_state_rake && implied_rake * 10 <= gross_pot {
+            let implied_rake = gross_pot - sum_col.saturating_add(jackpot_units);
+            if implied_rake >= last_pot_state_rake
+                && (implied_rake as i128) * 10 <= gross_pot as i128
+            {
                 *rake_units = implied_rake;
             }
         }
     }
 
-    let total_fees = *rake_units + jackpot_units;
+    let total_fees = (*rake_units).saturating_add(jackpot_units);
     if total_fees <= 0 {
         return;
     }

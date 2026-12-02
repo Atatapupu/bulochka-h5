@@ -4,6 +4,7 @@
 //! auto-detecting UTF-8 / UTF-8 BOM / UTF-16LE / UTF-16BE / Windows-1252 and normalizing
 //! `\r\n` / `\r` to `\n` without loading huge files into RAM.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
@@ -1377,7 +1378,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                 let tmp_arch = root.join(format!("h2n5_nested_{}_{seq}.rar", std::process::id()));
                 let _guard = TempFileGuard(tmp_arch.clone());
                 let mut f = File::create(&tmp_arch)?;
-                io::copy(entry_reader, &mut f)?;
+                copy_cancellable(entry_reader, &mut f, cancel)?;
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
@@ -1584,24 +1585,43 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
     if depth > MAX_ZIP_NEST_DEPTH {
         return Ok(0);
     }
-    let mut stack = vec![extracted_root.to_path_buf()];
+    const MAX_DIR_DEPTH: usize = 32;
+    let mut stack: Vec<(PathBuf, usize)> = vec![(extracted_root.to_path_buf(), 0)];
+    let mut visited: HashSet<PathBuf> = HashSet::new();
     let mut total = 0usize;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, dir_depth)) = stack.pop() {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
+        }
+        if dir_depth > MAX_DIR_DEPTH {
+            continue;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !visited.insert(canon_dir) {
+            continue;
         }
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|x| x.path()))
             .collect();
         entries.sort();
-        let mut subdirs = Vec::new();
+        let mut subdirs: Vec<(PathBuf, usize)> = Vec::new();
         for p in entries {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
             }
-            if p.is_dir() {
-                subdirs.push(p);
-            } else if p.is_file() {
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if dir_depth < MAX_DIR_DEPTH {
+                    subdirs.push((p, dir_depth + 1));
+                }
+            } else if meta.is_file() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if is_skippable_entry_name(name) {
                     continue;
@@ -1774,7 +1794,7 @@ pub fn stream_hands_from_zip_reader_in_dir<
                 let tmp_arch = root.join(format!("h2n5_nested_{}_{seq}.rar", std::process::id()));
                 let _guard = TempFileGuard(tmp_arch.clone());
                 let mut f = File::create(&tmp_arch)?;
-                io::copy(&mut entry, &mut f)?;
+                copy_cancellable(&mut entry, &mut f, cancel)?;
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
@@ -1866,18 +1886,40 @@ pub fn stream_hands_from_zip_reader<R: Read + Seek, F: FnMut(&SourceRef, String)
     Ok(total)
 }
 
+struct CancelReader<'a, R> {
+    inner: R,
+    cancel: Option<&'a AtomicBool>,
+    reads: usize,
+}
+
+impl<'a, R: Read> Read for CancelReader<'a, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.reads == 0 || (self.reads & 63) == 0 {
+            if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
+            }
+        }
+        self.reads = self.reads.wrapping_add(1);
+        self.inner.read(buf)
+    }
+}
+
 /// Stream all hands from a single file (`.txt`, `.xml`, `.gz`, `.zip`, `.rar`, `.7z`, including nested archives).
 pub fn stream_hands_from_file<F: FnMut(&SourceRef, String)>(
     path: &Path,
     mut on_hand: F,
 ) -> io::Result<usize> {
-    stream_hands_from_file_ref(path, &mut on_hand)
+    stream_hands_from_file_ref_with_cancel(path, None, &mut on_hand)
 }
 
-fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
+fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
     path: &Path,
+    cancel: Option<&AtomicBool>,
     on_hand: &mut F,
 ) -> io::Result<usize> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
+    }
     let lower = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -1886,7 +1928,26 @@ fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
 
     if lower.ends_with(".zip") {
         let file = File::open(path)?;
-        return stream_hands_from_zip_reader(BufReader::new(file), path, None, 0, on_hand);
+        let mut first_err: Option<io::Error> = None;
+        let total = stream_hands_from_zip_reader_with_cancel(
+            BufReader::new(file),
+            path,
+            None,
+            0,
+            cancel,
+            on_hand,
+            &mut |name, e| {
+                if first_err.is_none() {
+                    first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
+                }
+            },
+        )?;
+        if total == 0 {
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+        return Ok(total);
     }
     if lower.ends_with(".7z") {
         let file = File::open(path)?;
@@ -1897,7 +1958,7 @@ fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
             None,
             0,
             None,
-            None,
+            cancel,
             on_hand,
             &mut |name, e| {
                 if first_err.is_none() {
@@ -1913,14 +1974,14 @@ fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
         return Ok(total);
     }
     if is_external_archive_name(&lower) {
-        let extracted = extract_external_archive_to_temp(path, None)?;
+        let extracted = extract_external_archive_to_temp(path, cancel)?;
         let mut first_err: Option<io::Error> = None;
         let total = stream_hands_from_extracted_dir(
             extracted.path(),
             path,
             0,
             None,
-            None,
+            cancel,
             on_hand,
             &mut |name, e| {
                 if first_err.is_none() {
@@ -1937,7 +1998,11 @@ fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
     }
     if lower.ends_with(".gz") {
         let file = File::open(path)?;
-        let gz = MultiGzDecoder::new(BufReader::new(file));
+        let gz = MultiGzDecoder::new(BufReader::new(CancelReader {
+            inner: file,
+            cancel,
+            reads: 0,
+        }));
         if lower.ends_with(".zip.gz") {
             let mut first_err: Option<io::Error> = None;
             let total = stream_hands_from_zip_gz_reader_in_dir(
@@ -1946,7 +2011,7 @@ fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
                 None,
                 0,
                 None,
-                None,
+                cancel,
                 on_hand,
                 &mut |name, e| {
                     if first_err.is_none() {
@@ -1967,33 +2032,73 @@ fn stream_hands_from_file_ref<F: FnMut(&SourceRef, String)>(
 
     let file = File::open(path)?;
     let src_ref = SourceRef::file(path);
-    split_hands_stream(BufReader::with_capacity(256 * 1024, file), |h| {
-        on_hand(&src_ref, h)
-    })
+    split_hands_stream(
+        BufReader::with_capacity(
+            256 * 1024,
+            CancelReader {
+                inner: file,
+                cancel,
+                reads: 0,
+            },
+        ),
+        |h| on_hand(&src_ref, h),
+    )
 }
 
 /// Stream all hands from a file or recursively from a directory (sorted deterministically).
 pub fn stream_hands_from_path<F: FnMut(&SourceRef, String)>(
     path: &Path,
+    on_hand: F,
+) -> io::Result<usize> {
+    stream_hands_from_path_with_cancel(path, None, on_hand)
+}
+
+/// Stream all hands from a file or directory with symlink/cycle protection, bounded depth, and cancellation.
+pub fn stream_hands_from_path_with_cancel<F: FnMut(&SourceRef, String)>(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
     mut on_hand: F,
 ) -> io::Result<usize> {
-    if path.is_file() {
-        return stream_hands_from_file_ref(path, &mut on_hand);
+    const MAX_DIR_DEPTH: usize = 32;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
     }
-    let mut stack = vec![path.to_path_buf()];
+    if path.is_file() {
+        return stream_hands_from_file_ref_with_cancel(path, cancel, &mut on_hand);
+    }
+    let mut visited: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(path.to_path_buf(), 0usize)];
     let mut total = 0usize;
-    while let Some(dir) = stack.pop() {
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
+        }
+        let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited.insert(canon) {
+            continue;
+        }
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)?
             .filter_map(|e| e.ok().map(|x| x.path()))
             .collect();
         entries.sort();
         for p in entries {
-            if p.is_dir() {
-                stack.push(p);
-            } else if p.is_file() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "import cancelled"));
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_DIR_DEPTH {
+                    stack.push((p, depth + 1));
+                }
+            } else if meta.is_file() {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !is_skippable_entry_name(name) {
-                    total += stream_hands_from_file_ref(&p, &mut on_hand)?;
+                    total += stream_hands_from_file_ref_with_cancel(&p, cancel, &mut on_hand)?;
                 }
             }
         }
@@ -2294,5 +2399,35 @@ Registered players : 2205
             n >= 100_000,
             "expected >100k hands in AUGUST_IPOKER.7z, got {n}"
         );
+    }
+
+    #[test]
+    fn wave4_stream_hands_from_path_with_cancel_stops_promptly() {
+        let dir = std::env::temp_dir().join(format!("pd_archive_cancel_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let two_hands = "PokerStars Hand #1001: Hold'em No Limit ($0.50/$1.00)\nTable 'A' 6-max\n\n\nPokerStars Hand #1002: Hold'em No Limit ($0.50/$1.00)\nTable 'A' 6-max\n";
+        std::fs::write(dir.join("a.txt"), two_hands).unwrap();
+        std::fs::write(dir.join("b.txt"), two_hands).unwrap();
+
+        let pre_cancel = std::sync::atomic::AtomicBool::new(true);
+        let err1 = stream_hands_from_path_with_cancel(&dir, Some(&pre_cancel), |_, _| {})
+            .expect_err("pre-cancelled traversal must fail");
+        assert_eq!(err1.kind(), io::ErrorKind::Interrupted);
+
+        let mid_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut count = 0usize;
+        let err2 = stream_hands_from_path_with_cancel(&dir, Some(&mid_cancel), |_, _| {
+            count += 1;
+            if count == 1 {
+                mid_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        })
+        .expect_err("mid-traversal cancellation must stop before reading remaining files");
+        assert_eq!(err2.kind(), io::ErrorKind::Interrupted);
+        assert!(count >= 1 && count < 4, "expected early cancel stop (< 4 hands), got {count}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

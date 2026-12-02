@@ -4,6 +4,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -241,6 +242,7 @@ CREATE TABLE IF NOT EXISTS players (
     UNIQUE(room_id, name)
 );
 CREATE INDEX IF NOT EXISTS idx_players_name ON players(name);
+CREATE INDEX IF NOT EXISTS idx_players_name_nocase ON players(name COLLATE NOCASE);
 
 CREATE TABLE IF NOT EXISTS uploads (
     upload_id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -470,6 +472,10 @@ impl MetaStore {
                  PRAGMA mmap_size = 268435456;",
             )?;
             conn.execute_batch(SCHEMA_SQL)?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_players_name_nocase ON players(name COLLATE NOCASE)",
+                [],
+            )?;
         } else {
             let _ = conn.execute_batch(
                 "PRAGMA cache_size = -32768;
@@ -538,19 +544,32 @@ impl MetaStore {
     }
 
     pub fn load_all_players(&self) -> Result<Vec<PlayerInfo>> {
+        self.load_all_players_cancellable(None)
+    }
+
+    pub fn load_all_players_cancellable(
+        &self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<PlayerInfo>> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(StorageError::Cancelled);
+        }
         let conn = self.conn();
         let mut stmt = conn
             .prepare("SELECT player_id, room_id, name FROM players ORDER BY player_id")?;
-        let rows = stmt.query_map([], |r| {
-            Ok(PlayerInfo {
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        let mut idx = 0usize;
+        while let Some(r) = rows.next()? {
+            if (idx & 4095) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(StorageError::Cancelled);
+            }
+            out.push(PlayerInfo {
                 player_id: r.get::<_, i64>(0)? as u64,
                 room_id: r.get::<_, i64>(1)? as u8,
                 name: r.get(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+            });
+            idx += 1;
         }
         Ok(out)
     }
@@ -1701,10 +1720,11 @@ impl MetaStore {
         if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
             return self.list_research_run_folders();
         }
-        let existing_saved: Vec<String> = {
-            let conn = self.conn();
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
             let rows: Vec<(i64, String)> = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare("SELECT run_id, folder FROM research_runs WHERE folder != ''")?;
                 let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
                 let mut acc = Vec::new();
@@ -1718,33 +1738,32 @@ impl MetaStore {
                 if let Some(updated) =
                     crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
                 {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE research_runs SET folder = ?1 WHERE run_id = ?2",
                         params![updated, rid],
                     )?;
                 }
             }
-            self.read_db_setting_conn(&conn, "research_run_folders_json")?
+            let existing_saved: Vec<String> = self
+                .read_db_setting_conn(&tx, "research_run_folders_json")?
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                .unwrap_or_default()
-        };
-        let mut set = std::collections::BTreeSet::new();
-        for f in existing_saved {
-            let fn_norm = crate::config_store::normalize_folder_path(&f);
-            let updated = crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
-                .unwrap_or(fn_norm);
-            for anc in crate::config_store::folder_ancestors(&updated) {
+                .unwrap_or_default();
+            let mut set = std::collections::BTreeSet::new();
+            for f in existing_saved {
+                let fn_norm = crate::config_store::normalize_folder_path(&f);
+                let updated = crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
+                    .unwrap_or(fn_norm);
+                for anc in crate::config_store::folder_ancestors(&updated) {
+                    set.insert(anc);
+                }
+            }
+            for anc in crate::config_store::folder_ancestors(&new_norm) {
                 set.insert(anc);
             }
-        }
-        for anc in crate::config_store::folder_ancestors(&new_norm) {
-            set.insert(anc);
-        }
-        let out: Vec<String> = set.into_iter().collect();
-        let json = serde_json::to_string(&out)?;
-        {
-            let conn = self.conn();
-            self.write_db_setting_conn(&conn, "research_run_folders_json", &json)?;
+            let out: Vec<String> = set.into_iter().collect();
+            let json = serde_json::to_string(&out)?;
+            self.write_db_setting_conn(&tx, "research_run_folders_json", &json)?;
+            tx.commit()?;
         }
         self.list_research_run_folders()
     }
@@ -1755,10 +1774,11 @@ impl MetaStore {
             return self.list_research_run_folders();
         }
         let parent = crate::config_store::parent_folder(&target);
-        let existing_saved: Vec<String> = {
-            let conn = self.conn();
+        {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
             let rows: Vec<(i64, String)> = {
-                let mut stmt = conn
+                let mut stmt = tx
                     .prepare("SELECT run_id, folder FROM research_runs WHERE folder != ''")?;
                 let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
                 let mut acc = Vec::new();
@@ -1772,33 +1792,32 @@ impl MetaStore {
                 if let Some(updated) =
                     crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
                 {
-                    conn.execute(
+                    tx.execute(
                         "UPDATE research_runs SET folder = ?1 WHERE run_id = ?2",
                         params![updated, rid],
                     )?;
                 }
             }
-            self.read_db_setting_conn(&conn, "research_run_folders_json")?
+            let existing_saved: Vec<String> = self
+                .read_db_setting_conn(&tx, "research_run_folders_json")?
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
-                .unwrap_or_default()
-        };
-        let mut set = std::collections::BTreeSet::new();
-        for f in existing_saved {
-            let fn_norm = crate::config_store::normalize_folder_path(&f);
-            if fn_norm == target {
-                continue;
+                .unwrap_or_default();
+            let mut set = std::collections::BTreeSet::new();
+            for f in existing_saved {
+                let fn_norm = crate::config_store::normalize_folder_path(&f);
+                if fn_norm == target {
+                    continue;
+                }
+                let updated = crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
+                    .unwrap_or(fn_norm);
+                for anc in crate::config_store::folder_ancestors(&updated) {
+                    set.insert(anc);
+                }
             }
-            let updated = crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
-                .unwrap_or(fn_norm);
-            for anc in crate::config_store::folder_ancestors(&updated) {
-                set.insert(anc);
-            }
-        }
-        let out: Vec<String> = set.into_iter().collect();
-        let json = serde_json::to_string(&out)?;
-        {
-            let conn = self.conn();
-            self.write_db_setting_conn(&conn, "research_run_folders_json", &json)?;
+            let out: Vec<String> = set.into_iter().collect();
+            let json = serde_json::to_string(&out)?;
+            self.write_db_setting_conn(&tx, "research_run_folders_json", &json)?;
+            tx.commit()?;
         }
         self.list_research_run_folders()
     }

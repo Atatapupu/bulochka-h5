@@ -10,10 +10,10 @@ mod ingest;
 
 use pd_antifraud::{
     compare_players_in_db, detect_account_changes, detect_chipdump_softplay, detect_coseat,
-    evaluate_and_save_dynamic_cohort, evaluate_dynamic_cohort, evaluate_player_portrait,
-    load_or_builtin_profile, parse_cohort_rule_expr, run_profile, AccountChangeConfig,
-    AntiFraudProfile, ChipdumpSoftplayConfig, CohortRule, CoseatConfig, RunProfileOptions,
-    SimilarityConfig,
+    evaluate_and_save_dynamic_cohort_cancellable, evaluate_dynamic_cohort_cancellable,
+    evaluate_player_portrait, load_or_builtin_profile, parse_cohort_rule_expr,
+    run_profile_cancellable, AccountChangeConfig, AntiFraudProfile, ChipdumpSoftplayConfig,
+    CohortRule, CoseatConfig, RunProfileOptions, SimilarityConfig,
 };
 use pd_h2n::{
     apply_stat_to_popup, compile_h2n_popup, default_metric_for_stat, import_popup_from_config,
@@ -26,19 +26,22 @@ use pd_model::{
 };
 use pd_stats::{
     build_plain_stat_from_spec, canonical_pack, compile_custom_stat_spec_into_registry,
-    compile_custom_stats_two_pass, compute_cell_distribution,
-    compute_cell_distribution_with_hands, default_registry, portrait_cubes_pack,
-    query_stat_hands, query_stat_hands_with_minus_set, CellDistributionRequest,
-    CustomStatStoredSpec, DrilldownFilter, ExpressionBuilderSpec, ExpressionStatDef, HandSet,
-    InlineDrilldownSpec, PlainBuilderSpec, QueryFilter, SizingBasis, StatDef, StatEngine,
-    StatRegistry, StatValueMode, Subject,
+    compile_custom_stats_two_pass, compute_cell_distribution_cancellable,
+    compute_cell_distribution_with_hands_cancellable, default_registry, portrait_cubes_pack,
+    query_stat_hands_cancellable, query_stat_hands_with_minus_set_cancellable,
+    CellDistributionRequest, CustomStatStoredSpec, DrilldownFilter, ExpressionBuilderSpec,
+    ExpressionStatDef, HandSet, InlineDrilldownSpec, PlainBuilderSpec, QueryFilter, SizingBasis,
+    StatDef, StatEngine, StatRegistry, StatValueMode, Subject,
 };
 use pd_storage::{default_global_config_path, CustomStatRecord, Database, GlobalConfigStore};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 pub const PD_ABI_VERSION: u32 = 1;
@@ -60,13 +63,102 @@ fn clear_last_error() {
     });
 }
 
-/// Opaque C handle wrapping a live `pd_storage::Database`.
+fn panic_payload_msg(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn ffi_guard_json<F: FnOnce() -> *mut c_char>(fn_name: &str, f: F) -> *mut c_char {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(ptr) => ptr,
+        Err(payload) => err_json(format!("{fn_name} panicked: {}", panic_payload_msg(payload))),
+    }
+}
+
+fn ffi_guard_i32<F: FnOnce() -> i32>(fn_name: &str, f: F) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            set_last_error(format!("{fn_name} panicked: {}", panic_payload_msg(payload)));
+            -1
+        }
+    }
+}
+
+fn ffi_guard_i64<F: FnOnce() -> i64>(fn_name: &str, f: F) -> i64 {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            set_last_error(format!("{fn_name} panicked: {}", panic_payload_msg(payload)));
+            -1
+        }
+    }
+}
+
+fn ffi_guard_ptr<T, F: FnOnce() -> *mut T>(fn_name: &str, f: F) -> *mut T {
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(p) => p,
+        Err(payload) => {
+            set_last_error(format!("{fn_name} panicked: {}", panic_payload_msg(payload)));
+            ptr::null_mut()
+        }
+    }
+}
+
+fn ffi_guard_void<F: FnOnce()>(fn_name: &str, f: F) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
+        set_last_error(format!("{fn_name} panicked: {}", panic_payload_msg(payload)));
+    }
+}
+
+/// Opaque C handle wrapping a thread-safe `RwLock<pd_storage::Database>`.
 pub struct PdDbHandle {
-    db: Database,
+    db: RwLock<Database>,
+}
+
+/// Opaque cooperative cancellation token shared safely across threads.
+pub struct PdCancelToken {
+    flag: Arc<AtomicBool>,
+}
+
+fn read_db<'a>(
+    db: *mut PdDbHandle,
+    fn_name: &str,
+) -> Result<std::sync::RwLockReadGuard<'a, Database>, String> {
+    let Some(handle) = (unsafe { db.as_ref() }) else {
+        return Err(format!("{fn_name}: null db handle"));
+    };
+    handle
+        .db
+        .read()
+        .map_err(|_| format!("{fn_name}: database RwLock poisoned"))
+}
+
+fn write_db<'a>(
+    db: *mut PdDbHandle,
+    fn_name: &str,
+) -> Result<std::sync::RwLockWriteGuard<'a, Database>, String> {
+    let Some(handle) = (unsafe { db.as_ref() }) else {
+        return Err(format!("{fn_name}: null db handle"));
+    };
+    handle
+        .db
+        .write()
+        .map_err(|_| format!("{fn_name}: database RwLock poisoned"))
+}
+
+fn cancel_flag_from_ptr(tok: *const PdCancelToken) -> Option<Arc<AtomicBool>> {
+    unsafe { tok.as_ref() }.map(|t| Arc::clone(&t.flag))
 }
 
 /// Zero-copy `#[repr(C)]` item delivered in batches to [`pd_iter_player_hands`] callbacks.
-/// `hand` and `events` point directly into the `mmap`-mapped segment files with zero copies.
+/// `hand` and `events` pointers reference ephemeral segment/block buffers valid STRICTLY
+/// during the callback invocation — copy needed values before returning.
 #[repr(C)]
 pub struct PdPlayerHandBatchItem {
     pub hand: *const HandRec,
@@ -86,7 +178,8 @@ pub type PdPlayerHandBatchCb = extern "C" fn(
 
 /// Zero-copy `#[repr(C)]` whole-hand item delivered in batches to [`pd_iter_hands`] callbacks.
 /// Gives direct access to `hand`, ALL seated `players[0..player_count]` (ordered by `seat_idx`),
-/// and `events[0..event_count]` in bounded ~30 MB ephemeral RAM (ideal for multi-player / cluster researches).
+/// and `events[0..event_count]` in bounded ~30 MB ephemeral RAM.
+/// Pointers (`hand`, `players`, `events`) are valid STRICTLY during the callback invocation.
 #[repr(C)]
 pub struct PdHandBatchItem {
     pub hand: *const HandRec,
@@ -112,6 +205,17 @@ fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
     }
     // SAFETY: Caller passes valid NUL-terminated UTF-8 C string.
     unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+fn cstr_to_opt_str<'a>(ptr: *const c_char, arg_name: &str) -> Result<Option<&'a str>, String> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: Caller passes valid NUL-terminated C string.
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .map(Some)
+        .map_err(|_| format!("{arg_name} is not valid UTF-8"))
 }
 
 fn into_c_string(s: String) -> *mut c_char {
@@ -241,59 +345,112 @@ pub extern "C" fn pd_last_error() -> *const c_char {
 /// Free a UTF-8 JSON string returned by any `pd_*_json` function. Safe to call with `NULL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_free_string(ptr: *mut c_char) {
-    if !ptr.is_null() {
-        // SAFETY: Pointer was allocated by `CString::into_raw` inside this DLL.
-        unsafe {
-            let _ = CString::from_raw(ptr);
+    ffi_guard_void("pd_free_string", || {
+        if !ptr.is_null() {
+            // SAFETY: Pointer was allocated by `CString::into_raw` inside this DLL.
+            unsafe {
+                let _ = CString::from_raw(ptr);
+            }
         }
-    }
+    });
+}
+
+/// Create a cooperative cancellation token for long-running C ABI calls. Free via [`pd_cancel_token_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_cancel_token_new() -> *mut PdCancelToken {
+    ffi_guard_ptr("pd_cancel_token_new", || {
+        Box::into_raw(Box::new(PdCancelToken {
+            flag: Arc::new(AtomicBool::new(false)),
+        }))
+    })
+}
+
+/// Signal cancellation on `tok`. Safe to call from any thread while a cancellable C ABI call runs.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_cancel_token_cancel(tok: *mut PdCancelToken) {
+    ffi_guard_void("pd_cancel_token_cancel", || {
+        if let Some(t) = unsafe { tok.as_ref() } {
+            t.flag.store(true, Ordering::SeqCst);
+        }
+    });
+}
+
+/// Returns `1` if `tok` has been cancelled, `0` otherwise (or `-1` on panic).
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_cancel_token_is_cancelled(tok: *const PdCancelToken) -> i32 {
+    ffi_guard_i32("pd_cancel_token_is_cancelled", || {
+        if unsafe { tok.as_ref() }.is_some_and(|t| t.flag.load(Ordering::Relaxed)) {
+            1
+        } else {
+            0
+        }
+    })
+}
+
+/// Free a cancellation token allocated by [`pd_cancel_token_new`]. Safe to call with `NULL`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_cancel_token_free(tok: *mut PdCancelToken) {
+    ffi_guard_void("pd_cancel_token_free", || {
+        if !tok.is_null() {
+            // SAFETY: Allocated via `Box::into_raw` in `pd_cancel_token_new`.
+            unsafe {
+                let _ = Box::from_raw(tok);
+            }
+        }
+    });
 }
 
 /// Open (or create when `read_only == 0`) a `.pddb` directory. Returns `NULL` on failure.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_open_db(path: *const c_char, read_only: i32) -> *mut PdDbHandle {
-    clear_last_error();
-    let Some(path_str) = cstr_to_str(path) else {
-        set_last_error("pd_open_db: path is null or invalid UTF-8");
-        return ptr::null_mut();
-    };
-    let res = if read_only != 0 {
-        Database::open_read_only(path_str)
-    } else {
-        Database::open_or_create(path_str)
-    };
-    match res {
-        Ok(db) => Box::into_raw(Box::new(PdDbHandle { db })),
-        Err(e) => {
-            set_last_error(format!("pd_open_db failed for '{path_str}': {e}"));
-            ptr::null_mut()
+    ffi_guard_ptr("pd_open_db", || {
+        clear_last_error();
+        let Some(path_str) = cstr_to_str(path) else {
+            set_last_error("pd_open_db: path is null or invalid UTF-8");
+            return ptr::null_mut();
+        };
+        let res = if read_only != 0 {
+            Database::open_read_only(path_str)
+        } else {
+            Database::open_or_create(path_str)
+        };
+        match res {
+            Ok(db) => Box::into_raw(Box::new(PdDbHandle { db: RwLock::new(db) })),
+            Err(e) => {
+                set_last_error(format!("pd_open_db failed for '{path_str}': {e}"));
+                ptr::null_mut()
+            }
         }
-    }
+    })
 }
 
 /// Close a `.pddb` handle and release all `mmap` and SQLite resources. Safe to call with `NULL`.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_close_db(db: *mut PdDbHandle) {
-    if !db.is_null() {
-        // SAFETY: Allocated via `Box::into_raw` in `pd_open_db`.
-        unsafe {
-            let _ = Box::from_raw(db);
+    ffi_guard_void("pd_close_db", || {
+        if !db.is_null() {
+            // SAFETY: Allocated via `Box::into_raw` in `pd_open_db`.
+            unsafe {
+                let _ = Box::from_raw(db);
+            }
         }
-    }
+    });
 }
 
 /// Return struct sizes in bytes (`HandRec`, `PlayerHandRec`, `EventV2Rec`, `PdPlayerHandBatchItem`)
 /// so Python `ctypes` bindings self-verify exact ABI layout at load time.
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_struct_sizes_json() -> *mut c_char {
-    ok_value(serde_json::json!({
-        "abi_version": PD_ABI_VERSION,
-        "hand_rec": std::mem::size_of::<HandRec>(),
-        "player_hand_rec": std::mem::size_of::<PlayerHandRec>(),
-        "event_v2_rec": std::mem::size_of::<EventV2Rec>(),
-        "batch_item": std::mem::size_of::<PdPlayerHandBatchItem>(),
-        "hand_batch_item": std::mem::size_of::<PdHandBatchItem>(),
-    }))
+    ffi_guard_json("pd_struct_sizes_json", || {
+        ok_value(serde_json::json!({
+            "abi_version": PD_ABI_VERSION,
+            "hand_rec": std::mem::size_of::<HandRec>(),
+            "player_hand_rec": std::mem::size_of::<PlayerHandRec>(),
+            "event_v2_rec": std::mem::size_of::<EventV2Rec>(),
+            "batch_item": std::mem::size_of::<PdPlayerHandBatchItem>(),
+            "hand_batch_item": std::mem::size_of::<PdHandBatchItem>(),
+        }))
+    })
 }
 
 // ============================================================================
@@ -302,18 +459,21 @@ pub extern "C" fn pd_struct_sizes_json() -> *mut c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_db_summary_json(db: *mut PdDbHandle) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_db_summary_json: null db handle");
-    };
-    match handle.db.stats_summary() {
-        Ok(summary) => ok_value(serde_json::json!({
-            "ok": true,
-            "summary": summary,
-            "db_snapshot_sig": handle.db.db_snapshot_sig(),
-            "read_only": handle.db.is_read_only(),
-        })),
-        Err(e) => err_json(format!("stats_summary failed: {e}")),
-    }
+    ffi_guard_json("pd_db_summary_json", || {
+        let db_guard = match read_db(db, "pd_db_summary_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        match db_guard.stats_summary() {
+            Ok(summary) => ok_value(serde_json::json!({
+                "ok": true,
+                "summary": summary,
+                "db_snapshot_sig": db_guard.db_snapshot_sig(),
+                "read_only": db_guard.is_read_only(),
+            })),
+            Err(e) => err_json(format!("stats_summary failed: {e}")),
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -324,60 +484,67 @@ pub extern "C" fn pd_list_players_json(
     limit: u32,
     offset: u32,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_list_players_json: null db handle");
-    };
-    let room_filter = if room_id >= 0 {
-        Some(Room::from_u8(room_id as u8))
-    } else {
-        None
-    };
-    let q = cstr_to_str(query).filter(|s| !s.is_empty());
-    let lim = if limit == 0 { 100 } else { limit as usize };
-    match handle.db.list_players(room_filter, q, lim, offset as usize) {
-        Ok(list) => {
-            let players: Vec<Value> = list
-                .into_iter()
-                .map(|p| {
-                    let hands = handle.db.player_hand_count(p.player_id);
-                    serde_json::json!({
-                        "player_id": p.player_id,
-                        "room_id": p.room_id,
-                        "room": Room::from_u8(p.room_id).as_str(),
-                        "name": p.name,
-                        "hands": hands,
+    ffi_guard_json("pd_list_players_json", || {
+        let db_guard = match read_db(db, "pd_list_players_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let room_filter = if room_id >= 0 {
+            Some(Room::from_u8(room_id as u8))
+        } else {
+            None
+        };
+        let q = cstr_to_str(query).filter(|s| !s.is_empty());
+        let lim = if limit == 0 { 100 } else { limit as usize };
+        match db_guard.list_players(room_filter, q, lim, offset as usize) {
+            Ok(list) => {
+                let players: Vec<Value> = list
+                    .into_iter()
+                    .map(|p| {
+                        let hands = db_guard.player_hand_count(p.player_id);
+                        serde_json::json!({
+                            "player_id": p.player_id,
+                            "room_id": p.room_id,
+                            "room": Room::from_u8(p.room_id).as_str(),
+                            "name": p.name,
+                            "hands": hands,
+                        })
                     })
-                })
-                .collect();
-            ok_value(serde_json::json!({
-                "ok": true,
-                "count": players.len(),
-                "players": players,
-            }))
+                    .collect();
+                ok_value(serde_json::json!({
+                    "ok": true,
+                    "count": players.len(),
+                    "players": players,
+                }))
+            }
+            Err(e) => err_json(format!("list_players failed: {e}")),
         }
-        Err(e) => err_json(format!("list_players failed: {e}")),
-    }
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pd_import_path_json(
+fn impl_import_path_json(
     db: *mut PdDbHandle,
     path: *const c_char,
     compute_allin_ev_flag: i32,
     threads: u32,
+    cancel_tok: *const PdCancelToken,
+    fn_name: &str,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_mut() }) else {
-        return err_json("pd_import_path_json: null db handle");
-    };
     let Some(path_str) = cstr_to_str(path) else {
-        return err_json("pd_import_path_json: path is null or invalid UTF-8");
+        return err_json(format!("{fn_name}: path is null or invalid UTF-8"));
     };
     let n_threads = if threads == 0 { 4 } else { threads as usize };
-    match ingest::import_path_into_db(
-        &mut handle.db,
+    let cancel_flag = cancel_flag_from_ptr(cancel_tok);
+    let mut db_guard = match write_db(db, fn_name) {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
+    };
+    match ingest::import_path_into_db_with_cancel(
+        &mut db_guard,
         Path::new(path_str),
         compute_allin_ev_flag != 0,
         n_threads,
+        cancel_flag.as_deref(),
     ) {
         Ok(rep) => ok_value(serde_json::json!({
             "ok": true,
@@ -388,34 +555,81 @@ pub extern "C" fn pd_import_path_json(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pd_import_path_json(
+    db: *mut PdDbHandle,
+    path: *const c_char,
+    compute_allin_ev_flag: i32,
+    threads: u32,
+) -> *mut c_char {
+    ffi_guard_json("pd_import_path_json", || {
+        impl_import_path_json(
+            db,
+            path,
+            compute_allin_ev_flag,
+            threads,
+            ptr::null(),
+            "pd_import_path_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_import_path_cancellable_json(
+    db: *mut PdDbHandle,
+    path: *const c_char,
+    compute_allin_ev_flag: i32,
+    threads: u32,
+    cancel_tok: *const PdCancelToken,
+) -> *mut c_char {
+    ffi_guard_json("pd_import_path_cancellable_json", || {
+        impl_import_path_json(
+            db,
+            path,
+            compute_allin_ev_flag,
+            threads,
+            cancel_tok,
+            "pd_import_path_cancellable_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pd_rollback_upload(db: *mut PdDbHandle, upload_id: u32) -> i32 {
-    clear_last_error();
-    let Some(handle) = (unsafe { db.as_mut() }) else {
-        set_last_error("pd_rollback_upload: null db handle");
-        return -1;
-    };
-    match handle.db.rollback_upload(upload_id) {
-        Ok(true) => 1,
-        Ok(false) => 0,
-        Err(e) => {
-            set_last_error(format!("rollback_upload failed: {e}"));
-            -1
+    ffi_guard_i32("pd_rollback_upload", || {
+        clear_last_error();
+        let mut db_guard = match write_db(db, "pd_rollback_upload") {
+            Ok(g) => g,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
+        match db_guard.rollback_upload(upload_id) {
+            Ok(true) => 1,
+            Ok(false) => 0,
+            Err(e) => {
+                set_last_error(format!("rollback_upload failed: {e}"));
+                -1
+            }
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_compact_db_json(db: *mut PdDbHandle) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_mut() }) else {
-        return err_json("pd_compact_db_json: null db handle");
-    };
-    match handle.db.compact_segments() {
-        Ok(rep) => ok_value(serde_json::json!({
-            "ok": true,
-            "report": rep,
-        })),
-        Err(e) => err_json(format!("compact_segments failed: {e}")),
-    }
+    ffi_guard_json("pd_compact_db_json", || {
+        let mut db_guard = match write_db(db, "pd_compact_db_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        match db_guard.compact_segments() {
+            Ok(rep) => ok_value(serde_json::json!({
+                "ok": true,
+                "report": rep,
+            })),
+            Err(e) => err_json(format!("compact_segments failed: {e}")),
+        }
+    })
 }
 
 // ============================================================================
@@ -435,164 +649,247 @@ pub extern "C" fn pd_iter_player_hands(
     cb: Option<PdPlayerHandBatchCb>,
     user_data: *mut c_void,
 ) -> i64 {
-    clear_last_error();
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        set_last_error("pd_iter_player_hands: null db handle");
-        return -1;
-    };
-    let Some(callback) = cb else {
-        set_last_error("pd_iter_player_hands: null callback");
-        return -1;
-    };
-
-    let cap = if batch_size == 0 {
-        1024usize
-    } else {
-        (batch_size as usize).clamp(1, 65_536)
-    };
-    let mut batch: Vec<PdPlayerHandBatchItem> = Vec::with_capacity(cap);
-    let mut total: i64 = 0;
-    let mut stopped = false;
-
-    let flush = |batch: &mut Vec<PdPlayerHandBatchItem>, total: &mut i64, stopped: &mut bool| {
-        if batch.is_empty() || *stopped {
-            return;
-        }
-        let n = batch.len();
-        let rc = callback(batch.as_ptr(), n, user_data);
-        *total += n as i64;
-        batch.clear();
-        if rc != 0 {
-            *stopped = true;
-        }
-    };
-
-    if player_id != 0 {
-        for seg in handle.db.segments() {
-            let hdr = seg.header();
-            if hdr.upload_id != 0 && handle.db.is_upload_tombstoned(hdr.upload_id) {
-                continue;
+    ffi_guard_i64("pd_iter_player_hands", || {
+        clear_last_error();
+        let db_guard = match read_db(db, "pd_iter_player_hands") {
+            Ok(g) => g,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
             }
-            if seg.player_csr_entry(player_id).is_none() {
-                continue;
+        };
+        let Some(callback) = cb else {
+            set_last_error("pd_iter_player_hands: null callback");
+            return -1;
+        };
+
+        let cap = if batch_size == 0 {
+            1024usize
+        } else {
+            (batch_size as usize).clamp(1, 65_536)
+        };
+        let mut batch: Vec<PdPlayerHandBatchItem> = Vec::with_capacity(cap);
+        let mut total: i64 = 0;
+        let mut stopped = false;
+
+        let flush = |batch: &mut Vec<PdPlayerHandBatchItem>, total: &mut i64, stopped: &mut bool| {
+            if batch.is_empty() || *stopped {
+                return;
             }
-            let seg_id = hdr.segment_id;
-            let hands = seg.hands();
-            let recs = match seg.read_player_hands_ephemeral(player_id) {
-                Ok(v) => v,
-                Err(e) => {
-                    set_last_error(format!("read_player_hands_ephemeral failed: {e}"));
-                    return -1;
-                }
-            };
-            let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
-            for raw_rec in recs {
-                if handle.db.is_upload_tombstoned(raw_rec.upload_id) {
+            let n = batch.len();
+            let rc = callback(batch.as_ptr(), n, user_data);
+            *total += n as i64;
+            batch.clear();
+            if rc != 0 {
+                *stopped = true;
+            }
+        };
+
+        if player_id != 0 {
+            for seg in db_guard.segments() {
+                let hdr = seg.header();
+                if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
                     continue;
                 }
-                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                    continue;
-                };
-                if handle.db.is_upload_tombstoned(hand.upload_id) {
+                if seg.player_csr_entry(player_id).is_none() {
                     continue;
                 }
-                let mut rec = raw_rec;
-                handle.db.apply_card_overlay(&mut rec);
-                let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
-                    // Flush pending batch BEFORE replacing `cur_blk` so event pointers stay valid!
-                    flush(&mut batch, &mut total, &mut stopped);
-                    if stopped {
-                        break;
-                    }
-                    cur_blk = match seg.read_event_block_ephemeral(b_idx) {
-                        Ok(opt) => opt.map(|(_, _, base_off, buf)| (b_idx, base_off, buf)),
-                        Err(e) => {
-                            set_last_error(format!("read_event_block_ephemeral failed: {e}"));
-                            return -1;
-                        }
-                    };
-                }
-                let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                    &[]
-                } else if let Some((_, base_off, ref buf)) = cur_blk {
-                    let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                    let e_off = s_off.saturating_add(hand.event_count as usize);
-                    buf.get(s_off..e_off).unwrap_or(&[])
-                } else {
-                    &[]
-                };
-                batch.push(PdPlayerHandBatchItem {
-                    hand: hand as *const HandRec,
-                    events: ev_slice.as_ptr(),
-                    event_count: ev_slice.len() as u32,
-                    segment_id: seg_id,
-                    player: rec,
-                });
-                if batch.len() >= cap {
-                    flush(&mut batch, &mut total, &mut stopped);
-                    if stopped {
-                        break;
-                    }
-                }
-            }
-            flush(&mut batch, &mut total, &mut stopped);
-            if stopped {
-                break;
-            }
-        }
-    } else {
-        for seg in handle.db.segments() {
-            let hdr = seg.header();
-            if hdr.upload_id != 0 && handle.db.is_upload_tombstoned(hdr.upload_id) {
-                continue;
-            }
-            let seg_id = hdr.segment_id;
-            let hands = seg.hands();
-            if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
-                let players_buf = match seg.read_all_player_hands_ephemeral() {
+                let seg_id = hdr.segment_id;
+                let hands = seg.hands();
+                let recs = match seg.read_player_hands_ephemeral(player_id) {
                     Ok(v) => v,
                     Err(e) => {
-                        set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                        set_last_error(format!("read_player_hands_ephemeral failed: {e}"));
                         return -1;
                     }
                 };
-                let n_blocks = seg.event_block_count();
-                for blk_idx in 0..n_blocks {
-                    let Some((h_start, h_end, base_ev_off, ev_buf)) =
-                        (match seg.read_event_block_ephemeral(blk_idx) {
-                            Ok(opt) => opt,
+                let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
+                for raw_rec in recs {
+                    if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
+                        continue;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        continue;
+                    };
+                    if db_guard.is_upload_tombstoned(hand.upload_id) {
+                        continue;
+                    }
+                    let mut rec = raw_rec;
+                    db_guard.apply_card_overlay(&mut rec);
+                    let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
+                    if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
+                        // Flush pending batch BEFORE replacing `cur_blk` so event pointers stay valid!
+                        flush(&mut batch, &mut total, &mut stopped);
+                        if stopped {
+                            break;
+                        }
+                        cur_blk = match seg.read_event_block_ephemeral(b_idx) {
+                            Ok(opt) => opt.map(|(_, _, base_off, buf)| (b_idx, base_off, buf)),
                             Err(e) => {
                                 set_last_error(format!("read_event_block_ephemeral failed: {e}"));
                                 return -1;
                             }
-                        })
-                    else {
-                        continue;
-                    };
-                    for h_idx in h_start..h_end {
-                        let hand = &hands[h_idx];
-                        if handle.db.is_upload_tombstoned(hand.upload_id) {
-                            continue;
-                        }
-                        let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                            &[]
-                        } else {
-                            let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
-                            let re = rs.saturating_add(hand.event_count as usize);
-                            ev_buf.get(rs..re).unwrap_or(&[])
                         };
-                        let p_start = hp_offsets[h_idx] as usize;
-                        let p_end = hp_offsets[h_idx + 1] as usize;
-                        for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
-                            let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                    }
+                    let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                        &[]
+                    } else if let Some((_, base_off, ref buf)) = cur_blk {
+                        let s_off = hand.event_offset.saturating_sub(base_off) as usize;
+                        let e_off = s_off.saturating_add(hand.event_count as usize);
+                        buf.get(s_off..e_off).unwrap_or(&[])
+                    } else {
+                        &[]
+                    };
+                    batch.push(PdPlayerHandBatchItem {
+                        hand: hand as *const HandRec,
+                        events: ev_slice.as_ptr(),
+                        event_count: ev_slice.len() as u32,
+                        segment_id: seg_id,
+                        player: rec,
+                    });
+                    if batch.len() >= cap {
+                        flush(&mut batch, &mut total, &mut stopped);
+                        if stopped {
+                            break;
+                        }
+                    }
+                }
+                flush(&mut batch, &mut total, &mut stopped);
+                if stopped {
+                    break;
+                }
+            }
+        } else {
+            for seg in db_guard.segments() {
+                let hdr = seg.header();
+                if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
+                    continue;
+                }
+                let seg_id = hdr.segment_id;
+                let hands = seg.hands();
+                if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+                    let players_buf = match seg.read_all_player_hands_ephemeral() {
+                        Ok(v) => v,
+                        Err(e) => {
+                            set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                            return -1;
+                        }
+                    };
+                    let n_blocks = seg.event_block_count();
+                    for blk_idx in 0..n_blocks {
+                        let Some((h_start, h_end, base_ev_off, ev_buf)) =
+                            (match seg.read_event_block_ephemeral(blk_idx) {
+                                Ok(opt) => opt,
+                                Err(e) => {
+                                    set_last_error(format!("read_event_block_ephemeral failed: {e}"));
+                                    return -1;
+                                }
+                            })
+                        else {
+                            continue;
+                        };
+                        for h_idx in h_start..h_end {
+                            let Some(hand) = hands.get(h_idx) else {
                                 continue;
                             };
-                            if handle.db.is_upload_tombstoned(raw_rec.upload_id) {
+                            if db_guard.is_upload_tombstoned(hand.upload_id) {
+                                continue;
+                            }
+                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                                &[]
+                            } else {
+                                let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
+                                let re = rs.saturating_add(hand.event_count as usize);
+                                ev_buf.get(rs..re).unwrap_or(&[])
+                            };
+                            let (Some(&p_start_u64), Some(&p_end_u64)) = (
+                                hp_offsets.get(h_idx),
+                                hp_offsets.get(h_idx.saturating_add(1)),
+                            ) else {
+                                continue;
+                            };
+                            let p_start = p_start_u64 as usize;
+                            let p_end = p_end_u64 as usize;
+                            for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                                let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                                    continue;
+                                };
+                                if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
+                                    continue;
+                                }
+                                let mut rec = raw_rec;
+                                db_guard.apply_card_overlay(&mut rec);
+                                batch.push(PdPlayerHandBatchItem {
+                                    hand: hand as *const HandRec,
+                                    events: ev_slice.as_ptr(),
+                                    event_count: ev_slice.len() as u32,
+                                    segment_id: seg_id,
+                                    player: rec,
+                                });
+                                if batch.len() >= cap {
+                                    flush(&mut batch, &mut total, &mut stopped);
+                                    if stopped {
+                                        break;
+                                    }
+                                }
+                            }
+                            if stopped {
+                                break;
+                            }
+                        }
+                        // Always flush before `ev_buf` drops!
+                        flush(&mut batch, &mut total, &mut stopped);
+                        if stopped {
+                            break;
+                        }
+                    }
+                } else {
+                    // Legacy segment without hand_players.idx: ephemeral sequential fallback
+                    let mut err_msg: Option<String> = None;
+                    let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
+                    if let Err(e) = seg.for_each_player_block_serial(|blk| {
+                        if stopped || err_msg.is_some() {
+                            return;
+                        }
+                        for &raw_rec in blk {
+                            if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
+                                continue;
+                            }
+                            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                continue;
+                            };
+                            if db_guard.is_upload_tombstoned(hand.upload_id) {
                                 continue;
                             }
                             let mut rec = raw_rec;
-                            handle.db.apply_card_overlay(&mut rec);
+                            db_guard.apply_card_overlay(&mut rec);
+                            let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
+                            if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
+                                flush(&mut batch, &mut total, &mut stopped);
+                                if stopped {
+                                    return;
+                                }
+                                match seg.read_event_block_ephemeral(b_idx) {
+                                    Ok(opt) => {
+                                        cur_blk =
+                                            opt.map(|(_, _, base_off, buf)| (b_idx, base_off, buf));
+                                    }
+                                    Err(e) => {
+                                        err_msg =
+                                            Some(format!("read_event_block_ephemeral failed: {e}"));
+                                        return;
+                                    }
+                                }
+                            }
+                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                                &[]
+                            } else if let Some((_, base_off, ref buf)) = cur_blk {
+                                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
+                                let e_off = s_off.saturating_add(hand.event_count as usize);
+                                buf.get(s_off..e_off).unwrap_or(&[])
+                            } else {
+                                &[]
+                            };
                             batch.push(PdPlayerHandBatchItem {
                                 hand: hand as *const HandRec,
                                 events: ev_slice.as_ptr(),
@@ -603,96 +900,30 @@ pub extern "C" fn pd_iter_player_hands(
                             if batch.len() >= cap {
                                 flush(&mut batch, &mut total, &mut stopped);
                                 if stopped {
-                                    break;
-                                }
-                            }
-                        }
-                        if stopped {
-                            break;
-                        }
-                    }
-                    // Always flush before `ev_buf` drops!
-                    flush(&mut batch, &mut total, &mut stopped);
-                    if stopped {
-                        break;
-                    }
-                }
-            } else {
-                // Legacy segment without hand_players.idx: ephemeral sequential fallback
-                let mut err_msg: Option<String> = None;
-                let mut cur_blk: Option<(usize, u64, Vec<EventV2Rec>)> = None;
-                let _ = seg.for_each_player_block_serial(|blk| {
-                    if stopped || err_msg.is_some() {
-                        return;
-                    }
-                    for &raw_rec in blk {
-                        if handle.db.is_upload_tombstoned(raw_rec.upload_id) {
-                            continue;
-                        }
-                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                            continue;
-                        };
-                        if handle.db.is_upload_tombstoned(hand.upload_id) {
-                            continue;
-                        }
-                        let mut rec = raw_rec;
-                        handle.db.apply_card_overlay(&mut rec);
-                        let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                        if cur_blk.as_ref().is_none_or(|(b, _, _)| *b != b_idx) {
-                            flush(&mut batch, &mut total, &mut stopped);
-                            if stopped {
-                                return;
-                            }
-                            match seg.read_event_block_ephemeral(b_idx) {
-                                Ok(opt) => {
-                                    cur_blk =
-                                        opt.map(|(_, _, base_off, buf)| (b_idx, base_off, buf));
-                                }
-                                Err(e) => {
-                                    err_msg =
-                                        Some(format!("read_event_block_ephemeral failed: {e}"));
                                     return;
                                 }
                             }
                         }
-                        let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                            &[]
-                        } else if let Some((_, base_off, ref buf)) = cur_blk {
-                            let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                            let e_off = s_off.saturating_add(hand.event_count as usize);
-                            buf.get(s_off..e_off).unwrap_or(&[])
-                        } else {
-                            &[]
-                        };
-                        batch.push(PdPlayerHandBatchItem {
-                            hand: hand as *const HandRec,
-                            events: ev_slice.as_ptr(),
-                            event_count: ev_slice.len() as u32,
-                            segment_id: seg_id,
-                            player: rec,
-                        });
-                        if batch.len() >= cap {
-                            flush(&mut batch, &mut total, &mut stopped);
-                            if stopped {
-                                return;
-                            }
+                    }) {
+                        if err_msg.is_none() {
+                            err_msg = Some(format!("for_each_player_block_serial failed: {e}"));
                         }
                     }
-                });
-                flush(&mut batch, &mut total, &mut stopped);
-                if let Some(m) = err_msg {
-                    set_last_error(m);
-                    return -1;
+                    flush(&mut batch, &mut total, &mut stopped);
+                    if let Some(m) = err_msg {
+                        set_last_error(m);
+                        return -1;
+                    }
+                }
+                if stopped {
+                    break;
                 }
             }
-            if stopped {
-                break;
-            }
         }
-    }
 
-    flush(&mut batch, &mut total, &mut stopped);
-    total
+        flush(&mut batch, &mut total, &mut stopped);
+        total
+    })
 }
 
 // ============================================================================
@@ -715,219 +946,241 @@ pub extern "C" fn pd_iter_hands(
     cb: Option<PdHandBatchCb>,
     user_data: *mut c_void,
 ) -> i64 {
-    clear_last_error();
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        set_last_error("pd_iter_hands: null db handle");
-        return -1;
-    };
-    let Some(callback) = cb else {
-        set_last_error("pd_iter_hands: null callback");
-        return -1;
-    };
-
-    let cap = if batch_size == 0 {
-        256usize
-    } else {
-        (batch_size as usize).clamp(1, 16_384)
-    };
-    let mut batch: Vec<PdHandBatchItem> = Vec::with_capacity(cap);
-    let mut block_players: Vec<PlayerHandRec> = Vec::with_capacity(256 * 9);
-    let mut pending_meta: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(256);
-    let mut total: i64 = 0;
-    let mut stopped = false;
-
-    let flush = |batch: &mut Vec<PdHandBatchItem>, total: &mut i64, stopped: &mut bool| {
-        if batch.is_empty() || *stopped {
-            return;
-        }
-        let n = batch.len();
-        let rc = callback(batch.as_ptr(), n, user_data);
-        *total += n as i64;
-        batch.clear();
-        if rc != 0 {
-            *stopped = true;
-        }
-    };
-
-    for seg in handle.db.segments() {
-        let hdr = seg.header();
-        if hdr.upload_id != 0 && handle.db.is_upload_tombstoned(hdr.upload_id) {
-            continue;
-        }
-        if game_type_filter >= 0 && game_type_filter < 32 {
-            if (hdr.game_mask & (1u32 << (game_type_filter as u32))) == 0 {
-                continue;
-            }
-        }
-        let seg_id = hdr.segment_id;
-        let hands = seg.hands();
-        let players_buf = match seg.read_all_player_hands_ephemeral() {
-            Ok(v) => v,
+    ffi_guard_i64("pd_iter_hands", || {
+        clear_last_error();
+        let db_guard = match read_db(db, "pd_iter_hands") {
+            Ok(g) => g,
             Err(e) => {
-                set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                set_last_error(e);
                 return -1;
             }
         };
-
-        // Build or borrow hand -> player_hand positions index
-        let fallback_hp: Option<(Vec<u64>, Vec<u32>)> = if seg.hand_players_index().is_none() {
-            let n_h = hands.len();
-            let mut counts = vec![0u32; n_h];
-            for r in &players_buf {
-                let idx = r.hand_local_idx as usize;
-                if idx < n_h {
-                    counts[idx] += 1;
-                }
-            }
-            let mut offsets = Vec::with_capacity(n_h + 1);
-            let mut acc = 0u64;
-            for &c in &counts {
-                offsets.push(acc);
-                acc += c as u64;
-            }
-            offsets.push(acc);
-            let mut cursors: Vec<usize> = offsets[..n_h].iter().map(|&o| o as usize).collect();
-            let mut positions = vec![0u32; acc as usize];
-            for (pos, r) in players_buf.iter().enumerate() {
-                let idx = r.hand_local_idx as usize;
-                if idx < n_h {
-                    positions[cursors[idx]] = pos as u32;
-                    cursors[idx] += 1;
-                }
-            }
-            for h_idx in 0..n_h {
-                let s = offsets[h_idx] as usize;
-                let e = offsets[h_idx + 1] as usize;
-                if e - s > 1 {
-                    positions[s..e].sort_unstable_by_key(|&p| players_buf[p as usize].seat_idx);
-                }
-            }
-            Some((offsets, positions))
-        } else {
-            None
+        let Some(callback) = cb else {
+            set_last_error("pd_iter_hands: null callback");
+            return -1;
         };
-        let (hp_offsets, hp_positions): (&[u64], &[u32]) =
-            if let Some((ref o, ref p)) = fallback_hp {
-                (o.as_slice(), p.as_slice())
-            } else {
-                seg.hand_players_index().unwrap()
-            };
 
-        let n_blocks = seg.event_block_count();
-        for blk_idx in 0..n_blocks {
-            // Fast pre-check: skip decompressing the Zstd event block if zero hands pass filters!
-            let h_start_est = blk_idx.saturating_mul(256);
-            let h_end_est = (h_start_est + 256).min(hands.len());
-            let mut any_match = false;
-            for h_idx in h_start_est..h_end_est {
-                let h = &hands[h_idx];
-                if handle.db.is_upload_tombstoned(h.upload_id) {
-                    continue;
-                }
-                if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
-                    continue;
-                }
-                if min_players > 0 && (h.n_players as u32) < min_players {
-                    continue;
-                }
-                any_match = true;
-                break;
+        let cap = if batch_size == 0 {
+            256usize
+        } else {
+            (batch_size as usize).clamp(1, 16_384)
+        };
+        let mut batch: Vec<PdHandBatchItem> = Vec::with_capacity(cap);
+        let mut block_players: Vec<PlayerHandRec> = Vec::with_capacity(256 * 9);
+        let mut pending_meta: Vec<(usize, usize, usize, usize, usize)> = Vec::with_capacity(256);
+        let mut total: i64 = 0;
+        let mut stopped = false;
+
+        let flush = |batch: &mut Vec<PdHandBatchItem>, total: &mut i64, stopped: &mut bool| {
+            if batch.is_empty() || *stopped {
+                return;
             }
-            if !any_match {
+            let n = batch.len();
+            let rc = callback(batch.as_ptr(), n, user_data);
+            *total += n as i64;
+            batch.clear();
+            if rc != 0 {
+                *stopped = true;
+            }
+        };
+
+        for seg in db_guard.segments() {
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
                 continue;
             }
+            if game_type_filter >= 0 && game_type_filter < 32 {
+                if (hdr.game_mask & (1u32 << (game_type_filter as u32))) == 0 {
+                    continue;
+                }
+            }
+            let seg_id = hdr.segment_id;
+            let hands = seg.hands();
+            let players_buf = match seg.read_all_player_hands_ephemeral() {
+                Ok(v) => v,
+                Err(e) => {
+                    set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                    return -1;
+                }
+            };
 
-            let Some((h_start, h_end, base_ev_off, ev_buf)) =
-                (match seg.read_event_block_ephemeral(blk_idx) {
-                    Ok(opt) => opt,
-                    Err(e) => {
-                        set_last_error(format!("read_event_block_ephemeral failed: {e}"));
-                        return -1;
+            // Build or borrow hand -> player_hand positions index
+            let existing_hp = seg.hand_players_index();
+            let fallback_hp: Option<(Vec<u64>, Vec<u32>)> = if existing_hp.is_none() {
+                let n_h = hands.len();
+                let mut counts = vec![0u32; n_h];
+                for r in &players_buf {
+                    let idx = r.hand_local_idx as usize;
+                    if idx < n_h {
+                        counts[idx] += 1;
                     }
-                })
-            else {
-                continue;
+                }
+                let mut offsets = Vec::with_capacity(n_h + 1);
+                let mut acc = 0u64;
+                for &c in &counts {
+                    offsets.push(acc);
+                    acc += c as u64;
+                }
+                offsets.push(acc);
+                let mut cursors: Vec<usize> = offsets[..n_h].iter().map(|&o| o as usize).collect();
+                let mut positions = vec![0u32; acc as usize];
+                for (pos, r) in players_buf.iter().enumerate() {
+                    let idx = r.hand_local_idx as usize;
+                    if idx < n_h {
+                        positions[cursors[idx]] = pos as u32;
+                        cursors[idx] += 1;
+                    }
+                }
+                for h_idx in 0..n_h {
+                    let s = offsets[h_idx] as usize;
+                    let e = offsets[h_idx + 1] as usize;
+                    if e - s > 1 {
+                        positions[s..e].sort_unstable_by_key(|&p| players_buf[p as usize].seat_idx);
+                    }
+                }
+                Some((offsets, positions))
+            } else {
+                None
             };
+            let (hp_offsets, hp_positions): (&[u64], &[u32]) =
+                if let Some((o, p)) = existing_hp {
+                    (o, p)
+                } else if let Some((ref o, ref p)) = fallback_hp {
+                    (o.as_slice(), p.as_slice())
+                } else {
+                    (&[], &[])
+                };
 
-            block_players.clear();
-            pending_meta.clear();
-            for h_idx in h_start..h_end {
-                let h = &hands[h_idx];
-                if handle.db.is_upload_tombstoned(h.upload_id) {
+            let n_blocks = seg.event_block_count();
+            for blk_idx in 0..n_blocks {
+                // Fast pre-check: skip decompressing the Zstd event block if zero hands pass filters!
+                let (h_start_est, h_end_est) =
+                    seg.event_block_hand_range(blk_idx).unwrap_or((0, 0));
+                let h_end_est = h_end_est.min(hands.len());
+                let mut any_match = false;
+                for h_idx in h_start_est..h_end_est {
+                    let Some(h) = hands.get(h_idx) else {
+                        break;
+                    };
+                    if db_guard.is_upload_tombstoned(h.upload_id) {
+                        continue;
+                    }
+                    if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
+                        continue;
+                    }
+                    if min_players > 0 && (h.n_players as u32) < min_players {
+                        continue;
+                    }
+                    any_match = true;
+                    break;
+                }
+                if !any_match {
                     continue;
                 }
-                if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
+
+                let Some((h_start, h_end, base_ev_off, ev_buf)) =
+                    (match seg.read_event_block_ephemeral(blk_idx) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            set_last_error(format!("read_event_block_ephemeral failed: {e}"));
+                            return -1;
+                        }
+                    })
+                else {
                     continue;
-                }
-                if min_players > 0 && (h.n_players as u32) < min_players {
-                    continue;
-                }
-                let bp_start = block_players.len();
-                let p_start = hp_offsets[h_idx] as usize;
-                let p_end = hp_offsets[h_idx + 1] as usize;
-                for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
-                    let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                };
+
+                block_players.clear();
+                pending_meta.clear();
+                for h_idx in h_start..h_end {
+                    let Some(h) = hands.get(h_idx) else {
                         continue;
                     };
-                    if handle.db.is_upload_tombstoned(raw_rec.upload_id) {
+                    if db_guard.is_upload_tombstoned(h.upload_id) {
                         continue;
                     }
-                    let mut rec = raw_rec;
-                    handle.db.apply_card_overlay(&mut rec);
-                    block_players.push(rec);
+                    if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
+                        continue;
+                    }
+                    if min_players > 0 && (h.n_players as u32) < min_players {
+                        continue;
+                    }
+                    let bp_start = block_players.len();
+                    let (Some(&p_start_u64), Some(&p_end_u64)) = (
+                        hp_offsets.get(h_idx),
+                        hp_offsets.get(h_idx.saturating_add(1)),
+                    ) else {
+                        continue;
+                    };
+                    let p_start = p_start_u64 as usize;
+                    let p_end = p_end_u64 as usize;
+                    for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                        let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                            continue;
+                        };
+                        if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
+                            continue;
+                        }
+                        let mut rec = raw_rec;
+                        db_guard.apply_card_overlay(&mut rec);
+                        block_players.push(rec);
+                    }
+                    let bp_len = block_players.len() - bp_start;
+                    let (ev_s, ev_len) = if h.event_count == 0 {
+                        (0usize, 0usize)
+                    } else {
+                        let rs = h.event_offset.saturating_sub(base_ev_off) as usize;
+                        let re = rs.saturating_add(h.event_count as usize).min(ev_buf.len());
+                        (rs, re.saturating_sub(rs))
+                    };
+                    pending_meta.push((h_idx, bp_start, bp_len, ev_s, ev_len));
                 }
-                let bp_len = block_players.len() - bp_start;
-                let (ev_s, ev_len) = if h.event_count == 0 {
-                    (0usize, 0usize)
-                } else {
-                    let rs = h.event_offset.saturating_sub(base_ev_off) as usize;
-                    let re = rs.saturating_add(h.event_count as usize).min(ev_buf.len());
-                    (rs, re.saturating_sub(rs))
-                };
-                pending_meta.push((h_idx, bp_start, bp_len, ev_s, ev_len));
-            }
 
-            // Now `block_players` will NOT reallocate; build `PdHandBatchItem` pointers safely!
-            let bp_ptr = block_players.as_ptr();
-            let ev_ptr = ev_buf.as_ptr();
-            for &(h_idx, bp_start, bp_len, ev_s, ev_len) in &pending_meta {
-                batch.push(PdHandBatchItem {
-                    hand: &hands[h_idx] as *const HandRec,
-                    players: if bp_len == 0 {
-                        ptr::null()
-                    } else {
-                        unsafe { bp_ptr.add(bp_start) }
-                    },
-                    events: if ev_len == 0 {
-                        ptr::null()
-                    } else {
-                        unsafe { ev_ptr.add(ev_s) }
-                    },
-                    player_count: bp_len as u32,
-                    event_count: ev_len as u32,
-                    segment_id: seg_id,
-                    _pad: 0,
-                });
-                if batch.len() >= cap {
-                    flush(&mut batch, &mut total, &mut stopped);
-                    if stopped {
-                        break;
+                // Now `block_players` will NOT reallocate; build `PdHandBatchItem` pointers safely!
+                let bp_ptr = block_players.as_ptr();
+                let ev_ptr = ev_buf.as_ptr();
+                for &(h_idx, bp_start, bp_len, ev_s, ev_len) in &pending_meta {
+                    let Some(hand) = hands.get(h_idx) else {
+                        continue;
+                    };
+                    batch.push(PdHandBatchItem {
+                        hand: hand as *const HandRec,
+                        players: if bp_len == 0 {
+                            ptr::null()
+                        } else {
+                            unsafe { bp_ptr.add(bp_start) }
+                        },
+                        events: if ev_len == 0 {
+                            ptr::null()
+                        } else {
+                            unsafe { ev_ptr.add(ev_s) }
+                        },
+                        player_count: bp_len as u32,
+                        event_count: ev_len as u32,
+                        segment_id: seg_id,
+                        _pad: 0,
+                    });
+                    if batch.len() >= cap {
+                        flush(&mut batch, &mut total, &mut stopped);
+                        if stopped {
+                            break;
+                        }
                     }
                 }
+                // Always flush before `ev_buf` and `block_players` are cleared/dropped!
+                flush(&mut batch, &mut total, &mut stopped);
+                if stopped {
+                    break;
+                }
             }
-            // Always flush before `ev_buf` and `block_players` are cleared/dropped!
-            flush(&mut batch, &mut total, &mut stopped);
             if stopped {
                 break;
             }
         }
-        if stopped {
-            break;
-        }
-    }
 
-    flush(&mut batch, &mut total, &mut stopped);
-    total
+        flush(&mut batch, &mut total, &mut stopped);
+        total
+    })
 }
 
 // ============================================================================
@@ -1020,23 +1273,26 @@ fn merge_custom_stats_from_config(reg: &mut StatRegistry, req: &Value) {
     merge_config_and_popup_into_registry(reg, &cfg, Some(req));
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pd_eval_stats_json(
+fn impl_eval_stats_json(
     db: *mut PdDbHandle,
     req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+    fn_name: &str,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_eval_stats_json: null db handle");
+    let db_guard = match read_db(db, fn_name) {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
     };
-    let req: Value = match cstr_to_str(req_json) {
-        Some(s) if !s.trim().is_empty() => match serde_json::from_str(s) {
+    let req: Value = match cstr_to_opt_str(req_json, "req_json") {
+        Ok(Some(s)) if !s.trim().is_empty() => match serde_json::from_str(s) {
             Ok(v) => v,
             Err(e) => return err_json(format!("invalid eval_stats JSON: {e}")),
         },
-        _ => serde_json::json!({}),
+        Ok(_) => serde_json::json!({}),
+        Err(e) => return err_json(e),
     };
 
-    let subject = match resolve_subject_from_val(&handle.db, &req) {
+    let subject = match resolve_subject_from_val(&db_guard, &req) {
         Ok(s) => s,
         Err(e) => return err_json(e),
     };
@@ -1113,7 +1369,14 @@ pub extern "C" fn pd_eval_stats_json(
         .iter()
         .map(|(_, canonical)| canonical.as_str())
         .collect();
-    match StatEngine::compute(&handle.db, &reg, &subject, &query, &id_refs) {
+    let cancel_flag = cancel_flag_from_ptr(cancel_tok);
+    let is_cancelled = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+    match StatEngine::compute_cancellable(&db_guard, &reg, &subject, &query, &id_refs, &is_cancelled)
+    {
         Ok(mut stats) => {
             for (req_id, canonical) in &resolved_pairs {
                 if req_id != canonical && !stats.contains_key(req_id) {
@@ -1132,24 +1395,47 @@ pub extern "C" fn pd_eval_stats_json(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn pd_inspect_cell_json(
+pub extern "C" fn pd_eval_stats_json(
     db: *mut PdDbHandle,
     req_json: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_inspect_cell_json: null db handle");
+    ffi_guard_json("pd_eval_stats_json", || {
+        impl_eval_stats_json(db, req_json, ptr::null(), "pd_eval_stats_json")
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_eval_stats_cancellable_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+) -> *mut c_char {
+    ffi_guard_json("pd_eval_stats_cancellable_json", || {
+        impl_eval_stats_json(db, req_json, cancel_tok, "pd_eval_stats_cancellable_json")
+    })
+}
+
+fn impl_inspect_cell_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+    fn_name: &str,
+) -> *mut c_char {
+    let db_guard = match read_db(db, fn_name) {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
     };
     let Some(s) = cstr_to_str(req_json) else {
-        return err_json("pd_inspect_cell_json: req_json is null");
+        return err_json(format!("{fn_name}: req_json is null"));
     };
     let req: Value = match serde_json::from_str(s) {
         Ok(v) => v,
         Err(e) => return err_json(format!("invalid inspect_cell JSON: {e}")),
     };
     let Some(stat_id) = req.get("stat_id").and_then(|v| v.as_str()) else {
-        return err_json("pd_inspect_cell_json: missing `stat_id`");
+        return err_json(format!("{fn_name}: missing `stat_id`"));
     };
-    let subject = match resolve_subject_from_val(&handle.db, &req) {
+    let subject = match resolve_subject_from_val(&db_guard, &req) {
         Ok(s) => s,
         Err(e) => return err_json(e),
     };
@@ -1209,6 +1495,13 @@ pub extern "C" fn pd_inspect_cell_json(
         && dd_filter.hand_class_slot.is_none()
         && matches!(reg.get(stat_id), Some(StatDef::Plain(_)));
 
+    let cancel_flag = cancel_flag_from_ptr(cancel_tok);
+    let is_cancelled = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+
     let (dist, hands) = if can_inline {
         let inline_spec = InlineDrilldownSpec {
             set: hand_set,
@@ -1218,26 +1511,35 @@ pub extern "C" fn pd_inspect_cell_json(
             limit,
             offset,
         };
-        match compute_cell_distribution_with_hands(
-            &handle.db,
+        match compute_cell_distribution_with_hands_cancellable(
+            &db_guard,
             &reg,
             &subject,
             &query,
             stat_id,
             &dist_req,
             Some(&inline_spec),
+            &is_cancelled,
         ) {
             Ok((d, h_opt)) => (d, h_opt),
             Err(e) => return err_json(format!("compute_cell_distribution failed: {e}")),
         }
     } else {
-        let dist = match compute_cell_distribution(&handle.db, &reg, &subject, &query, stat_id, &dist_req) {
+        let dist = match compute_cell_distribution_cancellable(
+            &db_guard,
+            &reg,
+            &subject,
+            &query,
+            stat_id,
+            &dist_req,
+            &is_cancelled,
+        ) {
             Ok(d) => d,
             Err(e) => return err_json(format!("compute_cell_distribution failed: {e}")),
         };
         let hands = if include_hands {
-            match query_stat_hands(
-                &handle.db,
+            match query_stat_hands_cancellable(
+                &db_guard,
                 &reg,
                 &subject,
                 &query,
@@ -1247,6 +1549,7 @@ pub extern "C" fn pd_inspect_cell_json(
                 &dd_filter,
                 limit,
                 offset,
+                &is_cancelled,
             ) {
                 Ok(dd) => Some(dd),
                 Err(e) => return err_json(format!("query_stat_hands failed: {e}")),
@@ -1265,126 +1568,154 @@ pub extern "C" fn pd_inspect_cell_json(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pd_inspect_cell_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_inspect_cell_json", || {
+        impl_inspect_cell_json(db, req_json, ptr::null(), "pd_inspect_cell_json")
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_inspect_cell_cancellable_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+) -> *mut c_char {
+    ffi_guard_json("pd_inspect_cell_cancellable_json", || {
+        impl_inspect_cell_json(
+            db,
+            req_json,
+            cancel_tok,
+            "pd_inspect_cell_cancellable_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_get_hand_json: null db handle");
-    };
-    let stored = match handle.db.get_hand_by_uid(hand_uid) {
-        Ok(Some(h)) => h,
-        Ok(None) => return err_json(format!("hand_uid {hand_uid} not found")),
-        Err(e) => return err_json(format!("get_hand_by_uid failed: {e}")),
-    };
-    let h = &stored.hand;
-    let bb = h.bb_units.max(1) as f64;
-    let scale = UNIT_SCALE as f64;
+    ffi_guard_json("pd_get_hand_json", || {
+        let db_guard = match read_db(db, "pd_get_hand_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let stored = match db_guard.get_hand_by_uid(hand_uid) {
+            Ok(Some(h)) => h,
+            Ok(None) => return err_json(format!("hand_uid {hand_uid} not found")),
+            Err(e) => return err_json(format!("get_hand_by_uid failed: {e}")),
+        };
+        let h = &stored.hand;
+        let bb = h.bb_units.max(1) as f64;
+        let scale = UNIT_SCALE as f64;
 
-    let mut boards: Vec<Vec<String>> = Vec::new();
-    for b in 0..(h.num_boards as usize).min(3) {
-        let len = (h.board_lens[b] as usize).min(5);
-        let cards: Vec<String> = (0..len)
-            .map(|i| Card(h.boards[b * 5 + i]).to_string())
-            .collect();
-        boards.push(cards);
-    }
-
-    let seats: Vec<Value> = stored
-        .players
-        .iter()
-        .map(|p| {
-            let name = handle
-                .db
-                .player_name(p.player_id)
-                .map(|(_, n)| n.to_string())
-                .unwrap_or_else(|| format!("player_{}", p.player_id));
-            let hole: Vec<String> = (0..(p.hole_len as usize).min(6))
-                .map(|i| Card(p.hole_cards[i]).to_string())
+        let mut boards: Vec<Vec<String>> = Vec::new();
+        for b in 0..(h.num_boards as usize).min(3) {
+            let len = (h.board_lens[b] as usize).min(5);
+            let cards: Vec<String> = (0..len)
+                .map(|i| Card(h.boards[b * 5 + i]).to_string())
                 .collect();
-            serde_json::json!({
-                "player_id": p.player_id,
-                "player_name": name,
-                "seat_idx": p.seat_idx,
-                "seat_no": p.seat_no,
-                "position": Position::from_u8(p.position).as_str(),
-                "starting_stack_units": p.starting_stack,
-                "starting_stack_bb": p.starting_stack as f64 / bb,
-                "bounty_units": p.bounty_units,
-                "hole_cards": hole,
-                "net_units": p.net_units,
-                "net_bb": p.net_units as f64 / bb,
-                "ev_net_units": p.ev_net_units,
-                "ev_net_bb": p.ev_net_units as f64 / bb,
-                "rake_units": p.rake_units,
-                "splash_units": p.splash_units,
-                "preflop_flags": p.preflop_flags,
-                "flop_hand_class": p.flop_hand_class,
-                "turn_hand_class": p.turn_hand_class,
-                "river_hand_class": p.river_hand_class,
-            })
-        })
-        .collect();
-
-    let events: Vec<Value> = stored
-        .events
-        .iter()
-        .enumerate()
-        .map(|(idx, e)| {
-            serde_json::json!({
-                "step_idx": idx,
-                "actor_seat": e.actor_seat,
-                "street": Street::from_u8(e.street),
-                "action": ActionKind::from_u8(e.action),
-                "action_num_on_street": e.action_num_on_street,
-                "active_players_with_chips": e.active_players_with_chips,
-                "players_in_pot": e.players_in_pot,
-                "aggressor_seat": e.aggressor_seat,
-                "board_idx": e.board_idx,
-                "flags": e.flags,
-                "time_ms": e.time_ms,
-                "amount_units": e.amount,
-                "amount_bb": e.amount as f64 / bb,
-                "total_street_bet_units": e.total_street_bet,
-                "effective_amount_units": e.effective_amount,
-                "pot_before_units": e.pot_before,
-                "pot_before_bb": e.pot_before as f64 / bb,
-                "street_initial_pot_units": e.street_initial_pot,
-                "own_stack_before_bb": e.own_stack_before as f64 / bb,
-                "eff_stack_at_decision_bb": e.eff_stack_at_decision as f64 / bb,
-                "eff_stack_vpiped_bb": e.eff_stack_vpiped as f64 / bb,
-                "actor_invested_before_bb": e.actor_invested_before as f64 / bb,
-            })
-        })
-        .collect();
-
-    ok_value(serde_json::json!({
-        "ok": true,
-        "hand": {
-            "hand_uid": h.hand_uid,
-            "dedup_key": h.dedup_key,
-            "upload_id": h.upload_id,
-            "segment_id": stored.segment_id,
-            "local_idx": stored.local_idx,
-            "timestamp_utc": h.timestamp_utc,
-            "room": Room::from_u8(h.room_id).as_str(),
-            "game_type": GameType::from_u8(h.game_type),
-            "format": GameFormat::from_u8(h.format),
-            "currency": Currency::from_u8(h.currency),
-            "table_max": h.table_max,
-            "n_players": h.n_players,
-            "button_seat": h.button_seat,
-            "sb": h.sb_units as f64 / scale,
-            "bb": h.bb_units as f64 / scale,
-            "ante": h.ante_units as f64 / scale,
-            "rake": h.rake_units as f64 / scale,
-            "splash": h.splash_units as f64 / scale,
-            "buyin_cents": h.buyin_cents,
-            "flags": h.flags,
-            "board_texture_bits": h.board_texture_bits,
-            "boards": boards,
-            "seats": seats,
-            "events": events,
-            "raw_text": stored.raw_text,
+            boards.push(cards);
         }
-    }))
+
+        let seats: Vec<Value> = stored
+            .players
+            .iter()
+            .map(|p| {
+                let name = db_guard
+                    .player_name(p.player_id)
+                    .map(|(_, n)| n.to_string())
+                    .unwrap_or_else(|| format!("player_{}", p.player_id));
+                let hole: Vec<String> = (0..(p.hole_len as usize).min(6))
+                    .map(|i| Card(p.hole_cards[i]).to_string())
+                    .collect();
+                serde_json::json!({
+                    "player_id": p.player_id,
+                    "player_name": name,
+                    "seat_idx": p.seat_idx,
+                    "seat_no": p.seat_no,
+                    "position": Position::from_u8(p.position).as_str(),
+                    "starting_stack_units": p.starting_stack,
+                    "starting_stack_bb": p.starting_stack as f64 / bb,
+                    "bounty_units": p.bounty_units,
+                    "hole_cards": hole,
+                    "net_units": p.net_units,
+                    "net_bb": p.net_units as f64 / bb,
+                    "ev_net_units": p.ev_net_units,
+                    "ev_net_bb": p.ev_net_units as f64 / bb,
+                    "rake_units": p.rake_units,
+                    "splash_units": p.splash_units,
+                    "preflop_flags": p.preflop_flags,
+                    "flop_hand_class": p.flop_hand_class,
+                    "turn_hand_class": p.turn_hand_class,
+                    "river_hand_class": p.river_hand_class,
+                })
+            })
+            .collect();
+
+        let events: Vec<Value> = stored
+            .events
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                serde_json::json!({
+                    "step_idx": idx,
+                    "actor_seat": e.actor_seat,
+                    "street": Street::from_u8(e.street),
+                    "action": ActionKind::from_u8(e.action),
+                    "action_num_on_street": e.action_num_on_street,
+                    "active_players_with_chips": e.active_players_with_chips,
+                    "players_in_pot": e.players_in_pot,
+                    "aggressor_seat": e.aggressor_seat,
+                    "board_idx": e.board_idx,
+                    "flags": e.flags,
+                    "time_ms": e.time_ms,
+                    "amount_units": e.amount,
+                    "amount_bb": e.amount as f64 / bb,
+                    "total_street_bet_units": e.total_street_bet,
+                    "effective_amount_units": e.effective_amount,
+                    "pot_before_units": e.pot_before,
+                    "pot_before_bb": e.pot_before as f64 / bb,
+                    "street_initial_pot_units": e.street_initial_pot,
+                    "own_stack_before_bb": e.own_stack_before as f64 / bb,
+                    "eff_stack_at_decision_bb": e.eff_stack_at_decision as f64 / bb,
+                    "eff_stack_vpiped_bb": e.eff_stack_vpiped as f64 / bb,
+                    "actor_invested_before_bb": e.actor_invested_before as f64 / bb,
+                })
+            })
+            .collect();
+
+        ok_value(serde_json::json!({
+            "ok": true,
+            "hand": {
+                "hand_uid": h.hand_uid,
+                "dedup_key": h.dedup_key,
+                "upload_id": h.upload_id,
+                "segment_id": stored.segment_id,
+                "local_idx": stored.local_idx,
+                "timestamp_utc": h.timestamp_utc,
+                "room": Room::from_u8(h.room_id).as_str(),
+                "game_type": GameType::from_u8(h.game_type),
+                "format": GameFormat::from_u8(h.format),
+                "currency": Currency::from_u8(h.currency),
+                "table_max": h.table_max,
+                "n_players": h.n_players,
+                "button_seat": h.button_seat,
+                "sb": h.sb_units as f64 / scale,
+                "bb": h.bb_units as f64 / scale,
+                "ante": h.ante_units as f64 / scale,
+                "rake": h.rake_units as f64 / scale,
+                "splash": h.splash_units as f64 / scale,
+                "buyin_cents": h.buyin_cents,
+                "flags": h.flags,
+                "board_texture_bits": h.board_texture_bits,
+                "boards": boards,
+                "seats": seats,
+                "events": events,
+                "raw_text": stored.raw_text,
+            }
+        }))
+    })
 }
 
 // ============================================================================
@@ -1401,45 +1732,48 @@ pub extern "C" fn pd_save_research_run_json(
     params_json: *const c_char,
     payload_json: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_mut() }) else {
-        return err_json("pd_save_research_run_json: null db handle");
-    };
-    let Some(title) = cstr_to_str(title) else {
-        return err_json("pd_save_research_run_json: title is null");
-    };
-    let kind = cstr_to_str(kind).unwrap_or("table");
-    let script_path = cstr_to_str(script_path).unwrap_or("");
-    let script_hash = cstr_to_str(script_hash).unwrap_or("");
-    let raw_params = cstr_to_str(params_json).unwrap_or("{}");
-    let raw_payload = cstr_to_str(payload_json).unwrap_or("{}");
+    ffi_guard_json("pd_save_research_run_json", || {
+        let db_guard = match read_db(db, "pd_save_research_run_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let Some(title) = cstr_to_str(title) else {
+            return err_json("pd_save_research_run_json: title is null");
+        };
+        let kind = cstr_to_str(kind).unwrap_or("table");
+        let script_path = cstr_to_str(script_path).unwrap_or("");
+        let script_hash = cstr_to_str(script_hash).unwrap_or("");
+        let raw_params = cstr_to_str(params_json).unwrap_or("{}");
+        let raw_payload = cstr_to_str(payload_json).unwrap_or("{}");
 
-    let mut params_val: Value = match serde_json::from_str(raw_params) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid params_json: {e}")),
-    };
-    if let Err(e) = serde_json::from_str::<Value>(raw_payload) {
-        return err_json(format!("invalid payload_json: {e}"));
-    }
-    if let Some(obj) = params_val.as_object_mut() {
-        obj.entry("db_snapshot_sig".to_string())
-            .or_insert_with(|| Value::String(handle.db.db_snapshot_sig()));
-    }
-    let normalized_params = params_val.to_string();
+        let mut params_val: Value = match serde_json::from_str(raw_params) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid params_json: {e}")),
+        };
+        if let Err(e) = serde_json::from_str::<Value>(raw_payload) {
+            return err_json(format!("invalid payload_json: {e}"));
+        }
+        if let Some(obj) = params_val.as_object_mut() {
+            obj.entry("db_snapshot_sig".to_string())
+                .or_insert_with(|| Value::String(db_guard.db_snapshot_sig()));
+        }
+        let normalized_params = params_val.to_string();
 
-    match handle.db.create_research_run(
-        title,
-        kind,
-        script_path,
-        script_hash,
-        &normalized_params,
-        raw_payload,
-    ) {
-        Ok(rec) => ok_value(serde_json::json!({
-            "ok": true,
-            "run": rec,
-        })),
-        Err(e) => err_json(format!("create_research_run failed: {e}")),
-    }
+        match db_guard.create_research_run(
+            title,
+            kind,
+            script_path,
+            script_hash,
+            &normalized_params,
+            raw_payload,
+        ) {
+            Ok(rec) => ok_value(serde_json::json!({
+                "ok": true,
+                "run": rec,
+            })),
+            Err(e) => err_json(format!("create_research_run failed: {e}")),
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1449,19 +1783,22 @@ pub extern "C" fn pd_list_research_runs_json(
     limit: u32,
     offset: u32,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_list_research_runs_json: null db handle");
-    };
-    let kind_opt = cstr_to_str(kind).filter(|s| !s.is_empty());
-    let lim = if limit == 0 { 50 } else { limit as usize };
-    match handle.db.list_research_runs(kind_opt, lim, offset as usize) {
-        Ok(runs) => ok_value(serde_json::json!({
-            "ok": true,
-            "count": runs.len(),
-            "runs": runs,
-        })),
-        Err(e) => err_json(format!("list_research_runs failed: {e}")),
-    }
+    ffi_guard_json("pd_list_research_runs_json", || {
+        let db_guard = match read_db(db, "pd_list_research_runs_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let kind_opt = cstr_to_str(kind).filter(|s| !s.is_empty());
+        let lim = if limit == 0 { 50 } else { limit as usize };
+        match db_guard.list_research_runs(kind_opt, lim, offset as usize) {
+            Ok(runs) => ok_value(serde_json::json!({
+                "ok": true,
+                "count": runs.len(),
+                "runs": runs,
+            })),
+            Err(e) => err_json(format!("list_research_runs failed: {e}")),
+        }
+    })
 }
 
 // ============================================================================
@@ -1470,47 +1807,49 @@ pub extern "C" fn pd_list_research_runs_json(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_scan_h2n_config_json(config_dir: *const c_char) -> *mut c_char {
-    let Some(dir) = cstr_to_str(config_dir) else {
-        return err_json("pd_scan_h2n_config_json: config_dir is null");
-    };
-    match scan_h2n3_config(dir) {
-        Ok(cat) => {
-            let popups: Vec<Value> = cat
-                .list_popups()
-                .into_iter()
-                .map(|(id, name, locked, path)| {
-                    serde_json::json!({
-                        "id": id,
-                        "name": name,
-                        "locked": locked,
-                        "path": path.display().to_string(),
+    ffi_guard_json("pd_scan_h2n_config_json", || {
+        let Some(dir) = cstr_to_str(config_dir) else {
+            return err_json("pd_scan_h2n_config_json: config_dir is null");
+        };
+        match scan_h2n3_config(dir) {
+            Ok(cat) => {
+                let popups: Vec<Value> = cat
+                    .list_popups()
+                    .into_iter()
+                    .map(|(id, name, locked, path)| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": name,
+                            "locked": locked,
+                            "path": path.display().to_string(),
+                        })
                     })
-                })
-                .collect();
-            let huds: Vec<Value> = cat
-                .list_huds()
-                .into_iter()
-                .map(|(id, name, locked, path)| {
-                    serde_json::json!({
-                        "id": id,
-                        "name": name,
-                        "locked": locked,
-                        "path": path.display().to_string(),
+                    .collect();
+                let huds: Vec<Value> = cat
+                    .list_huds()
+                    .into_iter()
+                    .map(|(id, name, locked, path)| {
+                        serde_json::json!({
+                            "id": id,
+                            "name": name,
+                            "locked": locked,
+                            "path": path.display().to_string(),
+                        })
                     })
-                })
-                .collect();
-            ok_value(serde_json::json!({
-                "ok": true,
-                "root_dir": cat.root_dir.display().to_string(),
-                "stats": cat.stats,
-                "popups": popups,
-                "huds": huds,
-                "aliases_count": cat.aliases.len(),
-                "failures": cat.failures,
-            }))
+                    .collect();
+                ok_value(serde_json::json!({
+                    "ok": true,
+                    "root_dir": cat.root_dir.display().to_string(),
+                    "stats": cat.stats,
+                    "popups": popups,
+                    "huds": huds,
+                    "aliases_count": cat.aliases.len(),
+                    "failures": cat.failures,
+                }))
+            }
+            Err(e) => err_json(format!("scan_h2n3_config failed: {e}")),
         }
-        Err(e) => err_json(format!("scan_h2n3_config failed: {e}")),
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1519,87 +1858,94 @@ pub extern "C" fn pd_import_h2n_popup_json(
     config_dir: *const c_char,
     popup_name_or_all: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_mut() }) else {
-        return err_json("pd_import_h2n_popup_json: null db handle");
-    };
-    let Some(dir) = cstr_to_str(config_dir) else {
-        return err_json("pd_import_h2n_popup_json: config_dir is null");
-    };
-    let Some(target) = cstr_to_str(popup_name_or_all) else {
-        return err_json("pd_import_h2n_popup_json: popup_name_or_all is null");
-    };
-
-    let cat = match scan_h2n3_config(dir) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("scan_h2n3_config failed: {e}")),
-    };
-
-    let targets: Vec<String> = if target.eq_ignore_ascii_case("all") || target == "*" {
-        cat.popups
-            .iter()
-            .map(|e| e.profile.header.id.to_string())
-            .collect()
-    } else {
-        vec![target.to_string()]
-    };
-
-    let mut imported_summaries = Vec::new();
-    let mut errors = Vec::new();
-    for q in targets {
-        match import_popup_from_config(&cat, &q) {
-            Ok(popup) => {
-                let layout_json = match serde_json::to_string(&popup) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        errors.push(format!("{q}: serialize failed: {e}"));
-                        continue;
-                    }
-                };
-                match handle
-                    .db
-                    .upsert_popup(&popup.name, "h2n3", &layout_json, "{}")
-                {
-                    Ok(rec) => imported_summaries.push(serde_json::json!({
-                        "popup_id": rec.popup_id,
-                        "name": rec.name,
-                        "pages": popup.pages.len(),
-                        "filters": popup.filters.len(),
-                        "expressions": popup.expressions.len(),
-                        "was_encrypted": popup.was_encrypted,
-                    })),
-                    Err(e) => errors.push(format!("{}: save failed: {e}", popup.name)),
-                }
-            }
-            Err(e) => errors.push(format!("{q}: {e}")),
+    ffi_guard_json("pd_import_h2n_popup_json", || {
+        if db.is_null() {
+            return err_json("pd_import_h2n_popup_json: null db handle");
         }
-    }
+        let Some(dir) = cstr_to_str(config_dir) else {
+            return err_json("pd_import_h2n_popup_json: config_dir is null");
+        };
+        let Some(target) = cstr_to_str(popup_name_or_all) else {
+            return err_json("pd_import_h2n_popup_json: popup_name_or_all is null");
+        };
 
-    ok_value(serde_json::json!({
-        "ok": errors.is_empty() || !imported_summaries.is_empty(),
-        "imported_count": imported_summaries.len(),
-        "imported": imported_summaries,
-        "errors": errors,
-    }))
+        let cat = match scan_h2n3_config(dir) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("scan_h2n3_config failed: {e}")),
+        };
+
+        let targets: Vec<String> = if target.eq_ignore_ascii_case("all") || target == "*" {
+            cat.popups
+                .iter()
+                .map(|e| e.profile.header.id.to_string())
+                .collect()
+        } else {
+            vec![target.to_string()]
+        };
+
+        let mut db_guard = match write_db(db, "pd_import_h2n_popup_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+
+        let mut imported_summaries = Vec::new();
+        let mut errors = Vec::new();
+        for q in targets {
+            match import_popup_from_config(&cat, &q) {
+                Ok(popup) => {
+                    let layout_json = match serde_json::to_string(&popup) {
+                        Ok(j) => j,
+                        Err(e) => {
+                            errors.push(format!("{q}: serialize failed: {e}"));
+                            continue;
+                        }
+                    };
+                    match db_guard.upsert_popup(&popup.name, "h2n3", &layout_json, "{}") {
+                        Ok(rec) => imported_summaries.push(serde_json::json!({
+                            "popup_id": rec.popup_id,
+                            "name": rec.name,
+                            "pages": popup.pages.len(),
+                            "filters": popup.filters.len(),
+                            "expressions": popup.expressions.len(),
+                            "was_encrypted": popup.was_encrypted,
+                        })),
+                        Err(e) => errors.push(format!("{}: save failed: {e}", popup.name)),
+                    }
+                }
+                Err(e) => errors.push(format!("{q}: {e}")),
+            }
+        }
+
+        ok_value(serde_json::json!({
+            "ok": errors.is_empty() || !imported_summaries.is_empty(),
+            "imported_count": imported_summaries.len(),
+            "imported": imported_summaries,
+            "errors": errors,
+        }))
+    })
 }
 
 // ============================================================================
 // AntiFraud, Similarity, Behavioral & Dynamic Cohorts FFI Helpers
 // ============================================================================
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pd_run_antifraud_json(
+fn impl_run_antifraud_json(
     db: *mut PdDbHandle,
     req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+    fn_name: &str,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_run_antifraud_json: null db handle");
+    let db_guard = match read_db(db, fn_name) {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
     };
-    let req: Value = match cstr_to_str(req_json) {
-        Some(s) if !s.trim().is_empty() => match serde_json::from_str(s) {
+    let req: Value = match cstr_to_opt_str(req_json, "req_json") {
+        Ok(Some(s)) if !s.trim().is_empty() => match serde_json::from_str(s) {
             Ok(v) => v,
             Err(e) => return err_json(format!("invalid antifraud request JSON: {e}")),
         },
-        _ => serde_json::json!({}),
+        Ok(_) => serde_json::json!({}),
+        Err(e) => return err_json(e),
     };
     let profile = if let Some(p_val) = req.get("profile_obj").filter(|v| !v.is_null()) {
         match serde_json::from_value::<AntiFraudProfile>(p_val.clone()) {
@@ -1624,7 +1970,13 @@ pub extern "C" fn pd_run_antifraud_json(
         None => RunProfileOptions::default(),
     };
 
-    match run_profile(&handle.db, &profile, None, &options) {
+    let cancel_flag = cancel_flag_from_ptr(cancel_tok);
+    let is_cancelled = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+    match run_profile_cancellable(&db_guard, &profile, None, &options, &is_cancelled) {
         Ok(rep) => ok_value(serde_json::json!({
             "ok": true,
             "report": rep,
@@ -1634,28 +1986,58 @@ pub extern "C" fn pd_run_antifraud_json(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pd_run_antifraud_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_run_antifraud_json", || {
+        impl_run_antifraud_json(db, req_json, ptr::null(), "pd_run_antifraud_json")
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_run_antifraud_cancellable_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+) -> *mut c_char {
+    ffi_guard_json("pd_run_antifraud_cancellable_json", || {
+        impl_run_antifraud_json(
+            db,
+            req_json,
+            cancel_tok,
+            "pd_run_antifraud_cancellable_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pd_player_portrait_json(
     db: *mut PdDbHandle,
     player_id: u64,
     query_json: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_player_portrait_json: null db handle");
-    };
-    let query: QueryFilter = match cstr_to_str(query_json) {
-        Some(s) if !s.trim().is_empty() => match serde_json::from_str(s) {
-            Ok(q) => q,
-            Err(e) => return err_json(format!("invalid query JSON: {e}")),
-        },
-        _ => QueryFilter::new(),
-    };
-    match evaluate_player_portrait(&handle.db, player_id, &query) {
-        Ok(portrait) => ok_value(serde_json::json!({
-            "ok": true,
-            "portrait": portrait,
-        })),
-        Err(e) => err_json(format!("evaluate_player_portrait failed: {e}")),
-    }
+    ffi_guard_json("pd_player_portrait_json", || {
+        let db_guard = match read_db(db, "pd_player_portrait_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let query: QueryFilter = match cstr_to_opt_str(query_json, "query_json") {
+            Ok(Some(s)) if !s.trim().is_empty() => match serde_json::from_str(s) {
+                Ok(q) => q,
+                Err(e) => return err_json(format!("invalid query JSON: {e}")),
+            },
+            Ok(_) => QueryFilter::new(),
+            Err(e) => return err_json(e),
+        };
+        match evaluate_player_portrait(&db_guard, player_id, &query) {
+            Ok(portrait) => ok_value(serde_json::json!({
+                "ok": true,
+                "portrait": portrait,
+            })),
+            Err(e) => err_json(format!("evaluate_player_portrait failed: {e}")),
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -1665,35 +2047,38 @@ pub extern "C" fn pd_compare_players_json(
     player_b_id: u64,
     cfg_json: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_compare_players_json: null db handle");
-    };
-    let cfg: SimilarityConfig = match cstr_to_str(cfg_json) {
-        Some(s) if !s.trim().is_empty() => match serde_json::from_str(s) {
-            Ok(c) => c,
-            Err(e) => return err_json(format!("invalid similarity config JSON: {e}")),
-        },
-        _ => SimilarityConfig::default(),
-    };
-    match compare_players_in_db(&handle.db, player_a_id, player_b_id, &QueryFilter::new(), &cfg) {
-        Ok(rep) => ok_value(serde_json::json!({
-            "ok": true,
-            "similarity": rep,
-        })),
-        Err(e) => err_json(format!("compare_players_in_db failed: {e}")),
-    }
+    ffi_guard_json("pd_compare_players_json", || {
+        let db_guard = match read_db(db, "pd_compare_players_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let cfg: SimilarityConfig = match cstr_to_opt_str(cfg_json, "cfg_json") {
+            Ok(Some(s)) if !s.trim().is_empty() => match serde_json::from_str(s) {
+                Ok(c) => c,
+                Err(e) => return err_json(format!("invalid similarity config JSON: {e}")),
+            },
+            Ok(_) => SimilarityConfig::default(),
+            Err(e) => return err_json(e),
+        };
+        match compare_players_in_db(&db_guard, player_a_id, player_b_id, &QueryFilter::new(), &cfg)
+        {
+            Ok(rep) => ok_value(serde_json::json!({
+                "ok": true,
+                "similarity": rep,
+            })),
+            Err(e) => err_json(format!("compare_players_in_db failed: {e}")),
+        }
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pd_eval_dynamic_cohort_json(
+fn impl_eval_dynamic_cohort_json(
     db: *mut PdDbHandle,
     req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+    fn_name: &str,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_mut() }) else {
-        return err_json("pd_eval_dynamic_cohort_json: null db handle");
-    };
     let Some(s) = cstr_to_str(req_json) else {
-        return err_json("pd_eval_dynamic_cohort_json: req_json is null");
+        return err_json(format!("{fn_name}: req_json is null"));
     };
     let req: Value = match serde_json::from_str(s) {
         Ok(v) => v,
@@ -1723,10 +2108,39 @@ pub extern "C" fn pd_eval_dynamic_cohort_json(
         return err_json("cohort request requires `rule` or `rule_expr`");
     };
 
+    let cancel_flag = cancel_flag_from_ptr(cancel_tok);
+    let is_cancelled = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+
     let res = if save {
-        evaluate_and_save_dynamic_cohort(&mut handle.db, name, &rule, &query, None)
+        let mut db_guard = match write_db(db, fn_name) {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        evaluate_and_save_dynamic_cohort_cancellable(
+            &mut db_guard,
+            name,
+            &rule,
+            &query,
+            None,
+            &is_cancelled,
+        )
     } else {
-        evaluate_dynamic_cohort(&handle.db, name, &rule, &query, None)
+        let db_guard = match read_db(db, fn_name) {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        evaluate_dynamic_cohort_cancellable(
+            &db_guard,
+            name,
+            &rule,
+            &query,
+            None,
+            &is_cancelled,
+        )
     };
     match res {
         Ok(rep) => ok_value(serde_json::json!({
@@ -1738,66 +2152,107 @@ pub extern "C" fn pd_eval_dynamic_cohort_json(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pd_eval_dynamic_cohort_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_eval_dynamic_cohort_json", || {
+        impl_eval_dynamic_cohort_json(
+            db,
+            req_json,
+            ptr::null(),
+            "pd_eval_dynamic_cohort_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_eval_dynamic_cohort_cancellable_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+) -> *mut c_char {
+    ffi_guard_json("pd_eval_dynamic_cohort_cancellable_json", || {
+        impl_eval_dynamic_cohort_json(
+            db,
+            req_json,
+            cancel_tok,
+            "pd_eval_dynamic_cohort_cancellable_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pd_detect_behavioral_json(
     db: *mut PdDbHandle,
     detector: *const c_char,
     cfg_json: *const c_char,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_detect_behavioral_json: null db handle");
-    };
-    let Some(det) = cstr_to_str(detector) else {
-        return err_json("pd_detect_behavioral_json: detector name is null");
-    };
-    let raw_cfg = cstr_to_str(cfg_json).unwrap_or("").trim();
+    ffi_guard_json("pd_detect_behavioral_json", || {
+        let db_guard = match read_db(db, "pd_detect_behavioral_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let det = match cstr_to_opt_str(detector, "detector") {
+            Ok(Some(d)) => d,
+            Ok(None) => return err_json("pd_detect_behavioral_json: detector name is null"),
+            Err(e) => return err_json(e),
+        };
+        let raw_cfg = match cstr_to_opt_str(cfg_json, "cfg_json") {
+            Ok(s) => s.unwrap_or("").trim(),
+            Err(e) => return err_json(e),
+        };
 
-    match det.to_ascii_lowercase().as_str() {
-        "coseat" => {
-            let cfg: CoseatConfig = if raw_cfg.is_empty() {
-                CoseatConfig::default()
-            } else {
-                match serde_json::from_str(raw_cfg) {
-                    Ok(c) => c,
-                    Err(e) => return err_json(format!("invalid coseat config: {e}")),
+        match det.to_ascii_lowercase().as_str() {
+            "coseat" => {
+                let cfg: CoseatConfig = if raw_cfg.is_empty() {
+                    CoseatConfig::default()
+                } else {
+                    match serde_json::from_str(raw_cfg) {
+                        Ok(c) => c,
+                        Err(e) => return err_json(format!("invalid coseat config: {e}")),
+                    }
+                };
+                match detect_coseat(&db_guard, &cfg) {
+                    Ok(rep) => ok_value(serde_json::json!({ "ok": true, "report": rep })),
+                    Err(e) => err_json(e.to_string()),
                 }
-            };
-            match detect_coseat(&handle.db, &cfg) {
-                Ok(rep) => ok_value(serde_json::json!({ "ok": true, "report": rep })),
-                Err(e) => err_json(e.to_string()),
             }
-        }
-        "account_change" => {
-            let cfg: AccountChangeConfig = if raw_cfg.is_empty() {
-                AccountChangeConfig::default()
-            } else {
-                match serde_json::from_str(raw_cfg) {
-                    Ok(c) => c,
-                    Err(e) => return err_json(format!("invalid account_change config: {e}")),
+            "account_change" => {
+                let cfg: AccountChangeConfig = if raw_cfg.is_empty() {
+                    AccountChangeConfig::default()
+                } else {
+                    match serde_json::from_str(raw_cfg) {
+                        Ok(c) => c,
+                        Err(e) => return err_json(format!("invalid account_change config: {e}")),
+                    }
+                };
+                match detect_account_changes(&db_guard, &cfg) {
+                    Ok(rep) => ok_value(serde_json::json!({ "ok": true, "report": rep })),
+                    Err(e) => err_json(e.to_string()),
                 }
-            };
-            match detect_account_changes(&handle.db, &cfg) {
-                Ok(rep) => ok_value(serde_json::json!({ "ok": true, "report": rep })),
-                Err(e) => err_json(e.to_string()),
             }
-        }
-        "chipdump" | "softplay" | "chipdump_softplay" => {
-            let cfg: ChipdumpSoftplayConfig = if raw_cfg.is_empty() {
-                ChipdumpSoftplayConfig::default()
-            } else {
-                match serde_json::from_str(raw_cfg) {
-                    Ok(c) => c,
-                    Err(e) => return err_json(format!("invalid chipdump_softplay config: {e}")),
+            "chipdump" | "softplay" | "chipdump_softplay" => {
+                let cfg: ChipdumpSoftplayConfig = if raw_cfg.is_empty() {
+                    ChipdumpSoftplayConfig::default()
+                } else {
+                    match serde_json::from_str(raw_cfg) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return err_json(format!("invalid chipdump_softplay config: {e}"))
+                        }
+                    }
+                };
+                match detect_chipdump_softplay(&db_guard, &cfg) {
+                    Ok(rep) => ok_value(serde_json::json!({ "ok": true, "report": rep })),
+                    Err(e) => err_json(e.to_string()),
                 }
-            };
-            match detect_chipdump_softplay(&handle.db, &cfg) {
-                Ok(rep) => ok_value(serde_json::json!({ "ok": true, "report": rep })),
-                Err(e) => err_json(e.to_string()),
             }
+            other => err_json(format!(
+                "unknown behavioral detector '{other}' (expected coseat|account_change|chipdump_softplay)"
+            )),
         }
-        other => err_json(format!(
-            "unknown behavioral detector '{other}' (expected coseat|account_change|chipdump_softplay)"
-        )),
-    }
+    })
 }
 
 // ============================================================================
@@ -1833,7 +2288,7 @@ const FFI_NUMERIC_FIELDS: &[&str] = &[
 ];
 
 fn parse_optional_json_req(req_json: *const c_char, fn_name: &str) -> Result<Value, String> {
-    match cstr_to_str(req_json) {
+    match cstr_to_opt_str(req_json, fn_name)? {
         Some(s) if !s.trim().is_empty() => {
             serde_json::from_str(s).map_err(|e| format!("{fn_name}: invalid JSON: {e}"))
         }
@@ -1879,69 +2334,73 @@ fn popup_meta_from_layout(layout_json: &str) -> (usize, bool, bool) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_stats_catalog_json(req_json: *const c_char) -> *mut c_char {
-    let req = match parse_optional_json_req(req_json, "pd_stats_catalog_json") {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let mut reg = default_registry();
-    merge_custom_stats_from_config(&mut reg, &req);
+    ffi_guard_json("pd_stats_catalog_json", || {
+        let req = match parse_optional_json_req(req_json, "pd_stats_catalog_json") {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let mut reg = default_registry();
+        merge_custom_stats_from_config(&mut reg, &req);
 
-    let mut stats = Vec::with_capacity(reg.len());
-    for id in reg.all_ids() {
-        if let Some(def) = reg.get(id) {
-            match def {
-                StatDef::Plain(p) => {
-                    let vm = match p.value_mode {
-                        StatValueMode::Frequency => "frequency_pct",
-                        StatValueMode::Mean { .. } => "mean",
-                        StatValueMode::Count => "count",
-                    };
-                    stats.push(serde_json::json!({
-                        "id": p.id,
-                        "group": p.group,
-                        "kind": "plain",
-                        "scope": format!("{:?}", p.scope),
-                        "value_mode": vm,
-                        "description": p.description,
-                    }));
-                }
-                StatDef::Expression(e) => {
-                    stats.push(serde_json::json!({
-                        "id": e.id,
-                        "group": e.group,
-                        "kind": "expression",
-                        "scope": Value::Null,
-                        "value_mode": "expression",
-                        "description": e.description,
-                    }));
+        let mut stats = Vec::with_capacity(reg.len());
+        for id in reg.all_ids() {
+            if let Some(def) = reg.get(id) {
+                match def {
+                    StatDef::Plain(p) => {
+                        let vm = match p.value_mode {
+                            StatValueMode::Frequency => "frequency_pct",
+                            StatValueMode::Mean { .. } => "mean",
+                            StatValueMode::Count => "count",
+                        };
+                        stats.push(serde_json::json!({
+                            "id": p.id,
+                            "group": p.group,
+                            "kind": "plain",
+                            "scope": format!("{:?}", p.scope),
+                            "value_mode": vm,
+                            "description": p.description,
+                        }));
+                    }
+                    StatDef::Expression(e) => {
+                        stats.push(serde_json::json!({
+                            "id": e.id,
+                            "group": e.group,
+                            "kind": "expression",
+                            "scope": Value::Null,
+                            "value_mode": "expression",
+                            "description": e.description,
+                        }));
+                    }
                 }
             }
         }
-    }
 
-    ok_value(serde_json::json!({
-        "ok": true,
-        "stats": stats,
-        "numeric_fields": FFI_NUMERIC_FIELDS,
-    }))
+        ok_value(serde_json::json!({
+            "ok": true,
+            "stats": stats,
+            "numeric_fields": FFI_NUMERIC_FIELDS,
+        }))
+    })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn pd_preview_stat_json(
+fn impl_preview_stat_json(
     db: *mut PdDbHandle,
     req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+    fn_name: &str,
 ) -> *mut c_char {
-    let Some(handle) = (unsafe { db.as_ref() }) else {
-        return err_json("pd_preview_stat_json: null db handle");
+    let db_guard = match read_db(db, fn_name) {
+        Ok(g) => g,
+        Err(e) => return err_json(e),
     };
     let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_preview_stat_json: req_json is null");
+        return err_json(format!("{fn_name}: req_json is null"));
     };
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => return err_json(format!("invalid preview_stat JSON: {e}")),
     };
-    let subject = match resolve_subject_from_val(&handle.db, &req) {
+    let subject = match resolve_subject_from_val(&db_guard, &req) {
         Ok(s) => s,
         Err(e) => return err_json(e),
     };
@@ -1970,7 +2429,9 @@ pub extern "C" fn pd_preview_stat_json(
 
     let (stat_id, metric) = if is_expr_mode {
         let Some(expr_val) = req.get("expression").filter(|v| !v.is_null()) else {
-            return err_json("pd_preview_stat_json: expression payload required for mode='expression'");
+            return err_json(format!(
+                "{fn_name}: expression payload required for mode='expression'"
+            ));
         };
         let espec: ExpressionBuilderSpec = match serde_json::from_value(expr_val.clone()) {
             Ok(s) => s,
@@ -1991,7 +2452,7 @@ pub extern "C" fn pd_preview_stat_json(
         (id, "raw_number")
     } else {
         let Some(plain_val) = req.get("plain").filter(|v| !v.is_null()) else {
-            return err_json("pd_preview_stat_json: plain payload required for mode='plain'");
+            return err_json(format!("{fn_name}: plain payload required for mode='plain'"));
         };
         let pspec: PlainBuilderSpec = match serde_json::from_value(plain_val.clone()) {
             Ok(s) => s,
@@ -2011,7 +2472,21 @@ pub extern "C" fn pd_preview_stat_json(
         (id, metric)
     };
 
-    let results = match StatEngine::compute(&handle.db, &reg, &subject, &query, &[stat_id.as_str()]) {
+    let cancel_flag = cancel_flag_from_ptr(cancel_tok);
+    let is_cancelled = || {
+        cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
+
+    let results = match StatEngine::compute_cancellable(
+        &db_guard,
+        &reg,
+        &subject,
+        &query,
+        &[stat_id.as_str()],
+        &is_cancelled,
+    ) {
         Ok(r) => r,
         Err(e) => return err_json(format!("StatEngine::compute failed: {e}")),
     };
@@ -2019,51 +2494,61 @@ pub extern "C" fn pd_preview_stat_json(
         return err_json("stat preview produced no result");
     };
 
-    let (action_hands, miss_hands, action_total, miss_total) = match query_stat_hands_with_minus_set(
-        &handle.db,
-        &reg,
-        &subject,
-        &query,
-        &stat_id,
-        HandSet::Action,
-        None,
-        &DrilldownFilter::none(),
-        sample_limit,
-        0,
-    ) {
-        Ok(act_dd) => {
-            let miss_dd = query_stat_hands_with_minus_set(
-                &handle.db,
-                &reg,
-                &subject,
-                &query,
-                &stat_id,
-                HandSet::Miss,
-                None,
-                &DrilldownFilter::none(),
-                sample_limit,
-                0,
-            );
-            let (miss_items, miss_dd_total) = match miss_dd {
-                Ok(m) => (m.hands, m.total_count),
-                Err(_) => (Vec::new(), 0),
-            };
-            let (act_tot, miss_tot) = if is_expr_mode {
-                (act_dd.total_count, miss_dd_total)
-            } else {
-                (res.actions, res.opps.saturating_sub(res.actions))
-            };
-            (act_dd.hands, miss_items, act_tot, miss_tot)
-        }
-        Err(_) => {
-            let (act_tot, miss_tot) = if is_expr_mode {
-                (0, 0)
-            } else {
-                (res.actions, res.opps.saturating_sub(res.actions))
-            };
-            (Vec::new(), Vec::new(), act_tot, miss_tot)
-        }
-    };
+    let (action_hands, miss_hands, action_total, miss_total) =
+        match query_stat_hands_with_minus_set_cancellable(
+            &db_guard,
+            &reg,
+            &subject,
+            &query,
+            &stat_id,
+            HandSet::Action,
+            None,
+            &DrilldownFilter::none(),
+            sample_limit,
+            0,
+            &is_cancelled,
+        ) {
+            Ok(act_dd) => {
+                if is_cancelled() {
+                    return err_json("preview_stat cancelled");
+                }
+                let miss_dd = query_stat_hands_with_minus_set_cancellable(
+                    &db_guard,
+                    &reg,
+                    &subject,
+                    &query,
+                    &stat_id,
+                    HandSet::Miss,
+                    None,
+                    &DrilldownFilter::none(),
+                    sample_limit,
+                    0,
+                    &is_cancelled,
+                );
+                let (miss_items, miss_dd_total) = match miss_dd {
+                    Ok(m) => (m.hands, m.total_count),
+                    Err(e) if is_cancelled() => {
+                        return err_json(format!("preview_stat cancelled: {e}"))
+                    }
+                    Err(_) => (Vec::new(), 0),
+                };
+                let (act_tot, miss_tot) = if is_expr_mode {
+                    (act_dd.total_count, miss_dd_total)
+                } else {
+                    (res.actions, res.opps.saturating_sub(res.actions))
+                };
+                (act_dd.hands, miss_items, act_tot, miss_tot)
+            }
+            Err(e) if is_cancelled() => return err_json(format!("preview_stat cancelled: {e}")),
+            Err(_) => {
+                let (act_tot, miss_tot) = if is_expr_mode {
+                    (0, 0)
+                } else {
+                    (res.actions, res.opps.saturating_sub(res.actions))
+                };
+                (Vec::new(), Vec::new(), act_tot, miss_tot)
+            }
+        };
 
     ok_value(serde_json::json!({
         "ok": true,
@@ -2079,582 +2564,625 @@ pub extern "C" fn pd_preview_stat_json(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn pd_preview_stat_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_preview_stat_json", || {
+        impl_preview_stat_json(db, req_json, ptr::null(), "pd_preview_stat_json")
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_preview_stat_cancellable_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+    cancel_tok: *const PdCancelToken,
+) -> *mut c_char {
+    ffi_guard_json("pd_preview_stat_cancellable_json", || {
+        impl_preview_stat_json(
+            db,
+            req_json,
+            cancel_tok,
+            "pd_preview_stat_cancellable_json",
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn pd_list_custom_stats_json(req_json: *const c_char) -> *mut c_char {
-    let req = match parse_optional_json_req(req_json, "pd_list_custom_stats_json") {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let category = req
-        .get("category")
-        .or_else(|| req.get("group"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_readonly config failed: {e}")),
-    };
-    let Some(cfg) = cfg_opt else {
-        return ok_value(serde_json::json!({ "ok": true, "stats": [] }));
-    };
-    let recs = match cfg.list_custom_stats(category) {
-        Ok(r) => r,
-        Err(e) => return err_json(format!("list_custom_stats failed: {e}")),
-    };
-    let stats: Vec<Value> = recs.into_iter().map(custom_stat_rec_to_json).collect();
-    ok_value(serde_json::json!({ "ok": true, "stats": stats }))
+    ffi_guard_json("pd_list_custom_stats_json", || {
+        let req = match parse_optional_json_req(req_json, "pd_list_custom_stats_json") {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let category = req
+            .get("category")
+            .or_else(|| req.get("group"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_readonly config failed: {e}")),
+        };
+        let Some(cfg) = cfg_opt else {
+            return ok_value(serde_json::json!({ "ok": true, "stats": [] }));
+        };
+        let recs = match cfg.list_custom_stats(category) {
+            Ok(r) => r,
+            Err(e) => return err_json(format!("list_custom_stats failed: {e}")),
+        };
+        let stats: Vec<Value> = recs.into_iter().map(custom_stat_rec_to_json).collect();
+        ok_value(serde_json::json!({ "ok": true, "stats": stats }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_save_custom_stat_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_save_custom_stat_json: req_json is null");
-    };
-    let req: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid save_custom_stat JSON: {e}")),
-    };
-    let stat_id = req
-        .get("stat_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if stat_id.is_empty() {
-        return err_json("pd_save_custom_stat_json: stat_id cannot be empty");
-    }
-    let name = req
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(stat_id)
-        .to_string();
-    let kind_raw = req
-        .get("kind")
-        .or_else(|| req.get("mode"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("plain");
-    let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
-        "expression" | "expr" => "expression".to_string(),
-        _ => "plain".to_string(),
-    };
-    let group = req
-        .get("group")
-        .or_else(|| req.get("category"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Custom")
-        .to_string();
-
-    let mut plain_opt: Option<PlainBuilderSpec> = match req.get("plain").filter(|v| !v.is_null()) {
-        Some(v) => match serde_json::from_value(v.clone()) {
-            Ok(p) => Some(p),
-            Err(e) => return err_json(format!("invalid plain payload: {e}")),
-        },
-        None => None,
-    };
-    let expr_opt: Option<ExpressionBuilderSpec> =
-        match req.get("expression").filter(|v| !v.is_null()) {
-            Some(v) => match serde_json::from_value(v.clone()) {
-                Ok(ex) => Some(ex),
-                Err(e) => return err_json(format!("invalid expression payload: {e}")),
-            },
-            None => None,
+    ffi_guard_json("pd_save_custom_stat_json", || {
+        let Some(raw) = cstr_to_str(req_json) else {
+            return err_json("pd_save_custom_stat_json: req_json is null");
         };
-    if kind == "plain" {
-        if let Some(ref mut p) = plain_opt {
-            if p.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
-                p.description = Some(name.clone());
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid save_custom_stat JSON: {e}")),
+        };
+        let stat_id = req
+            .get("stat_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if stat_id.is_empty() {
+            return err_json("pd_save_custom_stat_json: stat_id cannot be empty");
+        }
+        let name = req
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(stat_id)
+            .to_string();
+        let kind_raw = req
+            .get("kind")
+            .or_else(|| req.get("mode"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("plain");
+        let kind = match kind_raw.trim().to_ascii_lowercase().as_str() {
+            "expression" | "expr" => "expression".to_string(),
+            _ => "plain".to_string(),
+        };
+        let group = req
+            .get("group")
+            .or_else(|| req.get("category"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Custom")
+            .to_string();
+
+        let mut plain_opt: Option<PlainBuilderSpec> =
+            match req.get("plain").filter(|v| !v.is_null()) {
+                Some(v) => match serde_json::from_value(v.clone()) {
+                    Ok(p) => Some(p),
+                    Err(e) => return err_json(format!("invalid plain payload: {e}")),
+                },
+                None => None,
+            };
+        let expr_opt: Option<ExpressionBuilderSpec> =
+            match req.get("expression").filter(|v| !v.is_null()) {
+                Some(v) => match serde_json::from_value(v.clone()) {
+                    Ok(ex) => Some(ex),
+                    Err(e) => return err_json(format!("invalid expression payload: {e}")),
+                },
+                None => None,
+            };
+        if kind == "plain" {
+            if let Some(ref mut p) = plain_opt {
+                if p.description.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    p.description = Some(name.clone());
+                }
             }
         }
-    }
 
-    let stored_spec = CustomStatStoredSpec {
-        kind,
-        plain: plain_opt,
-        expression: expr_opt,
-    };
-    let spec_json = match serde_json::to_string(&stored_spec) {
-        Ok(s) => s,
-        Err(e) => return err_json(format!("serialize spec failed: {e}")),
-    };
+        let stored_spec = CustomStatStoredSpec {
+            kind,
+            plain: plain_opt,
+            expression: expr_opt,
+        };
+        let spec_json = match serde_json::to_string(&stored_spec) {
+            Ok(s) => s,
+            Err(e) => return err_json(format!("serialize spec failed: {e}")),
+        };
 
-    // Validate spec compilation before touching SQLite on disk.
-    let mut reg = default_registry();
-    merge_custom_stats_from_config(&mut reg, &req);
-    if let Err(e) = compile_custom_stat_spec_into_registry(&mut reg, stat_id, &spec_json) {
-        return err_json(format!("custom stat compile error: {e}"));
-    }
+        // Validate spec compilation before touching SQLite on disk.
+        let mut reg = default_registry();
+        merge_custom_stats_from_config(&mut reg, &req);
+        if let Err(e) = compile_custom_stat_spec_into_registry(&mut reg, stat_id, &spec_json) {
+            return err_json(format!("custom stat compile error: {e}"));
+        }
 
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_or_create config failed: {e}")),
-    };
-    let rec = match cfg.upsert_custom_stat(stat_id, &name, &group, &spec_json) {
-        Ok(r) => r,
-        Err(e) => return err_json(format!("upsert_custom_stat failed: {e}")),
-    };
-    ok_value(serde_json::json!({
-        "ok": true,
-        "stat": custom_stat_rec_to_json(rec),
-    }))
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
+        };
+        let rec = match cfg.upsert_custom_stat(stat_id, &name, &group, &spec_json) {
+            Ok(r) => r,
+            Err(e) => return err_json(format!("upsert_custom_stat failed: {e}")),
+        };
+        ok_value(serde_json::json!({
+            "ok": true,
+            "stat": custom_stat_rec_to_json(rec),
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_delete_custom_stat_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_delete_custom_stat_json: req_json is null");
-    };
-    let req: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid delete_custom_stat JSON: {e}")),
-    };
-    let stat_id = req
-        .get("stat_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    if stat_id.is_empty() {
-        return err_json("pd_delete_custom_stat_json: stat_id cannot be empty");
-    }
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    if !cfg_path.is_file() {
-        return ok_value(serde_json::json!({
+    ffi_guard_json("pd_delete_custom_stat_json", || {
+        let Some(raw) = cstr_to_str(req_json) else {
+            return err_json("pd_delete_custom_stat_json: req_json is null");
+        };
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid delete_custom_stat JSON: {e}")),
+        };
+        let stat_id = req
+            .get("stat_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        if stat_id.is_empty() {
+            return err_json("pd_delete_custom_stat_json: stat_id cannot be empty");
+        }
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        if !cfg_path.is_file() {
+            return ok_value(serde_json::json!({
+                "ok": true,
+                "deleted": false,
+                "stat_id": stat_id,
+            }));
+        }
+        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
+        };
+        let deleted = match cfg.delete_custom_stat(stat_id) {
+            Ok(d) => d,
+            Err(e) => return err_json(format!("delete_custom_stat failed: {e}")),
+        };
+        ok_value(serde_json::json!({
             "ok": true,
-            "deleted": false,
+            "deleted": deleted,
             "stat_id": stat_id,
-        }));
-    }
-    let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_or_create config failed: {e}")),
-    };
-    let deleted = match cfg.delete_custom_stat(stat_id) {
-        Ok(d) => d,
-        Err(e) => return err_json(format!("delete_custom_stat failed: {e}")),
-    };
-    ok_value(serde_json::json!({
-        "ok": true,
-        "deleted": deleted,
-        "stat_id": stat_id,
-    }))
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_list_popups_json(req_json: *const c_char) -> *mut c_char {
-    let req = match parse_optional_json_req(req_json, "pd_list_popups_json") {
-        Ok(v) => v,
-        Err(e) => return err_json(e),
-    };
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_readonly config failed: {e}")),
-    };
-    let Some(cfg) = cfg_opt else {
-        return ok_value(serde_json::json!({ "ok": true, "popups": [] }));
-    };
-    let recs = match cfg.list_popups() {
-        Ok(r) => r,
-        Err(e) => return err_json(format!("list_popups failed: {e}")),
-    };
-    let popups: Vec<Value> = recs
-        .into_iter()
-        .map(|rec| {
-            let (page_count, is_hud, was_encrypted) = popup_meta_from_layout(&rec.layout_json);
-            serde_json::json!({
-                "popup_id": rec.popup_id,
-                "name": strip_nul(&rec.name),
-                "source": rec.source,
-                "page_count": page_count,
-                "is_hud": is_hud,
-                "was_encrypted": was_encrypted,
-                "created_at": rec.created_at,
-                "updated_at": rec.updated_at,
+    ffi_guard_json("pd_list_popups_json", || {
+        let req = match parse_optional_json_req(req_json, "pd_list_popups_json") {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_readonly config failed: {e}")),
+        };
+        let Some(cfg) = cfg_opt else {
+            return ok_value(serde_json::json!({ "ok": true, "popups": [] }));
+        };
+        let recs = match cfg.list_popups() {
+            Ok(r) => r,
+            Err(e) => return err_json(format!("list_popups failed: {e}")),
+        };
+        let popups: Vec<Value> = recs
+            .into_iter()
+            .map(|rec| {
+                let (page_count, is_hud, was_encrypted) = popup_meta_from_layout(&rec.layout_json);
+                serde_json::json!({
+                    "popup_id": rec.popup_id,
+                    "name": strip_nul(&rec.name),
+                    "source": rec.source,
+                    "page_count": page_count,
+                    "is_hud": is_hud,
+                    "was_encrypted": was_encrypted,
+                    "created_at": rec.created_at,
+                    "updated_at": rec.updated_at,
+                })
             })
-        })
-        .collect();
-    ok_value(serde_json::json!({ "ok": true, "popups": popups }))
+            .collect();
+        ok_value(serde_json::json!({ "ok": true, "popups": popups }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_get_popup_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_get_popup_json: req_json is null");
-    };
-    let req: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid get_popup JSON: {e}")),
-    };
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_readonly config failed: {e}")),
-    };
-    let Some(cfg) = cfg_opt else {
-        return err_json(format!("config not found at {}", cfg_path.display()));
-    };
+    ffi_guard_json("pd_get_popup_json", || {
+        let Some(raw) = cstr_to_str(req_json) else {
+            return err_json("pd_get_popup_json: req_json is null");
+        };
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid get_popup JSON: {e}")),
+        };
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_readonly config failed: {e}")),
+        };
+        let Some(cfg) = cfg_opt else {
+            return err_json(format!("config not found at {}", cfg_path.display()));
+        };
 
-    let rec_opt = if let Some(pid) = req.get("popup_id").and_then(|v| v.as_i64()) {
-        cfg.get_popup(pid)
-    } else if let Some(name) = req
-        .get("name")
-        .or_else(|| req.get("popup_name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cfg.get_popup_by_name(name)
-    } else {
-        return err_json("pd_get_popup_json: provide popup_id or name");
-    };
-    let rec = match rec_opt {
-        Ok(Some(r)) => r,
-        Ok(None) => return err_json("popup not found"),
-        Err(e) => return err_json(format!("get_popup failed: {e}")),
-    };
+        let rec_opt = if let Some(pid) = req.get("popup_id").and_then(|v| v.as_i64()) {
+            cfg.get_popup(pid)
+        } else if let Some(name) = req
+            .get("name")
+            .or_else(|| req.get("popup_name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            cfg.get_popup_by_name(name)
+        } else {
+            return err_json("pd_get_popup_json: provide popup_id or name");
+        };
+        let rec = match rec_opt {
+            Ok(Some(r)) => r,
+            Ok(None) => return err_json("popup not found"),
+            Err(e) => return err_json(format!("get_popup failed: {e}")),
+        };
 
-    let layout_val: Value = match serde_json::from_str::<ImportedPopup>(&rec.layout_json) {
-        Ok(mut imported) => {
-            sanitize_imported_popup(&mut imported);
-            serde_json::to_value(&imported).unwrap_or_else(|_| Value::Null)
-        }
-        Err(_) => serde_json::from_str(&rec.layout_json).unwrap_or_else(|_| serde_json::json!({})),
-    };
-    let theme_val: Value =
-        serde_json::from_str(&rec.theme_json).unwrap_or_else(|_| serde_json::json!({}));
+        let layout_val: Value = match serde_json::from_str::<ImportedPopup>(&rec.layout_json) {
+            Ok(mut imported) => {
+                sanitize_imported_popup(&mut imported);
+                serde_json::to_value(&imported).unwrap_or_else(|_| Value::Null)
+            }
+            Err(_) => serde_json::from_str(&rec.layout_json).unwrap_or_else(|_| serde_json::json!({})),
+        };
+        let theme_val: Value =
+            serde_json::from_str(&rec.theme_json).unwrap_or_else(|_| serde_json::json!({}));
 
-    ok_value(serde_json::json!({
-        "ok": true,
-        "popup": {
-            "popup_id": rec.popup_id,
-            "name": strip_nul(&rec.name),
-            "source": rec.source,
-            "layout": layout_val,
-            "theme": theme_val,
-            "created_at": rec.created_at,
-            "updated_at": rec.updated_at,
-        },
-    }))
+        ok_value(serde_json::json!({
+            "ok": true,
+            "popup": {
+                "popup_id": rec.popup_id,
+                "name": strip_nul(&rec.name),
+                "source": rec.source,
+                "layout": layout_val,
+                "theme": theme_val,
+                "created_at": rec.created_at,
+                "updated_at": rec.updated_at,
+            },
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_save_popup_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_save_popup_json: req_json is null");
-    };
-    let req: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid save_popup JSON: {e}")),
-    };
-
-    let popup_val = req
-        .get("popup")
-        .or_else(|| req.get("layout"))
-        .unwrap_or(&req);
-    let mut popup: ImportedPopup = match serde_json::from_value(popup_val.clone()) {
-        Ok(p) => p,
-        Err(e) => return err_json(format!("invalid ImportedPopup JSON: {e}")),
-    };
-
-    let name_override = req.get("name").and_then(|v| v.as_str());
-    let popup_id_opt = req.get("popup_id").and_then(|v| v.as_i64());
-    let overwrite = req
-        .get("overwrite")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let source_override = req
-        .get("source")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let theme_val_opt = req.get("theme").filter(|v| !v.is_null());
-
-    // Validate & normalize BEFORE opening/writing config SQLite.
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let mut reg = default_registry();
-    if let Ok(Some(ro_cfg)) = GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
-        reg = build_registry_with_store(reg, &ro_cfg, None);
-    }
-    if !popup.filters.is_empty() || !popup.expressions.is_empty() {
-        let bundle = compile_h2n_popup(&popup);
-        reg.merge_from(&bundle.registry);
-    }
-    let warnings = match normalize_and_validate_custom_popup(&mut popup, name_override, &reg) {
-        Ok(w) => w,
-        Err(e) => return err_json(e),
-    };
-    let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_or_create config failed: {e}")),
-    };
-    let page_count = popup.pages.len();
-    let is_hud = popup.is_hud;
-    let was_encrypted = popup.was_encrypted;
-    let layout_json = match serde_json::to_string(&popup) {
-        Ok(s) => s,
-        Err(e) => return err_json(format!("serialize popup layout failed: {e}")),
-    };
-
-    let rec = if let Some(pid) = popup_id_opt {
-        let existing = match cfg.get_popup(pid) {
-            Ok(Some(r)) => r,
-            Ok(None) => return err_json(format!("popup {pid} not found")),
-            Err(e) => return err_json(format!("get_popup failed: {e}")),
+    ffi_guard_json("pd_save_popup_json", || {
+        let Some(raw) = cstr_to_str(req_json) else {
+            return err_json("pd_save_popup_json: req_json is null");
         };
-        let source = source_override.unwrap_or(&existing.source).to_string();
-        let theme_json = match theme_val_opt {
-            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
-            None => existing.theme_json,
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid save_popup JSON: {e}")),
         };
-        match cfg.update_popup_by_id(pid, &popup.name, &source, &layout_json, &theme_json) {
-            Ok(Some(r)) => r,
-            Ok(None) => return err_json(format!("popup {pid} not found")),
-            Err(e) => return err_json(format!("update_popup_by_id failed: {e}")),
+
+        let popup_val = req
+            .get("popup")
+            .or_else(|| req.get("layout"))
+            .unwrap_or(&req);
+        let mut popup: ImportedPopup = match serde_json::from_value(popup_val.clone()) {
+            Ok(p) => p,
+            Err(e) => return err_json(format!("invalid ImportedPopup JSON: {e}")),
+        };
+
+        let name_override = req.get("name").and_then(|v| v.as_str());
+        let popup_id_opt = req.get("popup_id").and_then(|v| v.as_i64());
+        let overwrite = req
+            .get("overwrite")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let source_override = req
+            .get("source")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let theme_val_opt = req.get("theme").filter(|v| !v.is_null());
+
+        // Validate & normalize BEFORE opening/writing config SQLite.
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let mut reg = default_registry();
+        if let Ok(Some(ro_cfg)) = GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
+            reg = build_registry_with_store(reg, &ro_cfg, None);
         }
-    } else {
-        let existing_by_name = match cfg.get_popup_by_name(&popup.name) {
-            Ok(o) => o,
-            Err(e) => return err_json(format!("get_popup_by_name failed: {e}")),
-        };
-        if !overwrite && existing_by_name.is_some() {
-            return err_json(format!(
-                "popup with name '{}' already exists (pass popup_id or overwrite=true)",
-                popup.name
-            ));
+        if !popup.filters.is_empty() || !popup.expressions.is_empty() {
+            let bundle = compile_h2n_popup(&popup);
+            reg.merge_from(&bundle.registry);
         }
-        let source = source_override.unwrap_or("custom").to_string();
-        let theme_json = match theme_val_opt {
-            Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
-            None => "{}".to_string(),
+        let warnings = match normalize_and_validate_custom_popup(&mut popup, name_override, &reg) {
+            Ok(w) => w,
+            Err(e) => return err_json(e),
         };
-        let res = if overwrite {
-            cfg.upsert_popup(&popup.name, &source, &layout_json, &theme_json)
+        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
+        };
+        let page_count = popup.pages.len();
+        let is_hud = popup.is_hud;
+        let was_encrypted = popup.was_encrypted;
+        let layout_json = match serde_json::to_string(&popup) {
+            Ok(s) => s,
+            Err(e) => return err_json(format!("serialize popup layout failed: {e}")),
+        };
+
+        let rec = if let Some(pid) = popup_id_opt {
+            let existing = match cfg.get_popup(pid) {
+                Ok(Some(r)) => r,
+                Ok(None) => return err_json(format!("popup {pid} not found")),
+                Err(e) => return err_json(format!("get_popup failed: {e}")),
+            };
+            let source = source_override.unwrap_or(&existing.source).to_string();
+            let theme_json = match theme_val_opt {
+                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+                None => existing.theme_json,
+            };
+            match cfg.update_popup_by_id(pid, &popup.name, &source, &layout_json, &theme_json) {
+                Ok(Some(r)) => r,
+                Ok(None) => return err_json(format!("popup {pid} not found")),
+                Err(e) => return err_json(format!("update_popup_by_id failed: {e}")),
+            }
         } else {
-            cfg.create_popup(&popup.name, &source, &layout_json, &theme_json)
+            let existing_by_name = match cfg.get_popup_by_name(&popup.name) {
+                Ok(o) => o,
+                Err(e) => return err_json(format!("get_popup_by_name failed: {e}")),
+            };
+            if !overwrite && existing_by_name.is_some() {
+                return err_json(format!(
+                    "popup with name '{}' already exists (pass popup_id or overwrite=true)",
+                    popup.name
+                ));
+            }
+            let source = source_override.unwrap_or("custom").to_string();
+            let theme_json = match theme_val_opt {
+                Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
+                None => "{}".to_string(),
+            };
+            let res = if overwrite {
+                cfg.upsert_popup(&popup.name, &source, &layout_json, &theme_json)
+            } else {
+                cfg.create_popup(&popup.name, &source, &layout_json, &theme_json)
+            };
+            match res {
+                Ok(r) => r,
+                Err(e) => return err_json(format!("save_popup failed: {e}")),
+            }
         };
-        match res {
-            Ok(r) => r,
-            Err(e) => return err_json(format!("save_popup failed: {e}")),
-        }
-    };
 
-    ok_value(serde_json::json!({
-        "ok": true,
-        "popup_id": rec.popup_id,
-        "name": rec.name,
-        "source": rec.source,
-        "page_count": page_count,
-        "is_hud": is_hud,
-        "was_encrypted": was_encrypted,
-        "warnings": warnings,
-    }))
+        ok_value(serde_json::json!({
+            "ok": true,
+            "popup_id": rec.popup_id,
+            "name": rec.name,
+            "source": rec.source,
+            "page_count": page_count,
+            "is_hud": is_hud,
+            "was_encrypted": was_encrypted,
+            "warnings": warnings,
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_add_stat_to_popup_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_add_stat_to_popup_json: req_json is null");
-    };
-    let req: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid add_stat_to_popup JSON: {e}")),
-    };
-    let raw_stat_id = req
-        .get("stat_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    if raw_stat_id.is_empty() {
-        return err_json("pd_add_stat_to_popup_json: stat_id cannot be empty");
-    }
-
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_or_create config failed: {e}")),
-    };
-
-    let popup_id_opt = req.get("popup_id").and_then(|v| v.as_i64());
-    let new_popup_name = req
-        .get("new_popup_name")
-        .or_else(|| req.get("popup_name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let page_id = req.get("page_id").and_then(|v| v.as_str());
-    let new_page_title = req.get("new_page_title").and_then(|v| v.as_str());
-
-    let (mut existing_rec, mut popup) = if let Some(pid) = popup_id_opt {
-        let rec = match cfg.get_popup(pid) {
-            Ok(Some(r)) => r,
-            Ok(None) => return err_json(format!("popup {pid} not found")),
-            Err(e) => return err_json(format!("get_popup failed: {e}")),
+    ffi_guard_json("pd_add_stat_to_popup_json", || {
+        let Some(raw) = cstr_to_str(req_json) else {
+            return err_json("pd_add_stat_to_popup_json: req_json is null");
         };
-        let pop: ImportedPopup = match serde_json::from_str(&rec.layout_json) {
-            Ok(p) => p,
-            Err(e) => return err_json(format!("parse popup layout failed: {e}")),
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid add_stat_to_popup JSON: {e}")),
         };
-        (Some(rec), pop)
-    } else {
-        let pop_name = new_popup_name.unwrap_or("Мои статы");
-        match cfg.get_popup_by_name(pop_name) {
-            Ok(Some(rec)) => {
-                let pop: ImportedPopup = match serde_json::from_str(&rec.layout_json) {
-                    Ok(p) => p,
-                    Err(e) => return err_json(format!("parse popup layout failed: {e}")),
-                };
-                (Some(rec), pop)
+        let raw_stat_id = req
+            .get("stat_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        if raw_stat_id.is_empty() {
+            return err_json("pd_add_stat_to_popup_json: stat_id cannot be empty");
+        }
+
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
+        };
+
+        let popup_id_opt = req.get("popup_id").and_then(|v| v.as_i64());
+        let new_popup_name = req
+            .get("new_popup_name")
+            .or_else(|| req.get("popup_name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let page_id = req.get("page_id").and_then(|v| v.as_str());
+        let new_page_title = req.get("new_page_title").and_then(|v| v.as_str());
+
+        let (mut existing_rec, mut popup) = if let Some(pid) = popup_id_opt {
+            let rec = match cfg.get_popup(pid) {
+                Ok(Some(r)) => r,
+                Ok(None) => return err_json(format!("popup {pid} not found")),
+                Err(e) => return err_json(format!("get_popup failed: {e}")),
+            };
+            let pop: ImportedPopup = match serde_json::from_str(&rec.layout_json) {
+                Ok(p) => p,
+                Err(e) => return err_json(format!("parse popup layout failed: {e}")),
+            };
+            (Some(rec), pop)
+        } else {
+            let pop_name = new_popup_name.unwrap_or("Мои статы");
+            match cfg.get_popup_by_name(pop_name) {
+                Ok(Some(rec)) => {
+                    let pop: ImportedPopup = match serde_json::from_str(&rec.layout_json) {
+                        Ok(p) => p,
+                        Err(e) => return err_json(format!("parse popup layout failed: {e}")),
+                    };
+                    (Some(rec), pop)
+                }
+                Ok(None) => (None, new_empty_custom_popup(pop_name)),
+                Err(e) => return err_json(format!("get_popup_by_name failed: {e}")),
             }
-            Ok(None) => (None, new_empty_custom_popup(pop_name)),
-            Err(e) => return err_json(format!("get_popup_by_name failed: {e}")),
+        };
+
+        let mut reg = default_registry();
+        if existing_rec.is_some() {
+            let bundle = compile_h2n_popup(&popup);
+            reg.merge_from(&bundle.registry);
         }
-    };
+        let reg = build_registry_with_store(reg, &cfg, None);
 
-    let mut reg = default_registry();
-    if existing_rec.is_some() {
-        let bundle = compile_h2n_popup(&popup);
-        reg.merge_from(&bundle.registry);
-    }
-    let reg = build_registry_with_store(reg, &cfg, None);
+        let Some(canonical_id) = resolve_stat_id_in_registry(&reg, &raw_stat_id) else {
+            return err_json(format!("unknown stat '{raw_stat_id}'"));
+        };
+        let default_metric = default_metric_for_stat(&reg, &canonical_id);
+        let metric_opt: Option<String> = req
+            .get("metric")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| default_metric.map(String::from));
 
-    let Some(canonical_id) = resolve_stat_id_in_registry(&reg, &raw_stat_id) else {
-        return err_json(format!("unknown stat '{raw_stat_id}'"));
-    };
-    let default_metric = default_metric_for_stat(&reg, &canonical_id);
-    let metric_opt: Option<String> = req
-        .get("metric")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| default_metric.map(String::from));
+        let custom_name = cfg
+            .get_custom_stat(&canonical_id)
+            .ok()
+            .flatten()
+            .map(|r| r.name);
+        let label = req
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(custom_name)
+            .unwrap_or_else(|| canonical_id.clone());
 
-    let custom_name = cfg
-        .get_custom_stat(&canonical_id)
-        .ok()
-        .flatten()
-        .map(|r| r.name);
-    let label = req
-        .get("label")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or(custom_name)
-        .unwrap_or_else(|| canonical_id.clone());
-
-    let (out_page_id, out_page_title, row, already_present) = match apply_stat_to_popup(
-        &mut popup,
-        existing_rec.is_none(),
-        page_id,
-        new_page_title,
-        &canonical_id,
-        &label,
-        metric_opt.as_deref(),
-        &reg,
-    ) {
-        Ok(res) => res,
-        Err(e) => return err_json(e),
-    };
-    let layout_json = match serde_json::to_string(&popup) {
-        Ok(s) => s,
-        Err(e) => return err_json(format!("serialize popup layout failed: {e}")),
-    };
-
-    let saved_rec = if let Some(old_rec) = existing_rec.take() {
-        match cfg.update_popup_by_id(
-            old_rec.popup_id,
-            &popup.name,
-            &old_rec.source,
-            &layout_json,
-            &old_rec.theme_json,
+        let (out_page_id, out_page_title, row, already_present) = match apply_stat_to_popup(
+            &mut popup,
+            existing_rec.is_none(),
+            page_id,
+            new_page_title,
+            &canonical_id,
+            &label,
+            metric_opt.as_deref(),
+            &reg,
         ) {
-            Ok(Some(r)) => r,
-            Ok(None) => return err_json("failed updating popup"),
-            Err(e) => return err_json(format!("update_popup_by_id failed: {e}")),
-        }
-    } else {
-        match cfg.create_popup(&popup.name, "custom", &layout_json, "{}") {
-            Ok(r) => r,
-            Err(e) => return err_json(format!("create_popup failed: {e}")),
-        }
-    };
+            Ok(res) => res,
+            Err(e) => return err_json(e),
+        };
+        let layout_json = match serde_json::to_string(&popup) {
+            Ok(s) => s,
+            Err(e) => return err_json(format!("serialize popup layout failed: {e}")),
+        };
 
-    ok_value(serde_json::json!({
-        "ok": true,
-        "popup_id": saved_rec.popup_id,
-        "popup_name": saved_rec.name,
-        "page_id": out_page_id,
-        "page_title": out_page_title,
-        "row": row,
-        "stat_id": canonical_id,
-        "already_present": already_present,
-    }))
+        let saved_rec = if let Some(old_rec) = existing_rec.take() {
+            match cfg.update_popup_by_id(
+                old_rec.popup_id,
+                &popup.name,
+                &old_rec.source,
+                &layout_json,
+                &old_rec.theme_json,
+            ) {
+                Ok(Some(r)) => r,
+                Ok(None) => return err_json("failed updating popup"),
+                Err(e) => return err_json(format!("update_popup_by_id failed: {e}")),
+            }
+        } else {
+            match cfg.create_popup(&popup.name, "custom", &layout_json, "{}") {
+                Ok(r) => r,
+                Err(e) => return err_json(format!("create_popup failed: {e}")),
+            }
+        };
+
+        ok_value(serde_json::json!({
+            "ok": true,
+            "popup_id": saved_rec.popup_id,
+            "popup_name": saved_rec.name,
+            "page_id": out_page_id,
+            "page_title": out_page_title,
+            "row": row,
+            "stat_id": canonical_id,
+            "already_present": already_present,
+        }))
+    })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_delete_popup_json(req_json: *const c_char) -> *mut c_char {
-    let Some(raw) = cstr_to_str(req_json) else {
-        return err_json("pd_delete_popup_json: req_json is null");
-    };
-    let req: Value = match serde_json::from_str(raw) {
-        Ok(v) => v,
-        Err(e) => return err_json(format!("invalid delete_popup JSON: {e}")),
-    };
-    let cfg_path = resolve_config_path_opt(Some(&req));
-    let pid_opt = req.get("popup_id").and_then(|v| v.as_i64());
-    let name_opt = req
-        .get("name")
-        .or_else(|| req.get("popup_name"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if pid_opt.is_none() && name_opt.is_none() {
-        return err_json("pd_delete_popup_json: provide popup_id or name");
-    }
-    if !cfg_path.is_file() {
-        return ok_value(serde_json::json!({
-            "ok": true,
-            "deleted": false,
-            "popup_id": pid_opt,
-        }));
-    }
-    let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
-        Ok(c) => c,
-        Err(e) => return err_json(format!("open_or_create config failed: {e}")),
-    };
-    let pid = if let Some(pid) = pid_opt {
-        pid
-    } else if let Some(name) = name_opt {
-        match cfg.get_popup_by_name(name) {
-            Ok(Some(rec)) => rec.popup_id,
-            Ok(None) => {
-                return ok_value(serde_json::json!({
-                    "ok": true,
-                    "deleted": false,
-                    "popup_id": Value::Null,
-                }));
-            }
-            Err(e) => return err_json(format!("get_popup_by_name failed: {e}")),
+    ffi_guard_json("pd_delete_popup_json", || {
+        let Some(raw) = cstr_to_str(req_json) else {
+            return err_json("pd_delete_popup_json: req_json is null");
+        };
+        let req: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid delete_popup JSON: {e}")),
+        };
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let pid_opt = req.get("popup_id").and_then(|v| v.as_i64());
+        let name_opt = req
+            .get("name")
+            .or_else(|| req.get("popup_name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if pid_opt.is_none() && name_opt.is_none() {
+            return err_json("pd_delete_popup_json: provide popup_id or name");
         }
-    } else {
-        unreachable!()
-    };
+        if !cfg_path.is_file() {
+            return ok_value(serde_json::json!({
+                "ok": true,
+                "deleted": false,
+                "popup_id": pid_opt,
+            }));
+        }
+        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
+        };
+        let pid = if let Some(pid) = pid_opt {
+            pid
+        } else if let Some(name) = name_opt {
+            match cfg.get_popup_by_name(name) {
+                Ok(Some(rec)) => rec.popup_id,
+                Ok(None) => {
+                    return ok_value(serde_json::json!({
+                        "ok": true,
+                        "deleted": false,
+                        "popup_id": Value::Null,
+                    }));
+                }
+                Err(e) => return err_json(format!("get_popup_by_name failed: {e}")),
+            }
+        } else {
+            unreachable!()
+        };
 
-    let deleted = match cfg.delete_popup(pid) {
-        Ok(d) => d,
-        Err(e) => return err_json(format!("delete_popup failed: {e}")),
-    };
-    ok_value(serde_json::json!({
-        "ok": true,
-        "deleted": deleted,
-        "popup_id": pid,
-    }))
+        let deleted = match cfg.delete_popup(pid) {
+            Ok(d) => d,
+            Err(e) => return err_json(format!("delete_popup failed: {e}")),
+        };
+        ok_value(serde_json::json!({
+            "ok": true,
+            "deleted": deleted,
+            "popup_id": pid,
+        }))
+    })
 }
 
 #[cfg(test)]
@@ -3191,6 +3719,135 @@ mod tests {
             ));
             assert_eq!(del_s["ok"], true);
             assert_eq!(del_s["deleted"], true);
+        }
+
+        pd_close_db(db_ptr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave4_ffi_cancel_token_rwlock_concurrency_and_panic_guard() {
+        let dir = temp_dir("wave4_ffi");
+        let db_path = dir.join("db.pddb");
+        let hero_id = seed_sample_db(&db_path);
+
+        let c_db = CString::new(db_path.display().to_string()).unwrap();
+        let db_ptr = pd_open_db(c_db.as_ptr(), 0);
+        assert!(!db_ptr.is_null());
+
+        unsafe {
+            let tok = pd_cancel_token_new();
+            assert!(!tok.is_null());
+            assert_eq!(pd_cancel_token_is_cancelled(tok), 0);
+            pd_cancel_token_cancel(tok);
+            assert_eq!(pd_cancel_token_is_cancelled(tok), 1);
+
+            let eval_req = CString::new(
+                serde_json::json!({
+                    "player_id": hero_id,
+                    "stat_ids": ["HANDS", "VPIP"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let eval_cancelled = take_json(pd_eval_stats_cancellable_json(
+                db_ptr,
+                eval_req.as_ptr(),
+                tok,
+            ));
+            assert_eq!(eval_cancelled["ok"], false, "expected cancel error: {eval_cancelled}");
+            assert!(
+                eval_cancelled["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("cancel"),
+                "unexpected eval cancel error: {eval_cancelled}"
+            );
+
+            let imp_dir = CString::new(dir.display().to_string()).unwrap();
+            let imp_cancelled = take_json(pd_import_path_cancellable_json(
+                db_ptr,
+                imp_dir.as_ptr(),
+                0,
+                1,
+                tok,
+            ));
+            assert_eq!(imp_cancelled["ok"], false, "expected import cancel error: {imp_cancelled}");
+            assert!(
+                imp_cancelled["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains("cancel"),
+                "unexpected import cancel error: {imp_cancelled}"
+            );
+
+            pd_cancel_token_free(tok);
+
+            let db_addr = db_ptr as usize;
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                handles.push(std::thread::spawn(move || {
+                    let h = db_addr as *mut PdDbHandle;
+                    let req = CString::new(
+                        serde_json::json!({
+                            "player_id": hero_id,
+                            "stat_ids": ["HANDS", "VPIP"],
+                        })
+                        .to_string(),
+                    )
+                    .unwrap();
+                    for _ in 0..5 {
+                        let sum = take_json(pd_db_summary_json(h));
+                        assert_eq!(sum["ok"], true, "concurrent summary failed: {sum}");
+                        let ev = take_json(pd_eval_stats_json(h, req.as_ptr()));
+                        assert_eq!(ev["ok"], true, "concurrent eval failed: {ev}");
+                    }
+                }));
+            }
+            for jh in handles {
+                jh.join().expect("reader thread must finish cleanly");
+            }
+
+            let panic_json = take_json(ffi_guard_json("test_panic", || -> *mut c_char {
+                panic!("synthetic boom");
+            }));
+            assert_eq!(panic_json["ok"], false);
+            assert!(
+                panic_json["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("synthetic boom"),
+                "unexpected panic guard json: {panic_json}"
+            );
+
+            let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+            let bad_ptr = bad_utf8.as_ptr() as *const c_char;
+            let coseat_det = CString::new("coseat").unwrap();
+            for (label, resp) in [
+                ("catalog", take_json(pd_stats_catalog_json(bad_ptr))),
+                ("eval_stats", take_json(pd_eval_stats_json(db_ptr, bad_ptr))),
+                ("run_antifraud", take_json(pd_run_antifraud_json(db_ptr, bad_ptr))),
+                (
+                    "portrait",
+                    take_json(pd_player_portrait_json(db_ptr, hero_id, bad_ptr)),
+                ),
+                (
+                    "compare_players",
+                    take_json(pd_compare_players_json(db_ptr, hero_id, hero_id, bad_ptr)),
+                ),
+                (
+                    "detect_behavioral",
+                    take_json(pd_detect_behavioral_json(db_ptr, coseat_det.as_ptr(), bad_ptr)),
+                ),
+            ] {
+                assert_eq!(resp["ok"], false, "{label} should fail on non-UTF-8 C string: {resp}");
+                assert!(
+                    resp["error"].as_str().unwrap_or("").contains("UTF-8"),
+                    "{label} expected UTF-8 error message, got: {resp}"
+                );
+            }
         }
 
         pd_close_db(db_ptr);

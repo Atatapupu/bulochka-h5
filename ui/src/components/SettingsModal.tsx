@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Download,
@@ -126,6 +126,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [bulLocal, setBulLocal] = useState<BulochkaStatusDto | null>(bulochkaStatus ?? null);
   const [bulKeyDraft, setBulKeyDraft] = useState('');
   const [bulBusy, setBulBusy] = useState(false);
+  const bulPollTimerRef = useRef<number | null>(null);
+
+  const clearBulPollTimer = useCallback(() => {
+    if (bulPollTimerRef.current != null) {
+      window.clearInterval(bulPollTimerRef.current);
+      bulPollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      clearBulPollTimer();
+    }
+  }, [open, clearBulPollTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearBulPollTimer();
+    };
+  }, [clearBulPollTimer]);
 
   // Verified updates state
   const [updLocal, setUpdLocal] = useState<UpdateStatusDto | null>(updateStatus ?? null);
@@ -276,16 +296,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         )
       );
       let tries = 0;
+      clearBulPollTimer();
       const timer = window.setInterval(async () => {
         tries += 1;
         if (tries > 45) {
-          window.clearInterval(timer);
+          clearBulPollTimer();
           return;
         }
         try {
           const st = await api.bulochkaStatus(true);
           if (st.connected) {
-            window.clearInterval(timer);
+            clearBulPollTimer();
             setBulLocal(st);
             onBulochkaChanged?.();
             onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
@@ -294,6 +315,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           // ignore
         }
       }, 2500);
+      bulPollTimerRef.current = timer;
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска входа', 'Failed to start browser link'));
     } finally {

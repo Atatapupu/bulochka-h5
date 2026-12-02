@@ -833,7 +833,7 @@ fn build_ipoker_hand(
     let net_pot = total_put - uncalled_amt;
     if !is_tournament && rake_units == 0 && net_pot > total_win && total_win > 0 {
         let diff = net_pot - total_win;
-        if diff * 4 <= net_pot || diff <= 200 {
+        if (diff as i128) * 4 <= net_pot as i128 || diff <= 200 {
             rake_units = diff;
         }
     }
@@ -1344,14 +1344,20 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     }
 
     if bb_units <= 0 && sb_units > 0 {
-        bb_units = sb_units * 2;
+        bb_units = sb_units
+            .checked_mul(2)
+            .ok_or(QuarantineReason::InvalidBigBlind)?;
     }
     if bb_units <= 0 {
         return Err(QuarantineReason::InvalidBigBlind);
     }
 
     // Reconcile uncalled included inside `wins` if any
-    let sum_put: Units = total_put.iter().sum();
+    let sum_put: Units = total_put
+        .iter()
+        .copied()
+        .try_fold(0i64, i64::checked_add)
+        .ok_or_else(|| QuarantineReason::ParseError("ipoker: pot overflow".into()))?;
     let net_pot = sum_put - total_returned;
     if total_returned > 0 && total_collected > net_pot && total_collected <= sum_put {
         let excess = total_collected - net_pot;
@@ -1373,7 +1379,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     }
     if !is_tournament && rake_units == 0 && net_pot > total_collected && total_collected > 0 {
         let diff = net_pot - total_collected;
-        if diff * 4 <= net_pot || diff <= 200 {
+        if (diff as i128) * 4 <= net_pot as i128 || diff <= 200 {
             rake_units = diff;
         }
     }

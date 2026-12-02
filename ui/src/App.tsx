@@ -439,6 +439,8 @@ export const App: React.FC = () => {
     [notify, refreshDatabases]
   );
 
+  const lastSubjectsSigRef = useRef<string>('');
+
   const refreshSubjects = useCallback(async () => {
     try {
       const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
@@ -448,6 +450,7 @@ export const App: React.FC = () => {
       // Keep active subject valid & fresh if an alias/cohort was edited, renamed, or deleted
       const cur = subjectInfoRef.current;
       const curDb = activeDbPathRef.current;
+      let subjectChanged = false;
       if (cur.spec.kind === 'alias') {
         const aid = cur.spec.alias_id;
         const found = aRes.aliases.find((a) => a.alias_id === aid);
@@ -455,6 +458,7 @@ export const App: React.FC = () => {
           const fallback: ActiveSubjectInfo = { spec: { kind: 'all' }, label: 'Вся база', kindLabel: 'Пул' };
           setSubjectInfoState(fallback);
           if (curDb) persistSubjectForDb(curDb, fallback);
+          subjectChanged = true;
         } else if (found.name !== cur.label || found.total_hands !== cur.hands) {
           const updated: ActiveSubjectInfo = {
             ...cur,
@@ -463,6 +467,7 @@ export const App: React.FC = () => {
           };
           setSubjectInfoState(updated);
           if (curDb) persistSubjectForDb(curDb, updated);
+          subjectChanged = true;
         }
       } else if (cur.spec.kind === 'cohort') {
         const cid = cur.spec.cohort_id;
@@ -471,10 +476,12 @@ export const App: React.FC = () => {
           const fallback: ActiveSubjectInfo = { spec: { kind: 'all' }, label: 'Вся база', kindLabel: 'Пул' };
           setSubjectInfoState(fallback);
           if (curDb) persistSubjectForDb(curDb, fallback);
+          subjectChanged = true;
         } else if (found.name !== cur.label) {
           const updated: ActiveSubjectInfo = { ...cur, label: found.name };
           setSubjectInfoState(updated);
           if (curDb) persistSubjectForDb(curDb, updated);
+          subjectChanged = true;
         }
       } else if (cur.spec.kind === 'player') {
         const pid = cur.spec.player_id;
@@ -483,18 +490,30 @@ export const App: React.FC = () => {
           const qRes = await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }));
           const pl = qRes.players.find((p) => p.player_id === pid);
           if (pl) {
-            const refreshed: ActiveSubjectInfo = {
-              spec: { kind: 'player', player_id: pl.player_id },
-              label: `${pl.name} (${roomLabel(pl.room)})`,
-              kindLabel: 'Игрок',
-              hands: pl.hands,
-            };
-            setSubjectInfoState(refreshed);
-            if (curDb) persistSubjectForDb(curDb, refreshed);
+            const nextLabel = `${pl.name} (${roomLabel(pl.room)})`;
+            if (nextLabel !== cur.label || pl.hands !== cur.hands) {
+              const refreshed: ActiveSubjectInfo = {
+                spec: { kind: 'player', player_id: pl.player_id },
+                label: nextLabel,
+                kindLabel: 'Игрок',
+                hands: pl.hands,
+              };
+              setSubjectInfoState(refreshed);
+              if (curDb) persistSubjectForDb(curDb, refreshed);
+              subjectChanged = true;
+            }
           }
         }
       }
-      setSubjectsRev((r) => r + 1);
+      const nextSig = JSON.stringify({
+        db: curDb ?? '',
+        aliases: aRes.aliases.map((a) => [a.alias_id, a.name, a.total_hands ?? null]),
+        cohorts: cRes.cohorts.map((c) => [c.cohort_id, c.name, c.member_count]),
+      });
+      if (subjectChanged || nextSig !== lastSubjectsSigRef.current) {
+        lastSubjectsSigRef.current = nextSig;
+        setSubjectsRev((r) => r + 1);
+      }
     } catch {
       setAliases([]);
       setCohorts([]);
