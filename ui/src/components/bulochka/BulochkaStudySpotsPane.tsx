@@ -639,11 +639,11 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
         ) : null}
 
         {loadingDetail && items.length === 0 ? (
-          <div className="pd-panel" style={{ flex: '1 1 0', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <div className="pd-panel vy-empty-panel">
             <span className="dim">{tr('Загрузка разбора спота…', 'Loading spot study…')}</span>
           </div>
         ) : filteredItems.length === 0 ? (
-          <div className="pd-panel" style={{ flex: '1 1 0', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <div className="pd-panel vy-empty-panel">
             <span className="dim" style={{ textAlign: 'center', maxWidth: 440 }}>
               {selectedSetId === SINGLE_EVALS_ID && items.length === 0
                 ? tr(

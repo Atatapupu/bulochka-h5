@@ -616,13 +616,18 @@ const SAMPLE_SHOWCASE_DECISION: BulochkaDecisionDto = {
 
 interface BulochkaHandPanelProps {
   hand: HandDetailResponse;
+  cabinetHandId?: string | null;
   targetPlayerId?: number | null;
   aliasId?: number | null;
   currentStepIdx: number;
   onSelectStep?: (stepIdx: number) => void;
   bulochkaStatus: BulochkaStatusDto | null;
   onBulochkaChanged?: () => void;
-  onMarkMetaChanged?: (handUid: number, patch: { reviewed?: boolean; starred?: boolean }) => void;
+  onMarkMetaChanged?: (
+    handUid: number,
+    patch: { reviewed?: boolean; starred?: boolean },
+    cabinetHandId?: string | null
+  ) => void;
   onOpenVychitka?: () => void;
   onHandStateLoaded?: (state: BulochkaHandStateResponse | null) => void;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -691,6 +696,7 @@ function normalizeEvalPayload(evalData: BulochkaEvalPayload | null): BulochkaEva
 
 export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   hand,
+  cabinetHandId = null,
   targetPlayerId,
   aliasId,
   currentStepIdx,
@@ -731,9 +737,12 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
 
   const loadHandState = useCallback(
     async (signal?: AbortSignal) => {
+      const cabId = cabinetHandId?.trim() || null;
       setLoadingState(true);
       try {
-        const res = await api.bulochkaHandState(hand.hand_uid, targetPlayerId, signal, aliasId);
+        const res = cabId
+          ? await api.bulochkaCabinetHandState(cabId, signal)
+          : await api.bulochkaHandState(hand.hand_uid, targetPlayerId, signal, aliasId);
         if (signal?.aborted) return;
         const normalizedEval = normalizeEvalPayload(res.eval);
         const normalizedRes = { ...res, eval: normalizedEval };
@@ -755,7 +764,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         if (!signal?.aborted) setLoadingState(false);
       }
     },
-    [hand.hand_uid, targetPlayerId, aliasId, onHandStateLoaded]
+    [hand.hand_uid, cabinetHandId, targetPlayerId, aliasId, onHandStateLoaded]
   );
 
   useEffect(() => {
@@ -886,6 +895,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   };
 
   const handleEvaluate = async (force = false) => {
+    if (cabinetHandId?.trim()) return;
     setEvaluating(true);
     try {
       const res = await api.bulochkaEvaluateHand(hand.hand_uid, {
@@ -942,17 +952,27 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     if (threadId && !q) return;
     setAsking(true);
     try {
+      const cabId = cabinetHandId?.trim() || null;
       const activeDec = handState?.eval?.decisions[selectedDecIdx];
-      const rec = await api.bulochkaAskHand(hand.hand_uid, {
-        target_player_id: targetPlayerId,
-        alias_id: aliasId,
-        question: q || null,
-        model: askModel,
-        effort: bulochkaStatus?.ask_effort || 'high',
-        lang,
-        thread_id: threadId ?? null,
-        focus_dec_index: activeDec?.hero_dec_index ?? null,
-      });
+      const rec = cabId
+        ? await api.bulochkaCabinetHandAsk(cabId, {
+            question: q || null,
+            model: askModel,
+            effort: bulochkaStatus?.ask_effort || 'high',
+            lang,
+            thread_id: threadId ?? null,
+            focus_dec_index: activeDec?.hero_dec_index ?? null,
+          })
+        : await api.bulochkaAskHand(hand.hand_uid, {
+            target_player_id: targetPlayerId,
+            alias_id: aliasId,
+            question: q || null,
+            model: askModel,
+            effort: bulochkaStatus?.ask_effort || 'high',
+            lang,
+            thread_id: threadId ?? null,
+            focus_dec_index: activeDec?.hero_dec_index ?? null,
+          });
       setHandState((prev) =>
         prev ? { ...prev, asks: [...prev.asks, rec] } : prev
       );
@@ -967,12 +987,17 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   };
 
   const handleMarkMeta = async (patch: { reviewed?: boolean; starred?: boolean }) => {
+    const cabId = cabinetHandId?.trim() || null;
     try {
-      await api.bulochkaVychitkaMark({
-        hand_uid: hand.hand_uid,
-        hero_player_id: handState?.eligibility.hero_player_id ?? targetPlayerId ?? null,
-        ...patch,
-      });
+      await api.bulochkaVychitkaMark(
+        cabId
+          ? { cabinet_hand_id: cabId, ...patch }
+          : {
+              hand_uid: hand.hand_uid,
+              hero_player_id: handState?.eligibility.hero_player_id ?? targetPlayerId ?? null,
+              ...patch,
+            }
+      );
       setHandState((prev) =>
         prev && prev.eval_meta
           ? {
@@ -985,7 +1010,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
             }
           : prev
       );
-      onMarkMetaChanged?.(hand.hand_uid, patch);
+      onMarkMetaChanged?.(hand.hand_uid, patch, cabId);
     } catch {
       // ignore
     }
@@ -1222,7 +1247,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               lang={lang}
             />
 
-            {connected && evalData.source === 'vychitka' && elig?.can_evaluate ? (
+            {connected && !cabinetHandId && evalData.source === 'vychitka' && elig?.can_evaluate ? (
               <button
                 type="button"
                 className="pd-btn xs ghost"

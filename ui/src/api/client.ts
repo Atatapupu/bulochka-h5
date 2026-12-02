@@ -917,6 +917,38 @@ export const api = {
       signal,
     }),
 
+  bulochkaCabinetHand: (remoteHandId: string, signal?: AbortSignal) =>
+    requestJson<HandDetailResponse>(
+      `/api/bulochka/cabinet/hands/${encodeURIComponent(remoteHandId)}`,
+      { signal }
+    ),
+
+  bulochkaCabinetHandState: (remoteHandId: string, signal?: AbortSignal) =>
+    requestJson<BulochkaHandStateResponse>(
+      `/api/bulochka/cabinet/hands/${encodeURIComponent(remoteHandId)}/state`,
+      { signal }
+    ),
+
+  bulochkaCabinetHandAsk: (
+    remoteHandId: string,
+    payload: {
+      question?: string | null;
+      model?: string | null;
+      effort?: string | null;
+      lang?: 'ru' | 'en';
+      thread_id?: string | null;
+      focus_dec_index?: number | null;
+      player?: string | null;
+    }
+  ) =>
+    requestJson<BulochkaHandAskRecord>(
+      `/api/bulochka/cabinet/hands/${encodeURIComponent(remoteHandId)}/ask`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
   bulochkaVychitkaPreview: (payload: VychitkaSelectionRequest, signal?: AbortSignal) =>
     requestJson<VychitkaPreviewResponse>('/api/bulochka/vychitka/preview', {
       method: 'POST',
@@ -958,9 +990,12 @@ export const api = {
 
   bulochkaVychitkaMistakes: (
     opts?: {
+      scope?: 'cabinet' | 'db';
       hero_player_id?: number | null;
+      hero_nick?: string | null;
       alias_id?: number | null;
       cohort_id?: number | null;
+      player?: string | null;
       zone?: string;
       topic?: string;
       street?: string;
@@ -973,9 +1008,12 @@ export const api = {
   ) =>
     requestJson<ListVychitkaMistakesResponse>(
       `/api/bulochka/vychitka/mistakes${buildQuery({
+        scope: opts?.scope,
         hero_player_id: opts?.hero_player_id,
+        hero_nick: opts?.hero_nick,
         alias_id: opts?.alias_id,
         cohort_id: opts?.cohort_id,
+        player: opts?.player,
         zone: opts?.zone,
         topic: opts?.topic,
         street: opts?.street,
@@ -988,10 +1026,12 @@ export const api = {
     ),
 
   bulochkaVychitkaMark: (payload: {
-    hand_uid: number;
+    hand_uid?: number;
+    cabinet_hand_id?: string;
     hero_player_id?: number | null;
     reviewed?: boolean;
     starred?: boolean;
+    player?: string | null;
   }) =>
     requestJson<{ updated: boolean }>('/api/bulochka/vychitka/mark', {
       method: 'POST',

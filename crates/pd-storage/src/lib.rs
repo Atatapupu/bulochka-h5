@@ -1,9 +1,13 @@
+pub mod bulochka_cabinet;
 pub mod config_store;
 pub mod dedup;
 pub mod error;
 pub mod meta;
 pub mod segment;
 
+pub use bulochka_cabinet::{
+    BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord, BulochkaCabinetStore,
+};
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
     remap_folder_prefix, CompressedPopupRow, CustomStatRecord, GlobalConfigStore,

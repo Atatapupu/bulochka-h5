@@ -2158,6 +2158,7 @@ export interface TopicCountDto {
 
 export interface VychitkaMistakeCardDto {
   hand_uid: number;
+  cabinet_hand_id?: string;
   hero_player_id: number;
   hero_name: string;
   position: string;

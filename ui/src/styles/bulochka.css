@@ -565,6 +565,7 @@
   justify-content: space-between;
   gap: 10px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding: 9px 12px;
   border-radius: var(--r-md);
   background: var(--panel);
@@ -615,6 +616,7 @@
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  flex-shrink: 0;
   padding: 5px 8px;
   border-radius: var(--r-md);
   background: var(--surface-sub);
@@ -627,6 +629,15 @@
   align-items: center;
   gap: 6px;
   flex-wrap: wrap;
+}
+
+.vy-empty-panel {
+  flex: 1 1 0;
+  min-height: 200px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
 }
 
 /* Structured 2-column Topics popover & History popover */
@@ -925,25 +936,32 @@
 /* Responsive behavior (tablets & 360–430px mobile widths) */
 @media (max-width: 1120px) {
   .vy-detail-pane {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     height: auto;
     overflow-y: auto;
   }
   .vy-detail-pane > div:first-child,
   .vy-detail-pane .bul-replayer-pane {
+    flex: none;
     border-right: 0 !important;
     border-bottom: 1px solid var(--line);
     height: auto;
-    min-height: 0;
+    min-height: auto !important;
     overflow: visible;
   }
   .vy-detail-pane .tbl-wrap {
     height: auto;
-    min-height: 0;
+    min-height: auto;
   }
   .vy-detail-pane .tbl-stage {
     flex: none;
     min-height: 310px;
+  }
+  .vy-detail-pane .bul-panel {
+    flex: none;
+    height: auto;
+    overflow-y: visible;
   }
 }
 
@@ -961,6 +979,11 @@
     min-height: auto;
     overflow: visible;
     padding-bottom: 18px;
+  }
+  .vy-empty-panel {
+    flex: none;
+    height: auto;
+    min-height: 180px;
   }
   .vy-hero-card {
     grid-template-columns: minmax(0, 1fr);
@@ -1008,6 +1031,11 @@
   }
   .vy-topbar {
     padding: 8px;
+  }
+  .vy-unified-left,
+  .vy-unified-right {
+    min-width: 0;
+    max-width: 100%;
   }
 }
 
@@ -1380,23 +1408,31 @@
     min-height: auto;
   }
   .bul-study-main .vy-detail-pane {
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     height: auto;
     overflow-y: auto;
   }
   .bul-study-main .bul-replayer-pane {
+    flex: none;
     border-right: 0;
     border-bottom: 1px solid var(--line);
     height: auto;
+    min-height: auto !important;
     overflow: visible;
   }
   .bul-study-main .tbl-wrap {
     height: auto;
-    min-height: 0;
+    min-height: auto;
   }
   .bul-study-main .tbl-stage {
     flex: none;
     min-height: 310px;
+  }
+  .bul-study-main .vy-detail-pane .bul-panel {
+    flex: none;
+    height: auto;
+    overflow-y: visible;
   }
 }
 

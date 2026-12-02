@@ -4,21 +4,22 @@
 
 use crate::dto::{build_query_filter, resolve_subject_global, FilterSpec, SubjectSpec};
 use crate::error::{ApiError, ApiResult};
+use crate::handlers_hands::HandDetailResponse;
 use crate::state::AppState;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use pd_model::{
-    compute_hand_dedup_key, ev_flags, hand_flags, units_to_f64, ActionKind, Card, GameFormat,
-    GameType, HandRec, Position, Room,
+    compute_hand_dedup_key, ev_flags, hand_flags, pf_flags, units_to_f64, ActionKind, Card,
+    GameFormat, GameType, HandRec, Position, Room,
 };
 use pd_stats::Subject;
 use pd_storage::{
-    BulochkaBadgeRecord, BulochkaHandAskRecord, BulochkaHandEvalRecord,
-    BulochkaStudySetHandRecord, BulochkaStudySetRecord, BulochkaUploadRecord, Database,
-    StoredHand, SETTING_BULOCHKA_API_KEY, SETTING_BULOCHKA_ASK_EFFORT,
-    SETTING_BULOCHKA_ASK_MODEL, SETTING_BULOCHKA_BASE_URL, SETTING_BULOCHKA_INSTALL_ID,
-    SETTING_BULOCHKA_SHOW_PROMO,
+    BulochkaBadgeRecord, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
+    BulochkaHandAskRecord, BulochkaHandEvalRecord, BulochkaStudySetHandRecord,
+    BulochkaStudySetRecord, BulochkaUploadRecord, Database, StoredHand,
+    SETTING_BULOCHKA_API_KEY, SETTING_BULOCHKA_ASK_EFFORT, SETTING_BULOCHKA_ASK_MODEL,
+    SETTING_BULOCHKA_BASE_URL, SETTING_BULOCHKA_INSTALL_ID, SETTING_BULOCHKA_SHOW_PROMO,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -588,6 +589,301 @@ fn save_cabinet_state(db: &Database, st: &BulochkaCabinetState) -> ApiResult<()>
     let json = serde_json::to_string(st)?;
     db.set_db_setting(DB_SETTING_BULOCHKA_CABINET_STATE, &json)?;
     Ok(())
+}
+
+fn cabinet_scope_key(base_url: &str, api_key: &str, player_scope: Option<&str>) -> String {
+    let url = clean_base_url(base_url);
+    let key_hash = sha256_hex(api_key.trim().as_bytes());
+    let ps = player_scope
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    format!("{url}|{}|{ps}", &key_hash[..16.min(key_hash.len())])
+}
+
+fn cabinet_scope_key_from_state(
+    state: &AppState,
+    player_scope: Option<&str>,
+) -> ApiResult<Option<String>> {
+    let local = read_local_config(state)?;
+    let Some(api_key) = local.api_key else {
+        return Ok(None);
+    };
+    Ok(Some(cabinet_scope_key(
+        &local.base_url,
+        &api_key,
+        player_scope,
+    )))
+}
+
+fn active_db_opt(
+    state: &AppState,
+) -> Option<(std::path::PathBuf, Arc<std::sync::RwLock<Database>>)> {
+    let mgr = state.db_mgr.read().ok()?;
+    let active = mgr.active_path.as_ref()?;
+    let db = mgr.databases.get(active).cloned()?;
+    Some((active.clone(), db))
+}
+
+fn load_cabinet_state_global(
+    state: &AppState,
+    player_scope: Option<&str>,
+) -> Option<BulochkaCabinetState> {
+    let scope_key = cabinet_scope_key_from_state(state, player_scope).ok()??;
+    let raw = state
+        .bulochka_cabinet
+        .lock()
+        .ok()?
+        .get_cabinet_state_json(&scope_key)
+        .ok()??;
+    serde_json::from_str::<BulochkaCabinetState>(&raw).ok()
+}
+
+fn save_cabinet_state_global(
+    state: &AppState,
+    player_scope: Option<&str>,
+    st: &BulochkaCabinetState,
+) -> ApiResult<()> {
+    let Some(scope_key) = cabinet_scope_key_from_state(state, player_scope)? else {
+        return Ok(());
+    };
+    let json = serde_json::to_string(st)?;
+    let store = state
+        .bulochka_cabinet
+        .lock()
+        .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+    store.save_cabinet_state_json(&scope_key, &json)?;
+    Ok(())
+}
+
+fn join_cards(bytes: &[u8], max_len: usize) -> String {
+    bytes
+        .iter()
+        .take(max_len)
+        .filter_map(|&b| {
+            let c = Card(b);
+            c.is_valid().then(|| c.to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn build_cabinet_mistake_record(
+    scope_key: &str,
+    item: &ParsedRemoteMistake,
+    db_opt: Option<&Database>,
+    fallback_hero_pid: u64,
+) -> ApiResult<BulochkaCabinetMistakeRecord> {
+    let eval_rec = build_eval_record(0, 0, &item.payload)?;
+    let mut room = item
+        .room
+        .as_deref()
+        .and_then(|s| parse_remote_room(Some(s)))
+        .map(|r| r.as_str().to_string())
+        .unwrap_or_else(|| item.room.clone().unwrap_or_default());
+    let mut room_hand_id = item
+        .hand_history
+        .as_deref()
+        .and_then(extract_room_hand_id_from_raw)
+        .unwrap_or_else(|| item.hand_id.clone());
+    let mut hero_nick = item
+        .hero_nick
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut position = String::new();
+    let mut hole_cards = String::new();
+    let mut board_cards = String::new();
+    let mut timestamp_utc = 0i64;
+    let mut net_bb = 0.0f64;
+    let mut raw_text = item
+        .hand_history
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut dedup_key = 0u64;
+    let mut parsed_from_raw = false;
+
+    if !raw_text.is_empty() {
+        let (mut canonical, _) = crate::importer::process_hand_chunk(vec![raw_text.clone()], true, 1);
+        if let Some(ch) = canonical.pop() {
+            parsed_from_raw = true;
+            let parsed_room = Room::from_u8(ch.hand_rec.room_id);
+            room = parsed_room.as_str().to_string();
+            if !ch.room_hand_id.trim().is_empty() {
+                room_hand_id = ch.room_hand_id.clone();
+            }
+            dedup_key = compute_hand_dedup_key(parsed_room, &room_hand_id);
+            timestamp_utc = ch.hand_rec.timestamp_utc;
+            board_cards = join_cards(&ch.hand_rec.boards[..5], ch.hand_rec.board_lens[0] as usize);
+            let bb_f = (ch.hand_rec.bb_units.max(1)) as f64;
+            let hero_p = (!hero_nick.is_empty())
+                .then(|| {
+                    ch.players
+                        .iter()
+                        .find(|p| p.player_name.eq_ignore_ascii_case(&hero_nick))
+                })
+                .flatten()
+                .or_else(|| {
+                    ch.players
+                        .iter()
+                        .find(|p| (p.rec.preflop_flags & pf_flags::IS_HERO) != 0)
+                })
+                .or_else(|| ch.players.iter().find(|p| p.rec.hole_len >= 2))
+                .or_else(|| ch.players.first());
+            if let Some(hp) = hero_p {
+                if hero_nick.is_empty() && !hp.player_name.trim().is_empty() {
+                    hero_nick = hp.player_name.trim().to_string();
+                }
+                position = Position::from_u8(hp.rec.position).as_str().to_string();
+                hole_cards = join_cards(&hp.rec.hole_cards, hp.rec.hole_len as usize);
+                net_bb = (hp.rec.net_units as f64) / bb_f;
+            }
+        }
+    }
+
+    if !parsed_from_raw {
+        if let Some(db) = db_opt {
+            let mut hit: Option<u64> = None;
+            if db.fast_live_hand_count() <= 2_000_000 {
+                let ks: HashSet<u64> =
+                    candidate_dedup_keys_for_remote_hand(item.room.as_deref(), &item.hand_id)
+                        .into_iter()
+                        .collect();
+                if !ks.is_empty() {
+                    let hits = db.lookup_hand_uids_by_dedup_keys(&ks);
+                    hit = ks.iter().find_map(|k| hits.get(k).copied());
+                }
+            }
+            if hit.is_none() {
+                if let Ok(Some((uid, _))) = db.lookup_bulochka_sent_hand_by_room_id(None, &item.hand_id) {
+                    hit = Some(uid);
+                }
+            }
+            if let Some(uid) = hit {
+                if let Ok(Some(stored)) = db.get_hand_by_uid(uid) {
+                    let h = &stored.hand;
+                    let db_room = Room::from_u8(h.room_id);
+                    room = db_room.as_str().to_string();
+                    timestamp_utc = h.timestamp_utc;
+                    board_cards = join_cards(&h.boards[..5], h.board_lens[0] as usize);
+                    let hero_pid = resolve_hero_pid_in_hand(
+                        db,
+                        uid,
+                        item.hero_nick.as_deref(),
+                        fallback_hero_pid,
+                    );
+                    let bb_f = (h.bb_units.max(1)) as f64;
+                    let hero_p = stored
+                        .players
+                        .iter()
+                        .find(|p| p.player_id == hero_pid)
+                        .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2));
+                    if let Some(hp) = hero_p {
+                        if hero_nick.is_empty() {
+                            if let Some((_, nm)) = db.player_name(hp.player_id) {
+                                hero_nick = nm.trim().to_string();
+                            }
+                        }
+                        position = Position::from_u8(hp.position).as_str().to_string();
+                        hole_cards = join_cards(&hp.hole_cards, hp.hole_len as usize);
+                        net_bb = (hp.net_units as f64) / bb_f;
+                    }
+                    if raw_text.is_empty() {
+                        if !stored.raw_text.trim().is_empty() {
+                            raw_text = stored.raw_text.clone();
+                        } else if let Some((ps_id, hn, ps_hh)) =
+                            format_hand_as_ps_tournament_utc(db, &stored, hero_pid)
+                        {
+                            if hero_nick.is_empty() {
+                                hero_nick = hn;
+                            }
+                            if room_hand_id.is_empty() {
+                                room_hand_id = ps_id;
+                            }
+                            raw_text = ps_hh;
+                        }
+                    }
+                    if let Some(rid) = extract_room_hand_id_from_raw(&raw_text) {
+                        room_hand_id = rid;
+                    }
+                    dedup_key = compute_hand_dedup_key(db_room, &room_hand_id);
+                }
+            }
+        }
+        if dedup_key == 0 {
+            if let Some(r) = parse_remote_room(Some(&room)) {
+                dedup_key = compute_hand_dedup_key(r, &room_hand_id);
+            }
+        }
+    }
+
+    Ok(BulochkaCabinetMistakeRecord {
+        scope_key: scope_key.to_string(),
+        remote_hand_id: item.hand_id.clone(),
+        room_hand_id,
+        room,
+        hero_nick,
+        position,
+        hole_cards,
+        board_cards,
+        timestamp_utc,
+        net_bb,
+        worst_zone: eval_rec.worst_zone,
+        primary_topic: eval_rec.primary_topic,
+        primary_street: eval_rec.primary_street,
+        hero_dec_index: eval_rec.hero_dec_index,
+        min_hero_prob: eval_rec.min_hero_prob,
+        reviewed: item.done,
+        starred: item.starred,
+        payload_json: eval_rec.payload_json,
+        raw_text,
+        dedup_key,
+        updated_at: now_unix_secs(),
+    })
+}
+
+fn mirror_parsed_mistakes_to_global_cabinet(
+    state: &AppState,
+    scope_key: &str,
+    by_hid: &HashMap<String, ParsedRemoteMistake>,
+    db_opt: Option<&Database>,
+    fallback_hero_pid: u64,
+) -> ApiResult<(Vec<String>, u64)> {
+    let mut recs: Vec<BulochkaCabinetMistakeRecord> = Vec::with_capacity(by_hid.len());
+    let mut nicks_map: HashMap<String, String> = HashMap::new();
+    for item in by_hid.values() {
+        let rec = build_cabinet_mistake_record(scope_key, item, db_opt, fallback_hero_pid)?;
+        let n = rec.hero_nick.trim();
+        if !n.is_empty() {
+            nicks_map
+                .entry(n.to_ascii_lowercase())
+                .or_insert_with(|| n.to_string());
+        }
+        recs.push(rec);
+    }
+    let mut cab = state
+        .bulochka_cabinet
+        .lock()
+        .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+    cab.upsert_cabinet_mistakes(&recs)?;
+    let (cab_total, _) = cab.list_cabinet_mistakes(
+        scope_key,
+        Some("20"),
+        None,
+        None,
+        None,
+        false,
+        false,
+        1,
+        0,
+    )?;
+    let mut nicks: Vec<String> = nicks_map.into_values().collect();
+    nicks.sort();
+    Ok((nicks, cab_total))
 }
 
 const ALL_ROOMS: [Room; 13] = [
@@ -2271,6 +2567,126 @@ pub struct AskHandRequest {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub focus_dec_index: Option<u32>,
+    #[serde(default)]
+    pub player: Option<String>,
+}
+
+fn build_ask_prompt(
+    user_q: &str,
+    lang: &str,
+    cached_eval: Option<&BulochkaEvalPayload>,
+    focus_dec_index: Option<u32>,
+    hh_text: &str,
+    is_followup: bool,
+) -> ApiResult<String> {
+    if is_followup {
+        if user_q.is_empty() {
+            return Err(ApiError::bad_request("Введите уточняющий вопрос для Булочки"));
+        }
+        return Ok(user_q.to_string());
+    }
+    let mut prompt = String::new();
+    if let Some(ev) = cached_eval {
+        let focus = focus_dec_index
+            .and_then(|fi| ev.decisions.iter().find(|d| d.hero_dec_index == Some(fi)))
+            .or_else(|| ev.decisions.iter().find(|d| d.zone == "<10%"))
+            .or_else(|| ev.decisions.iter().find(|d| d.zone == "10-20%"))
+            .or_else(|| ev.decisions.last());
+        if let Some(d) = focus {
+            let model_names: Vec<&str> = d.models.iter().map(|m| m.model.as_str()).collect();
+            let cons_probs: Vec<f64> = d
+                .models
+                .iter()
+                .map(|m| match d.models_consensus.as_str() {
+                    "fold" => m.fold,
+                    "check" => m.check,
+                    "call" => m.call,
+                    "raise" | "bet" => m.raise,
+                    "allin" => m.allin,
+                    _ => 0.0,
+                })
+                .collect();
+            let min_p = cons_probs.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_p = cons_probs.iter().copied().fold(0.0f64, f64::max);
+            if min_p.is_finite() {
+                prompt.push_str(&format!(
+                    "Вычитка: {}, мой ход — {}. Модели ({}) за {}, частота {:.0}–{:.0} %.\n",
+                    d.street,
+                    d.hero_action,
+                    model_names.join(", "),
+                    d.models_consensus,
+                    min_p * 100.0,
+                    max_p * 100.0
+                ));
+            }
+        }
+    }
+    if !user_q.is_empty() {
+        prompt.push_str(user_q);
+        prompt.push_str("\n\n");
+    } else {
+        prompt.push_str(if lang == "en" {
+            "Analyze this tournament hand, explain the key decision and who is right (Hero vs models) and why.\n\n"
+        } else {
+            "Разбери эту турнирную раздачу: где ключевое решение, кто прав и почему?\n\n"
+        });
+    }
+    prompt.push_str(hh_text);
+    Ok(prompt)
+}
+
+fn cabinet_ask_to_dto(r: BulochkaCabinetAskRecord) -> BulochkaHandAskRecord {
+    BulochkaHandAskRecord {
+        ask_id: r.ask_id,
+        hand_uid: 0,
+        hero_player_id: 0,
+        thread_id: r.thread_id,
+        model: r.model,
+        effort: r.effort,
+        prompt_text: r.prompt_text,
+        status: r.status,
+        answer_md: r.answer_md,
+        answered_by: r.answered_by,
+        price_credits: r.price_credits,
+        error_text: r.error_text,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
+fn apply_ask_poll_response(state: &AppState, j: &serde_json::Value, rec: &mut BulochkaHandAskRecord) -> bool {
+    let st_str = j.get("status").and_then(|x| x.as_str()).unwrap_or("running");
+    if st_str == "running" {
+        return false;
+    }
+    rec.status = st_str.to_string();
+    rec.updated_at = now_unix_secs();
+    if st_str == "done" {
+        rec.answer_md = j
+            .get("answer")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        rec.answered_by = j
+            .get("answered_by")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        if let Some(bal) = j.get("balance").and_then(|x| x.as_u64()) {
+            if let Ok(mut cache) = state.bulochka_account_cache.lock() {
+                if let Some(ref mut acc) = *cache {
+                    acc.credits_balance = Some(bal);
+                }
+            }
+        }
+    } else {
+        rec.error_text = j
+            .get("message")
+            .and_then(|x| x.as_str())
+            .unwrap_or("Не удалось получить ответ Булочки")
+            .to_string();
+    }
+    true
 }
 
 pub async fn ask_bulochka_for_hand(
@@ -2310,6 +2726,7 @@ pub async fn ask_bulochka_for_hand(
         .is_some_and(|t| !t.trim().is_empty());
 
     let lang_cl = lang.clone();
+    let user_q_cl = user_q.clone();
     let state_cl = state.clone();
     let (hero_pid, prompt_text) = tokio::task::spawn_blocking(move || -> ApiResult<(u64, String)> {
         let db = db_cl
@@ -2326,10 +2743,8 @@ pub async fn ask_bulochka_for_hand(
         let hero_pid = hero_rec.map_or(0, |p| p.player_id);
 
         if is_followup {
-            if user_q.is_empty() {
-                return Err(ApiError::bad_request("Введите уточняющий вопрос для Булочки"));
-            }
-            return Ok((hero_pid, user_q));
+            let p = build_ask_prompt(&user_q_cl, &lang_cl, None, req.focus_dec_index, "", true)?;
+            return Ok((hero_pid, p));
         }
 
         let hh_text = if let Some((_, _, ps_hh)) =
@@ -2348,54 +2763,14 @@ pub async fn ask_bulochka_for_hand(
             .get_bulochka_hand_eval(hand_uid, Some(hero_pid))?
             .and_then(|m| serde_json::from_str::<BulochkaEvalPayload>(&m.payload_json).ok());
 
-        let mut prompt = String::new();
-        if let Some(ref ev) = cached_eval {
-            let focus = req
-                .focus_dec_index
-                .and_then(|fi| ev.decisions.iter().find(|d| d.hero_dec_index == Some(fi)))
-                .or_else(|| ev.decisions.iter().find(|d| d.zone == "<10%"))
-                .or_else(|| ev.decisions.iter().find(|d| d.zone == "10-20%"))
-                .or_else(|| ev.decisions.last());
-            if let Some(d) = focus {
-                let model_names: Vec<&str> = d.models.iter().map(|m| m.model.as_str()).collect();
-                let cons_probs: Vec<f64> = d
-                    .models
-                    .iter()
-                    .map(|m| match d.models_consensus.as_str() {
-                        "fold" => m.fold,
-                        "check" => m.check,
-                        "call" => m.call,
-                        "raise" | "bet" => m.raise,
-                        "allin" => m.allin,
-                        _ => 0.0,
-                    })
-                    .collect();
-                let min_p = cons_probs.iter().copied().fold(f64::INFINITY, f64::min);
-                let max_p = cons_probs.iter().copied().fold(0.0f64, f64::max);
-                if min_p.is_finite() {
-                    prompt.push_str(&format!(
-                        "Вычитка: {}, мой ход — {}. Модели ({}) за {}, частота {:.0}–{:.0} %.\n",
-                        d.street,
-                        d.hero_action,
-                        model_names.join(", "),
-                        d.models_consensus,
-                        min_p * 100.0,
-                        max_p * 100.0
-                    ));
-                }
-            }
-        }
-        if !user_q.is_empty() {
-            prompt.push_str(&user_q);
-            prompt.push_str("\n\n");
-        } else {
-            prompt.push_str(if lang_cl == "en" {
-                "Analyze this tournament hand, explain the key decision and who is right (Hero vs models) and why.\n\n"
-            } else {
-                "Разбери эту турнирную раздачу: где ключевое решение, кто прав и почему?\n\n"
-            });
-        }
-        prompt.push_str(&hh_text);
+        let prompt = build_ask_prompt(
+            &user_q_cl,
+            &lang_cl,
+            cached_eval.as_ref(),
+            req.focus_dec_index,
+            &hh_text,
+            false,
+        )?;
         Ok((hero_pid, prompt))
     })
     .await
@@ -2513,36 +2888,8 @@ pub async fn ask_bulochka_for_hand(
             let Ok(j) = r.json::<serde_json::Value>().await else {
                 continue;
             };
-            let st_str = j.get("status").and_then(|x| x.as_str()).unwrap_or("running");
-            if st_str == "running" {
+            if !apply_ask_poll_response(&st_bg, &j, &mut bg_rec) {
                 continue;
-            }
-            bg_rec.status = st_str.to_string();
-            bg_rec.updated_at = now_unix_secs();
-            if st_str == "done" {
-                bg_rec.answer_md = j
-                    .get("answer")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                bg_rec.answered_by = j
-                    .get("answered_by")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                if let Some(bal) = j.get("balance").and_then(|x| x.as_u64()) {
-                    if let Ok(mut cache) = st_bg.bulochka_account_cache.lock() {
-                        if let Some(ref mut acc) = *cache {
-                            acc.credits_balance = Some(bal);
-                        }
-                    }
-                }
-            } else {
-                bg_rec.error_text = j
-                    .get("message")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("Не удалось получить ответ Булочки")
-                    .to_string();
             }
             let to_save = bg_rec.clone();
             let db_w = db_bg.clone();
@@ -2559,10 +2906,432 @@ pub async fn ask_bulochka_for_hand(
     Ok(Json(rec))
 }
 
+#[derive(Deserialize, Default)]
+pub struct CabinetHandQuery {
+    #[serde(default)]
+    pub player: Option<String>,
+}
+
+pub async fn get_cabinet_hand(
+    State(state): State<Arc<AppState>>,
+    AxumPath(remote_hand_id): AxumPath<String>,
+    Query(q): Query<CabinetHandQuery>,
+) -> ApiResult<Json<HandDetailResponse>> {
+    let scope_key = cabinet_scope_key_from_state(&state, q.player.as_deref())?
+        .ok_or_else(|| ApiError::bad_request("API-ключ bulochka.gg не подключён"))?;
+    let active_db = active_db_opt(&state);
+    let state_cl = state.clone();
+    let rid = remote_hand_id.trim().to_string();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HandDetailResponse> {
+        let rec = {
+            let store = state_cl
+                .bulochka_cabinet
+                .lock()
+                .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+            store
+                .get_cabinet_mistake(&scope_key, &rid)?
+                .ok_or_else(|| ApiError::not_found(format!("cabinet hand {rid} not found")))?
+        };
+
+        let target_nick = (!rec.hero_nick.trim().is_empty()).then_some(rec.hero_nick.as_str());
+        if !rec.raw_text.trim().is_empty() {
+            let (mut canonical, _) =
+                crate::importer::process_hand_chunk(vec![rec.raw_text.clone()], true, 1);
+            if let Some(ch) = canonical.pop() {
+                return crate::handlers_hands::build_hand_detail_from_canonical(&ch, target_nick);
+            }
+        }
+
+        if let Some((_, db_arc)) = active_db {
+            if let Ok(db) = db_arc.read() {
+                let mut uid_hit: Option<u64> = None;
+                if rec.dedup_key != 0 && db.fast_live_hand_count() <= 2_000_000 {
+                    let ks = HashSet::from([rec.dedup_key]);
+                    uid_hit = db
+                        .lookup_hand_uids_by_dedup_keys(&ks)
+                        .get(&rec.dedup_key)
+                        .copied();
+                }
+                if uid_hit.is_none() && !rec.room_hand_id.is_empty() {
+                    if let Ok(Some((uid, _))) =
+                        db.lookup_bulochka_sent_hand_by_room_id(None, &rec.room_hand_id)
+                    {
+                        uid_hit = Some(uid);
+                    }
+                }
+                if let Some(uid) = uid_hit {
+                    if let Ok(Some(stored)) = db.get_hand_by_uid(uid) {
+                        let target_pid = (!rec.hero_nick.trim().is_empty())
+                            .then(|| resolve_hero_pid_in_hand(&db, uid, Some(&rec.hero_nick), 0));
+                        return crate::handlers_hands::build_hand_detail_from_stored(
+                            &db,
+                            &stored,
+                            target_pid,
+                        );
+                    }
+                }
+            }
+        }
+
+        Err(ApiError::bad_request(
+            "Для этой раздачи кабинета нет текста hand_history — выполните синхронизацию кабинета",
+        ))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn get_cabinet_hand_state(
+    State(state): State<Arc<AppState>>,
+    AxumPath(remote_hand_id): AxumPath<String>,
+    Query(q): Query<CabinetHandQuery>,
+) -> ApiResult<Json<BulochkaHandStateResponse>> {
+    let scope_key = cabinet_scope_key_from_state(&state, q.player.as_deref())?
+        .ok_or_else(|| ApiError::bad_request("API-ключ bulochka.gg не подключён"))?;
+    let min_age_minutes = state
+        .bulochka_account_cache
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().map(|a| a.limits.evaluate_min_age_minutes))
+        .unwrap_or(DEFAULT_EVAL_MIN_AGE_MINUTES);
+    let state_cl = state.clone();
+    let rid = remote_hand_id.trim().to_string();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<BulochkaHandStateResponse> {
+        let store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let rec = store
+            .get_cabinet_mistake(&scope_key, &rid)?
+            .ok_or_else(|| ApiError::not_found(format!("cabinet hand {rid} not found")))?;
+        let cab_asks = store.list_cabinet_asks(&scope_key, &rid)?;
+
+        let mut payload = serde_json::from_str::<BulochkaEvalPayload>(&rec.payload_json).ok();
+        if let Some(ref mut p) = payload {
+            normalize_and_sort_eval_decisions(&mut p.decisions);
+        }
+        let age_minutes = if rec.timestamp_utc > 0 {
+            ((now_unix_secs() - rec.timestamp_utc) / 60).max(0)
+        } else {
+            min_age_minutes as i64
+        };
+        let can_ask = !rec.raw_text.trim().is_empty();
+        let reason = if !can_ask {
+            Some("Нет текста раздачи (hand_history) — нажмите «Синхр. кабинет»".to_string())
+        } else {
+            None
+        };
+        let eligibility = HandEligibilityDto {
+            is_mtt_nlh: true,
+            has_hero_cards: !rec.hole_cards.trim().is_empty(),
+            has_hero_decisions: true,
+            hero_player_id: None,
+            hero_nick: (!rec.hero_nick.trim().is_empty()).then_some(rec.hero_nick.clone()),
+            age_minutes,
+            min_age_minutes,
+            too_fresh_rta: false,
+            can_evaluate: false,
+            can_ask,
+            reason,
+        };
+        let eval_meta = Some(BulochkaHandEvalRecord {
+            hand_uid: 0,
+            hero_player_id: 0,
+            source: payload
+                .as_ref()
+                .map(|p| p.source.clone())
+                .unwrap_or_else(|| "vychitka".to_string()),
+            worst_zone: rec.worst_zone,
+            primary_topic: rec.primary_topic,
+            primary_street: rec.primary_street,
+            hero_dec_index: rec.hero_dec_index,
+            min_hero_prob: rec.min_hero_prob,
+            reviewed: rec.reviewed,
+            starred: rec.starred,
+            payload_json: rec.payload_json,
+            updated_at: rec.updated_at,
+        });
+        let asks = cab_asks.into_iter().map(cabinet_ask_to_dto).collect();
+        Ok(BulochkaHandStateResponse {
+            hand_uid: 0,
+            eligibility,
+            eval: payload,
+            eval_meta,
+            asks,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn ask_cabinet_hand(
+    State(state): State<Arc<AppState>>,
+    AxumPath(remote_hand_id): AxumPath<String>,
+    Json(req): Json<AskHandRequest>,
+) -> ApiResult<Json<BulochkaHandAskRecord>> {
+    let local = read_local_config(&state)?;
+    let api_key = local
+        .api_key
+        .ok_or_else(|| ApiError::bad_request("Сначала подключите API-ключ bulochka.gg в Настройках"))?;
+    let model = req
+        .model
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local.ask_model.clone());
+    let effort = req
+        .effort
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| local.ask_effort.clone());
+    let lang = req
+        .lang
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s == "ru" || s == "en")
+        .unwrap_or_else(|| state.ui_language());
+    let scope_key = cabinet_scope_key(&local.base_url, &api_key, req.player.as_deref());
+    let user_q = req.question.clone().unwrap_or_default().trim().to_string();
+    let is_followup = req
+        .thread_id
+        .as_deref()
+        .is_some_and(|t| !t.trim().is_empty());
+
+    let state_cl = state.clone();
+    let sk_cl = scope_key.clone();
+    let rid = remote_hand_id.trim().to_string();
+    let rid_cl = rid.clone();
+    let user_q_cl = user_q.clone();
+    let lang_cl = lang.clone();
+    let (hero_nick, prompt_text) = tokio::task::spawn_blocking(move || -> ApiResult<(String, String)> {
+        let store = state_cl
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        let rec = store
+            .get_cabinet_mistake(&sk_cl, &rid_cl)?
+            .ok_or_else(|| ApiError::not_found(format!("cabinet hand {rid_cl} not found")))?;
+        if is_followup {
+            let p = build_ask_prompt(&user_q_cl, &lang_cl, None, req.focus_dec_index, "", true)?;
+            return Ok((rec.hero_nick, p));
+        }
+        if rec.raw_text.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "Нет текста раздачи (hand_history) — нажмите «Синхр. кабинет»",
+            ));
+        }
+        let cached_eval = serde_json::from_str::<BulochkaEvalPayload>(&rec.payload_json).ok();
+        let prompt = build_ask_prompt(
+            &user_q_cl,
+            &lang_cl,
+            cached_eval.as_ref(),
+            req.focus_dec_index,
+            &rec.raw_text,
+            false,
+        )?;
+        Ok((rec.hero_nick, prompt))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let mut body = serde_json::json!({
+        "text": prompt_text,
+        "model": model,
+        "effort": effort,
+        "lang": lang,
+    });
+    if let Some(ref tid) = req.thread_id {
+        if !tid.trim().is_empty() {
+            body["thread"] = serde_json::Value::String(tid.trim().to_string());
+        }
+    }
+
+    let url = format!("{}/api/v1/ask", local.base_url);
+    let resp = state
+        .bulochka_http
+        .post(&url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| ApiError::internal(format!("bulochka.gg недоступен: {e}")))?;
+
+    let status = resp.status().as_u16();
+    if status >= 400 {
+        let raw = resp.text().await.unwrap_or_default();
+        let friendly = extract_api_error_message(&raw)
+            .unwrap_or_else(|| format!("Ошибка bulochka.gg ({status}): {raw}"));
+        return Err(ApiError::bad_request(friendly));
+    }
+
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| ApiError::internal(format!("некорректный ответ /api/v1/ask: {e}")))?;
+    let ask_id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| ApiError::internal("missing ask id from bulochka.gg"))?
+        .to_string();
+    let thread_id = v
+        .get("thread")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let price_credits = v
+        .get("price_credits")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(1) as u32;
+    let now = now_unix_secs();
+
+    let display_prompt = if !req.question.as_deref().unwrap_or("").trim().is_empty() {
+        req.question.unwrap_or_default().trim().to_string()
+    } else if is_followup {
+        prompt_text.clone()
+    } else {
+        "Разобрать раздачу с Булочкой".to_string()
+    };
+
+    let cab_rec = BulochkaCabinetAskRecord {
+        ask_id: ask_id.clone(),
+        scope_key,
+        remote_hand_id: rid,
+        hero_nick,
+        thread_id,
+        model,
+        effort,
+        prompt_text: display_prompt,
+        status: "running".to_string(),
+        answer_md: String::new(),
+        answered_by: String::new(),
+        price_credits,
+        error_text: String::new(),
+        created_at: now,
+        updated_at: now,
+    };
+
+    let cab_save = cab_rec.clone();
+    let state_save = state.clone();
+    tokio::task::spawn_blocking(move || -> ApiResult<()> {
+        let store = state_save
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        store.upsert_cabinet_ask(&cab_save)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let dto = cabinet_ask_to_dto(cab_rec.clone());
+    let st_bg = state.clone();
+    let base_bg = local.base_url.clone();
+    let key_bg = api_key.clone();
+    let mut bg_dto = dto.clone();
+    let mut bg_cab = cab_rec;
+    tokio::spawn(async move {
+        let poll_url = format!("{base_bg}/api/v1/ask/{ask_id}");
+        for _ in 0..360 {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let Ok(r) = st_bg
+                .bulochka_http
+                .get(&poll_url)
+                .header("Authorization", format!("Bearer {key_bg}"))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !r.status().is_success() {
+                continue;
+            }
+            let Ok(j) = r.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if !apply_ask_poll_response(&st_bg, &j, &mut bg_dto) {
+                continue;
+            }
+            bg_cab.status = bg_dto.status.clone();
+            bg_cab.answer_md = bg_dto.answer_md.clone();
+            bg_cab.answered_by = bg_dto.answered_by.clone();
+            bg_cab.error_text = bg_dto.error_text.clone();
+            bg_cab.updated_at = bg_dto.updated_at;
+            let to_save = bg_cab.clone();
+            let st_w = st_bg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = st_w.bulochka_cabinet.lock() {
+                    let _ = store.upsert_cabinet_ask(&to_save);
+                }
+            })
+            .await;
+            break;
+        }
+    });
+
+    Ok(Json(dto))
+}
+
 pub async fn get_ask_status(
     State(state): State<Arc<AppState>>,
     AxumPath(ask_id): AxumPath<String>,
 ) -> ApiResult<Json<BulochkaHandAskRecord>> {
+    let state_cab = state.clone();
+    let aid_cab = ask_id.clone();
+    let cab_hit = tokio::task::spawn_blocking(move || -> ApiResult<Option<BulochkaCabinetAskRecord>> {
+        let store = state_cab
+            .bulochka_cabinet
+            .lock()
+            .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+        Ok(store.get_cabinet_ask(&aid_cab)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    if let Some(mut cab_rec) = cab_hit {
+        let mut dto = cabinet_ask_to_dto(cab_rec.clone());
+        if dto.status == "running" {
+            let local = read_local_config(&state)?;
+            if let Some(api_key) = local.api_key {
+                let poll_url = format!("{}/api/v1/ask/{}", local.base_url, ask_id);
+                if let Ok(r) = state
+                    .bulochka_http
+                    .get(&poll_url)
+                    .header("Authorization", format!("Bearer {api_key}"))
+                    .send()
+                    .await
+                {
+                    if r.status().is_success() {
+                        if let Ok(j) = r.json::<serde_json::Value>().await {
+                            if apply_ask_poll_response(&state, &j, &mut dto) {
+                                cab_rec.status = dto.status.clone();
+                                cab_rec.answer_md = dto.answer_md.clone();
+                                cab_rec.answered_by = dto.answered_by.clone();
+                                cab_rec.error_text = dto.error_text.clone();
+                                cab_rec.updated_at = dto.updated_at;
+                                let save_cab = cab_rec.clone();
+                                let st_w = state.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    if let Ok(store) = st_w.bulochka_cabinet.lock() {
+                                        let _ = store.upsert_cabinet_ask(&save_cab);
+                                    }
+                                })
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(Json(dto));
+    }
+
     let (_p, db_arc) = state.active_db()?;
     let db_cl = db_arc.clone();
     let aid_cl = ask_id.clone();
@@ -2589,35 +3358,7 @@ pub async fn get_ask_status(
             {
                 if r.status().is_success() {
                     if let Ok(j) = r.json::<serde_json::Value>().await {
-                        let st_str = j.get("status").and_then(|x| x.as_str()).unwrap_or("running");
-                        if st_str != "running" {
-                            rec.status = st_str.to_string();
-                            rec.updated_at = now_unix_secs();
-                            if st_str == "done" {
-                                rec.answer_md = j
-                                    .get("answer")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                rec.answered_by = j
-                                    .get("answered_by")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                if let Some(bal) = j.get("balance").and_then(|x| x.as_u64()) {
-                                    if let Ok(mut cache) = state.bulochka_account_cache.lock() {
-                                        if let Some(ref mut acc) = *cache {
-                                            acc.credits_balance = Some(bal);
-                                        }
-                                    }
-                                }
-                            } else {
-                                rec.error_text = j
-                                    .get("message")
-                                    .and_then(|x| x.as_str())
-                                    .unwrap_or("Ошибка ответа Булочки")
-                                    .to_string();
-                            }
+                        if apply_ask_poll_response(&state, &j, &mut rec) {
                             let save_rec = rec.clone();
                             let db_w = db_arc.clone();
                             let _ = tokio::task::spawn_blocking(move || {
@@ -2745,8 +3486,9 @@ fn scan_vychitka_candidates(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let cabinet_state =
-        load_cabinet_state_for_scope(db, cur_key_last4.as_deref(), cur_player_scope);
+    let cabinet_state = load_cabinet_state_global(state, cur_player_scope)
+        .filter(|c| cabinet_matches_scope(c, cur_key_last4.as_deref(), cur_player_scope))
+        .or_else(|| load_cabinet_state_for_scope(db, cur_key_last4.as_deref(), cur_player_scope));
     let is_school_plan = state
         .bulochka_account_cache
         .lock()
@@ -3641,7 +4383,7 @@ async fn sync_single_upload_inner(
         let mut fetched_items: Vec<ParsedRemoteMistake> = Vec::new();
         loop {
             let m_url = format!(
-                "{base_url}/api/v1/uploads/{remote_id}/mistakes?threshold=20&limit=200&offset={offset}&include_bins=1"
+                "{base_url}/api/v1/uploads/{remote_id}/mistakes?threshold=20&limit=200&offset={offset}&include_bins=1&include_raw=1"
             );
             let Ok(mr) = state
                 .bulochka_http
@@ -3712,28 +4454,49 @@ async fn sync_single_upload_inner(
         let db_w = db_arc.clone();
         let rec_w = rec.clone();
         let remote_id_cl = remote_id.to_string();
-        tokio::task::spawn_blocking(move || -> ApiResult<()> {
-            let db = db_w
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            db.upsert_bulochka_upload(&rec_w)?;
-            let _ = persist_remote_mistakes_into_db(
-                &db,
-                &by_hid,
-                fallback_hero_pid,
-                &remote_id_cl,
-            )?;
-            let _ = db.sync_bulochka_study_sets_for_upload(
-                &remote_id_cl,
-                &rec_w.status,
-                rec_w.hands_parsed.max(rec_w.hands_sent),
-                rec_w.charged_hands,
-                &rec_w.error_text,
-            );
-            Ok(())
-        })
+        let scope_key = cabinet_scope_key(base_url, api_key, None);
+        let scope_key_cl = scope_key.clone();
+        let cab_recs = tokio::task::spawn_blocking(
+            move || -> ApiResult<Vec<BulochkaCabinetMistakeRecord>> {
+                let db = db_w
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.upsert_bulochka_upload(&rec_w)?;
+                let _ = persist_remote_mistakes_into_db(
+                    &db,
+                    &by_hid,
+                    fallback_hero_pid,
+                    &remote_id_cl,
+                )?;
+                let _ = db.sync_bulochka_study_sets_for_upload(
+                    &remote_id_cl,
+                    &rec_w.status,
+                    rec_w.hands_parsed.max(rec_w.hands_sent),
+                    rec_w.charged_hands,
+                    &rec_w.error_text,
+                );
+                let mut cab_recs = Vec::with_capacity(by_hid.len());
+                for item in by_hid.values() {
+                    if let Ok(crec) = build_cabinet_mistake_record(
+                        &scope_key_cl,
+                        item,
+                        Some(&db),
+                        fallback_hero_pid,
+                    ) {
+                        cab_recs.push(crec);
+                    }
+                }
+                Ok(cab_recs)
+            },
+        )
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+        if !cab_recs.is_empty() {
+            if let Ok(mut cab) = state.bulochka_cabinet.lock() {
+                let _ = cab.upsert_cabinet_mistakes(&cab_recs);
+            }
+        }
     } else {
         let db_w = db_arc.clone();
         let rec_w = rec.clone();
@@ -4210,21 +4973,59 @@ pub struct BulochkaCabinetStateResponse {
 pub async fn get_vychitka_cabinet_state(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<BulochkaCabinetStateResponse>> {
-    let (_p, db_arc) = state.active_db()?;
     let cur_key_last4 = read_local_config(&state)
         .ok()
         .and_then(|c| c.api_key.as_deref().and_then(mask_last4));
+    let scope_key = cabinet_scope_key_from_state(&state, None).ok().flatten();
+    let global_mistakes_count = scope_key
+        .as_deref()
+        .and_then(|sk| {
+            state
+                .bulochka_cabinet
+                .lock()
+                .ok()?
+                .count_cabinet_mistakes(sk)
+                .ok()
+        })
+        .unwrap_or(0);
+    let global_st = load_cabinet_state_global(&state, None).filter(|c| {
+        c.key_last4
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_none_or(|k| cur_key_last4.as_deref() == Some(k))
+    });
+    if let Some(mut st) = global_st {
+        if st.synced_mistakes_total > 0 && global_mistakes_count == 0 {
+            st.synced_mistakes_total = 0;
+            st.last_synced_at = 0;
+            st.month_versions.clear();
+        }
+        return Ok(Json(BulochkaCabinetStateResponse { cabinet: Some(st) }));
+    }
+    let Some((_p, db_arc)) = active_db_opt(&state) else {
+        return Ok(Json(BulochkaCabinetStateResponse { cabinet: None }));
+    };
     let cabinet = tokio::task::spawn_blocking(move || -> ApiResult<Option<BulochkaCabinetState>> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let st = load_cabinet_state(&db).filter(|c| {
-            c.key_last4
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none_or(|k| cur_key_last4.as_deref() == Some(k))
-        });
+        let st = load_cabinet_state(&db)
+            .filter(|c| {
+                c.key_last4
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|k| cur_key_last4.as_deref() == Some(k))
+            })
+            .map(|mut st| {
+                // Legacy v5.0.40 `.pddb` fallback: global `bulochka_cabinet.sqlite` has not
+                // been populated yet, so clear sync counters/markers to trigger auto-sync.
+                st.last_synced_at = 0;
+                st.synced_mistakes_total = 0;
+                st.month_versions.clear();
+                st
+            });
         Ok(st)
     })
     .await
@@ -4273,8 +5074,9 @@ fn url_encode_query_param(raw: &str) -> String {
 
 /// Pulls already-analyzed mistakes, reviewed/starred marks, and covered dates from the player's
 /// `bulochka.gg` cabinet (school auto-upload `school/<student>` OR personal `users/<uid>` OR coach player)
-/// into the active `.pddb`, matching existing hands via `dedup_key`, optionally importing missing mistake hands
-/// into personal/empty DBs, and saving covered days to prevent accidental double-uploads & double charges!
+/// into the global `bulochka_cabinet.sqlite` store AND (when a writable `.pddb` is open) optionally into `.pddb`,
+/// matching existing hands via `dedup_key`, optionally importing missing mistake hands into personal/empty DBs,
+/// and saving covered days to prevent accidental double-uploads & double charges!
 pub async fn sync_vychitka_cabinet(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SyncCabinetRequest>,
@@ -4283,7 +5085,7 @@ pub async fn sync_vychitka_cabinet(
     let api_key = local
         .api_key
         .ok_or_else(|| ApiError::bad_request("API-ключ bulochka.gg не подключён"))?;
-    let (db_path, db_arc) = state.active_db()?;
+    let active_db = active_db_opt(&state);
 
     let cur_key_last4 = mask_last4(&api_key);
     let cur_player_scope = req
@@ -4292,6 +5094,7 @@ pub async fn sync_vychitka_cabinet(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from);
+    let scope_key = cabinet_scope_key(&local.base_url, &api_key, cur_player_scope.as_deref());
     let player_q = cur_player_scope
         .as_deref()
         .map(|s| format!("player={}", url_encode_query_param(s)));
@@ -4325,31 +5128,33 @@ pub async fn sync_vychitka_cabinet(
             None => format!("{}/api/v1/uploads", local.base_url),
         };
         let mut uploads_synced = 0u32;
-        if let Ok(ur) = state
-            .bulochka_http
-            .get(&up_url)
-            .header("Authorization", format!("Bearer {api_key}"))
-            .send()
-            .await
-        {
-            if ur.status().is_success() {
-                if let Ok(uj) = ur.json::<serde_json::Value>().await {
-                    if let Some(arr) = uj.get("uploads").and_then(|x| x.as_array()) {
-                        for u in arr {
-                            let st_s = u.get("status").and_then(|x| x.as_str()).unwrap_or("");
-                            let rid = u.get("id").and_then(|x| x.as_str()).unwrap_or("");
-                            if st_s == "done" && !rid.is_empty() {
-                                if sync_single_upload_inner(
-                                    &state,
-                                    &db_arc,
-                                    &local.base_url,
-                                    &api_key,
-                                    rid,
-                                )
-                                .await
-                                .is_ok()
-                                {
-                                    uploads_synced += 1;
+        if let Some((_, ref db_arc)) = active_db {
+            if let Ok(ur) = state
+                .bulochka_http
+                .get(&up_url)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .send()
+                .await
+            {
+                if ur.status().is_success() {
+                    if let Ok(uj) = ur.json::<serde_json::Value>().await {
+                        if let Some(arr) = uj.get("uploads").and_then(|x| x.as_array()) {
+                            for u in arr {
+                                let st_s = u.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                                let rid = u.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                                if st_s == "done" && !rid.is_empty() {
+                                    if sync_single_upload_inner(
+                                        &state,
+                                        db_arc,
+                                        &local.base_url,
+                                        &api_key,
+                                        rid,
+                                    )
+                                    .await
+                                    .is_ok()
+                                    {
+                                        uploads_synced += 1;
+                                    }
                                 }
                             }
                         }
@@ -4375,32 +5180,52 @@ pub async fn sync_vychitka_cabinet(
                 }
             }
         }
-        let db_r = db_arc.clone();
-        let k4_404 = cur_key_last4.clone();
-        let ps_404 = cur_player_scope.clone();
-        let cab = tokio::task::spawn_blocking(move || -> ApiResult<BulochkaCabinetState> {
-            let db = db_r
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let mut prev =
-                load_cabinet_state_for_scope(&db, k4_404.as_deref(), ps_404.as_deref())
-                    .unwrap_or_default();
-            prev.total_hands = prev.total_hands.max(total_hands);
-            prev.last_synced_at = now_unix_secs();
-            prev.supports_cabinet_api = false;
-            prev.key_last4 = k4_404;
-            prev.player_scope = ps_404;
-            if !db.is_read_only() {
-                let _ = save_cabinet_state(&db, &prev);
-            }
-            Ok(prev)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+        let mut prev = load_cabinet_state_global(&state, cur_player_scope.as_deref())
+            .filter(|c| cabinet_matches_scope(c, cur_key_last4.as_deref(), cur_player_scope.as_deref()))
+            .unwrap_or_default();
+        if let Some((_, ref db_arc)) = active_db {
+            let db_r = db_arc.clone();
+            let k4_404 = cur_key_last4.clone();
+            let ps_404 = cur_player_scope.clone();
+            let has_global = prev.last_synced_at > 0;
+            prev = tokio::task::spawn_blocking(move || -> ApiResult<BulochkaCabinetState> {
+                let db = db_r
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                if !has_global {
+                    if let Some(db_st) =
+                        load_cabinet_state_for_scope(&db, k4_404.as_deref(), ps_404.as_deref())
+                    {
+                        return Ok(db_st);
+                    }
+                }
+                Ok(prev)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+        }
+        prev.total_hands = prev.total_hands.max(total_hands);
+        prev.last_synced_at = now_unix_secs();
+        prev.supports_cabinet_api = false;
+        prev.key_last4 = cur_key_last4.clone();
+        prev.player_scope = cur_player_scope.clone();
+        save_cabinet_state_global(&state, cur_player_scope.as_deref(), &prev)?;
+        if let Some((_, ref db_arc)) = active_db {
+            let db_w = db_arc.clone();
+            let prev_cl = prev.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(db) = db_w.read() {
+                    if !db.is_read_only() {
+                        let _ = save_cabinet_state(&db, &prev_cl);
+                    }
+                }
+            })
+            .await;
+        }
         return Ok(Json(SyncCabinetResponse {
             ok: true,
             supports_cabinet_api: false,
-            cabinet: cab,
+            cabinet: prev,
             months_synced: 0,
             uploads_synced,
             mistakes_fetched: 0,
@@ -4475,17 +5300,27 @@ pub async fn sync_vychitka_cabinet(
     let first_day = first_day.or_else(|| days.keys().next().cloned());
     let last_day = last_day.or_else(|| days.keys().next_back().cloned());
 
-    let db_r = db_arc.clone();
-    let k4_check = cur_key_last4.clone();
-    let ps_check = cur_player_scope.clone();
-    let (prev_state, db_total_hands, db_read_only) =
+    let global_prev = load_cabinet_state_global(&state, cur_player_scope.as_deref())
+        .filter(|c| cabinet_matches_scope(c, cur_key_last4.as_deref(), cur_player_scope.as_deref()));
+    let has_global_state = global_prev.is_some();
+    let existing_global_mistakes = state
+        .bulochka_cabinet
+        .lock()
+        .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?
+        .count_cabinet_mistakes(&scope_key)?;
+
+    let (prev_state, db_total_hands, db_read_only) = if let Some((_, ref db_arc)) = active_db {
+        let db_r = db_arc.clone();
+        let k4_check = cur_key_last4.clone();
+        let ps_check = cur_player_scope.clone();
         tokio::task::spawn_blocking(move || -> ApiResult<(BulochkaCabinetState, u64, bool)> {
             let db = db_r
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
             // Isolate cabinet state by API key (`key_last4`) and coach student (`player_scope`):
             // if either changed, treat previous state as empty so covered days never leak across accounts!
-            let prev = load_cabinet_state_for_scope(&db, k4_check.as_deref(), ps_check.as_deref())
+            let prev = global_prev
+                .or_else(|| load_cabinet_state_for_scope(&db, k4_check.as_deref(), ps_check.as_deref()))
                 .unwrap_or_default();
             Ok((
                 prev,
@@ -4494,11 +5329,28 @@ pub async fn sync_vychitka_cabinet(
             ))
         })
         .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        (global_prev.unwrap_or_default(), 0u64, true)
+    };
 
-    // Decide which months need fetching (incremental version diff unless `force == true` or target changed!).
+    // Decide which months need fetching (incremental version diff unless `force == true`,
+    // `target_changed`, or global `bulochka_cabinet.sqlite` still needs initial bootstrap).
     let target_changed = !prev_state.target.is_empty() && prev_state.target != target;
-    let mut new_month_versions = if req.force || target_changed {
+    let any_remote_mistakes = cab_json
+        .get("months")
+        .and_then(|x| x.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|m| {
+                let c10 = m.get("count_10").and_then(|x| x.as_u64()).unwrap_or(0);
+                let c20 = m.get("count_20").and_then(|x| x.as_u64()).unwrap_or(0);
+                c10 > 0 || c20 > 0
+            })
+        });
+    let need_global_bootstrap =
+        !has_global_state || (existing_global_mistakes == 0 && any_remote_mistakes);
+    let force_refetch = req.force || target_changed || need_global_bootstrap;
+    let mut new_month_versions = if force_refetch {
         HashMap::new()
     } else {
         prev_state.month_versions.clone()
@@ -4518,8 +5370,7 @@ pub async fn sync_vychitka_cabinet(
             let v10 = m.get("version_10").and_then(|x| x.as_str()).unwrap_or("");
             let v20 = m.get("version_20").and_then(|x| x.as_str()).unwrap_or("");
             let ver = format!("{c10}:{v10}|{c20}:{v20}");
-            let unchanged = !req.force
-                && !target_changed
+            let unchanged = !force_refetch
                 && prev_state
                     .month_versions
                     .get(m_str)
@@ -4627,92 +5478,136 @@ pub async fn sync_vychitka_cabinet(
     }
     let mistakes_fetched = by_hid.len() as u64;
 
-    // Pass 1: Match mistakes against already-present hands in local `.pddb`.
-    let db_m1 = db_arc.clone();
-    let by_hid_p1 = by_hid.clone();
-    let (mut mistakes_matched_local, mut unmatched_hids, pairs_p1) =
-        tokio::task::spawn_blocking(move || -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>)> {
-            let db = db_m1
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            if db.is_read_only() {
-                return Ok((0, Vec::new(), Vec::new()));
+    // Step A (ALWAYS runs — zero DB size gate, zero active-DB requirement):
+    // Parse raw hands & persist all fetched mistakes + raw histories into global `bulochka_cabinet.sqlite`.
+    let state_cab = state.clone();
+    let sk_cab = scope_key.clone();
+    let by_hid_cab = by_hid.clone();
+    let active_db_cab = active_db.as_ref().map(|(_, arc)| arc.clone());
+    let (cab_nicks, cab_total_mistakes) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(Vec<String>, u64)> {
+            if let Some(ref db_arc) = active_db_cab {
+                if let Ok(db) = db_arc.read() {
+                    return mirror_parsed_mistakes_to_global_cabinet(
+                        &state_cab,
+                        &sk_cab,
+                        &by_hid_cab,
+                        Some(&db),
+                        0,
+                    );
+                }
             }
-            persist_remote_mistakes_into_db(&db, &by_hid_p1, 0, "cabinet")
-        })
+            mirror_parsed_mistakes_to_global_cabinet(&state_cab, &sk_cab, &by_hid_cab, None, 0)
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    // Step B (when an active writable `.pddb` is open): match & optionally import missing hands into `.pddb`.
+    let mut mistakes_matched_local = 0u64;
+    let mut hands_imported = 0u64;
+    let mut unmatched_hids: Vec<String> = Vec::new();
+    let mut pairs_p1: Vec<(u64, String)> = Vec::new();
+    let mut pairs_p2: Vec<(u64, String)> = Vec::new();
+
+    if let Some((ref db_path, ref db_arc)) = active_db {
+        let db_m1 = db_arc.clone();
+        let by_hid_p1 = by_hid.clone();
+        let (m1, u1, p1) = tokio::task::spawn_blocking(
+            move || -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>)> {
+                let db = db_m1
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                if db.is_read_only() {
+                    return Ok((0, Vec::new(), Vec::new()));
+                }
+                persist_remote_mistakes_into_db(&db, &by_hid_p1, 0, "cabinet")
+            },
+        )
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+        mistakes_matched_local = m1;
+        unmatched_hids = u1;
+        pairs_p1 = p1;
 
-    // Pass 2: Optionally auto-import missing mistake hands from `hand_history` into personal/empty DBs
-    // (skipped automatically on giant >1M-hand field mining DBs unless explicitly requested).
-    let allow_import =
-        !db_read_only && req.import_missing_hands.unwrap_or(db_total_hands < 1_000_000);
-    let mut hands_imported = 0u64;
-    let mut pairs_p2: Vec<(u64, String)> = Vec::new();
-    if allow_import && !unmatched_hids.is_empty() {
-        let mut raw_to_import: Vec<String> = Vec::new();
-        let mut remaining_map: HashMap<String, ParsedRemoteMistake> = HashMap::new();
-        for hid in &unmatched_hids {
-            if let Some(item) = by_hid.get(hid) {
-                if let Some(ref raw) = item.hand_history {
-                    if !raw.trim().is_empty() {
-                        raw_to_import.push(raw.clone());
-                        remaining_map.insert(hid.clone(), item.clone());
+        // Pass 2: Optionally auto-import missing mistake hands from `hand_history` into personal/empty DBs
+        // (skipped automatically on giant >1M-hand field mining DBs unless explicitly requested).
+        let allow_import =
+            !db_read_only && req.import_missing_hands.unwrap_or(db_total_hands < 1_000_000);
+        if allow_import && !unmatched_hids.is_empty() {
+            let mut raw_to_import: Vec<String> = Vec::new();
+            let mut remaining_map: HashMap<String, ParsedRemoteMistake> = HashMap::new();
+            for hid in &unmatched_hids {
+                if let Some(item) = by_hid.get(hid) {
+                    if let Some(ref raw) = item.hand_history {
+                        if !raw.trim().is_empty() {
+                            raw_to_import.push(raw.clone());
+                            remaining_map.insert(hid.clone(), item.clone());
+                        }
                     }
                 }
             }
-        }
-        if !raw_to_import.is_empty() {
-            let _import_guard = state.try_acquire_import_lock(&db_path)?;
-            let db_imp = db_arc.clone();
-            let state_imp = state.clone();
-            let db_path_imp = db_path.clone();
-            let (inserted_cnt, matched_after, still_unmatched, p2_heroes) = tokio::task::spawn_blocking(
-                move || -> ApiResult<(u64, u64, Vec<String>, Vec<(u64, String)>)> {
-                    let (canonical, quarantined) =
-                        crate::importer::process_hand_chunk(raw_to_import, true, 2);
-                    if canonical.is_empty() && quarantined.is_empty() {
-                        let rem: Vec<String> = remaining_map.keys().cloned().collect();
-                        return Ok((0, 0, rem, Vec::new()));
-                    }
-                    let receipt = {
-                        let mut db = db_imp
-                            .write()
-                            .map_err(|_| ApiError::internal("db write lock poisoned"))?;
-                        let r = db.ingest_hands("bulochka_cabinet_sync", canonical, quarantined)?;
-                        state_imp.update_cached_db_meta(
-                            &db_path_imp,
-                            db.fast_live_hand_count(),
-                            Some(db.db_snapshot_sig()),
-                        );
-                        r
-                    };
-                    let db = db_imp
-                        .read()
-                        .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                    let (m2, u2, h2) =
-                        persist_remote_mistakes_into_db(&db, &remaining_map, 0, "cabinet")?;
-                    Ok((receipt.hands_inserted, m2, u2, h2))
-                },
-            )
-            .await
-            .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
-            hands_imported = inserted_cnt;
-            mistakes_matched_local += matched_after;
-            pairs_p2 = p2_heroes;
-            // Rebuild unmatched list = those without raw_text + those still unmatched after import
-            let still_set: HashSet<String> = still_unmatched.into_iter().collect();
-            unmatched_hids.retain(|hid| {
-                by_hid
-                    .get(hid)
-                    .is_none_or(|x| x.hand_history.is_none() || still_set.contains(hid))
-            });
+            if !raw_to_import.is_empty() {
+                let _import_guard = state.try_acquire_import_lock(db_path)?;
+                let db_imp = db_arc.clone();
+                let state_imp = state.clone();
+                let db_path_imp = db_path.clone();
+                let (inserted_cnt, matched_after, still_unmatched, p2_heroes) =
+                    tokio::task::spawn_blocking(
+                        move || -> ApiResult<(u64, u64, Vec<String>, Vec<(u64, String)>)> {
+                            let (canonical, quarantined) =
+                                crate::importer::process_hand_chunk(raw_to_import, true, 2);
+                            if canonical.is_empty() && quarantined.is_empty() {
+                                let rem: Vec<String> = remaining_map.keys().cloned().collect();
+                                return Ok((0, 0, rem, Vec::new()));
+                            }
+                            let receipt = {
+                                let mut db = db_imp
+                                    .write()
+                                    .map_err(|_| ApiError::internal("db write lock poisoned"))?;
+                                let r = db.ingest_hands(
+                                    "bulochka_cabinet_sync",
+                                    canonical,
+                                    quarantined,
+                                )?;
+                                state_imp.update_cached_db_meta(
+                                    &db_path_imp,
+                                    db.fast_live_hand_count(),
+                                    Some(db.db_snapshot_sig()),
+                                );
+                                r
+                            };
+                            let db = db_imp
+                                .read()
+                                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                            let (m2, u2, h2) = persist_remote_mistakes_into_db(
+                                &db,
+                                &remaining_map,
+                                0,
+                                "cabinet",
+                            )?;
+                            Ok((receipt.hands_inserted, m2, u2, h2))
+                        },
+                    )
+                    .await
+                    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+                hands_imported = inserted_cnt;
+                mistakes_matched_local += matched_after;
+                pairs_p2 = p2_heroes;
+                // Rebuild unmatched list = those without raw_text + those still unmatched after import
+                let still_set: HashSet<String> = still_unmatched.into_iter().collect();
+                unmatched_hids.retain(|hid| {
+                    by_hid
+                        .get(hid)
+                        .is_none_or(|x| x.hand_history.is_none() || still_set.contains(hid))
+                });
 
-            if hands_imported > 0 {
-                let db_str = db_path.display().to_string();
-                state.invalidate_db_caches(&db_str);
-                if let Ok(mut ic) = state.inactive_db_cache.lock() {
-                    ic.remove(&db_path);
+                if hands_imported > 0 {
+                    let db_str = db_path.display().to_string();
+                    state.invalidate_db_caches(&db_str);
+                    if let Ok(mut ic) = state.inactive_db_cache.lock() {
+                        ic.remove(db_path);
+                    }
                 }
             }
         }
@@ -4732,6 +5627,14 @@ pub async fn sync_vychitka_cabinet(
                     .entry(t.to_ascii_lowercase())
                     .or_insert_with(|| t.to_string());
             }
+        }
+    }
+    for n in cab_nicks {
+        let t = n.trim();
+        if !t.is_empty() {
+            matched_nick_map
+                .entry(t.to_ascii_lowercase())
+                .or_insert_with(|| t.to_string());
         }
     }
     for (pid, nick) in pairs_p1.into_iter().chain(pairs_p2.into_iter()) {
@@ -4762,9 +5665,7 @@ pub async fn sync_vychitka_cabinet(
         last_hand_at_ms,
         days,
         month_versions: new_month_versions,
-        synced_mistakes_total: prev_state
-            .synced_mistakes_total
-            .saturating_add(mistakes_matched_local),
+        synced_mistakes_total: cab_total_mistakes,
         last_synced_at: if any_month_failed {
             prev_state.last_synced_at
         } else {
@@ -4772,24 +5673,27 @@ pub async fn sync_vychitka_cabinet(
         },
         supports_cabinet_api: true,
         key_last4: cur_key_last4,
-        player_scope: cur_player_scope,
+        player_scope: cur_player_scope.clone(),
         matched_hero_pids,
         matched_hero_nicks,
     };
 
-    let db_save = db_arc.clone();
-    let st_save = new_state.clone();
-    tokio::task::spawn_blocking(move || -> ApiResult<()> {
-        let db = db_save
-            .read()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        if !db.is_read_only() {
-            save_cabinet_state(&db, &st_save)?;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    save_cabinet_state_global(&state, cur_player_scope.as_deref(), &new_state)?;
+    if let Some((_, ref db_arc)) = active_db {
+        let db_save = db_arc.clone();
+        let st_save = new_state.clone();
+        tokio::task::spawn_blocking(move || -> ApiResult<()> {
+            let db = db_save
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            if !db.is_read_only() {
+                save_cabinet_state(&db, &st_save)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    }
 
     Ok(Json(SyncCabinetResponse {
         ok: !any_month_failed,
@@ -4806,9 +5710,12 @@ pub async fn sync_vychitka_cabinet(
 
 #[derive(Deserialize, Default)]
 pub struct ListMistakesQuery {
+    pub scope: Option<String>,
     pub hero_player_id: Option<u64>,
+    pub hero_nick: Option<String>,
     pub alias_id: Option<i64>,
     pub cohort_id: Option<i64>,
+    pub player: Option<String>,
     pub zone: Option<String>,
     pub topic: Option<String>,
     pub street: Option<String>,
@@ -4823,6 +5730,8 @@ pub struct ListMistakesQuery {
 #[derive(Serialize)]
 pub struct VychitkaMistakeCardDto {
     pub hand_uid: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cabinet_hand_id: Option<String>,
     pub hero_player_id: u64,
     pub hero_name: String,
     pub position: String,
@@ -4857,10 +5766,160 @@ pub struct ListMistakesResponse {
     pub topics: Vec<TopicCountDto>,
 }
 
+fn build_topic_counts<'a>(topics: impl Iterator<Item = &'a str>) -> Vec<TopicCountDto> {
+    let mut topic_map: BTreeMap<String, u64> = BTreeMap::new();
+    for t in topics {
+        if !t.is_empty() {
+            *topic_map.entry(t.to_string()).or_insert(0) += 1;
+        }
+    }
+    let mut tvec: Vec<TopicCountDto> = topic_map
+        .into_iter()
+        .map(|(topic, count)| TopicCountDto { topic, count })
+        .collect();
+    tvec.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.topic.cmp(&b.topic)));
+    tvec
+}
+
 pub async fn list_vychitka_mistakes(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ListMistakesQuery>,
 ) -> ApiResult<Json<ListMistakesResponse>> {
+    if q.scope
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("cabinet"))
+    {
+        let Some(scope_key) = cabinet_scope_key_from_state(&state, q.player.as_deref())? else {
+            return Ok(Json(ListMistakesResponse {
+                total: 0,
+                unreviewed_total: 0,
+                items: Vec::new(),
+                topics: Vec::new(),
+            }));
+        };
+        let state_cl = state.clone();
+        let resp = tokio::task::spawn_blocking(move || -> ApiResult<ListMistakesResponse> {
+            let store = state_cl
+                .bulochka_cabinet
+                .lock()
+                .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+            let zone = q.zone.as_deref().unwrap_or("20");
+            let eff_limit = q.limit.unwrap_or(5000).clamp(1, 10_000);
+            let eff_offset = q.offset.unwrap_or(0);
+            let (total, rows) = store.list_cabinet_mistakes(
+                &scope_key,
+                Some(zone),
+                q.topic.as_deref(),
+                q.street.as_deref(),
+                q.hero_nick.as_deref(),
+                q.only_unreviewed,
+                q.only_starred,
+                eff_limit,
+                eff_offset,
+            )?;
+            let (unreviewed_total, topics) = if q.topic.is_none()
+                && q.street.is_none()
+                && !q.only_unreviewed
+                && !q.only_starred
+                && eff_offset == 0
+                && (rows.len() as u64) >= total
+            {
+                let unrev = rows.iter().filter(|(r, _)| !r.reviewed).count() as u64;
+                let tvec = build_topic_counts(rows.iter().map(|(r, _)| r.primary_topic.as_str()));
+                (unrev, tvec)
+            } else {
+                let (unrev, all_unrev) = store.list_cabinet_mistakes(
+                    &scope_key,
+                    Some(zone),
+                    None,
+                    None,
+                    q.hero_nick.as_deref(),
+                    true,
+                    false,
+                    10_000,
+                    0,
+                )?;
+                let tvec =
+                    build_topic_counts(all_unrev.iter().map(|(r, _)| r.primary_topic.as_str()));
+                (unrev, tvec)
+            };
+
+            let mut items = Vec::with_capacity(rows.len());
+            for (rec, _has_ask) in rows {
+                let Ok(mut eval) = serde_json::from_str::<BulochkaEvalPayload>(&rec.payload_json) else {
+                    continue;
+                };
+                normalize_and_sort_eval_decisions(&mut eval.decisions);
+                let focus_dec = eval
+                    .decisions
+                    .iter()
+                    .find(|d| d.zone == rec.worst_zone)
+                    .or_else(|| eval.decisions.first());
+                let hero_name = if rec.hero_nick.trim().is_empty() {
+                    "Hero".to_string()
+                } else {
+                    rec.hero_nick
+                };
+                let hole_cards = rec
+                    .hole_cards
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                let board_cards = rec
+                    .board_cards
+                    .split_whitespace()
+                    .map(String::from)
+                    .collect();
+                let timestamp_utc = if rec.timestamp_utc > 0 {
+                    rec.timestamp_utc
+                } else {
+                    rec.updated_at
+                };
+                items.push(VychitkaMistakeCardDto {
+                    hand_uid: 0,
+                    cabinet_hand_id: Some(rec.remote_hand_id),
+                    hero_player_id: 0,
+                    hero_name,
+                    position: rec.position,
+                    hole_cards,
+                    board_cards,
+                    net_bb: rec.net_bb,
+                    timestamp_utc,
+                    worst_zone: rec.worst_zone,
+                    primary_topic: rec.primary_topic,
+                    primary_street: rec.primary_street,
+                    hero_dec_index: rec.hero_dec_index,
+                    min_hero_prob: rec.min_hero_prob,
+                    hero_action: focus_dec
+                        .map(|d| d.hero_action.clone())
+                        .unwrap_or_default(),
+                    models_consensus: focus_dec
+                        .map(|d| d.models_consensus.clone())
+                        .unwrap_or_default(),
+                    pot_bb: focus_dec.map(|d| d.pot_bb).unwrap_or(0.0),
+                    reviewed: rec.reviewed,
+                    starred: rec.starred,
+                    eval,
+                });
+            }
+            items.sort_by(|a, b| {
+                b.timestamp_utc
+                    .cmp(&a.timestamp_utc)
+                    .then_with(|| a.min_hero_prob.total_cmp(&b.min_hero_prob))
+                    .then_with(|| b.cabinet_hand_id.cmp(&a.cabinet_hand_id))
+            });
+            Ok(ListMistakesResponse {
+                total,
+                unreviewed_total,
+                items,
+                topics,
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+        return Ok(Json(resp));
+    }
+
     let (_p, db_arc) = state.active_db()?;
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ListMistakesResponse> {
@@ -4896,21 +5955,8 @@ pub async fn list_vychitka_mistakes(
             && eff_offset == 0
             && (rows.len() as u64) >= total
         {
-            let mut unrev = 0u64;
-            let mut topic_map: BTreeMap<String, u64> = BTreeMap::new();
-            for r in &rows {
-                if !r.reviewed {
-                    unrev += 1;
-                }
-                if !r.primary_topic.is_empty() {
-                    *topic_map.entry(r.primary_topic.clone()).or_insert(0) += 1;
-                }
-            }
-            let mut tvec: Vec<TopicCountDto> = topic_map
-                .into_iter()
-                .map(|(topic, count)| TopicCountDto { topic, count })
-                .collect();
-            tvec.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.topic.cmp(&b.topic)));
+            let unrev = rows.iter().filter(|r| !r.reviewed).count() as u64;
+            let tvec = build_topic_counts(rows.iter().map(|r| r.primary_topic.as_str()));
             (unrev, tvec)
         } else {
             let (unrev, all_for_topics) = db.list_bulochka_hand_evals_for_players(
@@ -4923,17 +5969,8 @@ pub async fn list_vychitka_mistakes(
                 10_000,
                 0,
             )?;
-            let mut topic_map: BTreeMap<String, u64> = BTreeMap::new();
-            for r in &all_for_topics {
-                if !r.primary_topic.is_empty() {
-                    *topic_map.entry(r.primary_topic.clone()).or_insert(0) += 1;
-                }
-            }
-            let mut tvec: Vec<TopicCountDto> = topic_map
-                .into_iter()
-                .map(|(topic, count)| TopicCountDto { topic, count })
-                .collect();
-            tvec.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.topic.cmp(&b.topic)));
+            let tvec =
+                build_topic_counts(all_for_topics.iter().map(|r| r.primary_topic.as_str()));
             (unrev, tvec)
         };
 
@@ -4992,6 +6029,7 @@ pub async fn list_vychitka_mistakes(
                 .or_else(|| eval.decisions.first());
             items.push(VychitkaMistakeCardDto {
                 hand_uid: rec.hand_uid,
+                cabinet_hand_id: None,
                 hero_player_id: rec.hero_player_id,
                 hero_name,
                 position,
@@ -5039,13 +6077,18 @@ pub async fn list_vychitka_mistakes(
 
 #[derive(Deserialize)]
 pub struct MarkMistakeRequest {
+    #[serde(default)]
     pub hand_uid: u64,
+    #[serde(default)]
+    pub cabinet_hand_id: Option<String>,
     #[serde(default)]
     pub hero_player_id: Option<u64>,
     #[serde(default)]
     pub reviewed: Option<bool>,
     #[serde(default)]
     pub starred: Option<bool>,
+    #[serde(default)]
+    pub player: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -5053,63 +6096,190 @@ pub struct MarkMistakeResponse {
     pub updated: bool,
 }
 
+fn collect_flag_keys_and_month(
+    eval_payload: Option<&BulochkaEvalPayload>,
+    ts_utc: Option<i64>,
+) -> (Vec<String>, Option<String>) {
+    let mut flag_keys: Vec<String> = Vec::new();
+    if let Some(p) = eval_payload {
+        for fk in &p.flag_keys {
+            let t = fk.trim();
+            if !t.is_empty() && !flag_keys.iter().any(|x| x == t) {
+                flag_keys.push(t.to_string());
+            }
+        }
+        if let Some(ref fk) = p.flag_key {
+            let t = fk.trim();
+            if !t.is_empty() && !flag_keys.iter().any(|x| x == t) {
+                flag_keys.push(t.to_string());
+            }
+        }
+    }
+    let mut month = eval_payload
+        .and_then(|p| p.month.clone())
+        .filter(|s| s.len() == 7 && s.as_bytes().get(4) == Some(&b'-'));
+    if month.is_none() {
+        if let Some(ts) = ts_utc.filter(|&v| v > 0) {
+            let m = month_msk_from_utc_secs(ts);
+            if m.len() == 7 {
+                month = Some(m);
+            }
+        }
+    }
+    (flag_keys, month)
+}
+
 pub async fn mark_vychitka_mistake(
     State(state): State<Arc<AppState>>,
     Json(req): Json<MarkMistakeRequest>,
 ) -> ApiResult<Json<MarkMistakeResponse>> {
-    let (_p, db_arc) = state.active_db()?;
     let reviewed = req.reviewed;
     let starred = req.starred;
-    let (updated, flag_keys, month_opt, player_scope_opt) = tokio::task::spawn_blocking(
-        move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>)> {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let updated = db.mark_bulochka_hand_eval(
-                req.hand_uid,
-                req.hero_player_id,
-                reviewed,
-                starred,
-            )?;
-            let eval_payload = db
-                .get_bulochka_hand_eval(req.hand_uid, req.hero_player_id)?
-                .and_then(|m| serde_json::from_str::<BulochkaEvalPayload>(&m.payload_json).ok());
-            let mut flag_keys: Vec<String> = Vec::new();
-            if let Some(ref p) = eval_payload {
-                for fk in &p.flag_keys {
-                    let t = fk.trim();
-                    if !t.is_empty() && !flag_keys.iter().any(|x| x == t) {
-                        flag_keys.push(t.to_string());
+    let cab_hid_opt = req
+        .cabinet_hand_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let player_req = req
+        .player
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let (updated, flag_keys, month_opt, player_scope_opt) = if let Some(cab_hid) = cab_hid_opt {
+        let scope_key = cabinet_scope_key_from_state(&state, player_req.as_deref())?
+            .ok_or_else(|| ApiError::bad_request("API-ключ bulochka.gg не подключён"))?;
+        let active_db = active_db_opt(&state);
+        let state_cl = state.clone();
+        let req_player_cl = player_req.clone();
+        tokio::task::spawn_blocking(
+            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>)> {
+                let (updated, rec_opt, cab_player_scope) = {
+                    let store = state_cl
+                        .bulochka_cabinet
+                        .lock()
+                        .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
+                    let updated =
+                        store.mark_cabinet_mistake(&scope_key, &cab_hid, reviewed, starred)?;
+                    let rec_opt = store.get_cabinet_mistake(&scope_key, &cab_hid)?;
+                    let pscope = store
+                        .get_cabinet_state_json(&scope_key)?
+                        .and_then(|s| serde_json::from_str::<BulochkaCabinetState>(&s).ok())
+                        .and_then(|c| c.player_scope)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    (updated, rec_opt, pscope)
+                };
+                if updated {
+                    if let Some((rec, (_, db_arc))) = rec_opt.as_ref().zip(active_db.as_ref()) {
+                        if let Ok(db) = db_arc.read() {
+                            if !db.is_read_only() {
+                                let mut uid_hit: Option<u64> = None;
+                                if rec.dedup_key != 0 && db.fast_live_hand_count() <= 2_000_000 {
+                                    let ks = HashSet::from([rec.dedup_key]);
+                                    uid_hit = db
+                                        .lookup_hand_uids_by_dedup_keys(&ks)
+                                        .get(&rec.dedup_key)
+                                        .copied();
+                                }
+                                if uid_hit.is_none() && !rec.room_hand_id.is_empty() {
+                                    if let Ok(Some((uid, _))) =
+                                        db.lookup_bulochka_sent_hand_by_room_id(None, &rec.room_hand_id)
+                                    {
+                                        uid_hit = Some(uid);
+                                    }
+                                }
+                                if uid_hit.is_none() {
+                                    if let Ok(Some((uid, _))) =
+                                        db.lookup_bulochka_sent_hand_by_room_id(None, &cab_hid)
+                                    {
+                                        uid_hit = Some(uid);
+                                    }
+                                }
+                                if let Some(uid) = uid_hit {
+                                    let _ = db.mark_bulochka_hand_eval(uid, None, reviewed, starred);
+                                }
+                            }
+                        }
                     }
                 }
-                if let Some(ref fk) = p.flag_key {
-                    let t = fk.trim();
-                    if !t.is_empty() && !flag_keys.iter().any(|x| x == t) {
-                        flag_keys.push(t.to_string());
+                let eval_payload = rec_opt
+                    .as_ref()
+                    .and_then(|m| serde_json::from_str::<BulochkaEvalPayload>(&m.payload_json).ok());
+                let (flag_keys, month) = collect_flag_keys_and_month(
+                    eval_payload.as_ref(),
+                    rec_opt.as_ref().map(|r| r.timestamp_utc),
+                );
+                let player_scope = req_player_cl.or(cab_player_scope);
+                Ok((updated, flag_keys, month, player_scope))
+            },
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    } else {
+        let (_p, db_arc) = state.active_db()?;
+        let scope_key_opt = cabinet_scope_key_from_state(&state, player_req.as_deref()).ok().flatten();
+        let state_cl = state.clone();
+        let req_player_cl = player_req.clone();
+        tokio::task::spawn_blocking(
+            move || -> ApiResult<(bool, Vec<String>, Option<String>, Option<String>)> {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                let updated = db.mark_bulochka_hand_eval(
+                    req.hand_uid,
+                    req.hero_player_id,
+                    reviewed,
+                    starred,
+                )?;
+                let eval_payload = db
+                    .get_bulochka_hand_eval(req.hand_uid, req.hero_player_id)?
+                    .and_then(|m| serde_json::from_str::<BulochkaEvalPayload>(&m.payload_json).ok());
+                let summary = db.get_hand_summary_by_uid(req.hand_uid).ok().flatten();
+                let ts_utc = summary.as_ref().map(|(h, _)| h.timestamp_utc);
+                let (flag_keys, month) =
+                    collect_flag_keys_and_month(eval_payload.as_ref(), ts_utc);
+                let db_player_scope = load_cabinet_state(&db)
+                    .and_then(|c| c.player_scope)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+
+                if updated {
+                    if let Some(ref sk) = scope_key_opt {
+                        let stored_opt = db.get_hand_by_uid(req.hand_uid).ok().flatten();
+                        let rid_opt = stored_opt
+                            .as_ref()
+                            .and_then(|st| extract_room_hand_id_from_raw(&st.raw_text))
+                            .or_else(|| eval_payload.as_ref().map(|p| p.hand_id.clone()));
+                        let dedup_opt = summary.as_ref().zip(rid_opt.as_deref()).map(|((h, _), rid)| {
+                            compute_hand_dedup_key(Room::from_u8(h.room_id), rid)
+                        });
+                        if let Ok(store) = state_cl.bulochka_cabinet.lock() {
+                            if let Ok(Some(hit)) = store.find_cabinet_mistake_by_room_or_dedup(
+                                sk,
+                                rid_opt.as_deref(),
+                                dedup_opt,
+                                None,
+                            ) {
+                                let _ = store.mark_cabinet_mistake(
+                                    sk,
+                                    &hit.remote_hand_id,
+                                    reviewed,
+                                    starred,
+                                );
+                            }
+                        }
                     }
                 }
-            }
-            let mut month = eval_payload
-                .as_ref()
-                .and_then(|p| p.month.clone())
-                .filter(|s| s.len() == 7 && s.as_bytes().get(4) == Some(&b'-'));
-            if month.is_none() {
-                if let Ok(Some((h, _))) = db.get_hand_summary_by_uid(req.hand_uid) {
-                    let m = month_msk_from_utc_secs(h.timestamp_utc);
-                    if m.len() == 7 {
-                        month = Some(m);
-                    }
-                }
-            }
-            let player_scope = load_cabinet_state(&db)
-                .and_then(|c| c.player_scope)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            Ok((updated, flag_keys, month, player_scope))
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+                let player_scope = req_player_cl.or(db_player_scope);
+                Ok((updated, flag_keys, month, player_scope))
+            },
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    };
 
     // Best-effort two-way sync of `done`/`starred` back to bulochka.gg web cabinet for ALL flag_keys
     // of multi-mistake hands (including `month` and coach `player` scope when present).

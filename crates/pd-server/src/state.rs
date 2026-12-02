@@ -11,8 +11,8 @@ use pd_stats::{
 };
 use pd_stats::pot_report::MttEntriesSummary;
 use pd_storage::{
-    default_global_config_path, Database, GlobalConfigStore, PopupRecord, SETTING_H2N_CONFIG_DIR,
-    SETTING_SIZING_BUCKETS, SETTING_UI_LANGUAGE, SETTING_UI_THEME,
+    default_global_config_path, BulochkaCabinetStore, Database, GlobalConfigStore, PopupRecord,
+    SETTING_H2N_CONFIG_DIR, SETTING_SIZING_BUCKETS, SETTING_UI_LANGUAGE, SETTING_UI_THEME,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -566,6 +566,8 @@ pub struct AppState {
     pub bulochka_http: reqwest::Client,
     /// Cached latest account summary from `bulochka.gg` (`hands_left`, `credits_balance`, `limits`).
     pub bulochka_account_cache: Mutex<Option<crate::handlers_bulochka::BulochkaAccountDto>>,
+    /// Global database-independent Bulochka Vychitka cabinet store (`bulochka_cabinet.sqlite`).
+    pub bulochka_cabinet: Mutex<BulochkaCabinetStore>,
     /// Background auto-import watch-folders runtime status & scan lock.
     pub auto_import: Arc<crate::handlers_auto_import::AutoImportRuntime>,
     /// Verified signed updates cache (`GET/POST /api/updates/*`).
@@ -587,6 +589,9 @@ impl AppState {
         // Best-effort cleanup of stale temp extraction dirs from prior crashed sessions (>1 hour old).
         crate::importer::cleanup_orphaned_extract_temps();
         let store = GlobalConfigStore::open_or_create(&config_path)?;
+        let cabinet_store = BulochkaCabinetStore::open_or_create(
+            config_path.with_file_name("bulochka_cabinet.sqlite"),
+        )?;
         let initial_config_data_version = store.data_version().unwrap_or(1);
         {
             let mut dirs: Vec<PathBuf> = Vec::new();
@@ -658,6 +663,7 @@ impl AppState {
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new()),
             bulochka_account_cache: Mutex::new(None),
+            bulochka_cabinet: Mutex::new(cabinet_store),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),
             last_config_data_version: AtomicI64::new(initial_config_data_version),

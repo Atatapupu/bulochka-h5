@@ -258,6 +258,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_bulochka::mark_vychitka_mistake),
         )
         .route(
+            "/bulochka/cabinet/hands/{remote_hand_id}",
+            get(handlers_bulochka::get_cabinet_hand),
+        )
+        .route(
+            "/bulochka/cabinet/hands/{remote_hand_id}/state",
+            get(handlers_bulochka::get_cabinet_hand_state),
+        )
+        .route(
+            "/bulochka/cabinet/hands/{remote_hand_id}/ask",
+            post(handlers_bulochka::ask_cabinet_hand),
+        )
+        .route(
             "/bulochka/study-sets/preview",
             post(handlers_bulochka::preview_study_set),
         )
@@ -2579,7 +2591,7 @@ Seat 3: VillBB (big blind) folded before Flop
             )
             .route(
                 "/api/v1/ask/{id}",
-                get(|AxumPath(id): AxumPath<String>| async move {
+                get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
                     axum::Json(serde_json::json!({
                         "id": id,
                         "thread": "thr_mock_1",
@@ -5563,6 +5575,737 @@ Board [Ts 7s 2c 4d Jd]
         .await;
         assert_eq!(se_after.status, 200);
         assert_eq!(se_after.json()["items"].as_array().unwrap().len(), 2);
+
+        mock_handle.abort();
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bulochka_global_cabinet_works_across_different_db_and_no_db() {
+        let mark_pushed: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mark_pushed_srv = mark_pushed.clone();
+
+        let hand_tyler_raw = "\
+PokerStars Hand #9300001001: Tournament #888101, $20+$2 USD Hold'em No Limit - Level IV (50/100) - 2026/11/28 16:00:00 UTC [2026/11/28 16:00:00 UTC]
+Table '888101 1' 6-max Seat #1 is the button
+Seat 1: Tyler888 (5000 in chips)
+Seat 2: Opp1 (5000 in chips)
+Seat 3: Opp2 (5000 in chips)
+Opp1: posts small blind 50
+Opp2: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Tyler888 [Ah Kd]
+Tyler888: raises 100 to 200
+Opp1: folds
+Opp2: calls 100
+*** FLOP *** [As 7d 2c]
+Opp2: checks
+Tyler888: checks
+*** TURN *** [As 7d 2c] [9h]
+Opp2: checks
+Tyler888: checks
+*** RIVER *** [As 7d 2c 9h] [3s]
+Opp2: checks
+Tyler888: checks
+*** SHOW DOWN ***
+Opp2: shows [Qh Jc] (high card Ace)
+Tyler888: shows [Ah Kd] (a pair of Aces)
+Tyler888 collected 450 from pot
+*** SUMMARY ***
+Total pot 450 | Rake 0
+Board [As 7d 2c 9h 3s]
+Seat 1: Tyler888 (button) showed [Ah Kd] and won (450)
+Seat 2: Opp1 (small blind) folded before Flop
+Seat 3: Opp2 (big blind) showed [Qh Jc] and lost
+";
+
+        let hand_alt_raw = "\
+PokerStars Hand #9300001002: Tournament #888102, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/27 11:00:00 UTC [2026/11/27 11:00:00 UTC]
+Table '888102 1' 6-max Seat #1 is the button
+Seat 1: HeroAlt (5000 in chips)
+Seat 2: OppA (5000 in chips)
+Seat 3: OppB (5000 in chips)
+OppA: posts small blind 25
+OppB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to HeroAlt [Qc Qd]
+HeroAlt: raises 50 to 100
+OppA: folds
+OppB: calls 50
+*** FLOP *** [Ks 8d 2c]
+OppB: checks
+HeroAlt: checks
+*** TURN *** [Ks 8d 2c] [4h]
+OppB: checks
+HeroAlt: checks
+*** RIVER *** [Ks 8d 2c 4h] [9s]
+OppB: checks
+HeroAlt: checks
+*** SHOW DOWN ***
+OppB: shows [Kc Jc] (a pair of Kings)
+HeroAlt: shows [Qc Qd] (a pair of Queens)
+OppB collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [Ks 8d 2c 4h 9s]
+Seat 1: HeroAlt (button) showed [Qc Qd] and lost
+Seat 2: OppA (small blind) folded before Flop
+Seat 3: OppB (big blind) showed [Kc Jc] and won (225)
+";
+
+        let raw1 = hand_tyler_raw.to_string();
+        let raw2 = hand_alt_raw.to_string();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "cdef",
+                        "hands_left": 50000,
+                        "hands_held": 0,
+                        "credits_balance": 15,
+                        "credits_held": 0,
+                        "plan": { "kind": "pro", "name": "Pro", "expires_at": "2026-12-31T00:00:00Z", "renews": true },
+                        "coach_mode": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "role": "street",
+                        "target": "tyler888",
+                        "label": "Tyler888",
+                        "school_auto_upload": false,
+                        "total_hands": 75595,
+                        "first_day": "2026-11-27",
+                        "last_day": "2026-11-28",
+                        "last_hand_at": 1795881600000i64,
+                        "days": { "2026-11-27": 400, "2026-11-28": 500 },
+                        "months": [
+                            { "month": "2026-11", "count_10": 1, "count_20": 2, "version_10": "v1", "version_20": "v1" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/mistakes",
+                get(move || {
+                    let r1 = raw1.clone();
+                    let r2 = raw2.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "month": "2026-11",
+                            "threshold": "20",
+                            "total": 2,
+                            "offset": 0,
+                            "returned": 2,
+                            "has_more": false,
+                            "next_offset": serde_json::Value::Null,
+                            "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                            "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                            "mistakes": [
+                                {
+                                    "hand_id": "9300001001",
+                                    "room": "PokerStars",
+                                    "nick": "Tyler888",
+                                    "flag_key": "fk_cab_1",
+                                    "done": false,
+                                    "starred": false,
+                                    "zone": "<10%",
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.04,
+                                    "hero_dec_index": 1,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "spot": { "street": "flop", "pot_bb": 4.5, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.04, "call": 0.0, "raise": 0.96, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.1, 0.8, 0.1, 0.0, 0.0] }
+                                    ],
+                                    "hand_history": r1
+                                },
+                                {
+                                    "hand_id": "9300001002",
+                                    "room": "PokerStars",
+                                    "nick": "HeroAlt",
+                                    "flag_key": "fk_cab_2",
+                                    "done": false,
+                                    "starred": false,
+                                    "zone": "10-20%",
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.14,
+                                    "hero_dec_index": 1,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "spot": { "street": "flop", "pot_bb": 4.5, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.14, "call": 0.0, "raise": 0.86, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.1, 0.7, 0.1, 0.0, 0.0] }
+                                    ],
+                                    "hand_history": r2
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/marks",
+                post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let slot = mark_pushed_srv.clone();
+                    async move {
+                        slot.lock().unwrap().push(body);
+                        axum::Json(serde_json::json!({ "ok": true }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/ask",
+                post(|axum::Json(_body): axum::Json<serde_json::Value>| async {
+                    axum::Json(serde_json::json!({
+                        "id": "ask_cab_1",
+                        "thread": "thr_cab_1",
+                        "price_credits": 1,
+                        "status": "running"
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/ask/{id}",
+                get(|axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    axum::Json(serde_json::json!({
+                        "id": id,
+                        "thread": "thr_cab_1",
+                        "status": "done",
+                        "answer": "Cabinet ask answer",
+                        "answered_by": "Gemini 4 Neon"
+                    }))
+                }),
+            );
+
+        let mock_handle = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let tmp = TempDir::new("bulochka_global_cab");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        // 1. Start server with ZERO active databases!
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({ "api_key": "vyk_global_test_key_0123456789abcdef", "base_url": mock_base })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let sync0 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/sync-cabinet",
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(sync0.status, 200, "sync failed with no DB: {}", String::from_utf8_lossy(&sync0.body));
+        let sj = sync0.json();
+        assert_eq!(sj["ok"], true);
+        assert_eq!(sj["mistakes_fetched"], 2);
+        assert_eq!(sj["cabinet"]["synced_mistakes_total"], 2);
+
+        let cab_st = http_request(addr, "GET", "/api/bulochka/vychitka/cabinet", None).await;
+        assert_eq!(cab_st.status, 200);
+        assert_eq!(cab_st.json()["cabinet"]["synced_mistakes_total"], 2);
+
+        let cab_list = http_request(
+            addr,
+            "GET",
+            "/api/bulochka/vychitka/mistakes?scope=cabinet&zone=20",
+            None,
+        )
+        .await;
+        assert_eq!(cab_list.status, 200);
+        let lj = cab_list.json();
+        assert_eq!(lj["total"], 2);
+        let items = lj["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["hero_name"], "Tyler888");
+        assert_eq!(items[0]["cabinet_hand_id"], "9300001001");
+        assert_eq!(items[1]["hero_name"], "HeroAlt");
+
+        let filtered_alt = http_request(
+            addr,
+            "GET",
+            "/api/bulochka/vychitka/mistakes?scope=cabinet&zone=20&hero_nick=HeroAlt",
+            None,
+        )
+        .await;
+        assert_eq!(filtered_alt.status, 200);
+        assert_eq!(filtered_alt.json()["total"], 1);
+
+        let cab_hand = http_request(addr, "GET", "/api/bulochka/cabinet/hands/9300001001", None).await;
+        assert_eq!(cab_hand.status, 200);
+        let hj = cab_hand.json();
+        assert!(hj["steps"].as_array().unwrap().len() >= 5);
+        assert!(hj["boards"].as_array().unwrap()[0].as_array().unwrap().len() == 5);
+        assert!(hj["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["player_name"] == "Tyler888" && s["is_target"] == true));
+
+        let cab_hstate = http_request(
+            addr,
+            "GET",
+            "/api/bulochka/cabinet/hands/9300001001/state",
+            None,
+        )
+        .await;
+        assert_eq!(cab_hstate.status, 200);
+        let hsj = cab_hstate.json();
+        assert_eq!(hsj["eligibility"]["can_ask"], true);
+        assert_eq!(hsj["eval"]["decisions"].as_array().unwrap().len(), 1);
+        assert_eq!(hsj["eval_meta"]["reviewed"], false);
+
+        let mk = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/mark",
+            Some(&serde_json::json!({
+                "cabinet_hand_id": "9300001001",
+                "reviewed": true,
+                "starred": true
+            })),
+        )
+        .await;
+        assert_eq!(mk.status, 200);
+        assert_eq!(mk.json()["updated"], true);
+        for _ in 0..20 {
+            if !mark_pushed.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let pushed = mark_pushed.lock().unwrap().clone();
+        assert!(!pushed.is_empty());
+        assert_eq!(pushed[0]["flag_key"], "fk_cab_1");
+        assert_eq!(pushed[0]["done"], true);
+        assert_eq!(pushed[0]["starred"], true);
+
+        let ask = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/cabinet/hands/9300001001/ask",
+            Some(&serde_json::json!({ "question": "Check or cbet?" })),
+        )
+        .await;
+        assert_eq!(ask.status, 200);
+        let ask_id = ask.json()["ask_id"].as_str().unwrap().to_string();
+        let ask_st = http_request(addr, "GET", &format!("/api/bulochka/ask/{ask_id}"), None).await;
+        assert_eq!(ask_st.status, 200);
+        assert_eq!(ask_st.json()["status"], "done");
+        assert_eq!(ask_st.json()["answer_md"], "Cabinet ask answer");
+
+        // 2. Open an unrelated database with ONLY ForeignOpp (neither Tyler888 nor HeroAlt exists in DB!).
+        let other_db_path = tmp.0.join("other_mining.pddb");
+        let other_hh = tmp.0.join("other.txt");
+        fs::write(
+            &other_hh,
+            "\
+PokerStars Hand #9990001001: Tournament #555001, $5+$0.50 USD Hold'em No Limit - Level II (15/30) - 2026/11/28 10:00:00 UTC [2026/11/28 10:00:00 UTC]
+Table '555001 1' 6-max Seat #1 is the button
+Seat 1: ForeignOpp (5000 in chips)
+Seat 2: ForeignSB (5000 in chips)
+Seat 3: ForeignBB (5000 in chips)
+ForeignSB: posts small blind 15
+ForeignBB: posts big blind 30
+*** HOLE CARDS ***
+Dealt to ForeignOpp [Ac Ad]
+ForeignOpp: raises 30 to 60
+ForeignSB: folds
+ForeignBB: folds
+Uncalled bet (30) returned to ForeignOpp
+ForeignOpp collected 75 from pot
+*** SUMMARY ***
+Total pot 75 | Rake 0
+Seat 1: ForeignOpp (button) collected (75)
+Seat 2: ForeignSB (small blind) folded before Flop
+Seat 3: ForeignBB (big blind) folded before Flop
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": other_db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": other_hh.display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+        let pl_other = http_request(addr, "GET", "/api/players?q=ForeignOpp", None).await;
+        let other_pid = pl_other.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // Cabinet mistakes remain 100% visible across DB switch and unrelated player filter!
+        let cab_after_db = http_request(
+            addr,
+            "GET",
+            "/api/bulochka/vychitka/mistakes?scope=cabinet&zone=20",
+            None,
+        )
+        .await;
+        assert_eq!(cab_after_db.status, 200);
+        let cab_after_json = cab_after_db.json();
+        assert_eq!(cab_after_json["total"], 2);
+        assert_eq!(cab_after_json["items"][0]["reviewed"], true);
+        assert_eq!(cab_after_json["items"][0]["starred"], true);
+
+        // DB-scoped query for ForeignOpp stays isolated at 0.
+        let db_scoped = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/vychitka/mistakes?scope=db&hero_player_id={other_pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(db_scoped.status, 200);
+        assert_eq!(db_scoped.json()["total"], 0);
+
+        mock_handle.abort();
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn bulochka_v5040_upgrade_populates_empty_global_cabinet_despite_legacy_pddb_month_versions() {
+        let hand_tyler_raw = "\
+PokerStars Hand #9300002001: Tournament #888201, $20+$2 USD Hold'em No Limit - Level IV (50/100) - 2026/11/28 16:00:00 UTC [2026/11/28 16:00:00 UTC]
+Table '888201 1' 6-max Seat #1 is the button
+Seat 1: Tyler888 (5000 in chips)
+Seat 2: Opp1 (5000 in chips)
+Seat 3: Opp2 (5000 in chips)
+Opp1: posts small blind 50
+Opp2: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Tyler888 [Ah Kd]
+Tyler888: raises 100 to 200
+Opp1: folds
+Opp2: calls 100
+*** FLOP *** [As 7d 2c]
+Opp2: checks
+Tyler888: checks
+*** TURN *** [As 7d 2c] [9h]
+Opp2: checks
+Tyler888: checks
+*** RIVER *** [As 7d 2c 9h] [3s]
+Opp2: checks
+Tyler888: checks
+*** SHOW DOWN ***
+Opp2: shows [Qh Jc] (high card Ace)
+Tyler888: shows [Ah Kd] (a pair of Aces)
+Tyler888 collected 450 from pot
+*** SUMMARY ***
+Total pot 450 | Rake 0
+Board [As 7d 2c 9h 3s]
+Seat 1: Tyler888 (button) showed [Ah Kd] and won (450)
+Seat 2: Opp1 (small blind) folded before Flop
+Seat 3: Opp2 (big blind) showed [Qh Jc] and lost
+";
+
+        let hand_alt_raw = "\
+PokerStars Hand #9300002002: Tournament #888202, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/11/27 11:00:00 UTC [2026/11/27 11:00:00 UTC]
+Table '888202 1' 6-max Seat #1 is the button
+Seat 1: HeroAlt (5000 in chips)
+Seat 2: OppA (5000 in chips)
+Seat 3: OppB (5000 in chips)
+OppA: posts small blind 25
+OppB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to HeroAlt [Qc Qd]
+HeroAlt: raises 50 to 100
+OppA: folds
+OppB: calls 50
+*** FLOP *** [Ks 8d 2c]
+OppB: checks
+HeroAlt: checks
+*** TURN *** [Ks 8d 2c] [4h]
+OppB: checks
+HeroAlt: checks
+*** RIVER *** [Ks 8d 2c 4h] [9s]
+OppB: checks
+HeroAlt: checks
+*** SHOW DOWN ***
+OppB: shows [Kc Jc] (a pair of Kings)
+HeroAlt: shows [Qc Qd] (a pair of Queens)
+OppB collected 225 from pot
+*** SUMMARY ***
+Total pot 225 | Rake 0
+Board [Ks 8d 2c 4h 9s]
+Seat 1: HeroAlt (button) showed [Qc Qd] and lost
+Seat 2: OppA (small blind) folded before Flop
+Seat 3: OppB (big blind) showed [Kc Jc] and won (225)
+";
+
+        let raw1 = hand_tyler_raw.to_string();
+        let raw2 = hand_alt_raw.to_string();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "cdef",
+                        "hands_left": 50000,
+                        "hands_held": 0,
+                        "credits_balance": 15,
+                        "credits_held": 0,
+                        "plan": { "kind": "pro", "name": "Pro", "expires_at": "2026-12-31T00:00:00Z", "renews": true },
+                        "coach_mode": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "role": "street",
+                        "target": "tyler888",
+                        "label": "Tyler888",
+                        "school_auto_upload": false,
+                        "total_hands": 75595,
+                        "first_day": "2026-11-27",
+                        "last_day": "2026-11-28",
+                        "last_hand_at": 1795881600000i64,
+                        "days": { "2026-11-27": 400, "2026-11-28": 500 },
+                        "months": [
+                            { "month": "2026-11", "count_10": 1, "count_20": 2, "version_10": "v1", "version_20": "v1" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/mistakes",
+                get(move || {
+                    let r1 = raw1.clone();
+                    let r2 = raw2.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "month": "2026-11",
+                            "threshold": "20",
+                            "total": 2,
+                            "offset": 0,
+                            "returned": 2,
+                            "has_more": false,
+                            "next_offset": serde_json::Value::Null,
+                            "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                            "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                            "mistakes": [
+                                {
+                                    "hand_id": "9300002001",
+                                    "room": "PokerStars",
+                                    "nick": "Tyler888",
+                                    "flag_key": "fk_upg_1",
+                                    "done": false,
+                                    "starred": false,
+                                    "zone": "<10%",
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.04,
+                                    "hero_dec_index": 1,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "spot": { "street": "flop", "pot_bb": 4.5, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.04, "call": 0.0, "raise": 0.96, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.1, 0.8, 0.1, 0.0, 0.0] }
+                                    ],
+                                    "hand_history": r1
+                                },
+                                {
+                                    "hand_id": "9300002002",
+                                    "room": "PokerStars",
+                                    "nick": "HeroAlt",
+                                    "flag_key": "fk_upg_2",
+                                    "done": false,
+                                    "starred": false,
+                                    "zone": "10-20%",
+                                    "hero_action": "check",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.14,
+                                    "hero_dec_index": 1,
+                                    "topic": "RvBB",
+                                    "decision": "cbet_ip",
+                                    "spot": { "street": "flop", "pot_bb": 4.5, "to_call_bb": 0.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.0, "check": 0.14, "call": 0.0, "raise": 0.86, "allin": 0.0, "raise_size_pot": 0.33, "bins": [0.1, 0.7, 0.1, 0.0, 0.0] }
+                                    ],
+                                    "hand_history": r2
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            );
+
+        let mock_handle = tokio::spawn(async move {
+            axum::serve(mock_listener, mock_app).await.unwrap();
+        });
+
+        let tmp = TempDir::new("bulochka_v5040_upg");
+        let legacy_db_path = tmp.0.join("legacy_v5040.pddb");
+        {
+            let db = pd_storage::Database::open_or_create(&legacy_db_path).unwrap();
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let legacy_cab = serde_json::json!({
+                "role": "street",
+                "target": "tyler888",
+                "label": "Tyler888",
+                "school_auto_upload": false,
+                "total_hands": 75595,
+                "first_day": "2026-11-27",
+                "last_day": "2026-11-28",
+                "last_hand_at_ms": 1795881600000i64,
+                "days": { "2026-11-27": 400, "2026-11-28": 500 },
+                "month_versions": { "2026-11": "1:v1|2:v1" },
+                "synced_mistakes_total": 2,
+                "last_synced_at": now_ts,
+                "supports_cabinet_api": true,
+                "key_last4": "cdef",
+                "player_scope": serde_json::Value::Null,
+                "matched_hero_pids": [],
+                "matched_hero_nicks": ["HeroAlt", "Tyler888"]
+            });
+            db.set_db_setting("bulochka_cabinet_state", &legacy_cab.to_string())
+                .unwrap();
+        }
+
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": legacy_db_path.display().to_string(),
+                    "create_if_missing": false,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({
+                    "api_key": "vyk_global_test_key_0123456789abcdef",
+                    "base_url": mock_base
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let cab_pre = http_request(addr, "GET", "/api/bulochka/vychitka/cabinet", None).await;
+        assert_eq!(cab_pre.status, 200);
+        let cab_pre_j = cab_pre.json();
+        assert_eq!(cab_pre_j["cabinet"]["last_synced_at"], 0);
+        assert_eq!(cab_pre_j["cabinet"]["synced_mistakes_total"], 0);
+
+        let sync1 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/sync-cabinet",
+            Some(&serde_json::json!({ "force": false })),
+        )
+        .await;
+        assert_eq!(sync1.status, 200);
+        let s1j = sync1.json();
+        assert_eq!(s1j["ok"], true);
+        assert_eq!(s1j["months_synced"], 1);
+        assert_eq!(s1j["mistakes_fetched"], 2);
+        assert_eq!(s1j["cabinet"]["synced_mistakes_total"], 2);
+
+        let list1 = http_request(
+            addr,
+            "GET",
+            "/api/bulochka/vychitka/mistakes?scope=cabinet&zone=20",
+            None,
+        )
+        .await;
+        assert_eq!(list1.status, 200);
+        assert_eq!(list1.json()["total"], 2);
+
+        let sync2 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/sync-cabinet",
+            Some(&serde_json::json!({ "force": false })),
+        )
+        .await;
+        assert_eq!(sync2.status, 200);
+        let s2j = sync2.json();
+        assert_eq!(s2j["ok"], true);
+        assert_eq!(s2j["months_synced"], 0);
+        assert_eq!(s2j["mistakes_fetched"], 0);
+        assert_eq!(s2j["cabinet"]["synced_mistakes_total"], 2);
+
+        let list2 = http_request(
+            addr,
+            "GET",
+            "/api/bulochka/vychitka/mistakes?scope=cabinet&zone=20",
+            None,
+        )
+        .await;
+        assert_eq!(list2.status, 200);
+        assert_eq!(list2.json()["total"], 2);
 
         mock_handle.abort();
         srv_handle.abort();
