@@ -176,6 +176,11 @@ CREATE TABLE IF NOT EXISTS migrated_legacy_study_dbs (
     evals_count INTEGER NOT NULL DEFAULT 0,
     migrated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pending_study_set_deletes (
+    set_id        TEXT PRIMARY KEY,
+    deleted_at_ms INTEGER NOT NULL
+);
 "#;
 
 /// Synced mistake record kept globally per `(base_url, api_key)` scope.
@@ -1102,6 +1107,9 @@ impl BulochkaCabinetStore {
         rec: &BulochkaStudySetRecord,
         source_db_path: &str,
     ) -> Result<()> {
+        let _ = self
+            .conn
+            .execute("DELETE FROM pending_study_set_deletes WHERE set_id = ?1", params![rec.set_id]);
         let now = now_unix_secs();
         self.conn.execute(
             "INSERT INTO global_study_sets (
@@ -1198,6 +1206,34 @@ impl BulochkaCabinetStore {
         )?;
         tx.commit()?;
         Ok(n > 0)
+    }
+
+    pub fn enqueue_pending_study_set_delete(&self, set_id: &str, deleted_at_ms: i64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pending_study_set_deletes (set_id, deleted_at_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(set_id) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms",
+            params![set_id, deleted_at_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_pending_study_set_delete(&self, set_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM pending_study_set_deletes WHERE set_id = ?1",
+            params![set_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn list_pending_study_set_deletes(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT set_id FROM pending_study_set_deletes ORDER BY deleted_at_ms ASC, set_id ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn replace_global_study_set_hands(

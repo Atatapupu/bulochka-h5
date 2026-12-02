@@ -153,6 +153,7 @@ pub struct DatabaseInfoDto {
     pub db_snapshot_sig: String,
     pub game_types: Vec<GameTypeCountDto>,
     pub game_formats: Vec<GameFormatCountDto>,
+    pub summary_dirty: bool,
 }
 
 fn count_db_game_types_and_formats(
@@ -283,6 +284,7 @@ fn summarize_db(db: &Database, path: &Path, is_active: bool) -> ApiResult<Databa
         db_snapshot_sig: db.db_snapshot_sig(),
         game_types,
         game_formats,
+        summary_dirty: db.is_summary_dirty(),
     })
 }
 
@@ -366,6 +368,7 @@ fn summarize_lightweight_db(
         db_snapshot_sig: lw.db_snapshot_sig,
         game_types,
         game_formats,
+        summary_dirty: lw.summary_dirty,
     }
 }
 
@@ -392,6 +395,8 @@ struct PersistedDbSummaryEntry {
     db_snapshot_sig: String,
     game_types: Vec<(String, u64)>,
     game_formats: Vec<(String, u64)>,
+    #[serde(default)]
+    summary_dirty: bool,
 }
 
 fn game_type_static_str(s: &str) -> &'static str {
@@ -449,6 +454,7 @@ impl PersistedDbSummaryEntry {
                 .iter()
                 .map(|f| (f.game_format.to_string(), f.count))
                 .collect(),
+            summary_dirty: d.summary_dirty,
         }
     }
 
@@ -489,6 +495,7 @@ impl PersistedDbSummaryEntry {
                     count: *count,
                 })
                 .collect(),
+            summary_dirty: self.summary_dirty,
         }
     }
 }
@@ -547,7 +554,11 @@ pub async fn list_databases(
             let dto = summarize_db(&db, &p, is_active)?;
             let key = db_path_key(&p);
             let stamp = db_dir_stamp(&p);
-            if persisted_cache.get(&key).is_none_or(|e| e.stamp != stamp || e.total_hands != dto.total_hands) {
+            if persisted_cache.get(&key).is_none_or(|e| {
+                e.stamp != stamp
+                    || e.total_hands != dto.total_hands
+                    || e.summary_dirty != dto.summary_dirty
+            }) {
                 persisted_cache.insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
                 persisted_dirty = true;
             }
@@ -766,6 +777,49 @@ pub async fn backfill_tournaments(
         segments_scanned: report.segments_scanned,
         segments_written: report.segments_written,
         hands_tagged: report.hands_tagged,
+    }))
+}
+
+#[derive(Serialize)]
+pub struct RebuildSummaryResponse {
+    pub ok: bool,
+    pub players_updated: u64,
+}
+
+/// Rebuilds `meta.sqlite::player_summary` for the active database on explicit user action
+/// (e.g., to clear `summary_dirty` after an interrupted import on a >1M-hand DB).
+pub async fn rebuild_database_summary(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<RebuildSummaryResponse>> {
+    let (db_path, db_arc) = state.active_db()?;
+    let _import_guard = state.try_acquire_import_lock(&db_path)?;
+    let state_cl = state.clone();
+    let db_path_cl = db_path.clone();
+
+    let players_updated = tokio::task::spawn_blocking(move || -> ApiResult<u64> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let n = db.rebuild_player_summary_cancellable(None)?;
+        state_cl.update_cached_db_meta(
+            &db_path_cl,
+            db.fast_live_hand_count(),
+            Some(db.db_snapshot_sig()),
+        );
+        Ok(n)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let db_str = db_path.display().to_string();
+    state.invalidate_db_caches(&db_str);
+    if let Ok(mut ic) = state.inactive_db_cache.lock() {
+        ic.remove(&db_path);
+    }
+
+    Ok(Json(RebuildSummaryResponse {
+        ok: true,
+        players_updated,
     }))
 }
 // ============================================================================
@@ -2698,55 +2752,52 @@ fn collect_popup_referenced_stat_keys(
     }
 }
 
-pub async fn export_config_pack(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ExportConfigRequest>,
-) -> ApiResult<Json<ExportConfigResponse>> {
-    let state_cl = state.clone();
-    let resp = tokio::task::spawn_blocking(move || -> ApiResult<ExportConfigResponse> {
-        let sizing = if req.include_sizing_buckets {
-            Some(state_cl.sizing_buckets())
+pub(crate) fn build_portable_pack(
+    state: &AppState,
+    req: &ExportConfigRequest,
+) -> ApiResult<PortableConfigPack> {
+    let sizing = if req.include_sizing_buckets {
+        Some(state.sizing_buckets())
+    } else {
+        None
+    };
+
+    let (popups, custom_stats, research_presets, aliases) = {
+        let cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+
+        let mut out_popups = Vec::new();
+        let target_ids: Vec<i64> = if let Some(ref ids) = req.popup_ids {
+            ids.clone()
+        } else if req.include_all_popups {
+            cfg.list_popup_summaries()?
+                .into_iter()
+                .map(|s| s.popup_id)
+                .collect()
         } else {
-            None
+            Vec::new()
         };
 
-        let (popups, custom_stats, research_presets, aliases) = {
-            let cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-
-            let mut out_popups = Vec::new();
-            let target_ids: Vec<i64> = if let Some(ref ids) = req.popup_ids {
-                ids.clone()
-            } else if req.include_all_popups {
-                cfg.list_popup_summaries()?
-                    .into_iter()
-                    .map(|s| s.popup_id)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            for pid in target_ids {
-                if let Some(rec) = cfg.get_popup(pid)? {
-                    if let Ok(mut layout) =
-                        serde_json::from_str::<pd_h2n::ImportedPopup>(&rec.layout_json)
-                    {
-                        crate::state::sanitize_imported_popup(&mut layout);
-                        out_popups.push(PortablePopupEntry {
-                            name: crate::dto::strip_nul(&rec.name),
-                            source: rec.source,
-                            theme_json: rec.theme_json,
-                            layout,
-                        });
-                    }
+        for pid in target_ids {
+            if let Some(rec) = cfg.get_popup(pid)? {
+                if let Ok(mut layout) =
+                    serde_json::from_str::<pd_h2n::ImportedPopup>(&rec.layout_json)
+                {
+                    crate::state::sanitize_imported_popup(&mut layout);
+                    out_popups.push(PortablePopupEntry {
+                        name: crate::dto::strip_nul(&rec.name),
+                        source: rec.source,
+                        theme_json: rec.theme_json,
+                        layout,
+                    });
                 }
             }
+        }
 
-            let out_presets: Vec<PortableResearchPresetEntry> = if req.include_research_presets
-                || req.preset_ids.is_some()
-            {
+        let out_presets: Vec<PortableResearchPresetEntry> =
+            if req.include_research_presets || req.preset_ids.is_some() {
                 let all_presets = cfg.list_script_presets(None)?;
                 let filter_set: Option<std::collections::HashSet<i64>> = req
                     .preset_ids
@@ -2798,145 +2849,154 @@ pub async fn export_config_pack(
                 Vec::new()
             };
 
-            let out_stats: Vec<PortableCustomStatEntry> = if req.include_custom_stats {
-                cfg.list_custom_stats(None)?
-                    .into_iter()
-                    .map(|s| PortableCustomStatEntry {
-                        stat_id: s.stat_id,
-                        name: s.name,
-                        category: s.category,
-                        spec_json: s.spec_json,
-                    })
-                    .collect()
-            } else if req.auto_include_popup_custom_stats
-                && (!out_popups.is_empty() || !out_presets.is_empty())
-            {
-                let mut needed = std::collections::HashSet::<String>::new();
-                for p in &out_popups {
-                    collect_popup_referenced_stat_keys(&p.layout, &mut needed);
-                }
-                for pr in &out_presets {
-                    if pr.kind == "compare_matrix" {
-                        if let Ok(pv) = serde_json::from_str::<serde_json::Value>(&pr.params_json) {
-                            if let Some(arr) = pv.get("stats").and_then(|v| v.as_array()) {
-                                for item in arr {
-                                    let sid_opt = item.as_str().or_else(|| {
-                                        item.get("stat_id")
-                                            .or_else(|| item.get("statId"))
-                                            .or_else(|| item.get("id"))
-                                            .and_then(|v| v.as_str())
-                                    });
-                                    if let Some(sid) = sid_opt {
-                                        let k = sid.trim().to_ascii_lowercase();
-                                        if !k.is_empty() {
-                                            needed.insert(k);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if needed.is_empty() {
-                    Vec::new()
-                } else {
-                    let all_custom = cfg.list_custom_stats(None)?;
-                    let by_lower: std::collections::HashMap<String, usize> = all_custom
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (s.stat_id.to_ascii_lowercase(), i))
-                        .collect();
-                    let mut included_idx = std::collections::BTreeSet::<usize>::new();
-                    let mut queue: std::collections::VecDeque<String> = needed.into_iter().collect();
-                    while let Some(key) = queue.pop_front() {
-                        let Some(&idx) = by_lower.get(&key) else {
-                            continue;
-                        };
-                        if !included_idx.insert(idx) {
-                            continue;
-                        }
-                        if let Ok(val) =
-                            serde_json::from_str::<serde_json::Value>(&all_custom[idx].spec_json)
-                        {
-                            let formula_opt = val
-                                .get("formula")
-                                .and_then(|v| v.as_str())
-                                .or_else(|| {
-                                    val.get("expression")
-                                        .and_then(|e| e.get("formula"))
+        let out_stats: Vec<PortableCustomStatEntry> = if req.include_custom_stats {
+            cfg.list_custom_stats(None)?
+                .into_iter()
+                .map(|s| PortableCustomStatEntry {
+                    stat_id: s.stat_id,
+                    name: s.name,
+                    category: s.category,
+                    spec_json: s.spec_json,
+                })
+                .collect()
+        } else if req.auto_include_popup_custom_stats
+            && (!out_popups.is_empty() || !out_presets.is_empty())
+        {
+            let mut needed = std::collections::HashSet::<String>::new();
+            for p in &out_popups {
+                collect_popup_referenced_stat_keys(&p.layout, &mut needed);
+            }
+            for pr in &out_presets {
+                if pr.kind == "compare_matrix" {
+                    if let Ok(pv) = serde_json::from_str::<serde_json::Value>(&pr.params_json) {
+                        if let Some(arr) = pv.get("stats").and_then(|v| v.as_array()) {
+                            for item in arr {
+                                let sid_opt = item.as_str().or_else(|| {
+                                    item.get("stat_id")
+                                        .or_else(|| item.get("statId"))
+                                        .or_else(|| item.get("id"))
                                         .and_then(|v| v.as_str())
                                 });
-                            if let Some(formula) = formula_opt {
-                                if let Ok(expr) = pd_stats::ExpressionStatDef::parse(
-                                    all_custom[idx].stat_id.clone(),
-                                    formula.to_string(),
-                                ) {
-                                    if let Ok(deps) = expr.referenced_stat_ids() {
-                                        for d in deps {
-                                            let dk = d.trim().to_ascii_lowercase();
-                                            if !dk.is_empty() {
-                                                queue.push_back(dk);
-                                            }
+                                if let Some(sid) = sid_opt {
+                                    let k = sid.trim().to_ascii_lowercase();
+                                    if !k.is_empty() {
+                                        needed.insert(k);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if needed.is_empty() {
+                Vec::new()
+            } else {
+                let all_custom = cfg.list_custom_stats(None)?;
+                let by_lower: std::collections::HashMap<String, usize> = all_custom
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (s.stat_id.to_ascii_lowercase(), i))
+                    .collect();
+                let mut included_idx = std::collections::BTreeSet::<usize>::new();
+                let mut queue: std::collections::VecDeque<String> = needed.into_iter().collect();
+                while let Some(key) = queue.pop_front() {
+                    let Some(&idx) = by_lower.get(&key) else {
+                        continue;
+                    };
+                    if !included_idx.insert(idx) {
+                        continue;
+                    }
+                    if let Ok(val) =
+                        serde_json::from_str::<serde_json::Value>(&all_custom[idx].spec_json)
+                    {
+                        let formula_opt = val
+                            .get("formula")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| {
+                                val.get("expression")
+                                    .and_then(|e| e.get("formula"))
+                                    .and_then(|v| v.as_str())
+                            });
+                        if let Some(formula) = formula_opt {
+                            if let Ok(expr) = pd_stats::ExpressionStatDef::parse(
+                                all_custom[idx].stat_id.clone(),
+                                formula.to_string(),
+                            ) {
+                                if let Ok(deps) = expr.referenced_stat_ids() {
+                                    for d in deps {
+                                        let dk = d.trim().to_ascii_lowercase();
+                                        if !dk.is_empty() {
+                                            queue.push_back(dk);
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                    included_idx
-                        .into_iter()
-                        .map(|i| {
-                            let s = &all_custom[i];
-                            PortableCustomStatEntry {
-                                stat_id: s.stat_id.clone(),
-                                name: s.name.clone(),
-                                category: s.category.clone(),
-                                spec_json: s.spec_json.clone(),
-                            }
-                        })
-                        .collect()
                 }
+                included_idx
+                    .into_iter()
+                    .map(|i| {
+                        let s = &all_custom[i];
+                        PortableCustomStatEntry {
+                            stat_id: s.stat_id.clone(),
+                            name: s.name.clone(),
+                            category: s.category.clone(),
+                            spec_json: s.spec_json.clone(),
+                        }
+                    })
+                    .collect()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let out_aliases: Vec<PortableAliasEntry> =
+            if req.include_aliases || req.alias_ids.is_some() {
+                let all_aliases = cfg.list_aliases()?;
+                let filter_set: Option<std::collections::HashSet<i64>> = req
+                    .alias_ids
+                    .as_ref()
+                    .map(|ids| ids.iter().copied().collect());
+                all_aliases
+                    .into_iter()
+                    .filter(|a| filter_set.as_ref().is_none_or(|set| set.contains(&a.alias_id)))
+                    .map(|a| PortableAliasEntry {
+                        name: a.name,
+                        members_json: a.members_json,
+                    })
+                    .collect()
             } else {
                 Vec::new()
             };
 
-            let out_aliases: Vec<PortableAliasEntry> =
-                if req.include_aliases || req.alias_ids.is_some() {
-                    let all_aliases = cfg.list_aliases()?;
-                    let filter_set: Option<std::collections::HashSet<i64>> = req
-                        .alias_ids
-                        .as_ref()
-                        .map(|ids| ids.iter().copied().collect());
-                    all_aliases
-                        .into_iter()
-                        .filter(|a| filter_set.as_ref().is_none_or(|set| set.contains(&a.alias_id)))
-                        .map(|a| PortableAliasEntry {
-                            name: a.name,
-                            members_json: a.members_json,
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+        (out_popups, out_stats, out_presets, out_aliases)
+    };
 
-            (out_popups, out_stats, out_presets, out_aliases)
-        };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
 
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+    Ok(PortableConfigPack {
+        format: PORTABLE_PACK_FORMAT.to_string(),
+        exported_at: now,
+        pack_name: req.pack_name.clone().filter(|s| !s.trim().is_empty()),
+        popups,
+        custom_stats,
+        research_presets,
+        aliases,
+        sizing_buckets: sizing,
+    })
+}
 
-        let pack = PortableConfigPack {
-            format: PORTABLE_PACK_FORMAT.to_string(),
-            exported_at: now,
-            pack_name: req.pack_name.clone().filter(|s| !s.trim().is_empty()),
-            popups,
-            custom_stats,
-            research_presets,
-            aliases,
-            sizing_buckets: sizing,
-        };
+pub async fn export_config_pack(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExportConfigRequest>,
+) -> ApiResult<Json<ExportConfigResponse>> {
+    let state_cl = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<ExportConfigResponse> {
+        let pack = build_portable_pack(&state_cl, &req)?;
 
         let popups_count = pack.popups.len();
         let custom_stats_count = pack.custom_stats.len();
@@ -3020,7 +3080,7 @@ pub struct ImportConfigResponse {
 
 pub async fn import_config_pack(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<ImportConfigRequest>,
+    Json(mut req): Json<ImportConfigRequest>,
 ) -> ApiResult<Json<ImportConfigResponse>> {
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ImportConfigResponse> {
@@ -3034,7 +3094,7 @@ pub async fn import_config_pack(
             })?;
             serde_json::from_str(&text)
                 .map_err(|e| ApiError::bad_request(format!("invalid JSON pack: {e}")))?
-        } else if let Some(val) = req.pack {
+        } else if let Some(val) = req.pack.take() {
             val
         } else {
             return Err(ApiError::bad_request(
@@ -3114,137 +3174,146 @@ pub async fn import_config_pack(
             ));
         };
 
-        let mut popups_imported = 0usize;
-        let mut custom_stats_imported = 0usize;
-        let mut research_presets_imported = 0usize;
-        let mut aliases_imported = 0usize;
-        let mut sizing_buckets_updated = false;
-        let mut popup_names = Vec::new();
-        let mut first_popup_id: Option<i64> = None;
-
-        {
-            let mut cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-
-            if req.import_popups {
-                for mut entry in pack.popups {
-                    crate::state::sanitize_imported_popup(&mut entry.layout);
-                    let clean_name = if entry.name.trim().is_empty() {
-                        entry.layout.name.clone()
-                    } else {
-                        entry.name.clone()
-                    };
-                    let layout_json = serde_json::to_string(&entry.layout)?;
-                    let theme_json = if entry.theme_json.trim().is_empty() {
-                        "{}".to_string()
-                    } else {
-                        entry.theme_json
-                    };
-                    let src = if entry.source.trim().is_empty() {
-                        "pack".to_string()
-                    } else {
-                        entry.source
-                    };
-                    let rec = cfg.upsert_popup(&clean_name, &src, &layout_json, &theme_json)?;
-                    if first_popup_id.is_none() {
-                        first_popup_id = Some(rec.popup_id);
-                    }
-                    popup_names.push(clean_name);
-                    popups_imported += 1;
-                }
-            }
-
-            if req.import_custom_stats {
-                for st in pack.custom_stats {
-                    if st.stat_id.trim().is_empty() {
-                        continue;
-                    }
-                    let cat = if st.category.trim().is_empty() {
-                        "custom"
-                    } else {
-                        st.category.trim()
-                    };
-                    let nm = if st.name.trim().is_empty() {
-                        st.stat_id.trim()
-                    } else {
-                        st.name.trim()
-                    };
-                    cfg.upsert_custom_stat(st.stat_id.trim(), nm, cat, &st.spec_json)?;
-                    custom_stats_imported += 1;
-                }
-            }
-
-            if req.import_research_presets {
-                for pr in pack.research_presets {
-                    if pr.name.trim().is_empty() {
-                        continue;
-                    }
-                    let kind = if pr.kind.trim().is_empty() {
-                        "script"
-                    } else {
-                        pr.kind.trim()
-                    };
-                    let params_json = if pr.params_json.trim().is_empty() {
-                        "{}"
-                    } else {
-                        pr.params_json.as_str()
-                    };
-                    cfg.upsert_script_preset_in_folder(
-                        pr.name.trim(),
-                        kind,
-                        pr.script_path.trim(),
-                        params_json,
-                        pr.description.trim(),
-                        pr.folder.trim(),
-                    )?;
-                    research_presets_imported += 1;
-                }
-            }
-
-            if req.import_aliases {
-                for al in pack.aliases {
-                    let clean_name = al.name.trim();
-                    if clean_name.is_empty() {
-                        continue;
-                    }
-                    let mj = if al.members_json.trim().is_empty() {
-                        "[]"
-                    } else {
-                        al.members_json.as_str()
-                    };
-                    cfg.upsert_alias(clean_name, mj)?;
-                    aliases_imported += 1;
-                }
-            }
-
-            if req.import_sizing_buckets {
-                if let Some(ref sb) = pack.sizing_buckets {
-                    let clean = sb.sanitized();
-                    let raw = serde_json::to_string(&clean)?;
-                    cfg.set_setting(pd_storage::SETTING_SIZING_BUCKETS, &raw)?;
-                    sizing_buckets_updated = true;
-                }
-            }
-        }
-
-        if popups_imported > 0 || custom_stats_imported > 0 || aliases_imported > 0 {
-            state_cl.invalidate_popup_caches();
-        }
-
-        Ok(ImportConfigResponse {
-            popups_imported,
-            custom_stats_imported,
-            research_presets_imported,
-            aliases_imported,
-            sizing_buckets_updated,
-            popup_names,
-            first_popup_id,
-        })
+        let resp = apply_portable_pack(&state_cl, pack, &req)?;
+        Ok(resp)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(resp))
+}
+
+pub(crate) fn apply_portable_pack(
+    state: &AppState,
+    pack: PortableConfigPack,
+    req: &ImportConfigRequest,
+) -> ApiResult<ImportConfigResponse> {
+    let mut popups_imported = 0usize;
+    let mut custom_stats_imported = 0usize;
+    let mut research_presets_imported = 0usize;
+    let mut aliases_imported = 0usize;
+    let mut sizing_buckets_updated = false;
+    let mut popup_names = Vec::new();
+    let mut first_popup_id: Option<i64> = None;
+
+    {
+        let mut cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+
+        if req.import_popups {
+            for mut entry in pack.popups {
+                crate::state::sanitize_imported_popup(&mut entry.layout);
+                let clean_name = if entry.name.trim().is_empty() {
+                    entry.layout.name.clone()
+                } else {
+                    entry.name.clone()
+                };
+                let layout_json = serde_json::to_string(&entry.layout)?;
+                let theme_json = if entry.theme_json.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    entry.theme_json
+                };
+                let src = if entry.source.trim().is_empty() {
+                    "pack".to_string()
+                } else {
+                    entry.source
+                };
+                let rec = cfg.upsert_popup(&clean_name, &src, &layout_json, &theme_json)?;
+                if first_popup_id.is_none() {
+                    first_popup_id = Some(rec.popup_id);
+                }
+                popup_names.push(clean_name);
+                popups_imported += 1;
+            }
+        }
+
+        if req.import_custom_stats {
+            for st in pack.custom_stats {
+                if st.stat_id.trim().is_empty() {
+                    continue;
+                }
+                let cat = if st.category.trim().is_empty() {
+                    "custom"
+                } else {
+                    st.category.trim()
+                };
+                let nm = if st.name.trim().is_empty() {
+                    st.stat_id.trim()
+                } else {
+                    st.name.trim()
+                };
+                cfg.upsert_custom_stat(st.stat_id.trim(), nm, cat, &st.spec_json)?;
+                custom_stats_imported += 1;
+            }
+        }
+
+        if req.import_research_presets {
+            for pr in pack.research_presets {
+                if pr.name.trim().is_empty() {
+                    continue;
+                }
+                let kind = if pr.kind.trim().is_empty() {
+                    "script"
+                } else {
+                    pr.kind.trim()
+                };
+                let params_json = if pr.params_json.trim().is_empty() {
+                    "{}"
+                } else {
+                    pr.params_json.as_str()
+                };
+                cfg.upsert_script_preset_in_folder(
+                    pr.name.trim(),
+                    kind,
+                    pr.script_path.trim(),
+                    params_json,
+                    pr.description.trim(),
+                    pr.folder.trim(),
+                )?;
+                research_presets_imported += 1;
+            }
+        }
+
+        if req.import_aliases {
+            for al in pack.aliases {
+                let clean_name = al.name.trim();
+                if clean_name.is_empty() {
+                    continue;
+                }
+                let mj = if al.members_json.trim().is_empty() {
+                    "[]"
+                } else {
+                    al.members_json.as_str()
+                };
+                cfg.upsert_alias(clean_name, mj)?;
+                aliases_imported += 1;
+            }
+        }
+
+        if req.import_sizing_buckets {
+            if let Some(ref sb) = pack.sizing_buckets {
+                let clean = sb.sanitized();
+                let raw = serde_json::to_string(&clean)?;
+                cfg.set_setting(pd_storage::SETTING_SIZING_BUCKETS, &raw)?;
+                sizing_buckets_updated = true;
+            }
+        }
+    }
+
+    if popups_imported > 0 || custom_stats_imported > 0 || aliases_imported > 0 {
+        state.invalidate_popup_caches();
+    }
+
+    Ok(ImportConfigResponse {
+        popups_imported,
+        custom_stats_imported,
+        research_presets_imported,
+        aliases_imported,
+        sizing_buckets_updated,
+        popup_names,
+        first_popup_id,
+    })
 }

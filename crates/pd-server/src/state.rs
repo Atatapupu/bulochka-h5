@@ -892,6 +892,9 @@ impl AppState {
             if let Some((p, existing)) = existing_res {
                 if record_recent {
                     self.record_recent_db_best_effort(&p);
+                    if activate {
+                        self.evict_idle_inactive_dbs(&p);
+                    }
                 }
                 return Ok((p, existing));
             }
@@ -957,6 +960,7 @@ impl AppState {
         };
         if is_active_after_insert {
             self.record_recent_db_best_effort(&canonical_norm);
+            self.evict_idle_inactive_dbs(&canonical_norm);
         } else {
             self.remember_recent_db_best_effort(&canonical_norm);
         }
@@ -1430,10 +1434,52 @@ impl AppState {
             };
             if let Some(existing) = existing {
                 self.record_recent_db_best_effort(&norm);
+                self.evict_idle_inactive_dbs(&norm);
                 return Ok((norm, existing));
             }
         }
         self.open_or_create_db(&norm, false, true)
+    }
+
+    /// Drops idle inactive `.pddb` handles from `db_mgr` when switching active DBs so
+    /// switching between large (200M–800M+) databases never piles multiple mmap/player caches in RAM.
+    /// Any DB with an in-flight import, Bulochka upload, or compaction job is spared until idle.
+    pub fn evict_idle_inactive_dbs(&self, keep_active: &Path) {
+        let mut busy: Vec<PathBuf> = Vec::new();
+        if let Ok(g) = self.active_import_dbs.lock() {
+            busy.extend(g.iter().cloned());
+        }
+        if let Ok(g) = self.active_bulochka_uploads.lock() {
+            busy.extend(g.iter().cloned());
+        }
+        if let Ok(g) = self.opening_db_paths.lock() {
+            busy.extend(g.iter().cloned());
+        }
+        busy.extend(self.compact_jobs.running_db_paths());
+
+        let mut evicted: Vec<Arc<RwLock<Database>>> = Vec::new();
+        if let Ok(mut mgr) = self.db_mgr.write() {
+            let current_active = mgr.active_path.clone();
+            let remove_keys: Vec<PathBuf> = mgr
+                .databases
+                .keys()
+                .filter(|k| {
+                    !Self::same_db_path(k, keep_active)
+                        && !current_active
+                            .as_deref()
+                            .is_some_and(|a| Self::same_db_path(k, a))
+                        && !busy.iter().any(|b| Self::same_db_path(b, k))
+                })
+                .cloned()
+                .collect();
+            for k in remove_keys {
+                if let Some(arc) = mgr.databases.remove(&k) {
+                    evicted.push(arc);
+                }
+            }
+        }
+        // Explicitly drop evicted DB handles strictly off `db_mgr` lock.
+        drop(evicted);
     }
 
     pub fn active_db(&self) -> ApiResult<(PathBuf, Arc<RwLock<Database>>)> {
@@ -2289,6 +2335,22 @@ impl CompactJobManager {
                 h.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn running_db_paths(&self) -> Vec<PathBuf> {
+        let Ok(map) = self.jobs.read() else {
+            return Vec::new();
+        };
+        map.values()
+            .filter_map(|h| {
+                let snap = h.snapshot();
+                if snap.status == "running" {
+                    Some(AppState::normalize_db_path(Path::new(&snap.db_path)))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 

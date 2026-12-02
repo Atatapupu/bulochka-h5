@@ -55,6 +55,14 @@ import type {
   PlayerMarkDto,
   PlayerMarkKind,
   PlayersResponse,
+  PopupCatalogDeleteResponse,
+  PopupCatalogInstallResponse,
+  PopupCatalogItemResponse,
+  PopupCatalogLikeResponse,
+  PopupCatalogListResponse,
+  PopupCatalogPublishRequest,
+  PopupCatalogSort,
+  PopupCatalogUpdateRequest,
   PopupDetailDto,
   PopupEvaluateResponse,
   PopupStatsSearchResponse,
@@ -184,6 +192,11 @@ export const api = {
 
   backfillTournaments: () =>
     requestJson<BackfillTournamentsResponse>('/api/databases/backfill-tournaments', {
+      method: 'POST',
+    }),
+
+  rebuildDatabaseSummary: () =>
+    requestJson<{ ok: boolean; players_updated: number }>('/api/databases/rebuild-summary', {
       method: 'POST',
     }),
 
@@ -1240,4 +1253,71 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ auto_check_updates: autoCheckUpdates }),
     }),
+
+  /* Free Community Popup Catalog (bulochka.gg) */
+  listPopupCatalog: (
+    params?: {
+      q?: string;
+      game_format?: string;
+      table_size?: string;
+      sort?: PopupCatalogSort;
+      mine?: boolean;
+      cursor?: string | null;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<PopupCatalogListResponse>(
+      `/api/popups/catalog${buildQuery({
+        q: params?.q?.trim() || undefined,
+        game_format: params?.game_format && params.game_format !== 'all' ? params.game_format : undefined,
+        table_size: params?.table_size && params.table_size !== 'all' ? params.table_size : undefined,
+        sort: params?.sort || undefined,
+        mine: params?.mine ? 1 : undefined,
+        cursor: params?.cursor || undefined,
+        limit: params?.limit,
+      })}`,
+      { signal }
+    ),
+
+  getCatalogPopup: (popupUid: string) =>
+    requestJson<PopupCatalogItemResponse>(
+      `/api/popups/catalog/${encodeURIComponent(popupUid)}`
+    ),
+
+  publishPopupToCatalog: (payload: PopupCatalogPublishRequest) =>
+    requestJson<PopupCatalogItemResponse>('/api/popups/catalog', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateCatalogPopup: (popupUid: string, payload: PopupCatalogUpdateRequest) =>
+    requestJson<PopupCatalogItemResponse>(
+      `/api/popups/catalog/${encodeURIComponent(popupUid)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteCatalogPopup: (popupUid: string) =>
+    requestJson<PopupCatalogDeleteResponse>(
+      `/api/popups/catalog/${encodeURIComponent(popupUid)}`,
+      { method: 'DELETE' }
+    ),
+
+  likeCatalogPopup: (popupUid: string, liked: boolean) =>
+    requestJson<PopupCatalogLikeResponse>(
+      `/api/popups/catalog/${encodeURIComponent(popupUid)}/like`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ liked }),
+      }
+    ),
+
+  installCatalogPopup: (popupUid: string) =>
+    requestJson<PopupCatalogInstallResponse>(
+      `/api/popups/catalog/${encodeURIComponent(popupUid)}/install`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
 };

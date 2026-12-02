@@ -143,6 +143,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [activatingDbPath, setActivatingDbPath] = useState<string | null>(null);
   const [deleteTargetDb, setDeleteTargetDb] = useState<DatabaseInfo | null>(null);
   const [deletingDb, setDeletingDb] = useState(false);
+  const [rebuildingSummary, setRebuildingSummary] = useState(false);
 
   useEffect(() => {
     if (!newDbParentDir && activeDbPath) {
@@ -484,6 +485,21 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     if (activeImportJob?.status === 'running' || activeCompactJob?.status === 'running') return;
     setCompactTargetDb(null);
     await onStartCompact();
+  };
+
+  const handleRebuildSummary = async () => {
+    if (rebuildingSummary || activeImportJob?.status === 'running' || activeCompactJob?.status === 'running') return;
+    setRebuildingSummary(true);
+    try {
+      await api.rebuildDatabaseSummary();
+      onNotify('good', tr('Счётчики игроков обновлены', 'Player counters refreshed'));
+      await onDatabasesChanged();
+      await onSubjectsChanged();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось обновить счётчики', 'Failed to refresh counters'));
+    } finally {
+      setRebuildingSummary(false);
+    }
   };
 
   const handleRollback = async (upload: UploadRecord) => {
@@ -1339,6 +1355,40 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                           <span>{fmtInt(gt.count)}</span>
                         </span>
                       ))}
+                    </div>
+                  ) : null}
+                  {db.is_active && db.summary_dirty ? (
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        padding: '6px 9px',
+                        borderRadius: 6,
+                        background: 'rgba(255,255,255,0.03)',
+                        border: '1px solid var(--border)',
+                        fontSize: 12,
+                        color: 'var(--dim)',
+                      }}
+                    >
+                      <span>
+                        {tr(
+                          'Сводка игроков устарела после прерванного импорта (попапы точны).',
+                          'Player counters need a refresh after an interrupted import (popups stay exact).'
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="pd-btn sm"
+                        disabled={rebuildingSummary || isJobRunning}
+                        onClick={() => void handleRebuildSummary()}
+                        style={{ flex: 'none' }}
+                      >
+                        {rebuildingSummary
+                          ? tr('Обновляю…', 'Refreshing…')
+                          : tr('Обновить счётчики', 'Refresh counters')}
+                      </button>
                     </div>
                   ) : null}
                   {!db.is_active || needsCompaction ? (

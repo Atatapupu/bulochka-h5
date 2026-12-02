@@ -411,7 +411,9 @@ pub struct CompactionPlan {
     pub hands_total: u64,
     pub keep_raw_text: bool,
     pub has_overlays: bool,
+    pub overlay_hand_uids: Option<HashSet<u64>>,
     pub next_seg_id: u32,
+    pub db_root: PathBuf,
     pub segments_root: PathBuf,
 }
 
@@ -439,8 +441,9 @@ pub struct CompactionBatch {
     pub new_seg_ids: Vec<u32>,
     new_seg_dirs: Vec<PathBuf>,
     new_readers: Vec<SegmentReader>,
-    new_dedup_entries: Vec<DedupEntry>,
-    new_dedup_masks: Vec<u16>,
+    db_root: PathBuf,
+    dedup_writer: Option<dedup::StreamingDedupTmpWriter>,
+    dedup_entries_written: u64,
     live_hand_uids: Option<HashSet<u64>>,
     pub segments_done: usize,
     pub hands_done: u64,
@@ -455,8 +458,9 @@ impl CompactionBatch {
             new_seg_ids: Vec::new(),
             new_seg_dirs: Vec::new(),
             new_readers: Vec::new(),
-            new_dedup_entries: Vec::new(),
-            new_dedup_masks: Vec::new(),
+            db_root: plan.db_root.clone(),
+            dedup_writer: None,
+            dedup_entries_written: 0,
             live_hand_uids: if plan.has_overlays {
                 Some(HashSet::new())
             } else {
@@ -466,6 +470,25 @@ impl CompactionBatch {
             hands_done: 0,
             hands_kept: 0,
             hands_purged: 0,
+        }
+    }
+
+    fn push_dedup_entry(&mut self, entry: &DedupEntry, mask: u16) -> Result<()> {
+        if self.dedup_writer.is_none() {
+            self.dedup_writer = Some(dedup::StreamingDedupTmpWriter::create(&self.db_root)?);
+        }
+        let w = self.dedup_writer.as_mut().unwrap();
+        w.push(entry, mask)?;
+        self.dedup_entries_written = w.entries_written();
+        Ok(())
+    }
+
+    fn finish_dedup_writer(&mut self) -> Result<(PathBuf, PathBuf, u64)> {
+        if let Some(w) = self.dedup_writer.take() {
+            w.finish()
+        } else {
+            let empty = dedup::StreamingDedupTmpWriter::create(&self.db_root)?;
+            empty.finish()
         }
     }
 
@@ -496,6 +519,12 @@ impl CompactionBatch {
     pub fn cleanup_staged(mut self) {
         self.cur_writer = None;
         self.new_readers.clear();
+        if let Some(w) = self.dedup_writer.take() {
+            w.abort();
+        } else {
+            let _ = fs::remove_file(self.db_root.join("dedup.idx.tmp"));
+            let _ = fs::remove_file(self.db_root.join("dedup_masks.bin.tmp"));
+        }
         for dir in self.new_seg_dirs.drain(..) {
             if dir.exists() {
                 let _ = fs::remove_dir_all(&dir);
@@ -535,6 +564,8 @@ pub struct LightweightDbSummary {
     pub game_type_counts: Vec<(u8, u64)>,
     /// Pairs of `(GameFormat as u8, hand_count)` sorted descending by count.
     pub game_format_counts: Vec<(u8, u64)>,
+    #[serde(default)]
+    pub summary_dirty: bool,
 }
 
 /// Zero-copy borrowed view of one player's participation in a live hand,
@@ -795,6 +826,7 @@ impl Database {
             db_snapshot_sig,
             game_type_counts,
             game_format_counts,
+            summary_dirty: manifest.summary_dirty,
         })
     }
 
@@ -1166,6 +1198,12 @@ impl Database {
 
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Returns `true` if `player_summary` was deferred/interrupted (e.g. after a crash on >1M DB)
+    /// and has not yet been rebuilt. Popups/stats still compute accurately directly from segments.
+    pub fn is_summary_dirty(&self) -> bool {
+        self.manifest.summary_dirty || self.summary_dirty_on_open
     }
 
     pub fn manifest(&self) -> &DbManifest {
@@ -2931,14 +2969,22 @@ impl Database {
             !(hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id))
                 && seg.has_raw_text()
         });
+        let has_overlays = self.dedup.has_overlays();
+        let overlay_hand_uids = if has_overlays {
+            Some(self.dedup.overlay_hand_uids_set())
+        } else {
+            None
+        };
         Ok(CompactionPlan {
             segments_before: old_seg_ids.len(),
             old_seg_ids,
             expected_tombstones: self.tombstoned_uploads.clone(),
             hands_total,
             keep_raw_text,
-            has_overlays: self.dedup.has_overlays(),
+            has_overlays,
+            overlay_hand_uids,
             next_seg_id: self.manifest.next_segment_id,
+            db_root: self.root.clone(),
             segments_root: self.root.join("segments"),
         })
     }
@@ -3108,15 +3154,21 @@ impl Database {
                     tournament_hash,
                 )
             });
-            batch.new_dedup_entries.push(DedupEntry {
+            let entry = DedupEntry {
                 dedup_key: hand.dedup_key,
                 hand_uid: hand.hand_uid,
                 segment_id: *cur_seg_id,
                 local_idx: new_local_idx,
-            });
-            batch.new_dedup_masks.push(mask);
+            };
+            batch.push_dedup_entry(&entry, mask)?;
             if let Some(ref mut set) = batch.live_hand_uids {
-                set.insert(hand.hand_uid);
+                if plan
+                    .overlay_hand_uids
+                    .as_ref()
+                    .is_some_and(|ov_uids| ov_uids.contains(&hand.hand_uid))
+                {
+                    set.insert(hand.hand_uid);
+                }
             }
             batch.hands_kept += 1;
             batch.hands_done += 1;
@@ -3172,9 +3224,17 @@ impl Database {
             ));
         }
 
-        let staged_dedup = match self.dedup.prepare_compacted_stage(
-            &batch.new_dedup_entries,
-            &batch.new_dedup_masks,
+        let (dedup_tmp, masks_tmp, dedup_count) = match batch.finish_dedup_writer() {
+            Ok(v) => v,
+            Err(e) => {
+                batch.cleanup_staged();
+                return Err(e);
+            }
+        };
+        let staged_dedup = match self.dedup.prepare_compacted_stage_from_streamed(
+            dedup_tmp,
+            masks_tmp,
+            dedup_count,
             batch.live_hand_uids.as_ref(),
             &self.tombstoned_uploads,
         ) {
@@ -3190,7 +3250,7 @@ impl Database {
         let mut next_manifest = self.manifest.clone();
         next_manifest.active_segments = batch.new_seg_ids.clone();
         next_manifest.next_segment_id = plan.next_seg_id;
-        next_manifest.dedup_committed_count = Some(batch.new_dedup_entries.len() as u64);
+        next_manifest.dedup_committed_count = Some(dedup_count);
         next_manifest.compaction_dedup_pending = true;
         next_manifest.compaction_remove_masks = staged_dedup.remove_masks();
         next_manifest.updated_at = now_unix_secs();
@@ -7140,11 +7200,13 @@ mod tests {
         if let Some(final_writer) = batch.take_final_writer() {
             batch.finish_ready_writer(final_writer).unwrap();
         }
+        let (dedup_tmp, masks_tmp, dedup_count) = batch.finish_dedup_writer().unwrap();
         let staged_dedup = db
             .dedup
-            .prepare_compacted_stage(
-                &batch.new_dedup_entries,
-                &batch.new_dedup_masks,
+            .prepare_compacted_stage_from_streamed(
+                dedup_tmp,
+                masks_tmp,
+                dedup_count,
                 batch.live_hand_uids.as_ref(),
                 &db.tombstoned_uploads,
             )
@@ -7155,7 +7217,7 @@ mod tests {
         let mut next_manifest = db.manifest.clone();
         next_manifest.active_segments = batch.new_seg_ids.clone();
         next_manifest.next_segment_id = plan.next_seg_id;
-        next_manifest.dedup_committed_count = Some(batch.new_dedup_entries.len() as u64);
+        next_manifest.dedup_committed_count = Some(dedup_count);
         next_manifest.compaction_dedup_pending = true;
         next_manifest.compaction_remove_masks = staged_dedup.remove_masks();
         next_manifest.updated_at = now_unix_secs();

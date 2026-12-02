@@ -135,7 +135,7 @@ fn is_valid_api_key_format(key: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-fn sha256_hex(input: &[u8]) -> String {
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(input);
     let bytes = h.finalize();
@@ -178,16 +178,16 @@ fn ensure_install_id(state: &AppState) -> ApiResult<String> {
 }
 
 #[derive(Clone, Debug)]
-struct LocalBulochkaConfig {
-    api_key: Option<String>,
-    base_url: String,
-    ask_model: String,
-    ask_effort: String,
-    show_promo_without_key: bool,
-    install_id: String,
+pub(crate) struct LocalBulochkaConfig {
+    pub(crate) api_key: Option<String>,
+    pub(crate) base_url: String,
+    pub(crate) ask_model: String,
+    pub(crate) ask_effort: String,
+    pub(crate) show_promo_without_key: bool,
+    pub(crate) install_id: String,
 }
 
-fn read_local_config(state: &AppState) -> ApiResult<LocalBulochkaConfig> {
+pub(crate) fn read_local_config(state: &AppState) -> ApiResult<LocalBulochkaConfig> {
     let install_id = ensure_install_id(state)?;
     let cfg = state
         .global_config
@@ -5871,7 +5871,7 @@ pub struct SyncCabinetResponse {
     pub study_sets_pushed: u64,
 }
 
-fn url_encode_query_param(raw: &str) -> String {
+pub(crate) fn url_encode_query_param(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 8);
     for b in raw.as_bytes() {
         match *b {
@@ -9176,7 +9176,13 @@ pub async fn delete_study_set(
                 }
             }
         }
-        Ok(del_global || del_local)
+        let deleted_any = del_global || del_local;
+        if deleted_any && is_valid_cloud_set_id(&sid) {
+            if let Ok(store) = state_cl.bulochka_cabinet.lock() {
+                let _ = store.enqueue_pending_study_set_delete(&sid, now_unix_secs() * 1000);
+            }
+        }
+        Ok(deleted_any)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -9188,17 +9194,29 @@ pub async fn delete_study_set(
         if let Ok(local) = read_local_config(&state) {
             if let Some(api_key) = local.api_key {
                 let http = state.bulochka_http.clone();
+                let st_del = state.clone();
+                let sid_del = set_id.clone();
                 let del_url = format!(
                     "{}/api/v1/cabinet/study-sets/{}",
                     local.base_url,
                     url_encode_query_param(&set_id)
                 );
                 tokio::spawn(async move {
-                    let _ = http
+                    if let Ok(resp) = http
                         .delete(&del_url)
                         .header("Authorization", format!("Bearer {api_key}"))
                         .send()
-                        .await;
+                        .await
+                    {
+                        if resp.status().is_success() || resp.status().as_u16() == 404 {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                if let Ok(store) = st_del.bulochka_cabinet.lock() {
+                                    let _ = store.remove_pending_study_set_delete(&sid_del);
+                                }
+                            })
+                            .await;
+                        }
+                    }
                 });
             }
         }
@@ -10163,8 +10181,9 @@ async fn sync_cloud_evals_and_study_sets(
         sets_since_ms,
         sets_last_remote_ms,
         local_sets_count,
+        pending_deletes,
     ) = tokio::task::spawn_blocking(
-        move || -> ApiResult<(i64, i64, usize, i64, i64, usize)> {
+        move || -> ApiResult<(i64, i64, usize, i64, i64, usize, Vec<String>)> {
             ensure_all_known_study_dbs_migrated(&st_init);
             let store = st_init
                 .bulochka_cabinet
@@ -10188,7 +10207,8 @@ async fn sync_cloud_evals_and_study_sets(
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             let ls_cnt = store.list_global_study_sets(5)?.len();
-            Ok((es, elr, le_cnt, ss, slr, ls_cnt))
+            let pd_list = store.list_pending_study_set_deletes()?;
+            Ok((es, elr, le_cnt, ss, slr, ls_cnt, pd_list))
         },
     )
     .await
@@ -10198,6 +10218,58 @@ async fn sync_cloud_evals_and_study_sets(
         ok: true,
         ..Default::default()
     };
+
+    // 0. Flush any queued offline study-set deletes before pulling/pushing sets
+    let mut flushed_deletes = 0usize;
+    for pending_sid in pending_deletes {
+        if !is_valid_cloud_set_id(&pending_sid) {
+            let st_rm = state.clone();
+            let sid_rm = pending_sid.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) = st_rm.bulochka_cabinet.lock() {
+                    let _ = store.remove_pending_study_set_delete(&sid_rm);
+                }
+            })
+            .await;
+            continue;
+        }
+        let del_url = format!(
+            "{base_url}/api/v1/cabinet/study-sets/{}",
+            url_encode_query_param(&pending_sid)
+        );
+        match state
+            .bulochka_http
+            .delete(&del_url)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if code == 401 || code == 403 {
+                    return Err(ApiError::bad_request(
+                        "API-ключ отклонён или отозван на bulochka.gg",
+                    ));
+                }
+                if resp.status().is_success() || code == 404 {
+                    flushed_deletes += 1;
+                    let st_rm = state.clone();
+                    let sid_rm = pending_sid.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(store) = st_rm.bulochka_cabinet.lock() {
+                            let _ = store.remove_pending_study_set_delete(&sid_rm);
+                        }
+                    })
+                    .await;
+                } else {
+                    result.ok = false;
+                }
+            }
+            Err(_) => {
+                result.ok = false;
+            }
+        }
+    }
 
     // 1. Pull `/api/v1/cabinet/evals`
     let skip_evals = !force
@@ -10345,7 +10417,8 @@ async fn sync_cloud_evals_and_study_sets(
     }
 
     // 2. Pull `/api/v1/cabinet/study-sets`
-    let skip_sets = !force
+    let skip_sets = flushed_deletes == 0
+        && !force
         && sets_since_ms > 0
         && hints
             .and_then(|h| h.study_sets_updated_at_ms)
@@ -10417,6 +10490,11 @@ async fn sync_cloud_evals_and_study_sets(
                                 .lock()
                                 .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
                             let pk_map = store.list_global_eval_pay_keys()?;
+                            let pending_del_set: HashSet<String> = store
+                                .list_pending_study_set_deletes()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .collect();
                             for s in &sets_arr {
                                 let Some(set_id) = s
                                     .get("set_id")
@@ -10438,7 +10516,11 @@ async fn sync_cloud_evals_and_study_sets(
                                         }
                                     }
                                     let _ = store.delete_global_study_set(&set_id)?;
+                                    let _ = store.remove_pending_study_set_delete(&set_id);
                                     deleted_ids.push(set_id);
+                                    continue;
+                                }
+                                if pending_del_set.contains(&set_id) {
                                     continue;
                                 }
                                 let created_ms =

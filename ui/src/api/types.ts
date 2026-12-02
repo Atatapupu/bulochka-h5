@@ -157,6 +157,7 @@ export interface DatabaseInfo {
   db_snapshot_sig: string;
   game_types?: GameTypeCountDto[];
   game_formats?: GameFormatCountDto[];
+  summary_dirty?: boolean;
 }
 
 export interface SizingBucketsConfig {
@@ -2404,4 +2405,93 @@ export interface UpdateStatusDto {
   downloaded_verified: boolean;
   last_checked_at: string | null;
   error: string | null;
+}
+
+export type PopupCatalogGameFormat = 'cash' | 'mtt' | 'plo' | 'spin' | 'other';
+export type PopupCatalogTableSize = 'hu' | '6max' | '8max' | '9max' | 'other';
+export type PopupCatalogSort = 'installs' | 'rating' | 'newest';
+
+export interface CatalogPopupItem {
+  popup_uid: string;
+  title: string;
+  description: string;
+  game_format: PopupCatalogGameFormat | string;
+  table_size: PopupCatalogTableSize | string;
+  tags: string[];
+  author_name: string;
+  version: number;
+  pages_count: number;
+  stats_count: number;
+  custom_stats_count: number;
+  page_titles: string[];
+  installs_count: number;
+  likes_count: number;
+  liked_by_me: boolean;
+  is_mine: boolean;
+  pack_size_bytes: number;
+  pack_sha256: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface PopupCatalogListResponse {
+  ok: boolean;
+  total: number;
+  returned: number;
+  has_more: boolean;
+  next_cursor: string | null;
+  items: CatalogPopupItem[];
+  connected: boolean;
+  installed_local_ids: Record<string, number>;
+}
+
+export interface PopupCatalogItemResponse {
+  ok: boolean;
+  item: CatalogPopupItem;
+  connected: boolean;
+  installed_local_id: number | null;
+}
+
+export interface PopupCatalogLikeResponse {
+  ok: boolean;
+  popup_uid: string;
+  liked: boolean;
+  likes_count: number;
+}
+
+export interface PopupCatalogInstallResponse {
+  ok: boolean;
+  popup_uid: string;
+  popup_id: number;
+  popup_name: string;
+  updated_existing: boolean;
+  custom_stats_imported: number;
+  version: number;
+  installs_count: number;
+}
+
+export interface PopupCatalogDeleteResponse {
+  ok: boolean;
+  popup_uid: string;
+  deleted: boolean;
+}
+
+export interface PopupCatalogPublishRequest {
+  popup_id: number;
+  title: string;
+  description: string;
+  game_format: PopupCatalogGameFormat;
+  table_size: PopupCatalogTableSize;
+  tags: string[];
+  author_name: string;
+}
+
+export interface PopupCatalogUpdateRequest {
+  popup_id?: number;
+  title: string;
+  description: string;
+  game_format: PopupCatalogGameFormat;
+  table_size: PopupCatalogTableSize;
+  tags: string[];
+  author_name: string;
 }

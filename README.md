@@ -34,18 +34,27 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 - Core application, `.pddb` storage, stat compiler, popup evaluation, Anti-Fraud, and the offline Python SDK run **100% locally with zero telemetry**.
 - Outbound HTTPS traffic happens only on explicit user action:
   - checking or downloading signed releases from `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `bulochka.gg`, or `updates.bulochka.gg`;
-  - connecting an optional [bulochka.gg](https://bulochka.gg) account for AI hand evaluation and study-set cloud sync.
+  - connecting an optional [bulochka.gg](https://bulochka.gg) account for AI hand evaluation, study-set cloud sync, or publishing/liking popups in the free Community Popup Catalog (browsing and installing catalog popups works without an account, and presigned download URLs are fetched without forwarding bearer credentials).
 
 ---
 
-## Memory Guidance for Very Large Databases (`v5.0.43`)
+## Memory Guidance for Very Large Databases (`v5.0.44`)
 
 - Databases up to **50–100M hands** run smoothly on typical 16–32 GB RAM workstations.
-- Importing or compacting very large **>100M–500M+ hand** collections currently holds an in-memory dedup index and requires higher system RAM until `v5.0.44` introduces the disk-backed sharded `DedupStore`.
+- Starting in **`v5.0.44`**, segment compaction streams deduplication indexes directly to crash-safe temporary files on disk (`dedup.idx.tmp` / `dedup_masks.bin.tmp`) and bounds active database memory by keeping only the active database mounted in memory (`evict_idle_inactive_dbs`), significantly reducing peak RAM on 250M–800M+ hand collections without sacrificing popup speed (**>= 64 GB RAM** remains recommended for smooth multi-hundred-million-hand workflows).
 
 ---
 
-## What's New in `v5.0.43`
+## What's New in `v5.0.44`
+
+- **Free Community Popup Catalog:** Browse, search, filter by game format (`Cash`, `MTT`, `PLO`, `Spin`, `Other`) and table size (`HU`, `6-max`, `8-max`, `9-max`, `Any`), sort by installs/rating/newest, and install community popups (+ bundled custom stats) in 1 click directly from the Popups workspace via `bulochka.gg`. Includes gzipped single-popup publishing, SHA-256 download verification, collision-safe local naming, encrypted commercial H2N3 pack protection, explicit public author nickname prompting, idempotent likes, versioning (`PUT`), and author deletion.
+- **Compaction Memory & Multi-DB Scaling:** Compaction streams deduplication entries and update masks directly to disk instead of buffering full tables in heap RAM, filters live-hand overlays cleanly, and evicts idle inactive `.pddb` handles when switching active databases.
+- **Non-Intrusive `summary_dirty` Counter Refresh:** Databases whose player summaries need recomputation now display a calm inline **Refresh counters** action (`POST /api/databases/rebuild-summary`) instead of auto-stalling big databases or spamming error banners.
+- **Offline Cloud Study-Set Delete Queue:** Deleting a synced study set while offline queues reliably in SQLite (`pending_study_set_deletes`) and reconciles cleanly on the next sync without reviving deleted sets.
+
+---
+
+### Previous Release (`v5.0.43`)
 
 - **Security Hardening:** Strict localhost `Host` / `Origin` / `Sec-Fetch-Site` / `Referer` enforcement blocking cross-site browser requests and DNS rebinding, strict `https://bulochka.gg` API allowlist, offline bundled `Archivo 800` fonts, and bundled `AGPL-3.0` `LICENSE`.
 - **Detached Popup Windows:** Pop out any player, alias, cohort, or pool popup into its own window for side-by-side comparison, complete with an independent subject picker and live `BroadcastChannel` **`Sync Tabs`** mode.

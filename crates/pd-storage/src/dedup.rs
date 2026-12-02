@@ -968,25 +968,24 @@ impl DedupStore {
         acc ^ cnt.wrapping_mul(0x94D0_49BB_1331_11EB)
     }
 
-    /// Stage compacted `dedup.idx`, `dedup_masks.bin`, and `card_overlay.log` to `.tmp` files
-    /// WITHOUT modifying any live file yet so compaction can write `manifest.json.tmp` before commit.
-    pub fn prepare_compacted_stage(
+    /// Return unique `hand_uid` values currently referenced by any card overlay record.
+    pub fn overlay_hand_uids_set(&self) -> HashSet<u64> {
+        let mut set = HashSet::with_capacity(self.overlays_base.len() + self.overlays_tail.len());
+        for ov in self.overlays_base.iter().chain(self.overlays_tail.iter()) {
+            set.insert(ov.hand_uid);
+        }
+        set
+    }
+
+    fn build_compacted_stage(
         &self,
-        new_entries: &[DedupEntry],
-        new_masks: &[u16],
+        dedup_tmp: PathBuf,
+        masks_tmp: Option<PathBuf>,
+        remove_masks: bool,
+        new_entries_empty: bool,
         live_hand_uids: Option<&HashSet<u64>>,
         tombstoned: &HashSet<u32>,
     ) -> Result<StagedCompactedDedup> {
-        let dedup_tmp = write_pod_log_tmp(&self.dedup_path, &DEDUP_MAGIC, new_entries)?;
-        let (masks_tmp, remove_masks) = if new_masks.len() == new_entries.len() {
-            (
-                Some(write_pod_log_tmp(&self.masks_path, &DEDUP_MASK_MAGIC, new_masks)?),
-                false,
-            )
-        } else {
-            (None, true)
-        };
-
         let mut kept_overlays: Vec<CardOverlayRec> = Vec::new();
         let mut purged_overlays = 0u64;
         for &ov in self.overlays_base.iter().chain(self.overlays_tail.iter()) {
@@ -1014,8 +1013,56 @@ impl DedupStore {
             total_overlay_hash_sum,
             overlay_bloom,
             purged_overlays,
-            new_entries_empty: new_entries.is_empty(),
+            new_entries_empty,
         })
+    }
+
+    /// Stage compacted `dedup.idx`, `dedup_masks.bin`, and `card_overlay.log` to `.tmp` files
+    /// WITHOUT modifying any live file yet so compaction can write `manifest.json.tmp` before commit.
+    pub fn prepare_compacted_stage(
+        &self,
+        new_entries: &[DedupEntry],
+        new_masks: &[u16],
+        live_hand_uids: Option<&HashSet<u64>>,
+        tombstoned: &HashSet<u32>,
+    ) -> Result<StagedCompactedDedup> {
+        let dedup_tmp = write_pod_log_tmp(&self.dedup_path, &DEDUP_MAGIC, new_entries)?;
+        let (masks_tmp, remove_masks) = if new_masks.len() == new_entries.len() {
+            (
+                Some(write_pod_log_tmp(&self.masks_path, &DEDUP_MASK_MAGIC, new_masks)?),
+                false,
+            )
+        } else {
+            (None, true)
+        };
+        self.build_compacted_stage(
+            dedup_tmp,
+            masks_tmp,
+            remove_masks,
+            new_entries.is_empty(),
+            live_hand_uids,
+            tombstoned,
+        )
+    }
+
+    /// Build staged compaction state using already-streamed & fsynced `dedup.idx.tmp` and
+    /// `dedup_masks.bin.tmp` files (zero multi-GB dedup Vec allocation in RAM).
+    pub fn prepare_compacted_stage_from_streamed(
+        &self,
+        dedup_tmp: PathBuf,
+        masks_tmp: PathBuf,
+        entries_count: u64,
+        live_overlay_hand_uids: Option<&HashSet<u64>>,
+        tombstoned: &HashSet<u32>,
+    ) -> Result<StagedCompactedDedup> {
+        self.build_compacted_stage(
+            dedup_tmp,
+            Some(masks_tmp),
+            false,
+            entries_count == 0,
+            live_overlay_hand_uids,
+            tombstoned,
+        )
     }
 
     /// Rename previously staged `.tmp` dedup/overlay files into place and swap in-memory state.
@@ -1068,6 +1115,87 @@ pub struct StagedCompactedDedup {
     overlay_bloom: OverlayBloom,
     purged_overlays: u64,
     new_entries_empty: bool,
+}
+
+/// Incremental streaming writer for `dedup.idx.tmp` and aligned `dedup_masks.bin.tmp` during compaction.
+/// Avoids holding multi-GB `Vec<DedupEntry>` / `Vec<u16>` allocations in RAM on 500M–800M+ hand DBs.
+pub struct StreamingDedupTmpWriter {
+    dedup_tmp: PathBuf,
+    masks_tmp: PathBuf,
+    dedup_w: BufWriter<File>,
+    masks_w: BufWriter<File>,
+    entries_written: u64,
+}
+
+impl StreamingDedupTmpWriter {
+    pub fn create(db_root: &Path) -> Result<Self> {
+        let dedup_tmp = db_root.join("dedup.idx.tmp");
+        let masks_tmp = db_root.join("dedup_masks.bin.tmp");
+
+        let mut dedup_hdr = [0u8; HEADER_LEN];
+        dedup_hdr[0..8].copy_from_slice(&DEDUP_MAGIC);
+        dedup_hdr[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
+        let mut dedup_w = BufWriter::with_capacity(512 * 1024, File::create(&dedup_tmp)?);
+        dedup_w.write_all(&dedup_hdr)?;
+
+        let mut masks_hdr = [0u8; HEADER_LEN];
+        masks_hdr[0..8].copy_from_slice(&DEDUP_MASK_MAGIC);
+        masks_hdr[8..12].copy_from_slice(&FILE_VERSION.to_le_bytes());
+        let mut masks_w = BufWriter::with_capacity(256 * 1024, File::create(&masks_tmp)?);
+        if let Err(e) = masks_w.write_all(&masks_hdr) {
+            drop(dedup_w);
+            let _ = fs::remove_file(&dedup_tmp);
+            let _ = fs::remove_file(&masks_tmp);
+            return Err(e.into());
+        }
+
+        Ok(Self {
+            dedup_tmp,
+            masks_tmp,
+            dedup_w,
+            masks_w,
+            entries_written: 0,
+        })
+    }
+
+    #[inline]
+    pub fn push(&mut self, entry: &DedupEntry, mask: u16) -> Result<()> {
+        self.dedup_w.write_all(bytemuck::bytes_of(entry))?;
+        self.masks_w.write_all(&mask.to_le_bytes())?;
+        self.entries_written += 1;
+        Ok(())
+    }
+
+    pub fn entries_written(&self) -> u64 {
+        self.entries_written
+    }
+
+    pub fn finish(mut self) -> Result<(PathBuf, PathBuf, u64)> {
+        self.dedup_w.flush()?;
+        self.dedup_w.get_ref().sync_all()?;
+        self.masks_w.flush()?;
+        self.masks_w.get_ref().sync_all()?;
+        let entries_written = self.entries_written;
+        let dedup_tmp = self.dedup_tmp;
+        let masks_tmp = self.masks_tmp;
+        drop(self.dedup_w);
+        drop(self.masks_w);
+        Ok((dedup_tmp, masks_tmp, entries_written))
+    }
+
+    pub fn abort(self) {
+        let StreamingDedupTmpWriter {
+            dedup_tmp,
+            masks_tmp,
+            dedup_w,
+            masks_w,
+            ..
+        } = self;
+        drop(dedup_w);
+        drop(masks_w);
+        let _ = fs::remove_file(dedup_tmp);
+        let _ = fs::remove_file(masks_tmp);
+    }
 }
 
 impl StagedCompactedDedup {

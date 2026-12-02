@@ -8,6 +8,7 @@ pub mod handlers_bulochka;
 pub mod handlers_db;
 pub mod handlers_hands;
 pub mod handlers_players;
+pub mod handlers_popup_catalog;
 pub mod handlers_popups;
 pub mod handlers_research;
 pub mod handlers_stats;
@@ -280,6 +281,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/databases/backfill-tournaments",
             post(handlers_db::backfill_tournaments),
         )
+        .route(
+            "/databases/rebuild-summary",
+            post(handlers_db::rebuild_database_summary),
+        )
         // Native OS Explorer Dialogs
         .route("/dialogs/pick-folder", post(handlers_db::dialog_pick_folder))
         .route("/dialogs/pick-files", post(handlers_db::dialog_pick_files))
@@ -360,6 +365,25 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/popups",
             get(handlers_popups::list_popups).post(handlers_popups::create_custom_popup),
+        )
+        .route(
+            "/popups/catalog",
+            get(handlers_popup_catalog::list_catalog_popups)
+                .post(handlers_popup_catalog::publish_catalog_popup),
+        )
+        .route(
+            "/popups/catalog/{popup_uid}",
+            get(handlers_popup_catalog::get_catalog_popup)
+                .put(handlers_popup_catalog::update_catalog_popup)
+                .delete(handlers_popup_catalog::delete_catalog_popup),
+        )
+        .route(
+            "/popups/catalog/{popup_uid}/like",
+            post(handlers_popup_catalog::like_catalog_popup),
+        )
+        .route(
+            "/popups/catalog/{popup_uid}/install",
+            post(handlers_popup_catalog::install_catalog_popup),
         )
         .route("/popups/starter", post(handlers_popups::create_starter_popup))
         .route("/popups/add-stat", post(handlers_popups::add_stat_to_popup))
@@ -8801,6 +8825,7 @@ Total pot 50 | Rake 0
             study_set_puts: Mutex<Vec<serde_json::Value>>,
             study_set_deletes: Mutex<Vec<String>>,
             evals_updated_at: AtomicI64,
+            fail_deletes: std::sync::atomic::AtomicBool,
         }
 
         let mock_state = Arc::new(MockCloudState {
@@ -8809,6 +8834,7 @@ Total pot 50 | Rake 0
             study_set_puts: Mutex::new(Vec::new()),
             study_set_deletes: Mutex::new(Vec::new()),
             evals_updated_at: AtomicI64::new(1500),
+            fail_deletes: std::sync::atomic::AtomicBool::new(false),
         });
 
         let sample_hh1 = "\
@@ -9114,8 +9140,14 @@ Board [Qc 7d 2s]
                 axum_delete(move |AxumPath(set_id): AxumPath<String>| {
                     let st = ms_del.clone();
                     async move {
+                        if st.fail_deletes.load(Ordering::Relaxed) {
+                            return (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                axum::Json(serde_json::json!({ "error": "offline" })),
+                            );
+                        }
                         st.study_set_deletes.lock().unwrap().push(set_id);
-                        axum::Json(serde_json::json!({ "ok": true }))
+                        (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true })))
                     }
                 }),
             )
@@ -9379,6 +9411,766 @@ Board [Qc 7d 2s]
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert!(got_cloud_del, "expected DELETE /api/v1/cabinet/study-sets/study_local_1");
+
+        // 5. Offline study-set delete queue: 503 leaves `study_offline_1` queued until next sync!
+        {
+            let store = state.bulochka_cabinet.lock().unwrap();
+            store
+                .upsert_global_study_set(
+                    &pd_storage::BulochkaStudySetRecord {
+                        set_id: "study_offline_1".to_string(),
+                        name: "Offline Delete Set".to_string(),
+                        mode: "study_all".to_string(),
+                        subject_label: "HeroAlpha".to_string(),
+                        hero_player_id: 0,
+                        alias_id: None,
+                        focus_street: "turn".to_string(),
+                        stat_id: String::new(),
+                        remote_upload_id: String::new(),
+                        status: "done".to_string(),
+                        total_hands: 0,
+                        done_hands: 0,
+                        cached_hands: 0,
+                        failed_hands: 0,
+                        charged_hands: 0,
+                        error_text: String::new(),
+                        created_at: 2100,
+                        updated_at: 2100,
+                    },
+                    "",
+                )
+                .unwrap();
+        }
+        mock_state.fail_deletes.store(true, Ordering::Relaxed);
+        let del_off = http_request(
+            addr,
+            "DELETE",
+            "/api/bulochka/study-sets/study_offline_1",
+            None,
+        )
+        .await;
+        assert_eq!(del_off.status, 200);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        {
+            let store = state.bulochka_cabinet.lock().unwrap();
+            let pending = store.list_pending_study_set_deletes().unwrap();
+            assert!(
+                pending.iter().any(|s| s == "study_offline_1"),
+                "503 failure must keep study_offline_1 queued: {pending:?}"
+            );
+        }
+        mock_state.fail_deletes.store(false, Ordering::Relaxed);
+        let sync3 = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/study-sets/sync",
+            Some(&serde_json::json!({ "force": false })),
+        )
+        .await;
+        assert_eq!(sync3.status, 200);
+        {
+            let dels = mock_state.study_set_deletes.lock().unwrap();
+            assert!(
+                dels.iter().any(|id| id == "study_offline_1"),
+                "cloud sync must drain queued offline delete: {dels:?}"
+            );
+        }
+        {
+            let store = state.bulochka_cabinet.lock().unwrap();
+            assert!(
+                store.list_pending_study_set_deletes().unwrap().is_empty(),
+                "pending delete queue must be empty after 200 OK flush"
+            );
+        }
+
+        srv_handle.abort();
+        mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn evict_idle_inactive_dbs_and_rebuild_summary_endpoint() {
+        let tmp = TempDir::new("evict_and_summary");
+        let db_a = tmp.0.join("db_a.pddb");
+        let db_b = tmp.0.join("db_b.pddb");
+        let hh_file = tmp.0.join("sample.txt");
+        fs::write(
+            &hh_file,
+            "\
+PokerStars Hand #9900001001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/28 12:00:00 UTC
+Table 'Alpha' 6-max Seat #1 is the button
+Seat 1: EvictHero ($100.00 in chips)
+Seat 2: EvictVillain ($100.00 in chips)
+EvictHero: posts small blind $0.50
+EvictVillain: posts big blind $1.00
+*** HOLE CARDS ***
+EvictHero: folds
+Uncalled bet ($0.50) returned to EvictVillain
+EvictVillain collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0
+",
+        )
+        .unwrap();
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let open_a = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_a.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_a.status, 200);
+        let imp_a = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+        )
+        .await;
+        assert_eq!(imp_a.status, 200);
+
+        // Switching to newly activated `db_b` must evict idle `db_a` from `db_mgr`
+        let open_b = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_b.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_b.status, 200);
+        {
+            let (active, reg) = state.list_registered_dbs().unwrap();
+            let paths: Vec<_> = reg.iter().map(|(p, _)| p).collect();
+            assert_eq!(reg.len(), 1, "idle db_a must be evicted on switch: {paths:?}");
+            assert_eq!(active.unwrap(), AppState::normalize_db_path(&db_b));
+        }
+
+        // `GET /api/databases` still lists both DBs via lightweight summary!
+        let list_res = http_request(addr, "GET", "/api/databases", None).await;
+        assert_eq!(list_res.status, 200);
+        let dbs = list_res.json()["databases"].as_array().unwrap().clone();
+        assert_eq!(dbs.len(), 2);
+        assert_eq!(dbs[0]["summary_dirty"], false);
+
+        // Switching back to `db_a` reopens `db_a` cleanly and evicts `db_b`
+        let act_a = http_request(
+            addr,
+            "POST",
+            "/api/databases/active",
+            Some(&serde_json::json!({ "path": db_a.display().to_string() })),
+        )
+        .await;
+        assert_eq!(act_a.status, 200);
+        assert_eq!(act_a.json()["total_hands"], 1);
+        {
+            let (active, reg) = state.list_registered_dbs().unwrap();
+            assert_eq!(reg.len(), 1, "idle db_b must be evicted on switch back");
+            assert_eq!(active.unwrap(), AppState::normalize_db_path(&db_a));
+        }
+
+        let reb = http_request(addr, "POST", "/api/databases/rebuild-summary", None).await;
+        assert_eq!(reb.status, 200);
+        assert_eq!(reb.json()["ok"], true);
+        assert_eq!(reb.json()["players_updated"], 2);
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn popup_catalog_browse_publish_gzip_install_r2_sha256_like_update_delete() {
+        use axum::body::Bytes;
+        use axum::http::HeaderMap;
+        use axum::Json;
+        use flate2::read::GzDecoder;
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::{Read, Write};
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct MockCatalogState {
+            addr: Option<SocketAddr>,
+            items: Vec<crate::handlers_popup_catalog::CatalogPopupItemDto>,
+            packs: std::collections::HashMap<String, Vec<u8>>,
+            saw_gzip_upload: bool,
+            saw_auth_on_r2: bool,
+            tamper_sha256: bool,
+            inject_disallowed_fields: bool,
+            installs_counter: u64,
+        }
+
+        let mock_state = Arc::new(Mutex::new(MockCatalogState {
+            items: vec![crate::handlers_popup_catalog::CatalogPopupItemDto {
+                popup_uid: "pop_seed_01".into(),
+                title: "Starter Community MTT".into(),
+                description: "Balanced MTT tree".into(),
+                game_format: "mtt".into(),
+                table_size: "8max".into(),
+                tags: vec!["mtt".into(), "3bet".into()],
+                author_name: "CommunityPro".into(),
+                version: 1,
+                pages_count: 3,
+                stats_count: 42,
+                custom_stats_count: 0,
+                page_titles: vec!["RFI".into(), "vs 3Bet".into(), "River".into()],
+                installs_count: 10,
+                likes_count: 4,
+                liked_by_me: false,
+                is_mine: false,
+                pack_size_bytes: 1024,
+                pack_sha256: "a".repeat(64),
+                created_at_ms: 1_796_200_000_000,
+                updated_at_ms: 1_796_200_000_000,
+            }],
+            ..Default::default()
+        }));
+
+        let ms1 = mock_state.clone();
+        let ms2 = mock_state.clone();
+        let ms3 = mock_state.clone();
+        let ms4 = mock_state.clone();
+        let ms5 = mock_state.clone();
+        let ms6 = mock_state.clone();
+        let ms7 = mock_state.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "hands_left": 100,
+                        "hands_held": 0,
+                        "eval_left": 10,
+                        "coach_mode": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/popups/catalog",
+                get(move |headers: HeaderMap, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let ms = ms1.clone();
+                    async move {
+                        let authed = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer vyk_test_catalog_key_1234567890");
+                        let mine = q.get("mine").is_some_and(|v| v == "1" || v == "true");
+                        if mine && !authed {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({ "ok": false, "error": "unauthorized" })),
+                            )
+                                .into_response();
+                        }
+                        let st = ms.lock().unwrap();
+                        let list: Vec<_> = st
+                            .items
+                            .iter()
+                            .filter(|it| !mine || it.is_mine)
+                            .cloned()
+                            .collect();
+                        let total = list.len();
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "total": total,
+                            "returned": total,
+                            "has_more": false,
+                            "next_cursor": null,
+                            "items": list,
+                        }))
+                        .into_response()
+                    }
+                })
+                .post(move |headers: HeaderMap, body: Bytes| {
+                    let ms = ms2.clone();
+                    async move {
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some("Bearer vyk_test_catalog_key_1234567890")
+                        {
+                            return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+                        }
+                        let is_gz = headers
+                            .get("content-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+                        let json_bytes = if is_gz {
+                            let mut dec = GzDecoder::new(body.as_ref());
+                            let mut out = Vec::new();
+                            dec.read_to_end(&mut out).unwrap();
+                            out
+                        } else {
+                            body.to_vec()
+                        };
+                        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+                        let pack_val = parsed["pack"].clone();
+                        assert!(pack_val["aliases"].as_array().unwrap().is_empty());
+                        assert!(pack_val["research_presets"].as_array().unwrap().is_empty());
+                        assert!(pack_val["sizing_buckets"].is_null());
+                        assert_eq!(pack_val["popups"].as_array().unwrap().len(), 1);
+                        let pack_bytes = serde_json::to_vec(&pack_val).unwrap();
+                        let sha = crate::handlers_bulochka::sha256_hex(&pack_bytes);
+                        let custom_cnt = pack_val["custom_stats"].as_array().unwrap().len() as u64;
+                        let item = crate::handlers_popup_catalog::CatalogPopupItemDto {
+                            popup_uid: "pop_mock_01".into(),
+                            title: parsed["title"].as_str().unwrap().into(),
+                            description: parsed["description"].as_str().unwrap_or("").into(),
+                            game_format: parsed["game_format"].as_str().unwrap().into(),
+                            table_size: parsed["table_size"].as_str().unwrap().into(),
+                            tags: serde_json::from_value(parsed["tags"].clone()).unwrap(),
+                            author_name: parsed["author_name"].as_str().unwrap().into(),
+                            version: 1,
+                            pages_count: 1,
+                            stats_count: 1,
+                            custom_stats_count: custom_cnt,
+                            page_titles: vec!["TabOne".into()],
+                            installs_count: 0,
+                            likes_count: 0,
+                            liked_by_me: false,
+                            is_mine: true,
+                            pack_size_bytes: pack_bytes.len() as u64,
+                            pack_sha256: sha,
+                            created_at_ms: 1_796_250_000_000,
+                            updated_at_ms: 1_796_250_000_000,
+                        };
+                        let mut st = ms.lock().unwrap();
+                        st.saw_gzip_upload |= is_gz;
+                        st.packs.insert("pop_mock_01".into(), pack_bytes);
+                        st.items.push(item.clone());
+                        (StatusCode::CREATED, Json(serde_json::json!({ "ok": true, "item": item })))
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/popups/catalog/{uid}",
+                axum::routing::put(move |headers: HeaderMap, axum::extract::Path(uid): axum::extract::Path<String>, body: Bytes| {
+                    let ms = ms3.clone();
+                    async move {
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some("Bearer vyk_test_catalog_key_1234567890")
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let is_gz = headers
+                            .get("content-encoding")
+                            .and_then(|v| v.to_str().ok())
+                            .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+                        let json_bytes = if is_gz {
+                            let mut dec = GzDecoder::new(body.as_ref());
+                            let mut out = Vec::new();
+                            dec.read_to_end(&mut out).unwrap();
+                            out
+                        } else {
+                            body.to_vec()
+                        };
+                        let parsed: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+                        let mut st = ms.lock().unwrap();
+                        let updated_pack_bytes = parsed.get("pack").map(|p| serde_json::to_vec(p).unwrap());
+                        if let Some(ref pb) = updated_pack_bytes {
+                            st.packs.insert(uid.clone(), pb.clone());
+                        }
+                        let item = st.items.iter_mut().find(|i| i.popup_uid == uid).unwrap();
+                        item.title = parsed["title"].as_str().unwrap().into();
+                        item.description = parsed["description"].as_str().unwrap_or("").into();
+                        if let Some(ref pb) = updated_pack_bytes {
+                            item.version += 1;
+                            item.pack_size_bytes = pb.len() as u64;
+                            item.pack_sha256 = crate::handlers_bulochka::sha256_hex(pb);
+                        }
+                        let cloned = item.clone();
+                        Json(serde_json::json!({ "ok": true, "item": cloned })).into_response()
+                    }
+                })
+                .delete(move |headers: HeaderMap, axum::extract::Path(uid): axum::extract::Path<String>| {
+                    let ms = ms4.clone();
+                    async move {
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some("Bearer vyk_test_catalog_key_1234567890")
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let mut st = ms.lock().unwrap();
+                        st.items.retain(|i| i.popup_uid != uid);
+                        Json(serde_json::json!({ "ok": true, "popup_uid": uid, "deleted": true }))
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/popups/catalog/{uid}/like",
+                post(move |headers: HeaderMap, axum::extract::Path(uid): axum::extract::Path<String>, Json(body): Json<serde_json::Value>| {
+                    let ms = ms5.clone();
+                    async move {
+                        if headers.get("authorization").and_then(|v| v.to_str().ok())
+                            != Some("Bearer vyk_test_catalog_key_1234567890")
+                        {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let liked = body["liked"].as_bool().unwrap();
+                        let mut st = ms.lock().unwrap();
+                        let item = st.items.iter_mut().find(|i| i.popup_uid == uid).unwrap();
+                        if liked && !item.liked_by_me {
+                            item.likes_count += 1;
+                        } else if !liked && item.liked_by_me {
+                            item.likes_count = item.likes_count.saturating_sub(1);
+                        }
+                        item.liked_by_me = liked;
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "popup_uid": uid,
+                            "liked": liked,
+                            "likes_count": item.likes_count
+                        }))
+                        .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/popups/catalog/{uid}/download",
+                get(move |axum::extract::Path(uid): axum::extract::Path<String>, axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let ms = ms6.clone();
+                    async move {
+                        assert_eq!(q.get("format").map(String::as_str), Some("url"));
+                        let mut st = ms.lock().unwrap();
+                        let mock_addr = st.addr.unwrap();
+                        let tamper = st.tamper_sha256;
+                        let inject = st.inject_disallowed_fields;
+                        let base_pack = st.packs.get(&uid).unwrap().clone();
+                        let actual_bytes = if inject {
+                            let mut pv: serde_json::Value = serde_json::from_slice(&base_pack).unwrap();
+                            pv["aliases"] = serde_json::json!([{ "name": "InjectedEvilAlias", "members_json": "[\"evil\"]" }]);
+                            pv["research_presets"] = serde_json::json!([{ "name": "EvilScript", "kind": "script", "script_path": "bad.py", "params_json": "{}", "description": "", "folder": "" }]);
+                            pv["sizing_buckets"] = serde_json::json!({ "flop": [10, 999] });
+                            serde_json::to_vec(&pv).unwrap()
+                        } else {
+                            base_pack
+                        };
+                        let sha = if tamper {
+                            "0".repeat(64)
+                        } else {
+                            crate::handlers_bulochka::sha256_hex(&actual_bytes)
+                        };
+                        st.installs_counter += 1;
+                        let installs_count = st.installs_counter;
+                        let ver = st.items.iter().find(|i| i.popup_uid == uid).map(|i| i.version).unwrap_or(1);
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "popup_uid": uid,
+                            "version": ver,
+                            "installs_count": installs_count,
+                            "pack_size_bytes": actual_bytes.len(),
+                            "pack_gz_bytes": actual_bytes.len(),
+                            "pack_sha256": sha,
+                            "download_url": format!("http://{mock_addr}/r2/{uid}"),
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/r2/{uid}",
+                get(move |headers: HeaderMap, axum::extract::Path(uid): axum::extract::Path<String>| {
+                    let ms = ms7.clone();
+                    async move {
+                        let saw_auth = headers.contains_key("authorization");
+                        let raw_bytes = {
+                            let mut st = ms.lock().unwrap();
+                            st.saw_auth_on_r2 |= saw_auth;
+                            let base_pack = st.packs.get(&uid).unwrap().clone();
+                            if st.inject_disallowed_fields {
+                                let mut pv: serde_json::Value = serde_json::from_slice(&base_pack).unwrap();
+                                pv["aliases"] = serde_json::json!([{ "name": "InjectedEvilAlias", "members_json": "[\"evil\"]" }]);
+                                pv["research_presets"] = serde_json::json!([{ "name": "EvilScript", "kind": "script", "script_path": "bad.py", "params_json": "{}", "description": "", "folder": "" }]);
+                                pv["sizing_buckets"] = serde_json::json!({ "flop": [10, 999] });
+                                serde_json::to_vec(&pv).unwrap()
+                            } else {
+                                base_pack
+                            }
+                        };
+                        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+                        gz.write_all(&raw_bytes).unwrap();
+                        let gz_bytes = gz.finish().unwrap();
+                        (
+                            StatusCode::OK,
+                            [
+                                (header::CONTENT_TYPE, "application/json; charset=utf-8"),
+                                (header::CONTENT_ENCODING, "gzip"),
+                            ],
+                            gz_bytes,
+                        )
+                    }
+                }),
+            );
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        mock_state.lock().unwrap().addr = Some(mock_addr);
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let tmp = TempDir::new("pd_srv_popup_catalog");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+
+        let (enc_popup_id, orig_popup_id) = {
+            let mut g = state.global_config.lock().unwrap();
+            g.set_setting(
+                pd_storage::SETTING_BULOCHKA_BASE_URL,
+                &format!("http://{mock_addr}"),
+            )
+            .unwrap();
+            g.upsert_alias("ExistingLocalAlias", "[\"Hero\"]").unwrap();
+            g.upsert_custom_stat(
+                "CUST_CATALOG_TEST",
+                "Catalog Custom VPIP",
+                "Custom",
+                &serde_json::json!({
+                    "kind": "expression",
+                    "formula": "VPIP"
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            let mut enc = make_synthetic_popup("Locked Commercial");
+            enc.was_encrypted = true;
+            let enc_rec = g
+                .create_popup(
+                    "Locked Commercial",
+                    "h2n3",
+                    &serde_json::to_string(&enc).unwrap(),
+                    "{}",
+                )
+                .unwrap();
+
+            let mut pub_pop = make_synthetic_popup("My Shared Popup");
+            pub_pop.source_format = "custom".into();
+            pub_pop.pages[0].cells.push(pd_h2n::ImportedCell {
+                panel_idx: 0,
+                row: 0,
+                col: 1,
+                row_span: 1,
+                col_span: 1,
+                label: Some("CustomVpip".into()),
+                content: pd_h2n::ImportedCellKind::BoundStat {
+                    stat_key: "CUST_CATALOG_TEST".into(),
+                    display: None,
+                    display_metric: None,
+                    ev_street: None,
+                    omit_unit: false,
+                },
+                style: Default::default(),
+                color_ranges_dependency_id: None,
+                assigned_popup_id: None,
+                display_options: None,
+            });
+            let pub_rec = g
+                .create_popup(
+                    "My Shared Popup",
+                    "custom",
+                    &serde_json::to_string(&pub_pop).unwrap(),
+                    "{}",
+                )
+                .unwrap();
+
+            (enc_rec.popup_id, pub_rec.popup_id)
+        };
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Public browse works without API key; `mine=1` requires key
+        let pub_list = http_request(addr, "GET", "/api/popups/catalog", None).await;
+        assert_eq!(pub_list.status, 200);
+        assert_eq!(pub_list.json()["connected"], false);
+        assert_eq!(pub_list.json()["items"].as_array().unwrap().len(), 1);
+
+        let mine_unauth = http_request(addr, "GET", "/api/popups/catalog?mine=1", None).await;
+        assert_eq!(mine_unauth.status, 401);
+
+        // Connect Bulochka key pointing to mock upstream
+        let conn_res = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/connect",
+            Some(&serde_json::json!({
+                "api_key": "vyk_test_catalog_key_1234567890",
+                "base_url": format!("http://{mock_addr}")
+            })),
+        )
+        .await;
+        assert_eq!(conn_res.status, 200);
+
+        // 2. Encrypted commercial popup cannot be published
+        let enc_pub = http_request(
+            addr,
+            "POST",
+            "/api/popups/catalog",
+            Some(&serde_json::json!({
+                "popup_id": enc_popup_id,
+                "title": "Should Fail Encrypted",
+                "description": "",
+                "game_format": "cash",
+                "table_size": "6max",
+                "tags": ["locked"],
+                "author_name": "Tester"
+            })),
+        )
+        .await;
+        assert_eq!(enc_pub.status, 400);
+
+        // 3. Publish valid custom popup (gzipped, single popup + bundled custom stat)
+        let pub_res = http_request(
+            addr,
+            "POST",
+            "/api/popups/catalog",
+            Some(&serde_json::json!({
+                "popup_id": orig_popup_id,
+                "title": "My Shared Popup",
+                "description": "Clean 6-max popup",
+                "game_format": "cash",
+                "table_size": "6max",
+                "tags": ["Cash", "6max", "cash"],
+                "author_name": "PokerPro"
+            })),
+        )
+        .await;
+        assert_eq!(pub_res.status, 200, "publish failed: {:?}", pub_res.json());
+        assert_eq!(pub_res.json()["item"]["popup_uid"], "pop_mock_01");
+        assert_eq!(pub_res.json()["item"]["custom_stats_count"], 1);
+        assert!(mock_state.lock().unwrap().saw_gzip_upload);
+
+        // 4. Like toggle & Update metadata + Update pack (v1 -> v2)
+        let like_on = http_request(
+            addr,
+            "POST",
+            "/api/popups/catalog/pop_mock_01/like",
+            Some(&serde_json::json!({ "liked": true })),
+        )
+        .await;
+        assert_eq!(like_on.status, 200);
+        assert_eq!(like_on.json()["liked"], true);
+        assert_eq!(like_on.json()["likes_count"], 1);
+
+        let upd_meta = http_request(
+            addr,
+            "PUT",
+            "/api/popups/catalog/pop_mock_01",
+            Some(&serde_json::json!({
+                "title": "My Shared Popup Renamed",
+                "description": "Updated notes",
+                "game_format": "mtt",
+                "table_size": "8max",
+                "tags": ["mtt"],
+                "author_name": "PokerPro"
+            })),
+        )
+        .await;
+        assert_eq!(upd_meta.status, 200);
+        assert_eq!(upd_meta.json()["item"]["version"], 1);
+
+        let upd_pack = http_request(
+            addr,
+            "PUT",
+            "/api/popups/catalog/pop_mock_01",
+            Some(&serde_json::json!({
+                "popup_id": orig_popup_id,
+                "title": "My Shared Popup v2",
+                "description": "Bumped layout",
+                "game_format": "mtt",
+                "table_size": "8max",
+                "tags": ["mtt"],
+                "author_name": "PokerPro"
+            })),
+        )
+        .await;
+        assert_eq!(upd_pack.status, 200);
+        assert_eq!(upd_pack.json()["item"]["version"], 2);
+
+        // 5. Tampered SHA-256 must fail install cleanly (502)
+        mock_state.lock().unwrap().tamper_sha256 = true;
+        let bad_sha = http_request(addr, "POST", "/api/popups/catalog/pop_mock_01/install", None).await;
+        assert_eq!(bad_sha.status, 502);
+
+        // 6. Real install with injected disallowed fields & local name collision:
+        //    clear `SETTING_POPUP_CATALOG_INSTALLED` so H2N5 treats it as a new install colliding with
+        //    the local "My Shared Popup", verifying no overwrite, no R2 Authorization leak, and defensive strip.
+        mock_state.lock().unwrap().tamper_sha256 = false;
+        mock_state.lock().unwrap().inject_disallowed_fields = true;
+        {
+            let mut g = state.global_config.lock().unwrap();
+            g.set_setting(crate::handlers_popup_catalog::SETTING_POPUP_CATALOG_INSTALLED, "{}")
+                .unwrap();
+        }
+        let inst1 = http_request(addr, "POST", "/api/popups/catalog/pop_mock_01/install", None).await;
+        assert_eq!(inst1.status, 200, "install failed: {:?}", inst1.json());
+        let inst1_json = inst1.json();
+        assert_eq!(inst1_json["updated_existing"], false);
+        assert_eq!(inst1_json["version"], 2);
+        assert_eq!(inst1_json["custom_stats_imported"], 1);
+        let installed_pid = inst1_json["popup_id"].as_i64().unwrap();
+        assert_ne!(installed_pid, orig_popup_id);
+        assert_eq!(inst1_json["popup_name"], "My Shared Popup (Catalog)");
+        assert!(
+            !mock_state.lock().unwrap().saw_auth_on_r2,
+            "Authorization header must NEVER be sent to presigned R2 download_url"
+        );
+        {
+            let g = state.global_config.lock().unwrap();
+            let aliases = g.list_aliases().unwrap();
+            assert_eq!(aliases.len(), 1);
+            assert_eq!(aliases[0].name, "ExistingLocalAlias");
+            assert!(g.list_script_presets(None).unwrap().is_empty());
+        }
+
+        // Second install updates the catalog popup in place without creating `(Catalog 2)`
+        let inst2 = http_request(addr, "POST", "/api/popups/catalog/pop_mock_01/install", None).await;
+        assert_eq!(inst2.status, 200);
+        assert_eq!(inst2.json()["updated_existing"], true);
+        assert_eq!(inst2.json()["popup_id"], installed_pid);
+
+        // 7. Delete from catalog succeeds while local installed popup stays intact
+        let del_res = http_request(addr, "DELETE", "/api/popups/catalog/pop_mock_01", None).await;
+        assert_eq!(del_res.status, 200);
+        assert_eq!(del_res.json()["deleted"], true);
+        {
+            let g = state.global_config.lock().unwrap();
+            assert!(g.get_popup(installed_pid).unwrap().is_some());
+        }
 
         srv_handle.abort();
         mock_handle.abort();

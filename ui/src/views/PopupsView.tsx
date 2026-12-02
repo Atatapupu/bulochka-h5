@@ -17,6 +17,7 @@ import {
   Search,
   Settings,
   Sparkles,
+  Store,
   Trash2,
   Upload,
   X,
@@ -43,6 +44,10 @@ import { Modal } from '../components/Modal';
 import { CellInspectorDrawer } from '../components/popups/CellInspectorDrawer';
 import { detachPopupToWindow } from '../components/popups/DetachedPopupWindow';
 import { H2nImportModal } from '../components/popups/H2nImportModal';
+import {
+  PopupCatalogModal,
+  type PopupCatalogModalMode,
+} from '../components/popups/PopupCatalogModal';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
@@ -1628,6 +1633,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
 
   const [importOpen, setImportOpen] = useState(false);
   const [importAutoScan, setImportAutoScan] = useState(false);
+  const [catalogOpen, setCatalogOpen] = useState(false);
+  const [catalogMode, setCatalogMode] = useState<PopupCatalogModalMode>('browse');
   const [statBuilderOpen, setStatBuilderOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [editorState, setEditorState] = useState<{
@@ -3024,6 +3031,23 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 <button
                   type="button"
                   className="pd-btn xs"
+                  title={tr('Открыть каталог бесплатных попапов сообщества', 'Browse free community popup catalog')}
+                  onClick={() => {
+                    setPopupPickerOpen(false);
+                    setZoomMenuOpen(false);
+                    setMoreMenuOpen(false);
+                    setTabSearchOpen(false);
+                    setCatalogMode('browse');
+                    setCatalogOpen(true);
+                  }}
+                >
+                  <Store size={12} />
+                  <span>{tr('Каталог', 'Catalog')}</span>
+                </button>
+
+                <button
+                  type="button"
+                  className="pd-btn xs"
                   title={tr('Создать или отредактировать стат', 'Create or edit a custom stat')}
                   onClick={() => {
                     setPopupPickerOpen(false);
@@ -3170,6 +3194,21 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <span className="pop-menu-item-left">
                         <Download size={13} />
                         {tr('Экспорт попапа (.pdpack.json)', 'Export Popup (.pdpack.json)')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-menu-item"
+                      disabled={activePopupId == null}
+                      onClick={() => {
+                        closeMoreMenu();
+                        setCatalogMode('publish');
+                        setCatalogOpen(true);
+                      }}
+                    >
+                      <span className="pop-menu-item-left">
+                        <Upload size={13} />
+                        {tr('Опубликовать в каталог…', 'Publish to Catalog…')}
                       </span>
                     </button>
                     {onOpenSettings ? (
@@ -3348,6 +3387,17 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <button
                         type="button"
                         className="pd-btn gold"
+                        onClick={() => {
+                          setCatalogMode('browse');
+                          setCatalogOpen(true);
+                        }}
+                      >
+                        <Store size={15} />
+                        {tr('Каталог попапов', 'Popup Catalog')}
+                      </button>
+                      <button
+                        type="button"
+                        className="pd-btn"
                         onClick={() => openCreatePopup('blocks')}
                       >
                         <Plus size={15} />
@@ -3596,6 +3646,30 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         onClose={() => setImportOpen(false)}
         onImported={(firstId) => {
           void loadPopupList(firstId);
+        }}
+        onNotify={onNotify}
+      />
+
+      {/* Free Community Popup Catalog Modal */}
+      <PopupCatalogModal
+        open={catalogOpen}
+        initialMode={catalogMode}
+        initialPublishPopupId={activePopupId}
+        localPopups={popups}
+        activePopupId={activePopupId}
+        bulochkaStatus={bulochkaStatus}
+        onOpenSettings={onOpenSettings}
+        onClose={() => setCatalogOpen(false)}
+        onInstalled={(installedId) => {
+          void loadPopupList(installedId).then(() => {
+            setLocalPopupRev((v) => v + 1);
+          });
+          onCatalogChanged?.();
+          setCatalogOpen(false);
+        }}
+        onOpenInstalledPopup={(pid) => {
+          setActivePopupId(pid);
+          setCatalogOpen(false);
         }}
         onNotify={onNotify}
       />

@@ -70,6 +70,14 @@ impl ApiError {
             message: msg.into(),
         }
     }
+
+    pub fn with_status(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: msg.into(),
+        }
+    }
 }
 
 impl IntoResponse for ApiError {
