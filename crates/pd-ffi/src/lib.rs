@@ -18,7 +18,7 @@ use pd_antifraud::{
 use pd_h2n::{
     apply_stat_to_popup, compile_h2n_popup, default_metric_for_stat, import_popup_from_config,
     new_empty_custom_popup, normalize_and_validate_custom_popup, resolve_stat_id_in_registry,
-    sanitize_imported_popup, scan_h2n3_config, strip_nul, ImportedPopup,
+    sanitize_imported_popup, scan_h2n3_config, strip_nul, CompiledPopupBundle, ImportedPopup,
 };
 use pd_model::{
     ActionKind, Card, Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position,
@@ -1334,7 +1334,7 @@ fn merge_config_and_popup_into_registry(
     reg: &mut StatRegistry,
     cfg: &GlobalConfigStore,
     req: Option<&Value>,
-) {
+) -> Result<Option<CompiledPopupBundle>, String> {
     let popup_rec = req.and_then(|r| {
         if let Some(pid) = r.get("popup_id").and_then(|v| v.as_i64()) {
             cfg.get_popup(pid).ok().flatten()
@@ -1349,11 +1349,19 @@ fn merge_config_and_popup_into_registry(
             None
         }
     });
+    let mut compiled_bundle = None;
     if let Some(rec) = popup_rec {
-        if let Ok(imported) = serde_json::from_str::<ImportedPopup>(&rec.layout_json) {
-            let bundle = compile_h2n_popup(&imported);
-            reg.merge_from(&bundle.registry);
-        }
+        let mut imported: ImportedPopup = serde_json::from_str(&rec.layout_json).map_err(|e| {
+            format!(
+                "failed to parse popup '{}' (id={}) layout_json: {e}",
+                strip_nul(&rec.name),
+                rec.popup_id
+            )
+        })?;
+        sanitize_imported_popup(&mut imported);
+        let bundle = compile_h2n_popup(&imported);
+        reg.merge_from(&bundle.registry);
+        compiled_bundle = Some(bundle);
     }
     if let Ok(customs) = cfg.list_custom_stats(None) {
         let triples: Vec<(&str, &str, &str)> = customs
@@ -1362,23 +1370,29 @@ fn merge_config_and_popup_into_registry(
             .collect();
         compile_custom_stats_two_pass_with_groups(reg, &triples);
     }
+    Ok(compiled_bundle)
 }
 
 fn build_registry_with_store(
     mut reg: StatRegistry,
     cfg: &GlobalConfigStore,
     req: Option<&Value>,
-) -> StatRegistry {
-    merge_config_and_popup_into_registry(&mut reg, cfg, req);
-    reg
+) -> Result<StatRegistry, String> {
+    merge_config_and_popup_into_registry(&mut reg, cfg, req)?;
+    Ok(reg)
 }
 
-fn merge_custom_stats_from_config(reg: &mut StatRegistry, req: &Value) {
+fn merge_custom_stats_from_config(
+    reg: &mut StatRegistry,
+    req: &Value,
+) -> Result<Option<CompiledPopupBundle>, String> {
     let cfg_path = resolve_config_path_opt(Some(req));
-    let Ok(Some(cfg)) = GlobalConfigStore::open_readonly_if_exists(&cfg_path) else {
-        return;
+    let Some(cfg) = GlobalConfigStore::open_readonly_if_exists(&cfg_path)
+        .map_err(|e| format!("open config failed: {e}"))?
+    else {
+        return Ok(None);
     };
-    merge_config_and_popup_into_registry(reg, &cfg, Some(req));
+    merge_config_and_popup_into_registry(reg, &cfg, Some(req))
 }
 
 fn impl_eval_stats_json(
@@ -1463,7 +1477,9 @@ fn impl_eval_stats_json(
             (r, ids)
         }
     };
-    merge_custom_stats_from_config(&mut reg, &req);
+    if let Err(e) = merge_custom_stats_from_config(&mut reg, &req) {
+        return err_json(e);
+    }
 
     let resolved_pairs: Vec<(String, String)> = owned_ids
         .iter()
@@ -1587,7 +1603,9 @@ fn impl_inspect_cell_json(
         .unwrap_or(0);
 
     let mut reg = default_registry();
-    merge_custom_stats_from_config(&mut reg, &req);
+    if let Err(e) = merge_custom_stats_from_config(&mut reg, &req) {
+        return err_json(e);
+    }
     let resolved_stat_id =
         resolve_stat_id_in_registry(&reg, stat_id).unwrap_or_else(|| stat_id.to_string());
     let stat_id = resolved_stat_id.as_str();
@@ -2003,6 +2021,10 @@ pub extern "C" fn pd_import_h2n_popup_json(
                     if !clean_name.is_empty() {
                         popup.name = clean_name;
                     }
+                    sanitize_imported_popup(&mut popup);
+                    let compilation_report =
+                        (!popup.filters.is_empty() || !popup.expressions.is_empty())
+                            .then(|| compile_h2n_popup(&popup).report);
                     let layout_json = match serde_json::to_string(&popup) {
                         Ok(j) => j,
                         Err(e) => {
@@ -2018,6 +2040,7 @@ pub extern "C" fn pd_import_h2n_popup_json(
                             "filters": popup.filters.len(),
                             "expressions": popup.expressions.len(),
                             "was_encrypted": popup.was_encrypted,
+                            "compilation_report": compilation_report,
                         })),
                         Err(e) => errors.push(format!("{}: save failed: {e}", popup.name)),
                     }
@@ -2422,46 +2445,68 @@ pub extern "C" fn pd_stats_catalog_json(req_json: *const c_char) -> *mut c_char 
             Err(e) => return err_json(e),
         };
         let mut reg = default_registry();
-        merge_custom_stats_from_config(&mut reg, &req);
+        let popup_bundle = match merge_custom_stats_from_config(&mut reg, &req) {
+            Ok(b) => b,
+            Err(e) => return err_json(e),
+        };
 
         let mut stats = Vec::with_capacity(reg.len());
         for id in reg.all_ids() {
             if let Some(def) = reg.get(id) {
-                match def {
+                let mut entry = match def {
                     StatDef::Plain(p) => {
                         let vm = match p.value_mode {
                             StatValueMode::Frequency => "frequency_pct",
                             StatValueMode::Mean { .. } => "mean",
                             StatValueMode::Count => "count",
                         };
-                        stats.push(serde_json::json!({
+                        serde_json::json!({
                             "id": p.id,
                             "group": p.group,
                             "kind": "plain",
                             "scope": format!("{:?}", p.scope),
                             "value_mode": vm,
                             "description": p.description,
-                        }));
+                        })
                     }
-                    StatDef::Expression(e) => {
-                        stats.push(serde_json::json!({
-                            "id": e.id,
-                            "group": e.group,
-                            "kind": "expression",
-                            "scope": Value::Null,
-                            "value_mode": "expression",
-                            "description": e.description,
-                        }));
+                    StatDef::Expression(e) => serde_json::json!({
+                        "id": e.id,
+                        "group": e.group,
+                        "kind": "expression",
+                        "scope": Value::Null,
+                        "value_mode": "expression",
+                        "description": e.description,
+                    }),
+                };
+                if let Some(warnings) = popup_bundle
+                    .as_ref()
+                    .and_then(|b| b.stat_warnings.get(id))
+                    .filter(|w| !w.is_empty())
+                {
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            "warnings".to_string(),
+                            Value::Array(warnings.iter().cloned().map(Value::String).collect()),
+                        );
                     }
                 }
+                stats.push(entry);
             }
         }
 
-        ok_value(serde_json::json!({
+        let mut payload = serde_json::json!({
             "ok": true,
             "stats": stats,
             "numeric_fields": CANONICAL_NUMERIC_FIELDS,
-        }))
+        });
+        if let Some(ref bundle) = popup_bundle {
+            if let Some(obj) = payload.as_object_mut() {
+                if let Ok(rep_val) = serde_json::to_value(&bundle.report) {
+                    obj.insert("popup_compilation_report".to_string(), rep_val);
+                }
+            }
+        }
+        ok_value(payload)
     })
 }
 
@@ -2507,7 +2552,9 @@ fn impl_preview_stat_json(
 
     let t0 = Instant::now();
     let mut reg = default_registry();
-    merge_custom_stats_from_config(&mut reg, &req);
+    if let Err(e) = merge_custom_stats_from_config(&mut reg, &req) {
+        return err_json(e);
+    }
 
     let (stat_id, metric) = if is_expr_mode {
         let Some(expr_val) = req.get("expression").filter(|v| !v.is_null()) else {
@@ -2785,7 +2832,9 @@ pub extern "C" fn pd_save_custom_stat_json(req_json: *const c_char) -> *mut c_ch
 
         // Validate spec compilation before touching SQLite on disk.
         let mut reg = default_registry();
-        merge_custom_stats_from_config(&mut reg, &req);
+        if let Err(e) = merge_custom_stats_from_config(&mut reg, &req) {
+            return err_json(e);
+        }
         if let Err(e) =
             compile_custom_stat_spec_into_registry_with_group(&mut reg, stat_id, &group, &spec_json)
         {
@@ -2989,7 +3038,10 @@ pub extern "C" fn pd_save_popup_json(req_json: *const c_char) -> *mut c_char {
         let cfg_path = resolve_config_path_opt(Some(&req));
         let mut reg = default_registry();
         if let Ok(Some(ro_cfg)) = GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
-            reg = build_registry_with_store(reg, &ro_cfg, None);
+            reg = match build_registry_with_store(reg, &ro_cfg, None) {
+                Ok(r) => r,
+                Err(e) => return err_json(e),
+            };
         }
         if !popup.filters.is_empty() || !popup.expressions.is_empty() {
             let bundle = compile_h2n_popup(&popup);
@@ -3134,7 +3186,10 @@ pub extern "C" fn pd_add_stat_to_popup_json(req_json: *const c_char) -> *mut c_c
             let bundle = compile_h2n_popup(&popup);
             reg.merge_from(&bundle.registry);
         }
-        let reg = build_registry_with_store(reg, &cfg, None);
+        let reg = match build_registry_with_store(reg, &cfg, None) {
+            Ok(r) => r,
+            Err(e) => return err_json(e),
+        };
 
         let Some(canonical_id) = resolve_stat_id_in_registry(&reg, &raw_stat_id) else {
             return err_json(format!("unknown stat '{raw_stat_id}'"));
@@ -4220,6 +4275,137 @@ mod tests {
             assert_eq!(legacy_res["player_ids"], serde_json::json!([hero_id]));
         }
         pd_close_db(db_ptr2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_popup_catalog_handles_legacy_null_param_and_surfaces_parse_errors() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd_ffi_popup_null_warn_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let cfg_s = cfg_path.to_string_lossy().to_string();
+
+        let legacy_json = r#"{
+            "source_format": "h2n3",
+            "id": "goat_legacy",
+            "source_id": 9999,
+            "name": "LegacyNullPopup",
+            "is_hud": false,
+            "was_encrypted": false,
+            "layout_version": 4,
+            "pages": [{
+                "id": "p1",
+                "title": "Main",
+                "path": "Main",
+                "tab_id": 1,
+                "rows": 1,
+                "cols": 2,
+                "cells": [
+                    {
+                        "row": 0, "col": 0, "row_span": 1, "col_span": 1, "panel_idx": 0,
+                        "style": {},
+                        "content": {"kind": "filter_stat", "filter_id": -83616610, "filter_name": "BrokenOne", "resolved": true}
+                    },
+                    {
+                        "row": 0, "col": 1, "row_span": 1, "col_span": 1, "panel_idx": 0,
+                        "style": {},
+                        "content": {"kind": "filter_stat", "filter_id": 100, "filter_name": "HealthyOne", "resolved": true}
+                    }
+                ]
+            }],
+            "filters": {
+                "-83616610": {
+                    "header": {"id": -83616610, "name": "BrokenOne"},
+                    "streets": [{
+                        "street": "FLOP",
+                        "branches": [{
+                            "actions": [{
+                                "action_type": "Bet",
+                                "is_players_action": true,
+                                "params": [
+                                    {"id": 77, "name": "BetSizeToEffStackRight", "value": null},
+                                    {"id": 5, "name": "AmountInBBLeft", "value": 2.0}
+                                ]
+                            }]
+                        }]
+                    }]
+                },
+                "100": {
+                    "header": {"id": 100, "name": "HealthyOne"},
+                    "streets": [{
+                        "street": "PRE",
+                        "branches": [{
+                            "actions": [{
+                                "action_type": "Raise",
+                                "is_players_action": true,
+                                "params": [{"id": 0, "name": "IsFirstNonFoldActionOnStreet", "value": 0.0}]
+                            }]
+                        }]
+                    }]
+                }
+            },
+            "expressions": {}
+        }"#;
+
+        let mut store = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+        let ok_rec = store
+            .upsert_popup("LegacyNullPopup", "h2n3", legacy_json, "{}")
+            .unwrap();
+        let bad_rec = store
+            .upsert_popup("CorruptJsonPopup", "h2n3", "{not_valid_json", "{}")
+            .unwrap();
+        drop(store);
+
+        let req_str = |v: Value| CString::new(v.to_string()).unwrap();
+        let take_json = |ptr: *mut c_char| -> Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            pd_free_string(ptr);
+            serde_json::from_str(&s).unwrap()
+        };
+
+        let cat_ok = take_json(pd_stats_catalog_json(
+            req_str(serde_json::json!({
+                "config_path": cfg_s,
+                "popup_id": ok_rec.popup_id,
+            }))
+            .as_ptr(),
+        ));
+        assert_eq!(cat_ok["ok"], true, "legacy null popup must load: {cat_ok}");
+        assert_eq!(cat_ok["popup_compilation_report"]["filters_compiled"], 2);
+        assert_eq!(cat_ok["popup_compilation_report"]["filters_with_warnings"], 1);
+        let stats = cat_ok["stats"].as_array().unwrap();
+        let broken = stats
+            .iter()
+            .find(|s| s["id"] == "h2n_f_-83616610")
+            .expect("broken stat must still compile and appear in catalog");
+        let w_arr = broken["warnings"].as_array().unwrap();
+        assert!(w_arr
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("p77(BetSizeToEffStackRight)")));
+        let healthy = stats
+            .iter()
+            .find(|s| s["id"] == "h2n_f_100")
+            .expect("healthy stat must also appear in catalog");
+        assert!(healthy.get("warnings").is_none());
+
+        let cat_bad = take_json(pd_stats_catalog_json(
+            req_str(serde_json::json!({
+                "config_path": cfg_s,
+                "popup_id": bad_rec.popup_id,
+            }))
+            .as_ptr(),
+        ));
+        assert_eq!(cat_bad["ok"], false, "malformed JSON must return error, not silent 0 stats");
+        assert!(cat_bad["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("failed to parse popup"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

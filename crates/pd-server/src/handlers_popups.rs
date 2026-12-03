@@ -255,6 +255,8 @@ pub struct ImportedPopupReceiptDto {
     pub expressions_resolved: usize,
     pub missing_filters: usize,
     pub was_encrypted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compilation_report: Option<pd_h2n::CompilationReport>,
 }
 
 #[derive(Serialize)]
@@ -342,6 +344,12 @@ pub async fn h2n_import(
             let expressions_resolved = popup.expressions.len();
             let missing_filters = popup.missing_filter_ids.len();
             let was_encrypted = popup.was_encrypted;
+            let compilation_report =
+                if !popup.filters.is_empty() || !popup.expressions.is_empty() {
+                    Some(pd_h2n::compile_h2n_popup(&popup).report)
+                } else {
+                    None
+                };
             let theme_json = popup
                 .pages
                 .iter()
@@ -369,6 +377,7 @@ pub async fn h2n_import(
                         expressions_resolved,
                         missing_filters,
                         was_encrypted,
+                        compilation_report: compilation_report.clone(),
                     });
                 }
                 crate::handlers_db::PopupImportOutcome::Updated(rec) => {
@@ -383,6 +392,7 @@ pub async fn h2n_import(
                         expressions_resolved,
                         missing_filters,
                         was_encrypted,
+                        compilation_report: compilation_report.clone(),
                     });
                 }
                 crate::handlers_db::PopupImportOutcome::Renamed(rec) => {
@@ -397,6 +407,7 @@ pub async fn h2n_import(
                         expressions_resolved,
                         missing_filters,
                         was_encrypted,
+                        compilation_report,
                     });
                 }
                 crate::handlers_db::PopupImportOutcome::Skipped(name) => {

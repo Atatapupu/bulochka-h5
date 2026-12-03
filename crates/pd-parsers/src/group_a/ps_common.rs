@@ -75,8 +75,69 @@ pub fn parse_ymd_hms_tz(date_str: &str, tz_opt: Option<&str>) -> i64 {
         return 0;
     };
     let naive_epoch = date.and_time(time).and_utc().timestamp();
-    let offset_secs = tz_opt.and_then(parse_tz_offset_secs).unwrap_or(0);
+    let offset_secs = tz_opt
+        .and_then(|tz| parse_tz_offset_secs_at(tz, y, m, d, h))
+        .unwrap_or(0);
     naive_epoch - offset_secs
+}
+
+#[inline]
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[inline]
+fn weekday_sunday0(y: i32, m: u32, d: u32) -> u32 {
+    (days_from_civil(y, m, d) + 4).rem_euclid(7) as u32
+}
+
+#[inline]
+fn us_eastern_offset_secs(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+    // US Energy Policy Act of 2005 (2007+): 2nd Sunday of March 02:00 -> 1st Sunday of November 02:00.
+    // Pre-2007 (1987..=2006): 1st Sunday of April 02:00 -> last Sunday of October 02:00.
+    let (dst_start_month, dst_start_day, dst_end_month, dst_end_day) = if year >= 2007 {
+        let dow_mar1 = weekday_sunday0(year, 3, 1);
+        let start_day = 8 + (7 - dow_mar1) % 7;
+        let dow_nov1 = weekday_sunday0(year, 11, 1);
+        let end_day = 1 + (7 - dow_nov1) % 7;
+        (3u32, start_day, 11u32, end_day)
+    } else {
+        let dow_apr1 = weekday_sunday0(year, 4, 1);
+        let start_day = 1 + (7 - dow_apr1) % 7;
+        let dow_oct31 = weekday_sunday0(year, 10, 31);
+        let end_day = 31 - dow_oct31;
+        (4u32, start_day, 10u32, end_day)
+    };
+
+    let cur = (month, day, hour);
+    let in_dst = cur >= (dst_start_month, dst_start_day, 2) && cur < (dst_end_month, dst_end_day, 2);
+    if in_dst {
+        -4 * 3600
+    } else {
+        -5 * 3600
+    }
+}
+
+/// Parse timezone abbreviation or numeric offset (`+03`, `-04:00`, `MSK`, `ET`, `UTC`, ...)
+/// into seconds east of UTC at a local civil timestamp `(year, month, day, hour)`.
+pub fn parse_tz_offset_secs_at(
+    tz: &str,
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+) -> Option<i64> {
+    let t = tz.trim().trim_end_matches(']');
+    if t == "ET" {
+        return Some(us_eastern_offset_secs(year, month, day, hour));
+    }
+    parse_tz_offset_secs(t)
 }
 
 /// Parse `"DD MM YYYY HH:MM:SS"` (888poker format) into UTC epoch seconds.

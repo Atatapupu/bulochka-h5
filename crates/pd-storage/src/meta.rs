@@ -804,16 +804,17 @@ impl MetaStore {
             )?;
             let rows = stmt.query_map([], |r| {
                 let fp_i64: i64 = r.get(0)?;
-                if fp_i64 != 0 {
-                    return Ok(fp_i64 as u64);
-                }
                 let room: String = r.get(1)?;
                 let reason: String = r.get(2)?;
                 let snip: String = r.get(3)?;
-                Ok(quarantine_fingerprint(&room, &reason, &snip))
+                Ok((fp_i64, quarantine_fingerprint(&room, &reason, &snip)))
             })?;
             for r in rows {
-                set.insert(r?);
+                let (fp_i64, fp_stable) = r?;
+                set.insert(fp_stable);
+                if fp_i64 != 0 {
+                    set.insert(fp_i64 as u64);
+                }
             }
         } else {
             let mut stmt = conn.prepare(
@@ -2273,29 +2274,137 @@ fn apply_summary_deltas_tx(
     Ok(())
 }
 
-/// Stable 64-bit fingerprint for deduplicating repeated quarantine entries across re-imports.
-/// Uses `(room_hint, reason, normalized snippet up to 4 KiB)` so distinct broken hands with
-/// identical generic headers do not collide.
-pub fn quarantine_fingerprint(room_hint: &str, reason: &str, raw_snippet: &str) -> u64 {
-    const MAX_FP_BYTES: usize = 4096;
-    let trimmed = raw_snippet.trim();
-    let capped = if trimmed.len() <= MAX_FP_BYTES {
-        trimmed
-    } else {
-        let mut end = MAX_FP_BYTES;
-        while end > 0 && !trimmed.is_char_boundary(end) {
-            end -= 1;
+fn extract_id_token(after_hash: &str) -> &str {
+    let trimmed = after_hash.trim_start();
+    let len = trimmed
+        .bytes()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+        .count();
+    &trimmed[..len]
+}
+
+fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, String)> {
+    for raw_line in raw_snippet
+        .lines()
+        .map(|l| l.trim_start_matches('\u{FEFF}').trim())
+        .filter(|l| !l.is_empty())
+        .take(5)
+    {
+        if let Some(rest) = raw_line.strip_prefix("#Game No") {
+            if let Some(id_part) = rest.trim_start().strip_prefix(':') {
+                let id = extract_id_token(id_part);
+                if !id.is_empty() {
+                    return Some(("888poker", id.to_owned()));
+                }
+            }
         }
-        &trimmed[..end]
-    };
-    let mut buf = Vec::with_capacity(room_hint.len() + reason.len() + capped.len() + 2);
-    buf.extend_from_slice(room_hint.as_bytes());
-    buf.push(0x1f);
-    buf.extend_from_slice(reason.as_bytes());
-    buf.push(0x1f);
-    for b in capped.bytes() {
+        if raw_line.starts_with("*****") {
+            if let Some(idx) = raw_line.find("Hand History for Game ") {
+                let id = extract_id_token(&raw_line[idx + "Hand History for Game ".len()..]);
+                if !id.is_empty() {
+                    return Some(("888poker", id.to_owned()));
+                }
+            }
+        }
+        for (pfx, room_slug) in [
+            ("PokerStars Home Game Hand #", "pokerstars"),
+            ("PokerStars Zoom Hand #", "pokerstars"),
+            ("PokerStars Hand #", "pokerstars"),
+            ("PokerStars Game #", "pokerstars"),
+            ("GGPoker Hand #", "ggpoker"),
+            ("GG Network Hand #", "ggpoker"),
+            ("Poker Hand #", "ggpoker"),
+            ("CoinPoker Hand #", "coinpoker"),
+            ("ClawPoker Hand #", "clawpoker"),
+            ("Chico Network Hand #", "chico"),
+            ("Chico Hand #", "chico"),
+            ("BetOnline Hand #", "chico"),
+            ("SportsBetting Hand #", "chico"),
+            ("TigerGaming Hand #", "chico"),
+            ("ClubGG Hand #", "clubgg"),
+            ("Winning Poker Network Hand #", "wpn"),
+            ("Game Hand #", "wpn"),
+            ("GAME #", "wpn"),
+            ("ACR Hand #", "wpn"),
+            ("BCP Hand #", "wpn"),
+            ("WPT Global Hand #", "wpt"),
+            ("WPTGlobal Hand #", "wpt"),
+            ("WPT Hand #", "wpt"),
+            ("WPTG Hand #", "wpt"),
+            ("SupremaPoker Hand #", "suprema"),
+            ("Suprema Hand #", "suprema"),
+            ("IPoker Hand #", "ipoker"),
+            ("iPoker Hand #", "ipoker"),
+        ] {
+            if let Some(rest) = raw_line.strip_prefix(pfx) {
+                let id = extract_id_token(rest);
+                if !id.is_empty() {
+                    return Some((room_slug, id.to_owned()));
+                }
+            }
+        }
+        if raw_line.starts_with("Winamax Poker - ") {
+            if let Some(hid_pos) = raw_line.find("HandId: #") {
+                let id = extract_id_token(&raw_line[hid_pos + "HandId: #".len()..]);
+                if !id.is_empty() {
+                    return Some(("winamax", id.to_owned()));
+                }
+            }
+        }
+        if let Some(gc_pos) = raw_line.find("gamecode=\"") {
+            let after = &raw_line[gc_pos + "gamecode=\"".len()..];
+            if let Some(end) = after.find('"') {
+                let id = after[..end].trim();
+                if !id.is_empty() {
+                    return Some(("ipoker", id.to_owned()));
+                }
+            }
+        }
+        if raw_line.starts_with("==========") && raw_line.ends_with("==========") {
+            let inner = raw_line.trim_matches(|c: char| c == '=' || c.is_whitespace());
+            let id = extract_id_token(inner);
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(("clubgg", id.to_owned()));
+            }
+        }
+        if let Some(rest) = raw_line.strip_prefix("Hand #") {
+            let id = extract_id_token(rest);
+            if !id.is_empty() {
+                return Some(("wpn", id.to_owned()));
+            }
+        }
+    }
+    None
+}
+
+/// Stable 64-bit fingerprint for deduplicating repeated quarantine entries across re-imports.
+/// Identifies known hands by canonical `(room, hand_id)` so re-imports never duplicate when a
+/// failure reason wording, `room_hint` fallback, or preview truncation length changes across versions.
+pub fn quarantine_fingerprint(_room_hint: &str, _reason: &str, raw_snippet: &str) -> u64 {
+    if let Some((room_slug, hand_id)) = extract_quarantine_identity(raw_snippet) {
+        let mut buf = Vec::with_capacity(4 + room_slug.len() + hand_id.len() + 2);
+        buf.extend_from_slice(b"qid\x1f");
+        buf.extend_from_slice(room_slug.as_bytes());
+        buf.push(0x1f);
+        buf.extend_from_slice(hand_id.as_bytes());
+        return xxhash_rust::xxh3::xxh3_64(&buf);
+    }
+
+    // Headerless fallback: strip optional truncation marker & keep <= 160 normalized bytes so
+    // 180-byte (>500 preview), 2048-byte, and 4096-byte inputs all hash identically.
+    let trimmed = raw_snippet
+        .trim()
+        .trim_end_matches("...[see quarantine jsonl]")
+        .trim_end_matches("... [truncated]")
+        .trim_end();
+    let mut buf = Vec::with_capacity(168);
+    buf.extend_from_slice(b"qtxt\x1f");
+    for b in trimmed.bytes() {
         if b != b'\r' {
             buf.push(b);
+            if buf.len() >= 165 {
+                break;
+            }
         }
     }
     xxhash_rust::xxh3::xxh3_64(&buf)

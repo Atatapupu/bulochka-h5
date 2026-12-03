@@ -4769,4 +4769,348 @@ mod tests {
             canon_ids.len(),
         );
     }
+
+    #[test]
+    fn custom_spec_missing_scope_infers_preflop_and_rejects_ambiguous() {
+        let mut rfi_btn_no_scope: PlainBuilderSpec = serde_json::from_str(
+            r#"{"id":"NO_SCOPE_RFI_BTN","positions":["BTN"],"unopened":true,"raise_available":true,"action_kinds":["raise"]}"#,
+        )
+        .unwrap();
+        let def = build_plain_stat_from_spec(&rfi_btn_no_scope).unwrap();
+        assert_eq!(def.scope, StatScope::Preflop);
+
+        let ambiguous: PlainBuilderSpec = serde_json::from_str(
+            r#"{"positions":["BTN"],"action_kinds":["raise"]}"#,
+        )
+        .unwrap();
+        let err = build_plain_stat_from_spec(&ambiguous).unwrap_err();
+        assert!(
+            err.to_string().contains("scope"),
+            "expected error mentioning missing scope, got: {err}"
+        );
+
+        let postflop_no_scope: PlainBuilderSpec = serde_json::from_str(
+            r#"{"board_textures":["rainbow"],"action_kinds":["bet"]}"#,
+        )
+        .unwrap();
+        let post_def = build_plain_stat_from_spec(&postflop_no_scope).unwrap();
+        assert_eq!(post_def.scope, StatScope::Flop);
+
+        let dir = temp_db_dir("pd_stats_rfi_no_scope");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+        let h_rfi = mk_hand(
+            "rfi_ns_1",
+            1_700_009_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroBTN", 100 * bb, "As Ks"),
+                seat(2, "VillainSB", 100 * bb, ""),
+                seat(3, "VillainBB", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+        let h_vs_open = mk_hand(
+            "rfi_ns_2",
+            1_700_009_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroBTN", 100 * bb, "Qs Qd"),
+                seat(2, "VillainSB", 100 * bb, ""),
+                seat(3, "VillainBB", 100 * bb, ""),
+                seat(4, "OpenerCO", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(4, Street::Preflop, 22_000),
+                raise_ev(1, Street::Preflop, 70_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 48_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 59_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands("rfi_ns.txt", vec![h_rfi, h_vs_open], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroBTN")
+            .unwrap()
+            .unwrap();
+
+        let mut reg = default_registry();
+        reg.register_plain(def);
+        rfi_btn_no_scope.scope = Some("Preflop".into());
+        rfi_btn_no_scope.id = Some("EXPLICIT_PRE_RFI_BTN".into());
+        reg.register_plain(build_plain_stat_from_spec(&rfi_btn_no_scope).unwrap());
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["RFI_BTN", "NO_SCOPE_RFI_BTN", "EXPLICIT_PRE_RFI_BTN"],
+        )
+        .unwrap();
+        assert_eq!(res["NO_SCOPE_RFI_BTN"].actions, res["RFI_BTN"].actions);
+        assert_eq!(res["NO_SCOPE_RFI_BTN"].opps, res["RFI_BTN"].opps);
+        assert_eq!(
+            res["NO_SCOPE_RFI_BTN"].actions,
+            res["EXPLICIT_PRE_RFI_BTN"].actions
+        );
+        assert_eq!(res["NO_SCOPE_RFI_BTN"].opps, 1);
+        assert_eq!(res["NO_SCOPE_RFI_BTN"].actions, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ps_sitout_allin_post_forced_fold_has_zero_vpip_opp_and_solo_matches_batched_on_corrupt_legacy() {
+        let dir = temp_db_dir("pd_stats_v5048_invariants");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 3_000 * UNIT_SCALE;
+
+        // 1. Sit-out all-in on ante + room forced fold on Preflop must yield VPIP opps == 0 for sit-out seat
+        let mut ante_allin = RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, 278 * UNIT_SCALE);
+        ante_allin.is_allin_marked = true;
+        let h_sitout = mk_hand(
+            "sitout_254295448218",
+            1_736_517_778,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "SitOutHero", 278 * UNIT_SCALE, ""),
+                seat(2, "VillainSB", 50_000 * UNIT_SCALE, ""),
+                seat(3, "VillainBB", 50_000 * UNIT_SCALE, ""),
+                seat(4, "ActiveCO", 50_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                ante_allin,
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, 375 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, 375 * UNIT_SCALE),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, 375 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 1_500 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(4, Street::Preflop, 6_000 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::UncalledReturn, 3_000 * UNIT_SCALE),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Collect, 8_903 * UNIT_SCALE),
+            ],
+            "",
+            0,
+        );
+
+        // 2. Legacy 5.0.40 corrupt hand: Preflop -> TURN -> FLOP out-of-order streets
+        let mut h_corrupt_order = mk_hand(
+            "legacy_turn_before_flop",
+            1_736_517_800,
+            Room::PokerStars,
+            GameFormat::Cash,
+            10_000,
+            vec![
+                seat(1, "HeroLegacy", 100 * 10_000, "As Kd"),
+                seat(2, "SbLeg", 100 * 10_000, ""),
+                seat(3, "BbLeg", 100 * 10_000, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 95_000),
+            ],
+            "Ac 7d 2s Jh",
+            0,
+        );
+        // Flip FLOP and TURN events in-place to simulate pre-5.0.46 out-of-order ingestion
+        for ev in &mut h_corrupt_order.events {
+            if ev.street == Street::Flop as u8 {
+                ev.street = Street::Turn as u8;
+            } else if ev.street == Street::Turn as u8 {
+                ev.street = Street::Flop as u8;
+            }
+        }
+        let turn_first_pos = h_corrupt_order
+            .events
+            .iter()
+            .position(|e| e.street == Street::Turn as u8)
+            .unwrap();
+        let turn_end_pos = h_corrupt_order
+            .events
+            .iter()
+            .rposition(|e| e.street == Street::Turn as u8)
+            .unwrap();
+        let flop_first_pos = h_corrupt_order
+            .events
+            .iter()
+            .position(|e| e.street == Street::Flop as u8)
+            .unwrap();
+        assert!(turn_first_pos <= turn_end_pos && turn_end_pos < flop_first_pos);
+
+        // 3. Legacy 5.0.40 corrupt hand: River actions with missing FLOP (`SAW_FLOP == 0`, `board_lens[0] == 3`)
+        let mut h_corrupt_river = mk_hand(
+            "legacy_river_missing_flop",
+            1_736_517_810,
+            Room::PokerStars,
+            GameFormat::Cash,
+            10_000,
+            vec![
+                seat(1, "HeroLegacy", 100 * 10_000, "Kh Qh"),
+                seat(2, "SbLeg", 100 * 10_000, ""),
+                seat(3, "BbLeg", 100 * 10_000, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 55_000),
+            ],
+            "Ac 7d 2s Jh 4s",
+            0,
+        );
+        // Simulate legacy 5.0.40 missing-FLOP/TURN DB row by dropping Flop/Turn events & lowering board_lens[0]
+        h_corrupt_river.events.retain(|e| {
+            e.street != Street::Flop as u8 && e.street != Street::Turn as u8
+        });
+        h_corrupt_river.hand_rec.event_count = h_corrupt_river.events.len() as u16;
+        h_corrupt_river.hand_rec.board_lens[0] = 3;
+        for p in &mut h_corrupt_river.players {
+            p.rec.preflop_flags &= !pd_model::pf_flags::SAW_FLOP;
+        }
+
+        db.ingest_hands(
+            "v5048_invariants.txt",
+            vec![h_sitout, h_corrupt_order, h_corrupt_river],
+            vec![],
+        )
+        .unwrap();
+
+        let sitout_id = db
+            .resolve_player_id(Room::PokerStars, "SitOutHero")
+            .unwrap()
+            .unwrap();
+        let active_id = db
+            .resolve_player_id(Room::PokerStars, "ActiveCO")
+            .unwrap()
+            .unwrap();
+        let legacy_hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroLegacy")
+            .unwrap()
+            .unwrap();
+
+        let mut reg = default_registry();
+        reg.register_plain(PlainStatDef::freq(
+            "HERO_CHECK_RIVER",
+            StatScope::River,
+            Pred::True,
+            Pred::ActionIs(ActionMask::CHECK),
+            "River check test",
+        ));
+
+        let sitout_res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(sitout_id),
+            &QueryFilter::default(),
+            &["VPIP", "PFR"],
+        )
+        .unwrap();
+        assert_eq!(sitout_res["VPIP"].opps, 0, "forced fold after ante all-in must not count VPIP opp");
+        assert_eq!(sitout_res["VPIP"].actions, 0);
+
+        let active_res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(active_id),
+            &QueryFilter::default(),
+            &["VPIP", "PFR"],
+        )
+        .unwrap();
+        assert_eq!(active_res["VPIP"].opps, 1);
+        assert_eq!(active_res["VPIP"].actions, 1);
+
+        let solo_cbet = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(legacy_hero_id),
+            &QueryFilter::default(),
+            &["CBET_FLOP"],
+        )
+        .unwrap();
+        let batched_cbet = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(legacy_hero_id),
+            &QueryFilter::default(),
+            &["CBET_FLOP", "CBET_TURN"],
+        )
+        .unwrap();
+        assert_eq!(solo_cbet["CBET_FLOP"].actions, batched_cbet["CBET_FLOP"].actions);
+        assert_eq!(solo_cbet["CBET_FLOP"].opps, batched_cbet["CBET_FLOP"].opps);
+
+        let solo_river = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(legacy_hero_id),
+            &QueryFilter::default(),
+            &["HERO_CHECK_RIVER"],
+        )
+        .unwrap();
+        let batched_river = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(legacy_hero_id),
+            &QueryFilter::default(),
+            &["HERO_CHECK_RIVER", "VPIP"],
+        )
+        .unwrap();
+        assert_eq!(solo_river["HERO_CHECK_RIVER"].actions, 0);
+        assert_eq!(solo_river["HERO_CHECK_RIVER"].opps, 0);
+        assert_eq!(
+            solo_river["HERO_CHECK_RIVER"].actions,
+            batched_river["HERO_CHECK_RIVER"].actions
+        );
+        assert_eq!(
+            solo_river["HERO_CHECK_RIVER"].opps,
+            batched_river["HERO_CHECK_RIVER"].opps
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

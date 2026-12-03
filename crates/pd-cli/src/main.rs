@@ -837,7 +837,7 @@ fn cmd_verify_money(
                 if sample_issues.len() < show_errors {
                     sample_issues.push(serde_json::json!({
                         "index": idx,
-                        "room": "unknown",
+                        "room": pd_parsers::detect_room_hint(&raw_text),
                         "reason": reason.to_string(),
                         "snippet": raw_text.lines().take(3).collect::<Vec<_>>().join(" | "),
                     }));

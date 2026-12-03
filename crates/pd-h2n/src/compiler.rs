@@ -89,6 +89,8 @@ pub struct CompiledPopupBundle {
     pub page_stat_ids: Vec<Vec<String>>,
     /// All deduplicated `pd_stats` stat IDs referenced across all pages.
     pub all_stat_ids: Vec<String>,
+    /// Per-stat compilation/decode warnings keyed by `pd_stats` stat ID (`h2n_f_<id>`).
+    pub stat_warnings: BTreeMap<String, Vec<String>>,
     pub report: CompilationReport,
 }
 
@@ -514,6 +516,13 @@ fn compile_hand_options(
 
     for opt in options {
         let v = opt.value;
+        if !v.is_finite() {
+            let oname = opt.name.as_deref().unwrap_or("option");
+            notes
+                .warnings
+                .push(format!("non_finite:hand_option:p{}({oname})", opt.id));
+            continue;
+        }
         match opt.id {
             0 => {
                 // BBLeft
@@ -669,6 +678,13 @@ fn compile_history_step(
 
     for p in &act.params {
         let v = p.value;
+        if !v.is_finite() {
+            let pname = p.name.as_deref().unwrap_or("param");
+            notes
+                .warnings
+                .push(format!("non_finite:action_param:p{}({pname})", p.id));
+            continue;
+        }
         match p.id {
             0 => step.first_on_street = true,
             1 if is_prior_street => step.last_nonfold_on_street = true,
@@ -807,6 +823,13 @@ fn compile_scoring_hero_action(
 
     for p in &act.params {
         let v = p.value;
+        if !v.is_finite() {
+            let pname = p.name.as_deref().unwrap_or("param");
+            notes
+                .warnings
+                .push(format!("non_finite:action_param:p{}({pname})", p.id));
+            continue;
+        }
         match p.id {
             // Order & position flags (opportunity-side)
             0 => {
@@ -1609,6 +1632,9 @@ fn compile_single_street_branch(
                     }
                 }
                 for p in &opener.params {
+                    if !p.value.is_finite() {
+                        continue;
+                    }
                     match p.id {
                         5 => opp_parts.push(Pred::cmp_field(
                             NumericField::OpenToBb,
@@ -1646,6 +1672,9 @@ fn compile_single_street_branch(
                 }
                 for p in &prev_opp.params {
                     let v = p.value;
+                    if !v.is_finite() {
+                        continue;
+                    }
                     match p.id {
                         5 => opp_parts.push(Pred::cmp_field(
                             NumericField::FacingEffectiveBetBb,
@@ -1729,6 +1758,11 @@ fn compile_single_street_branch(
 pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
     let stat_id = h2n_filter_stat_id(filter.header.id);
     let mut notes = FilterCompileNotes::default();
+    for w in &filter.decode_warnings {
+        if !notes.warnings.contains(w) {
+            notes.warnings.push(w.clone());
+        }
+    }
 
     // 1. Hand-level constraints (`HandOptions`, `PreflopRange`, `BoardTree`)
     // In H2N3, public board texture predicates (`board_flop/turn/river`) constrain Opportunity,
@@ -2161,6 +2195,7 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
     let mut registry = StatRegistry::new();
     let mut filter_stat_ids = BTreeMap::new();
     let mut expr_stat_ids = BTreeMap::new();
+    let mut stat_warnings: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut report = CompilationReport::default();
 
     let filter_id_set: BTreeSet<i32> = popup.filters.keys().copied().collect();
@@ -2168,12 +2203,21 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
 
     // 1. Compile all resolved H2N3 filters
     for (&fid, filter) in &popup.filters {
-        let compiled = compile_h2n_filter(filter);
+        let mut compiled = compile_h2n_filter(filter);
         if !compiled.notes.warnings.is_empty() {
+            // Deduplicate warnings per stat while preserving encounter order.
+            let mut dedup: Vec<String> = Vec::with_capacity(compiled.notes.warnings.len());
+            for w in &compiled.notes.warnings {
+                if !dedup.contains(w) {
+                    dedup.push(w.clone());
+                }
+            }
+            compiled.notes.warnings = dedup;
             report.filters_with_warnings += 1;
             for w in &compiled.notes.warnings {
                 *report.warning_counts.entry(w.clone()).or_insert(0) += 1;
             }
+            stat_warnings.insert(compiled.stat_id.clone(), compiled.notes.warnings.clone());
         }
         registry.register_plain(compiled.def);
         filter_stat_ids.insert(fid, compiled.stat_id);
@@ -2304,6 +2348,7 @@ pub fn compile_h2n_popup(popup: &ImportedPopup) -> CompiledPopupBundle {
         expr_stat_ids,
         page_stat_ids,
         all_stat_ids,
+        stat_warnings,
         report,
     }
 }

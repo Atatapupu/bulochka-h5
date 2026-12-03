@@ -516,7 +516,16 @@ enum BoundaryKind {
 }
 
 /// Check if a line starts a new text-format hand across all 10+ supported rooms.
+#[inline]
 fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> {
+    detect_text_boundary_hint(raw_line, None)
+}
+
+/// Fast path for [`detect_text_boundary`] when the caller already scanned `line[1..]` for `#`.
+fn detect_text_boundary_hint(
+    raw_line: &str,
+    has_mid_hash: Option<bool>,
+) -> Option<(BoundaryKind, Option<&str>)> {
     let line = raw_line.trim_start_matches('\u{FEFF}');
     if line.is_empty() {
         return None;
@@ -640,7 +649,7 @@ fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> 
 
     // Generic H2N4 / multi-room header fallback: `<Room> Hand #<digits>:` or `<Room> Game #<digits>:`
     // Reject any line containing `:` before `Hand #`/`Game #` so player actions/chat never split a hand.
-    if is_generic_room_hand_header(line) {
+    if has_mid_hash != Some(false) && is_generic_room_hand_header(line) {
         return Some((BoundaryKind::Standard, None));
     }
 
@@ -675,6 +684,206 @@ fn is_generic_room_hand_header(line: &str) -> bool {
     }
     after_digits.starts_with(':')
         || (prefix.starts_with("WPT") && (after_digits.starts_with(" - ") || after_digits.starts_with(' ')))
+}
+
+const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
+    "PokerStars Home Game Hand ",
+    "PokerStars Zoom Hand ",
+    "PokerStars Hand ",
+    "PokerStars Game ",
+    "Winning Poker Network Hand ",
+    "Chico Network Hand ",
+    "SportsBetting Hand ",
+    "SupremaPoker Hand ",
+    "TigerGaming Hand ",
+    "GG Network Hand ",
+    "WPT Global Hand ",
+    "WPTGlobal Hand ",
+    "CoinPoker Hand ",
+    "ClawPoker Hand ",
+    "BetOnline Hand ",
+    "GGPoker Hand ",
+    "Suprema Hand ",
+    "ClubGG Hand ",
+    "IPoker Hand ",
+    "iPoker Hand ",
+    "Chico Hand ",
+    "Poker Hand ",
+    "Game Hand ",
+    "WPTG Hand ",
+    "GAME ",
+    "WPT Hand ",
+    "BCP Hand ",
+    "ACR Hand ",
+    "Hand ",
+];
+
+#[inline]
+fn is_inside_chat_quote(prefix: &str) -> bool {
+    if let Some(said_pos) = prefix.rfind(" said, \"") {
+        let after_quote = &prefix[said_pos + " said, \"".len()..];
+        !after_quote.contains('"')
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn trim_ascii_end(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&last, rest)) = bytes.split_last() {
+        if last == b' ' || last == b'\t' || last == b'\r' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Find the earliest valid mid-line glued hand header at byte offset `> 0`, ignoring player chat quotes.
+fn find_embedded_hand_boundary_with_hash(
+    line: &str,
+    first_hash_pos: Option<usize>,
+) -> Option<usize> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 13 {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+
+    // Path 1: only scan `#` positions when pre-scan already found at least one `#` at offset >= 1.
+    let mut opt_idx = first_hash_pos;
+    while let Some(idx) = opt_idx {
+        let tail = &line[idx..];
+        let before = &line[..idx];
+        let cand_start = if tail.starts_with("#Game No") {
+            Some(idx)
+        } else if before.ends_with("HandId: ") || before.ends_with("HandId:") {
+            before.rfind("Winamax Poker - ").filter(|&s| {
+                s > 0 && !line[s..].starts_with("Winamax Poker - Tournament summary")
+            })
+        } else if before.ends_with("Hand ")
+            || before.ends_with("Game ")
+            || before.ends_with("GAME ")
+        {
+            let after_hash = tail.get(1..).unwrap_or("");
+            let id_len = after_hash
+                .bytes()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
+                .count();
+            let after_id = after_hash.get(id_len..).unwrap_or("");
+            let valid_id_tail = id_len > 0
+                && after_hash.as_bytes()[0].is_ascii_alphanumeric()
+                && (after_id.starts_with(':')
+                    || after_id.starts_with(" - ")
+                    || after_id.starts_with(' '));
+            if !valid_id_tail {
+                None
+            } else {
+                let mut matched_start = EMBEDDED_ROOM_HASH_PREFIXES
+                    .iter()
+                    .find(|pfx| before.ends_with(**pfx))
+                    .map(|pfx| idx - pfx.len());
+                if matched_start.is_none()
+                    && (before.ends_with(" Hand ") || before.ends_with(" Game "))
+                {
+                    let room_end = idx - 6;
+                    let mut s = room_end;
+                    while s > 0 && room_end - s < 64 {
+                        let ch = before.as_bytes()[s - 1];
+                        if ch.is_ascii_alphanumeric()
+                            || ch == b' '
+                            || ch == b'-'
+                            || ch == b'_'
+                            || ch == b'.'
+                        {
+                            s -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    while s < room_end && before.as_bytes()[s] == b' ' {
+                        s += 1;
+                    }
+                    if s > 0 && s < room_end && is_generic_room_hand_header(&line[s..]) {
+                        matched_start = Some(s);
+                    }
+                }
+                matched_start
+            }
+        } else {
+            None
+        };
+
+        if let Some(start) = cand_start {
+            if start > 0
+                && !is_inside_chat_quote(&line[..start])
+                && detect_text_boundary(&line[start..]).is_some()
+            {
+                best = Some(best.map_or(start, |cur| cur.min(start)));
+            }
+        }
+
+        opt_idx = memchr::memchr(b'#', &bytes[idx + 1..]).map(|r| idx + 1 + r);
+    }
+
+    // Path 2: O(1) tail-byte checks for rare glued 888 (`*****`) and ClubGG (`==========`) banners.
+    let trimmed = trim_ascii_end(bytes);
+    let limit = best.unwrap_or(bytes.len());
+    if !trimmed.is_empty() && limit > 5 {
+        let last_b = trimmed[trimmed.len() - 1];
+        if last_b == b'*'
+            && trimmed.len() >= 20
+            && trimmed.ends_with(b"*****")
+            && (!bytes.starts_with(b"*****") || trimmed.len() >= 80)
+        {
+            let mut pos = 1usize;
+            while pos + 5 <= limit {
+                let Some(rel) = memchr::memmem::find(&bytes[pos..limit], b"*****") else {
+                    break;
+                };
+                let idx = pos + rel;
+                pos = idx + 5;
+                if bytes[idx - 1] != b'*'
+                    && (bytes[idx..].starts_with(b"***** 888poker")
+                        || bytes[idx..].starts_with(b"***** Cassava")
+                        || line[idx..].contains("Hand History for Game "))
+                    && !is_inside_chat_quote(&line[..idx])
+                    && detect_text_boundary(&line[idx..]).is_some()
+                {
+                    best = Some(best.map_or(idx, |cur| cur.min(idx)));
+                    break;
+                }
+            }
+        } else if last_b == b'='
+            && trimmed.len() >= 25
+            && trimmed.ends_with(b"==========")
+            && (!bytes.starts_with(b"==========") || trimmed.len() >= 60)
+        {
+            let mut pos = 1usize;
+            while pos + 10 <= limit {
+                let Some(rel) = memchr::memmem::find(&bytes[pos..limit], b"==========") else {
+                    break;
+                };
+                let idx = pos + rel;
+                pos = idx + 10;
+                while pos < limit && bytes[pos] == b'=' {
+                    pos += 1;
+                }
+                if bytes[idx - 1] != b'='
+                    && bytes[idx..].len() > 24
+                    && line[idx..].chars().any(|c| c.is_ascii_digit())
+                    && !is_inside_chat_quote(&line[..idx])
+                    && detect_text_boundary(&line[idx..]).is_some()
+                {
+                    best = Some(best.map_or(idx, |cur| cur.min(idx)));
+                    break;
+                }
+            }
+        }
+    }
+
+    best
 }
 
 /// Stream-split an iPoker XML session/root stream into self-contained single-game XML blocks,
@@ -904,14 +1113,13 @@ pub fn split_hands_stream<R: Read, F: FnMut(String)>(
         }
     };
 
-    let mut feed_line = |raw_line: &str| {
-        let clean_line = raw_line.trim_start_matches('\u{FEFF}');
+    let mut feed_segment = |clean_seg: &str, has_mid_hash: Option<bool>| {
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
-        if clean_line.starts_with("Winamax Poker - Tournament summary") {
+        if clean_seg.starts_with("Winamax Poker - Tournament summary") {
             flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
             return;
         }
-        if let Some((kind, id_opt)) = detect_text_boundary(clean_line) {
+        if let Some((kind, id_opt)) = detect_text_boundary_hint(clean_seg, has_mid_hash) {
             // Special merge 1: 888 "***** ... Game <ID> *****" immediately following "#Game No : <ID>"
             let merge_888 = kind == BoundaryKind::P888Banner
                 && cur_kind == Some(BoundaryKind::P888GameNo)
@@ -933,15 +1141,35 @@ pub fn split_hands_stream<R: Read, F: FnMut(String)>(
         }
 
         if cur_kind.is_some() {
-            if cur.len().saturating_add(clean_line.len() + 1) <= MAX_SINGLE_HAND_BYTES {
+            if cur.len().saturating_add(clean_seg.len() + 1) <= MAX_SINGLE_HAND_BYTES {
                 if !cur.is_empty() {
                     cur.push('\n');
                 }
-                cur.push_str(clean_line);
-                if !clean_line.trim().is_empty() {
+                cur.push_str(clean_seg);
+                if !clean_seg.trim().is_empty() {
                     cur_non_empty_lines += 1;
                 }
             }
+        }
+    };
+
+    let mut feed_line = |raw_line: &str| {
+        let mut seg = raw_line.trim_start_matches('\u{FEFF}');
+        loop {
+            let bytes = seg.as_bytes();
+            let first_hash = if bytes.len() >= 10 {
+                memchr::memchr(b'#', &bytes[1..]).map(|r| r + 1)
+            } else {
+                None
+            };
+            if let Some(split_pos) = find_embedded_hand_boundary_with_hash(seg, first_hash) {
+                let (head, tail) = seg.split_at(split_pos);
+                feed_segment(head, None);
+                seg = tail;
+                continue;
+            }
+            feed_segment(seg, Some(first_hash.is_some()));
+            break;
         }
     };
 
@@ -2642,5 +2870,86 @@ body3
         let xml_hands = split_hands_str(truncated_xml);
         assert_eq!(xml_hands.len(), 1, "unclosed XML <game> must be emitted for quarantine instead of dropped");
         assert!(xml_hands[0].contains("gamecode=\"555\""));
+    }
+
+    #[test]
+    fn splits_midline_glued_headers_for_ps_gg_888_without_breaking_chat() {
+        let glued_ps = "\
+PokerStars Hand #254268039934: Tournament #3865445001, $10+$1 USD Hold'em No Limit - Level I (10/20) - 2025/01/08 15:45:00 ET
+Table '3865445001 1' 6-max Seat #1 is the button
+Seat 1: Hero (1500 in chips)
+Seat 2: Villain (1500 in chips)
+Hero: posts small blind 10
+Villain: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: raises 30 to 40
+Villain: calls 20
+*** FLOP *** [3d 3c Qs]
+Villain: checks
+Hero: bets 30
+Villain: folds
+Uncalled bet (30) returned to Hero
+Hero collected 80 from pot
+*** SUMMARY ***
+Total pot 80 | Rake 0
+Board [3d 3c Qs]PokerStars Hand #254268284323: Tournament #3865445001, $10+$1 USD Hold'em No Limit - Level I (10/20) - 2025/01/08 15:50:23 ET
+Table '3865445001 1' 6-max Seat #2 is the button
+Seat 1: Hero (1540 in chips)
+Seat 2: Villain (1460 in chips)
+Villain: posts small blind 10
+Hero: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [Ah Kh]
+Villain: raises 30 to 40
+Hero: calls 20
+*** FLOP *** [6s Td 6d]
+Hero: checks
+Villain: checks
+*** TURN *** [6s Td 6d] [4c]
+Hero: checks
+Villain: checks
+*** RIVER *** [6s Td 6d 4c] [2d]
+Hero: bets 40
+Villain: folds
+Uncalled bet (40) returned to Hero
+Hero collected 80 from pot
+*** SUMMARY ***
+Total pot 80 | Rake 0
+Board [6s Td 6d 4c 2d]
+";
+        let hands = split_hands_str(glued_ps);
+        assert_eq!(hands.len(), 2, "must split glued PS header after Board [...]");
+        let p1 = crate::parse_hand_auto(&hands[0]).expect("parse first glued PS hand");
+        let p2 = crate::parse_hand_auto(&hands[1]).expect("parse second glued PS hand");
+        assert_eq!(p1.room_hand_id, "254268039934");
+        assert_eq!(p2.room_hand_id, "254268284323");
+        assert_eq!(p1.boards.lens[0], 3, "hand 1 must keep its flop [3d 3c Qs], not inherit hand 2 board");
+        assert_eq!(p2.boards.lens[0], 5, "hand 2 must parse full 5-card board");
+
+        // Glued GGPoker alphanumeric ID (#HD12345:), glued 888 (#Game No : & banner),
+        // glued Winamax (HandId: #), glued ClubGG banner (==========), + chat non-split
+        let glued_mixed = "\
+Poker Hand #HD1001: Hold'em No Limit ($0.50/$1.00) - 2026/01/01 12:00:00
+Villain said, \"PokerStars Hand #999999: funny joke\"
+body1Poker Hand #HD1002: Hold'em No Limit ($0.50/$1.00) - 2026/01/01 12:01:00
+body2#Game No : 888001
+***** 888poker Hand History for Game 888001 *****
+body3***** 888poker Hand History for Game 888002 *****
+body4Winamax Poker - Tournament \"T\" buyIn: 10€ + 1€ level: 1 - HandId: #600-1-1 - Holdem no limit (50/100) - 2026/01/01 12:02:00 UTC
+body5========== 1894398830 ==========
+Hand Detail
+body6
+";
+        let mixed_hands = split_hands_str(glued_mixed);
+        assert_eq!(mixed_hands.len(), 6, "must split all glued formats without splitting inside chat quote: {mixed_hands:#?}");
+        assert!(mixed_hands[0].contains("Villain said, \"PokerStars Hand #999999: funny joke\""));
+        assert!(mixed_hands[1].starts_with("Poker Hand #HD1002:"));
+        assert!(mixed_hands[2].starts_with("#Game No : 888001"));
+        assert!(mixed_hands[2].contains("***** 888poker Hand History for Game 888001 *****"));
+        assert!(mixed_hands[3].starts_with("***** 888poker Hand History for Game 888002 *****"));
+        assert!(mixed_hands[4].starts_with("Winamax Poker - Tournament"));
+        assert!(mixed_hands[5].starts_with("========== 1894398830 =========="));
+        assert!(mixed_hands[5].contains("\nHand Detail\n"));
     }
 }

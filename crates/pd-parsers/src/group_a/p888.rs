@@ -283,10 +283,10 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                         let add = a1.min(rem_stacks[idx]);
                         rem_stacks[idx] -= add;
                         total_put[idx] += add;
-                        max_ante_posted = max_ante_posted.max(a1);
-                        ante_units = ante_units.max(a1);
-                        if a1 > 0 {
-                            let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostAnte, a1);
+                        max_ante_posted = max_ante_posted.max(add);
+                        ante_units = ante_units.max(add);
+                        if add > 0 {
+                            let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostAnte, add);
                             ev.is_allin_marked = rem_stacks[idx] == 0;
                             events.push(ev);
                         }
@@ -297,11 +297,13 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                         street_bet[idx] += add;
                         total_put[idx] += add;
                         if sb_post.is_none() {
-                            sb_post = Some((idx, a1));
+                            sb_post = Some((idx, add));
                         }
-                        let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostSb, a1);
-                        ev.is_allin_marked = rem_stacks[idx] == 0;
-                        events.push(ev);
+                        if add > 0 {
+                            let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostSb, add);
+                            ev.is_allin_marked = rem_stacks[idx] == 0;
+                            events.push(ev);
+                        }
                     }
                     Post888::Bb => {
                         let add = a1.min(rem_stacks[idx]);
@@ -309,11 +311,13 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                         street_bet[idx] += add;
                         total_put[idx] += add;
                         if bb_post.is_none() {
-                            bb_post = Some((idx, a1));
+                            bb_post = Some((idx, add));
                         }
-                        let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostBb, a1);
-                        ev.is_allin_marked = rem_stacks[idx] == 0;
-                        events.push(ev);
+                        if add > 0 {
+                            let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostBb, add);
+                            ev.is_allin_marked = rem_stacks[idx] == 0;
+                            events.push(ev);
+                        }
                     }
                     Post888::Dead => {
                         // a1 = dead part (pot only), a2 = optional live part (counts as street bet)
@@ -321,18 +325,22 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                             let add_d = a1.min(rem_stacks[idx]);
                             rem_stacks[idx] -= add_d;
                             total_put[idx] += add_d;
-                            let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostDead, a1);
-                            ev.is_allin_marked = rem_stacks[idx] == 0;
-                            events.push(ev);
+                            if add_d > 0 {
+                                let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostDead, add_d);
+                                ev.is_allin_marked = rem_stacks[idx] == 0;
+                                events.push(ev);
+                            }
                         }
                         if a2 > 0 {
                             let add_l = a2.min(rem_stacks[idx]);
                             rem_stacks[idx] -= add_l;
                             street_bet[idx] += add_l;
                             total_put[idx] += add_l;
-                            let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostBb, a2);
-                            ev.is_allin_marked = rem_stacks[idx] == 0;
-                            events.push(ev);
+                            if add_l > 0 {
+                                let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostBb, add_l);
+                                ev.is_allin_marked = rem_stacks[idx] == 0;
+                                events.push(ev);
+                            }
                         }
                     }
                 }

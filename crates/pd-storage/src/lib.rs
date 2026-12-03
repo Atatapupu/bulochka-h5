@@ -7428,4 +7428,87 @@ mod tests {
             sum.card_overlays_live
         );
     }
+
+    #[test]
+    fn quarantine_dedup_handles_legacy_fp0_truncation_and_changed_reason() {
+        let tmp = TempDbDir::new("q_dedup_legacy_fp0");
+        let long_body = "Hero: posts small blind 10\n".repeat(120); // > 3000 bytes
+        let full_ps = format!(
+            "PokerStars Hand #254169777228: Tournament #999, $20+$2 USD Hold'em No Limit - Level I (10/20) - 2025/01/08 15:50:23 ET\n{long_body}"
+        );
+        let full_headerless = format!("corrupt headerless chunk start\n{long_body}");
+
+        {
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            let rec1 = db
+                .ingest_hands(
+                    "pack1.txt",
+                    Vec::new(),
+                    vec![
+                        (
+                            "pokerstars".to_string(),
+                            full_ps.clone(),
+                            QuarantineReason::ChipImbalance {
+                                imbalance_units: 100,
+                                bb_units: 10_000,
+                            },
+                        ),
+                        (
+                            "unknown".to_string(),
+                            full_headerless.clone(),
+                            QuarantineReason::ParseError("old reason".into()),
+                        ),
+                    ],
+                )
+                .unwrap();
+            assert_eq!(rec1.hands_quarantined, 2);
+        }
+
+        // Simulate legacy 5.0.40 database rows: fingerprint = 0, room_hint = "unknown",
+        // old reason, keeping the persisted 2048-byte truncated raw_snippet ending with "...[see quarantine jsonl]".
+        {
+            let conn = rusqlite::Connection::open(tmp.path().join("meta.sqlite")).unwrap();
+            let snip1: String = conn
+                .query_row("SELECT raw_snippet FROM quarantine_log WHERE id = 1", [], |r| r.get(0))
+                .unwrap();
+            assert!(snip1.ends_with("...[see quarantine jsonl]"));
+            conn.execute(
+                "UPDATE quarantine_log SET fingerprint = 0, room_hint = 'unknown', reason = 'chip conservation failed' WHERE id = 1",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE quarantine_log SET fingerprint = 0, room_hint = 'unknown', reason = 'old headerless err' WHERE id = 2",
+                [],
+            )
+            .unwrap();
+        }
+
+        // Re-open DB (as on 5.0.48) and re-import the exact same hands with NEW reasons and full 4096+ snippets.
+        let mut db2 = Database::open_or_create(tmp.path()).unwrap();
+        let rec2 = db2
+            .ingest_hands(
+                "pack1.txt",
+                Vec::new(),
+                vec![
+                    (
+                        "pokerstars".to_string(),
+                        full_ps,
+                        QuarantineReason::InvalidAction("TURN header without preceding FLOP on board 0".into()),
+                    ),
+                    (
+                        "unknown".to_string(),
+                        full_headerless,
+                        QuarantineReason::ParseError("new headerless err".into()),
+                    ),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            rec2.hands_quarantined, 0,
+            "re-importing same broken hands must never duplicate legacy fp=0 or changed-reason entries"
+        );
+        let summary = db2.stats_summary().unwrap();
+        assert_eq!(summary.quarantined_hands, 2);
+    }
 }

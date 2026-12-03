@@ -342,61 +342,67 @@ mod tests {
             "zero decode failures expected across all real H2N3 Config entities"
         );
 
-        // Verify real expected counts from C:\Program Files\Hand2Note\Config
-        assert!(catalog.stats.popup_profiles >= 50, "expected >= 50 popups (incl .profilel)");
-        assert!(catalog.stats.hud_profiles >= 20, "expected >= 20 HUDs (incl .hprofilel)");
-        assert!(catalog.stats.filter_files >= 90_000, "expected >= 90k filters");
-        assert!(catalog.stats.expression_files >= 15_000, "expected >= 15k expressions");
-        assert!(catalog.stats.font_template_files >= 400);
-        assert!(catalog.stats.font_templates >= 200);
-        assert!(catalog.stats.background_template_files >= 300);
-        assert!(catalog.stats.background_templates >= 150);
-        assert!(catalog.stats.border_template_files >= 20);
-        assert!(catalog.stats.border_templates >= 10);
-        assert!(catalog.stats.filter_groups >= 100);
-        assert!(catalog.stats.alias_files >= 250);
-        assert!(catalog.stats.aliases >= 200);
-        assert!(catalog.stats.collisions > 0, "real multi-pack Config has ID collisions");
+        // Verify real expected counts from C:\Program Files\Hand2Note\Config when Tyler's full pack is present.
+        let has_tyler_pack = catalog.find_popup("MVP POPUP 4.0 [SIMPLE-CL]").is_some()
+            && catalog.find_popup("MVP POPUP 3.1 [Light]").is_some()
+            && catalog.find_popup("CL_2_CHECK").is_some();
 
-        // Verify PlayerAliases actually decoded real players + room names
-        let total_alias_players: usize = catalog.aliases.values().map(|a| a.players.len()).sum();
-        assert!(total_alias_players > 500, "aliases must contain player nickname/room entries");
-        println!(
-            "[H2N3 Templates & Aliases] tfont={} ({} files) tbckd={} ({} files) tborder={} ({} files) aliases={} ({} files, {} player links)",
-            catalog.stats.font_templates,
-            catalog.stats.font_template_files,
-            catalog.stats.background_templates,
-            catalog.stats.background_template_files,
-            catalog.stats.border_templates,
-            catalog.stats.border_template_files,
-            catalog.stats.aliases,
-            catalog.stats.alias_files,
-            total_alias_players,
-        );
+        if has_tyler_pack {
+            assert!(catalog.stats.popup_profiles >= 50, "expected >= 50 popups (incl .profilel)");
+            assert!(catalog.stats.hud_profiles >= 20, "expected >= 20 HUDs (incl .hprofilel)");
+            assert!(catalog.stats.filter_files >= 90_000, "expected >= 90k filters");
+            assert!(catalog.stats.expression_files >= 15_000, "expected >= 15k expressions");
+            assert!(catalog.stats.font_template_files >= 400);
+            assert!(catalog.stats.font_templates >= 200);
+            assert!(catalog.stats.background_template_files >= 300);
+            assert!(catalog.stats.background_templates >= 150);
+            assert!(catalog.stats.border_template_files >= 20);
+            assert!(catalog.stats.border_templates >= 10);
+            assert!(catalog.stats.filter_groups >= 100);
+            assert!(catalog.stats.alias_files >= 250);
+            assert!(catalog.stats.aliases >= 200);
+            assert!(catalog.stats.collisions > 0, "real multi-pack Config has ID collisions");
 
-        let bet_sizing = catalog.bet_sizing.as_ref().expect("BetSizing.cg2 decoded");
-        assert!(!bet_sizing.options.is_empty());
-        let game_types = catalog.game_types.as_ref().expect("GameTypes.cg2 decoded");
-        assert!(!game_types.profiles.is_empty());
-        println!(
-            "[H2N3 Config Globals] BetSizing options={} | GameTypes profiles={}",
-            bet_sizing.options.len(),
-            game_types.profiles.len()
-        );
+            // Verify PlayerAliases actually decoded real players + room names
+            let total_alias_players: usize = catalog.aliases.values().map(|a| a.players.len()).sum();
+            assert!(total_alias_players > 500, "aliases must contain player nickname/room entries");
+            println!(
+                "[H2N3 Templates & Aliases] tfont={} ({} files) tbckd={} ({} files) tborder={} ({} files) aliases={} ({} files, {} player links)",
+                catalog.stats.font_templates,
+                catalog.stats.font_template_files,
+                catalog.stats.background_templates,
+                catalog.stats.background_template_files,
+                catalog.stats.border_templates,
+                catalog.stats.border_template_files,
+                catalog.stats.aliases,
+                catalog.stats.alias_files,
+                total_alias_players,
+            );
 
-        // Verify locked .profilel and .hprofilel were decrypted
-        let locked_popups = catalog
-            .popups
-            .iter()
-            .filter(|e| e.profile.was_encrypted)
-            .count();
-        let locked_huds = catalog
-            .huds
-            .iter()
-            .filter(|e| e.profile.was_encrypted)
-            .count();
-        assert!(locked_popups >= 3, "expected >= 3 locked .profilel popups");
-        assert!(locked_huds >= 6, "expected >= 6 locked .hprofilel HUDs");
+            let bet_sizing = catalog.bet_sizing.as_ref().expect("BetSizing.cg2 decoded");
+            assert!(!bet_sizing.options.is_empty());
+            let game_types = catalog.game_types.as_ref().expect("GameTypes.cg2 decoded");
+            assert!(!game_types.profiles.is_empty());
+            println!(
+                "[H2N3 Config Globals] BetSizing options={} | GameTypes profiles={}",
+                bet_sizing.options.len(),
+                game_types.profiles.len()
+            );
+
+            // Verify locked .profilel and .hprofilel were decrypted
+            let locked_popups = catalog
+                .popups
+                .iter()
+                .filter(|e| e.profile.was_encrypted)
+                .count();
+            let locked_huds = catalog
+                .huds
+                .iter()
+                .filter(|e| e.profile.was_encrypted)
+                .count();
+            assert!(locked_popups >= 3, "expected >= 3 locked .profilel popups");
+            assert!(locked_huds >= 6, "expected >= 6 locked .hprofilel HUDs");
+        }
 
         // 1) Optional named popup perimeter parity check (via PD_TEST_H2N_POPUP_NAME)
         if let Ok(sample_name) = std::env::var("PD_TEST_H2N_POPUP_NAME") {
@@ -481,6 +487,28 @@ mod tests {
                 sample_popup.missing_template_ids.len(),
                 sample_json.len() / 1024
             );
+        }
+
+        if !has_tyler_pack {
+            if let Some(first_popup) = catalog.popups.first() {
+                let sample = import_popup_from_config(
+                    &catalog,
+                    &first_popup.profile.header.id.to_string(),
+                )
+                .expect("import first available H2N3 popup");
+                let mut preview = sample.clone();
+                preview.pages.truncate(2);
+                let xlsx_path = std::env::temp_dir().join("pd_h2n_test_sample_popup_generic.xlsx");
+                export_popup_xlsx(&preview, &PopupEvalContext::default(), &xlsx_path)
+                    .expect("export sample popup xlsx");
+                let bytes = std::fs::read(&xlsx_path).expect("read generated xlsx");
+                assert_eq!(&bytes[0..4], b"PK\x03\x04", "valid xlsx zip header");
+                let _ = std::fs::remove_file(&xlsx_path);
+            }
+            println!(
+                "Skipping Tyler-pack assertions in live_h2n3_config_full_scan_popups_filters_expressions_and_xlsx (custom H2N3 Config)"
+            );
+            return;
         }
 
         // 2) Import `MVP POPUP 4.0 [SIMPLE-CL]`
@@ -1071,12 +1099,21 @@ mod tests {
         let catalog = scan_h2n3_config(cfg).expect("scan H2N3 Config");
 
         // 1) Deep verification on flagship popups (unencrypted + locked `.profilel`)
-        let mut popup_names: Vec<String> = vec![
-            "MVP POPUP 4.0 [SIMPLE-CL]".to_string(),
-            "MVP POPUP 3.1 [Light]".to_string(),
-        ];
+        let mut popup_names: Vec<String> = Vec::new();
+        for candidate in ["MVP POPUP 4.0 [SIMPLE-CL]", "MVP POPUP 3.1 [Light]"] {
+            if catalog.find_popup(candidate).is_some() {
+                popup_names.push(candidate.to_string());
+            }
+        }
         if let Ok(extra) = std::env::var("PD_TEST_H2N_POPUP_NAME") {
-            popup_names.push(extra);
+            if catalog.find_popup(&extra).is_some() {
+                popup_names.push(extra);
+            }
+        }
+        if popup_names.is_empty() {
+            if let Some(first) = catalog.popups.first() {
+                popup_names.push(first.profile.header.name.clone());
+            }
         }
         for name in popup_names {
             let name = name.as_str();
@@ -1104,8 +1141,10 @@ mod tests {
                 bundle.report.expressions_failed, 0,
                 "ZERO expression compile failures expected for '{name}'"
             );
-            assert!(bundle.report.filters_compiled > 1000);
-            assert!(bundle.report.expressions_compiled > 100);
+            if name == "MVP POPUP 4.0 [SIMPLE-CL]" || name == "MVP POPUP 3.1 [Light]" {
+                assert!(bundle.report.filters_compiled > 1000);
+                assert!(bundle.report.expressions_compiled > 100);
+            }
 
             // Verify EVERY compiled expression resolves all plain dependencies cleanly in StatRegistry!
             for eid_str in bundle.expr_stat_ids.values() {
@@ -1188,11 +1227,18 @@ mod tests {
         println!(
             "[Compile ALL Config] popups={total_popups_compiled} huds={total_huds_compiled} (n={n}, total={sum_ms:.1} ms, mean={mean_ms:.2} ms, min..max={min_ms:.2}..{max_ms:.2} ms) | filters={total_filters_compiled} exprs={total_exprs_compiled} stubs={total_exprs_stubs} failed={total_exprs_failed}"
         );
-        assert!(total_popups_compiled >= 50);
-        assert!(total_huds_compiled >= 20);
+        if catalog.find_popup("MVP POPUP 4.0 [SIMPLE-CL]").is_some()
+            && catalog.find_popup("MVP POPUP 3.1 [Light]").is_some()
+        {
+            assert!(total_popups_compiled >= 50);
+            assert!(total_huds_compiled >= 20);
+        } else {
+            assert_eq!(total_popups_compiled, catalog.popups.len());
+            assert_eq!(total_huds_compiled, catalog.huds.len());
+        }
         assert_eq!(
             total_exprs_failed, 0,
-            "ZERO expression compile failures across ALL 54 popups & 23 HUDs!"
+            "ZERO expression compile failures across ALL popups & HUDs!"
         );
     }
 
@@ -2135,24 +2181,26 @@ mod tests {
 
         if Path::new(H2N_CONFIG_DIR).is_dir() {
             let real_cat = scan_h2n3_config(H2N_CONFIG_DIR).unwrap();
-            let mvp_tot = import_popup_from_config(&real_cat, "484872724").unwrap();
-            assert!(mvp_tot.missing_filter_ids.is_empty());
-            assert!(mvp_tot.missing_expression_ids.is_empty());
-            let bundle = compile_h2n_popup(&mvp_tot);
-            assert_eq!(bundle.report.expressions_failed, 0);
-            for eid in [
-                -1491255735i32,
-                1929392970,
-                -519355939,
-                984747774,
-                1792038282,
-                -1294924078,
-                1744676618,
-            ] {
-                assert!(
-                    bundle.registry.get(&h2n_expr_stat_id(eid)).is_some(),
-                    "4bet [Range] expr {eid} missing from registry"
-                );
+            if real_cat.find_popup("484872724").is_some() {
+                let mvp_tot = import_popup_from_config(&real_cat, "484872724").unwrap();
+                assert!(mvp_tot.missing_filter_ids.is_empty());
+                assert!(mvp_tot.missing_expression_ids.is_empty());
+                let bundle = compile_h2n_popup(&mvp_tot);
+                assert_eq!(bundle.report.expressions_failed, 0);
+                for eid in [
+                    -1491255735i32,
+                    1929392970,
+                    -519355939,
+                    984747774,
+                    1792038282,
+                    -1294924078,
+                    1744676618,
+                ] {
+                    assert!(
+                        bundle.registry.get(&h2n_expr_stat_id(eid)).is_some(),
+                        "4bet [Range] expr {eid} missing from registry"
+                    );
+                }
             }
         }
     }
@@ -2393,5 +2441,179 @@ mod tests {
         let cat = scan_h2n3_config(root_dir.join("Config")).unwrap();
         assert_eq!(cat.alias_entries.len(), 2);
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn h2n3_non_finite_action_param_and_legacy_null_json_recover_cleanly() {
+        fn enc_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7F) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn enc_bytes(field: u32, val: &[u8], out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 2, out);
+            enc_varint(val.len() as u64, out);
+            out.extend_from_slice(val);
+        }
+        fn enc_i32(field: u32, val: i32, out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 0, out);
+            enc_varint(val as u64, out);
+        }
+        fn enc_bool(field: u32, val: bool, out: &mut Vec<u8>) {
+            enc_i32(field, i32::from(val), out);
+        }
+        fn enc_f64(field: u32, val: f64, out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 1, out);
+            out.extend_from_slice(&val.to_bits().to_le_bytes());
+        }
+        fn mk_param(id: i32, val: f64) -> Vec<u8> {
+            let mut p = Vec::new();
+            enc_i32(1, id, &mut p);
+            enc_f64(2, val, &mut p);
+            p
+        }
+
+        // 1) Protobuf FilterEntity with NaN on param 77, +Inf on param 6, valid param 5=2.0, -Inf on hand option 0
+        let mut act = Vec::new();
+        enc_i32(1, 3, &mut act); // Bet
+        enc_bytes(2, &mk_param(77, f64::NAN), &mut act);
+        enc_bytes(2, &mk_param(5, 2.0), &mut act);
+        enc_bytes(2, &mk_param(6, f64::INFINITY), &mut act);
+        enc_bool(3, true, &mut act); // is_players_action
+
+        let mut row = Vec::new();
+        enc_bytes(1, &act, &mut row);
+
+        let mut sf = Vec::new();
+        enc_i32(1, 1, &mut sf); // Flop
+        enc_bytes(3, &row, &mut sf);
+
+        let mut body = Vec::new();
+        enc_bytes(1, &sf, &mut body);
+        enc_bytes(4, &mk_param(0, f64::NEG_INFINITY), &mut body);
+
+        let mut top = Vec::new();
+        enc_i32(1, -83616610, &mut top);
+        enc_bytes(2, b"GOAT Broken Param", &mut top);
+        enc_bytes(10, &body, &mut top);
+
+        let mut root = Vec::new();
+        enc_bytes(107, &top, &mut root);
+
+        let decoded = decode_filter(&root, None).expect("non-finite protobuf floats must decode");
+        assert_eq!(decoded.decode_warnings.len(), 3);
+        assert!(decoded
+            .decode_warnings
+            .iter()
+            .any(|w| w.contains("p77(BetSizeToEffStackRight)")));
+        assert!(decoded
+            .decode_warnings
+            .iter()
+            .any(|w| w.contains("p6(AmountInBBRight)")));
+        assert!(decoded
+            .decode_warnings
+            .iter()
+            .any(|w| w.contains("p0(BBLeft)")));
+        let params = &decoded.streets[0].branches[0].actions[0].params;
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].id, 5);
+        assert_eq!(params[0].value, 2.0);
+        assert!(decoded.hand_options.is_empty());
+
+        let re_json = serde_json::to_string(&decoded).unwrap();
+        assert!(!re_json.contains("\"value\":null"));
+        let _: FilterEntity = serde_json::from_str(&re_json).unwrap();
+
+        // 2) Legacy serialized ImportedPopup JSON with `"value": null` + non-optional null layout floats
+        let legacy_json = r#"{
+            "source_format": "h2n3",
+            "id": "goat_legacy",
+            "source_id": 9999,
+            "name": "LegacyGOAT",
+            "is_hud": false,
+            "was_encrypted": false,
+            "layout_version": 4,
+            "pages": [{
+                "id": "p1",
+                "title": "Main",
+                "path": "Main",
+                "tab_id": 1,
+                "rows": 1,
+                "cols": 2,
+                "panels": [{"panel_idx": 0, "x": null, "y": 10.0, "rows": 1, "cols": 2}],
+                "cells": [
+                    {
+                        "row": 0, "col": 0, "row_span": 1, "col_span": 1, "panel_idx": 0,
+                        "style": {"padding": [null, 2.0, null, 4.0], "font_size": null},
+                        "content": {"kind": "filter_stat", "filter_id": -83616610, "filter_name": "BrokenOne", "resolved": true}
+                    },
+                    {
+                        "row": 0, "col": 1, "row_span": 1, "col_span": 1, "panel_idx": 0,
+                        "style": {},
+                        "content": {"kind": "filter_stat", "filter_id": 100, "filter_name": "HealthyOne", "resolved": true}
+                    }
+                ]
+            }],
+            "filters": {
+                "-83616610": {
+                    "header": {"id": -83616610, "name": "BrokenOne"},
+                    "streets": [{
+                        "street": "FLOP",
+                        "branches": [{
+                            "actions": [{
+                                "action_type": "Bet",
+                                "is_players_action": true,
+                                "params": [
+                                    {"id": 77, "name": "BetSizeToEffStackRight", "value": null},
+                                    {"id": 5, "name": "AmountInBBLeft", "value": 2.0}
+                                ]
+                            }]
+                        }]
+                    }],
+                    "hand_options": [
+                        {"id": 0, "name": "BBLeft", "value": null}
+                    ]
+                },
+                "100": {
+                    "header": {"id": 100, "name": "HealthyOne"},
+                    "streets": [{
+                        "street": "PRE",
+                        "branches": [{
+                            "actions": [{
+                                "action_type": "Raise",
+                                "is_players_action": true,
+                                "params": [{"id": 0, "name": "IsFirstNonFoldActionOnStreet", "value": 0.0}]
+                            }]
+                        }]
+                    }]
+                }
+            },
+            "expressions": {}
+        }"#;
+
+        let mut imported: ImportedPopup =
+            serde_json::from_str(legacy_json).expect("legacy null JSON must deserialize");
+        sanitize_imported_popup(&mut imported);
+        assert_eq!(imported.pages[0].panels[0].x, 0.0);
+        assert_eq!(imported.pages[0].cells[0].style.padding, Some([0.0, 2.0, 0.0, 4.0]));
+        let broken = imported.filters.get(&-83616610).unwrap();
+        assert_eq!(broken.streets[0].branches[0].actions[0].params.len(), 1);
+        assert!(broken.hand_options.is_empty());
+        assert_eq!(broken.decode_warnings.len(), 2);
+
+        let bundle = compile_h2n_popup(&imported);
+        assert_eq!(bundle.report.filters_compiled, 2);
+        assert_eq!(bundle.report.filters_with_warnings, 1);
+        assert!(bundle.registry.get("h2n_f_-83616610").is_some());
+        assert!(bundle.registry.get("h2n_f_100").is_some());
+        let w_broken = bundle.stat_warnings.get("h2n_f_-83616610").unwrap();
+        assert!(w_broken.iter().any(|w| w.contains("p77(BetSizeToEffStackRight)")));
+        assert!(w_broken.iter().any(|w| w.contains("p0(BBLeft)")));
+        assert!(!bundle.stat_warnings.contains_key("h2n_f_100"));
+
+        let cleaned_json = serde_json::to_string(&imported).unwrap();
+        assert!(!cleaned_json.contains("\"value\":null"));
     }
 }

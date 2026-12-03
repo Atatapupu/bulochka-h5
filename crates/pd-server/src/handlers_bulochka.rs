@@ -1200,28 +1200,19 @@ pub fn migrate_inactive_db_study_data_if_needed(
     Ok((0, 0))
 }
 
-struct StudyMigrateFlightGuard<'a>(&'a std::sync::atomic::AtomicBool);
-impl Drop for StudyMigrateFlightGuard<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
 pub fn ensure_all_known_study_dbs_migrated(state: &AppState) {
     if state.legacy_study_dbs_migrated.load(Ordering::Acquire)
         || state.auto_import.shutdown.load(Ordering::Relaxed)
     {
         return;
     }
-    if state
-        .legacy_study_migrate_in_flight
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
+    let _migrate_guard = state
+        .legacy_study_migrate_mu
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state.legacy_study_dbs_migrated.load(Ordering::Acquire)
+        || state.auto_import.shutdown.load(Ordering::Relaxed)
     {
-        return;
-    }
-    let _flight_guard = StudyMigrateFlightGuard(&state.legacy_study_migrate_in_flight);
-    if state.legacy_study_dbs_migrated.load(Ordering::Acquire) {
         return;
     }
 

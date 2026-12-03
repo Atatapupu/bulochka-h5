@@ -5317,7 +5317,10 @@ impl HandScratch {
             if st_u8 == Street::Meta as u8 {
                 continue;
             }
-            if st_u8 > opts.max_street {
+            let invalid_legacy_street = st_u8 < 4
+                && (st_u8 < cur_street
+                    || (st_u8 > 0 && hand.board_lens[0] < st_u8 + 2));
+            if st_u8 > opts.max_street || invalid_legacy_street {
                 if cur_street < 4 {
                     self.nb_street[cur_street as usize] = n_bets;
                     if (hero_seat as usize) < 16 {
@@ -5476,6 +5479,16 @@ impl HandScratch {
             if !act.is_decision() || st_u8 >= 4 {
                 continue;
             }
+            if act == ActionKind::Fold
+                && (ev.flags & ev_flags::SYNTHESIZED_FOLD) != 0
+                && (allin[s] || ev.own_stack_before == 0)
+            {
+                folded[s] = true;
+                if seat == hero_seat && hero_folded_on_street == 0xFF {
+                    hero_folded_on_street = st_u8;
+                }
+                continue;
+            }
 
             let st = Street::from_u8(st_u8);
             let st_i = st_u8 as usize;
@@ -5572,7 +5585,9 @@ impl HandScratch {
             let is_full_raise = is_aggr_act && !is_incomplete_ai;
 
             // Record Hero decision context strictly BEFORE mutating state for this event
-            if seat == hero_seat {
+            // (guard postflop on `SAW_FLOP` so legacy pre-5.0.46 DBs missing a FLOP header never leak into batched postflop stats)
+            if seat == hero_seat && (st_u8 == 0 || (player.preflop_flags & pf_flags::SAW_FLOP) != 0)
+            {
                 if st_u8 == 0 {
                     self.acted_pre = true;
                 } else if st_u8 == 1 {

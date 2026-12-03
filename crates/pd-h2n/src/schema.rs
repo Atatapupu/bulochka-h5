@@ -323,7 +323,9 @@ impl BorderType {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BorderOptions {
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub edge_value: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<String>,
@@ -331,6 +333,7 @@ pub struct BorderOptions {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FontOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub font_size: Option<f64>,
@@ -347,10 +350,15 @@ pub struct FontOptions {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Thickness {
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub left: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub top: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub right: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub bottom: f64,
 }
 
@@ -481,10 +489,15 @@ pub struct StatPage {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RectF64 {
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub x: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub y: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub width: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub height: f64,
 }
 
@@ -827,6 +840,7 @@ pub struct ActionParam {
     pub id: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "de_f64_or_nan")]
     pub value: f64,
 }
 
@@ -882,6 +896,7 @@ pub struct HandOptionParam {
     pub id: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, deserialize_with = "de_f64_or_nan")]
     pub value: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decoded_positions: Vec<String>,
@@ -968,6 +983,8 @@ pub struct FilterEntity {
     pub is_auto_description_hidden: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub was_encrypted: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decode_warnings: Vec<String>,
 }
 
 impl FilterEntity {
@@ -1202,7 +1219,11 @@ pub struct ResolvedCellStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub border_width: Option<f64>,
     /// Cell padding `[top, right, bottom, left]` in px from H2N3 WPF `StatsTableCell.padding`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_opt_padding"
+    )]
     pub padding: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub color_ranges: Vec<ResolvedColorBand>,
@@ -1279,9 +1300,12 @@ pub enum ImportedCellKind {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ImportedPanelMeta {
     pub panel_idx: u16,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub x: f64,
+    #[serde(deserialize_with = "de_f64_or_zero")]
     pub y: f64,
     pub rows: u32,
     pub cols: u32,
@@ -1411,4 +1435,39 @@ fn is_zero_u16(v: &u16) -> bool {
 #[inline]
 fn default_one_u32() -> u32 {
     1
+}
+
+fn de_f64_or_zero<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Option<f64> = Option::deserialize(deserializer)?;
+    Ok(match v {
+        Some(x) if x.is_finite() => x,
+        _ => 0.0,
+    })
+}
+
+fn de_f64_or_nan<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Option<f64> = Option::deserialize(deserializer)?;
+    Ok(match v {
+        Some(x) if x.is_finite() => x,
+        _ => f64::NAN,
+    })
+}
+
+fn de_opt_padding<'de, D>(deserializer: D) -> Result<Option<[f64; 4]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v: Option<[Option<f64>; 4]> = Option::deserialize(deserializer)?;
+    Ok(v.map(|arr| {
+        arr.map(|item| match item {
+            Some(x) if x.is_finite() => x,
+            _ => 0.0,
+        })
+    }))
 }

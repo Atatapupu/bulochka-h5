@@ -24,6 +24,21 @@ fn static_parsers() -> &'static [Box<dyn RoomParser>] {
     PARSERS.get_or_init(all_parsers)
 }
 
+/// Detect canonical room slug (`"PokerStars"`, `"GGPoker"`, ...) from a raw hand snippet even when
+/// full parsing later fails, falling back to `"unknown"` only if no room matches.
+pub fn detect_room_hint(raw_hand: &str) -> &'static str {
+    let trimmed = raw_hand.trim();
+    if trimmed.is_empty() {
+        return "unknown";
+    }
+    for p in static_parsers() {
+        if p.can_parse(trimmed) {
+            return p.room().as_str();
+        }
+    }
+    "unknown"
+}
+
 /// Auto-detect room and parse a single raw hand text block into `RawParsedHand`.
 pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let trimmed = raw_hand.trim();

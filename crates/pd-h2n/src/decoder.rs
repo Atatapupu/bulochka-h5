@@ -161,29 +161,36 @@ fn decode_range_field(parent: &ProtoMessage<'_>, field: u32) -> Result<Option<Ra
     Ok(parent.submessage(field)?.map(|m| decode_range(&m)))
 }
 
+#[inline]
+fn finite_f64_or_zero(msg: &ProtoMessage<'_>, field: u32) -> f64 {
+    msg.f64_opt(field)
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0)
+}
+
 fn decode_thickness(msg: &ProtoMessage<'_>) -> Thickness {
     Thickness {
-        left: msg.f64_or_zero(1),
-        top: msg.f64_or_zero(2),
-        right: msg.f64_or_zero(3),
-        bottom: msg.f64_or_zero(4),
+        left: finite_f64_or_zero(msg, 1),
+        top: finite_f64_or_zero(msg, 2),
+        right: finite_f64_or_zero(msg, 3),
+        bottom: finite_f64_or_zero(msg, 4),
     }
 }
 
 fn decode_font_options(msg: &ProtoMessage<'_>) -> FontOptions {
     FontOptions {
-        font_size: msg.f64_opt(1),
+        font_size: msg.f64_opt(1).filter(|v| v.is_finite()),
         foreground: msg.string_opt(2),
         is_bold: msg.bool_or_false(3),
         is_underlined: msg.bool_or_false(4),
-        underline_offset: msg.f64_opt(5),
-        underline_opacity: msg.f64_opt(6),
+        underline_offset: msg.f64_opt(5).filter(|v| v.is_finite()),
+        underline_opacity: msg.f64_opt(6).filter(|v| v.is_finite()),
     }
 }
 
 fn decode_border_options(msg: &ProtoMessage<'_>) -> BorderOptions {
     BorderOptions {
-        edge_value: msg.f64_or_zero(1),
+        edge_value: finite_f64_or_zero(msg, 1),
         brush: msg.string_opt(2),
         border_type: BorderType::from_i32(msg.i32_or_zero(3)),
     }
@@ -533,10 +540,10 @@ fn decode_stats_table(msg: &ProtoMessage<'_>) -> Result<StatsTable, DecodeError>
 
 fn decode_rect(msg: &ProtoMessage<'_>) -> RectF64 {
     RectF64 {
-        x: msg.f64_or_zero(1),
-        y: msg.f64_or_zero(2),
-        width: msg.f64_or_zero(3),
-        height: msg.f64_or_zero(4),
+        x: finite_f64_or_zero(msg, 1),
+        y: finite_f64_or_zero(msg, 2),
+        width: finite_f64_or_zero(msg, 3),
+        height: finite_f64_or_zero(msg, 4),
     }
 }
 
@@ -767,18 +774,32 @@ fn decode_hand_strength(msg: &ProtoMessage<'_>) -> Result<HandStrengthFilter, Pr
     })
 }
 
-fn decode_action_in_filter(msg: &ProtoMessage<'_>) -> Result<ActionInFilter, ProtoError> {
+fn decode_action_in_filter(
+    msg: &ProtoMessage<'_>,
+    decode_warnings: &mut Vec<String>,
+) -> Result<ActionInFilter, ProtoError> {
     let action_type = H2nActionType::from_i32(msg.i32_or_zero(1));
     let mut params = Vec::new();
     for pf in msg.all(2) {
         let pm = pf.as_message()?;
         let id = pm.i32_or_zero(1);
-        let value = pm.f64_or_zero(2);
-        params.push(ActionParam {
-            id,
-            name: action_param_name(id).map(str::to_string),
-            value,
-        });
+        let name = action_param_name(id).map(str::to_string);
+        let value = match pm.f64_opt(2) {
+            Some(raw) if !raw.is_finite() => {
+                let w = format!(
+                    "non_finite:action_param:p{}({})",
+                    id,
+                    name.as_deref().unwrap_or("param")
+                );
+                if !decode_warnings.contains(&w) {
+                    decode_warnings.push(w);
+                }
+                continue;
+            }
+            Some(raw) => raw,
+            None => 0.0,
+        };
+        params.push(ActionParam { id, name, value });
     }
     let is_players_action = msg.bool_or_false(3);
     let mut stat_ranges = Vec::new();
@@ -850,6 +871,7 @@ pub fn decode_filter(raw: &[u8], path: Option<&Path>) -> Result<FilterEntity, De
         .submessage(10)?
         .ok_or(DecodeError::MissingEntityContainer(10))?;
 
+    let mut decode_warnings = Vec::new();
     let mut streets = Vec::new();
     for sf in body.all(1) {
         let sm = sf.as_message()?;
@@ -867,7 +889,7 @@ pub fn decode_filter(raw: &[u8], path: Option<&Path>) -> Result<FilterEntity, De
             let mut actions = Vec::new();
             for af in rm.all(1) {
                 let am = af.as_message()?;
-                actions.push(decode_action_in_filter(&am)?);
+                actions.push(decode_action_in_filter(&am, &mut decode_warnings)?);
             }
             branches.push(ActionRow { actions });
         }
@@ -888,15 +910,30 @@ pub fn decode_filter(raw: &[u8], path: Option<&Path>) -> Result<FilterEntity, De
     for hf in body.all(4) {
         let hm = hf.as_message()?;
         let id = hm.i32_or_zero(1);
-        let value = hm.f64_or_zero(2);
-        let decoded_positions = if id == 17 && value.is_finite() && value >= 0.0 {
+        let name = hand_option_name(id).map(str::to_string);
+        let value = match hm.f64_opt(2) {
+            Some(raw) if !raw.is_finite() => {
+                let w = format!(
+                    "non_finite:hand_option:p{}({})",
+                    id,
+                    name.as_deref().unwrap_or("option")
+                );
+                if !decode_warnings.contains(&w) {
+                    decode_warnings.push(w);
+                }
+                continue;
+            }
+            Some(raw) => raw,
+            None => 0.0,
+        };
+        let decoded_positions = if id == 17 && value >= 0.0 {
             decode_position_mask(value as u32)
         } else {
             Vec::new()
         };
         hand_options.push(HandOptionParam {
             id,
-            name: hand_option_name(id).map(str::to_string),
+            name,
             value,
             decoded_positions,
         });
@@ -930,6 +967,7 @@ pub fn decode_filter(raw: &[u8], path: Option<&Path>) -> Result<FilterEntity, De
         build_second_diagram,
         is_auto_description_hidden,
         was_encrypted: payload.was_encrypted,
+        decode_warnings,
     })
 }
 

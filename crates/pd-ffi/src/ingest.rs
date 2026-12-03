@@ -76,7 +76,11 @@ pub fn import_path_into_db_with_cancel(
                 }
                 Err(reason) => {
                     let snippet: String = raw_text.chars().take(512).collect();
-                    quarantined.push(("unknown".to_string(), snippet, reason));
+                    quarantined.push((
+                        pd_parsers::detect_room_hint(&raw_text).to_string(),
+                        snippet,
+                        reason,
+                    ));
                 }
             }
         }

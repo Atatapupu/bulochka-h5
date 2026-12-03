@@ -1128,3 +1128,171 @@ Total pot 500 | Rake 0
         .expect_err("TURN appearing before FLOP must fail parser validation for quarantine");
     assert!(matches!(err, QuarantineReason::InvalidAction(_)));
 }
+
+#[test]
+fn ps_et_timezone_respects_us_eastern_dst_and_888_clamps_ante_allin() {
+    use crate::group_a::ps_common::parse_ymd_hms_tz;
+
+    // 1. Winter EST (-5h): 2025/01/08 15:50:23 ET -> 20:50:23 UTC == 1736369423
+    assert_eq!(
+        parse_ymd_hms_tz("2025/01/08 15:50:23", Some("ET")),
+        1_736_369_423
+    );
+    // Summer EDT (-4h): 2025/07/15 15:50:23 ET -> 19:50:23 UTC
+    assert_eq!(
+        parse_ymd_hms_tz("2025/07/15 15:50:23", Some("ET")),
+        parse_ymd_hms_tz("2025/07/15 19:50:23", Some("UTC"))
+    );
+    // Spring forward 2025-03-09 at 02:00
+    assert_eq!(
+        parse_ymd_hms_tz("2025/03/09 01:59:59", Some("ET")),
+        parse_ymd_hms_tz("2025/03/09 06:59:59", Some("UTC"))
+    );
+    assert_eq!(
+        parse_ymd_hms_tz("2025/03/09 03:00:00", Some("ET")),
+        parse_ymd_hms_tz("2025/03/09 07:00:00", Some("UTC"))
+    );
+    // Fall back 2025-11-02 at 02:00
+    assert_eq!(
+        parse_ymd_hms_tz("2025/11/02 01:59:59", Some("ET")),
+        parse_ymd_hms_tz("2025/11/02 05:59:59", Some("UTC"))
+    );
+    assert_eq!(
+        parse_ymd_hms_tz("2025/11/02 02:00:00", Some("ET")),
+        parse_ymd_hms_tz("2025/11/02 07:00:00", Some("UTC"))
+    );
+
+    // 2. 888 MTT hand where a short stack goes all-in on ante (both exact == ante and < nominal ante)
+    let p888_ante_allin = "\
+#Game No : 777001
+***** 888poker Hand History for Game 777001 *****
+500/1,000 Blinds No Limit Holdem - *** 08 01 2025 15:50:23
+Tournament #123456 $10 + $1 - Table #1 9 Max (Real Money)
+Seat 1 is the button
+Total number of players : 3
+Seat 1: Shorty ( 80 )
+Seat 2: BigB ( 10,000 )
+Seat 3: Hero ( 10,000 )
+Shorty posts ante [100]
+BigB posts ante [100]
+Hero posts ante [100]
+BigB posts small blind [500]
+Hero posts big blind [1,000]
+** Dealing down cards **
+Dealt to Hero [As Ks]
+BigB folds
+Hero collected [ 1,780 ]
+** Summary **
+Shorty shows [ Qh, Jd ]
+Hero collected [ 1,780 ]
+";
+    let parsed = parse_hand_auto(p888_ante_allin).expect("parse 888 ante allin");
+    let shorty_ante_ev = parsed
+        .events
+        .iter()
+        .find(|e| e.actor_seat == 1 && e.action == pd_model::ActionKind::PostAnte)
+        .expect("shorty ante event present");
+    assert_eq!(
+        shorty_ante_ev.amount,
+        80 * pd_model::UNIT_SCALE,
+        "clamped post ante event must equal stack when stack < nominal ante"
+    );
+    let canon = canonicalize_and_verify(parsed, 999, 1).expect("canonicalize 888 ante allin");
+    assert_eq!(canon.accounting.imbalance_units, 0);
+}
+
+#[test]
+fn ps_sitout_allin_on_ante_or_bb_followed_by_room_fold_canonicalizes_cleanly() {
+    // Exact sanitized PokerStars hand #254295448218 from H2N5-5.0.47-recheck.md
+    let ps_ante_sitout = "\
+PokerStars Hand #254295448218: Tournament #3841736934, €4.50+€0.50 EUR Hold'em No Limit - Level XIV (1500/3000) - 2025/01/10 16:02:58 CET [2025/01/10 10:02:58 ET]
+Table '3841736934 28' 6-max Seat #6 is the button
+Seat 1: Player1 (278 in chips) is sitting out
+Seat 2: Player2 (250925 in chips) is sitting out
+Seat 3: Player3 (75269 in chips) 
+Seat 4: Player4 (56375 in chips) 
+Seat 5: Player5 (138387 in chips) is sitting out
+Seat 6: Player6 (117469 in chips) 
+Player1: posts the ante 278 and is all-in
+Player2: posts the ante 375
+Player3: posts the ante 375
+Player4: posts the ante 375
+Player5: posts the ante 375
+Player6: posts the ante 375
+Player2: posts big blind 3000
+*** HOLE CARDS ***
+Player3: folds 
+Player4: raises 3000 to 6000
+Player5: folds 
+Player6: calls 6000
+Player2: folds 
+Player1: folds 
+*** FLOP *** [Ts 3d 3s]
+Player4: checks 
+Player6: checks 
+*** TURN *** [Ts 3d 3s] [4c]
+Player4: bets 23670
+Player6: folds [4d]
+Uncalled bet (23670) returned to Player4
+Player4 collected 17153 from pot
+Player1 finished the tournament in 240th place
+Player4: doesn't show hand 
+*** SUMMARY ***
+Total pot 17153 | Rake 0 
+Board [Ts 3d 3s 4c]
+Seat 1: Player1 folded before Flop (didn't bet)
+Seat 2: Player2 (big blind) folded before Flop
+Seat 3: Player3 folded before Flop (didn't bet)
+Seat 4: Player4 collected (17153)
+Seat 5: Player5 folded before Flop (didn't bet)
+Seat 6: Player6 (button) folded on the Turn
+";
+    let parsed = parse_hand_auto(ps_ante_sitout).expect("parse #254295448218");
+    let canon = canonicalize_and_verify(parsed, 1, 1).expect("sitout ante-allin hand must canonicalize");
+    assert_eq!(canon.accounting.imbalance_units, 0);
+    let p1_fold = canon
+        .events
+        .iter()
+        .find(|e| e.actor_seat == 0 && e.action == pd_model::ActionKind::Fold as u8)
+        .expect("Player1 (idx 0) forced fold recorded");
+    assert_ne!(
+        p1_fold.flags & pd_model::ev_flags::SYNTHESIZED_FOLD,
+        0,
+        "forced fold after allin-on-post must be tagged SYNTHESIZED_FOLD"
+    );
+    let p2_fold = canon
+        .events
+        .iter()
+        .find(|e| e.actor_seat == 1 && e.action == pd_model::ActionKind::Fold as u8)
+        .expect("Player2 (idx 1) voluntary fold recorded");
+    assert_eq!(
+        p2_fold.flags & pd_model::ev_flags::SYNTHESIZED_FOLD,
+        0,
+        "voluntary BB fold must NOT be tagged SYNTHESIZED_FOLD"
+    );
+
+    // BB sit-out all-in variant where player posts BB all-in and PokerStars writes `folds`
+    let ps_bb_sitout = "\
+PokerStars Hand #254295449999: Tournament #3841736934, €4.50+€0.50 EUR Hold'em No Limit - Level XIV (1500/3000) - 2025/01/10 16:05:00 CET [2025/01/10 10:05:00 ET]
+Table '3841736934 28' 6-max Seat #1 is the button
+Seat 1: ButtonP (50000 in chips)
+Seat 2: SbP (50000 in chips)
+Seat 3: BbSit (1200 in chips) is sitting out
+SbP: posts small blind 1500
+BbSit: posts big blind 1200 and is all-in
+*** HOLE CARDS ***
+ButtonP: folds
+SbP: raises 1500 to 3000
+BbSit: folds
+Uncalled bet (1500) returned to SbP
+SbP collected 2700 from pot
+*** SUMMARY ***
+Total pot 2700 | Rake 0
+Seat 1: ButtonP (button) folded before Flop (didn't bet)
+Seat 2: SbP (small blind) collected (2700)
+Seat 3: BbSit (big blind) folded before Flop
+";
+    let parsed_bb = parse_hand_auto(ps_bb_sitout).expect("parse BB sitout allin hand");
+    let canon_bb = canonicalize_and_verify(parsed_bb, 2, 1).expect("BB sitout allin must canonicalize");
+    assert_eq!(canon_bb.accounting.imbalance_units, 0);
+}

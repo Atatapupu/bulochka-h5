@@ -570,8 +570,8 @@ pub struct AppState {
     pub bulochka_cabinet: Mutex<BulochkaCabinetStore>,
     /// One-time guard ensuring known `.pddb` DBs' legacy study sets & `/evaluate` cache migrated globally.
     pub legacy_study_dbs_migrated: AtomicBool,
-    /// Non-blocking single-flight guard for `ensure_all_known_study_dbs_migrated`.
-    pub legacy_study_migrate_in_flight: AtomicBool,
+    /// Blocking mutex serializing one-time legacy study sets migration so concurrent callers wait until it finishes.
+    pub legacy_study_migrate_mu: Mutex<()>,
     /// Single-flight guard for silent background `bulochka.gg` `raw_text` backfill.
     pub bulochka_backfill_running: AtomicBool,
     /// Background auto-import watch-folders runtime status & scan lock.
@@ -671,7 +671,7 @@ impl AppState {
             bulochka_account_cache: Mutex::new(None),
             bulochka_cabinet: Mutex::new(cabinet_store),
             legacy_study_dbs_migrated: AtomicBool::new(false),
-            legacy_study_migrate_in_flight: AtomicBool::new(false),
+            legacy_study_migrate_mu: Mutex::new(()),
             bulochka_backfill_running: AtomicBool::new(false),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),

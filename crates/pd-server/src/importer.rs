@@ -580,7 +580,7 @@ fn process_one_raw_hand_with_dedup(
                 }
             }
             Err(reason) => WorkerHandOutcome::Quarantined((
-                "unknown".to_string(),
+                pd_parsers::detect_room_hint(raw_text).to_string(),
                 snippet_for_quarantine(raw_text),
                 reason,
             )),

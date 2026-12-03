@@ -1754,96 +1754,112 @@ print("PY_RESEARCH_OK", " ".join(sys.argv[1:]))
             let scan = http_request(addr, "GET", "/api/h2n/scan", None).await;
             assert_eq!(scan.status, 200);
             let scan_j = scan.json();
-            assert!(scan_j["stats"]["popup_profiles"].as_u64().unwrap() >= 50);
+            let popups_arr = scan_j["popups"].as_array();
+            let has_cl2 = popups_arr
+                .is_some_and(|arr| arr.iter().any(|p| p["name"] == "CL_2_CHECK"));
+            let target_name = if has_cl2 {
+                assert!(scan_j["stats"]["popup_profiles"].as_u64().unwrap() >= 50);
+                Some("CL_2_CHECK".to_string())
+            } else {
+                popups_arr
+                    .and_then(|arr| arr.first())
+                    .and_then(|p| p["name"].as_str())
+                    .map(String::from)
+            };
 
-            let imp_h2n = http_request(
-                addr,
-                "POST",
-                "/api/h2n/import",
-                Some(&serde_json::json!({ "names": ["CL_2_CHECK"] })),
-            )
-            .await;
-            assert_eq!(imp_h2n.status, 200);
-            let h2n_pid = imp_h2n.json()["imported"][0]["popup_id"].as_i64().unwrap();
-
-            let h2n_detail = http_request(addr, "GET", &format!("/api/popups/{h2n_pid}"), None).await;
-            assert_eq!(h2n_detail.status, 200);
-            assert!(
-                !String::from_utf8_lossy(&h2n_detail.body).contains("\\u0000"),
-                "GET /api/popups/{{id}} must strip stray NUL bytes"
-            );
-
-            let ev_h2n = http_request(
-                addr,
-                "POST",
-                &format!("/api/popups/{h2n_pid}/evaluate"),
-                Some(&serde_json::json!({ "subject": { "kind": "all" } })),
-            )
-            .await;
-            assert_eq!(ev_h2n.status, 200);
-            assert!(
-                !String::from_utf8_lossy(&ev_h2n.body).contains("\\u0000"),
-                "POST /api/popups/{{id}}/evaluate must strip stray NUL bytes"
-            );
-            assert!(ev_h2n.json()["total_hands"].as_u64().unwrap() > 0);
-
-            // Pick a real H2N3 stat cell (`h2n_f_<id>` or `h2n_e_<id>`) from CL_2_CHECK and run 1-Click Inspect!
-            let det_j = h2n_detail.json();
-            let first_h2n_stat = det_j["pages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(|p| p["cells"].as_array().unwrap().iter())
-                .find_map(|c| {
-                    if c["kind"] == "stat" && c["inspectable"] == true {
-                        c["stat_id"].as_str().map(String::from)
-                    } else {
-                        None
-                    }
-                })
-                .expect("CL_2_CHECK must have at least one inspectable H2N3 stat cell");
-
-            let insp_h2n = http_request(
-                addr,
-                "POST",
-                "/api/stats/inspect",
-                Some(&serde_json::json!({
-                    "popup_id": h2n_pid,
-                    "stat_id": first_h2n_stat,
-                    "subject": { "kind": "all" },
-                    "hand_set": "opp"
-                })),
-            )
-            .await;
-            assert_eq!(
-                insp_h2n.status,
-                200,
-                "1-click inspect failed on H2N3 cell {first_h2n_stat}: {}",
-                String::from_utf8_lossy(&insp_h2n.body)
-            );
-            let insp_j = insp_h2n.json();
-            assert_eq!(insp_j["histograms"].as_array().unwrap().len(), 5);
-            assert_eq!(insp_j["matrix"]["cells"].as_array().unwrap().len(), 169);
-            assert_eq!(insp_j["categories"]["categories"].as_array().unwrap().len(), 6);
-
-            // Also verify `h2n:<num>` shorthand resolves natively on the same H2N3 popup!
-            if let Some(num) = first_h2n_stat
-                .strip_prefix("h2n_f_")
-                .or_else(|| first_h2n_stat.strip_prefix("h2n_e_"))
-            {
-                let insp_short = http_request(
+            if let Some(target_name) = target_name {
+                let imp_h2n = http_request(
                     addr,
                     "POST",
-                    "/api/stats/inspect",
-                    Some(&serde_json::json!({
-                        "popup_id": h2n_pid,
-                        "stat_id": format!("h2n:{num}"),
-                        "subject": { "kind": "all" },
-                        "hand_set": "opp"
-                    })),
+                    "/api/h2n/import",
+                    Some(&serde_json::json!({ "names": [target_name] })),
                 )
                 .await;
-                assert_eq!(insp_short.status, 200);
+                assert_eq!(imp_h2n.status, 200);
+                let h2n_pid = imp_h2n.json()["imported"][0]["popup_id"].as_i64().unwrap();
+
+                let h2n_detail =
+                    http_request(addr, "GET", &format!("/api/popups/{h2n_pid}"), None).await;
+                assert_eq!(h2n_detail.status, 200);
+                assert!(
+                    !String::from_utf8_lossy(&h2n_detail.body).contains("\\u0000"),
+                    "GET /api/popups/{{id}} must strip stray NUL bytes"
+                );
+
+                let ev_h2n = http_request(
+                    addr,
+                    "POST",
+                    &format!("/api/popups/{h2n_pid}/evaluate"),
+                    Some(&serde_json::json!({ "subject": { "kind": "all" } })),
+                )
+                .await;
+                assert_eq!(ev_h2n.status, 200);
+                assert!(
+                    !String::from_utf8_lossy(&ev_h2n.body).contains("\\u0000"),
+                    "POST /api/popups/{{id}}/evaluate must strip stray NUL bytes"
+                );
+                assert!(ev_h2n.json()["total_hands"].as_u64().unwrap() > 0);
+
+                // Pick a real H2N3 stat cell (`h2n_f_<id>` or `h2n_e_<id>`) from the imported popup and run 1-Click Inspect!
+                let det_j = h2n_detail.json();
+                if let Some(first_h2n_stat) = det_j["pages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .flat_map(|p| p["cells"].as_array().unwrap().iter())
+                    .find_map(|c| {
+                        if c["kind"] == "stat" && c["inspectable"] == true {
+                            c["stat_id"].as_str().map(String::from)
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    let insp_h2n = http_request(
+                        addr,
+                        "POST",
+                        "/api/stats/inspect",
+                        Some(&serde_json::json!({
+                            "popup_id": h2n_pid,
+                            "stat_id": first_h2n_stat,
+                            "subject": { "kind": "all" },
+                            "hand_set": "opp"
+                        })),
+                    )
+                    .await;
+                    assert_eq!(
+                        insp_h2n.status,
+                        200,
+                        "1-click inspect failed on H2N3 cell {first_h2n_stat}: {}",
+                        String::from_utf8_lossy(&insp_h2n.body)
+                    );
+                    let insp_j = insp_h2n.json();
+                    assert_eq!(insp_j["histograms"].as_array().unwrap().len(), 5);
+                    assert_eq!(insp_j["matrix"]["cells"].as_array().unwrap().len(), 169);
+                    assert_eq!(insp_j["categories"]["categories"].as_array().unwrap().len(), 6);
+
+                    // Also verify `h2n:<num>` shorthand resolves natively on the same H2N3 popup!
+                    if let Some(num) = first_h2n_stat
+                        .strip_prefix("h2n_f_")
+                        .or_else(|| first_h2n_stat.strip_prefix("h2n_e_"))
+                    {
+                        let insp_short = http_request(
+                            addr,
+                            "POST",
+                            "/api/stats/inspect",
+                            Some(&serde_json::json!({
+                                "popup_id": h2n_pid,
+                                "stat_id": format!("h2n:{num}"),
+                                "subject": { "kind": "all" },
+                                "hand_set": "opp"
+                            })),
+                        )
+                        .await;
+                        assert_eq!(insp_short.status, 200);
+                    }
+                } else if has_cl2 {
+                    panic!("CL_2_CHECK must have at least one inspectable H2N3 stat cell");
+                }
             }
         }
 
@@ -10693,6 +10709,117 @@ Total pot 50 | Rake 0
             "API JSON must never be cached: {}",
             health_res.headers
         );
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn h2n_legacy_null_param_and_stat_def_warnings() {
+        let tmp = TempDir::new("pd_srv_h2n_null_warn");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let legacy_json = r#"{
+            "source_format": "h2n3",
+            "id": "goat_legacy_srv",
+            "source_id": 9998,
+            "name": "LegacySrvNullPopup",
+            "is_hud": false,
+            "was_encrypted": false,
+            "layout_version": 4,
+            "pages": [{
+                "id": "p1",
+                "title": "Main",
+                "path": "Main",
+                "tab_id": 1,
+                "rows": 1,
+                "cols": 2,
+                "cells": [
+                    {
+                        "row": 0, "col": 0, "row_span": 1, "col_span": 1, "panel_idx": 0,
+                        "style": {},
+                        "content": {"kind": "filter_stat", "filter_id": -83616610, "filter_name": "BrokenOne", "resolved": true}
+                    },
+                    {
+                        "row": 0, "col": 1, "row_span": 1, "col_span": 1, "panel_idx": 0,
+                        "style": {},
+                        "content": {"kind": "filter_stat", "filter_id": 100, "filter_name": "HealthyOne", "resolved": true}
+                    }
+                ]
+            }],
+            "filters": {
+                "-83616610": {
+                    "header": {"id": -83616610, "name": "BrokenOne"},
+                    "streets": [{
+                        "street": "FLOP",
+                        "branches": [{
+                            "actions": [{
+                                "action_type": "Bet",
+                                "is_players_action": true,
+                                "params": [
+                                    {"id": 77, "name": "BetSizeToEffStackRight", "value": null},
+                                    {"id": 5, "name": "AmountInBBLeft", "value": 2.0}
+                                ]
+                            }]
+                        }]
+                    }]
+                },
+                "100": {
+                    "header": {"id": 100, "name": "HealthyOne"},
+                    "streets": [{
+                        "street": "PRE",
+                        "branches": [{
+                            "actions": [{
+                                "action_type": "Raise",
+                                "is_players_action": true,
+                                "params": [{"id": 0, "name": "IsFirstNonFoldActionOnStreet", "value": 0.0}]
+                            }]
+                        }]
+                    }]
+                }
+            },
+            "expressions": {}
+        }"#;
+        let pid = {
+            let mut gcfg = state.global_config.lock().unwrap();
+            gcfg.upsert_popup("LegacySrvNullPopup", "h2n3", legacy_json, "{}")
+                .unwrap()
+                .popup_id
+        };
+
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let broken_def = http_request(
+            addr,
+            "GET",
+            &format!("/api/stats/def/h2n_f_-83616610?popup_id={pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(broken_def.status, 200);
+        let bj = broken_def.json();
+        let bw = bj["warnings"].as_array().unwrap();
+        assert!(bw
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("p77(BetSizeToEffStackRight)")));
+
+        let healthy_def = http_request(
+            addr,
+            "GET",
+            &format!("/api/stats/def/h2n_f_100?popup_id={pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(healthy_def.status, 200);
+        assert!(healthy_def.json().get("warnings").is_none());
 
         srv_handle.abort();
     }

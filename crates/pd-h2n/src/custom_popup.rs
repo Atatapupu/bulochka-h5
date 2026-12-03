@@ -119,6 +119,100 @@ pub fn sanitize_imported_popup(popup: &mut ImportedPopup) {
                 }
                 _ => {}
             }
+            if cell.style.font_size.is_some_and(|v| !v.is_finite()) {
+                cell.style.font_size = None;
+            }
+            if cell.style.border_width.is_some_and(|v| !v.is_finite()) {
+                cell.style.border_width = None;
+            }
+            if let Some(ref mut pad) = cell.style.padding {
+                for p in pad.iter_mut() {
+                    if !p.is_finite() {
+                        *p = 0.0;
+                    }
+                }
+            }
+            for band in &mut cell.style.color_ranges {
+                if band.from.is_some_and(|v| !v.is_finite()) {
+                    band.from = None;
+                }
+                if band.to.is_some_and(|v| !v.is_finite()) {
+                    band.to = None;
+                }
+            }
+        }
+        for panel in &mut page.panels {
+            if !panel.x.is_finite() {
+                panel.x = 0.0;
+            }
+            if !panel.y.is_finite() {
+                panel.y = 0.0;
+            }
+        }
+    }
+    let clean_range = |r: &mut crate::schema::RangeF64| {
+        if r.left.is_some_and(|v| !v.is_finite()) {
+            r.left = None;
+        }
+        if r.right.is_some_and(|v| !v.is_finite()) {
+            r.right = None;
+        }
+    };
+    for filter in popup.filters.values_mut() {
+        for st in &mut filter.streets {
+            if let Some(ref mut d) = st.details {
+                if let Some(ref mut r) = d.initial_players_count {
+                    clean_range(r);
+                }
+                if let Some(ref mut r) = d.initial_pot {
+                    clean_range(r);
+                }
+            }
+            for br in &mut st.branches {
+                for act in &mut br.actions {
+                    act.params.retain(|p| {
+                        if p.value.is_finite() {
+                            true
+                        } else {
+                            let w = format!(
+                                "non_finite:action_param:p{}({})",
+                                p.id,
+                                p.name.as_deref().unwrap_or("param")
+                            );
+                            if !filter.decode_warnings.contains(&w) {
+                                filter.decode_warnings.push(w);
+                            }
+                            false
+                        }
+                    });
+                    for sr in &mut act.stat_ranges {
+                        clean_range(&mut sr.range);
+                    }
+                }
+            }
+        }
+        filter.hand_options.retain(|opt| {
+            if opt.value.is_finite() {
+                true
+            } else {
+                let w = format!(
+                    "non_finite:hand_option:p{}({})",
+                    opt.id,
+                    opt.name.as_deref().unwrap_or("option")
+                );
+                if !filter.decode_warnings.contains(&w) {
+                    filter.decode_warnings.push(w);
+                }
+                false
+            }
+        });
+        if let Some(ref mut bs) = filter.bet_sizing {
+            for opt in &mut bs.options {
+                clean_range(&mut opt.amount_range);
+                if let Some(ref mut r) = opt.stacksize_to_x_range {
+                    clean_range(r);
+                }
+            }
         }
     }
 }

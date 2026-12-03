@@ -317,6 +317,7 @@ pub fn canonicalize_and_verify(
     let mut folded: Vec<bool> = vec![false; n];
     let mut folded_street: Vec<Option<Street>> = vec![None; n];
     let mut is_allin_seat: Vec<bool> = vec![false; n];
+    let mut allin_on_post: Vec<bool> = vec![false; n];
     let mut allin_street: Vec<Option<Street>> = vec![None; n];
     let mut participated: Vec<bool> = vec![false; n];
     let mut sitting_out: Vec<bool> = raw.seats.iter().map(|s| s.is_sitting_out).collect();
@@ -555,9 +556,16 @@ pub fn canonicalize_and_verify(
             eff_stack_at_decision
         };
 
+        let is_forced_post_allin_fold = ev.action == ActionKind::Fold
+            && !ev.synthesized
+            && allin_on_post[idx]
+            && is_allin_seat[idx]
+            && stacks[idx] == 0
+            && current_street == Street::Preflop;
+
         // Compute relative position among live players with chips (plus actor if actor has chips)
         let mut flags: u32 = 0;
-        if ev.synthesized {
+        if ev.synthesized || is_forced_post_allin_fold {
             flags |= ev_flags::SYNTHESIZED_FOLD;
         }
         if pfa_seat == idx as u8 {
@@ -571,58 +579,60 @@ pub fn canonicalize_and_verify(
                     raw.seats[idx].seat_no, current_street
                 )));
             }
-            if !ev.synthesized && is_allin_seat[idx] && stacks[idx] == 0 {
+            if !ev.synthesized && !is_forced_post_allin_fold && is_allin_seat[idx] && stacks[idx] == 0 {
                 return Err(QuarantineReason::InvalidAction(format!(
                     "seat {} made voluntary decision after strict all-in on {:?}",
                     raw.seats[idx].seat_no, current_street
                 )));
             }
-            participated[idx] = true;
-            sitting_out[idx] = false;
-            if (current_street as usize) < 4 {
-                street_decisions[current_street as usize] += 1;
-            }
-            let mut live_before = 0usize;
-            let mut live_after = 0usize;
-            let my_rank = pf_rank[idx];
-            for j in 0..n {
-                if j != idx && !folded[j] && !is_allin_seat[j] && stacks[j] > 0 {
-                    if pf_rank[j] < my_rank {
-                        live_before += 1;
-                    } else {
-                        live_after += 1;
+            if !is_forced_post_allin_fold {
+                participated[idx] = true;
+                sitting_out[idx] = false;
+                if (current_street as usize) < 4 {
+                    street_decisions[current_street as usize] += 1;
+                }
+                let mut live_before = 0usize;
+                let mut live_after = 0usize;
+                let my_rank = pf_rank[idx];
+                for j in 0..n {
+                    if j != idx && !folded[j] && !is_allin_seat[j] && stacks[j] > 0 {
+                        if pf_rank[j] < my_rank {
+                            live_before += 1;
+                        } else {
+                            live_after += 1;
+                        }
                     }
                 }
-            }
-            if live_after == 0 && live_before > 0 {
-                flags |= ev_flags::IS_IP_ALL | ev_flags::REL_POS_LAST;
-            } else if live_before == 0 && live_after > 0 {
-                flags |= ev_flags::IS_OOP_ALL | ev_flags::REL_POS_FIRST;
-            } else if live_before > 0 && live_after > 0 {
-                flags |= ev_flags::REL_POS_MIDDLE;
-            }
-
-            // Determine legal raise availability BEFORE action
-            let to_call = (current_bet - invested_street[idx]).max(0);
-            let min_raise_add = if current_bet == 0 {
-                raw.bb_units
-            } else {
-                to_call + last_full_raise_inc.max(raw.bb_units)
-            };
-            let betting_reopened = !acted_since_full_raise[idx];
-            if betting_reopened && own_stack_before > to_call && max_other_stack > to_call {
-                flags |= ev_flags::RAISE_AVAIL;
-                if own_stack_before > min_raise_add && max_other_stack > min_raise_add {
-                    flags |= ev_flags::RAISE_NONALLIN_AVAIL;
+                if live_after == 0 && live_before > 0 {
+                    flags |= ev_flags::IS_IP_ALL | ev_flags::REL_POS_LAST;
+                } else if live_before == 0 && live_after > 0 {
+                    flags |= ev_flags::IS_OOP_ALL | ev_flags::REL_POS_FIRST;
+                } else if live_before > 0 && live_after > 0 {
+                    flags |= ev_flags::REL_POS_MIDDLE;
                 }
-            }
-            if aggressor_seat != 0xFF && is_allin_seat[aggressor_seat as usize] {
-                flags |= ev_flags::FACING_ALLIN;
-            }
 
-            action_count_street[idx] = action_count_street[idx].saturating_add(1);
-            if action_count_street[idx] == 1 {
-                flags |= ev_flags::IS_FIRST_ACTOR_STREET;
+                // Determine legal raise availability BEFORE action
+                let to_call = (current_bet - invested_street[idx]).max(0);
+                let min_raise_add = if current_bet == 0 {
+                    raw.bb_units
+                } else {
+                    to_call + last_full_raise_inc.max(raw.bb_units)
+                };
+                let betting_reopened = !acted_since_full_raise[idx];
+                if betting_reopened && own_stack_before > to_call && max_other_stack > to_call {
+                    flags |= ev_flags::RAISE_AVAIL;
+                    if own_stack_before > min_raise_add && max_other_stack > min_raise_add {
+                        flags |= ev_flags::RAISE_NONALLIN_AVAIL;
+                    }
+                }
+                if aggressor_seat != 0xFF && is_allin_seat[aggressor_seat as usize] {
+                    flags |= ev_flags::FACING_ALLIN;
+                }
+
+                action_count_street[idx] = action_count_street[idx].saturating_add(1);
+                if action_count_street[idx] == 1 {
+                    flags |= ev_flags::IS_FIRST_ACTOR_STREET;
+                }
             }
         }
 
@@ -646,6 +656,7 @@ pub fn canonicalize_and_verify(
                 effective_amount = chips_added;
                 if (stacks[idx] == 0 && chips_added > 0) || ev.is_allin_marked {
                     is_allin_seat[idx] = true;
+                    allin_on_post[idx] = true;
                     allin_street[idx].get_or_insert(current_street);
                     flags |= ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
                 }
@@ -668,31 +679,38 @@ pub fn canonicalize_and_verify(
                 effective_amount = chips_added;
                 if (stacks[idx] == 0 && chips_added > 0) || ev.is_allin_marked {
                     is_allin_seat[idx] = true;
+                    allin_on_post[idx] = true;
                     allin_street[idx].get_or_insert(current_street);
                     flags |= ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
                 }
             }
             ActionKind::Fold => {
-                // Record preflop/flop opportunity flags BEFORE folding
-                record_decision_opportunities(
-                    current_street,
-                    idx,
-                    preflop_raise_count,
-                    preflop_limp_seen,
-                    pfa_seat,
-                    aggressor_seat,
-                    flop_aggr_seen,
-                    current_bet,
-                    invested_street[idx],
-                    raise_avail,
-                    ActionKind::Fold,
-                    &mut pf_bits,
-                );
+                // Record preflop/flop opportunity flags BEFORE folding (skip non-voluntary forced post-allin folds)
+                if !is_forced_post_allin_fold {
+                    record_decision_opportunities(
+                        current_street,
+                        idx,
+                        preflop_raise_count,
+                        preflop_limp_seen,
+                        pfa_seat,
+                        aggressor_seat,
+                        flop_aggr_seen,
+                        current_bet,
+                        invested_street[idx],
+                        raise_avail,
+                        ActionKind::Fold,
+                        &mut pf_bits,
+                    );
+                }
                 folded[idx] = true;
                 folded_street[idx] = Some(current_street);
                 acted_since_full_raise[idx] = true;
                 let to_call = (current_bet - invested_street[idx]).max(0);
-                effective_amount = to_call.min(own_stack_before);
+                effective_amount = if is_forced_post_allin_fold {
+                    0
+                } else {
+                    to_call.min(own_stack_before)
+                };
             }
             ActionKind::Check => {
                 record_decision_opportunities(

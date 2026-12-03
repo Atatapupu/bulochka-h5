@@ -1991,6 +1991,8 @@ pub struct StatDefResponse {
     pub formula: Option<String>,
     pub referenced_stat_ids: Vec<String>,
     pub custom_spec: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Returns the canonical AST/formula definition of any built-in, custom, or H2N3 popup stat.
@@ -2030,6 +2032,12 @@ pub async fn get_stat_definition(
         let is_custom = custom_rec.is_some();
         let custom_spec = custom_rec
             .and_then(|rec| serde_json::from_str::<serde_json::Value>(&rec.spec_json).ok());
+        let warnings = cached_popup
+            .as_deref()
+            .and_then(|cp| cp.compiled_h2n.as_ref())
+            .and_then(|b| b.stat_warnings.get(&resolved_id))
+            .cloned()
+            .unwrap_or_default();
 
         Ok(match def {
             StatDef::Plain(p) => StatDefResponse {
@@ -2051,6 +2059,7 @@ pub async fn get_stat_definition(
                 formula: None,
                 referenced_stat_ids: Vec::new(),
                 custom_spec,
+                warnings,
             },
             StatDef::Expression(e) => StatDefResponse {
                 id: e.id.clone(),
@@ -2067,6 +2076,7 @@ pub async fn get_stat_definition(
                 formula: Some(e.formula.clone()),
                 referenced_stat_ids: e.referenced_stat_ids().unwrap_or_default(),
                 custom_spec,
+                warnings,
             },
         })
     })

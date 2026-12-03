@@ -225,24 +225,47 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
         .unwrap_or("CUSTOM_PREVIEW")
         .to_string();
 
-    let scope = match spec
+    let raw_scope = spec
         .scope
         .as_deref()
-        .unwrap_or("Flop")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "hand" => StatScope::Hand,
-        "preflop" | "pre" => StatScope::Preflop,
-        "flop" => StatScope::Flop,
-        "turn" => StatScope::Turn,
-        "river" => StatScope::River,
-        "postflop" => StatScope::Postflop,
-        "any" | "anydecision" | "any_decision" | "anystreet" | "any_street" => {
-            StatScope::AnyDecision
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scope = match raw_scope {
+        Some(s) => match s.to_ascii_lowercase().as_str() {
+            "hand" => StatScope::Hand,
+            "preflop" | "pre" => StatScope::Preflop,
+            "flop" => StatScope::Flop,
+            "turn" => StatScope::Turn,
+            "river" => StatScope::River,
+            "postflop" => StatScope::Postflop,
+            "any" | "anydecision" | "any_decision" | "anystreet" | "any_street" => {
+                StatScope::AnyDecision
+            }
+            other => return Err(StatsError::ParseError(format!("unknown scope '{other}'"))),
+        },
+        None => {
+            let has_preflop_only = spec.unopened.is_some() || spec.open_first_in.is_some();
+            let has_postflop_only = !spec.board_textures.is_empty()
+                || !spec.exclude_board_textures.is_empty()
+                || !spec.hand_classes.is_empty()
+                || !spec.exclude_hand_classes.is_empty()
+                || spec.is_pfa.is_some()
+                || spec.aggr_is_pfa.is_some()
+                || spec
+                    .action_kinds
+                    .iter()
+                    .any(|k| k.trim().eq_ignore_ascii_case("bet"));
+            if has_preflop_only && !has_postflop_only {
+                StatScope::Preflop
+            } else if has_postflop_only && !has_preflop_only {
+                StatScope::Flop
+            } else {
+                return Err(StatsError::ParseError(
+                    "missing required field 'scope' (expected one of: Preflop, Flop, Turn, River, Postflop, Hand, AnyDecision)"
+                        .into(),
+                ));
+            }
         }
-        other => return Err(StatsError::ParseError(format!("unknown scope '{other}'"))),
     };
 
     let scope_street = match scope {

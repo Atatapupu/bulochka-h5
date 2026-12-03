@@ -170,7 +170,7 @@ POST /api/stats/custom
 - `min_size_bp` / `max_size_bp` и `size_ranges_bp` (`[{"min_bp": 0, "max_bp": 4000, "basis": "amount_to_pot"}, {"min_bp": 10000}]`): полуоткрытые интервалы `[min, max)` в базисных пунктах без float-погрешности.
 
 **5 готовых рецептов `plain` под ключевые споты:**
-1. **RFI CO:** `{"scope":"Preflop","positions":["CO"],"unopened":true,"action_kinds":["raise","allin"]}`
+1. **RFI CO:** `{"scope":"Preflop","positions":["CO"],"unopened":true,"raise_available":true,"action_kinds":["raise"]}`
 2. **3-Bet BTN vs CO Open:** `{"scope":"Preflop","positions":["BTN"],"opener_positions":["CO"],"line_dsl":"O1.r","line_anchor":"Suffix","field_comparisons":["n_bets == 1"],"action_kinds":["raise","allin"]}`
 3. **Fold vs Flop CBet OOP:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"PFA.b","line_anchor":"Suffix","action_kinds":["fold"]}`
 4. **Flop Check-Raise vs PFR:** `{"scope":"Flop","ip_mode":"oop","is_pfa":false,"line_dsl":"H.x PFA.b","line_anchor":"Suffix","action_kinds":["raise","allin"]}`
