@@ -148,6 +148,22 @@ class PdHandBatchItem(ctypes.Structure):
     ]
 
 
+class PdHandBatchItemV2(ctypes.Structure):
+    """Zero-copy whole-hand batch item v2 delivered by `pd_iter_hands_filtered`."""
+
+    _fields_ = [
+        ("hand", ctypes.POINTER(HandRec)),
+        ("players", ctypes.POINTER(PlayerHandRec)),
+        ("events", ctypes.POINTER(EventV2Rec)),
+        ("room_hand_id_num", ctypes.c_uint64),
+        ("tournament_hash", ctypes.c_uint64),
+        ("player_count", ctypes.c_uint32),
+        ("event_count", ctypes.c_uint32),
+        ("segment_id", ctypes.c_uint32),
+        ("_pad", ctypes.c_uint32),
+    ]
+
+
 # ActionKind & Street constants matching `pd_model::event`
 STREET_PREFLOP = 0
 STREET_FLOP = 1
@@ -304,6 +320,13 @@ HAND_BATCH_CB_TYPE = ctypes.CFUNCTYPE(
     ctypes.c_void_p,
 )
 
+HAND_BATCH_V2_CB_TYPE = ctypes.CFUNCTYPE(
+    ctypes.c_int,
+    ctypes.POINTER(PdHandBatchItemV2),
+    ctypes.c_size_t,
+    ctypes.c_void_p,
+)
+
 
 class PokerDeskError(RuntimeError):
     """Raised when a native `pokerdesk.dll` operation reports an error."""
@@ -444,6 +467,18 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         lib.pd_iter_hands.argtypes = [c_p, c_i32, c_u32, c_u32, HAND_BATCH_CB_TYPE, c_p]
         lib.pd_iter_hands.restype = c_i64
 
+    if hasattr(lib, "pd_iter_hands_filtered"):
+        lib.pd_iter_hands_filtered.argtypes = [
+            c_p,
+            c_u64,
+            c_i32,
+            c_u32,
+            c_u32,
+            HAND_BATCH_V2_CB_TYPE,
+            c_p,
+        ]
+        lib.pd_iter_hands_filtered.restype = c_i64
+
     lib.pd_eval_stats_json.argtypes = [c_p, c_cp]
     lib.pd_eval_stats_json.restype = c_p
 
@@ -479,6 +514,10 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
 
     lib.pd_detect_behavioral_json.argtypes = [c_p, c_cp, c_cp]
     lib.pd_detect_behavioral_json.restype = c_p
+
+    if hasattr(lib, "pd_spin_blast_report_json"):
+        lib.pd_spin_blast_report_json.argtypes = [c_p, c_u64, c_cp]
+        lib.pd_spin_blast_report_json.restype = c_p
 
     for fn_name in (
         "pd_stats_catalog_json",
@@ -540,6 +579,10 @@ def load_library(dll_path: Optional[str | Path] = None) -> ctypes.CDLL:
     if "hand_batch_item" in sizes:
         assert sizes["hand_batch_item"] == ctypes.sizeof(PdHandBatchItem), (
             f"HandBatchItem ABI size mismatch: rust={sizes['hand_batch_item']} py={ctypes.sizeof(PdHandBatchItem)}"
+        )
+    if "hand_batch_item_v2" in sizes:
+        assert sizes["hand_batch_item_v2"] == ctypes.sizeof(PdHandBatchItemV2), (
+            f"HandBatchItemV2 ABI size mismatch: rust={sizes['hand_batch_item_v2']} py={ctypes.sizeof(PdHandBatchItemV2)}"
         )
     _LOADED_LIBS[resolved] = lib
     return lib
@@ -756,21 +799,32 @@ class PokerDesk:
         game_type: int = -1,
         min_players: int = 0,
         batch_size: int = 256,
+        player_id: int = 0,
     ) -> int:
         """Zero-copy bounded-RAM whole-hand scan (`hand` + all seated `players` + `events`).
 
         Ideal for multi-player researches (e.g., Hero cluster vs Opponent cluster, board textures,
         3-bet pots) without ever leaking RAM on 10M–500M+ hand databases.
+        - `player_id`: `0` = all hands, non-zero = CSR fast-path touching ONLY segments & blocks for that player.
         - `game_type`: `-1` = all, `0` = NLH, `1` = PLO4, `2` = PLO5, `3` = PLO6, `4` = ShortDeck.
         - `min_players`: `0` = all hands, `3` = strictly 3-max+ (excludes HU).
-        - `on_batch(items_ptr, count)` receives `PdHandBatchItem[count]`. Return truthy to stop early.
+        - `on_batch(items_ptr, count)` receives `PdHandBatchItemV2[count]` (or `PdHandBatchItem[count]` on legacy DLL).
+          Return truthy to stop early.
         """
         h = self._require_open()
-        if not hasattr(self._lib, "pd_iter_hands"):
+        pid = int(player_id)
+        use_v2 = hasattr(self._lib, "pd_iter_hands_filtered")
+        if pid != 0 and not use_v2:
+            raise PokerDeskError(
+                "Loaded pokerdesk.dll does not export pd_iter_hands_filtered for player_id filtering (rebuild pd-ffi)"
+            )
+        if not use_v2 and not hasattr(self._lib, "pd_iter_hands"):
             raise PokerDeskError("Loaded pokerdesk.dll does not export pd_iter_hands (rebuild pd-ffi)")
         exc_box: List[BaseException] = []
 
-        @HAND_BATCH_CB_TYPE
+        cb_factory = HAND_BATCH_V2_CB_TYPE if use_v2 else HAND_BATCH_CB_TYPE
+
+        @cb_factory
         def _trampoline(items_ptr: Any, count: int, _ud: Any) -> int:
             try:
                 stop = on_batch(items_ptr, count)
@@ -779,16 +833,29 @@ class PokerDesk:
                 exc_box.append(exc)
                 return 1
 
-        visited = int(
-            self._lib.pd_iter_hands(
-                h,
-                int(game_type),
-                int(min_players),
-                int(batch_size),
-                _trampoline,
-                None,
+        if use_v2:
+            visited = int(
+                self._lib.pd_iter_hands_filtered(
+                    h,
+                    pid,
+                    int(game_type),
+                    int(min_players),
+                    int(batch_size),
+                    _trampoline,
+                    None,
+                )
             )
-        )
+        else:
+            visited = int(
+                self._lib.pd_iter_hands(
+                    h,
+                    int(game_type),
+                    int(min_players),
+                    int(batch_size),
+                    _trampoline,
+                    None,
+                )
+            )
         if exc_box:
             raise exc_box[0]
         if visited < 0:
@@ -1297,14 +1364,38 @@ class PokerDesk:
         player_b_id: int,
         *,
         config: Optional[Dict[str, Any]] = None,
+        preset: Optional[str] = None,
     ) -> Dict[str, Any]:
         h = self._require_open()
-        c_bytes = json.dumps(config).encode("utf-8") if config else None
+        eff_cfg: Optional[Dict[str, Any]] = dict(config) if config is not None else None
+        if preset is not None:
+            if eff_cfg is None:
+                eff_cfg = {}
+            eff_cfg["preset"] = str(preset)
+        c_bytes = json.dumps(eff_cfg).encode("utf-8") if eff_cfg is not None else None
         res = _consume_json(
             self._lib,
             self._lib.pd_compare_players_json(h, int(player_a_id), int(player_b_id), c_bytes),
         )
         return dict(res["similarity"])
+
+    def spin_blast_report(
+        self,
+        player_id: int,
+        *,
+        config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        h = self._require_open()
+        if not hasattr(self._lib, "pd_spin_blast_report_json"):
+            raise PokerDeskError(
+                "Loaded pokerdesk.dll does not export pd_spin_blast_report_json (rebuild pd-ffi)"
+            )
+        c_bytes = json.dumps(config).encode("utf-8") if config is not None else None
+        res = _consume_json(
+            self._lib,
+            self._lib.pd_spin_blast_report_json(h, int(player_id), c_bytes),
+        )
+        return dict(res["report"])
 
     def eval_dynamic_cohort(
         self,
@@ -1334,9 +1425,15 @@ class PokerDesk:
         detector: str,
         *,
         config: Optional[Dict[str, Any]] = None,
+        target_player_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         h = self._require_open()
-        c_bytes = json.dumps(config).encode("utf-8") if config else None
+        eff_cfg: Optional[Dict[str, Any]] = dict(config) if config is not None else None
+        if target_player_id is not None:
+            if eff_cfg is None:
+                eff_cfg = {}
+            eff_cfg["target_player_id"] = int(target_player_id)
+        c_bytes = json.dumps(eff_cfg).encode("utf-8") if eff_cfg is not None else None
         res = _consume_json(
             self._lib,
             self._lib.pd_detect_behavioral_json(h, detector.encode("utf-8"), c_bytes),
@@ -1812,6 +1909,7 @@ __all__ = [
     "POS_UTG2",
     "HandRec",
     "PdHandBatchItem",
+    "PdHandBatchItemV2",
     "PdPlayerHandBatchItem",
     "PlayerHandRec",
     "PokerDesk",

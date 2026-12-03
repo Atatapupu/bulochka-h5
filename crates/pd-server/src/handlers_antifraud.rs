@@ -5,11 +5,12 @@ use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_antifraud::{
-    compare_players, compile_profile, detect_chipdump_softplay_cancellable,
-    detect_coseat_cancellable, evaluate_player_portrait_cancellable,
-    extract_fingerprints_batch_cancellable, run_profile_cancellable, AntiFraudProfile,
-    ChipdumpSoftplayConfig, CompiledProfile, CoseatConfig, HonestSummary, LayerOp, LayerRule,
-    RunProfileOptions, SimilarityConfig,
+    build_spin_blast_profile_cancellable, compare_players, compile_profile,
+    detect_chipdump_softplay_cancellable, detect_coseat_cancellable,
+    evaluate_player_portrait_cancellable, extract_fingerprints_batch_cancellable,
+    run_profile_cancellable, AntiFraudProfile, ChipdumpSoftplayConfig, CompiledProfile,
+    CoseatConfig, HonestSummary, LayerOp, LayerRule, RunProfileOptions, SimilarityConfig,
+    SpinBlastConfig, SpinBlastProfileReport,
 };
 use pd_model::Room;
 use pd_stats::QueryFilter;
@@ -1324,6 +1325,54 @@ pub async fn compute_similarity(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub struct SpinBlastReportRequest {
+    pub player_id: u64,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub config: Option<SpinBlastConfig>,
+}
+
+pub async fn get_spin_blast_report(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SpinBlastReportRequest>,
+) -> ApiResult<Json<SpinBlastProfileReport>> {
+    let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("spin/blast scan cancelled by client"));
+    }
+
+    let report = tokio::task::spawn_blocking(move || -> ApiResult<SpinBlastProfileReport> {
+        let _permit = permit;
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("spin/blast scan cancelled by client"));
+        }
+        let mut cfg = req.config.unwrap_or_default();
+        if req.filter.is_some() {
+            cfg.query = build_query_filter(req.filter.as_ref())?;
+        }
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
+        let rep = build_spin_blast_profile_cancellable(&db, req.player_id, &cfg, &is_cancelled)?;
+        Ok(rep)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(report))
 }
 
 // ============================================================================

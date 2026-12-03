@@ -587,6 +587,8 @@ pub struct StoredHand {
     pub raw_text: String,
     pub segment_id: u32,
     pub local_idx: u32,
+    /// Numeric room hand ID (`#Game No`) loaded from `room_hand_ids.bin` sidecar (`0` when absent/non-numeric).
+    pub room_hand_id_num: u64,
 }
 
 /// Lightweight `Sync` view over live card overlays and tombstoned uploads, safe to share
@@ -1820,12 +1822,14 @@ impl Database {
                     .as_deref()
                     .map(|t| compute_tournament_hash(Room::from_u8(hand.hand_rec.room_id), t))
                     .unwrap_or(0);
-                let local_idx = writer.push_hand_with_tournament_hash(
+                let room_hand_id_num = hand.room_hand_id.trim().parse::<u64>().unwrap_or(0);
+                let local_idx = writer.push_hand_with_meta(
                     hand.hand_rec,
                     &hand.events,
                     &player_recs_buf,
                     &hand.raw_text,
                     tournament_hash,
+                    room_hand_id_num,
                 );
                 new_dedup_entries.push(DedupEntry {
                     dedup_key: hand.hand_rec.dedup_key,
@@ -2365,6 +2369,7 @@ impl Database {
             hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
         }
         let raw_text = seg.read_raw_hand(loc.local_idx)?;
+        let room_hand_id_num = seg.room_hand_id_u64(loc.local_idx);
 
         Ok(Some(StoredHand {
             hand,
@@ -2373,6 +2378,7 @@ impl Database {
             raw_text,
             segment_id: loc.segment_id,
             local_idx: loc.local_idx,
+            room_hand_id_num,
         }))
     }
 
@@ -2567,6 +2573,7 @@ impl Database {
                     hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
                 }
                 let raw_text = seg.read_raw_hand(local_u32).unwrap_or_default();
+                let room_hand_id_num = seg.room_hand_id_u64(local_u32);
                 out.insert(
                     uid,
                     StoredHand {
@@ -2576,6 +2583,7 @@ impl Database {
                         raw_text,
                         segment_id: seg_id,
                         local_idx: local_u32,
+                        room_hand_id_num,
                     },
                 );
             }
@@ -3144,14 +3152,16 @@ impl Database {
             };
 
             let tournament_hash = seg.tournament_hash(local_idx as u32);
+            let room_hand_id_num = seg.room_hand_id_u64(local_idx as u32);
             let (cur_seg_id, _, writer) = batch.cur_writer.as_mut().unwrap();
             let new_local_idx = seg.with_hand_events(&hand, |events| {
-                writer.push_hand_with_tournament_hash(
+                writer.push_hand_with_meta(
                     hand,
                     events,
                     &hand_players_scratch,
                     &raw_text,
                     tournament_hash,
+                    room_hand_id_num,
                 )
             });
             let entry = DedupEntry {
@@ -7510,5 +7520,86 @@ mod tests {
         );
         let summary = db2.stats_summary().unwrap();
         assert_eq!(summary.quarantined_hands, 2);
+    }
+
+    #[test]
+    fn no_raw_persists_room_hand_ids_sidecar_across_reopen_and_compaction() {
+        let tmp = TempDbDir::new("no_raw_room_hand_ids");
+        let h1 = make_sample_hand(
+            Room::Poker888,
+            "928102400",
+            1_750_000_100,
+            "Alice",
+            "Ah Kh",
+            "Bob",
+            "Qs Js",
+            "Cara",
+            "9c 9d",
+            "raw1".to_string(),
+        );
+        let h2 = make_sample_hand(
+            Room::Poker888,
+            "928102401",
+            1_750_000_200,
+            "Alice",
+            "Ad Kd",
+            "Bob",
+            "Qc Jc",
+            "Cara",
+            "8c 8d",
+            "raw2".to_string(),
+        );
+
+        {
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            let mut opts = IngestOptions::default();
+            opts.store_raw_text = false;
+            db.ingest_hands_with_options("blast1.txt", vec![h1], vec![], opts.clone())
+                .unwrap();
+            db.ingest_hands_with_options("blast2.txt", vec![h2], vec![], opts)
+                .unwrap();
+        }
+
+        {
+            let db = Database::open_read_only(tmp.path()).unwrap();
+            assert_eq!(db.segments().len(), 2);
+            for seg in db.segments() {
+                assert!(!seg.has_raw_text());
+                assert!(seg.has_room_hand_ids());
+            }
+            let st1 = db.get_hand_by_uid(1).unwrap().unwrap();
+            assert_eq!(st1.raw_text, "");
+            assert_eq!(st1.room_hand_id_num, 928_102_400);
+            let st2 = db.get_hand_by_uid(2).unwrap().unwrap();
+            assert_eq!(st2.room_hand_id_num, 928_102_401);
+        }
+
+        // Remove sidecar on first segment to verify legacy compatibility returns 0 cleanly
+        let legacy_path = tmp.path().join("segments").join("seg_000001").join("room_hand_ids.bin");
+        fs::remove_file(&legacy_path).unwrap();
+        {
+            let db_legacy = Database::open_read_only(tmp.path()).unwrap();
+            assert_eq!(db_legacy.get_hand_by_uid(1).unwrap().unwrap().room_hand_id_num, 0);
+            assert_eq!(
+                db_legacy.get_hand_by_uid(2).unwrap().unwrap().room_hand_id_num,
+                928_102_401
+            );
+        }
+
+        // Restore sidecar and compact both --no-raw segments -> compacted segment preserves both IDs
+        write_pod_for_test(&legacy_path, &[928_102_400u64]);
+        {
+            let mut db = Database::open_or_create(tmp.path()).unwrap();
+            let rep = db.compact_segments().unwrap();
+            assert_eq!(rep.segments_after, 1);
+            assert_eq!(db.segments()[0].room_hand_id_u64(0), 928_102_400);
+            assert_eq!(db.segments()[0].room_hand_id_u64(1), 928_102_401);
+            assert_eq!(db.get_hand_by_uid(1).unwrap().unwrap().room_hand_id_num, 928_102_400);
+            assert_eq!(db.get_hand_by_uid(2).unwrap().unwrap().room_hand_id_num, 928_102_401);
+        }
+    }
+
+    fn write_pod_for_test(path: &Path, vals: &[u64]) {
+        fs::write(path, bytemuck::cast_slice(vals)).unwrap();
     }
 }

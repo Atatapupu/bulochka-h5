@@ -25,8 +25,10 @@ import { useI18n } from '../../i18n';
 import { fmtInt } from '../../utils/format';
 import {
   DEFAULT_BULOCHKA_MODELS,
+  RETIRED_BULOCHKA_MODELS,
   getBulochkaModelButtonLabel,
   getBulochkaModelTooltip,
+  normalizeBulochkaAskModel,
 } from './bulochkaModels';
 
 /** Map hero decision index (0-based across hero's fold/check/call/bet/raise) to HandDetail step_index */
@@ -718,7 +720,9 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const [selectedDecIdx, setSelectedDecIdx] = useState<number>(0);
 
   // Ask Bulochka state
-  const [askModel, setAskModel] = useState<string>(bulochkaStatus?.ask_model || 'neon');
+  const [askModel, setAskModel] = useState<string>(() =>
+    normalizeBulochkaAskModel(bulochkaStatus?.ask_model)
+  );
   const [question, setQuestion] = useState('');
   const [followupText, setFollowupText] = useState('');
   const [asking, setAsking] = useState(false);
@@ -744,7 +748,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
 
   useEffect(() => {
     if (bulochkaStatus?.ask_model) {
-      setAskModel(bulochkaStatus.ask_model);
+      setAskModel(normalizeBulochkaAskModel(bulochkaStatus.ask_model));
     }
   }, [bulochkaStatus?.ask_model]);
 
@@ -1202,7 +1206,11 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     );
   }
 
-  const modelsList = acc?.ask_models?.length ? acc.ask_models : DEFAULT_BULOCHKA_MODELS;
+  const rawModelsList = acc?.ask_models?.length ? acc.ask_models : DEFAULT_BULOCHKA_MODELS;
+  const activeFilteredModels = rawModelsList.filter(
+    (m) => !RETIRED_BULOCHKA_MODELS.has(m.id.toLowerCase())
+  );
+  const modelsList = activeFilteredModels.length ? activeFilteredModels : DEFAULT_BULOCHKA_MODELS;
   const trialAllowed =
     trial?.active && trial.ask_models_allowed.length > 0
       ? new Set(trial.ask_models_allowed)

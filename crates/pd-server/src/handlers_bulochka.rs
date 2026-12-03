@@ -47,6 +47,21 @@ const MAX_UPLOAD_CHUNK_HANDS: usize = 45_000;
 const DEFAULT_EVAL_MIN_AGE_MINUTES: u64 = 0;
 const GLOBAL_STUDY_ASK_SCOPE: &str = "global_study";
 
+#[inline]
+pub(crate) fn is_retired_ask_model(id: &str) -> bool {
+    matches!(id.trim().to_ascii_lowercase().as_str(), "gemini" | "carbon")
+}
+
+#[inline]
+pub(crate) fn normalize_ask_model(raw: &str) -> String {
+    let norm = raw.trim().to_ascii_lowercase();
+    if norm.is_empty() || is_retired_ask_model(&norm) {
+        DEFAULT_ASK_MODEL.to_string()
+    } else {
+        norm
+    }
+}
+
 fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -203,8 +218,7 @@ pub(crate) fn read_local_config(state: &AppState) -> ApiResult<LocalBulochkaConf
         .unwrap_or_else(|| DEFAULT_BULOCHKA_BASE_URL.to_string());
     let ask_model = cfg
         .get_setting(SETTING_BULOCHKA_ASK_MODEL)?
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .map(|s| normalize_ask_model(&s))
         .unwrap_or_else(|| DEFAULT_ASK_MODEL.to_string());
     let ask_effort = cfg
         .get_setting(SETTING_BULOCHKA_ASK_EFFORT)?
@@ -301,55 +315,63 @@ impl Default for BulochkaLimitsDto {
     }
 }
 
-fn default_ask_models() -> Vec<BulochkaAskModelDto> {
+pub(crate) fn default_ask_models() -> Vec<BulochkaAskModelDto> {
     vec![
         BulochkaAskModelDto {
             id: "neon".into(),
             label: "Gemini 4 Neon".into(),
             label_ru: Some("Неоновая".into()),
-            label_en: Some("Neon bun".into()),
+            label_en: Some("Gemini 4 Neon".into()),
             credits: 1,
             efforts: vec!["low".into(), "medium".into(), "high".into()],
         },
         BulochkaAskModelDto {
+            id: "astra".into(),
+            label: "GPT-6.2 Astra".into(),
+            label_ru: Some("Космобулка".into()),
+            label_en: Some("GPT-6.2 Astra".into()),
+            credits: 1,
+            efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
+        },
+        BulochkaAskModelDto {
+            id: "sol".into(),
+            label: "GPT-6.2 SOL".into(),
+            label_ru: Some("Солнечная".into()),
+            label_en: Some("GPT-6.2 SOL".into()),
+            credits: 1,
+            efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
+        },
+        BulochkaAskModelDto {
+            id: "k3".into(),
+            label: "Kimi K3.1 Pro".into(),
+            label_ru: Some("Кимчи".into()),
+            label_en: Some("Kimi K3.1 Pro".into()),
+            credits: 1,
+            efforts: vec!["high".into()],
+        },
+        BulochkaAskModelDto {
             id: "opus".into(),
-            label: "Claude Opus".into(),
+            label: "Claude Opus 5.5".into(),
             label_ru: Some("Венская".into()),
-            label_en: Some("Viennese".into()),
+            label_en: Some("Claude Opus 5.5".into()),
             credits: 2,
             efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
         },
         BulochkaAskModelDto {
             id: "fable".into(),
-            label: "Claude Fable".into(),
+            label: "Claude Fable 5.2".into(),
             label_ru: Some("Фаберже".into()),
-            label_en: Some("Fabergé".into()),
+            label_en: Some("Claude Fable 5.2".into()),
             credits: 3,
             efforts: vec!["medium".into(), "high".into(), "xhigh".into()],
         },
         BulochkaAskModelDto {
-            id: "astra".into(),
-            label: "GPT-6.2 Astra".into(),
-            label_ru: Some("Астра".into()),
-            label_en: Some("Astra".into()),
-            credits: 1,
-            efforts: vec!["low".into(), "medium".into(), "high".into()],
-        },
-        BulochkaAskModelDto {
-            id: "sol".into(),
-            label: "GPT-6.2 Sol".into(),
-            label_ru: Some("Сол".into()),
-            label_en: Some("Sol".into()),
-            credits: 1,
-            efforts: vec!["low".into(), "medium".into(), "high".into()],
-        },
-        BulochkaAskModelDto {
             id: "deepseek".into(),
-            label: "DeepSeek".into(),
-            label_ru: Some("Дипсик".into()),
-            label_en: Some("DeepSeek".into()),
+            label: "DeepSeek Flash".into(),
+            label_ru: Some("Китайская".into()),
+            label_en: Some("DeepSeek Flash".into()),
             credits: 1,
-            efforts: vec!["low".into(), "medium".into(), "high".into()],
+            efforts: vec!["high".into(), "max".into()],
         },
     ]
 }
@@ -1717,7 +1739,12 @@ async fn fetch_remote_account(
             .and_then(|x| serde_json::from_value(x.clone()).ok());
         let ask_models: Vec<BulochkaAskModelDto> = v
             .get("ask_models")
-            .and_then(|x| serde_json::from_value(x.clone()).ok())
+            .and_then(|x| serde_json::from_value::<Vec<BulochkaAskModelDto>>(x.clone()).ok())
+            .map(|list| {
+                list.into_iter()
+                    .filter(|m| !is_retired_ask_model(&m.id))
+                    .collect::<Vec<_>>()
+            })
             .filter(|m: &Vec<BulochkaAskModelDto>| !m.is_empty())
             .unwrap_or_else(default_ask_models);
         let limits: BulochkaLimitsDto = v
@@ -1898,9 +1925,9 @@ pub async fn connect_key(
         cfg.set_setting(SETTING_BULOCHKA_API_KEY, &key)?;
         cfg.set_setting(SETTING_BULOCHKA_BASE_URL, &base_url)?;
         if let Some(ref m) = req.ask_model {
-            let m = m.trim().to_ascii_lowercase();
-            if !m.is_empty() {
-                cfg.set_setting(SETTING_BULOCHKA_ASK_MODEL, &m)?;
+            if !m.trim().is_empty() {
+                let norm = normalize_ask_model(m);
+                cfg.set_setting(SETTING_BULOCHKA_ASK_MODEL, &norm)?;
             }
         }
         if let Some(ref e) = req.ask_effort {
@@ -1951,9 +1978,9 @@ pub async fn update_preferences(
             .lock()
             .map_err(|_| ApiError::internal("global config lock poisoned"))?;
         if let Some(ref m) = req.ask_model {
-            let m = m.trim().to_ascii_lowercase();
-            if !m.is_empty() {
-                cfg.set_setting(SETTING_BULOCHKA_ASK_MODEL, &m)?;
+            if !m.trim().is_empty() {
+                let norm = normalize_ask_model(m);
+                cfg.set_setting(SETTING_BULOCHKA_ASK_MODEL, &norm)?;
             }
         }
         if let Some(ref e) = req.ask_effort {
@@ -3483,9 +3510,9 @@ pub async fn ask_bulochka_for_hand(
     let model = req
         .model
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| local.ask_model.clone());
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_ask_model)
+        .unwrap_or_else(|| normalize_ask_model(&local.ask_model));
     let effort = req
         .effort
         .as_deref()
@@ -3864,9 +3891,9 @@ pub async fn ask_cabinet_hand(
     let model = req
         .model
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| local.ask_model.clone());
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_ask_model)
+        .unwrap_or_else(|| normalize_ask_model(&local.ask_model));
     let effort = req
         .effort
         .as_deref()
@@ -9524,6 +9551,7 @@ fn format_raw_hand_for_backfill(
             pid_names.insert(pid, p.player_name);
             recs.push(r);
         }
+        let room_hand_id_num = ch.room_hand_id.trim().parse::<u64>().unwrap_or(0);
         let stored = StoredHand {
             hand: ch.hand_rec,
             events: ch.events,
@@ -9531,6 +9559,7 @@ fn format_raw_hand_for_backfill(
             raw_text: ch.raw_text,
             segment_id: 0,
             local_idx: 0,
+            room_hand_id_num,
         };
         if let Some((_ps_id, nick, hh)) =
             format_hand_as_ps_tournament_utc_with_names(&stored, hero_pid, |pid| {
@@ -11229,9 +11258,9 @@ pub async fn ask_study_hand(
     let model = req
         .model
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| local.ask_model.clone());
+        .filter(|s| !s.trim().is_empty())
+        .map(normalize_ask_model)
+        .unwrap_or_else(|| normalize_ask_model(&local.ask_model));
     let effort = req
         .effort
         .as_deref()

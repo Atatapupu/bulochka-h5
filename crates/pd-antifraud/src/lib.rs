@@ -15,6 +15,7 @@ pub mod error;
 pub mod layers;
 pub mod research;
 pub mod similarity;
+pub mod spin_blast;
 pub mod stats_math;
 
 pub use behavioral::{
@@ -49,6 +50,11 @@ pub use similarity::{
     ComponentSimilarity, MixedCellTestResult, PairwiseSimilarityReport, PlayerFingerprint,
     SimilarityConfig, ThinningConfig, ThinningModule, ThinningNullReport, POST_STAT_KEYS,
     PRE_STAT_KEYS,
+};
+pub use spin_blast::{
+    build_spin_blast_profile, build_spin_blast_profile_cancellable, matrix_169_label,
+    SpinBlastComboEntropy, SpinBlastConfig, SpinBlastGameChain, SpinBlastProfileReport,
+    SpinBlastSpotBucket,
 };
 pub use stats_math::{
     chi2_sf, ln_gamma, normal_p_two_sided, round_opt, sample_hypergeometric,
@@ -698,5 +704,331 @@ mod tests {
                 "expected detect_chipdump_softplay_cancellable cancel for focus={focus:?}"
             );
         }
+
+        // 1-vs-DB (`target_player_id`) exact parity with full-DB coseat & chipdump/softplay.
+        let full_coseat = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target_coseat = detect_coseat(
+            &db,
+            &CoseatConfig {
+                min_shared_hands: 1,
+                min_ratio: 0.0,
+                target_player_id: Some(donor_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let full_donor_edges: Vec<_> = full_coseat
+            .edges
+            .iter()
+            .filter(|e| e.player_a_id == donor_id || e.player_b_id == donor_id)
+            .collect();
+        assert_eq!(target_coseat.edges.len(), full_donor_edges.len());
+        assert!(target_coseat
+            .edges
+            .iter()
+            .any(|e| e.player_a_id == recv_id || e.player_b_id == recv_id));
+        for (a, b) in target_coseat.edges.iter().zip(full_donor_edges.iter()) {
+            assert_eq!(a.shared_hands, b.shared_hands);
+            assert!((a.expected_hands - b.expected_hands).abs() < 1e-9);
+        }
+
+        let full_cd = detect_chipdump_softplay(
+            &db,
+            &ChipdumpSoftplayConfig {
+                min_shared_hands: 1,
+                min_h2h_pots: 1,
+                min_chipdump_z: 0.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let target_cd = detect_chipdump_softplay(
+            &db,
+            &ChipdumpSoftplayConfig {
+                min_shared_hands: 1,
+                min_h2h_pots: 1,
+                min_chipdump_z: 0.0,
+                target_player_id: Some(donor_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!target_cd.chipdump_candidates.is_empty());
+        assert_eq!(
+            target_cd.chipdump_candidates.len(),
+            full_cd
+                .chipdump_candidates
+                .iter()
+                .filter(|c| c.donor_player_id == donor_id || c.receiver_player_id == donor_id)
+                .count()
+        );
+    }
+
+    #[test]
+    fn spin_blast_profile_entropy_cev_and_preset_compare() {
+        let dir = TempDb::new("spin_blast");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+
+        let mk_spin_hu = |id: &str,
+                          tid: Option<&str>,
+                          ts: i64,
+                          p1: &str,
+                          s1: i64,
+                          p2: &str,
+                          s2: i64,
+                          cards1: &str,
+                          act: u8|
+         -> CanonicalHand {
+            // act: 0 = Fold, 1 = Limp/Call + checkdown win p1, 2 = MinRaise 2bb win p1, 3 = Jam all-in fold
+            let bb = 200_000i64; // 20 chips (UNIT_SCALE=10_000)
+            let sb = 100_000i64; // 10 chips
+            let mut events = vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            ];
+            let mut boards = BoardSet::EMPTY;
+            let show = act == 1;
+            match act {
+                0 => {
+                    events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+                    events.push(RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, sb));
+                    events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Collect, sb * 2));
+                }
+                1 => {
+                    events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb - sb));
+                    events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0));
+                    for st in [Street::Flop, Street::Turn, Street::River] {
+                        events.push(RawEvent::simple(2, st, ActionKind::Check, 0));
+                        events.push(RawEvent::simple(1, st, ActionKind::Check, 0));
+                    }
+                    events.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, bb * 2));
+                    let c: Vec<Card> = ["Jd", "8d", "4c", "9s", "3h"]
+                        .iter()
+                        .map(|x| Card::parse(x).unwrap())
+                        .collect();
+                    boards.set_board(0, &c);
+                }
+                2 => {
+                    events.push(raise_ev(1, Street::Preflop, 2 * bb));
+                    events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                    events.push(RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, bb));
+                    events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Collect, bb * 2));
+                }
+                _ => {
+                    events.push(RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::AllIn,
+                        amount: s1 - sb,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    });
+                    events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+                    events.push(RawEvent::simple(
+                        1,
+                        Street::Preflop,
+                        ActionKind::UncalledReturn,
+                        s1 - bb,
+                    ));
+                    events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Collect, bb * 2));
+                }
+            }
+            let raw = RawParsedHand {
+                room: Room::Poker888,
+                room_hand_id: id.into(),
+                tournament_id: tid.map(str::to_string),
+                table_name: "BLAST".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::BlastSpin,
+                currency: Currency::Chips,
+                table_max: 2,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: sb,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 500,
+                bounty_pool_cents: 0,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: p1.into(),
+                        starting_stack: s1,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(cards1),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: show,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: p2.into(),
+                        starting_stack: s2,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Qs Js"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: show,
+                        mucked_hand: false,
+                    },
+                ],
+                events,
+                boards,
+                raw_text: format!("Hand #{id}"),
+            };
+            canonicalize_and_verify(raw, 0, 0).expect("spin hand verifies")
+        };
+
+        let mut hands = Vec::new();
+        let base_ts = 1_750_000_000i64;
+        for &(pname, hid_base) in &[("SpinHero", 800_000u64), ("SpinClone", 900_000u64)] {
+            for g in 0..2i64 {
+                let mut s1 = 2_000_000i64;
+                let s2 = 2_000_000i64;
+                for h_in_g in 0..4i64 {
+                    let act = (h_in_g % 4) as u8;
+                    let ch = mk_spin_hu(
+                        &format!("{}", hid_base + (g as u64) * 10 + (h_in_g as u64)),
+                        Some("123456789"),
+                        base_ts + g * 2000 + h_in_g * 20,
+                        pname,
+                        s1,
+                        "SpinOpp",
+                        s2,
+                        "Ah Kh",
+                        act,
+                    );
+                    let net1 = ch.players[0].rec.net_units;
+                    s1 += net1;
+                    hands.push(ch);
+                }
+            }
+            for act in 0..4u8 {
+                let g = 10 + act as i64;
+                let hid = hid_base + 500 + act as u64;
+                hands.push(mk_spin_hu(
+                    &format!("{hid}"),
+                    Some("123456789"),
+                    base_ts + g * 2000,
+                    pname,
+                    2_000_000,
+                    "SpinOpp",
+                    2_000_000,
+                    "Ah Kh",
+                    act,
+                ));
+            }
+        }
+
+        let mut s_fb = 2_000_000i64;
+        for i in 0..3 {
+            let ch = mk_spin_hu(
+                &format!("manual_{i}"),
+                None,
+                base_ts + 50_000 + i * 20,
+                "SpinNoId",
+                s_fb,
+                "SpinOpp",
+                2_000_000,
+                "As Ad",
+                2,
+            );
+            s_fb += ch.players[0].rec.net_units;
+            hands.push(ch);
+        }
+
+        db.ingest_hands_with_options(
+            "spin_test",
+            hands,
+            vec![],
+            pd_storage::IngestOptions {
+                store_raw_text: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let hero_id = db.resolve_player_id(Room::Poker888, "SpinHero").unwrap().unwrap();
+        let clone_id = db.resolve_player_id(Room::Poker888, "SpinClone").unwrap().unwrap();
+        let noid_id = db.resolve_player_id(Room::Poker888, "SpinNoId").unwrap().unwrap();
+
+        let rep_hero = build_spin_blast_profile(
+            &db,
+            hero_id,
+            &SpinBlastConfig {
+                min_cell_n: 4,
+                only_blast_spin_format: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_hero.total_hands, 12);
+        assert_eq!(rep_hero.games_reconstructed, 6);
+        assert_eq!(rep_hero.reconstruction_method, "room_hand_id");
+        assert!(rep_hero.cev_per_game.is_some());
+        assert!(rep_hero.net_chips_per_game.mean.is_some());
+        assert!(rep_hero.action_cells.contains_key("hu_SB::10bb"));
+        assert!(
+            rep_hero
+                .combo_entropies
+                .iter()
+                .any(|c| c.combo_label == "AKs" && c.eff_stack_bb == 10 && c.shannon_entropy_bits > 1.5),
+            "expected mixed AKs at 10bb entropy > 1.5 bits, got: {:?}",
+            rep_hero.combo_entropies
+        );
+
+        let rep_noid =
+            build_spin_blast_profile(&db, noid_id, &SpinBlastConfig::default()).unwrap();
+        assert_eq!(rep_noid.games_reconstructed, 1);
+        assert_eq!(rep_noid.reconstruction_method, "stack_graph");
+        assert!((rep_noid.cev_per_game.unwrap() - 60.0).abs() < 1e-6);
+
+        let sim = compare_players_in_db(
+            &db,
+            hero_id,
+            clone_id,
+            &QueryFilter::new(),
+            &SimilarityConfig {
+                min_cell_n: 2,
+                min_df: 1,
+                min_stat_opps: 2,
+                preset: Some("spin_blast".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sim.preset.as_deref(), Some("spin_blast"));
+        assert!(sim.spin_blast_a.is_some());
+        assert!(sim.spin_blast_b.is_some());
+        let comp_sb = sim
+            .components
+            .iter()
+            .find(|c| c.component == "spin_blast_1bb")
+            .expect("spin_blast_1bb component missing");
+        assert_eq!(comp_sb.similarity, Some(1.0));
     }
 }

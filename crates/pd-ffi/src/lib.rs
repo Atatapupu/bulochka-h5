@@ -9,11 +9,12 @@
 mod ingest;
 
 use pd_antifraud::{
-    compare_players_in_db, detect_account_changes, detect_chipdump_softplay, detect_coseat,
-    evaluate_and_save_dynamic_cohort_cancellable, evaluate_dynamic_cohort_cancellable,
-    evaluate_player_portrait, load_or_builtin_profile, parse_cohort_rule_expr,
-    run_profile_cancellable, AccountChangeConfig, AntiFraudProfile, ChipdumpSoftplayConfig,
-    CohortRule, CoseatConfig, RunProfileOptions, SimilarityConfig,
+    build_spin_blast_profile, compare_players_in_db, detect_account_changes,
+    detect_chipdump_softplay, detect_coseat, evaluate_and_save_dynamic_cohort_cancellable,
+    evaluate_dynamic_cohort_cancellable, evaluate_player_portrait, load_or_builtin_profile,
+    parse_cohort_rule_expr, run_profile_cancellable, AccountChangeConfig, AntiFraudProfile,
+    ChipdumpSoftplayConfig, CohortRule, CoseatConfig, RunProfileOptions, SimilarityConfig,
+    SpinBlastConfig,
 };
 use pd_h2n::{
     apply_stat_to_popup, compile_h2n_popup, default_metric_for_stat, import_popup_from_config,
@@ -195,6 +196,30 @@ pub struct PdHandBatchItem {
 /// Return `0` to continue iteration, or any non-zero value to stop early.
 pub type PdHandBatchCb = extern "C" fn(
     items: *const PdHandBatchItem,
+    count: usize,
+    user_data: *mut c_void,
+) -> i32;
+
+/// Zero-copy `#[repr(C)]` whole-hand v2 item delivered by [`pd_iter_hands_filtered`].
+/// Extends [`PdHandBatchItem`] with precomputed `#Game No` (`room_hand_id_num`) and
+/// `tournament_hash` for zero-lookup Spin/BLAST chains and single-player CSR scans.
+#[repr(C)]
+pub struct PdHandBatchItemV2 {
+    pub hand: *const HandRec,
+    pub players: *const PlayerHandRec,
+    pub events: *const EventV2Rec,
+    pub room_hand_id_num: u64,
+    pub tournament_hash: u64,
+    pub player_count: u32,
+    pub event_count: u32,
+    pub segment_id: u32,
+    pub _pad: u32,
+}
+
+/// C callback invoked once per batch of up to `batch_size` whole hands (`V2`).
+/// Return `0` to continue iteration, or any non-zero value to stop early.
+pub type PdHandBatchV2Cb = extern "C" fn(
+    items: *const PdHandBatchItemV2,
     count: usize,
     user_data: *mut c_void,
 ) -> i32;
@@ -545,6 +570,7 @@ pub extern "C" fn pd_struct_sizes_json() -> *mut c_char {
             "event_v2_rec": std::mem::size_of::<EventV2Rec>(),
             "batch_item": std::mem::size_of::<PdPlayerHandBatchItem>(),
             "hand_batch_item": std::mem::size_of::<PdHandBatchItem>(),
+            "hand_batch_item_v2": std::mem::size_of::<PdHandBatchItemV2>(),
         }))
     })
 }
@@ -1291,8 +1317,412 @@ pub extern "C" fn pd_iter_hands(
     })
 }
 
-// ============================================================================
-// Stats Evaluation, Cell Inspector, and Hand Fetch
+struct PendingV2Meta {
+    hand_local_idx: usize,
+    bp_start: usize,
+    bp_len: usize,
+    ev_s: usize,
+    ev_len: usize,
+    room_hand_id_num: u64,
+    tournament_hash: u64,
+}
+
+/// Filtered whole-hand iterator (`pd_iter_hands_filtered`) delivering [`PdHandBatchItemV2`].
+///
+/// - When `player_id != 0`: uses O(1) Bloom + O(log P) CSR `player_csr.idx` + ephemeral block
+///   decompression and `hand_players_ephemeral_cached` so scanning 1 player's hands on a
+///   500M-hand database touches only segments & blocks containing that player.
+/// - When `player_id == 0`: scans all live hands block-by-block identical to [`pd_iter_hands`].
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_iter_hands_filtered(
+    db: *mut PdDbHandle,
+    player_id: u64,
+    game_type_filter: i32,
+    min_players: u32,
+    batch_size: u32,
+    cb: Option<PdHandBatchV2Cb>,
+    user_data: *mut c_void,
+) -> i64 {
+    ffi_guard_i64("pd_iter_hands_filtered", || {
+        clear_last_error();
+        let db_guard = match read_db(db, "pd_iter_hands_filtered") {
+            Ok(g) => g,
+            Err(e) => {
+                set_last_error(e);
+                return -1;
+            }
+        };
+        let Some(callback) = cb else {
+            set_last_error("pd_iter_hands_filtered: null callback");
+            return -1;
+        };
+
+        let cap = if batch_size == 0 {
+            256usize
+        } else {
+            (batch_size as usize).clamp(1, 16_384)
+        };
+        let mut batch: Vec<PdHandBatchItemV2> = Vec::with_capacity(cap);
+        let mut block_players: Vec<PlayerHandRec> = Vec::with_capacity(256 * 9);
+        let mut pending_meta: Vec<PendingV2Meta> = Vec::with_capacity(256);
+        let mut total: i64 = 0;
+        let mut stopped = false;
+
+        let flush = |batch: &mut Vec<PdHandBatchItemV2>, total: &mut i64, stopped: &mut bool| {
+            if batch.is_empty() || *stopped {
+                return;
+            }
+            let n = batch.len();
+            let rc = callback(batch.as_ptr(), n, user_data);
+            *total += n as i64;
+            batch.clear();
+            if rc != 0 {
+                *stopped = true;
+            }
+        };
+
+        let emit_pending = |hands: &[HandRec],
+                            seg_id: u32,
+                            pending_meta: &[PendingV2Meta],
+                            block_players: &[PlayerHandRec],
+                            ev_buf: &[EventV2Rec],
+                            batch: &mut Vec<PdHandBatchItemV2>,
+                            total: &mut i64,
+                            stopped: &mut bool| {
+            let bp_ptr = block_players.as_ptr();
+            let ev_ptr = ev_buf.as_ptr();
+            for m in pending_meta {
+                let Some(hand) = hands.get(m.hand_local_idx) else {
+                    continue;
+                };
+                batch.push(PdHandBatchItemV2 {
+                    hand: hand as *const HandRec,
+                    players: if m.bp_len == 0 {
+                        ptr::null()
+                    } else {
+                        unsafe { bp_ptr.add(m.bp_start) }
+                    },
+                    events: if m.ev_len == 0 {
+                        ptr::null()
+                    } else {
+                        unsafe { ev_ptr.add(m.ev_s) }
+                    },
+                    room_hand_id_num: m.room_hand_id_num,
+                    tournament_hash: m.tournament_hash,
+                    player_count: m.bp_len as u32,
+                    event_count: m.ev_len as u32,
+                    segment_id: seg_id,
+                    _pad: 0,
+                });
+                if batch.len() >= cap {
+                    flush(batch, total, stopped);
+                    if *stopped {
+                        break;
+                    }
+                }
+            }
+            // Flush before caller clears or drops `block_players` / `ev_buf`.
+            flush(batch, total, stopped);
+        };
+
+        for seg in db_guard.segments() {
+            let hdr = seg.header();
+            if hdr.upload_id != 0 && db_guard.is_upload_tombstoned(hdr.upload_id) {
+                continue;
+            }
+            if game_type_filter >= 0 && game_type_filter < 32 {
+                if (hdr.game_mask & (1u32 << (game_type_filter as u32))) == 0 {
+                    continue;
+                }
+            }
+            let seg_id = hdr.segment_id;
+            let hands = seg.hands();
+
+            if player_id != 0 {
+                if seg.player_csr_entry(player_id).is_none() {
+                    continue;
+                }
+                let mut recs = match seg.read_player_hands_ephemeral(player_id) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        set_last_error(format!("read_player_hands_ephemeral failed: {e}"));
+                        return -1;
+                    }
+                };
+                recs.sort_unstable_by_key(|r| r.hand_local_idx);
+                let mut matched_h_idxs: Vec<u32> = Vec::with_capacity(recs.len());
+                let mut last_h: Option<u32> = None;
+                for raw_rec in recs {
+                    if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
+                        continue;
+                    }
+                    let h_u32 = raw_rec.hand_local_idx;
+                    if last_h == Some(h_u32) {
+                        continue;
+                    }
+                    let Some(h) = hands.get(h_u32 as usize) else {
+                        continue;
+                    };
+                    if db_guard.is_upload_tombstoned(h.upload_id) {
+                        continue;
+                    }
+                    if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
+                        continue;
+                    }
+                    if min_players > 0 && (h.n_players as u32) < min_players {
+                        continue;
+                    }
+                    last_h = Some(h_u32);
+                    matched_h_idxs.push(h_u32);
+                }
+                if matched_h_idxs.is_empty() {
+                    continue;
+                }
+
+                let mut hp_blk_cache: std::collections::HashMap<(u32, usize), Vec<PlayerHandRec>> =
+                    std::collections::HashMap::new();
+                let mut idx_pos = 0usize;
+                while idx_pos < matched_h_idxs.len() {
+                    let blk_idx = seg.event_block_for_hand_idx(matched_h_idxs[idx_pos]);
+                    let grp_start = idx_pos;
+                    idx_pos += 1;
+                    while idx_pos < matched_h_idxs.len()
+                        && seg.event_block_for_hand_idx(matched_h_idxs[idx_pos]) == blk_idx
+                    {
+                        idx_pos += 1;
+                    }
+
+                    let ev_blk_opt = match seg.read_event_block_ephemeral(blk_idx) {
+                        Ok(opt) => opt,
+                        Err(e) => {
+                            set_last_error(format!("read_event_block_ephemeral failed: {e}"));
+                            return -1;
+                        }
+                    };
+                    let (base_ev_off, ev_buf) = match ev_blk_opt {
+                        Some((_, _, base_off, buf)) => (base_off, buf),
+                        None => (0u64, Vec::new()),
+                    };
+
+                    block_players.clear();
+                    pending_meta.clear();
+                    for &h_u32 in &matched_h_idxs[grp_start..idx_pos] {
+                        let h_idx = h_u32 as usize;
+                        let Some(hand) = hands.get(h_idx) else {
+                            continue;
+                        };
+                        let bp_start = block_players.len();
+                        for mut rec in seg.hand_players_ephemeral_cached(h_u32, &mut hp_blk_cache)
+                        {
+                            if db_guard.is_upload_tombstoned(rec.upload_id) {
+                                continue;
+                            }
+                            db_guard.apply_card_overlay(&mut rec);
+                            block_players.push(rec);
+                        }
+                        let bp_len = block_players.len() - bp_start;
+                        let (ev_s, ev_len) = if hand.event_count == 0 {
+                            (0usize, 0usize)
+                        } else {
+                            let rs = hand.event_offset.saturating_sub(base_ev_off) as usize;
+                            let re = rs.saturating_add(hand.event_count as usize).min(ev_buf.len());
+                            (rs, re.saturating_sub(rs))
+                        };
+                        pending_meta.push(PendingV2Meta {
+                            hand_local_idx: h_idx,
+                            bp_start,
+                            bp_len,
+                            ev_s,
+                            ev_len,
+                            room_hand_id_num: seg.room_hand_id_u64(h_u32),
+                            tournament_hash: seg.tournament_hash(h_u32),
+                        });
+                    }
+                    emit_pending(
+                        hands,
+                        seg_id,
+                        &pending_meta,
+                        &block_players,
+                        &ev_buf,
+                        &mut batch,
+                        &mut total,
+                        &mut stopped,
+                    );
+                    if stopped {
+                        break;
+                    }
+                }
+            } else {
+                let players_buf = match seg.read_all_player_hands_ephemeral() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        set_last_error(format!("read_all_player_hands_ephemeral failed: {e}"));
+                        return -1;
+                    }
+                };
+                let existing_hp = seg.hand_players_index();
+                let fallback_hp: Option<(Vec<u64>, Vec<u32>)> = if existing_hp.is_none() {
+                    let n_h = hands.len();
+                    let mut counts = vec![0u32; n_h];
+                    for r in &players_buf {
+                        let idx = r.hand_local_idx as usize;
+                        if idx < n_h {
+                            counts[idx] += 1;
+                        }
+                    }
+                    let mut offsets = Vec::with_capacity(n_h + 1);
+                    let mut acc = 0u64;
+                    for &c in &counts {
+                        offsets.push(acc);
+                        acc += c as u64;
+                    }
+                    offsets.push(acc);
+                    let mut cursors: Vec<usize> =
+                        offsets[..n_h].iter().map(|&o| o as usize).collect();
+                    let mut positions = vec![0u32; acc as usize];
+                    for (pos, r) in players_buf.iter().enumerate() {
+                        let idx = r.hand_local_idx as usize;
+                        if idx < n_h {
+                            positions[cursors[idx]] = pos as u32;
+                            cursors[idx] += 1;
+                        }
+                    }
+                    for h_idx in 0..n_h {
+                        let s = offsets[h_idx] as usize;
+                        let e = offsets[h_idx + 1] as usize;
+                        if e - s > 1 {
+                            positions[s..e]
+                                .sort_unstable_by_key(|&p| players_buf[p as usize].seat_idx);
+                        }
+                    }
+                    Some((offsets, positions))
+                } else {
+                    None
+                };
+                let (hp_offsets, hp_positions): (&[u64], &[u32]) =
+                    if let Some((o, p)) = existing_hp {
+                        (o, p)
+                    } else if let Some((ref o, ref p)) = fallback_hp {
+                        (o.as_slice(), p.as_slice())
+                    } else {
+                        (&[], &[])
+                    };
+
+                let n_blocks = seg.event_block_count();
+                for blk_idx in 0..n_blocks {
+                    let (h_start_est, h_end_est) =
+                        seg.event_block_hand_range(blk_idx).unwrap_or((0, 0));
+                    let h_end_est = h_end_est.min(hands.len());
+                    let mut any_match = false;
+                    for h_idx in h_start_est..h_end_est {
+                        let Some(h) = hands.get(h_idx) else {
+                            break;
+                        };
+                        if db_guard.is_upload_tombstoned(h.upload_id) {
+                            continue;
+                        }
+                        if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
+                            continue;
+                        }
+                        if min_players > 0 && (h.n_players as u32) < min_players {
+                            continue;
+                        }
+                        any_match = true;
+                        break;
+                    }
+                    if !any_match {
+                        continue;
+                    }
+
+                    let Some((h_start, h_end, base_ev_off, ev_buf)) =
+                        (match seg.read_event_block_ephemeral(blk_idx) {
+                            Ok(opt) => opt,
+                            Err(e) => {
+                                set_last_error(format!("read_event_block_ephemeral failed: {e}"));
+                                return -1;
+                            }
+                        })
+                    else {
+                        continue;
+                    };
+
+                    block_players.clear();
+                    pending_meta.clear();
+                    for h_idx in h_start..h_end {
+                        let Some(h) = hands.get(h_idx) else {
+                            continue;
+                        };
+                        if db_guard.is_upload_tombstoned(h.upload_id) {
+                            continue;
+                        }
+                        if game_type_filter >= 0 && (h.game_type as i32) != game_type_filter {
+                            continue;
+                        }
+                        if min_players > 0 && (h.n_players as u32) < min_players {
+                            continue;
+                        }
+                        let bp_start = block_players.len();
+                        let (Some(&p_start_u64), Some(&p_end_u64)) = (
+                            hp_offsets.get(h_idx),
+                            hp_offsets.get(h_idx.saturating_add(1)),
+                        ) else {
+                            continue;
+                        };
+                        let p_start = p_start_u64 as usize;
+                        let p_end = p_end_u64 as usize;
+                        for &pos in hp_positions.get(p_start..p_end).unwrap_or(&[]) {
+                            let Some(&raw_rec) = players_buf.get(pos as usize) else {
+                                continue;
+                            };
+                            if db_guard.is_upload_tombstoned(raw_rec.upload_id) {
+                                continue;
+                            }
+                            let mut rec = raw_rec;
+                            db_guard.apply_card_overlay(&mut rec);
+                            block_players.push(rec);
+                        }
+                        let bp_len = block_players.len() - bp_start;
+                        let (ev_s, ev_len) = if h.event_count == 0 {
+                            (0usize, 0usize)
+                        } else {
+                            let rs = h.event_offset.saturating_sub(base_ev_off) as usize;
+                            let re = rs.saturating_add(h.event_count as usize).min(ev_buf.len());
+                            (rs, re.saturating_sub(rs))
+                        };
+                        pending_meta.push(PendingV2Meta {
+                            hand_local_idx: h_idx,
+                            bp_start,
+                            bp_len,
+                            ev_s,
+                            ev_len,
+                            room_hand_id_num: seg.room_hand_id_u64(h_idx as u32),
+                            tournament_hash: seg.tournament_hash(h_idx as u32),
+                        });
+                    }
+                    emit_pending(
+                        hands,
+                        seg_id,
+                        &pending_meta,
+                        &block_players,
+                        &ev_buf,
+                        &mut batch,
+                        &mut total,
+                        &mut stopped,
+                    );
+                    if stopped {
+                        break;
+                    }
+                }
+            }
+            if stopped {
+                break;
+            }
+        }
+
+        flush(&mut batch, &mut total, &mut stopped);
+        total
+    })
+}
 // ============================================================================
 
 fn resolve_config_path_opt(req: Option<&Value>) -> PathBuf {
@@ -1815,6 +2245,8 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
             "ok": true,
             "hand": {
                 "hand_uid": h.hand_uid,
+                "room_hand_id_num": (stored.room_hand_id_num > 0).then_some(stored.room_hand_id_num),
+                "room_hand_id": (stored.room_hand_id_num > 0).then(|| stored.room_hand_id_num.to_string()),
                 "dedup_key": h.dedup_key,
                 "upload_id": h.upload_id,
                 "segment_id": stored.segment_id,
@@ -2384,6 +2816,36 @@ pub extern "C" fn pd_detect_behavioral_json(
             other => err_json(format!(
                 "unknown behavioral detector '{other}' (expected coseat|account_change|chipdump_softplay)"
             )),
+        }
+    })
+}
+
+/// Build a Spin & Go / 888 BLAST 1-bb profile, Shannon entropy, and reconstructed `cEV/game` report.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_spin_blast_report_json(
+    db: *mut PdDbHandle,
+    player_id: u64,
+    cfg_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_spin_blast_report_json", || {
+        let db_guard = match read_db(db, "pd_spin_blast_report_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let cfg: SpinBlastConfig = match cstr_to_opt_str(cfg_json, "cfg_json") {
+            Ok(Some(s)) if !s.trim().is_empty() => match serde_json::from_str(s) {
+                Ok(c) => c,
+                Err(e) => return err_json(format!("invalid spin_blast config JSON: {e}")),
+            },
+            Ok(_) => SpinBlastConfig::default(),
+            Err(e) => return err_json(e),
+        };
+        match build_spin_blast_profile(&db_guard, player_id, &cfg) {
+            Ok(rep) => ok_value(serde_json::json!({
+                "ok": true,
+                "report": rep,
+            })),
+            Err(e) => err_json(format!("build_spin_blast_profile failed: {e}")),
         }
     })
 }
@@ -3708,20 +4170,78 @@ mod tests {
             );
             assert_eq!(n_nlh_3max, 0);
 
-            let n_nlh_2max = pd_iter_hands(
-                db_ptr,
-                0, // NLH
-                2, // 2+ players
-                16,
-                Some(count_whole_hands),
-                (&mut whole_acc as *mut (usize, usize, usize)).cast(),
-            );
-            assert_eq!(n_nlh_2max, 2);
-            assert_eq!(whole_acc.0, 2);
-            assert_eq!(whole_acc.1, 4);
-            assert!(whole_acc.2 > 0);
-            let n_plo = pd_iter_hands(db_ptr, 1, 0, 16, Some(count_whole_hands), (&mut whole_acc as *mut (usize, usize, usize)).cast());
-            assert_eq!(n_plo, 0);
+        let n_nlh_2max = pd_iter_hands(
+            db_ptr,
+            0, // NLH
+            2, // 2+ players
+            16,
+            Some(count_whole_hands),
+            (&mut whole_acc as *mut (usize, usize, usize)).cast(),
+        );
+        assert_eq!(n_nlh_2max, 2);
+        assert_eq!(whole_acc.0, 2);
+        assert_eq!(whole_acc.1, 4);
+        assert!(whole_acc.2 > 0);
+        let n_plo = pd_iter_hands(db_ptr, 1, 0, 16, Some(count_whole_hands), (&mut whole_acc as *mut (usize, usize, usize)).cast());
+        assert_eq!(n_plo, 0);
+
+        // Filtered whole-hand v2 iterator (`pd_iter_hands_filtered`) via CSR player_id filter
+        extern "C" fn count_whole_v2_hands(
+            items: *const PdHandBatchItemV2,
+            count: usize,
+            ud: *mut c_void,
+        ) -> i32 {
+            let acc = unsafe { &mut *(ud as *mut (usize, usize, Vec<u64>)) };
+            for i in 0..count {
+                let it = unsafe { &*items.add(i) };
+                let h = unsafe { &*it.hand };
+                acc.0 += 1;
+                acc.1 += it.player_count as usize;
+                assert_eq!(it.player_count as u8, h.n_players);
+                assert!(it.event_count > 0);
+                acc.2.push(it.room_hand_id_num);
+            }
+            0
+        }
+        let mut v2_hero: (usize, usize, Vec<u64>) = (0, 0, Vec::new());
+        let n_hero_v2 = pd_iter_hands_filtered(
+            db_ptr,
+            hero_id,
+            0,
+            2,
+            16,
+            Some(count_whole_v2_hands),
+            (&mut v2_hero as *mut (usize, usize, Vec<u64>)).cast(),
+        );
+        assert_eq!(n_hero_v2, 2);
+        assert_eq!(v2_hero.0, 2);
+        assert_eq!(v2_hero.1, 4);
+        assert_eq!(v2_hero.2.len(), 2);
+
+        let mut v2_miss: (usize, usize, Vec<u64>) = (0, 0, Vec::new());
+        let n_miss_v2 = pd_iter_hands_filtered(
+            db_ptr,
+            999_999_999,
+            -1,
+            0,
+            16,
+            Some(count_whole_v2_hands),
+            (&mut v2_miss as *mut (usize, usize, Vec<u64>)).cast(),
+        );
+        assert_eq!(n_miss_v2, 0);
+        assert_eq!(v2_miss.0, 0);
+
+        let mut v2_all: (usize, usize, Vec<u64>) = (0, 0, Vec::new());
+        let n_all_v2 = pd_iter_hands_filtered(
+            db_ptr,
+            0,
+            -1,
+            3,
+            16,
+            Some(count_whole_v2_hands),
+            (&mut v2_all as *mut (usize, usize, Vec<u64>)).cast(),
+        );
+        assert_eq!(n_all_v2, 0);
 
             // Custom stats in GlobalConfigStore read-only via FFI `config_path`
             let custom_cfg_path = dir.join("ffi_custom_config.sqlite");

@@ -1,6 +1,6 @@
 import type { BulochkaAskModelDto } from '../../api/types';
 
-/** Real underlying model names from bulochka.gg ENGINE_CONFIG (no nicknames/jokes). */
+/** Real underlying model names from bulochka.gg ENGINE_CONFIG (keeps retired keys only for rendering legacy threads). */
 export const REAL_BULOCHKA_MODEL_NAMES: Record<string, string> = {
   gemini: 'Gemini 4 Argon',
   neon: 'Gemini 4 Neon',
@@ -13,11 +13,20 @@ export const REAL_BULOCHKA_MODEL_NAMES: Record<string, string> = {
   deepseek: 'DeepSeek Flash',
 };
 
-/** Full fallback catalog matching bulochka.gg ENGINE_LABELS order when /api/v1/me hasn't loaded yet. */
+/** Retired Google models removed after price doubling / deprecation (fallback seamlessly to `neon`). */
+export const RETIRED_BULOCHKA_MODELS = new Set<string>(['gemini', 'carbon']);
+
+export function normalizeBulochkaAskModel(id?: string | null): string {
+  const norm = (id ?? '').trim().toLowerCase();
+  if (!norm || RETIRED_BULOCHKA_MODELS.has(norm)) {
+    return 'neon';
+  }
+  return norm;
+}
+
+/** Full fallback catalog matching bulochka.gg 7 live models when /api/v1/me hasn't loaded yet. */
 export const DEFAULT_BULOCHKA_MODELS: BulochkaAskModelDto[] = [
-  { id: 'gemini', label: 'Gemini 4 Argon', label_ru: 'Аргоновая', label_en: 'Gemini 4 Argon', credits: 1, efforts: ['low', 'medium', 'high'] },
   { id: 'neon', label: 'Gemini 4 Neon', label_ru: 'Неоновая', label_en: 'Gemini 4 Neon', credits: 1, efforts: ['low', 'medium', 'high'] },
-  { id: 'carbon', label: 'Gemini 4 Carbon', label_ru: 'Угольная', label_en: 'Gemini 4 Carbon', credits: 1, efforts: ['low', 'medium', 'high'] },
   { id: 'astra', label: 'GPT-6.2 Astra', label_ru: 'Космобулка', label_en: 'GPT-6.2 Astra', credits: 1, efforts: ['medium', 'high', 'xhigh'] },
   { id: 'sol', label: 'GPT-6.2 SOL', label_ru: 'Солнечная', label_en: 'GPT-6.2 SOL', credits: 1, efforts: ['medium', 'high', 'xhigh'] },
   { id: 'k3', label: 'Kimi K3.1 Pro', label_ru: 'Кимчи', label_en: 'Kimi K3.1 Pro', credits: 1, efforts: ['high'] },

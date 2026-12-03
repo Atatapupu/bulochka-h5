@@ -2,7 +2,7 @@ pub mod archive;
 pub mod group_a;
 pub mod group_b;
 
-use pd_model::{QuarantineReason, RawParsedHand, Room};
+use pd_model::{GameFormat, QuarantineReason, RawParsedHand, Room};
 use std::sync::OnceLock;
 
 /// Common interface implemented by every poker room parser.
@@ -37,6 +37,36 @@ pub fn detect_room_hint(raw_hand: &str) -> &'static str {
         }
     }
     "unknown"
+}
+
+/// Returns `true` when `source_path` carries explicit 888 BLAST file/folder naming (`_blast`, `blast.csv`, etc.).
+#[inline]
+pub fn has_blast_path_hint(source_path: &str) -> bool {
+    let lower = source_path.to_ascii_lowercase();
+    lower.contains("_blast")
+        || lower.contains("-blast")
+        || lower.contains("\\blast\\")
+        || lower.contains("/blast/")
+        || lower.contains("blast.csv")
+        || lower.contains("blast.txt")
+}
+
+/// Returns `true` when an archived or direct [`archive::SourceRef`] carries explicit 888 BLAST naming.
+#[inline]
+pub fn has_blast_source_hint(src: &archive::SourceRef) -> bool {
+    has_blast_path_hint(&src.container_path.to_string_lossy())
+        || src.inner_path.as_deref().is_some_and(has_blast_path_hint)
+}
+
+/// Promote datamined 888poker `Mtt` hands imported from explicit BLAST files/folders to `GameFormat::BlastSpin`.
+#[inline]
+pub fn apply_source_format_hint(source_path: &str, hand: &mut RawParsedHand) {
+    if hand.room == Room::Poker888
+        && hand.format == GameFormat::Mtt
+        && has_blast_path_hint(source_path)
+    {
+        hand.format = GameFormat::BlastSpin;
+    }
 }
 
 /// Auto-detect room and parse a single raw hand text block into `RawParsedHand`.

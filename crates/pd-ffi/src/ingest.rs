@@ -34,11 +34,13 @@ pub fn import_path_into_db_with_cancel(
         .map_err(|e| format!("begin_streaming_upload failed: {e}"))?;
 
     let mut raw_blocks: Vec<String> = Vec::with_capacity(4096);
+    let mut blast_hints: Vec<bool> = Vec::with_capacity(4096);
     let mut raw_blocks_seen = 0u64;
     let mut flush_err: Option<String> = None;
 
     let flush_batch = |db: &mut Database,
                        raw_blocks: &mut Vec<String>,
+                       blast_hints: &mut Vec<bool>,
                        raw_blocks_seen: &mut u64|
      -> Result<(), String> {
         if raw_blocks.is_empty() {
@@ -48,17 +50,28 @@ pub fn import_path_into_db_with_cancel(
             return Err("import cancelled".to_string());
         }
         let batch = std::mem::take(raw_blocks);
+        let hints = std::mem::take(blast_hints);
         *raw_blocks_seen += batch.len() as u64;
         let parsed = parse_hands_parallel(&batch, n_threads);
 
         let mut canonical: Vec<CanonicalHand> = Vec::with_capacity(parsed.len());
         let mut quarantined: Vec<(String, String, QuarantineReason)> = Vec::new();
-        for (raw_text, res) in batch.into_iter().zip(parsed.into_iter()) {
+        for ((raw_text, res), is_blast_src) in batch
+            .into_iter()
+            .zip(parsed.into_iter())
+            .zip(hints.into_iter().chain(std::iter::repeat(false)))
+        {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err("import cancelled".to_string());
             }
             match res {
-                Ok(raw_hand) => {
+                Ok(mut raw_hand) => {
+                    if is_blast_src
+                        && raw_hand.room == pd_model::Room::Poker888
+                        && raw_hand.format == pd_model::GameFormat::Mtt
+                    {
+                        raw_hand.format = pd_model::GameFormat::BlastSpin;
+                    }
                     let room_str = raw_hand.room.as_str().to_string();
                     match canonicalize_and_verify(raw_hand, 0, 0) {
                         Ok(mut ch) => {
@@ -89,15 +102,18 @@ pub fn import_path_into_db_with_cancel(
         Ok(())
     };
 
-    let stream_res = stream_hands_from_path_with_cancel(path, cancel, |_src, raw| {
+    let stream_res = stream_hands_from_path_with_cancel(path, cancel, |src, raw| {
         if flush_err.is_some() || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             raw_blocks.clear();
+            blast_hints.clear();
             return;
         }
+        blast_hints.push(pd_parsers::has_blast_source_hint(&src));
         raw_blocks.push(raw);
         if raw_blocks.len() >= FFI_IMPORT_BATCH_HANDS {
-            if let Err(e) = flush_batch(db, &mut raw_blocks, &mut raw_blocks_seen) {
+            if let Err(e) = flush_batch(db, &mut raw_blocks, &mut blast_hints, &mut raw_blocks_seen) {
                 raw_blocks.clear();
+                blast_hints.clear();
                 flush_err = Some(e);
             }
         }
@@ -118,7 +134,7 @@ pub fn import_path_into_db_with_cancel(
         let _ = db.cancel_streaming_upload(upload_id, true);
         return Err(err);
     }
-    if let Err(err) = flush_batch(db, &mut raw_blocks, &mut raw_blocks_seen) {
+    if let Err(err) = flush_batch(db, &mut raw_blocks, &mut blast_hints, &mut raw_blocks_seen) {
         let _ = db.cancel_streaming_upload(upload_id, true);
         return Err(err);
     }

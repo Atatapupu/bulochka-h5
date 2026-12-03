@@ -12,6 +12,9 @@
 //! Strictly NO medians anywhere (only Mean / Sum / n / Min..Max / sigma).
 
 use crate::error::{AntiFraudError, Result};
+use crate::spin_blast::{
+    build_spin_blast_profile, SpinBlastConfig, SpinBlastProfileReport,
+};
 use crate::stats_math::{
     antifraud_pool, chi2_sf, sample_multivariate_hypergeometric, HonestSummary, SplitMix64,
 };
@@ -148,6 +151,9 @@ pub struct SimilarityConfig {
     pub min_stat_opps: u64,
     /// Optional component weights `[pre_stats, pre_ranges, open_sizes, post_stats, post_sizes, post_by_hand]`.
     pub weights: [f64; 6],
+    /// Optional domain preset (`None` = standard 6-component behavioral; `"spin_blast"` adds 1-bb Spin/BLAST comparison + reports).
+    #[serde(default)]
+    pub preset: Option<String>,
 }
 
 impl Default for SimilarityConfig {
@@ -159,6 +165,7 @@ impl Default for SimilarityConfig {
             p_threshold: 0.01,
             min_stat_opps: 10,
             weights: [1.0, 2.0, 1.5, 1.0, 1.5, 2.0],
+            preset: None,
         }
     }
 }
@@ -302,6 +309,12 @@ pub struct PairwiseSimilarityReport {
     pub available_components: usize,
     /// Honest Mean / Sum / n / Min..Max / sigma across available component similarities (NO medians).
     pub component_summary: HonestSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin_blast_a: Option<SpinBlastProfileReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin_blast_b: Option<SpinBlastProfileReport>,
 }
 
 /// Extract a player's 6-component behavioral fingerprint directly from `.pddb`.
@@ -912,24 +925,8 @@ pub fn compare_players(
         c_post_by_hand,
     ];
 
-    let mut w_total = 0.0f64;
-    let mut sim_weighted = 0.0f64;
-    let mut raw_sims = Vec::new();
-    for (comp, &w) in components.iter().zip(cfg.weights.iter()) {
-        if let Some(s) = comp.similarity {
-            raw_sims.push(s);
-            if w > 0.0 {
-                sim_weighted += s * w;
-                w_total += w;
-            }
-        }
-    }
-
-    let composite_similarity = if w_total > 0.0 {
-        Some((sim_weighted / w_total).clamp(0.0, 1.0))
-    } else {
-        None
-    };
+    let (composite_similarity, available_components, component_summary) =
+        summarize_similarity_components(&components, &cfg.weights);
 
     PairwiseSimilarityReport {
         player_a_id: a.player_id,
@@ -940,12 +937,41 @@ pub fn compare_players(
         player_b_hands: b.hands,
         components,
         composite_similarity,
-        available_components: raw_sims.len(),
-        component_summary: HonestSummary::from_slice(&raw_sims),
+        available_components,
+        component_summary,
+        preset: None,
+        spin_blast_a: None,
+        spin_blast_b: None,
     }
 }
 
+fn summarize_similarity_components(
+    components: &[ComponentSimilarity],
+    weights: &[f64],
+) -> (Option<f64>, usize, HonestSummary) {
+    let mut w_total = 0.0f64;
+    let mut sim_weighted = 0.0f64;
+    let mut raw_sims = Vec::new();
+    for (idx, comp) in components.iter().enumerate() {
+        let w = weights.get(idx).copied().unwrap_or(2.0);
+        if let Some(s) = comp.similarity {
+            raw_sims.push(s);
+            if w > 0.0 {
+                sim_weighted += s * w;
+                w_total += w;
+            }
+        }
+    }
+    let composite = if w_total > 0.0 {
+        Some((sim_weighted / w_total).clamp(0.0, 1.0))
+    } else {
+        None
+    };
+    (composite, raw_sims.len(), HonestSummary::from_slice(&raw_sims))
+}
+
 /// Convenience helper: extract fingerprints and run 6-component pairwise similarity directly from `.pddb`.
+/// When `cfg.preset` is `"spin_blast"`, also builds 1-bb Spin/BLAST profiles and appends `spin_blast_1bb`.
 pub fn compare_players_in_db(
     db: &Database,
     player_a_id: u64,
@@ -955,7 +981,46 @@ pub fn compare_players_in_db(
 ) -> Result<PairwiseSimilarityReport> {
     let fp_a = extract_player_fingerprint(db, player_a_id, query)?;
     let fp_b = extract_player_fingerprint(db, player_b_id, query)?;
-    Ok(compare_players(&fp_a, &fp_b, cfg))
+    let mut rep = compare_players(&fp_a, &fp_b, cfg);
+    if cfg
+        .preset
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("spin_blast"))
+    {
+        let sb_cfg = SpinBlastConfig {
+            min_cell_n: cfg.min_cell_n,
+            query: query.clone(),
+            ..Default::default()
+        };
+        let sb_a = build_spin_blast_profile(db, player_a_id, &sb_cfg)?;
+        let sb_b = build_spin_blast_profile(db, player_b_id, &sb_cfg)?;
+        let c_spin = compare_cell_component(
+            "spin_blast_1bb",
+            &sb_a.action_cells,
+            &sb_b.action_cells,
+            cfg,
+            true,
+        );
+        rep.components.push(c_spin);
+        let weights = [
+            cfg.weights[0],
+            cfg.weights[1],
+            cfg.weights[2],
+            cfg.weights[3],
+            cfg.weights[4],
+            cfg.weights[5],
+            2.0,
+        ];
+        let (comp_sim, avail, summary) =
+            summarize_similarity_components(&rep.components, &weights);
+        rep.composite_similarity = comp_sim;
+        rep.available_components = avail;
+        rep.component_summary = summary;
+        rep.preset = Some("spin_blast".to_string());
+        rep.spin_blast_a = Some(sb_a);
+        rep.spin_blast_b = Some(sb_b);
+    }
+    Ok(rep)
 }
 
 // ============================================================================

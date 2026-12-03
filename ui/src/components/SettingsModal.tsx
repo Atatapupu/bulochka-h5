@@ -35,8 +35,10 @@ import { PdSelect } from './PdSelect';
 import { PopupConflictModal } from './popups/PopupConflictModal';
 import {
   DEFAULT_BULOCHKA_MODELS,
+  RETIRED_BULOCHKA_MODELS,
   getBulochkaModelButtonLabel,
   getBulochkaModelTooltip,
+  normalizeBulochkaAskModel,
 } from './bulochka/bulochkaModels';
 
 const DEFAULT_POSTFLOP_EDGES = [25, 40, 60, 90, 110, 175];
@@ -1162,14 +1164,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {tr('Модель Булочки по умолчанию:', 'Default Bulochka model:')}
                 </span>
                 <div className="bul-model-pills">
-                  {(bulLocal.account?.ask_models?.length
+                  {((bulLocal.account?.ask_models?.length
                     ? bulLocal.account.ask_models
                     : DEFAULT_BULOCHKA_MODELS
-                  ).map((m) => (
+                  ).filter((m) => !RETIRED_BULOCHKA_MODELS.has(m.id.toLowerCase()))).map((m) => (
                     <button
                       key={m.id}
                       type="button"
-                      className={`bul-dec-chip bul-model-pill ${bulLocal.ask_model === m.id ? 'active' : ''}`}
+                      className={`bul-dec-chip bul-model-pill ${normalizeBulochkaAskModel(bulLocal.ask_model) === m.id ? 'active' : ''}`}
                       onClick={() => void handleBulPrefs({ ask_model: m.id })}
                       title={getBulochkaModelTooltip(m, lang)}
                     >

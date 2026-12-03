@@ -1296,3 +1296,70 @@ Seat 3: BbSit (big blind) folded before Flop
     let canon_bb = canonicalize_and_verify(parsed_bb, 2, 1).expect("BB sitout allin must canonicalize");
     assert_eq!(canon_bb.accounting.imbalance_units, 0);
 }
+
+#[test]
+fn p888_blast_autodetect_and_mtt_separation() {
+    let datamined_blast_3max = "\
+#Game No : 928102400
+***** 888poker Hand History for Game 928102400 *****
+10/20 Blinds No Limit Holdem - *** 02 05 2026 19:11:10
+Tournament #123456789 $11.11 + $1.11 - Table #11 9 Max (Real Money)
+Seat 10 is the button
+Total number of players : 3
+Seat 4: m33tballs ( 336 )
+Seat 7: Jehbuffy ( 554 )
+Seat 10: _gabriel_ara ( 10 )
+_gabriel_ara posts ante [2]
+Jehbuffy posts ante [2]
+m33tballs posts ante [2]
+m33tballs posts small blind [10]
+Jehbuffy posts big blind [20]
+** Dealing down cards **
+_gabriel_ara folds
+m33tballs calls [10]
+Jehbuffy checks
+** Dealing flop ** [ 2d, 5c, 9h ]
+m33tballs checks
+Jehbuffy checks
+** Dealing turn ** [ Kd ]
+m33tballs checks
+Jehbuffy checks
+** Dealing river ** [ As ]
+m33tballs checks
+Jehbuffy checks
+** Summary **
+Jehbuffy collected [ 46 ]
+";
+    let blast_parsed = parse_hand_auto(datamined_blast_3max).expect("parse 888 datamined BLAST");
+    assert_eq!(blast_parsed.format, pd_model::GameFormat::BlastSpin);
+
+    // Same placeholder header with genuine MTT stack totals must stay GameFormat::Mtt unless source path says BLAST.
+    let mut mtt_3max_late = datamined_blast_3max
+        .replace("Seat 4: m33tballs ( 336 )", "Seat 4: m33tballs ( 12000 )")
+        .replace("Seat 7: Jehbuffy ( 554 )", "Seat 7: Jehbuffy ( 15000 )")
+        .replace("Seat 10: _gabriel_ara ( 10 )", "Seat 10: _gabriel_ara ( 8000 )");
+    let mtt_parsed = parse_hand_auto(&mtt_3max_late).expect("parse 888 deep MTT");
+    assert_eq!(mtt_parsed.format, pd_model::GameFormat::Mtt);
+
+    let mut with_hint = mtt_parsed.clone();
+    crate::apply_source_format_hint(
+        "/hands/888/BLAST/20260501_Tour_NoLimit_Holdem_COM_Blast.csv.txt",
+        &mut with_hint,
+    );
+    assert_eq!(with_hint.format, pd_model::GameFormat::BlastSpin);
+
+    let mut with_win_hint = mtt_parsed.clone();
+    crate::apply_source_format_hint(
+        r"hands\888\blast\20260501_tour.txt",
+        &mut with_win_hint,
+    );
+    assert_eq!(with_win_hint.format, pd_model::GameFormat::BlastSpin);
+
+    let mut mtt_path = mtt_parsed;
+    crate::apply_source_format_hint(
+        "/hands/888/MTT/20260501_Tour_NoLimit_Holdem_COM_MTT.csv.txt",
+        &mut mtt_path,
+    );
+    assert_eq!(mtt_path.format, pd_model::GameFormat::Mtt);
+    mtt_3max_late.clear();
+}

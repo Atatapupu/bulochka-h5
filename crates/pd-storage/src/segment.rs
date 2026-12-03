@@ -471,6 +471,8 @@ pub struct SegmentWriter {
     raw_blocks: Vec<RawBlockDraft>,
     tournament_hashes: Vec<u64>,
     has_any_tournament_hash: bool,
+    room_hand_ids: Vec<u64>,
+    has_any_room_hand_id: bool,
 }
 
 impl SegmentWriter {
@@ -521,6 +523,8 @@ impl SegmentWriter {
             raw_blocks: Vec::with_capacity(raw_cap),
             tournament_hashes: Vec::with_capacity(est_hands),
             has_any_tournament_hash: false,
+            room_hand_ids: Vec::with_capacity(est_hands),
+            has_any_room_hand_id: false,
         }
     }
 
@@ -542,7 +546,7 @@ impl SegmentWriter {
     }
 
     /// Append one canonical hand, its events, player records, and verbatim raw text (ignored if `store_raw_text == false`).
-    /// Writes `0` as its tournament hash; prefer [`SegmentWriter::push_hand_with_tournament_hash`] when tournament metadata is known.
+    /// Writes `0` as its tournament hash and numeric room hand ID.
     /// Returns the assigned `local_idx` within this segment.
     pub fn push_hand(
         &mut self,
@@ -551,18 +555,32 @@ impl SegmentWriter {
         players: &[PlayerHandRec],
         raw_text: &str,
     ) -> u32 {
-        self.push_hand_with_tournament_hash(hand, events, players, raw_text, 0)
+        self.push_hand_with_meta(hand, events, players, raw_text, 0, 0)
     }
 
     /// Append one canonical hand along with its precomputed `tournament_hash` (`0` for cash/absent).
     /// Returns the assigned `local_idx` within this segment.
     pub fn push_hand_with_tournament_hash(
         &mut self,
+        hand: HandRec,
+        events: &[EventV2Rec],
+        players: &[PlayerHandRec],
+        raw_text: &str,
+        tournament_hash: u64,
+    ) -> u32 {
+        self.push_hand_with_meta(hand, events, players, raw_text, tournament_hash, 0)
+    }
+
+    /// Append one canonical hand along with optional `tournament_hash` and numeric `room_hand_id_u64` (`#Game No`).
+    /// Both sidecars persist even when `store_raw_text == false` (`--no-raw`), keeping `HandRec` at 136 bytes.
+    pub fn push_hand_with_meta(
+        &mut self,
         mut hand: HandRec,
         events: &[EventV2Rec],
         players: &[PlayerHandRec],
         raw_text: &str,
         tournament_hash: u64,
+        room_hand_id_u64: u64,
     ) -> u32 {
         let local_idx = self.hands.len() as u32;
         let ev_count = events.len().min(u16::MAX as usize);
@@ -575,6 +593,10 @@ impl SegmentWriter {
         self.tournament_hashes.push(tournament_hash);
         if tournament_hash != 0 {
             self.has_any_tournament_hash = true;
+        }
+        self.room_hand_ids.push(room_hand_id_u64);
+        if room_hand_id_u64 != 0 {
+            self.has_any_room_hand_id = true;
         }
 
         for p in players {
@@ -1017,6 +1039,12 @@ impl SegmentWriter {
                 &self.tournament_hashes,
             )?;
         }
+        if self.has_any_room_hand_id {
+            write_pod_slice(
+                &self.segment_dir.join("room_hand_ids.bin"),
+                &self.room_hand_ids,
+            )?;
+        }
 
         // Write header.bin last as segment commit marker
         write_pod_slice(
@@ -1207,6 +1235,8 @@ pub struct SegmentReader {
     hand_players_mmap: OnceLock<Option<MmapFile>>,
     tournament_hashes_mmap: OnceLock<Option<MmapFile>>,
     has_tournament_hashes_cache: OnceLock<bool>,
+    room_hand_ids_mmap: OnceLock<Option<MmapFile>>,
+    has_room_hand_ids_cache: OnceLock<bool>,
     raw_cache: Mutex<RawBlockCache>,
 }
 
@@ -1371,6 +1401,8 @@ impl SegmentReader {
             hand_players_mmap: OnceLock::new(),
             tournament_hashes_mmap: OnceLock::new(),
             has_tournament_hashes_cache: OnceLock::new(),
+            room_hand_ids_mmap: OnceLock::new(),
+            has_room_hand_ids_cache: OnceLock::new(),
             raw_cache: Mutex::new(RawBlockCache::new()),
         })
     }
@@ -1497,6 +1529,55 @@ impl SegmentReader {
     pub fn reset_tournament_hashes_cache(&mut self) {
         let _ = self.tournament_hashes_mmap.take();
         let _ = self.has_tournament_hashes_cache.take();
+        let _ = self.room_hand_ids_mmap.take();
+        let _ = self.has_room_hand_ids_cache.take();
+    }
+
+    /// Returns `true` if `room_hand_ids.bin` exists for this segment (lazily checked on first call).
+    #[inline]
+    pub fn has_room_hand_ids(&self) -> bool {
+        if let Some(opt) = self.room_hand_ids_mmap.get() {
+            return opt.is_some();
+        }
+        *self
+            .has_room_hand_ids_cache
+            .get_or_init(|| self.dir.join("room_hand_ids.bin").is_file())
+    }
+
+    /// O(1) lookup of the precomputed 64-bit room hand ID (`#Game No`) for `local_idx` (`0` when absent/non-numeric).
+    /// Lazily maps `room_hand_ids.bin` on first access; transient I/O errors are never cached forever.
+    #[inline]
+    pub fn room_hand_id_u64(&self, local_idx: u32) -> u64 {
+        let mm_opt = if let Some(cached) = self.room_hand_ids_mmap.get() {
+            cached.as_ref()
+        } else {
+            let path = self.dir.join("room_hand_ids.bin");
+            match MmapFile::open(&path) {
+                Ok(mm) => {
+                    let expected =
+                        (self.header.n_hands as usize).saturating_mul(std::mem::size_of::<u64>());
+                    let valid = mm.as_bytes().len() == expected
+                        && bytemuck::try_cast_slice::<u8, u64>(mm.as_bytes()).is_ok();
+                    let val = if valid { Some(mm) } else { None };
+                    let _ = self.has_room_hand_ids_cache.set(val.is_some());
+                    let _ = self.room_hand_ids_mmap.set(val);
+                    self.room_hand_ids_mmap.get().and_then(|o| o.as_ref())
+                }
+                Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let _ = self.has_room_hand_ids_cache.set(false);
+                    let _ = self.room_hand_ids_mmap.set(None);
+                    None
+                }
+                Err(_) => {
+                    return 0;
+                }
+            }
+        };
+        let Some(mm) = mm_opt else {
+            return 0;
+        };
+        let ids: &[u64] = bytemuck::cast_slice(mm.as_bytes());
+        ids.get(local_idx as usize).copied().unwrap_or(0)
     }
 
     #[inline]
@@ -1539,6 +1620,16 @@ impl SegmentReader {
             sum = sum.saturating_add(th.as_bytes().len() as u64);
         } else if self
             .has_tournament_hashes_cache
+            .get()
+            .copied()
+            .unwrap_or(false)
+        {
+            sum = sum.saturating_add(self.header.n_hands.saturating_mul(8));
+        }
+        if let Some(Some(rh)) = self.room_hand_ids_mmap.get() {
+            sum = sum.saturating_add(rh.as_bytes().len() as u64);
+        } else if self
+            .has_room_hand_ids_cache
             .get()
             .copied()
             .unwrap_or(false)
@@ -2030,6 +2121,8 @@ impl SegmentReader {
         let _ = self.hand_players_mmap.take();
         let _ = self.tournament_hashes_mmap.take();
         let _ = self.has_tournament_hashes_cache.take();
+        let _ = self.room_hand_ids_mmap.take();
+        let _ = self.has_room_hand_ids_cache.take();
         if let Ok(mut rc) = self.raw_cache.lock() {
             rc.clear();
         }

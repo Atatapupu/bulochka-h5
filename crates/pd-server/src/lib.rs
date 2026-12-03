@@ -651,6 +651,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_antifraud::compute_similarity),
         )
         .route(
+            "/antifraud/spin-blast-report",
+            post(handlers_antifraud::get_spin_blast_report),
+        )
+        .route(
             "/marks",
             get(handlers_antifraud::list_marks).post(handlers_antifraud::upsert_mark),
         )
@@ -10820,6 +10824,51 @@ Total pot 50 | Rake 0
         .await;
         assert_eq!(healthy_def.status, 200);
         assert!(healthy_def.json().get("warnings").is_none());
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn retired_argon_carbon_models_absent_from_defaults_and_normalize_to_neon() {
+        let defaults = crate::handlers_bulochka::default_ask_models();
+        let ids: Vec<&str> = defaults.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["neon", "astra", "sol", "k3", "opus", "fable", "deepseek"]
+        );
+        assert!(!ids.contains(&"gemini"));
+        assert!(!ids.contains(&"carbon"));
+        assert_eq!(crate::handlers_bulochka::normalize_ask_model("gemini"), "neon");
+        assert_eq!(crate::handlers_bulochka::normalize_ask_model("Carbon"), "neon");
+        assert_eq!(crate::handlers_bulochka::normalize_ask_model("opus"), "opus");
+
+        let tmp = TempDir::new("bulochka_retired_models");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        {
+            let mut gcfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            gcfg.set_setting("bulochka_ask_model", "carbon").unwrap();
+        }
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+        let st = http_request(addr, "GET", "/api/bulochka/status", None).await;
+        assert_eq!(st.status, 200);
+        assert_eq!(st.json()["ask_model"], "neon");
+
+        let prefs = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/preferences",
+            Some(&serde_json::json!({ "ask_model": "gemini" })),
+        )
+        .await;
+        assert_eq!(prefs.status, 200);
+        assert_eq!(prefs.json()["ask_model"], "neon");
+
+        let gcfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+        assert_eq!(
+            gcfg.get_setting("bulochka_ask_model").unwrap().as_deref(),
+            Some("neon")
+        );
 
         srv_handle.abort();
     }

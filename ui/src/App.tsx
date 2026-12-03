@@ -286,6 +286,8 @@ export const App: React.FC = () => {
     const saved = getUiPref<string>('global_allin_mode', 'strict');
     return saved === 'h2n_15bb' ? 'h2n_15bb' : 'strict';
   });
+  const [stackMinBb, setStackMinBb] = useState<string>('');
+  const [stackMaxBb, setStackMaxBb] = useState<string>('');
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const setDateRange = useCallback((next: DateRangeSpec) => {
@@ -1206,8 +1208,23 @@ export const App: React.FC = () => {
     if (allinMode !== 'strict') {
       f.allin_mode = allinMode;
     }
+    const loStack = stackMinBb.trim() === '' ? null : Number(stackMinBb);
+    const hiStack = stackMaxBb.trim() === '' ? null : Number(stackMaxBb);
+    const loOk = loStack != null && Number.isFinite(loStack) && loStack >= 0;
+    const hiOk = hiStack != null && Number.isFinite(hiStack) && hiStack >= 0;
+    if (loOk || hiOk) {
+      const minVal = loOk && hiOk ? Math.min(loStack!, hiStack!) : loOk ? loStack : null;
+      const maxVal = loOk && hiOk ? Math.max(loStack!, hiStack!) : hiOk ? hiStack : null;
+      f.stack_filters = [
+        {
+          basis: 'eff_stack_at_decision',
+          ...(minVal != null ? { min_bb: minVal } : {}),
+          ...(maxVal != null ? { max_bb: maxVal } : {}),
+        },
+      ];
+    }
     return f;
-  }, [roomFilter, gameFilter, formatFilter, mttFamilyFormats, dateRange, dateRangeStampMs, allinMode]);
+  }, [roomFilter, gameFilter, formatFilter, mttFamilyFormats, dateRange, dateRangeStampMs, allinMode, stackMinBb, stackMaxBb]);
 
   const activeFilterChips = useMemo(() => {
     const chips: Array<{ key: string; label: string; clear: () => void }> = [];
@@ -1240,8 +1257,29 @@ export const App: React.FC = () => {
         clear: () => setAllinMode('strict'),
       });
     }
+    const loStack = stackMinBb.trim() === '' ? null : Number(stackMinBb);
+    const hiStack = stackMaxBb.trim() === '' ? null : Number(stackMaxBb);
+    const loOk = loStack != null && Number.isFinite(loStack) && loStack >= 0;
+    const hiOk = hiStack != null && Number.isFinite(hiStack) && hiStack >= 0;
+    if (loOk || hiOk) {
+      const minVal = loOk && hiOk ? Math.min(loStack!, hiStack!) : loOk ? loStack : null;
+      const maxVal = loOk && hiOk ? Math.max(loStack!, hiStack!) : hiOk ? hiStack : null;
+      chips.push({
+        key: 'stack',
+        label:
+          minVal != null && maxVal != null
+            ? tr(`Стек ${minVal}–${maxVal} bb`, `Stack ${minVal}–${maxVal} bb`)
+            : minVal != null
+              ? tr(`Стек ≥ ${minVal} bb`, `Stack ≥ ${minVal} bb`)
+              : tr(`Стек ≤ ${maxVal} bb`, `Stack ≤ ${maxVal} bb`),
+        clear: () => {
+          setStackMinBb('');
+          setStackMaxBb('');
+        },
+      });
+    }
     return chips;
-  }, [roomFilter, formatFilter, dbGameFormats.length, dateRange, allinMode, lang, tr, setDateRange, setAllinMode]);
+  }, [roomFilter, formatFilter, dbGameFormats.length, dateRange, allinMode, stackMinBb, stackMaxBb, lang, tr, setDateRange, setAllinMode]);
 
   const resetAllFilters = () => {
     setRoomFilter('');
@@ -1251,6 +1289,8 @@ export const App: React.FC = () => {
     }
     setDateRange(EMPTY_DATE_RANGE);
     setAllinMode('strict');
+    setStackMinBb('');
+    setStackMaxBb('');
   };
 
   const targetPlayerId =
@@ -1886,6 +1926,35 @@ export const App: React.FC = () => {
                     value={dateRange}
                     onChange={setDateRange}
                   />
+                </div>
+
+                <div className="form-row">
+                  <label>{tr('Глубина стека (bb)', 'Stack depth (bb)')}</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <input
+                      type="number"
+                      min={0}
+                      step="1"
+                      className="pd-input sm"
+                      aria-label={tr('Мин. стек (bb)', 'Min stack (bb)')}
+                      placeholder={tr('от, bb', 'min bb')}
+                      value={stackMinBb}
+                      onChange={(e) => setStackMinBb(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                    <span style={{ color: 'var(--text-muted)' }}>–</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="1"
+                      className="pd-input sm"
+                      aria-label={tr('Макс. стек (bb)', 'Max stack (bb)')}
+                      placeholder={tr('до, bb', 'max bb')}
+                      value={stackMaxBb}
+                      onChange={(e) => setStackMaxBb(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                  </div>
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>

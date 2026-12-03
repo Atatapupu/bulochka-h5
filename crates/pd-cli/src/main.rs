@@ -788,12 +788,16 @@ fn cmd_verify_money(
 ) -> Result<()> {
     let t0 = Instant::now();
     let mut raw_blocks = Vec::new();
+    let mut blast_hints = Vec::new();
     for p in paths {
         if !p.exists() {
             bail!("verify-money path not found: {}", p.display());
         }
-        stream_hands_from_path(p, |_src, raw| raw_blocks.push(raw))
-            .with_context(|| format!("streaming {}", p.display()))?;
+        stream_hands_from_path(p, |src, raw| {
+            blast_hints.push(pd_parsers::has_blast_source_hint(&src));
+            raw_blocks.push(raw);
+        })
+        .with_context(|| format!("streaming {}", p.display()))?;
     }
     let total = raw_blocks.len() as u64;
     let parsed = parse_hands_parallel(&raw_blocks, clamp_import_threads(Some(threads)));
@@ -805,9 +809,20 @@ fn cmd_verify_money(
     let mut by_room: BTreeMap<String, u64> = BTreeMap::new();
     let mut sample_issues: Vec<serde_json::Value> = Vec::new();
 
-    for (idx, (raw_text, res)) in raw_blocks.into_iter().zip(parsed.into_iter()).enumerate() {
+    for (idx, ((raw_text, res), is_blast_src)) in raw_blocks
+        .into_iter()
+        .zip(parsed.into_iter())
+        .zip(blast_hints.into_iter().chain(std::iter::repeat(false)))
+        .enumerate()
+    {
         match res {
-            Ok(raw_hand) => {
+            Ok(mut raw_hand) => {
+                if is_blast_src
+                    && raw_hand.room == pd_model::Room::Poker888
+                    && raw_hand.format == pd_model::GameFormat::Mtt
+                {
+                    raw_hand.format = pd_model::GameFormat::BlastSpin;
+                }
                 let room = raw_hand.room.as_str().to_string();
                 let hid = raw_hand.room_hand_id.clone();
                 match canonicalize_and_verify(raw_hand, 0, 0) {

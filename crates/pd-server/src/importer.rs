@@ -543,10 +543,17 @@ fn process_one_raw_hand_with_dedup(
     raw_text: &str,
     store_raw_text: bool,
     dedup: Option<&DedupReadHandle>,
+    blast_source_hint: bool,
 ) -> WorkerHandOutcome {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match pd_parsers::parse_hand_auto(raw_text) {
-            Ok(raw_hand) => {
+            Ok(mut raw_hand) => {
+                if blast_source_hint
+                    && raw_hand.room == pd_model::Room::Poker888
+                    && raw_hand.format == pd_model::GameFormat::Mtt
+                {
+                    raw_hand.format = pd_model::GameFormat::BlastSpin;
+                }
                 if let Some(prefilter) = dedup {
                     if !raw_hand.room_hand_id.is_empty() {
                         let dkey = compute_hand_dedup_key(raw_hand.room, &raw_hand.room_hand_id);
@@ -625,6 +632,8 @@ pub fn process_hand_chunk_with_progress(
         None,
         None,
         None,
+        None,
+        false,
     );
     (ok, q)
 }
@@ -638,6 +647,8 @@ fn process_hand_chunk_full(
     fast_deduped: Option<Arc<AtomicU64>>,
     dedup: Option<Arc<DedupReadHandle>>,
     cancel: Option<Arc<AtomicBool>>,
+    blast_hints: Option<&[bool]>,
+    default_blast_hint: bool,
 ) -> (
     Vec<CanonicalHand>,
     Vec<(String, String, QuarantineReason)>,
@@ -651,6 +662,7 @@ fn process_hand_chunk_full(
     let worker_count = threads.clamp(1, max_import_threads());
 
     let process_slice = |slice: &[String],
+                         slice_hints: Option<&[bool]>,
                          counter: Option<Arc<AtomicU64>>,
                          fd_counter: Option<Arc<AtomicU64>>,
                          dedup_ref: Option<Arc<DedupReadHandle>>,
@@ -662,14 +674,17 @@ fn process_hand_chunk_full(
         let mut total_fd: u64 = 0;
         let mut fd_rooms: BTreeSet<&'static str> = BTreeSet::new();
         let prefilter = dedup_ref.as_deref();
-        for raw_text in slice {
+        for (i, raw_text) in slice.iter().enumerate() {
             if cancel_ref
                 .as_ref()
                 .is_some_and(|c| c.load(Ordering::Relaxed))
             {
                 break;
             }
-            match process_one_raw_hand_with_dedup(raw_text, store_raw_text, prefilter) {
+            let blast_hint = slice_hints
+                .and_then(|h| h.get(i).copied())
+                .unwrap_or(default_blast_hint);
+            match process_one_raw_hand_with_dedup(raw_text, store_raw_text, prefilter, blast_hint) {
                 WorkerHandOutcome::Canonical(ch) => canonical.push(ch),
                 WorkerHandOutcome::FastDeduped(r) => {
                     local_fd += 1;
@@ -706,7 +721,14 @@ fn process_hand_chunk_full(
     };
 
     if n < 128 || worker_count == 1 {
-        let (c, q, fd, rooms) = process_slice(&raw_chunk, live_hands, fast_deduped, dedup, cancel);
+        let (c, q, fd, rooms) = process_slice(
+            &raw_chunk,
+            blast_hints,
+            live_hands,
+            fast_deduped,
+            dedup,
+            cancel,
+        );
         drop(raw_chunk);
         return (c, q, fd, rooms.into_iter().map(str::to_string).collect());
     }
@@ -717,12 +739,14 @@ fn process_hand_chunk_full(
             .chunks(chunk_len)
             .enumerate()
             .map(|(wi, sub)| {
+                let start = wi * chunk_len;
+                let sub_hints = blast_hints.and_then(|h| h.get(start..start + sub.len()));
                 let c = live_hands.clone();
                 let fc = fast_deduped.clone();
                 let dd = dedup.clone();
                 let ca = cancel.clone();
                 spawn_worker_scoped(s, &format!("pd-imp-c{wi}"), move || {
-                    process_slice(sub, c, fc, dd, ca)
+                    process_slice(sub, sub_hints, c, fc, dd, ca)
                 })
             })
             .collect();
@@ -857,12 +881,17 @@ impl<'a> WorkerBatchSink<'a> {
     }
 
     #[inline]
-    fn push_raw_hand(&mut self, raw: &str) {
+    fn push_raw_hand_with_hint(&mut self, raw: &str, blast_source_hint: bool) {
         if self.stopped || self.cancel.load(Ordering::Relaxed) {
             self.stopped = true;
             return;
         }
-        match process_one_raw_hand_with_dedup(raw, self.store_raw_text, self.dedup) {
+        match process_one_raw_hand_with_dedup(
+            raw,
+            self.store_raw_text,
+            self.dedup,
+            blast_source_hint,
+        ) {
             WorkerHandOutcome::Canonical(ch) => self.local_ok.push(ch),
             WorkerHandOutcome::FastDeduped(room) => {
                 self.local_fd_pending += 1;
@@ -972,6 +1001,7 @@ fn process_non_external_file_in_worker(
         .unwrap_or("")
         .to_ascii_lowercase();
 
+    let file_blast_hint = pd_parsers::has_blast_path_hint(&file_path.to_string_lossy());
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
     let res: io::Result<usize> = if lower.ends_with(".zip") {
@@ -990,7 +1020,12 @@ fn process_non_external_file_in_worker(
             0,
             extract_base_dir,
             Some(cancel.as_ref()),
-            &mut |_src, h| sink.push_raw_hand(&h),
+            &mut |src, h| {
+                sink.push_raw_hand_with_hint(
+                    &h,
+                    file_blast_hint || pd_parsers::has_blast_source_hint(&src),
+                )
+            },
             &mut |entry_name, e| {
                 let msg = format!("Ошибка в записи архива {entry_name}: {e}");
                 observer.on_warning(msg.clone());
@@ -1020,7 +1055,12 @@ fn process_non_external_file_in_worker(
             0,
             extract_base_dir,
             Some(cancel.as_ref()),
-            &mut |_src, h| sink.push_raw_hand(&h),
+            &mut |src, h| {
+                sink.push_raw_hand_with_hint(
+                    &h,
+                    file_blast_hint || pd_parsers::has_blast_source_hint(&src),
+                )
+            },
             &mut |entry_name, e| {
                 let msg = format!("Ошибка в записи 7z-архива {entry_name}: {e}");
                 observer.on_warning(msg.clone());
@@ -1045,7 +1085,12 @@ fn process_non_external_file_in_worker(
                 0,
                 extract_base_dir,
                 Some(cancel.as_ref()),
-                &mut |_src, h| sink.push_raw_hand(&h),
+                &mut |src, h| {
+                    sink.push_raw_hand_with_hint(
+                        &h,
+                        file_blast_hint || pd_parsers::has_blast_source_hint(&src),
+                    )
+                },
                 &mut |entry_name, e| {
                     let msg = format!("Ошибка в записи архива {entry_name}: {e}");
                     observer.on_warning(msg.clone());
@@ -1053,7 +1098,7 @@ fn process_non_external_file_in_worker(
                 },
             )
         } else {
-            split_hands_stream(gz, |h| sink.push_raw_hand(&h))
+            split_hands_stream(gz, |h| sink.push_raw_hand_with_hint(&h, file_blast_hint))
         }
     } else if file_size <= SMALL_TEXT_FILE_BYTES {
         let mut f = open_sequential_fast(file_path)?;
@@ -1063,7 +1108,9 @@ fn process_non_external_file_in_worker(
             bytes_read_counter.fetch_add(credit_bytes, Ordering::Relaxed);
             file_counted.store(credit_bytes, Ordering::Relaxed);
         }
-        let r = split_hands_stream(Cursor::new(read_buf.as_slice()), |h| sink.push_raw_hand(&h));
+        let r = split_hands_stream(Cursor::new(read_buf.as_slice()), |h| {
+            sink.push_raw_hand_with_hint(&h, file_blast_hint)
+        });
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
             read_buf.clear();
             read_buf.shrink_to(MAX_RETAINED_READ_BUF_BYTES);
@@ -1079,7 +1126,7 @@ fn process_non_external_file_in_worker(
             credit_bytes,
         );
         split_hands_stream(BufReader::with_capacity(1024 * 1024, reader), |h| {
-            sink.push_raw_hand(&h)
+            sink.push_raw_hand_with_hint(&h, file_blast_hint)
         })
     };
 
@@ -1127,16 +1174,21 @@ fn process_single_large_file_parallel(
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let file_blast_hint = pd_parsers::has_blast_path_hint(&file_path.to_string_lossy());
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut raw_buf: Vec<String> = Vec::with_capacity(STREAM_PAR_BATCH);
+    let mut raw_hints: Vec<bool> = Vec::new();
     let mut send_stopped = false;
 
-    let flush_raw = |buf: &mut Vec<String>, stopped: &mut bool| {
+    let flush_raw = |buf: &mut Vec<String>, hints: &mut Vec<bool>, stopped: &mut bool| {
         if buf.is_empty() || *stopped || cancel.load(Ordering::Relaxed) {
             buf.clear();
+            hints.clear();
             return;
         }
         let batch = std::mem::replace(buf, Vec::with_capacity(STREAM_PAR_BATCH));
+        let hints_taken = std::mem::take(hints);
+        let hints_slice = (!hints_taken.is_empty()).then_some(hints_taken.as_slice());
         let (ok, q, _fd, rooms) = process_hand_chunk_full(
             batch,
             store_raw_text,
@@ -1145,6 +1197,8 @@ fn process_single_large_file_parallel(
             fast_deduped_counter.cloned(),
             dedup.cloned(),
             Some(cancel.clone()),
+            hints_slice,
+            file_blast_hint,
         );
         if !rooms.is_empty() {
             if let Ok(mut g) = fast_deduped_rooms.lock() {
@@ -1158,13 +1212,23 @@ fn process_single_large_file_parallel(
         }
     };
 
-    let mut push_hand = |h: String| {
+    let mut push_hand = |h: String, entry_hint: Option<bool>| {
         if send_stopped || cancel.load(Ordering::Relaxed) {
             return;
         }
+        if let Some(eh) = entry_hint {
+            if raw_hints.is_empty() && !raw_buf.is_empty() {
+                raw_hints.resize(raw_buf.len(), file_blast_hint);
+            }
+            if !raw_hints.is_empty() || eh != file_blast_hint {
+                raw_hints.push(eh);
+            }
+        } else if !raw_hints.is_empty() {
+            raw_hints.push(file_blast_hint);
+        }
         raw_buf.push(h);
         if raw_buf.len() >= STREAM_PAR_BATCH {
-            flush_raw(&mut raw_buf, &mut send_stopped);
+            flush_raw(&mut raw_buf, &mut raw_hints, &mut send_stopped);
         }
     };
 
@@ -1184,7 +1248,10 @@ fn process_single_large_file_parallel(
             0,
             extract_base_dir,
             Some(cancel.as_ref()),
-            &mut |_src, h| push_hand(h),
+            &mut |src, h| {
+                let eh = file_blast_hint || pd_parsers::has_blast_source_hint(&src);
+                push_hand(h, Some(eh));
+            },
             &mut |entry_name, e| {
                 let msg = format!("Ошибка в записи архива {entry_name}: {e}");
                 observer.on_warning(msg.clone());
@@ -1214,7 +1281,10 @@ fn process_single_large_file_parallel(
             0,
             extract_base_dir,
             Some(cancel.as_ref()),
-            &mut |_src, h| push_hand(h),
+            &mut |src, h| {
+                let eh = file_blast_hint || pd_parsers::has_blast_source_hint(&src);
+                push_hand(h, Some(eh));
+            },
             &mut |entry_name, e| {
                 let msg = format!("Ошибка в записи 7z-архива {entry_name}: {e}");
                 observer.on_warning(msg.clone());
@@ -1246,7 +1316,10 @@ fn process_single_large_file_parallel(
                 0,
                 extract_base_dir,
                 Some(cancel.as_ref()),
-                &mut |_src, h| push_hand(h),
+                &mut |src, h| {
+                    let eh = file_blast_hint || pd_parsers::has_blast_source_hint(&src);
+                    push_hand(h, Some(eh));
+                },
                 &mut |entry_name, e| {
                     let msg = format!("Ошибка в записи архива {entry_name}: {e}");
                     observer.on_warning(msg.clone());
@@ -1261,7 +1334,7 @@ fn process_single_large_file_parallel(
                 },
             )
         } else {
-            split_hands_stream(gz, |h| push_hand(h))
+            split_hands_stream(gz, |h| push_hand(h, None))
         }
     } else {
         let f = open_sequential_fast(file_path)?;
@@ -1273,11 +1346,11 @@ fn process_single_large_file_parallel(
             file_size,
         );
         split_hands_stream(BufReader::with_capacity(1024 * 1024, reader), |h| {
-            push_hand(h)
+            push_hand(h, None)
         })
     };
 
-    flush_raw(&mut raw_buf, &mut send_stopped);
+    flush_raw(&mut raw_buf, &mut raw_hints, &mut send_stopped);
 
     if res.is_ok() && !cancel.load(Ordering::Relaxed) {
         let counted = file_counted.load(Ordering::Relaxed);

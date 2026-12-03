@@ -534,6 +534,23 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         return Err(QuarantineReason::TooFewSeats);
     }
 
+    // Auto-detect datamined 888poker BLAST exports (3-max hyper-turbo SNG exported with placeholder
+    // `Tournament #123456789` header and starting pools of 3x300 = 900 or 3x500 = 1500 chips).
+    let mut format = format;
+    if format == GameFormat::Mtt && active_seats.len() <= 3 {
+        let total_start_chips: i128 = active_seats
+            .iter()
+            .map(|s| s.starting_stack as i128)
+            .sum();
+        if (total_start_chips == 900 * pd_model::UNIT_SCALE as i128
+            || total_start_chips == 1500 * pd_model::UNIT_SCALE as i128)
+            && (title_for_format.contains("Tournament #123456789")
+                || (ante_units > 0 && bb_units <= 300 * pd_model::UNIT_SCALE))
+        {
+            format = GameFormat::BlastSpin;
+        }
+    }
+
     // Button repair:
     // - In Cash, keep `button_seat` if it matches an active seat so genuine `sb_on_btn` / `bb_on_btn` flags survive.
     // - In MTT/BLAST/SNG (where 888 exports placeholder buttons) OR when `button_seat` isn't seated, compute from SB/BB poster (`fix-888-raw.mjs`).
