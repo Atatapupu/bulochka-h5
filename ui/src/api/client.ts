@@ -63,6 +63,7 @@ import type {
   PopupCatalogPublishRequest,
   PopupCatalogSort,
   PopupCatalogUpdateRequest,
+  PopupConflictPolicy,
   PopupDetailDto,
   PopupEvaluateResponse,
   PopupStatsSearchResponse,
@@ -276,6 +277,8 @@ export const api = {
     import_sizing_buckets?: boolean;
     import_research_presets?: boolean;
     import_aliases?: boolean;
+    popup_conflict_policy?: PopupConflictPolicy;
+    dry_run?: boolean;
   }) =>
     requestJson<ImportConfigResponse>('/api/config/import', {
       method: 'POST',
@@ -472,6 +475,7 @@ export const api = {
     names?: string[];
     include_huds?: boolean;
     popupstudio_project_path?: string | null;
+    popup_conflict_policy?: PopupConflictPolicy;
   }) =>
     requestJson<H2nImportResponse>('/api/h2n/import', {
       method: 'POST',

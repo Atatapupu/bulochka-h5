@@ -30,6 +30,7 @@ import type {
   FilterSpec,
   OpenHandFn,
   PopupCellLayout,
+  PopupConflictPolicy,
   PopupDetailDto,
   PopupPageLayout,
   PopupSummaryDto,
@@ -48,6 +49,7 @@ import {
   PopupCatalogModal,
   type PopupCatalogModalMode,
 } from '../components/popups/PopupCatalogModal';
+import { PopupConflictModal } from '../components/popups/PopupConflictModal';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
@@ -1635,6 +1637,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const [importAutoScan, setImportAutoScan] = useState(false);
   const [catalogOpen, setCatalogOpen] = useState(false);
   const [catalogMode, setCatalogMode] = useState<PopupCatalogModalMode>('browse');
+  const [pendingPackConflict, setPendingPackConflict] = useState<{
+    filePath: string;
+    conflicts: string[];
+  } | null>(null);
   const [statBuilderOpen, setStatBuilderOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [editorState, setEditorState] = useState<{
@@ -1806,6 +1812,49 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     }
   };
 
+  const executeImportPackFile = async (filePath: string, policy: PopupConflictPolicy) => {
+    setImportingPack(true);
+    try {
+      const res = await api.importConfigPack({
+        file_path: filePath,
+        import_popups: true,
+        import_custom_stats: true,
+        import_sizing_buckets: true,
+        import_research_presets: false,
+        import_aliases: false,
+        popup_conflict_policy: policy,
+      });
+      await loadPopupList(res.first_popup_id ?? undefined);
+      onCatalogChanged?.();
+      if (res.sizing_buckets_updated) {
+        onSizingChanged?.();
+      }
+      setPendingPackConflict(null);
+      const renamed = res.popups_renamed ?? 0;
+      const updated = res.popups_updated ?? 0;
+      const skipped = res.popups_skipped ?? 0;
+      const details: string[] = [];
+      if (renamed > 0) details.push(tr(`копий: ${renamed}`, `copies: ${renamed}`));
+      if (updated > 0) details.push(tr(`обновлено: ${updated}`, `updated: ${updated}`));
+      if (skipped > 0) details.push(tr(`пропущено: ${skipped}`, `skipped: ${skipped}`));
+      const suffix = details.length > 0 ? ` (${details.join(', ')})` : '';
+      onNotify(
+        'good',
+        tr(
+          `Импортировано попапов: ${res.popups_imported}${suffix}`,
+          `Imported popups: ${res.popups_imported}${suffix}`
+        )
+      );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка импорта пакета', 'Failed to import pack')
+      );
+    } finally {
+      setImportingPack(false);
+    }
+  };
+
   const handleImportPackFile = async () => {
     setImportingPack(true);
     try {
@@ -1815,23 +1864,30 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         filters: [{ name: 'Hand2Note 5 Pack / JSON', extensions: ['json'] }],
       });
       if (pick.cancelled || pick.paths.length === 0) return;
-      const res = await api.importConfigPack({
-        file_path: pick.paths[0],
+      const filePath = pick.paths[0];
+      const conflictPref = getUiPref<'ask' | PopupConflictPolicy>(
+        'h2n5:popup-import-conflict-policy',
+        'ask'
+      );
+      if (conflictPref !== 'ask') {
+        await executeImportPackFile(filePath, conflictPref);
+        return;
+      }
+      const previewCheck = await api.importConfigPack({
+        file_path: filePath,
         import_popups: true,
-        import_custom_stats: true,
-        import_sizing_buckets: true,
+        import_custom_stats: false,
+        import_sizing_buckets: false,
         import_research_presets: false,
         import_aliases: false,
+        dry_run: true,
       });
-      await loadPopupList(res.first_popup_id ?? undefined);
-      onCatalogChanged?.();
-      if (res.sizing_buckets_updated) {
-        onSizingChanged?.();
+      const conflicts = previewCheck.conflicting_popup_names ?? [];
+      if (conflicts.length > 0) {
+        setPendingPackConflict({ filePath, conflicts });
+        return;
       }
-      onNotify(
-        'good',
-        tr(`Импортировано попапов: ${res.popups_imported}`, `Imported popups: ${res.popups_imported}`)
-      );
+      await executeImportPackFile(filePath, 'rename');
     } catch (err: unknown) {
       onNotify(
         'bad',
@@ -3642,12 +3698,26 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         open={importOpen}
         defaultConfigPath={h2nConfigPath}
         autoScan={importAutoScan}
+        existingPopupNames={popups.map((p) => p.name)}
         onChangeH2nConfigPath={onChangeH2nConfigPath}
         onClose={() => setImportOpen(false)}
         onImported={(firstId) => {
           void loadPopupList(firstId);
         }}
         onNotify={onNotify}
+      />
+
+      {/* Popup Name Conflict Resolution Modal (.pdpack.json) */}
+      <PopupConflictModal
+        open={pendingPackConflict != null}
+        conflicts={pendingPackConflict?.conflicts ?? []}
+        busy={importingPack}
+        onChoose={(policy) => {
+          if (pendingPackConflict) {
+            void executeImportPackFile(pendingPackConflict.filePath, policy);
+          }
+        }}
+        onCancel={() => setPendingPackConflict(null)}
       />
 
       {/* Free Community Popup Catalog Modal */}

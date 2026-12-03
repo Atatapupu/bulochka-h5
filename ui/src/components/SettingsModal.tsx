@@ -20,6 +20,7 @@ import type {
   AliasDto,
   BulochkaStatusDto,
   CustomStatDto,
+  PopupConflictPolicy,
   PopupSummaryDto,
   ResearchPresetDto,
   SizingBucketsConfig,
@@ -28,7 +29,9 @@ import type {
 import { useI18n } from '../i18n';
 import { useTheme, type UiTheme } from '../theme';
 import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
+import { getUiPref, setUiPref } from '../utils/uiPrefs';
 import { Modal } from './Modal';
+import { PopupConflictModal } from './popups/PopupConflictModal';
 import {
   DEFAULT_BULOCHKA_MODELS,
   getBulochkaModelButtonLabel,
@@ -114,6 +117,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [busyExport, setBusyExport] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [busyStarter, setBusyStarter] = useState(false);
+  const [popupConflictPref, setPopupConflictPref] = useState<'ask' | PopupConflictPolicy>(() =>
+    getUiPref<'ask' | PopupConflictPolicy>('h2n5:popup-import-conflict-policy', 'ask')
+  );
+  const [pendingPackConflict, setPendingPackConflict] = useState<{
+    filePath: string;
+    conflicts: string[];
+  } | null>(null);
 
   const [postflopDraft, setPostflopDraft] = useState(DEFAULT_POSTFLOP_EDGES.join(', '));
   const [preflopDraft, setPreflopDraft] = useState(DEFAULT_PREFLOP_BB_EDGES.join(', '));
@@ -463,24 +473,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleImportPack = async () => {
+  const executeImportPack = async (filePath: string, policy: PopupConflictPolicy) => {
     setBusyImport(true);
     try {
-      const pick = await api.pickFiles({
-        title: tr('Импорт пакета настроек (.pdpack.json)', 'Import Config Pack (.pdpack.json)'),
-        multiple: false,
-        filters: [{ name: 'Hand2Note 5 Pack / JSON', extensions: ['json'] }],
-      });
-      if (pick.cancelled || pick.paths.length === 0) return;
       const res = await api.importConfigPack({
-        file_path: pick.paths[0],
+        file_path: filePath,
         import_popups: true,
         import_custom_stats: true,
         import_sizing_buckets: true,
         import_research_presets: true,
         import_aliases: true,
+        popup_conflict_policy: policy,
       });
       await refreshData();
+      setPendingPackConflict(null);
       if (res.popups_imported > 0) {
         onPopupsChanged?.(res.first_popup_id ?? undefined);
       }
@@ -496,13 +502,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (res.sizing_buckets_updated) {
         onSizingChanged?.();
       }
+      const renamed = res.popups_renamed ?? 0;
+      const updated = res.popups_updated ?? 0;
+      const skipped = res.popups_skipped ?? 0;
+      const conflictNote: string[] = [];
+      if (renamed > 0) conflictNote.push(tr(`копий: ${renamed}`, `copies: ${renamed}`));
+      if (updated > 0) conflictNote.push(tr(`обновлено: ${updated}`, `updated: ${updated}`));
+      if (skipped > 0) conflictNote.push(tr(`пропущено: ${skipped}`, `skipped: ${skipped}`));
+      const popupSuffix = conflictNote.length > 0 ? ` (${conflictNote.join(', ')})` : '';
       onNotify(
         'good',
         tr(
-          `Импортировано: попапов ${res.popups_imported}, алиасов ${res.aliases_imported ?? 0}, статов ${res.custom_stats_imported}, шаблонов ${res.research_presets_imported}${res.sizing_buckets_updated ? ', сайзинги обновлены' : ''}`,
-          `Imported: ${res.popups_imported} popups, ${res.aliases_imported ?? 0} aliases, ${res.custom_stats_imported} stats, ${res.research_presets_imported} templates${res.sizing_buckets_updated ? ', sizing updated' : ''}`
+          `Импортировано: попапов ${res.popups_imported}${popupSuffix}, алиасов ${res.aliases_imported ?? 0}, статов ${res.custom_stats_imported}, шаблонов ${res.research_presets_imported}${res.sizing_buckets_updated ? ', сайзинги обновлены' : ''}`,
+          `Imported: ${res.popups_imported} popups${popupSuffix}, ${res.aliases_imported ?? 0} aliases, ${res.custom_stats_imported} stats, ${res.research_presets_imported} templates${res.sizing_buckets_updated ? ', sizing updated' : ''}`
         )
       );
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Ошибка импорта пакета', 'Failed to import config pack')
+      );
+    } finally {
+      setBusyImport(false);
+    }
+  };
+
+  const handleImportPack = async () => {
+    setBusyImport(true);
+    try {
+      const pick = await api.pickFiles({
+        title: tr('Импорт пакета настроек (.pdpack.json)', 'Import Config Pack (.pdpack.json)'),
+        multiple: false,
+        filters: [{ name: 'Hand2Note 5 Pack / JSON', extensions: ['json'] }],
+      });
+      if (pick.cancelled || pick.paths.length === 0) return;
+      const filePath = pick.paths[0];
+      if (popupConflictPref === 'ask') {
+        const dryRes = await api.importConfigPack({
+          file_path: filePath,
+          import_popups: true,
+          import_custom_stats: false,
+          import_sizing_buckets: false,
+          import_research_presets: false,
+          import_aliases: false,
+          dry_run: true,
+        });
+        const conflicts = dryRes.conflicting_popup_names ?? [];
+        if (conflicts.length > 0) {
+          setPendingPackConflict({ filePath, conflicts });
+          return;
+        }
+        await executeImportPack(filePath, 'rename');
+        return;
+      }
+      await executeImportPack(filePath, popupConflictPref);
     } catch (err: unknown) {
       onNotify(
         'bad',
@@ -1252,6 +1305,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ) : null}
           </div>
 
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, fontSize: 12.5 }}>
+            <label htmlFor="settings-popup-conflict-policy" className="dim">
+              {tr('При совпадении имён попапов:', 'On popup name conflict:')}
+            </label>
+            <select
+              id="settings-popup-conflict-policy"
+              className="pd-select sm"
+              style={{ width: 'auto', minWidth: 210 }}
+              value={popupConflictPref}
+              onChange={(e) => {
+                const next = e.target.value as 'ask' | PopupConflictPolicy;
+                setPopupConflictPref(next);
+                setUiPref('h2n5:popup-import-conflict-policy', next);
+              }}
+            >
+              <option value="ask">{tr('Спрашивать при совпадении', 'Ask on conflict')}</option>
+              <option value="rename">{tr('Создать копии с суффиксом (2)', 'Keep both — suffix (2)')}</option>
+              <option value="overwrite">{tr('Обновить существующие', 'Overwrite existing')}</option>
+              <option value="skip">{tr('Пропустить совпавшие', 'Skip existing')}</option>
+            </select>
+          </div>
+
           {/* Installed Popups Management List */}
           <div style={{ display: 'grid', gap: 6 }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
@@ -1595,6 +1670,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </span>
         </section>
       </div>
+
+      <PopupConflictModal
+        open={pendingPackConflict != null}
+        conflicts={pendingPackConflict?.conflicts ?? []}
+        busy={busyImport}
+        onChoose={(policy) => {
+          if (pendingPackConflict) {
+            void executeImportPack(pendingPackConflict.filePath, policy);
+          }
+        }}
+        onCancel={() => setPendingPackConflict(null)}
+      />
     </Modal>
   );
 };

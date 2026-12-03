@@ -490,6 +490,7 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
         "pd_save_popup_json",
         "pd_add_stat_to_popup_json",
         "pd_delete_popup_json",
+        "pd_list_aliases_json",
     ):
         if hasattr(lib, fn_name):
             fn = getattr(lib, fn_name)
@@ -499,6 +500,10 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     if hasattr(lib, "pd_preview_stat_json"):
         lib.pd_preview_stat_json.argtypes = [c_p, c_cp]
         lib.pd_preview_stat_json.restype = c_p
+
+    if hasattr(lib, "pd_resolve_alias_json"):
+        lib.pd_resolve_alias_json.argtypes = [c_p, c_cp]
+        lib.pd_resolve_alias_json.restype = c_p
 
     return lib
 
@@ -624,6 +629,7 @@ class PokerDesk:
         player_name: Optional[str] = None,
         room: Optional[str] = None,
         alias_name: Optional[str] = None,
+        alias_id: Optional[int] = None,
         cohort_name: Optional[str] = None,
         query: Optional[Dict[str, Any]] = None,
         config_path: Optional[str | Path] = None,
@@ -638,6 +644,8 @@ class PokerDesk:
             req["room"] = room
         if alias_name is not None:
             req["alias_name"] = alias_name
+        if alias_id is not None:
+            req["alias_id"] = int(alias_id)
         if cohort_name is not None:
             req["cohort_name"] = cohort_name
         if query is not None:
@@ -868,6 +876,7 @@ class PokerDesk:
         player_name: Optional[str] = None,
         room: Optional[str] = None,
         alias_name: Optional[str] = None,
+        alias_id: Optional[int] = None,
         cohort_name: Optional[str] = None,
         pack: Optional[str] = None,
         query: Optional[Dict[str, Any]] = None,
@@ -883,6 +892,7 @@ class PokerDesk:
             player_name=player_name,
             room=room,
             alias_name=alias_name,
+            alias_id=alias_id,
             cohort_name=cohort_name,
             query=query,
             config_path=config_path,
@@ -907,6 +917,7 @@ class PokerDesk:
         player_name: Optional[str] = None,
         room: Optional[str] = None,
         alias_name: Optional[str] = None,
+        alias_id: Optional[int] = None,
         cohort_name: Optional[str] = None,
         query: Optional[Dict[str, Any]] = None,
         include_hands: bool = False,
@@ -932,6 +943,7 @@ class PokerDesk:
             player_name=player_name,
             room=room,
             alias_name=alias_name,
+            alias_id=alias_id,
             cohort_name=cohort_name,
             query=query,
             config_path=config_path,
@@ -956,6 +968,7 @@ class PokerDesk:
         player_name: Optional[str] = None,
         room: Optional[str] = None,
         alias_name: Optional[str] = None,
+        alias_id: Optional[int] = None,
         cohort_name: Optional[str] = None,
         query: Optional[Dict[str, Any]] = None,
         sample_limit: int = 10,
@@ -981,6 +994,7 @@ class PokerDesk:
             player_name=player_name,
             room=room,
             alias_name=alias_name,
+            alias_id=alias_id,
             cohort_name=cohort_name,
             query=query,
             config_path=config_path,
@@ -1062,6 +1076,40 @@ class PokerDesk:
         return _list_popups_impl(
             self._lib,
             config_path=self._effective_config_path(config_path),
+        )
+
+    def list_aliases(
+        self,
+        *,
+        config_path: Optional[str | Path] = None,
+    ) -> List[Dict[str, Any]]:
+        """List global aliases stored in `config.sqlite`."""
+        return _list_aliases_impl(
+            self._lib,
+            config_path=self._effective_config_path(config_path),
+        )
+
+    def resolve_alias(
+        self,
+        alias_name: Optional[str] = None,
+        *,
+        alias_id: Optional[int] = None,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
+        """Resolve a global (or DB-local legacy) alias into concrete `player_ids` in this `.pddb`."""
+        h = self._require_open()
+        if not hasattr(self._lib, "pd_resolve_alias_json"):
+            raise PokerDeskError("Loaded pokerdesk library does not export pd_resolve_alias_json")
+        req: Dict[str, Any] = {}
+        if alias_name is not None:
+            req["alias_name"] = alias_name
+        if alias_id is not None:
+            req["alias_id"] = int(alias_id)
+        eff_cfg = self._effective_config_path(config_path)
+        _with_config_path(req, eff_cfg)
+        return _consume_json(
+            self._lib,
+            self._lib.pd_resolve_alias_json(h, json.dumps(req, ensure_ascii=False).encode("utf-8")),
         )
 
     def get_popup(
@@ -1388,6 +1436,17 @@ def _list_popups_impl(
     return list(res.get("popups", []))
 
 
+def _list_aliases_impl(
+    lib: ctypes.CDLL,
+    *,
+    config_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    if not hasattr(lib, "pd_list_aliases_json"):
+        raise PokerDeskError("Loaded pokerdesk library does not export pd_list_aliases_json")
+    res = _call_config_json(lib, "pd_list_aliases_json", _with_config_path({}, config_path))
+    return list(res.get("aliases", []))
+
+
 def _get_popup_impl(
     lib: ctypes.CDLL,
     *,
@@ -1550,6 +1609,15 @@ def list_popups(
 ) -> List[Dict[str, Any]]:
     """List all popups stored in `config.sqlite` without opening HTTP."""
     return _list_popups_impl(load_library(dll_path), config_path=config_path)
+
+
+def list_aliases(
+    *,
+    config_path: Optional[str | Path] = None,
+    dll_path: Optional[str | Path] = None,
+) -> List[Dict[str, Any]]:
+    """List all global aliases stored in `config.sqlite` without opening HTTP."""
+    return _list_aliases_impl(load_library(dll_path), config_path=config_path)
 
 
 def get_popup(
@@ -1772,6 +1840,7 @@ __all__ = [
     "find_pokerdesk_dll",
     "get_popup",
     "honest_summary",
+    "list_aliases",
     "list_custom_stats",
     "list_popups",
     "save_custom_stat",

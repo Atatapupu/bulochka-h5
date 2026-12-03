@@ -1309,6 +1309,8 @@ pub async fn install_catalog_popup(
                 import_sizing_buckets: false,
                 import_research_presets: false,
                 import_aliases: false,
+                popup_conflict_policy: Default::default(),
+                dry_run: false,
             },
         )?;
         state_cl.invalidate_popup_caches();

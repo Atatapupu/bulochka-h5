@@ -45,6 +45,15 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 ---
 
+## What's New in `v5.0.45`
+
+- **StatBuilder Sizing Ranges Preserved & Editable (`size_ranges_bp`):** Loading and saving custom stats in StatBuilder now preserves all multi-interval sizing rules (`size_ranges_bp`), renders and edits `OR` sizing ranges directly in the builder, and normalizes legacy sizing basis aliases cleanly.
+- **StatBuilder Stale-Preview Guard & Label Lock:** Changing builder conditions or formulas after a preview now dims the prior card with a clear **Conditions changed** indicator, locks the card header to the previously evaluated stat name until recalculated, and offers a 1-click inline **Recalculate** action.
+- **Popup Import Name-Conflict Policy:** Importing `.pdpack.json` packs or H2N3 / PopupStudio popups no longer silently overwrites same-named popups. `.pdpack.json` imports run a zero-write `dry_run` pre-check and pass through in 1 click when there are no collisions, or let you choose **Keep both `(2)`**, **Overwrite existing**, or **Skip conflicting** (configurable in Settings and `Импорт H2N3`).
+- **Python SDK Global Alias Support (`config.sqlite`):** `PokerDesk.eval_stats`, `inspect_cell`, and `preview_stat` now resolve global aliases stored in `config.sqlite` across `alias_name`, `alias_id`, and `subject: {"kind": "alias", ...}` (with automatic fallback to legacy DB-local aliases), alongside new `list_aliases()` and `resolve_alias()` SDK helpers.
+
+---
+
 ## What's New in `v5.0.44`
 
 - **Free Community Popup Catalog:** Browse, search, filter by game format (`Cash`, `MTT`, `PLO`, `Spin`, `Other`) and table size (`HU`, `6-max`, `8-max`, `9-max`, `Any`), sort by installs/rating/newest, and install community popups (+ bundled custom stats) in 1 click directly from the Popups workspace via `bulochka.gg`. Includes gzipped single-popup publishing, SHA-256 download verification, collision-safe local naming, encrypted commercial H2N3 pack protection, explicit public author nickname prompting, idempotent likes, versioning (`PUT`), and author deletion.

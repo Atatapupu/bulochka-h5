@@ -3049,6 +3049,74 @@ pub async fn export_config_pack(
     Ok(Json(resp))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PopupConflictPolicy {
+    #[default]
+    Overwrite,
+    Rename,
+    Skip,
+}
+
+pub(crate) enum PopupImportOutcome {
+    Created(pd_storage::PopupRecord),
+    Updated(pd_storage::PopupRecord),
+    Renamed(pd_storage::PopupRecord),
+    Skipped(String),
+}
+
+/// Saves an imported popup cleanly under the requested collision policy (`Overwrite`, `Rename`, or `Skip`)
+/// without silent data loss when `Rename` or `Skip` is chosen.
+pub(crate) fn save_imported_popup_with_policy(
+    cfg: &mut pd_storage::GlobalConfigStore,
+    base_name: &str,
+    source: &str,
+    layout: &mut pd_h2n::ImportedPopup,
+    theme_json: &str,
+    policy: PopupConflictPolicy,
+) -> ApiResult<PopupImportOutcome> {
+    let clean = crate::dto::strip_nul(base_name).trim().to_string();
+    let base = if clean.is_empty() {
+        let fallback = crate::dto::strip_nul(&layout.name).trim().to_string();
+        if fallback.is_empty() {
+            "Imported Popup".to_string()
+        } else {
+            fallback
+        }
+    } else {
+        clean
+    };
+
+    if cfg.get_popup_by_name(&base)?.is_none() {
+        layout.name = base.clone();
+        let layout_json = serde_json::to_string(layout)?;
+        let rec = cfg.create_popup(&base, source, &layout_json, theme_json)?;
+        return Ok(PopupImportOutcome::Created(rec));
+    }
+
+    match policy {
+        PopupConflictPolicy::Overwrite => {
+            layout.name = base.clone();
+            let layout_json = serde_json::to_string(layout)?;
+            let rec = cfg.upsert_popup(&base, source, &layout_json, theme_json)?;
+            Ok(PopupImportOutcome::Updated(rec))
+        }
+        PopupConflictPolicy::Rename => {
+            let mut idx = 2usize;
+            let mut candidate = format!("{base} ({idx})");
+            while cfg.get_popup_by_name(&candidate)?.is_some() {
+                idx += 1;
+                candidate = format!("{base} ({idx})");
+            }
+            layout.name = candidate.clone();
+            let layout_json = serde_json::to_string(layout)?;
+            let rec = cfg.create_popup(&candidate, source, &layout_json, theme_json)?;
+            Ok(PopupImportOutcome::Renamed(rec))
+        }
+        PopupConflictPolicy::Skip => Ok(PopupImportOutcome::Skipped(base)),
+    }
+}
+
 #[derive(Deserialize, Default)]
 pub struct ImportConfigRequest {
     #[serde(default)]
@@ -3065,16 +3133,24 @@ pub struct ImportConfigRequest {
     pub import_research_presets: bool,
     #[serde(default = "default_true")]
     pub import_aliases: bool,
+    #[serde(default)]
+    pub popup_conflict_policy: PopupConflictPolicy,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Serialize)]
 pub struct ImportConfigResponse {
     pub popups_imported: usize,
+    pub popups_updated: usize,
+    pub popups_renamed: usize,
+    pub popups_skipped: usize,
     pub custom_stats_imported: usize,
     pub research_presets_imported: usize,
     pub aliases_imported: usize,
     pub sizing_buckets_updated: bool,
     pub popup_names: Vec<String>,
+    pub conflicting_popup_names: Vec<String>,
     pub first_popup_id: Option<i64>,
 }
 
@@ -3189,11 +3265,15 @@ pub(crate) fn apply_portable_pack(
     req: &ImportConfigRequest,
 ) -> ApiResult<ImportConfigResponse> {
     let mut popups_imported = 0usize;
+    let mut popups_updated = 0usize;
+    let mut popups_renamed = 0usize;
+    let mut popups_skipped = 0usize;
     let mut custom_stats_imported = 0usize;
     let mut research_presets_imported = 0usize;
     let mut aliases_imported = 0usize;
     let mut sizing_buckets_updated = false;
     let mut popup_names = Vec::new();
+    let mut conflicting_popup_names = Vec::new();
     let mut first_popup_id: Option<i64> = None;
 
     {
@@ -3201,6 +3281,41 @@ pub(crate) fn apply_portable_pack(
             .global_config
             .lock()
             .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+
+        if req.dry_run {
+            if req.import_popups {
+                let mut seen = std::collections::HashSet::<String>::new();
+                for entry in &pack.popups {
+                    let clean_entry = crate::dto::strip_nul(&entry.name).trim().to_string();
+                    let clean_layout = crate::dto::strip_nul(&entry.layout.name).trim().to_string();
+                    let effective = if !clean_entry.is_empty() {
+                        clean_entry
+                    } else if !clean_layout.is_empty() {
+                        clean_layout
+                    } else {
+                        "Imported Popup".to_string()
+                    };
+                    if cfg.get_popup_by_name(&effective)?.is_some()
+                        && seen.insert(effective.clone())
+                    {
+                        conflicting_popup_names.push(effective);
+                    }
+                }
+            }
+            return Ok(ImportConfigResponse {
+                popups_imported: 0,
+                popups_updated: 0,
+                popups_renamed: 0,
+                popups_skipped: 0,
+                custom_stats_imported: 0,
+                research_presets_imported: 0,
+                aliases_imported: 0,
+                sizing_buckets_updated: false,
+                popup_names: Vec::new(),
+                conflicting_popup_names,
+                first_popup_id: None,
+            });
+        }
 
         if req.import_popups {
             for mut entry in pack.popups {
@@ -3210,7 +3325,6 @@ pub(crate) fn apply_portable_pack(
                 } else {
                     entry.name.clone()
                 };
-                let layout_json = serde_json::to_string(&entry.layout)?;
                 let theme_json = if entry.theme_json.trim().is_empty() {
                     "{}".to_string()
                 } else {
@@ -3221,12 +3335,42 @@ pub(crate) fn apply_portable_pack(
                 } else {
                     entry.source
                 };
-                let rec = cfg.upsert_popup(&clean_name, &src, &layout_json, &theme_json)?;
-                if first_popup_id.is_none() {
-                    first_popup_id = Some(rec.popup_id);
+                match save_imported_popup_with_policy(
+                    &mut cfg,
+                    &clean_name,
+                    &src,
+                    &mut entry.layout,
+                    &theme_json,
+                    req.popup_conflict_policy,
+                )? {
+                    PopupImportOutcome::Created(rec) => {
+                        if first_popup_id.is_none() {
+                            first_popup_id = Some(rec.popup_id);
+                        }
+                        popup_names.push(rec.name);
+                        popups_imported += 1;
+                    }
+                    PopupImportOutcome::Updated(rec) => {
+                        if first_popup_id.is_none() {
+                            first_popup_id = Some(rec.popup_id);
+                        }
+                        popup_names.push(rec.name);
+                        popups_imported += 1;
+                        popups_updated += 1;
+                    }
+                    PopupImportOutcome::Renamed(rec) => {
+                        if first_popup_id.is_none() {
+                            first_popup_id = Some(rec.popup_id);
+                        }
+                        popup_names.push(rec.name);
+                        popups_imported += 1;
+                        popups_renamed += 1;
+                    }
+                    PopupImportOutcome::Skipped(name) => {
+                        popups_skipped += 1;
+                        conflicting_popup_names.push(name);
+                    }
                 }
-                popup_names.push(clean_name);
-                popups_imported += 1;
             }
         }
 
@@ -3309,11 +3453,15 @@ pub(crate) fn apply_portable_pack(
 
     Ok(ImportConfigResponse {
         popups_imported,
+        popups_updated,
+        popups_renamed,
+        popups_skipped,
         custom_stats_imported,
         research_presets_imported,
         aliases_imported,
         sizing_buckets_updated,
         popup_names,
+        conflicting_popup_names,
         first_popup_id,
     })
 }

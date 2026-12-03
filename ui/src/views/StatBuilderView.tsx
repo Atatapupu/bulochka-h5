@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BookmarkPlus, ChevronDown, Copy, ExternalLink, Play, Plus, Save, Trash2, X } from 'lucide-react';
+import { AlertTriangle, BookmarkPlus, ChevronDown, Copy, ExternalLink, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AddStatToPopupResponse,
@@ -10,6 +10,7 @@ import type {
   PopupDetailDto,
   PopupStatItemDto,
   PopupSummaryDto,
+  SizeRangeSpec,
   SizingBasis,
   StatCatalogItem,
   StatsPreviewResponse,
@@ -249,8 +250,121 @@ function scopeToLineStreet(scope: PlainStatPreviewSpec['scope']): LineStreet | n
   }
 }
 
+interface EditableSizeRange {
+  minText: string;
+  maxText: string;
+  basis: SizingBasis | '';
+}
+
+function normalizeSizingBasis(raw?: string | null): SizingBasis {
+  switch ((raw ?? '').trim().toLowerCase()) {
+    case 'amount_to_initial_pot':
+    case 'init_pot':
+    case 'pct_init':
+      return 'amount_to_initial_pot';
+    case 'amount_to_prev_action':
+    case 'prev':
+    case 'x_prev':
+      return 'amount_to_prev_action';
+    case 'pl_pot_pct':
+      return 'pl_pot_pct';
+    case 'in_bb':
+    case 'bb':
+      return 'in_bb';
+    case 'amount_to_pot':
+    case 'pot':
+    case 'pct_pot':
+    default:
+      return 'amount_to_pot';
+  }
+}
+
+function sizingBasisMult(basis: SizingBasis): number {
+  return basis === 'amount_to_prev_action' || basis === 'in_bb' ? 10000 : 100;
+}
+
+function sizingBasisUnit(basis: SizingBasis): string {
+  return basis === 'in_bb' ? 'bb' : basis === 'amount_to_prev_action' ? '×' : '%';
+}
+
+function formatBpValue(bp: number | null | undefined, basis: SizingBasis): string {
+  if (bp == null || !Number.isFinite(bp)) return '';
+  return String(Number((bp / sizingBasisMult(basis)).toFixed(4)));
+}
+
+function parseBpValue(raw: string, basis: SizingBasis): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed.replace(',', '.'));
+  return Number.isFinite(n) ? Math.round(n * sizingBasisMult(basis)) : null;
+}
+
 function defaultStreetForScope(scope: PlainStatPreviewSpec['scope']): LineStreet {
   return scopeToLineStreet(scope) ?? 'flop';
+}
+
+function buildPreviewConditionKey(
+  mode: 'plain' | 'expression',
+  plain: Partial<PlainStatPreviewSpec> | null,
+  formula: string
+): string {
+  if (mode === 'expression') {
+    return JSON.stringify(['expression', formula.trim()]);
+  }
+  const p = plain ?? {};
+  const normArr = (arr?: string[] | null) => (arr && arr.length > 0 ? arr : null);
+  const normTri = (val?: boolean | null) => (val === undefined ? null : val);
+  const mainBasis = normalizeSizingBasis(p.sizing_basis);
+  const lineDslClean = (p.line_dsl ?? '').trim();
+  const normSizeRanges =
+    p.size_ranges_bp && p.size_ranges_bp.length > 0
+      ? p.size_ranges_bp.map((r) => [
+          r.min_bp ?? null,
+          r.max_bp ?? null,
+          r.basis ? normalizeSizingBasis(r.basis) : mainBasis,
+        ])
+      : null;
+  return JSON.stringify([
+    'plain',
+    p.scope ?? 'Flop',
+    normArr(p.positions),
+    normArr(p.villain_positions),
+    normArr(p.opener_positions),
+    normArr(p.aggressor_positions),
+    normArr(p.pot_types),
+    p.ip_mode ?? 'any',
+    p.players_mode ?? 'any',
+    lineDslClean,
+    lineDslClean ? (p.line_street ?? null) : null,
+    p.line_anchor ?? 'Suffix',
+    Boolean(p.cross_street),
+    p.field_comparisons && p.field_comparisons.length > 0 ? p.field_comparisons : null,
+    normArr(p.action_kinds),
+    mainBasis,
+    p.min_size_bp ?? null,
+    p.max_size_bp ?? null,
+    normSizeRanges,
+    Boolean(p.only_allin),
+    Boolean(p.exclude_allin),
+    normTri(p.is_pfa),
+    normTri(p.unopened),
+    normTri(p.open_first_in),
+    normTri(p.aggr_is_pfa),
+    p.hero_prev_on_street ?? null,
+    normTri(p.facing_allin),
+    normTri(p.raise_available),
+    normTri(p.raise_nonallin_available),
+    normTri(p.has_hole_cards),
+    p.game_format ?? 'any',
+    normArr(p.board_textures),
+    normArr(p.board_textures) ? (p.board_textures_mode ?? 'all') : null,
+    normArr(p.exclude_board_textures),
+    normArr(p.hand_classes),
+    normArr(p.hand_classes) ? (p.hand_classes_mode ?? 'any') : null,
+    normArr(p.exclude_hand_classes),
+    normArr(p.combo_ranges),
+    normArr(p.exclude_combo_ranges),
+  ]);
 }
 
 function normalizeStreetPrefix(token: string): LineStreet | null {
@@ -324,11 +438,137 @@ function parseVisualSteps(
   return { steps, manualOverride: '' };
 }
 
+interface PlainDraftValues {
+  effectiveStatId: string;
+  statName: string;
+  scope: PlainStatPreviewSpec['scope'];
+  positions: string[];
+  villainPositions: string[];
+  openerPositions: string[];
+  aggressorPositions: string[];
+  potTypes: string[];
+  ipMode: 'any' | 'ip' | 'oop';
+  playersMode: 'any' | 'hu' | 'multiway';
+  visualSteps: VisualLineStep[];
+  crossStreet: boolean;
+  manualLineDsl: string;
+  manualLineStreet: LineStreet | null;
+  lineAnchor: PlainStatPreviewSpec['line_anchor'];
+  fieldComps: string[];
+  actionKinds: string[];
+  sizingBasis: SizingBasis;
+  minSizePct: string;
+  maxSizePct: string;
+  sizeRanges: EditableSizeRange[];
+  onlyAllin: boolean;
+  excludeAllin: boolean;
+  isPfa: 'any' | 'yes' | 'no';
+  unopened: 'any' | 'yes' | 'no';
+  openFirstIn: 'any' | 'yes' | 'no';
+  aggrIsPfa: 'any' | 'yes' | 'no';
+  heroPrevOnStreet: string;
+  facingAllin: 'any' | 'yes' | 'no';
+  raiseAvailable: 'any' | 'yes' | 'no';
+  raiseNonAllinAvailable: 'any' | 'yes' | 'no';
+  hasHoleCards: 'any' | 'yes' | 'no';
+  gameFormat: 'any' | 'cash' | 'mtt' | 'pko';
+  boardTextures: string[];
+  boardTexturesMode: 'all' | 'any';
+  excludeBoardTextures: string[];
+  handClasses: string[];
+  handClassesMode: 'any' | 'all';
+  excludeHandClasses: string[];
+  comboRangesText: string;
+  excludeComboRangesText: string;
+}
+
+function compilePlainSpecFromDraft(
+  v: PlainDraftValues,
+  idOverride?: string
+): PlainStatPreviewSpec {
+  const line = compileLineFromState(
+    v.visualSteps,
+    v.scope,
+    v.crossStreet,
+    v.manualLineDsl,
+    v.manualLineStreet
+  );
+  const minBp = parseBpValue(v.minSizePct, v.sizingBasis);
+  const maxBp = parseBpValue(v.maxSizePct, v.sizingBasis);
+  const compiledRanges: SizeRangeSpec[] = [];
+  for (const r of v.sizeRanges) {
+    const effBasis = r.basis || v.sizingBasis;
+    const lo = parseBpValue(r.minText, effBasis);
+    const hi = parseBpValue(r.maxText, effBasis);
+    if (lo == null && hi == null) continue;
+    compiledRanges.push({
+      min_bp: lo,
+      max_bp: hi,
+      ...(r.basis ? { basis: r.basis } : {}),
+    });
+  }
+
+  return {
+    id: idOverride ?? v.effectiveStatId,
+    description: v.statName.trim() || undefined,
+    scope: v.scope,
+    positions: v.positions.length ? v.positions : undefined,
+    villain_positions: v.villainPositions.length ? v.villainPositions : undefined,
+    opener_positions: v.openerPositions.length ? v.openerPositions : undefined,
+    aggressor_positions: v.aggressorPositions.length ? v.aggressorPositions : undefined,
+    pot_types: v.potTypes.length ? v.potTypes : undefined,
+    ip_mode: v.ipMode,
+    players_mode: v.playersMode,
+    line_dsl: line.lineDsl || undefined,
+    line_street: line.lineStreet ?? null,
+    line_anchor: v.lineAnchor,
+    cross_street: line.crossStreet,
+    field_comparisons: v.fieldComps.length ? v.fieldComps : undefined,
+    action_kinds: v.actionKinds.length ? v.actionKinds : undefined,
+    sizing_basis: v.sizingBasis,
+    min_size_bp: minBp,
+    max_size_bp: maxBp,
+    size_ranges_bp: compiledRanges.length > 0 ? compiledRanges : undefined,
+    only_allin: v.onlyAllin,
+    exclude_allin: v.excludeAllin,
+    is_pfa: v.isPfa === 'any' ? null : v.isPfa === 'yes',
+    unopened: v.unopened === 'any' ? null : v.unopened === 'yes',
+    open_first_in: v.openFirstIn === 'any' ? null : v.openFirstIn === 'yes',
+    aggr_is_pfa: v.aggrIsPfa === 'any' ? null : v.aggrIsPfa === 'yes',
+    hero_prev_on_street: v.heroPrevOnStreet === 'any' ? null : v.heroPrevOnStreet,
+    facing_allin: v.facingAllin === 'any' ? null : v.facingAllin === 'yes',
+    raise_available: v.raiseAvailable === 'any' ? null : v.raiseAvailable === 'yes',
+    raise_nonallin_available:
+      v.raiseNonAllinAvailable === 'any' ? null : v.raiseNonAllinAvailable === 'yes',
+    has_hole_cards: v.hasHoleCards === 'any' ? null : v.hasHoleCards === 'yes',
+    game_format: v.gameFormat,
+    board_textures: v.boardTextures.length ? v.boardTextures : undefined,
+    board_textures_mode: v.boardTextures.length ? v.boardTexturesMode : undefined,
+    exclude_board_textures: v.excludeBoardTextures.length ? v.excludeBoardTextures : undefined,
+    hand_classes: v.handClasses.length ? v.handClasses : undefined,
+    hand_classes_mode: v.handClasses.length ? v.handClassesMode : undefined,
+    exclude_hand_classes: v.excludeHandClasses.length ? v.excludeHandClasses : undefined,
+    combo_ranges: v.comboRangesText.trim()
+      ? v.comboRangesText
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined,
+    exclude_combo_ranges: v.excludeComboRangesText.trim()
+      ? v.excludeComboRangesText
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined,
+  };
+}
+
 function compileLineFromState(
   visualSteps: VisualLineStep[],
   scope: PlainStatPreviewSpec['scope'],
   crossStreet: boolean,
-  manualLineDsl: string
+  manualLineDsl: string,
+  manualLineStreet: LineStreet | null = null
 ): { lineDsl: string; lineStreet: LineStreet | undefined; crossStreet: boolean } {
   const manual = manualLineDsl.trim();
   if (manual) {
@@ -341,9 +581,14 @@ function compileLineFromState(
         if (st) prefixed.add(st);
       }
     }
+    const scopeStreet = scopeToLineStreet(scope);
+    const keptManualStreet =
+      prefixed.size === 0 && manualLineStreet && manualLineStreet !== scopeStreet
+        ? manualLineStreet
+        : undefined;
     return {
       lineDsl: manual,
-      lineStreet: undefined,
+      lineStreet: keptManualStreet,
       crossStreet: crossStreet || prefixed.size > 1,
     };
   }
@@ -575,10 +820,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     { actor: 'O1', action: 'x', street: 'flop' },
   ]);
   const [manualLineDsl, setManualLineDsl] = useState('');
+  const [manualLineStreet, setManualLineStreet] = useState<LineStreet | null>(null);
   const [actionKinds, setActionKinds] = useState<string[]>(['bet']);
   const [sizingBasis, setSizingBasis] = useState<SizingBasis>('amount_to_pot');
   const [minSizePct, setMinSizePct] = useState('');
   const [maxSizePct, setMaxSizePct] = useState('');
+  const [sizeRanges, setSizeRanges] = useState<EditableSizeRange[]>([]);
   const [onlyAllin, setOnlyAllin] = useState(false);
   const [excludeAllin, setExcludeAllin] = useState(false);
   const [fieldComps, setFieldComps] = useState<string[]>([]);
@@ -617,6 +864,10 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
 
   // Preview state
   const [preview, setPreview] = useState<StatsPreviewResponse | null>(null);
+  const [previewMeta, setPreviewMeta] = useState<{
+    conditionKey: string;
+    evaluatedLabel: string;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -633,8 +884,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   const [lastAddedTarget, setLastAddedTarget] = useState<AddStatToPopupResponse | null>(null);
 
   const lineCompiled = useMemo(
-    () => compileLineFromState(visualSteps, scope, crossStreet, manualLineDsl),
-    [visualSteps, scope, crossStreet, manualLineDsl]
+    () => compileLineFromState(visualSteps, scope, crossStreet, manualLineDsl, manualLineStreet),
+    [visualSteps, scope, crossStreet, manualLineDsl, manualLineStreet]
   );
 
   const advancedActiveCount = useMemo(
@@ -683,69 +934,53 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   );
 
   const buildPlainSpec = useCallback(
-    (idOverride?: string): PlainStatPreviewSpec => {
-      const mult =
-        sizingBasis === 'amount_to_prev_action' || sizingBasis === 'in_bb' ? 10000 : 100;
-      const minBp = minSizePct.trim()
-        ? Math.round(Number(minSizePct.replace(',', '.')) * mult)
-        : null;
-      const maxBp = maxSizePct.trim()
-        ? Math.round(Number(maxSizePct.replace(',', '.')) * mult)
-        : null;
-
-      return {
-        id: idOverride ?? effectiveStatId,
-        description: statName.trim() || undefined,
-        scope,
-        positions: positions.length ? positions : undefined,
-        villain_positions: villainPositions.length ? villainPositions : undefined,
-        opener_positions: openerPositions.length ? openerPositions : undefined,
-        aggressor_positions: aggressorPositions.length ? aggressorPositions : undefined,
-        pot_types: potTypes.length ? potTypes : undefined,
-        ip_mode: ipMode,
-        players_mode: playersMode,
-        line_dsl: lineCompiled.lineDsl || undefined,
-        line_street: lineCompiled.lineStreet ?? null,
-        line_anchor: lineAnchor,
-        cross_street: lineCompiled.crossStreet,
-        field_comparisons: fieldComps.length ? fieldComps : undefined,
-        action_kinds: actionKinds.length ? actionKinds : undefined,
-        sizing_basis: sizingBasis,
-        min_size_bp: minBp != null && Number.isFinite(minBp) ? minBp : null,
-        max_size_bp: maxBp != null && Number.isFinite(maxBp) ? maxBp : null,
-        only_allin: onlyAllin,
-        exclude_allin: excludeAllin,
-        is_pfa: isPfa === 'any' ? null : isPfa === 'yes',
-        unopened: unopened === 'any' ? null : unopened === 'yes',
-        open_first_in: openFirstIn === 'any' ? null : openFirstIn === 'yes',
-        aggr_is_pfa: aggrIsPfa === 'any' ? null : aggrIsPfa === 'yes',
-        hero_prev_on_street: heroPrevOnStreet === 'any' ? null : heroPrevOnStreet,
-        facing_allin: facingAllin === 'any' ? null : facingAllin === 'yes',
-        raise_available: raiseAvailable === 'any' ? null : raiseAvailable === 'yes',
-        raise_nonallin_available:
-          raiseNonAllinAvailable === 'any' ? null : raiseNonAllinAvailable === 'yes',
-        has_hole_cards: hasHoleCards === 'any' ? null : hasHoleCards === 'yes',
-        game_format: gameFormat,
-        board_textures: boardTextures.length ? boardTextures : undefined,
-        board_textures_mode: boardTextures.length ? boardTexturesMode : undefined,
-        exclude_board_textures: excludeBoardTextures.length ? excludeBoardTextures : undefined,
-        hand_classes: handClasses.length ? handClasses : undefined,
-        hand_classes_mode: handClasses.length ? handClassesMode : undefined,
-        exclude_hand_classes: excludeHandClasses.length ? excludeHandClasses : undefined,
-        combo_ranges: comboRangesText.trim()
-          ? comboRangesText
-              .split(/[\s,]+/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : undefined,
-        exclude_combo_ranges: excludeComboRangesText.trim()
-          ? excludeComboRangesText
-              .split(/[\s,]+/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : undefined,
-      };
-    },
+    (idOverride?: string): PlainStatPreviewSpec =>
+      compilePlainSpecFromDraft(
+        {
+          effectiveStatId,
+          statName,
+          scope,
+          positions,
+          villainPositions,
+          openerPositions,
+          aggressorPositions,
+          potTypes,
+          ipMode,
+          playersMode,
+          visualSteps,
+          crossStreet,
+          manualLineDsl,
+          manualLineStreet,
+          lineAnchor,
+          fieldComps,
+          actionKinds,
+          sizingBasis,
+          minSizePct,
+          maxSizePct,
+          sizeRanges,
+          onlyAllin,
+          excludeAllin,
+          isPfa,
+          unopened,
+          openFirstIn,
+          aggrIsPfa,
+          heroPrevOnStreet,
+          facingAllin,
+          raiseAvailable,
+          raiseNonAllinAvailable,
+          hasHoleCards,
+          gameFormat,
+          boardTextures,
+          boardTexturesMode,
+          excludeBoardTextures,
+          handClasses,
+          handClassesMode,
+          excludeHandClasses,
+          comboRangesText,
+          excludeComboRangesText,
+        },
+        idOverride
+      ),
     [
       actionKinds,
       aggrIsPfa,
@@ -753,6 +988,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       boardTextures,
       boardTexturesMode,
       comboRangesText,
+      crossStreet,
       effectiveStatId,
       excludeAllin,
       excludeBoardTextures,
@@ -768,7 +1004,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       ipMode,
       isPfa,
       lineAnchor,
-      lineCompiled,
+      manualLineDsl,
+      manualLineStreet,
       maxSizePct,
       minSizePct,
       onlyAllin,
@@ -780,10 +1017,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       raiseAvailable,
       raiseNonAllinAvailable,
       scope,
+      sizeRanges,
       sizingBasis,
       statName,
       unopened,
       villainPositions,
+      visualSteps,
     ]
   );
 
@@ -886,12 +1125,22 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   }, [targetPopupChoice, activePopup]);
 
   const runPreviewWithSpec = useCallback(
-    async (overrideMode?: 'plain' | 'expression', overridePlain?: PlainStatPreviewSpec, overrideFormula?: string) => {
+    async (
+      overrideMode?: 'plain' | 'expression',
+      overridePlain?: PlainStatPreviewSpec,
+      overrideFormula?: string,
+      overrideLabel?: string
+    ) => {
       previewAbortRef.current?.abort();
       const ac = new AbortController();
       previewAbortRef.current = ac;
       const seq = ++previewSeqRef.current;
       const effMode = overrideMode ?? mode;
+      const effPlain =
+        effMode === 'plain' ? (overridePlain ?? buildPlainSpec('CUSTOM_PREVIEW')) : null;
+      const effFormula = effMode === 'expression' ? (overrideFormula ?? exprFormula) : '';
+      const conditionKey = buildPreviewConditionKey(effMode, effPlain, effFormula);
+      const evaluatedLabel = (overrideLabel ?? statName).trim() || effectiveStatId;
       setLoading(true);
       setError(null);
       try {
@@ -900,12 +1149,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
             subject,
             filter,
             mode: effMode,
-            plain: effMode === 'plain' ? (overridePlain ?? buildPlainSpec('CUSTOM_PREVIEW')) : null,
+            plain: effPlain,
             expression:
               effMode === 'expression'
                 ? {
                     id: 'CUSTOM_EXPR',
-                    formula: overrideFormula ?? exprFormula,
+                    formula: effFormula,
                   }
                 : null,
             sample_limit: 10,
@@ -914,10 +1163,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         );
         if (ac.signal.aborted || previewSeqRef.current !== seq) return;
         setPreview(res);
+        setPreviewMeta({ conditionKey, evaluatedLabel });
       } catch (err: unknown) {
         if (ac.signal.aborted || previewSeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : tr('Ошибка расчёта стата', 'Failed to evaluate stat');
         setPreview(null);
+        setPreviewMeta(null);
         setError(msg);
         onNotify('bad', msg);
       } finally {
@@ -927,10 +1178,24 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         }
       }
     },
-    [buildPlainSpec, exprFormula, filter, mode, onNotify, subject, tr]
+    [buildPlainSpec, effectiveStatId, exprFormula, filter, mode, onNotify, statName, subject, tr]
   );
 
   const runPreview = useCallback(() => runPreviewWithSpec(), [runPreviewWithSpec]);
+
+  const currentConditionKey = useMemo(
+    () =>
+      buildPreviewConditionKey(
+        mode,
+        mode === 'plain' ? buildPlainSpec('CUSTOM_PREVIEW') : null,
+        exprFormula
+      ),
+    [mode, buildPlainSpec, exprFormula]
+  );
+
+  const isPreviewStale = Boolean(
+    preview && previewMeta && previewMeta.conditionKey !== currentConditionKey
+  );
 
   useEffect(() => {
     if (subject.kind === 'all') {
@@ -939,10 +1204,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       previewAbortRef.current = null;
       setLoading(false);
       setPreview(null);
+      setPreviewMeta(null);
       setError(null);
       return;
     }
     setPreview(null);
+    setPreviewMeta(null);
     setError(null);
     void runPreview();
     return () => {
@@ -953,6 +1220,13 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   }, [subject, filter]);
 
   const handleResetDraft = () => {
+    previewSeqRef.current += 1;
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    setLoading(false);
+    setPreview(null);
+    setPreviewMeta(null);
+    setError(null);
     setEditingStatId(null);
     setConfirmDeleteId(null);
     setLastAddedTarget(null);
@@ -972,10 +1246,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     setCrossStreet(false);
     setVisualSteps([{ actor: 'O1', action: 'x', street: 'flop' }]);
     setManualLineDsl('');
+    setManualLineStreet(null);
     setActionKinds(['bet']);
     setSizingBasis('amount_to_pot');
     setMinSizePct('');
     setMaxSizePct('');
+    setSizeRanges([]);
     setOnlyAllin(false);
     setExcludeAllin(false);
     setFieldComps([]);
@@ -1020,14 +1296,13 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       const formula = typeof exprObj.formula === 'string' ? exprObj.formula : 'Value(VPIP)';
       setMode('expression');
       setExprFormula(formula);
-      void runPreviewWithSpec('expression', undefined, formula);
+      void runPreviewWithSpec('expression', undefined, formula, item.name || item.stat_id);
       return;
     }
 
     const p = (def.plain ?? def) as Partial<PlainStatPreviewSpec>;
     const nextScope: PlainStatPreviewSpec['scope'] = p.scope ?? 'Flop';
-    const basis: SizingBasis = p.sizing_basis ?? 'amount_to_pot';
-    const mult = basis === 'amount_to_prev_action' || basis === 'in_bb' ? 10000 : 100;
+    const basis = normalizeSizingBasis(p.sizing_basis);
     const parsed = parseVisualSteps(
       typeof p.line_dsl === 'string' ? p.line_dsl : '',
       p.line_street ?? null,
@@ -1087,24 +1362,59 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       nextComboRanges.length > 0 ||
       nextExclComboRanges.length > 0;
 
+    const nextPositions = Array.isArray(p.positions) ? p.positions : [];
+    const nextPotTypes = Array.isArray(p.pot_types) ? p.pot_types : [];
+    const nextIpMode = p.ip_mode ?? 'any';
+    const nextPlayersMode = p.players_mode ?? 'any';
+    const nextIsPfa: 'any' | 'yes' | 'no' = p.is_pfa == null ? 'any' : p.is_pfa ? 'yes' : 'no';
+    const nextLineAnchor: PlainStatPreviewSpec['line_anchor'] = p.line_anchor ?? 'Suffix';
+    const nextCrossStreet = Boolean(p.cross_street);
+    const nextManualLineStreet: LineStreet | null =
+      parsed.manualOverride && typeof p.line_street === 'string'
+        ? normalizeStreetPrefix(p.line_street)
+        : null;
+    const nextActionKinds = Array.isArray(p.action_kinds) ? p.action_kinds : [];
+    const nextMinSizePct = formatBpValue(p.min_size_bp, basis);
+    const nextMaxSizePct = formatBpValue(p.max_size_bp, basis);
+    const nextSizeRanges: EditableSizeRange[] = Array.isArray(p.size_ranges_bp)
+      ? p.size_ranges_bp.map((r) => {
+          const explicitBasis =
+            typeof r.basis === 'string' && r.basis.trim()
+              ? normalizeSizingBasis(r.basis)
+              : '';
+          const effBasis = explicitBasis || basis;
+          return {
+            minText: formatBpValue(r.min_bp, effBasis),
+            maxText: formatBpValue(r.max_bp, effBasis),
+            basis: explicitBasis,
+          };
+        })
+      : [];
+    const nextOnlyAllin = Boolean(p.only_allin);
+    const nextExcludeAllin = Boolean(p.exclude_allin);
+    const nextFieldComps = Array.isArray(p.field_comparisons) ? p.field_comparisons : [];
+    const nextLabel = item.name || item.stat_id;
+
     setMode('plain');
     setScope(nextScope);
-    setPositions(Array.isArray(p.positions) ? p.positions : []);
-    setPotTypes(Array.isArray(p.pot_types) ? p.pot_types : []);
-    setIpMode(p.ip_mode ?? 'any');
-    setPlayersMode(p.players_mode ?? 'any');
-    setIsPfa(p.is_pfa == null ? 'any' : p.is_pfa ? 'yes' : 'no');
-    setLineAnchor(p.line_anchor ?? 'Suffix');
-    setCrossStreet(Boolean(p.cross_street));
+    setPositions(nextPositions);
+    setPotTypes(nextPotTypes);
+    setIpMode(nextIpMode);
+    setPlayersMode(nextPlayersMode);
+    setIsPfa(nextIsPfa);
+    setLineAnchor(nextLineAnchor);
+    setCrossStreet(nextCrossStreet);
     setVisualSteps(parsed.steps);
     setManualLineDsl(parsed.manualOverride);
-    setActionKinds(Array.isArray(p.action_kinds) ? p.action_kinds : []);
+    setManualLineStreet(nextManualLineStreet);
+    setActionKinds(nextActionKinds);
     setSizingBasis(basis);
-    setMinSizePct(p.min_size_bp != null ? String(p.min_size_bp / mult) : '');
-    setMaxSizePct(p.max_size_bp != null ? String(p.max_size_bp / mult) : '');
-    setOnlyAllin(Boolean(p.only_allin));
-    setExcludeAllin(Boolean(p.exclude_allin));
-    setFieldComps(Array.isArray(p.field_comparisons) ? p.field_comparisons : []);
+    setMinSizePct(nextMinSizePct);
+    setMaxSizePct(nextMaxSizePct);
+    setSizeRanges(nextSizeRanges);
+    setOnlyAllin(nextOnlyAllin);
+    setExcludeAllin(nextExcludeAllin);
+    setFieldComps(nextFieldComps);
     setVillainPositions(nextVillains);
     setOpenerPositions(nextOpeners);
     setAggressorPositions(nextAggs);
@@ -1127,11 +1437,54 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     setExcludeComboRangesText(nextExclComboRanges);
     setAdvancedOpen(hasAdv);
 
-    void runPreviewWithSpec('plain', {
-      ...p,
-      id: 'CUSTOM_PREVIEW',
-      scope: nextScope,
-    });
+    const normalizedPreviewSpec = compilePlainSpecFromDraft(
+      {
+        effectiveStatId: 'CUSTOM_PREVIEW',
+        statName: nextLabel,
+        scope: nextScope,
+        positions: nextPositions,
+        villainPositions: nextVillains,
+        openerPositions: nextOpeners,
+        aggressorPositions: nextAggs,
+        potTypes: nextPotTypes,
+        ipMode: nextIpMode,
+        playersMode: nextPlayersMode,
+        visualSteps: parsed.steps,
+        crossStreet: nextCrossStreet,
+        manualLineDsl: parsed.manualOverride,
+        manualLineStreet: nextManualLineStreet,
+        lineAnchor: nextLineAnchor,
+        fieldComps: nextFieldComps,
+        actionKinds: nextActionKinds,
+        sizingBasis: basis,
+        minSizePct: nextMinSizePct,
+        maxSizePct: nextMaxSizePct,
+        sizeRanges: nextSizeRanges,
+        onlyAllin: nextOnlyAllin,
+        excludeAllin: nextExcludeAllin,
+        isPfa: nextIsPfa,
+        unopened: nextUnopened,
+        openFirstIn: nextOpenFirstIn,
+        aggrIsPfa: nextAggrIsPfa,
+        heroPrevOnStreet: nextHeroPrev,
+        facingAllin: nextFacingAllin,
+        raiseAvailable: nextRaiseAvail,
+        raiseNonAllinAvailable: nextRaiseNaiAvail,
+        hasHoleCards: nextHasHoleCards,
+        gameFormat: nextFormat,
+        boardTextures: nextTextures,
+        boardTexturesMode: nextTexturesMode,
+        excludeBoardTextures: nextExclTextures,
+        handClasses: nextHands,
+        handClassesMode: nextHandsMode,
+        excludeHandClasses: nextExclHands,
+        comboRangesText: nextComboRanges,
+        excludeComboRangesText: nextExclComboRanges,
+      },
+      'CUSTOM_PREVIEW'
+    );
+
+    void runPreviewWithSpec('plain', normalizedPreviewSpec, undefined, nextLabel);
   };
 
   useEffect(() => {
@@ -1170,7 +1523,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       setMode('expression');
       setExprFormula(f);
       if (subject.kind !== 'all') {
-        void runPreviewWithSpec('expression', undefined, f);
+        void runPreviewWithSpec('expression', undefined, f, localizedName);
       }
       return;
     }
@@ -1805,7 +2158,11 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   <input
                     className="pd-input"
                     value={manualLineDsl}
-                    onChange={(e) => setManualLineDsl(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setManualLineDsl(val);
+                      if (!val.trim()) setManualLineStreet(null);
+                    }}
                     placeholder={tr(
                       'Своя DSL-линия (напр. O1.r H.c)',
                       'Custom DSL (e.g. O1.r H.c)'
@@ -1859,11 +2216,12 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   </div>
                   <div className="form-row">
                     <label>
-                      {tr('От', 'Min')} ({sizingBasis === 'in_bb' ? 'bb' : sizingBasis === 'amount_to_prev_action' ? '×' : '%'})
+                      {tr('От', 'Min')} ({sizingBasisUnit(sizingBasis)})
                     </label>
                     <input
                       className="pd-input"
                       type="number"
+                      aria-label={tr('Мин. сайзинг', 'Min sizing')}
                       step={sizingBasis === 'amount_to_prev_action' || sizingBasis === 'in_bb' ? '0.1' : '1'}
                       value={minSizePct}
                       onChange={(e) => setMinSizePct(e.target.value)}
@@ -1872,17 +2230,126 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                   </div>
                   <div className="form-row">
                     <label>
-                      {tr('До', 'Max')} ({sizingBasis === 'in_bb' ? 'bb' : sizingBasis === 'amount_to_prev_action' ? '×' : '%'})
+                      {tr('До', 'Max')} ({sizingBasisUnit(sizingBasis)})
                     </label>
                     <input
                       className="pd-input"
                       type="number"
+                      aria-label={tr('Макс. сайзинг', 'Max sizing')}
                       step={sizingBasis === 'amount_to_prev_action' || sizingBasis === 'in_bb' ? '0.1' : '1'}
                       value={maxSizePct}
                       onChange={(e) => setMaxSizePct(e.target.value)}
                       placeholder={sizingBasis === 'amount_to_prev_action' ? '3.5' : sizingBasis === 'in_bb' ? '6.0' : '75'}
                     />
                   </div>
+                </div>
+
+                <div className="sb-size-ranges">
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: 12, color: 'var(--dim)' }}>
+                      {sizeRanges.length > 1
+                        ? tr(
+                            'Сработает при попадании в любой из диапазонов (ИЛИ)',
+                            'Matches if sizing falls into any range (OR)'
+                          )
+                        : sizeRanges.length === 1
+                          ? tr('Доп. диапазон сайзинга (OR)', 'Additional sizing range (OR)')
+                          : ''}
+                    </span>
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      onClick={() =>
+                        setSizeRanges((prev) => [
+                          ...prev,
+                          { minText: '', maxText: '', basis: '' },
+                        ])
+                      }
+                    >
+                      <Plus size={12} />
+                      {tr('Диапазон сайзинга (OR)', 'Sizing range (OR)')}
+                    </button>
+                  </div>
+                  {sizeRanges.map((rng, idx) => {
+                    const effBasis = rng.basis || sizingBasis;
+                    const stepVal =
+                      effBasis === 'amount_to_prev_action' || effBasis === 'in_bb' ? '0.1' : '1';
+                    const unit = sizingBasisUnit(effBasis);
+                    return (
+                      <div key={idx} className="sb-size-range-row">
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr(
+                            `Базис диапазона ${idx + 1}`,
+                            `Sizing range ${idx + 1} basis`
+                          )}
+                          value={rng.basis}
+                          options={[
+                            { value: '', label: tr('Общий базис', 'Shared basis') },
+                            { value: 'amount_to_pot', label: tr('% банка', '% pot') },
+                            { value: 'amount_to_initial_pot', label: tr('% нач. банка', '% init pot') },
+                            { value: 'amount_to_prev_action', label: tr('× пред. ставка', '× prev bet') },
+                            { value: 'in_bb', label: 'bb' },
+                            { value: 'pl_pot_pct', label: tr('PL % банка', 'PL % pot') },
+                          ]}
+                          onChange={(val) =>
+                            setSizeRanges((prev) =>
+                              prev.map((row, rIdx) =>
+                                rIdx === idx ? { ...row, basis: val as SizingBasis | '' } : row
+                              )
+                            )
+                          }
+                        />
+                        <input
+                          className="pd-input"
+                          type="number"
+                          aria-label={tr(
+                            `Диапазон ${idx + 1}: от (${unit})`,
+                            `Range ${idx + 1}: min (${unit})`
+                          )}
+                          step={stepVal}
+                          value={rng.minText}
+                          onChange={(e) =>
+                            setSizeRanges((prev) =>
+                              prev.map((row, rIdx) =>
+                                rIdx === idx ? { ...row, minText: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder={`${tr('От', 'Min')} (${unit})`}
+                        />
+                        <input
+                          className="pd-input"
+                          type="number"
+                          aria-label={tr(
+                            `Диапазон ${idx + 1}: до (${unit})`,
+                            `Range ${idx + 1}: max (${unit})`
+                          )}
+                          step={stepVal}
+                          value={rng.maxText}
+                          onChange={(e) =>
+                            setSizeRanges((prev) =>
+                              prev.map((row, rIdx) =>
+                                rIdx === idx ? { ...row, maxText: e.target.value } : row
+                              )
+                            )
+                          }
+                          placeholder={`${tr('До', 'Max')} (${unit})`}
+                        />
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost icon-only"
+                          aria-label={tr('Удалить диапазон сайзинга', 'Remove sizing range')}
+                          onClick={() =>
+                            setSizeRanges((prev) => prev.filter((_, rIdx) => rIdx !== idx))
+                          }
+                        >
+                          <X size={12} />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
 
                 <div className="form-inline" style={{ fontSize: 12.5, color: 'var(--dim)' }}>
@@ -2556,11 +3023,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
         <section className="pd-panel scroll-col">
           <div className="pd-panel-head">
             <h2 className="pd-panel-title">{tr('Предпросмотр результата', 'Live Preview')}</h2>
-            {preview ? (
-              <span className="dim" style={{ fontSize: 12 }}>
-                {tr(`Расчёт за ${preview.eval_ms.toFixed(1)} мс`, `Evaluated in ${preview.eval_ms.toFixed(1)} ms`)}
-              </span>
-            ) : null}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+              {isPreviewStale && !loading ? (
+                <span className="pd-badge gold">{tr('Условия изменены', 'Conditions changed')}</span>
+              ) : null}
+              {preview ? (
+                <span className="dim" style={{ fontSize: 12 }}>
+                  {tr(`Расчёт за ${preview.eval_ms.toFixed(1)} мс`, `Evaluated in ${preview.eval_ms.toFixed(1)} ms`)}
+                </span>
+              ) : null}
+            </div>
           </div>
 
           <div className="scroll-body" style={{ display: 'grid', alignContent: 'start', gap: 12 }}>
@@ -2568,13 +3040,35 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               <div style={{ color: 'var(--a-allin)', fontSize: 13 }}>{error}</div>
             ) : null}
 
-            <div className="stat-summary-grid">
+            {isPreviewStale && !loading ? (
+              <div className="sb-stale-strip" role="status">
+                <span className="sb-stale-msg">
+                  <AlertTriangle size={14} style={{ color: 'var(--accent)', flex: 'none' }} />
+                  <span>
+                    {tr(
+                      `Условия изменены — показан прошлый расчёт («${previewMeta?.evaluatedLabel ?? statName}»).`,
+                      `Conditions changed — showing previous preview ("${previewMeta?.evaluatedLabel ?? statName}").`
+                    )}
+                  </span>
+                </span>
+                <button
+                  type="button"
+                  className="pd-btn xs gold"
+                  onClick={() => void runPreview()}
+                >
+                  <RefreshCw size={12} />
+                  {tr('Пересчитать', 'Recalculate')}
+                </button>
+              </div>
+            ) : null}
+
+            <div className={`stat-summary-grid${isPreviewStale && !loading ? ' sb-preview-stale' : ''}`}>
               <div className="stat-card">
                 <small>{tr('Частота', 'Frequency')}</small>
                 <b style={{ color: preview?.stat.no_data ? 'var(--faint)' : 'var(--accent)' }}>
                   {preview ? preview.stat.display : '--'}
                 </b>
-                <span>{statName}</span>
+                <span>{preview ? (previewMeta?.evaluatedLabel || statName) : statName}</span>
               </div>
               <div className="stat-card">
                 <small>{tr('Действия / Шансы', 'Actions / Opps')}</small>
@@ -2621,7 +3115,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
               </div>
             </div>
 
-            <div className="sb-preview-split">
+            <div className={`sb-preview-split${isPreviewStale && !loading ? ' sb-preview-stale' : ''}`}>
               <div className="ins-section" style={{ borderTop: 0, paddingTop: 4 }}>
                 <div className="ins-sec-head">
                   <span className="ins-sec-title" style={{ color: 'var(--hero)' }}>

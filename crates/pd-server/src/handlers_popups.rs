@@ -239,6 +239,8 @@ pub struct H2nImportRequest {
     pub include_huds: bool,
     #[serde(default)]
     pub popupstudio_project_path: Option<String>,
+    #[serde(default)]
+    pub popup_conflict_policy: crate::handlers_db::PopupConflictPolicy,
 }
 
 #[derive(Serialize)]
@@ -246,6 +248,7 @@ pub struct ImportedPopupReceiptDto {
     pub popup_id: i64,
     pub name: String,
     pub source: String,
+    pub action: &'static str,
     pub page_count: usize,
     pub cell_count: usize,
     pub filters_resolved: usize,
@@ -257,6 +260,7 @@ pub struct ImportedPopupReceiptDto {
 #[derive(Serialize)]
 pub struct H2nImportResponse {
     pub imported: Vec<ImportedPopupReceiptDto>,
+    pub skipped: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -328,6 +332,7 @@ pub async fn h2n_import(
             .lock()
             .map_err(|_| ApiError::internal("global config lock poisoned"))?;
         let mut receipts = Vec::with_capacity(imported_popups.len());
+        let mut skipped = Vec::new();
 
         for (source, mut popup) in imported_popups {
             sanitize_imported_popup(&mut popup);
@@ -343,19 +348,61 @@ pub async fn h2n_import(
                 .find_map(|p| p.theme.as_ref())
                 .and_then(|t| serde_json::to_string(t).ok())
                 .unwrap_or_else(|| "{}".to_string());
-            let layout_json = serde_json::to_string(&popup)?;
-            let rec = cfg.upsert_popup(&popup.name, &source, &layout_json, &theme_json)?;
-            receipts.push(ImportedPopupReceiptDto {
-                popup_id: rec.popup_id,
-                name: strip_nul(&rec.name),
-                source: rec.source,
-                page_count,
-                cell_count,
-                filters_resolved,
-                expressions_resolved,
-                missing_filters,
-                was_encrypted,
-            });
+            let base_name = popup.name.clone();
+            match crate::handlers_db::save_imported_popup_with_policy(
+                &mut cfg,
+                &base_name,
+                &source,
+                &mut popup,
+                &theme_json,
+                req.popup_conflict_policy,
+            )? {
+                crate::handlers_db::PopupImportOutcome::Created(rec) => {
+                    receipts.push(ImportedPopupReceiptDto {
+                        popup_id: rec.popup_id,
+                        name: strip_nul(&rec.name),
+                        source: rec.source,
+                        action: "created",
+                        page_count,
+                        cell_count,
+                        filters_resolved,
+                        expressions_resolved,
+                        missing_filters,
+                        was_encrypted,
+                    });
+                }
+                crate::handlers_db::PopupImportOutcome::Updated(rec) => {
+                    receipts.push(ImportedPopupReceiptDto {
+                        popup_id: rec.popup_id,
+                        name: strip_nul(&rec.name),
+                        source: rec.source,
+                        action: "updated",
+                        page_count,
+                        cell_count,
+                        filters_resolved,
+                        expressions_resolved,
+                        missing_filters,
+                        was_encrypted,
+                    });
+                }
+                crate::handlers_db::PopupImportOutcome::Renamed(rec) => {
+                    receipts.push(ImportedPopupReceiptDto {
+                        popup_id: rec.popup_id,
+                        name: strip_nul(&rec.name),
+                        source: rec.source,
+                        action: "renamed",
+                        page_count,
+                        cell_count,
+                        filters_resolved,
+                        expressions_resolved,
+                        missing_filters,
+                        was_encrypted,
+                    });
+                }
+                crate::handlers_db::PopupImportOutcome::Skipped(name) => {
+                    skipped.push(name);
+                }
+            }
         }
         drop(cfg);
         if !receipts.is_empty() {
@@ -364,6 +411,7 @@ pub async fn h2n_import(
 
         Ok(H2nImportResponse {
             imported: receipts,
+            skipped,
             errors,
         })
     })

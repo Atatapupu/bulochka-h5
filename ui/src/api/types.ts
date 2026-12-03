@@ -193,13 +193,19 @@ export interface ExportConfigResponse {
   pack?: Record<string, unknown>;
 }
 
+export type PopupConflictPolicy = 'overwrite' | 'rename' | 'skip';
+
 export interface ImportConfigResponse {
   popups_imported: number;
+  popups_updated?: number;
+  popups_renamed?: number;
+  popups_skipped?: number;
   custom_stats_imported: number;
   research_presets_imported: number;
   aliases_imported?: number;
   sizing_buckets_updated: boolean;
   popup_names: string[];
+  conflicting_popup_names?: string[];
   first_popup_id: number | null;
 }
 
@@ -508,6 +514,7 @@ export interface H2nImportResultItem {
   popup_id: number;
   name: string;
   source: string;
+  action?: 'created' | 'updated' | 'renamed' | string;
   page_count: number;
   cell_count: number;
   filters_resolved: number;
@@ -518,6 +525,7 @@ export interface H2nImportResultItem {
 
 export interface H2nImportResponse {
   imported: H2nImportResultItem[];
+  skipped?: string[];
   errors: string[];
 }
 

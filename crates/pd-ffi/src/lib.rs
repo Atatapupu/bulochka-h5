@@ -33,7 +33,7 @@ use pd_stats::{
     ExpressionStatDef, HandSet, InlineDrilldownSpec, PlainBuilderSpec, QueryFilter, SizingBasis,
     StatDef, StatEngine, StatRegistry, StatValueMode, Subject, CANONICAL_NUMERIC_FIELDS,
 };
-use pd_storage::{default_global_config_path, CustomStatRecord, Database, GlobalConfigStore};
+use pd_storage::{default_global_config_path, AliasRecord, CustomStatRecord, Database, GlobalConfigStore};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -262,19 +262,108 @@ fn parse_room_str(s: &str) -> Option<Room> {
     }
 }
 
+fn lookup_alias_global_or_db(
+    db: &Database,
+    obj: &Value,
+    alias_name: Option<&str>,
+    alias_id: Option<i64>,
+) -> Result<Option<(AliasRecord, &'static str)>, String> {
+    let clean_name = alias_name.map(str::trim).filter(|s| !s.is_empty());
+    if clean_name.is_none() && alias_id.is_none() {
+        return Ok(None);
+    }
+    let has_explicit_cfg = obj
+        .get("config_path")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let cfg_path = resolve_config_path_opt(Some(obj));
+    match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
+        Ok(Some(cfg)) => {
+            if let Some(name) = clean_name {
+                if let Some(rec) = cfg.get_alias_by_name(name).map_err(|e| e.to_string())? {
+                    return Ok(Some((rec, "global")));
+                }
+            }
+            if let Some(aid) = alias_id {
+                if let Some(rec) = cfg.get_alias(aid).map_err(|e| e.to_string())? {
+                    return Ok(Some((rec, "global")));
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(e) if has_explicit_cfg => {
+            return Err(format!("open_readonly config failed: {e}"));
+        }
+        Err(_) => {}
+    }
+
+    if let Some(name) = clean_name {
+        if let Some(rec) = db.get_alias_by_name(name).map_err(|e| e.to_string())? {
+            return Ok(Some((rec, "db")));
+        }
+        let all = db.list_aliases().map_err(|e| e.to_string())?;
+        if let Some(rec) = all
+            .into_iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(Some((rec, "db")));
+        }
+    }
+    if let Some(aid) = alias_id {
+        if let Some(rec) = db.get_alias(aid).map_err(|e| e.to_string())? {
+            return Ok(Some((rec, "db")));
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_subject_from_val(db: &Database, obj: &Value) -> Result<Subject, String> {
     if let Some(sub_val) = obj.get("subject").filter(|v| !v.is_null()) {
+        if let Some(sub_obj) = sub_val.as_object() {
+            let is_alias = sub_obj
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("alias"));
+            if is_alias {
+                let sub_name = sub_obj
+                    .get("alias_name")
+                    .or_else(|| sub_obj.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let sub_id = sub_obj.get("alias_id").and_then(|v| v.as_i64());
+                if sub_name.is_some() || sub_id.is_some() {
+                    let (rec, _) = lookup_alias_global_or_db(db, obj, sub_name, sub_id)?
+                        .ok_or_else(|| {
+                            if let Some(n) = sub_name {
+                                format!("alias not found: '{n}'")
+                            } else {
+                                format!("alias not found: id={}", sub_id.unwrap_or_default())
+                            }
+                        })?;
+                    return Subject::from_alias_record(db, &rec).map_err(|e| e.to_string());
+                }
+            }
+        }
         return serde_json::from_value(sub_val.clone())
             .map_err(|e| format!("invalid subject JSON: {e}"));
     }
     if let Some(pid) = obj.get("player_id").and_then(|v| v.as_u64()) {
         return Ok(Subject::player(pid));
     }
-    if let Some(alias) = obj.get("alias_name").and_then(|v| v.as_str()) {
-        let rec = db
-            .get_alias_by_name(alias)
-            .map_err(|e| e.to_string())?
+    if let Some(alias) = obj
+        .get("alias_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let (rec, _) = lookup_alias_global_or_db(db, obj, Some(alias), None)?
             .ok_or_else(|| format!("alias not found: '{alias}'"))?;
+        return Subject::from_alias_record(db, &rec).map_err(|e| e.to_string());
+    }
+    if let Some(aid) = obj.get("alias_id").and_then(|v| v.as_i64()) {
+        let (rec, _) = lookup_alias_global_or_db(db, obj, None, Some(aid))?
+            .ok_or_else(|| format!("alias not found: id={aid}"))?;
         return Subject::from_alias_record(db, &rec).map_err(|e| e.to_string());
     }
     if let Some(coh) = obj.get("cohort_name").and_then(|v| v.as_str()) {
@@ -3185,6 +3274,122 @@ pub extern "C" fn pd_delete_popup_json(req_json: *const c_char) -> *mut c_char {
     })
 }
 
+/// Lists global aliases stored in `config.sqlite` without needing an open `.pddb`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_list_aliases_json(req_json: *const c_char) -> *mut c_char {
+    ffi_guard_json("pd_list_aliases_json", || {
+        let req = match parse_optional_json_req(req_json, "pd_list_aliases_json") {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let cfg_path = resolve_config_path_opt(Some(&req));
+        let cfg_opt = match GlobalConfigStore::open_readonly_if_exists(&cfg_path) {
+            Ok(c) => c,
+            Err(e) => return err_json(format!("open_readonly config failed: {e}")),
+        };
+        let Some(cfg) = cfg_opt else {
+            return ok_value(serde_json::json!({ "ok": true, "count": 0, "aliases": [] }));
+        };
+        let recs = match cfg.list_aliases() {
+            Ok(r) => r,
+            Err(e) => return err_json(format!("list_aliases failed: {e}")),
+        };
+        let aliases: Vec<Value> = recs
+            .into_iter()
+            .map(|rec| {
+                let members: Value = serde_json::from_str(&rec.members_json)
+                    .unwrap_or_else(|_| Value::Array(Vec::new()));
+                serde_json::json!({
+                    "alias_id": rec.alias_id,
+                    "name": strip_nul(&rec.name),
+                    "members": members,
+                    "created_at": rec.created_at,
+                })
+            })
+            .collect();
+        ok_value(serde_json::json!({
+            "ok": true,
+            "count": aliases.len(),
+            "aliases": aliases,
+        }))
+    })
+}
+
+/// Resolves an alias (`alias_name` or `alias_id`, checking `config.sqlite` first and falling back
+/// to legacy DB-local aliases) into matching `player_id`s on an open `.pddb`.
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_resolve_alias_json(
+    db: *mut PdDbHandle,
+    req_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_resolve_alias_json", || {
+        let db_guard = match read_db(db, "pd_resolve_alias_json") {
+            Ok(g) => g,
+            Err(e) => return err_json(e),
+        };
+        let req = match parse_optional_json_req(req_json, "pd_resolve_alias_json") {
+            Ok(v) => v,
+            Err(e) => return err_json(e),
+        };
+        let alias_name = req
+            .get("alias_name")
+            .or_else(|| req.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let alias_id = req.get("alias_id").and_then(|v| v.as_i64());
+        if alias_name.is_none() && alias_id.is_none() {
+            return err_json("pd_resolve_alias_json: provide alias_name or alias_id");
+        }
+        let (rec, source) = match lookup_alias_global_or_db(&db_guard, &req, alias_name, alias_id) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                return err_json(if let Some(n) = alias_name {
+                    format!("alias not found: '{n}'")
+                } else {
+                    format!("alias not found: id={}", alias_id.unwrap_or_default())
+                });
+            }
+            Err(e) => return err_json(e),
+        };
+        let subject = match Subject::from_alias_record(&db_guard, &rec) {
+            Ok(s) => s,
+            Err(e) => return err_json(format!("resolve alias members failed: {e}")),
+        };
+        let raw_members: Value =
+            serde_json::from_str(&rec.members_json).unwrap_or_else(|_| Value::Array(Vec::new()));
+        let mut resolved_members = Vec::new();
+        let mut player_ids_set = std::collections::BTreeSet::new();
+        if let Subject::Alias { members, .. } = subject {
+            for m in members {
+                player_ids_set.insert(m.player_id);
+                let (room_id, room_str, pname) = match db_guard.player_name(m.player_id) {
+                    Some((r, n)) => (Some(r as u8), Some(r.as_str()), Some(n)),
+                    None => (None, None, None),
+                };
+                resolved_members.push(serde_json::json!({
+                    "player_id": m.player_id,
+                    "room_id": room_id,
+                    "room": room_str,
+                    "name": pname,
+                    "min_timestamp_utc": m.min_timestamp_utc,
+                    "max_timestamp_utc": m.max_timestamp_utc,
+                }));
+            }
+        }
+        let player_ids: Vec<u64> = player_ids_set.into_iter().collect();
+        ok_value(serde_json::json!({
+            "ok": true,
+            "alias_id": rec.alias_id,
+            "name": strip_nul(&rec.name),
+            "source": source,
+            "members": raw_members,
+            "resolved_members": resolved_members,
+            "player_ids": player_ids,
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3870,5 +4075,151 @@ mod tests {
         }))
         .expect("valid game_types query must parse");
         assert_eq!(ok.game_types, vec![GameType::Nlh]);
+    }
+
+    #[test]
+    fn ffi_global_alias_resolution_list_and_legacy_fallback() {
+        let dir = temp_dir("global_alias");
+        let db_path = dir.join("db.pddb");
+        let cfg_path = dir.join("config.sqlite");
+        let hero_id = seed_sample_db(&db_path);
+
+        // Save portable alias ONLY in GlobalConfigStore (nothing in meta.sqlite::aliases).
+        let global_id = {
+            let mut cfg = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            let members = serde_json::json!([{
+                "room_id": Room::PokerStars as u8,
+                "room": Room::PokerStars.as_str(),
+                "name": "FfiHero",
+                "player_name": "FfiHero"
+            }])
+            .to_string();
+            cfg.upsert_alias("Global Hero Alias", &members).unwrap().alias_id
+        };
+
+        let c_db = CString::new(db_path.display().to_string()).unwrap();
+        let db_ptr = pd_open_db(c_db.as_ptr(), 1);
+        assert!(!db_ptr.is_null());
+        let cfg_s = cfg_path.display().to_string();
+        let req_str = |v: Value| CString::new(v.to_string()).unwrap();
+
+        unsafe {
+            let listed = take_json(pd_list_aliases_json(
+                req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
+            ));
+            assert_eq!(listed["ok"], true, "list aliases failed: {listed}");
+            assert_eq!(listed["count"], 1);
+            assert_eq!(listed["aliases"][0]["alias_id"], global_id);
+            assert_eq!(listed["aliases"][0]["name"], "Global Hero Alias");
+
+            let resolved = take_json(pd_resolve_alias_json(
+                db_ptr,
+                req_str(serde_json::json!({
+                    "config_path": cfg_s,
+                    "alias_name": "global hero alias"
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(resolved["ok"], true, "resolve alias failed: {resolved}");
+            assert_eq!(resolved["source"], "global");
+            assert_eq!(resolved["player_ids"], serde_json::json!([hero_id]));
+
+            let by_pid = take_json(pd_eval_stats_json(
+                db_ptr,
+                req_str(serde_json::json!({
+                    "player_id": hero_id,
+                    "stat_ids": ["HANDS", "VPIP"]
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(by_pid["ok"], true);
+
+            for (label, eval_req) in [
+                (
+                    "alias_name",
+                    serde_json::json!({
+                        "config_path": cfg_s,
+                        "alias_name": "global hero alias",
+                        "stat_ids": ["HANDS", "VPIP"]
+                    }),
+                ),
+                (
+                    "alias_id",
+                    serde_json::json!({
+                        "config_path": cfg_s,
+                        "alias_id": global_id,
+                        "stat_ids": ["HANDS", "VPIP"]
+                    }),
+                ),
+                (
+                    "subject_alias",
+                    serde_json::json!({
+                        "config_path": cfg_s,
+                        "subject": { "kind": "alias", "alias_id": global_id },
+                        "stat_ids": ["HANDS", "VPIP"]
+                    }),
+                ),
+            ] {
+                let got = take_json(pd_eval_stats_json(db_ptr, req_str(eval_req).as_ptr()));
+                assert_eq!(got["ok"], true, "{label} eval failed: {got}");
+                assert_eq!(got["stats"]["HANDS"]["value"], by_pid["stats"]["HANDS"]["value"]);
+                assert_eq!(got["stats"]["VPIP"]["actions"], by_pid["stats"]["VPIP"]["actions"]);
+            }
+
+            let insp = take_json(pd_inspect_cell_json(
+                db_ptr,
+                req_str(serde_json::json!({
+                    "config_path": cfg_s,
+                    "alias_name": "Global Hero Alias",
+                    "stat_id": "VPIP",
+                    "include_hands": true
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(insp["ok"], true, "inspect_cell alias_name failed: {insp}");
+            assert_eq!(insp["distribution"]["stat"]["actions"], by_pid["stats"]["VPIP"]["actions"]);
+            assert_eq!(insp["drilldown"]["total_count"], by_pid["stats"]["VPIP"]["actions"]);
+
+            let prev = take_json(pd_preview_stat_json(
+                db_ptr,
+                req_str(serde_json::json!({
+                    "config_path": cfg_s,
+                    "alias_name": "Global Hero Alias",
+                    "mode": "plain",
+                    "plain": {
+                        "scope": "Preflop",
+                        "action_kinds": ["raise"]
+                    }
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(prev["ok"], true, "preview_stat alias_name failed: {prev}");
+            assert_eq!(prev["stat"]["opps"], 2);
+        }
+        pd_close_db(db_ptr);
+
+        // Also verify DB-local legacy alias fallback in meta.sqlite still works cleanly.
+        {
+            let mut db = Database::open_or_create(&db_path).unwrap();
+            db.create_alias("Legacy Local Alias", &serde_json::json!([hero_id]).to_string())
+                .unwrap();
+        }
+        let db_ptr2 = pd_open_db(c_db.as_ptr(), 1);
+        assert!(!db_ptr2.is_null());
+        unsafe {
+            let legacy_res = take_json(pd_resolve_alias_json(
+                db_ptr2,
+                req_str(serde_json::json!({
+                    "config_path": cfg_s,
+                    "alias_name": "legacy local alias"
+                }))
+                .as_ptr(),
+            ));
+            assert_eq!(legacy_res["ok"], true, "legacy fallback failed: {legacy_res}");
+            assert_eq!(legacy_res["source"], "db");
+            assert_eq!(legacy_res["player_ids"], serde_json::json!([hero_id]));
+        }
+        pd_close_db(db_ptr2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

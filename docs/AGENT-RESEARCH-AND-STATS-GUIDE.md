@@ -73,9 +73,11 @@
 Если песочница или Codex Work Mode блокирует локальный HTTP (`127.0.0.1`), агент работает **полностью оффлайн** напрямую через `bindings/python/pokerdesk.py` (`pokerdesk.dll`). Все изменения пишутся в `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (или в переданный `config_path`). Запущенный `Hand2Note 5.exe` автоматически отслеживает внешние записи в `config.sqlite` через SQLite `PRAGMA data_version` и сам сбрасывает кеши без перезапуска окна.
 
 - **Методы `PokerDesk` (с открытой базой `.pddb`):**
-  - `db.preview_stat(mode="plain"|"expression", plain=..., expression=..., player_id=..., query=..., sample_limit=10)` — компилирует черновик стата, считает по `.pddb` и возвращает `stat`, `action_hands`, `miss_hands`, `eval_ms`.
-  - `db.stats_catalog(config_path=..., popup_id=...)`, `db.eval_stats(stat_ids, ..., config_path=..., popup_id=...)`, `db.inspect_cell(stat_id, ..., config_path=..., popup_id=...)` — учитывают кастомные статы и статы H2N3-попапов (`h2n_f_*` / `h2n_e_*` / `h2n:123`).
+  - `db.preview_stat(mode="plain"|"expression", plain=..., expression=..., player_id=..., alias_name=..., alias_id=..., query=..., sample_limit=10)` — компилирует черновик стата, считает по `.pddb` и возвращает `stat`, `action_hands`, `miss_hands`, `eval_ms`.
+  - `db.stats_catalog(config_path=..., popup_id=...)`, `db.eval_stats(stat_ids, ..., alias_name=..., alias_id=..., config_path=..., popup_id=...)`, `db.inspect_cell(stat_id, ..., alias_name=..., alias_id=..., config_path=..., popup_id=...)` — учитывают глобальные алиасы из `config.sqlite`, кастомные статы и статы H2N3-попапов (`h2n_f_*` / `h2n_e_*` / `h2n:123`).
+  - `db.list_aliases(config_path=...)`, `db.resolve_alias(alias_name=..., alias_id=..., config_path=...)` — список глобальных алиасов из `config.sqlite` и разрешение участников алиаса в `player_ids` открытой базы.
 - **Standalone-функции (работают даже БЕЗ открытой базы `.pddb`, есть и как методы `db.*`):**
+  - `list_aliases(config_path=...)` — список глобальных алиасов из `config.sqlite`.
   - `stats_catalog(config_path=...)` — полный каталог встроенных и кастомных статов + `numeric_fields`.
   - `list_custom_stats(category=..., config_path=...)`, `save_custom_stat(stat_id, name=..., kind=..., group=..., plain=..., expression=..., config_path=...)`, `delete_custom_stat(stat_id, config_path=...)`.
   - `list_popups(config_path=...)`, `get_popup(popup_id=..., name=..., config_path=...)`, `save_popup(popup, popup_id=..., overwrite=..., config_path=...)`, `add_stat_to_popup(stat_id, popup_id=..., new_popup_name=..., page_id=..., new_page_title=..., label=..., metric=..., config_path=...)`, `delete_popup(popup_id=..., name=..., config_path=...)`.

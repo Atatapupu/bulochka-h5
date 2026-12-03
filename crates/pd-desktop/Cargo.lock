@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "pd-desktop"
-version = "5.0.44"
+version = "5.0.45"
 dependencies = [
  "anyhow",
  "axum",

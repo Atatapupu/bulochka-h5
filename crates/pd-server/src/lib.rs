@@ -10175,4 +10175,206 @@ Total pot $1.00 | Rake $0
         srv_handle.abort();
         mock_handle.abort();
     }
+
+    #[tokio::test]
+    async fn config_import_and_h2n_popup_conflict_policies_dry_run_rename_overwrite_skip() {
+        let tmp = TempDir::new("pd_srv_conflict_policies");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let orig_id = {
+            let mut g = state.global_config.lock().unwrap();
+            let p = make_synthetic_popup("Shared Test Popup");
+            g.create_popup("Shared Test Popup", "custom", &serde_json::to_string(&p).unwrap(), "{}")
+                .unwrap()
+                .popup_id
+        };
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pack_file = tmp.0.join("shared_pack.pdpack.json");
+        let export_res = http_request(
+            addr,
+            "POST",
+            "/api/config/export",
+            Some(&serde_json::json!({
+                "popup_ids": [orig_id],
+                "include_all_popups": false,
+                "include_custom_stats": false,
+                "include_sizing_buckets": false,
+                "include_research_presets": false,
+                "include_aliases": false,
+                "output_path": pack_file.display().to_string(),
+            })),
+        )
+        .await;
+        assert_eq!(export_res.status, 200);
+
+        // 1. dry_run returns conflicting_popup_names without modifying popups
+        let dry_res = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": true,
+                "import_custom_stats": false,
+                "import_sizing_buckets": false,
+                "import_research_presets": false,
+                "import_aliases": false,
+                "dry_run": true,
+            })),
+        )
+        .await;
+        assert_eq!(dry_res.status, 200);
+        assert_eq!(dry_res.json()["popups_imported"], 0);
+        assert_eq!(
+            dry_res.json()["conflicting_popup_names"],
+            serde_json::json!(["Shared Test Popup"])
+        );
+
+        // 2. skip leaves original popup intact
+        let skip_res = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": true,
+                "popup_conflict_policy": "skip",
+            })),
+        )
+        .await;
+        assert_eq!(skip_res.status, 200);
+        assert_eq!(skip_res.json()["popups_imported"], 0);
+        assert_eq!(skip_res.json()["popups_skipped"], 1);
+        assert_eq!(state.global_config.lock().unwrap().list_popup_summaries().unwrap().len(), 1);
+
+        // 3. rename creates `(2)` and `(3)` without touching original
+        let ren1 = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": true,
+                "popup_conflict_policy": "rename",
+            })),
+        )
+        .await;
+        assert_eq!(ren1.status, 200);
+        assert_eq!(ren1.json()["popups_imported"], 1);
+        assert_eq!(ren1.json()["popups_renamed"], 1);
+        assert_eq!(ren1.json()["popup_names"], serde_json::json!(["Shared Test Popup (2)"]));
+
+        let ren2 = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": true,
+                "popup_conflict_policy": "rename",
+            })),
+        )
+        .await;
+        assert_eq!(ren2.status, 200);
+        assert_eq!(ren2.json()["popup_names"], serde_json::json!(["Shared Test Popup (3)"]));
+        assert_eq!(state.global_config.lock().unwrap().list_popup_summaries().unwrap().len(), 3);
+
+        // 4. overwrite (and default omitted policy) updates existing popup in place without creating a 4th
+        let ow_res = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": true,
+                "popup_conflict_policy": "overwrite",
+            })),
+        )
+        .await;
+        assert_eq!(ow_res.status, 200);
+        assert_eq!(ow_res.json()["popups_updated"], 1);
+        assert_eq!(ow_res.json()["first_popup_id"], orig_id);
+
+        let def_res = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_file.display().to_string(),
+                "import_popups": true,
+            })),
+        )
+        .await;
+        assert_eq!(def_res.status, 200);
+        assert_eq!(def_res.json()["popups_updated"], 1);
+        assert_eq!(state.global_config.lock().unwrap().list_popup_summaries().unwrap().len(), 3);
+
+        // 5. `/api/h2n/import` via PopupStudio project honors `rename` / `skip` / `overwrite`
+        let ps_file = tmp.0.join("ps_project.json");
+        let ps_json = serde_json::json!({
+            "schemaVersion": "1.0",
+            "projectId": "proj_conflict_test",
+            "kind": "popup",
+            "title": "Shared Test Popup",
+            "createdBy": "qa",
+            "createdAt": "2026-12-03T00:00:00Z",
+            "request": "conflict test",
+            "stats": [],
+            "pages": [{
+                "pageId": "pg1",
+                "title": "Main",
+                "grid": { "rows": 1, "cols": 1 },
+                "cells": [{ "row": 0, "col": 0, "label": "Hello" }]
+            }]
+        });
+        std::fs::write(&ps_file, serde_json::to_vec(&ps_json).unwrap()).unwrap();
+
+        let h2n_skip = http_request(
+            addr,
+            "POST",
+            "/api/h2n/import",
+            Some(&serde_json::json!({
+                "names": [],
+                "popupstudio_project_path": ps_file.display().to_string(),
+                "popup_conflict_policy": "skip",
+            })),
+        )
+        .await;
+        assert_eq!(h2n_skip.status, 200);
+        assert!(h2n_skip.json()["errors"].as_array().unwrap().is_empty(), "errors: {:?}", h2n_skip.json());
+        assert_eq!(h2n_skip.json()["imported"].as_array().unwrap().len(), 0);
+        assert_eq!(h2n_skip.json()["skipped"], serde_json::json!(["Shared Test Popup"]));
+
+        let h2n_ren = http_request(
+            addr,
+            "POST",
+            "/api/h2n/import",
+            Some(&serde_json::json!({
+                "names": [],
+                "popupstudio_project_path": ps_file.display().to_string(),
+                "popup_conflict_policy": "rename",
+            })),
+        )
+        .await;
+        assert_eq!(h2n_ren.status, 200);
+        let h2n_imp = h2n_ren.json()["imported"].as_array().unwrap().clone();
+        assert_eq!(h2n_imp.len(), 1);
+        assert_eq!(h2n_imp[0]["name"], "Shared Test Popup (4)");
+        assert_eq!(h2n_imp[0]["action"], "renamed");
+
+        srv_handle.abort();
+    }
 }

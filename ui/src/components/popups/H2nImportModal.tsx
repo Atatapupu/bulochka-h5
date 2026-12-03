@@ -1,14 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FolderOpen, FolderSearch, Lock, Search } from 'lucide-react';
 import { api } from '../../api/client';
-import type { H2nScanResponse } from '../../api/types';
+import type { H2nScanResponse, PopupConflictPolicy } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { cleanPath, fmtInt } from '../../utils/format';
+import { getUiPref, setUiPref } from '../../utils/uiPrefs';
 import { Modal } from '../Modal';
 
 interface H2nImportModalProps {
   open: boolean;
   defaultConfigPath?: string;
+  existingPopupNames?: string[];
   onChangeH2nConfigPath?: (next: string) => void;
   autoScan?: boolean;
   onClose: () => void;
@@ -19,6 +21,7 @@ interface H2nImportModalProps {
 export const H2nImportModal: React.FC<H2nImportModalProps> = ({
   open,
   defaultConfigPath = '',
+  existingPopupNames,
   onChangeH2nConfigPath,
   autoScan = false,
   onClose,
@@ -34,8 +37,35 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
   const [includeHuds, setIncludeHuds] = useState(false);
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [conflictPolicy, setConflictPolicy] = useState<PopupConflictPolicy>(() =>
+    getUiPref<PopupConflictPolicy>('h2n5:h2n-import-conflict-policy', 'rename')
+  );
+  const [fallbackPopupNames, setFallbackPopupNames] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const autoScannedRef = useRef(false);
+
+  useEffect(() => {
+    if (!open || existingPopupNames !== undefined) return;
+    api
+      .listPopups()
+      .then((res) => setFallbackPopupNames(res.popups.map((p) => p.name)))
+      .catch(() => {
+        /* ignore optional prefill */
+      });
+  }, [open, existingPopupNames]);
+
+  const existingNameSet = useMemo(() => {
+    const src = existingPopupNames ?? fallbackPopupNames;
+    return new Set(src.map((n) => n.trim()).filter(Boolean));
+  }, [existingPopupNames, fallbackPopupNames]);
+
+  const selectedConflictsCount = useMemo(() => {
+    let n = 0;
+    selected.forEach((name) => {
+      if (existingNameSet.has(name.trim())) n += 1;
+    });
+    return n;
+  }, [selected, existingNameSet]);
 
   useEffect(() => {
     setConfigPath(defaultConfigPath);
@@ -111,19 +141,31 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
         names: Array.from(selected),
         include_huds: includeHuds,
         popupstudio_project_path: popupStudioPath.trim() || null,
+        popup_conflict_policy: conflictPolicy,
       });
+      const skippedCount = res.skipped?.length ?? 0;
+      const skippedNote =
+        skippedCount > 0 ? tr(`, пропущено: ${skippedCount}`, `, skipped: ${skippedCount}`) : '';
       if (res.errors.length > 0) {
         onNotify(
           'bad',
           tr(
-            `Подключено ${res.imported.length}, ошибок: ${res.errors.length}`,
-            `Imported ${res.imported.length}, errors: ${res.errors.length}`
+            `Подключено ${res.imported.length}${skippedNote}, ошибок: ${res.errors.length}`,
+            `Imported ${res.imported.length}${skippedNote}, errors: ${res.errors.length}`
           )
         );
       } else {
-        onNotify('good', tr(`Подключено попапов: ${res.imported.length}`, `Imported popups: ${res.imported.length}`));
+        onNotify(
+          'good',
+          tr(
+            `Подключено попапов: ${res.imported.length}${skippedNote}`,
+            `Imported popups: ${res.imported.length}${skippedNote}`
+          )
+        );
       }
-      onImported(res.imported[0]?.popup_id);
+      if (res.imported.length > 0 || skippedCount > 0) {
+        onImported(res.imported[0]?.popup_id);
+      }
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : tr('Ошибка подключения попапов', 'Failed to import popups'));
@@ -298,6 +340,34 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
               </button>
             </div>
 
+            <div className="form-inline" style={{ justifyContent: 'space-between', fontSize: 12.5 }}>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <label htmlFor="h2n-conflict-policy" className="dim">
+                  {tr('При совпадении имени:', 'On name conflict:')}
+                </label>
+                <select
+                  id="h2n-conflict-policy"
+                  className="pd-select sm"
+                  style={{ width: 'auto', minWidth: 205 }}
+                  value={conflictPolicy}
+                  onChange={(e) => {
+                    const next = e.target.value as PopupConflictPolicy;
+                    setConflictPolicy(next);
+                    setUiPref('h2n5:h2n-import-conflict-policy', next);
+                  }}
+                >
+                  <option value="rename">{tr('Создать копии с номером (2)', 'Keep both — suffix (2)')}</option>
+                  <option value="overwrite">{tr('Обновить существующие', 'Overwrite existing')}</option>
+                  <option value="skip">{tr('Пропустить совпавшие', 'Skip existing')}</option>
+                </select>
+              </div>
+              {selectedConflictsCount > 0 ? (
+                <span className="pd-badge gold">
+                  {tr(`Совпадений в выбранном: ${selectedConflictsCount}`, `Selected conflicts: ${selectedConflictsCount}`)}
+                </span>
+              ) : null}
+            </div>
+
             <div
               className="pd-table-wrap"
               style={{
@@ -334,11 +404,16 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
                           />
                         </td>
                         <td style={{ fontWeight: 600 }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                             {item.was_encrypted ? (
                               <Lock size={12} style={{ color: 'var(--accent)' }} />
                             ) : null}
-                            {item.name}
+                            <span>{item.name}</span>
+                            {existingNameSet.has(item.name.trim()) ? (
+                              <span className="pd-badge" title={tr('Одноимённый попап уже установлен локально', 'A popup with this name already exists locally')}>
+                                {tr('уже есть', 'exists')}
+                              </span>
+                            ) : null}
                           </span>
                         </td>
                         <td className="dim">{item.pack_name || '--'}</td>
