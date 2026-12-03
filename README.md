@@ -45,6 +45,16 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 ---
 
+## What's New in `v5.0.47`
+
+- **13x13 Matrix & Categories EV Split:** `Action`, `Miss`, and `All` tabs in `CellInspectorDrawer` now compute separate mean EV values strictly from each slice (`action_ev_bb_mean`, `miss_ev_bb_mean`) while keeping the hand-strip `Net` column clean.
+- **StatBuilder `OR` Sizing & Safeguards:** Combining primary (`min/max_size_bp`) and additional (`size_ranges_bp`) sizing ranges now compiles as `OR` instead of empty `AND`; clearing primary fields or adding `OR` ranges keeps the modal open, and stat-chip insertion after `Value(`/`Cases(`/`Opps(` avoids double-wrapping.
+- **Startup, Database & Export Fixes:** Clean no-DB launches emit zero HTTP 400 calls/toasts, switching to an empty DB clears stale `Freezeout` format badges, post-rollback/compaction player counts reflect live hands (`count_live_players`), rollbacks/deletes use dark in-app modals, and web config export triggers an instant Blob download without blocking.
+- **Popups, Editor, Catalog & Detached Popout:** Toggling `RU ↔ EN` no longer wipes evaluated popup stats or resets `Auto XX%` zoom labels; `+ Pair (Label+Stat)` in `PopupEditor` appends cleanly below without overwriting occupied cells and keeps matching left labels in sync; `PopupCatalogModal` filters trigger fresh queries; detached popup windows sync `page_id` / subject URL parameters via `history.replaceState`.
+- **Reports, Replayer, AntiFraud & Polish:** `PotsReportPanel` hides tournament-only `Bust (MTT)` controls in Cash and aligns MTT header `Re-entry` / `Late reg` metrics; saved `ReportCanvas` tables display localized column headers, conditional `Δ`/`n/N` toggles, side-by-side desktop sidebar layout, and proper pluralization; `VisualTableReplayer` refines 9-max badge coordinates, binds `Eff. stack` to chip/bb units, and clarifies Step 0 center + total pot; `AntiFraud` reveals all 6 similarity axes directly with translated `account_change_candidate` signals; unified single-chevron `<PdSelect>` controls and calm neutral updater status when local builds are newer than the published release.
+
+---
+
 ## What's New in `v5.0.46`
 
 - **Pots, Positions & Stacks Report:** Fixed `EV bb` column header sorting (now sorts by `EV bb` instead of `EV Δ`), added an optional `EV Δ` column, and made the `Total` row clickable to inspect & sort hands across all positions.

@@ -341,6 +341,7 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
       count: number;
       opps: number;
       density: number;
+      evMean: number | null;
     }> = [];
 
     let maxDensity = 0;
@@ -365,6 +366,13 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
             ? Math.max(0, cell.opps - cell.actions)
             : cell.opps;
       const density = count / maxCombos;
+      const cellEvMean = !cell || count === 0
+        ? null
+        : handSet === 'action'
+          ? (cell.action_ev_bb_mean ?? cell.ev_bb_mean ?? null)
+          : handSet === 'miss'
+            ? (cell.miss_ev_bb_mean ?? cell.ev_bb_mean ?? null)
+            : (cell.ev_bb_mean ?? null);
       totalRangeHands += count;
       if (density > maxDensity) {
         maxDensity = density;
@@ -374,10 +382,10 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
         maxRawCount = count;
         rawAnchorLabel = label;
       }
-      if (cell?.ev_bb_mean != null && count > 0 && Math.abs(cell.ev_bb_mean) > maxAbsEv) {
-        maxAbsEv = Math.abs(cell.ev_bb_mean);
+      if (cellEvMean != null && Math.abs(cellEvMean) > maxAbsEv) {
+        maxAbsEv = Math.abs(cellEvMean);
       }
-      raw.push({ idx, row, col, label, maxCombos, cell, count, opps, density });
+      raw.push({ idx, row, col, label, maxCombos, cell, count, opps, density, evMean: cellEvMean });
     }
 
     let totalCombos = 0;
@@ -393,7 +401,6 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
         presencePct,
         rawWeight,
         effCombos,
-        evMean: item.cell?.ev_bb_mean ?? null,
       };
     });
 

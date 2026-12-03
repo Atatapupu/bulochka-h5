@@ -89,6 +89,8 @@ interface PopupsViewProps {
   onOpenSettings?: () => void;
   onOpenDatabase?: () => void;
   onOpenHand: OpenHandFn;
+  onActivePopupChanged?: (popupId: number | null) => void;
+  onActivePageChanged?: (pageId: string | null) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
@@ -1440,6 +1442,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   onOpenSettings,
   onOpenDatabase,
   onOpenHand,
+  onActivePopupChanged,
+  onActivePageChanged,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
@@ -1597,6 +1601,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const sheetSizerRef = useRef<HTMLDivElement | null>(null);
   const sheetFrameRef = useRef<HTMLDivElement | null>(null);
   const zoomLabelRef = useRef<HTMLSpanElement | null>(null);
+  const [autoZoomPct, setAutoZoomPct] = useState<number | null>(null);
+  const lastAutoZoomPctRef = useRef<number | null>(null);
   const availWRef = useRef<number>(0);
   const availHRef = useRef<number>(0);
   const currentScaleRef = useRef<number>(1.0);
@@ -1609,6 +1615,12 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   trRef.current = tr;
   const langRef = useRef<'ru' | 'en'>(lang);
   langRef.current = lang;
+  const onNotifyRef = useRef(onNotify);
+  onNotifyRef.current = onNotify;
+  const onActivePopupChangedRef = useRef(onActivePopupChanged);
+  onActivePopupChangedRef.current = onActivePopupChanged;
+  const onActivePageChangedRef = useRef(onActivePageChanged);
+  onActivePageChangedRef.current = onActivePageChanged;
 
   // Register coordinated LIFO Escape handler for inspected stat modal (AnchoredPopover handles toolbar popovers)
   useEffect(() => {
@@ -1697,17 +1709,17 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         }
       } catch (err: unknown) {
         if (signal?.aborted) return;
-        onNotify(
+        onNotifyRef.current(
           'bad',
           err instanceof Error
             ? err.message
-            : tr('Не удалось загрузить список попапов', 'Failed to load popups list')
+            : trRef.current('Не удалось загрузить список попапов', 'Failed to load popups list')
         );
       } finally {
         if (!signal?.aborted) setPopupsLoaded(true);
       }
     },
-    [detachedMode, initialPopupId, onNotify, tr]
+    [detachedMode, initialPopupId]
   );
 
   useEffect(() => {
@@ -1876,13 +1888,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           const msg =
             err instanceof Error
               ? err.message
-              : tr('Ошибка загрузки макета попапа', 'Failed to load popup layout');
+              : trRef.current('Ошибка загрузки макета попапа', 'Failed to load popup layout');
           setPopupLoadError(msg);
-          onNotify('bad', msg);
+          onNotifyRef.current('bad', msg);
         }
       });
     return () => ac.abort();
-  }, [activePopupId, popupsRev, localPopupRev, detachedMode, initialPageId, onNotify, tr]);
+  }, [activePopupId, popupsRev, localPopupRev, detachedMode, initialPageId]);
 
   const activePage: PopupPageLayout | null = useMemo(() => {
     if (!popupDetail || popupDetail.popup_id !== activePopupId) return null;
@@ -1903,6 +1915,14 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
 
   // Persist active tab strictly when it belongs to the currently loaded popup,
   // and remember last-viewed sub-tab for every group on the active chain (just like H2N3 TabControl!)
+  useEffect(() => {
+    onActivePopupChangedRef.current?.(activePopupId);
+  }, [activePopupId]);
+
+  useEffect(() => {
+    onActivePageChangedRef.current?.(activePage?.id ?? null);
+  }, [activePage?.id]);
+
   useEffect(() => {
     if (
       activePopupId != null &&
@@ -2219,9 +2239,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           setEvalError(null);
           return;
         }
-        const msg = err instanceof Error ? err.message : tr('Ошибка расчёта попапа', 'Popup evaluation failed');
+        const msg = err instanceof Error ? err.message : trRef.current('Ошибка расчёта попапа', 'Popup evaluation failed');
         setEvalError(msg);
-        onNotify('bad', msg);
+        onNotifyRef.current('bad', msg);
       })
       .finally(() => {
         if (evalSeqRef.current === seq) {
@@ -2243,7 +2263,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     activePage,
     subject,
     filter,
-    onNotify,
   ]);
 
   const isH2nNative = popupDetail?.source === 'h2n3';
@@ -2293,6 +2312,14 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         }
       }
       currentScaleRef.current = scale;
+      const nextAutoPct =
+        availW > 0 && availH > 0 && typeof zoomMode !== 'number'
+          ? (scale < 0.995 ? Math.round(scale * 100) : null)
+          : null;
+      if (lastAutoZoomPctRef.current !== nextAutoPct) {
+        lastAutoZoomPctRef.current = nextAutoPct;
+        setAutoZoomPct(nextAutoPct);
+      }
       const sizer = sheetSizerRef.current;
       const frame = sheetFrameRef.current;
       if (sizer) {
@@ -2903,9 +2930,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <ZoomIn size={13} />
                     <span ref={zoomLabelRef}>
                       {zoomMode === 'fit'
-                        ? tr('Авто', 'Auto')
+                        ? (autoZoomPct != null && autoZoomPct < 100
+                            ? `${tr('Авто', 'Auto')} ${autoZoomPct}%`
+                            : tr('Авто', 'Auto'))
                         : zoomMode === 'fit-width'
-                          ? tr('Ширина', 'Width')
+                          ? (autoZoomPct != null && autoZoomPct < 100
+                              ? `${tr('Ширина', 'Width')} ${autoZoomPct}%`
+                              : tr('Ширина', 'Width'))
                           : `${Math.round(zoomMode * 100)}%`}
                     </span>
                   </button>
@@ -3228,14 +3259,21 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
               }}
             >
               <span style={{ fontSize: 12.5, color: 'var(--text)' }}>
-                {tr(
-                  'В базе 0 рук. Импортируйте раздачи во вкладке «Базы».',
-                  'Database is empty (0 hands). Import hands in Databases.'
-                )}
+                {activeDbPath
+                  ? tr(
+                      'В базе 0 рук. Импортируйте раздачи во вкладке «Базы».',
+                      'Database is empty (0 hands). Import hands in Databases.'
+                    )
+                  : tr(
+                      'База не открыта. Создайте или выберите базу .pddb во вкладке «Базы».',
+                      'No database open. Create or open a .pddb database in Databases.'
+                    )}
               </span>
               <button type="button" className="pd-btn sm gold" onClick={onOpenDatabase}>
-                <Upload size={13} />
-                {tr('Загрузить руки', 'Import Hands')}
+                {activeDbPath ? <Upload size={13} /> : <Plus size={13} />}
+                {activeDbPath
+                  ? tr('Загрузить руки', 'Import Hands')
+                  : tr('Создать / открыть базу', 'Create / Open DB')}
               </button>
             </div>
           ) : !evaluating && evalMeta && evalMeta.totalHands === 0 && (totalHands ?? 0) > 0 ? (
@@ -3674,6 +3712,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       <Modal
         open={statBuilderOpen}
         onClose={() => setStatBuilderOpen(false)}
+        closeOnBackdrop={false}
         size="xl"
         noBodyPadding
         title={tr('Конструктор статов', 'Stat Builder')}

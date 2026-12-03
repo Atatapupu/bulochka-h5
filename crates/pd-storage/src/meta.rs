@@ -1079,6 +1079,20 @@ impl MetaStore {
         Ok(c as u64)
     }
 
+    /// Fast count of players with live hands (`player_summary` excludes tombstoned / purged players).
+    pub fn count_live_players(&self, has_live_hands: bool) -> Result<u64> {
+        if !has_live_hands {
+            return Ok(0);
+        }
+        if self.has_player_summary_table {
+            let summary_cnt = self.count_player_summaries()?;
+            if summary_cnt > 0 {
+                return Ok(summary_cnt);
+            }
+        }
+        self.count_players()
+    }
+
     pub fn count_uploads(&self) -> Result<(u64, u64)> {
         let conn = self.conn();
         let total: i64 = conn.query_row("SELECT COUNT(*) FROM uploads", [], |r| r.get(0))?;

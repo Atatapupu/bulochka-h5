@@ -659,6 +659,8 @@ pub struct MatrixCellDto {
     pub action_pct: Option<f64>,
     pub ev_bb_sum: f64,
     pub ev_bb_mean: Option<f64>,
+    pub action_ev_bb_mean: Option<f64>,
+    pub miss_ev_bb_mean: Option<f64>,
     pub net_bb_sum: f64,
 }
 
@@ -683,6 +685,8 @@ pub struct CategoryBucketDto {
     pub action_pct: Option<f64>,
     pub ev_bb_sum: f64,
     pub ev_bb_mean: Option<f64>,
+    pub action_ev_bb_mean: Option<f64>,
+    pub miss_ev_bb_mean: Option<f64>,
     pub net_bb_sum: f64,
 }
 
@@ -814,6 +818,8 @@ fn build_empty_matrix_dto() -> Matrix13x13Dto {
                 action_pct: None,
                 ev_bb_sum: 0.0,
                 ev_bb_mean: None,
+                action_ev_bb_mean: None,
+                miss_ev_bb_mean: None,
                 net_bb_sum: 0.0,
             })
             .collect(),
@@ -840,6 +846,8 @@ fn build_empty_categories_dto() -> PostflopCategoriesDto {
                 action_pct: None,
                 ev_bb_sum: 0.0,
                 ev_bb_mean: None,
+                action_ev_bb_mean: None,
+                miss_ev_bb_mean: None,
                 net_bb_sum: 0.0,
             }
         })
@@ -1459,28 +1467,41 @@ pub async fn inspect_stat(
             .matrix
             .cells
             .iter()
-            .map(|c| MatrixCellDto {
-                combo_index: c.combo_index,
-                label: c.label.clone(),
-                opps: c.opps,
-                actions: c.actions,
-                fold: c.fold,
-                check: c.check,
-                call: c.call,
-                bet_raise: c.bet_raise,
-                allin: c.allin,
-                action_pct: if c.opps > 0 {
-                    Some((c.actions as f64) * 100.0 / (c.opps as f64))
-                } else {
-                    None
-                },
-                ev_bb_mean: if c.opps > 0 {
-                    Some(c.ev_bb_sum / (c.opps as f64))
-                } else {
-                    None
-                },
-                ev_bb_sum: c.ev_bb_sum,
-                net_bb_sum: c.net_bb_sum,
+            .map(|c| {
+                let misses = c.opps.saturating_sub(c.actions);
+                MatrixCellDto {
+                    combo_index: c.combo_index,
+                    label: c.label.clone(),
+                    opps: c.opps,
+                    actions: c.actions,
+                    fold: c.fold,
+                    check: c.check,
+                    call: c.call,
+                    bet_raise: c.bet_raise,
+                    allin: c.allin,
+                    action_pct: if c.opps > 0 {
+                        Some((c.actions as f64) * 100.0 / (c.opps as f64))
+                    } else {
+                        None
+                    },
+                    ev_bb_mean: if c.opps > 0 {
+                        Some(c.ev_bb_sum / (c.opps as f64))
+                    } else {
+                        None
+                    },
+                    action_ev_bb_mean: if c.actions > 0 {
+                        Some(c.action_ev_bb_sum / (c.actions as f64))
+                    } else {
+                        None
+                    },
+                    miss_ev_bb_mean: if misses > 0 {
+                        Some((c.ev_bb_sum - c.action_ev_bb_sum) / (misses as f64))
+                    } else {
+                        None
+                    },
+                    ev_bb_sum: c.ev_bb_sum,
+                    net_bb_sum: c.net_bb_sum,
+                }
             })
             .collect();
 
@@ -1489,6 +1510,7 @@ pub async fn inspect_stat(
         let mut categories = Vec::with_capacity(6);
         for idx in cat_order {
             let cb = &dist.categories.categories[idx];
+            let misses = cb.count.saturating_sub(cb.actions);
             categories.push(CategoryBucketDto {
                 category: postflop_category_str(cb.category),
                 label: cb.label.clone(),
@@ -1506,6 +1528,16 @@ pub async fn inspect_stat(
                 },
                 ev_bb_mean: if cb.count > 0 {
                     Some(cb.ev_bb_sum / (cb.count as f64))
+                } else {
+                    None
+                },
+                action_ev_bb_mean: if cb.actions > 0 {
+                    Some(cb.action_ev_bb_sum / (cb.actions as f64))
+                } else {
+                    None
+                },
+                miss_ev_bb_mean: if misses > 0 {
+                    Some((cb.ev_bb_sum - cb.action_ev_bb_sum) / (misses as f64))
                 } else {
                     None
                 },

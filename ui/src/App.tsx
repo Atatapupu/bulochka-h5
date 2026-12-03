@@ -461,15 +461,18 @@ export const App: React.FC = () => {
 
   const refreshSubjects = useCallback(async () => {
     const seq = ++refreshSubjectsSeqRef.current;
+    const curDb = activeDbPathRef.current;
     try {
-      const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
+      const aRes = await api.listAliases();
+      const cRes = curDb
+        ? await api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[] }))
+        : { cohorts: [] as CohortDto[] };
       if (refreshSubjectsSeqRef.current !== seq) return;
       setAliases(aRes.aliases);
       setCohorts(cRes.cohorts);
 
       // Keep active subject valid & fresh if an alias/cohort was edited, renamed, or deleted
       const cur = subjectInfoRef.current;
-      const curDb = activeDbPathRef.current;
       let subjectChanged = false;
       if (cur.spec.kind === 'alias') {
         const aid = cur.spec.alias_id;
@@ -1129,8 +1132,19 @@ export const App: React.FC = () => {
   // so MTT DBs with Freezeout+PKO+Mystery never hide half the database behind only PKO!
   useEffect(() => {
     const curPath = activeDb?.path ?? null;
-    if (!curPath || (dbGameTypes.length === 0 && dbGameFormats.length === 0)) return;
+    if (!curPath) {
+      lastScopedDbRef.current = null;
+      if (formatFilter) setFormatFilter('');
+      return;
+    }
     const isNewDb = lastScopedDbRef.current !== curPath;
+    if (dbGameTypes.length === 0 && dbGameFormats.length === 0) {
+      if (isNewDb) {
+        lastScopedDbRef.current = curPath;
+        if (formatFilter) setFormatFilter('');
+      }
+      return;
+    }
     if (isNewDb) {
       lastScopedDbRef.current = curPath;
     }
@@ -1748,6 +1762,7 @@ export const App: React.FC = () => {
             type="button"
             className={`pd-btn sm ${graphOpen ? 'active' : ''}`}
             onClick={() => setGraphOpen(true)}
+            aria-label={tr('График результатов', 'Results graph')}
             title={tr('Открыть график результатов выбранного игрока (Net / All-in EV / SD / Non-SD)', 'Open player results graph (Net / All-in EV / SD / Non-SD)')}
           >
             <TrendingUp size={13} style={{ color: 'var(--hero)' }} />
@@ -1759,6 +1774,7 @@ export const App: React.FC = () => {
               type="button"
               className={`pd-btn sm ${activeFilterChips.length > 0 || filtersOpen ? 'active' : ''}`}
               aria-expanded={filtersOpen}
+              aria-label={tr('Фильтры выборки', 'Sample filters')}
               onClick={() => setFiltersOpen((v) => !v)}
             >
               <Filter size={13} />
@@ -2120,6 +2136,7 @@ export const App: React.FC = () => {
             <ResearchView
               visible={nav === 'research'}
               subjectReady={subjectReady}
+              hasActiveDb={Boolean(activeDbPath)}
               dbKey={dbKey}
               totalHands={activeDb?.total_hands ?? 0}
               agentGuidePath={agentGuidePath}

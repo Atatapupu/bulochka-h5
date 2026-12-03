@@ -6,6 +6,7 @@ import { registerEscapeHandler } from '../utils/escapeStack';
 interface ModalProps {
   open: boolean;
   onClose: () => void;
+  closeOnBackdrop?: boolean;
   title?: React.ReactNode;
   size?: 'normal' | 'wide' | 'xl';
   headerExtra?: React.ReactNode;
@@ -17,6 +18,7 @@ interface ModalProps {
 export const Modal: React.FC<ModalProps> = ({
   open,
   onClose,
+  closeOnBackdrop = true,
   title,
   size = 'normal',
   headerExtra,
@@ -27,6 +29,7 @@ export const Modal: React.FC<ModalProps> = ({
   const { tr } = useI18n();
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const backdropDownRef = useRef(false);
 
   useEffect(() => {
     if (!open) return;
@@ -41,7 +44,14 @@ export const Modal: React.FC<ModalProps> = ({
       role="dialog"
       aria-modal="true"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        backdropDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        const startedOnBackdrop = backdropDownRef.current;
+        backdropDownRef.current = false;
+        if (closeOnBackdrop && startedOnBackdrop && e.target === e.currentTarget) {
+          onClose();
+        }
       }}
     >
       <div className={`pd-modal ${size === 'wide' ? 'wide' : size === 'xl' ? 'xl' : ''}`}>

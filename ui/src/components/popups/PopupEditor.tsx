@@ -59,6 +59,7 @@ import {
   EDITOR_COLOR_SWATCHES_FG,
   EDITOR_STYLE_PRESETS,
   findCoveringCell,
+  findFreeStatPairSlot,
   getPanelDimensions,
   insertGridCol,
   insertGridRow,
@@ -509,6 +510,14 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     ) => {
       const cleanLabel = (displayLabel || statKey).trim() || statKey;
       updateActivePage((page) => {
+        const oldHit = findCoveringCell(page, effectivePanelIdx, activeCellRow, activeCellCol);
+        const oldStatKey =
+          oldHit?.cell.content.kind === 'bound_stat' ? oldHit.cell.content.stat_key.trim() : '';
+        const oldStatLabel =
+          oldHit?.cell.content.kind === 'bound_stat'
+            ? (oldHit.cell.label || oldStatKey).trim()
+            : '';
+
         let next = upsertCellAt(page, effectivePanelIdx, activeCellRow, activeCellCol, (prev) => ({
           panel_idx: effectivePanelIdx,
           row: activeCellRow,
@@ -531,9 +540,21 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           },
           style: prev?.style ?? EDITOR_STYLE_PRESETS.stat(),
         }));
-        if (autoLeftLabel && activeCellCol > 0) {
+        if (activeCellCol > 0) {
           const leftHit = findCoveringCell(next, effectivePanelIdx, activeCellRow, activeCellCol - 1);
-          if (!leftHit || leftHit.cell.content.kind === 'empty') {
+          if (leftHit?.cell.content.kind === 'text' && (oldStatKey || oldStatLabel)) {
+            const leftText = leftHit.cell.content.text.trim();
+            if (leftText === oldStatLabel || leftText === oldStatKey) {
+              next = upsertCellAt(next, effectivePanelIdx, activeCellRow, activeCellCol - 1, (prev) =>
+                prev && prev.content.kind === 'text'
+                  ? { ...prev, content: { ...prev.content, text: cleanLabel } }
+                  : makeTextCell(activeCellRow, activeCellCol - 1, cleanLabel, {
+                      panelIdx: effectivePanelIdx,
+                      style: EDITOR_STYLE_PRESETS.label(),
+                    })
+              );
+            }
+          } else if (autoLeftLabel && (!leftHit || leftHit.cell.content.kind === 'empty')) {
             next = upsertCellAt(next, effectivePanelIdx, activeCellRow, activeCellCol - 1, () =>
               makeTextCell(activeCellRow, activeCellCol - 1, cleanLabel, {
                 panelIdx: effectivePanelIdx,
@@ -1172,11 +1193,14 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
               type="button"
               className="pd-btn xs"
               onClick={() => {
+                const slot = activePage
+                  ? findFreeStatPairSlot(activePage, effectivePanelIdx, activeCellRow, activeCellCol)
+                  : { row: activeCellRow, col: activeCellCol };
                 updateActivePage((p) =>
                   insertStatPairAt(p, effectivePanelIdx, activeCellRow, activeCellCol, 'VPIP', 'VPIP')
                 );
-                setSelAnchor({ row: activeCellRow, col: activeCellCol + 1 });
-                setSelFocus({ row: activeCellRow, col: activeCellCol + 1 });
+                setSelAnchor({ row: slot.row, col: slot.col + 1 });
+                setSelFocus({ row: slot.row, col: slot.col + 1 });
               }}
               title={tr('Вставить пару: слева подпись, справа ячейка стата', 'Insert Label + Stat pair')}
             >
@@ -1236,7 +1260,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             <div
               className="pop-editor-grid"
               style={{
-                gridTemplateColumns: `repeat(${dims.cols}, minmax(82px, 1fr))`,
+                gridTemplateColumns: `repeat(${dims.cols}, minmax(68px, 1fr))`,
                 gridTemplateRows: `repeat(${dims.rows}, minmax(34px, auto))`,
               }}
             >
@@ -1858,6 +1882,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       <Modal
         open={statModal.open}
         onClose={() => setStatModal({ open: false, editStatId: null })}
+        closeOnBackdrop={false}
         title={
           statModal.editStatId
             ? tr(`Редактирование стата: ${statModal.editStatId}`, `Edit Stat: ${statModal.editStatId}`)

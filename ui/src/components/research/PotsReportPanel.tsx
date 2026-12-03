@@ -84,19 +84,19 @@ interface HandColDef {
 }
 
 const HAND_COL_DEFS: HandColDef[] = [
-  { id: 'date', ru: 'Дата', en: 'Date', defaultWidth: 112, minWidth: 92, sortPair: ['date_desc', 'date_asc'] },
-  { id: 'pos', ru: 'Поз.', en: 'Pos', defaultWidth: 58, minWidth: 48 },
-  { id: 'cards', ru: 'Карты', en: 'Cards', defaultWidth: 68, minWidth: 54 },
-  { id: 'board', ru: 'Борд', en: 'Board', defaultWidth: 136, minWidth: 112 },
-  { id: 'blinds', ru: 'Блайнды', en: 'Blinds', defaultWidth: 100, minWidth: 74 },
-  { id: 'pot', ru: 'Банк', en: 'Pot', defaultWidth: 68, minWidth: 54, align: 'right', sortPair: ['pot_desc', 'pot_asc'] },
-  { id: 'net_bb', ru: 'Net bb', en: 'Net bb', defaultWidth: 80, minWidth: 62, align: 'right', sortPair: ['won_desc', 'lost_asc'] },
-  { id: 'net_chips', ru: 'Фишки / $', en: 'Chips / $', defaultWidth: 94, minWidth: 72, align: 'right', sortPair: ['chips_desc', 'chips_asc'] },
-  { id: 'ev_bb', ru: 'EV bb', en: 'EV bb', defaultWidth: 76, minWidth: 60, align: 'right', sortPair: ['ev_bb_desc', 'ev_bb_asc'] },
-  { id: 'ev_diff', ru: 'EV Δ', en: 'EV Δ', defaultWidth: 74, minWidth: 58, align: 'right', sortPair: ['ev_diff_desc', 'ev_diff_asc'] },
-  { id: 'invested', ru: 'Влож.', en: 'Inv', defaultWidth: 64, minWidth: 52, align: 'right', sortPair: ['invested_desc', 'invested_asc'] },
-  { id: 'stack', ru: 'Стек', en: 'Stack', defaultWidth: 64, minWidth: 52, align: 'right', sortPair: ['stack_desc', 'stack_asc'] },
-  { id: 'spot', ru: 'Спот', en: 'Spot', defaultWidth: 152, minWidth: 96 },
+  { id: 'date', ru: 'Дата', en: 'Date', defaultWidth: 108, minWidth: 90, sortPair: ['date_desc', 'date_asc'] },
+  { id: 'pos', ru: 'Поз.', en: 'Pos', defaultWidth: 54, minWidth: 46 },
+  { id: 'cards', ru: 'Карты', en: 'Cards', defaultWidth: 64, minWidth: 52 },
+  { id: 'board', ru: 'Борд', en: 'Board', defaultWidth: 132, minWidth: 108 },
+  { id: 'blinds', ru: 'Блайнды', en: 'Blinds', defaultWidth: 96, minWidth: 72 },
+  { id: 'pot', ru: 'Банк', en: 'Pot', defaultWidth: 64, minWidth: 52, align: 'right', sortPair: ['pot_desc', 'pot_asc'] },
+  { id: 'net_bb', ru: 'Net bb', en: 'Net bb', defaultWidth: 76, minWidth: 60, align: 'right', sortPair: ['won_desc', 'lost_asc'] },
+  { id: 'net_chips', ru: 'Фишки / $', en: 'Chips / $', defaultWidth: 88, minWidth: 70, align: 'right', sortPair: ['chips_desc', 'chips_asc'] },
+  { id: 'ev_bb', ru: 'EV bb', en: 'EV bb', defaultWidth: 72, minWidth: 58, align: 'right', sortPair: ['ev_bb_desc', 'ev_bb_asc'] },
+  { id: 'ev_diff', ru: 'EV Δ', en: 'EV Δ', defaultWidth: 70, minWidth: 56, align: 'right', sortPair: ['ev_diff_desc', 'ev_diff_asc'] },
+  { id: 'invested', ru: 'Влож.', en: 'Inv', defaultWidth: 62, minWidth: 50, align: 'right', sortPair: ['invested_desc', 'invested_asc'] },
+  { id: 'stack', ru: 'Стек', en: 'Stack', defaultWidth: 62, minWidth: 50, align: 'right', sortPair: ['stack_desc', 'stack_asc'] },
+  { id: 'spot', ru: 'Спот', en: 'Spot', defaultWidth: 132, minWidth: 92 },
 ];
 
 const DEFAULT_HAND_COLS: HandColId[] = HAND_COL_DEFS.filter((c) => c.id !== 'ev_diff').map((c) => c.id);
@@ -1444,7 +1444,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 label: tr('Вылет (MTT)', 'Bust (MTT)'),
                 title: tr('Раздачи с вылетом из турнира (стек стал 0)', 'Tournament bust-out hands (stack hit 0)'),
               },
-            ].map((s) => (
+            ]
+              .filter(
+                (s) =>
+                  !(
+                    (Boolean(result?.summary.is_cash) ||
+                      (filter?.game_formats?.length === 1 && filter.game_formats[0] === 'cash')) &&
+                    s.id === 'bust'
+                  ),
+              )
+              .map((s) => (
               <button
                 key={s.id}
                 type="button"
@@ -1741,17 +1750,20 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     />
                     VPIP
                   </label>
-                  <label className="pots-chk">
-                    <input
-                      type="checkbox"
-                      checked={bustedOnly}
-                      onChange={(e) => {
-                        setBustedOnly(e.target.checked);
-                        setActiveQuick('custom');
-                      }}
-                    />
-                    {tr('Вылет', 'Bust')}
-                  </label>
+                  {Boolean(result?.summary.is_cash) ||
+                  (filter?.game_formats?.length === 1 && filter.game_formats[0] === 'cash') ? null : (
+                    <label className="pots-chk">
+                      <input
+                        type="checkbox"
+                        checked={bustedOnly}
+                        onChange={(e) => {
+                          setBustedOnly(e.target.checked);
+                          setActiveQuick('custom');
+                        }}
+                      />
+                      {tr('Вылет', 'Bust')}
+                    </label>
+                  )}
                   <label className="pots-chk">
                     <input
                       type="checkbox"
@@ -1850,12 +1862,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: 11.5 }}>
                   <span className="dim">
                     {tr('Реентри:', 'Re-entry:')}{' '}
-                    <b style={{ color: 'var(--text)' }}>{fmtNum(result.mtt_entries.reentry_tourney_pct, 1, '%')}</b>
+                    <b style={{ color: 'var(--text)' }}>
+                      {result.mtt_entries.unique_tournaments === 0 && result.mtt_entries.total_entries > 0
+                        ? `${fmtInt(result.mtt_entries.total_reentries)}/${fmtInt(result.mtt_entries.total_entries)}`
+                        : fmtNum(result.mtt_entries.reentry_tourney_pct, 1, '%')}
+                    </b>
                   </span>
                   <span className="dim">
                     {tr('Лейтрег:', 'Late reg:')}{' '}
                     <b style={{ color: 'var(--text)' }}>
-                      {fmtNum(result.mtt_entries.initial_entries.late_reg_pct, 1, '%')}
+                      {fmtNum(result.mtt_entries.all_entries.late_reg_pct, 1, '%')}
                     </b>
                   </span>
                 </div>

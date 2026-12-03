@@ -641,7 +641,11 @@ pub struct Cell169 {
     pub bet_raise: u64,
     pub allin: u64,
     pub ev_bb_sum: f64,
+    #[serde(default)]
+    pub action_ev_bb_sum: f64,
     pub net_bb_sum: f64,
+    #[serde(default)]
+    pub action_net_bb_sum: f64,
     pub hand_uids: Vec<u64>,
 }
 
@@ -719,7 +723,11 @@ pub struct CategoryBucket {
     pub bet_raise: u64,
     pub allin: u64,
     pub ev_bb_sum: f64,
+    #[serde(default)]
+    pub action_ev_bb_sum: f64,
     pub net_bb_sum: f64,
+    #[serde(default)]
+    pub action_net_bb_sum: f64,
     pub sample_hand_uids: Vec<u64>,
 }
 
@@ -736,7 +744,9 @@ impl CategoryBucket {
             bet_raise: 0,
             allin: 0,
             ev_bb_sum: 0.0,
+            action_ev_bb_sum: 0.0,
             net_bb_sum: 0.0,
+            action_net_bb_sum: 0.0,
             sample_hand_uids: Vec::new(),
         }
     }
@@ -1563,7 +1573,9 @@ impl DistState {
             d.bet_raise += s.bet_raise;
             d.allin += s.allin;
             d.ev_bb_sum += s.ev_bb_sum;
+            d.action_ev_bb_sum += s.action_ev_bb_sum;
             d.net_bb_sum += s.net_bb_sum;
+            d.action_net_bb_sum += s.action_net_bb_sum;
             if max_samples == 0 {
                 d.hand_uids.extend_from_slice(&s.hand_uids);
             } else if d.hand_uids.len() < max_samples {
@@ -1584,7 +1596,9 @@ impl DistState {
             d.bet_raise += s.bet_raise;
             d.allin += s.allin;
             d.ev_bb_sum += s.ev_bb_sum;
+            d.action_ev_bb_sum += s.action_ev_bb_sum;
             d.net_bb_sum += s.net_bb_sum;
+            d.action_net_bb_sum += s.action_net_bb_sum;
             if max_samples == 0 {
                 d.sample_hand_uids.extend_from_slice(&s.sample_hand_uids);
             } else if d.sample_hand_uids.len() < max_samples {
@@ -1833,6 +1847,10 @@ fn eval_dist_hand(
             }
             cell.ev_bb_sum += ev_net_bb;
             cell.net_bb_sum += net_bb;
+            if matched {
+                cell.action_ev_bb_sum += ev_net_bb;
+                cell.action_net_bb_sum += net_bb;
+            }
             if req.max_sample_hands == 0 || cell.hand_uids.len() < req.max_sample_hands {
                 cell.hand_uids.push(hand.hand_uid);
             }
@@ -1869,6 +1887,10 @@ fn eval_dist_hand(
             }
             cb.ev_bb_sum += ev_net_bb;
             cb.net_bb_sum += net_bb;
+            if matched {
+                cb.action_ev_bb_sum += ev_net_bb;
+                cb.action_net_bb_sum += net_bb;
+            }
             if req.max_sample_hands == 0 || cb.sample_hand_uids.len() < req.max_sample_hands {
                 cb.sample_hand_uids.push(hand.hand_uid);
             }
@@ -2181,6 +2203,10 @@ fn eval_dist_hand(
             );
             cell.ev_bb_sum += ev_node_bb;
             cell.net_bb_sum += net_bb;
+            if matched {
+                cell.action_ev_bb_sum += ev_node_bb;
+                cell.action_net_bb_sum += net_bb;
+            }
             if req.max_sample_hands == 0 || cell.hand_uids.len() < req.max_sample_hands {
                 cell.hand_uids.push(hand.hand_uid);
             }
@@ -2207,6 +2233,10 @@ fn eval_dist_hand(
             );
             cb.ev_bb_sum += ev_node_bb;
             cb.net_bb_sum += net_bb;
+            if matched {
+                cb.action_ev_bb_sum += ev_node_bb;
+                cb.action_net_bb_sum += net_bb;
+            }
             if req.max_sample_hands == 0 || cb.sample_hand_uids.len() < req.max_sample_hands {
                 cb.sample_hand_uids.push(hand.hand_uid);
             }

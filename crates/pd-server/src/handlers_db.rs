@@ -2541,8 +2541,17 @@ pub struct SaveFileResponse {
 }
 
 pub async fn dialog_save_file(
+    State(state): State<Arc<AppState>>,
     body: Option<Json<SaveFileRequest>>,
 ) -> ApiResult<Json<SaveFileResponse>> {
+    // Web browser sessions have no native desktop window host: fall back immediately so the browser
+    // downloads the Blob client-side instead of blocking behind an unseen OS Save dialog.
+    if state.window_host().is_none() {
+        return Ok(Json(SaveFileResponse {
+            cancelled: false,
+            path: None,
+        }));
+    }
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let resp = tokio::task::spawn_blocking(move || -> SaveFileResponse {
         #[cfg(windows)]

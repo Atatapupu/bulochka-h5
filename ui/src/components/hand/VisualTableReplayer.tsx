@@ -122,15 +122,15 @@ const PRESET_COORDS: Record<number, Array<{ x: number; y: number; bx: number; by
     { x: 83, y: 76, bx: 68, by: 65, dx: 75, dy: 74 },
   ],
   9: [
-    { x: 50, y: 87.5, bx: 50, by: 68.5, dx: 63, dy: 79 },
-    { x: 20, y: 79, bx: 33, by: 66, dx: 27, dy: 75 },
-    { x: 10.5, y: 56, bx: 27, by: 54, dx: 20, dy: 57 },
-    { x: 12.5, y: 29, bx: 29, by: 38, dx: 22, dy: 34 },
-    { x: 35, y: 13, bx: 41, by: 29, dx: 36, dy: 21 },
-    { x: 65, y: 13, bx: 59, by: 29, dx: 64, dy: 21 },
-    { x: 87.5, y: 29, bx: 71, by: 38, dx: 78, dy: 34 },
-    { x: 89.5, y: 56, bx: 73, by: 54, dx: 80, dy: 57 },
-    { x: 80, y: 79, bx: 67, by: 66, dx: 73, dy: 75 },
+    { x: 50, y: 87.5, bx: 50, by: 67, dx: 63, dy: 78 },
+    { x: 20, y: 79, bx: 33, by: 64, dx: 30, dy: 74 },
+    { x: 10.5, y: 56, bx: 29, by: 53, dx: 22.5, dy: 59 },
+    { x: 12.5, y: 29, bx: 30, by: 39, dx: 24, dy: 35 },
+    { x: 35, y: 13, bx: 41, by: 30.5, dx: 46, dy: 20 },
+    { x: 65, y: 13, bx: 59, by: 30.5, dx: 54, dy: 20 },
+    { x: 87.5, y: 29, bx: 70, by: 39, dx: 76, dy: 35 },
+    { x: 89.5, y: 56, bx: 71, by: 53, dx: 77.5, dy: 59 },
+    { x: 80, y: 79, bx: 67, by: 64, dx: 70, dy: 74 },
   ],
   10: [
     { x: 50, y: 87.5, bx: 50, by: 68.5, dx: 62, dy: 79 },
@@ -590,7 +590,11 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
         <div className="tbl-metric-pills">
           <span className="tbl-metric">
             {tr('Эфф. стек:', 'Eff. stack:')}{' '}
-            <b>{curStep ? fmtBb(curStep.eff_stack_at_decision_bb, 1) : '--'}</b>
+            <b>
+              {curStep
+                ? fmtAmt(curStep.eff_stack_at_decision_bb * hand.bb, curStep.eff_stack_at_decision_bb)
+                : '--'}
+            </b>
           </span>
           <span className="tbl-metric">
             {tr('% банка:', '% pot:')}{' '}
@@ -637,15 +641,23 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
           <div className="tbl-center">
             <div
               className="tbl-pot-pill"
-              style={snapshot.centerPotBb <= 0.001 ? { visibility: 'hidden' } : undefined}
+              style={
+                snapshot.centerPotBb <= 0.001 && snapshot.potBb <= 0.001
+                  ? { visibility: 'hidden' }
+                  : undefined
+              }
               title={
                 snapshot.potBb > snapshot.centerPotBb + 0.001
-                  ? `${tr('Всего в банке со ставками', 'Total pot incl. bets')}: ${fmtAmt(snapshot.pot, snapshot.potBb)}`
+                  ? `${tr('В центре (прошлые улицы / анте)', 'Center (prior streets / antes)')}: ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)} · ${tr('всего со ставками', 'total incl. bets')}: ${fmtAmt(snapshot.pot, snapshot.potBb)}`
                   : undefined
               }
             >
               <span className="tbl-chip-dot" aria-hidden="true" />
-              <span>{tr('Банк', 'Pot')} {fmtAmt(snapshot.centerPot, snapshot.centerPotBb)}</span>
+              <span>
+                {snapshot.potBb > snapshot.centerPotBb + 0.001
+                  ? `${tr('Банк', 'Pot')} ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)} · ${tr('всего', 'total')} ${fmtAmt(snapshot.pot, snapshot.potBb)}`
+                  : `${tr('Банк', 'Pot')} ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)}`}
+              </span>
             </div>
 
             <div className="tbl-boards-stack">

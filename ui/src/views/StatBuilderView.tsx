@@ -1545,17 +1545,38 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
 
   const insertFormulaSnippet = (snippet: string) => {
     const el = formulaRef.current;
+    const resolveSnippet = (raw: string, beforeText: string): string => {
+      const m = /^Value\(([^)]+)\)$/.exec(raw);
+      if (!m) return raw;
+      const trimmedBefore = beforeText.trimEnd();
+      if (
+        trimmedBefore.endsWith('Value(') ||
+        trimmedBefore.endsWith('Cases(') ||
+        trimmedBefore.endsWith('Opps(')
+      ) {
+        return `${m[1]})`;
+      }
+      return raw;
+    };
     if (!el) {
-      setExprFormula((prev) => `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${snippet}`);
+      setExprFormula((prev) => {
+        const resolved = resolveSnippet(snippet, prev);
+        if (resolved !== snippet && prev.trimEnd().endsWith('(')) {
+          return `${prev.trimEnd()}${resolved}`;
+        }
+        return `${prev}${prev && !prev.endsWith(' ') ? ' ' : ''}${resolved}`;
+      });
       return;
     }
     const start = el.selectionStart ?? exprFormula.length;
     const end = el.selectionEnd ?? start;
-    const next = exprFormula.slice(0, start) + snippet + exprFormula.slice(end);
+    const before = exprFormula.slice(0, start);
+    const resolved = resolveSnippet(snippet, before);
+    const next = before + resolved + exprFormula.slice(end);
     setExprFormula(next);
     window.requestAnimationFrame(() => {
       el.focus();
-      const caret = start + snippet.length;
+      const caret = start + resolved.length;
       el.setSelectionRange(caret, caret);
     });
   };

@@ -11,6 +11,7 @@ export interface PdSelectOption<T extends string = string> {
 }
 
 interface PdSelectProps<T extends string = string> {
+  id?: string;
   value: T;
   onChange: (value: T) => void;
   options: Array<PdSelectOption<T>>;
@@ -25,6 +26,7 @@ interface PdSelectProps<T extends string = string> {
 }
 
 export function PdSelect<T extends string = string>({
+  id,
   value,
   onChange,
   options,
@@ -151,6 +153,7 @@ export function PdSelect<T extends string = string>({
   return (
     <>
       <button
+        id={id}
         ref={btnRef}
         type="button"
         role="combobox"

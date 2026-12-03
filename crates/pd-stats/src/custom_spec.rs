@@ -593,29 +593,27 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
     if spec.exclude_allin {
         act_preds.push(Pred::not(Pred::IsModeAllIn));
     }
+    let mut all_size_preds = Vec::with_capacity(1 + spec.size_ranges_bp.len());
     if let Some(p) = compile_size_range_pred(
         spec.min_size_bp,
         spec.max_size_bp,
         spec.sizing_basis.as_deref(),
     )? {
-        act_preds.push(p);
+        all_size_preds.push(p);
     }
-    if !spec.size_ranges_bp.is_empty() {
-        let mut range_preds = Vec::with_capacity(spec.size_ranges_bp.len());
-        for r in &spec.size_ranges_bp {
-            let basis = r.basis.as_deref().or(spec.sizing_basis.as_deref());
-            let p = compile_size_range_pred(r.min_bp, r.max_bp, basis)?.ok_or_else(|| {
-                StatsError::ParseError(
-                    "size_ranges_bp entry requires min_bp or max_bp".to_string(),
-                )
-            })?;
-            range_preds.push(p);
-        }
-        act_preds.push(if range_preds.len() == 1 {
-            range_preds.pop().unwrap()
-        } else {
-            Pred::Or(range_preds)
-        });
+    for r in &spec.size_ranges_bp {
+        let basis = r.basis.as_deref().or(spec.sizing_basis.as_deref());
+        let p = compile_size_range_pred(r.min_bp, r.max_bp, basis)?.ok_or_else(|| {
+            StatsError::ParseError(
+                "size_ranges_bp entry requires min_bp or max_bp".to_string(),
+            )
+        })?;
+        all_size_preds.push(p);
+    }
+    if all_size_preds.len() == 1 {
+        act_preds.push(all_size_preds.pop().unwrap());
+    } else if all_size_preds.len() >= 2 {
+        act_preds.push(Pred::Or(all_size_preds));
     }
 
     let act = if act_preds.is_empty() {

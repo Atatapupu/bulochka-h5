@@ -182,6 +182,13 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   }, []);
 
   const [compactTargetDb, setCompactTargetDb] = useState<DatabaseInfo | null>(null);
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    body: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const [uploads, setUploads] = useState<UploadRecord[]>([]);
   const [quarantine, setQuarantine] = useState<QuarantineItem[]>([]);
@@ -219,7 +226,17 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   useEffect(() => {
     setCompactTargetDb(null);
+    setConfirmModal(null);
     setExpandedQId(null);
+    setImportPath('');
+    setSelectedImportPaths([]);
+    if (!activeDbPath) {
+      setUploads([]);
+      setQuarantine([]);
+      setQuarantineTotal(0);
+      setCohorts([]);
+      return;
+    }
     void loadOperationalData();
   }, [activeDbPath, loadOperationalData]);
 
@@ -502,24 +519,27 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     }
   };
 
-  const handleRollback = async (upload: UploadRecord) => {
+  const handleRollback = (upload: UploadRecord) => {
     if (activeImportJob?.status === 'running') return;
-    const ok = window.confirm(
-      tr(
-        `Откатить заливку #${upload.upload_id} (${fileBasename(upload.source_path)}, ${fmtInt(upload.hands_inserted)} рук)?`,
-        `Roll back upload #${upload.upload_id} (${fileBasename(upload.source_path)}, ${fmtInt(upload.hands_inserted)} hands)?`
-      )
-    );
-    if (!ok) return;
-    try {
-      await api.rollbackUpload(upload.upload_id);
-      onNotify('info', tr(`Заливка #${upload.upload_id} откачена мгновенно`, `Upload #${upload.upload_id} rolled back`));
-      await onDatabasesChanged();
-      await onSubjectsChanged();
-      await loadOperationalData();
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка отката заливки', 'Rollback failed'));
-    }
+    setConfirmModal({
+      title: tr(`Откатить заливку #${upload.upload_id}?`, `Roll back upload #${upload.upload_id}?`),
+      body: tr(
+        `Заливка #${upload.upload_id} (${fileBasename(upload.source_path)}, ${fmtInt(upload.hands_inserted)} рук) будет помечена как откаченная, а её раздачи исключены из выборки.`,
+        `Upload #${upload.upload_id} (${fileBasename(upload.source_path)}, ${fmtInt(upload.hands_inserted)} hands) will be rolled back and excluded from queries.`
+      ),
+      confirmLabel: tr('Откатить', 'Rollback'),
+      onConfirm: async () => {
+        try {
+          await api.rollbackUpload(upload.upload_id);
+          onNotify('info', tr(`Заливка #${upload.upload_id} откачена мгновенно`, `Upload #${upload.upload_id} rolled back`));
+          await onDatabasesChanged();
+          await onSubjectsChanged();
+          await loadOperationalData();
+        } catch (err: unknown) {
+          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка отката заливки', 'Rollback failed'));
+        }
+      },
+    });
   };
 
   const handleCreateCohort = async () => {
@@ -858,7 +878,19 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             </div>
 
             {/* Create New DB / Open Existing DB via Native Explorer */}
-            <div className="pd-panel" style={{ padding: 13, display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 9, alignContent: 'start', minWidth: 0 }}>
+            <div
+              className="pd-panel"
+              style={{
+                padding: 13,
+                display: 'grid',
+                gridTemplateColumns: 'minmax(0, 1fr)',
+                gap: 9,
+                alignContent: 'start',
+                minWidth: 0,
+                order: activeDbPath ? 0 : -1,
+                borderColor: !activeDbPath ? 'var(--accent-border)' : undefined,
+              }}
+            >
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8, minWidth: 0 }}>
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
                   <FolderPlus size={15} style={{ color: 'var(--accent)' }} />
@@ -1467,7 +1499,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       <th>{tr('Румы', 'Rooms')}</th>
                       <th className="num">{tr('Добавлено', 'Inserted')}</th>
                       <th className="num">{tr('Дубли', 'Dupes')}</th>
-                      <th className="num">{tr('Карт доп.', 'Cards merged')}</th>
+                      <th className="num">{tr('Доп. карт', 'Merged cards')}</th>
                       <th className="num">{tr('Карантин', 'Quarantine')}</th>
                       <th className="num">{tr('Действие', 'Action')}</th>
                     </tr>
@@ -1803,16 +1835,25 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                         <button
                           type="button"
                           className="pd-btn xs ghost-danger"
-                          onClick={async () => {
-                            if (!window.confirm(tr(`Удалить когорту «${c.name}»?`, `Delete cohort "${c.name}"?`))) return;
-                            try {
-                              await api.deleteCohort(c.cohort_id);
-                              onNotify('info', tr(`Когорта «${c.name}» удалена`, `Cohort "${c.name}" deleted`));
-                              await loadOperationalData();
-                              await onSubjectsChanged();
-                            } catch (err: unknown) {
-                              onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления когорты', 'Failed to delete cohort'));
-                            }
+                          onClick={() => {
+                            setConfirmModal({
+                              title: tr(`Удалить когорту «${c.name}»?`, `Delete cohort "${c.name}"?`),
+                              body: tr(
+                                `Когорта «${c.name}» будет удалена. Игроки и раздачи в базе останутся нетронутыми.`,
+                                `Cohort "${c.name}" will be removed. Players and hands in the database stay untouched.`
+                              ),
+                              confirmLabel: tr('Удалить', 'Delete'),
+                              onConfirm: async () => {
+                                try {
+                                  await api.deleteCohort(c.cohort_id);
+                                  onNotify('info', tr(`Когорта «${c.name}» удалена`, `Cohort "${c.name}" deleted`));
+                                  await loadOperationalData();
+                                  await onSubjectsChanged();
+                                } catch (err: unknown) {
+                                  onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления когорты', 'Failed to delete cohort'));
+                                }
+                              },
+                            });
                           }}
                           aria-label={tr('Удалить когорту', 'Delete cohort')}
                         >
@@ -2022,6 +2063,51 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             </div>
           </div>
         ) : null}
+      </Modal>
+
+      {/* In-App Confirmation Modal (Rollback Upload / Delete Cohort) */}
+      <Modal
+        open={confirmModal != null}
+        onClose={() => !confirmBusy && setConfirmModal(null)}
+        title={
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <AlertTriangle size={16} style={{ color: 'var(--a-allin)' }} />
+            <span>{confirmModal?.title ?? ''}</span>
+          </span>
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm"
+              disabled={confirmBusy}
+              onClick={() => setConfirmModal(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm danger"
+              disabled={confirmBusy}
+              onClick={async () => {
+                if (!confirmModal) return;
+                setConfirmBusy(true);
+                try {
+                  await confirmModal.onConfirm();
+                  setConfirmModal(null);
+                } finally {
+                  setConfirmBusy(false);
+                }
+              }}
+            >
+              {confirmBusy ? tr('Выполняю…', 'Working…') : (confirmModal?.confirmLabel ?? tr('Подтвердить', 'Confirm'))}
+            </button>
+          </>
+        }
+      >
+        <div style={{ fontSize: 13.5, lineHeight: 1.48, color: 'var(--text)' }}>
+          {confirmModal?.body ?? ''}
+        </div>
       </Modal>
     </div>
   );

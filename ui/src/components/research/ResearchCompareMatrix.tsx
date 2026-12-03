@@ -140,6 +140,7 @@ function stripPct(display?: string): string {
 
 interface ResearchCompareMatrixProps {
   dbKey: string;
+  hasActiveDb?: boolean;
   subjectsRev?: number;
   presetsRev?: number;
   sizingRev?: number;
@@ -157,6 +158,7 @@ interface ResearchCompareMatrixProps {
 
 export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   dbKey,
+  hasActiveDb,
   subjectsRev = 0,
   presetsRev = 0,
   sizingRev = 0,
@@ -172,6 +174,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   onNotify,
 }) => {
   const { tr } = useI18n();
+  const dbActive = hasActiveDb ?? Boolean(dbKey && !dbKey.startsWith('none|'));
   const [players, setPlayers] = useState<PlayerDto[]>([]);
   const [totalPlayersInDb, setTotalPlayersInDb] = useState(0);
   const [playerSearchTotal, setPlayerSearchTotal] = useState(0);
@@ -322,9 +325,13 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     setInspectedCell(null);
 
     Promise.all([
-      api.listPlayers({ limit: 80, sort: 'hands' }).catch(() => ({ players: [], total: 0 })),
+      dbActive
+        ? api.listPlayers({ limit: 80, sort: 'hands' }).catch(() => ({ players: [], total: 0 }))
+        : Promise.resolve({ players: [], total: 0 }),
       api.listAliases().catch(() => ({ aliases: [] })),
-      api.listCohorts().catch(() => ({ cohorts: [] })),
+      dbActive
+        ? api.listCohorts().catch(() => ({ cohorts: [] }))
+        : Promise.resolve({ cohorts: [] }),
       api.getStatsCatalog().catch(() => ({ stats: [], numeric_fields: [] })),
       api.listPopups().catch(() => ({ popups: [] })),
     ]).then(([pRes, aRes, cRes, catRes, popRes]) => {
@@ -377,7 +384,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [dbKey]);
+  }, [dbKey, dbActive]);
 
   const loadMorePlayersAbortRef = useRef<AbortController | null>(null);
 
@@ -387,7 +394,9 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     let cancelled = false;
     Promise.all([
       api.listAliases().catch(() => ({ aliases: [] })),
-      api.listCohorts().catch(() => ({ cohorts: [] })),
+      dbActive
+        ? api.listCohorts().catch(() => ({ cohorts: [] }))
+        : Promise.resolve({ cohorts: [] }),
     ]).then(([aRes, cRes]) => {
       if (cancelled) return;
       setAliases(aRes.aliases);
@@ -396,7 +405,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [subjectsRev, dbKey]);
+  }, [subjectsRev, dbKey, dbActive]);
 
   // Live server-side player search across ALL players in the database (fixes top-150 cap!)
   useEffect(() => {

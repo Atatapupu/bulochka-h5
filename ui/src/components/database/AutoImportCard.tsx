@@ -485,8 +485,8 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
       {folders.length === 0 ? (
         <div className="faint" style={{ fontSize: 12, padding: '4px 2px' }}>
           {tr(
-            'Папок пока нет. Нажмите «Найти папки» или «+ Добавить папку…».',
-            'No watch folders yet. Click "Detect Folders" or "+ Add Folder…".'
+            'Папок пока нет. Нажмите «Найти папки» или «Добавить папку…».',
+            'No watch folders yet. Click "Detect Folders" or "Add Folder…".'
           )}
         </div>
       ) : (

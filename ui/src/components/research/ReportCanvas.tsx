@@ -196,6 +196,7 @@ export interface DashboardBlockShape {
   baseline_row_id?: string;
   col_groups?: MatrixColGroupShape[];
   rows?: unknown[];
+  columns?: Array<{ key: string; label: string; format?: string }>;
   cols?: MatrixColShape[];
   cells?: Record<string, ResearchCellShape>;
   row_summaries?: Record<string, HonestSummaryShape>;
@@ -1324,6 +1325,11 @@ const SubjectsCompareBlockView: React.FC<{
  * Block 7: Distribution & Generic Table Renderer (shared for standalone & block)
  * ============================================================================ */
 
+const UID_ONLY_TABLE_KEYS = new Set([
+  'hand_uids',
+  'sample_hand_uids',
+]);
+
 const IGNORED_TABLE_KEYS = new Set([
   'hand_uids',
   'hands',
@@ -1347,6 +1353,11 @@ const SIGNED_COLOR_KEYS = new Set([
   'ev_bb_mean',
   'net_bb_mean',
   'net_bb_sum',
+  'bb_100',
+  'ev_bb_100',
+  'nsd_bb_100',
+  'net_bb',
+  'ev_bb',
 ]);
 
 const COLUMN_PRIORITY = [
@@ -1355,6 +1366,7 @@ const COLUMN_PRIORITY = [
   'name',
   'subject',
   'count',
+  'hands',
   'share_display',
   'share_pct',
   'mean_size_pct',
@@ -1367,11 +1379,23 @@ const COLUMN_PRIORITY = [
   'net_bb_sum',
 ];
 
+function fmtHandsBtnLabel(n: number, lang: 'ru' | 'en'): string {
+  const count = fmtInt(n);
+  if (lang === 'en') return `${count} ${n === 1 ? 'hand' : 'hands'} →`;
+  const mod100 = n % 100;
+  const mod10 = n % 10;
+  const noun =
+    mod100 >= 11 && mod100 <= 14 ? 'раздач' : mod10 === 1 ? 'раздача' : mod10 >= 2 && mod10 <= 4 ? 'раздачи' : 'раздач';
+  return `${count} ${noun} →`;
+}
+
 function prettyColLabel(key: string, lang: 'ru' | 'en'): React.ReactNode {
   const en = lang === 'en';
   switch (key) {
     case 'label':
       return en ? 'Bucket' : 'Интервал';
+    case 'group':
+      return en ? 'Group' : 'Группа';
     case 'spot':
       return en ? 'Spot' : 'Спот';
     case 'name':
@@ -1380,6 +1404,38 @@ function prettyColLabel(key: string, lang: 'ru' | 'en'): React.ReactNode {
       return en ? 'Subject' : 'Субъект';
     case 'count':
       return 'n';
+    case 'hands':
+      return en ? 'Hands' : 'Руки';
+    case 'pos':
+      return en ? 'Pos' : 'Поз.';
+    case 'cards':
+      return en ? 'Cards' : 'Рука';
+    case 'board':
+      return en ? 'Board' : 'Борд';
+    case 'net_money':
+      return 'Net $';
+    case 'bb_100':
+      return 'bb/100';
+    case 'ev_bb_100':
+      return 'EV bb/100';
+    case 'nsd_bb_100':
+      return 'Non-SD bb/100';
+    case 'mean_pot':
+      return en ? 'Avg Pot' : 'Ср. банк';
+    case 'mean_inv':
+      return en ? 'Avg Inv' : 'Ср. влож.';
+    case 'win_pct':
+      return 'Win %';
+    case 'pot_bb':
+      return en ? 'Pot bb' : 'Банк bb';
+    case 'net_bb':
+      return 'Net bb';
+    case 'ev_bb':
+      return 'EV bb';
+    case 'inv_bb':
+      return en ? 'Inv bb' : 'Влож. bb';
+    case 'stack_bb':
+      return en ? 'Stack bb' : 'Стек bb';
     case 'share_display':
     case 'share_pct':
       return en ? 'Share' : 'Доля';
@@ -1410,12 +1466,16 @@ function prettyColLabel(key: string, lang: 'ru' | 'en'): React.ReactNode {
   }
 }
 
-function renderGenericCell(colKey: string, val: unknown, lang: 'ru' | 'en' = 'ru'): string {
+function renderGenericCell(colKey: string, val: unknown, lang: 'ru' | 'en' = 'ru', colFormat?: string): string {
   if (val === null || val === undefined) return '--';
   if (typeof val === 'number') {
     if (!Number.isFinite(val)) return '--';
-    if (colKey === 'ev_from_node_bb_mean' || colKey === 'ev_bb_mean' || colKey === 'net_bb_mean') {
-      return fmtSignedBb(val, 2);
+    if (colFormat === 'signed_bb' || colKey === 'ev_from_node_bb_mean' || colKey === 'ev_bb_mean' || colKey === 'net_bb_mean' || colKey === 'net_bb' || colKey === 'ev_bb') {
+      const decimals = colKey === 'net_bb' || colKey === 'ev_bb' ? 1 : 2;
+      return fmtSignedBb(val, decimals);
+    }
+    if (colFormat === 'signed') {
+      return fmtSigned(val, 1);
     }
     if (
       colKey === 'ev_from_node_bb_sum' ||
@@ -1425,8 +1485,14 @@ function renderGenericCell(colKey: string, val: unknown, lang: 'ru' | 'en' = 'ru
     ) {
       return fmtSigned(val, 1);
     }
-    if (colKey === 'mean_size_pct' || colKey === 'share_pct') {
+    if (colFormat === 'pct' || colKey === 'mean_size_pct' || colKey === 'share_pct' || colKey === 'win_pct') {
       return `${val.toFixed(1)}%`;
+    }
+    if (colFormat === 'bb') {
+      return fmtNum(val, 1);
+    }
+    if (colFormat === 'int') {
+      return fmtInt(Math.round(val));
     }
     return Number.isInteger(val) ? fmtInt(val) : fmtNum(val, 2);
   }
@@ -1455,6 +1521,36 @@ const DistributionBlockView: React.FC<{
   const [showDetailedCols, setShowDetailedCols] = useState(false);
 
   const { allCols, hasSecondaryCols } = useMemo(() => {
+    const rawDeclaredCols = (payload as { columns?: unknown }).columns;
+    if (Array.isArray(rawDeclaredCols) && rawDeclaredCols.length > 0) {
+      const cols: Array<{ key: string; label: React.ReactNode; format?: string }> = [];
+      for (const item of rawDeclaredCols) {
+        if (!item || typeof item !== 'object') continue;
+        const c = item as { key?: unknown; label?: unknown; format?: unknown };
+        if (typeof c.key !== 'string' || !c.key) continue;
+        if (UID_ONLY_TABLE_KEYS.has(c.key)) continue;
+        if (rows.some((r) => Array.isArray(r?.[c.key as string]))) continue;
+        const knownLabel = prettyColLabel(c.key, lang);
+        const label =
+          lang === 'en' && knownLabel !== c.key
+            ? knownLabel
+            : typeof c.label === 'string' && c.label.trim()
+              ? c.label
+              : knownLabel;
+        cols.push({
+          key: c.key,
+          label,
+          format: typeof c.format === 'string' ? c.format : undefined,
+        });
+      }
+      if (cols.length > 0) {
+        return {
+          allCols: cols,
+          hasSecondaryCols: cols.some((c) => SECONDARY_TABLE_KEYS.has(c.key)),
+        };
+      }
+    }
+
     const sampleKeys = new Set<string>();
     for (const r of rows) {
       if (!r || typeof r !== 'object') continue;
@@ -1475,12 +1571,15 @@ const DistributionBlockView: React.FC<{
         if (ib !== -1) return 1;
         return a.localeCompare(b);
       });
-    const cols = keys.map((k) => ({ key: k, label: prettyColLabel(k, lang) }));
+    const cols: Array<{ key: string; label: React.ReactNode; format?: string }> = keys.map((k) => ({
+      key: k,
+      label: prettyColLabel(k, lang),
+    }));
     return {
       allCols: cols,
       hasSecondaryCols: cols.some((c) => SECONDARY_TABLE_KEYS.has(c.key)),
     };
-  }, [rows, lang]);
+  }, [payload, rows, lang]);
 
   const visibleCols = useMemo(
     () => (showDetailedCols || !hasSecondaryCols ? allCols : allCols.filter((c) => !SECONDARY_TABLE_KEYS.has(c.key))),
@@ -1667,7 +1766,7 @@ const DistributionBlockView: React.FC<{
                         onOpenHands(item.label, item.uids);
                       }}
                     >
-                      {fmtInt(item.uids.length)} {tr('рук →', 'hands →')}
+                      {fmtHandsBtnLabel(item.uids.length, lang)}
                     </button>
                   ) : (
                     <span className="no-data">--</span>
@@ -1727,8 +1826,12 @@ const DistributionBlockView: React.FC<{
                         {visibleCols.map((col, cIdx) => {
                           const v = row[col.key];
                           const isFirst = cIdx === 0;
+                          const isSigned =
+                            SIGNED_COLOR_KEYS.has(col.key) ||
+                            col.format === 'signed' ||
+                            col.format === 'signed_bb';
                           const color =
-                            SIGNED_COLOR_KEYS.has(col.key) && typeof v === 'number'
+                            isSigned && typeof v === 'number'
                               ? v > 0
                                 ? 'var(--hero)'
                                 : v < 0
@@ -1741,11 +1844,11 @@ const DistributionBlockView: React.FC<{
                               className={isFirst ? 'rep-sticky-col rep-row-lbl-cell' : 'num'}
                               style={{
                                 whiteSpace: 'nowrap',
-                                fontWeight: isFirst || SIGNED_COLOR_KEYS.has(col.key) ? 650 : undefined,
+                                fontWeight: isFirst || isSigned ? 650 : undefined,
                                 color,
                               }}
                             >
-                              {renderGenericCell(col.key, v, lang)}
+                              {renderGenericCell(col.key, v, lang, col.format)}
                             </td>
                           );
                         })}
@@ -1759,7 +1862,7 @@ const DistributionBlockView: React.FC<{
                                 onOpenHands(label, uids);
                               }}
                             >
-                              {fmtInt(uids.length)} {tr('рук →', 'hands →')}
+                              {fmtHandsBtnLabel(uids.length, lang)}
                             </button>
                           ) : (
                             <span className="no-data">--</span>

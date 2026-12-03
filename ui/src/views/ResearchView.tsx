@@ -58,6 +58,7 @@ const AGENT_GUIDE_REL_PATH = 'docs/AGENT-RESEARCH-AND-STATS-GUIDE.md';
 interface ResearchViewProps {
   visible?: boolean;
   subjectReady?: boolean;
+  hasActiveDb?: boolean;
   dbKey: string;
   totalHands?: number;
   agentGuidePath?: string | null;
@@ -114,6 +115,7 @@ function kindLabel(kind: string, lang: 'ru' | 'en'): string {
 export const ResearchView: React.FC<ResearchViewProps> = ({
   visible = true,
   subjectReady = true,
+  hasActiveDb,
   dbKey,
   totalHands = 0,
   agentGuidePath = null,
@@ -276,10 +278,20 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     void loadScriptPresets();
   }, [presetsRev, loadScriptPresets]);
 
+  const dbActive = hasActiveDb ?? Boolean(dbKey && !dbKey.startsWith('none|'));
+
   const loadRuns = useCallback(
     async (selectId?: number) => {
       const targetDbKey = dbKey;
       const seq = ++loadRunsSeqRef.current;
+      if (!dbActive) {
+        setRuns([]);
+        setRunFolders([]);
+        setRunsDbKey(targetDbKey);
+        setSelectedRunId(null);
+        setDetail(null);
+        return;
+      }
       try {
         const res = await api.listResearch({ limit: 200 });
         if (loadRunsSeqRef.current !== seq) return;
@@ -301,7 +313,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         onNotify('bad', err instanceof Error ? err.message : trRef.current('Ошибка загрузки ресерчей', 'Failed to load research runs'));
       }
     },
-    [dbKey, onNotify]
+    [dbActive, dbKey, onNotify]
   );
 
   const filteredRuns = useMemo(
@@ -924,6 +936,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             onOpenStudySet={onOpenStudySet}
             onOpenHand={onOpenHand}
             onSavedRun={(runId) => {
+              lastAutoRefreshRef.current = Date.now();
               void loadRuns(runId);
             }}
             onSavedPreset={() => {
@@ -946,6 +959,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       >
         <ResearchCompareMatrix
           dbKey={dbKey}
+          hasActiveDb={dbActive}
           presetsRev={presetsRev}
           subjectsRev={subjectsRev}
           sizingRev={sizingRev}
@@ -956,6 +970,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           onOpenStudySet={onOpenStudySet}
           onOpenHand={onOpenHand}
           onSavedRun={(runId) => {
+            lastAutoRefreshRef.current = Date.now();
             void loadRuns(runId);
           }}
           onPresetsChanged={onPresetsChanged}
@@ -1580,12 +1595,41 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         {isDetailInPresets ? tr('В шаблонах ✓', 'In Templates ✓') : tr('В шаблоны', 'Save Template')}
                       </button>
                     ) : null}
-                    <ReportDisplayToggles
-                      showFractions={showFractions}
-                      onToggleFractions={() => setShowFractions((v) => !v)}
-                      showDeltas={showDeltas}
-                      onToggleDeltas={() => setShowDeltas((v) => !v)}
-                    />
+                    {(() => {
+                      if (!detail) return null;
+                      const kind = detail.kind;
+                      const payload = detail.payload as
+                        | {
+                            blocks?: Array<{ type?: string }>;
+                            tabs?: Array<{ blocks?: Array<{ type?: string }> }>;
+                          }
+                        | null
+                        | undefined;
+                      const hasInteractiveBlock = (blocks?: Array<{ type?: string }>) =>
+                        Array.isArray(blocks) &&
+                        blocks.some(
+                          (b) =>
+                            b?.type === 'matrix' ||
+                            b?.type === 'spot_map' ||
+                            b?.type === 'subjects_compare' ||
+                            b?.type === 'bars'
+                        );
+                      const supportsToggles =
+                        kind === 'spot_map' ||
+                        kind === 'subjects_compare' ||
+                        (Boolean(payload && typeof payload === 'object') &&
+                          (hasInteractiveBlock(payload?.blocks) ||
+                            (Array.isArray(payload?.tabs) &&
+                              payload.tabs.some((t) => hasInteractiveBlock(t?.blocks)))));
+                      return supportsToggles ? (
+                        <ReportDisplayToggles
+                          showFractions={showFractions}
+                          onToggleFractions={() => setShowFractions((v) => !v)}
+                          showDeltas={showDeltas}
+                          onToggleDeltas={() => setShowDeltas((v) => !v)}
+                        />
+                      ) : null;
+                    })()}
                     <button
                       type="button"
                       className="pd-btn xs"

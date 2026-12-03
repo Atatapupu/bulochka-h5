@@ -155,6 +155,7 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
     <Modal
       open={open}
       onClose={onClose}
+      closeOnBackdrop={false}
       size="wide"
       title={tr('Импорт .alias из Hand2Note 3', 'Import .alias from Hand2Note 3')}
       footer={

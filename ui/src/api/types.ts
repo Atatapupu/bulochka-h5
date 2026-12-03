@@ -915,6 +915,8 @@ export interface MatrixCellDto {
   action_pct: number | null;
   ev_bb_sum: number;
   ev_bb_mean: number | null;
+  action_ev_bb_mean?: number | null;
+  miss_ev_bb_mean?: number | null;
   net_bb_sum: number;
 }
 
@@ -937,6 +939,8 @@ export interface PostflopCategoryRowDto {
   action_pct: number | null;
   ev_bb_sum: number;
   ev_bb_mean: number | null;
+  action_ev_bb_mean?: number | null;
+  miss_ev_bb_mean?: number | null;
   net_bb_sum: number;
 }
 

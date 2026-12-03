@@ -695,10 +695,8 @@ impl Database {
         let meta_path = root.join("meta.sqlite");
         let meta = MetaStore::open_or_create(&meta_path, true)?;
         let tombstoned = meta.load_tombstoned_uploads()?;
-        let unique_players = meta.count_players()?;
         let (uploads_count, tombstoned_uploads_count) = meta.count_uploads()?;
         let quarantined_hands = meta.count_quarantine()?;
-        drop(meta);
 
         let segments_dir = root.join("segments");
         let has_tombstones = !tombstoned.is_empty();
@@ -773,6 +771,8 @@ impl Database {
                 }
             }
         }
+        let unique_players = meta.count_live_players(total_hands > 0)?;
+        drop(meta);
 
         let mut tomb: Vec<u32> = tombstoned.iter().copied().collect();
         tomb.sort_unstable();
@@ -3560,7 +3560,7 @@ impl Database {
     pub fn stats_summary(&self) -> Result<DbStatsSummary> {
         let counts = self.live_counts_snapshot();
 
-        let unique_players = self.meta.count_players()?;
+        let unique_players = self.meta.count_live_players(counts.live_hands > 0)?;
         let (uploads_count, tombstoned_uploads_count) = self.meta.count_uploads()?;
         let quarantined_hands = self.meta.count_quarantine()?;
         let card_overlays_live = self.dedup.live_overlay_count(&self.tombstoned_uploads);
@@ -7346,6 +7346,46 @@ mod tests {
             db.resolve_player_id(Room::PokerStars, "   ").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn unique_players_matches_live_players_after_rollback() {
+        let tmp = TempDbDir::new("pd_storage_live_unique_players");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "LP-1",
+            1_700_000_001,
+            "LiveA",
+            "As Ad",
+            "LiveB",
+            "",
+            "LiveC",
+            "",
+            "PokerStars Hand #LP-1\n".into(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "LP-2",
+            1_700_000_002,
+            "GhostOnly",
+            "Ks Kd",
+            "LiveA",
+            "",
+            "LiveB",
+            "",
+            "PokerStars Hand #LP-2\n".into(),
+        );
+        db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+        let u2 = db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap();
+        assert_eq!(db.stats_summary().unwrap().unique_players, 4);
+
+        db.rollback_upload(u2.upload_id).unwrap();
+        assert_eq!(db.stats_summary().unwrap().unique_players, 3);
+        drop(db);
+
+        let inspected = Database::read_lightweight_summary(tmp.path()).unwrap();
+        assert_eq!(inspected.stats.unique_players, 3);
     }
 
     #[test]

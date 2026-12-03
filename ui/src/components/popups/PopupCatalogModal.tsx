@@ -29,6 +29,7 @@ import { useI18n } from '../../i18n';
 import { fmtInt } from '../../utils/format';
 import { getUiPref, setUiPref } from '../../utils/uiPrefs';
 import { Modal } from '../Modal';
+import { PdSelect } from '../PdSelect';
 
 export type PopupCatalogModalMode = 'browse' | 'publish';
 
@@ -159,6 +160,8 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
   onNotify,
 }) => {
   const { tr } = useI18n();
+  const trRef = useRef(tr);
+  trRef.current = tr;
 
   const [viewMode, setViewMode] = useState<'browse' | 'publish' | 'edit'>('browse');
   const [scope, setScope] = useState<'all' | 'mine'>('all');
@@ -315,7 +318,7 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
         const msg =
           err instanceof Error
             ? err.message
-            : tr('Не удалось загрузить каталог попапов', 'Failed to load popup catalog');
+            : trRef.current('Не удалось загрузить каталог попапов', 'Failed to load popup catalog');
         setLoadError(msg);
       } finally {
         if (seq === fetchSeqRef.current) {
@@ -333,7 +336,6 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
       gameFormat,
       tableSize,
       sort,
-      tr,
     ]
   );
 
@@ -655,33 +657,33 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
                 />
               </div>
 
-              <select
-                className="pd-select pop-cat-select"
-                aria-label={tr('Формат игры', 'Game format')}
+              <PdSelect
+                className="pop-cat-select"
+                ariaLabel={tr('Формат игры', 'Game format')}
                 value={gameFormat}
-                onChange={(e) => setGameFormat(e.target.value as 'all' | PopupCatalogGameFormat)}
-              >
-                <option value="all">{tr('Все форматы', 'All Formats')}</option>
-                {FORMAT_OPTIONS_WRITE.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {tr(opt.ru, opt.en)}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: 'all', label: tr('Все форматы', 'All Formats') },
+                  ...FORMAT_OPTIONS_WRITE.map((opt) => ({
+                    value: opt.value,
+                    label: tr(opt.ru, opt.en),
+                  })),
+                ]}
+                onChange={(v) => setGameFormat(v as 'all' | PopupCatalogGameFormat)}
+              />
 
-              <select
-                className="pd-select pop-cat-select"
-                aria-label={tr('Размер стола', 'Table size')}
+              <PdSelect
+                className="pop-cat-select"
+                ariaLabel={tr('Размер стола', 'Table size')}
                 value={tableSize}
-                onChange={(e) => setTableSize(e.target.value as 'all' | PopupCatalogTableSize)}
-              >
-                <option value="all">{tr('Все столы', 'All Tables')}</option>
-                {TABLE_SIZE_OPTIONS_WRITE.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {tr(opt.ru, opt.en)}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: 'all', label: tr('Все столы', 'All Tables') },
+                  ...TABLE_SIZE_OPTIONS_WRITE.map((opt) => ({
+                    value: opt.value,
+                    label: tr(opt.ru, opt.en),
+                  })),
+                ]}
+                onChange={(v) => setTableSize(v as 'all' | PopupCatalogTableSize)}
+              />
 
               <div className="pop-cat-sort-pills" role="group" aria-label={tr('Сортировка', 'Sort')}>
                 <button
@@ -1017,12 +1019,23 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
                   <label htmlFor="pop-cat-local-select">
                     {tr('Локальный попап', 'Local Popup')}
                   </label>
-                  <select
+                  <PdSelect
                     id="pop-cat-local-select"
-                    className="pd-select"
-                    value={formPopupId ?? ''}
-                    onChange={(e) => {
-                      const nextId = Number(e.target.value);
+                    fullWidth
+                    ariaLabel={tr('Локальный попап', 'Local Popup')}
+                    value={formPopupId != null ? String(formPopupId) : ''}
+                    options={
+                      localPopups.length === 0
+                        ? [{ value: '', label: tr('Нет локальных попапов', 'No local popups') }]
+                        : localPopups.map((p) => ({
+                            value: String(p.popup_id),
+                            label: `${cleanPopupDisplayName(p.name)} (${p.page_count} ${tr('вкл.', 'tabs')})${
+                              p.was_encrypted ? ` 🔒 [${tr('зашифрован H2N3', 'encrypted H2N3')}]` : ''
+                            }`,
+                          }))
+                    }
+                    onChange={(val) => {
+                      const nextId = val ? Number(val) : NaN;
                       const prevPopup = localPopups.find((p) => p.popup_id === formPopupId);
                       const nextPopup = localPopups.find((p) => p.popup_id === nextId) ?? null;
                       setFormPopupId(Number.isFinite(nextId) ? nextId : null);
@@ -1036,17 +1049,7 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
                         setFormTitle(cleanPopupDisplayName(nextPopup.name).slice(0, 100));
                       }
                     }}
-                  >
-                    {localPopups.length === 0 ? (
-                      <option value="">{tr('Нет локальных попапов', 'No local popups')}</option>
-                    ) : null}
-                    {localPopups.map((p) => (
-                      <option key={p.popup_id} value={p.popup_id}>
-                        {cleanPopupDisplayName(p.name)} ({p.page_count} {tr('вкл.', 'tabs')})
-                        {p.was_encrypted ? ` 🔒 [${tr('зашифрован H2N3', 'encrypted H2N3')}]` : ''}
-                      </option>
-                    ))}
-                  </select>
+                  />
                 </div>
               )}
 
@@ -1099,34 +1102,32 @@ export const PopupCatalogModal: React.FC<PopupCatalogModalProps> = ({
               <div className="pop-cat-form-row2">
                 <div className="pop-cat-field">
                   <label htmlFor="pop-cat-format">{tr('Формат игры', 'Game Format')}</label>
-                  <select
+                  <PdSelect
                     id="pop-cat-format"
-                    className="pd-select"
+                    fullWidth
+                    ariaLabel={tr('Формат игры', 'Game Format')}
                     value={formFormat}
-                    onChange={(e) => setFormFormat(e.target.value as PopupCatalogGameFormat)}
-                  >
-                    {FORMAT_OPTIONS_WRITE.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {tr(opt.ru, opt.en)}
-                      </option>
-                    ))}
-                  </select>
+                    options={FORMAT_OPTIONS_WRITE.map((opt) => ({
+                      value: opt.value,
+                      label: tr(opt.ru, opt.en),
+                    }))}
+                    onChange={(val) => setFormFormat(val as PopupCatalogGameFormat)}
+                  />
                 </div>
 
                 <div className="pop-cat-field">
                   <label htmlFor="pop-cat-table-size">{tr('Размер стола', 'Table Size')}</label>
-                  <select
+                  <PdSelect
                     id="pop-cat-table-size"
-                    className="pd-select"
+                    fullWidth
+                    ariaLabel={tr('Размер стола', 'Table Size')}
                     value={formTableSize}
-                    onChange={(e) => setFormTableSize(e.target.value as PopupCatalogTableSize)}
-                  >
-                    {TABLE_SIZE_OPTIONS_WRITE.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {tr(opt.ru, opt.en)}
-                      </option>
-                    ))}
-                  </select>
+                    options={TABLE_SIZE_OPTIONS_WRITE.map((opt) => ({
+                      value: opt.value,
+                      label: tr(opt.ru, opt.en),
+                    }))}
+                    onChange={(val) => setFormTableSize(val as PopupCatalogTableSize)}
+                  />
                 </div>
               </div>
 

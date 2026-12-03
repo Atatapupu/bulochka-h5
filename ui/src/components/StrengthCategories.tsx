@@ -4,6 +4,7 @@ import { fmtInt, fmtPct, fmtSignedBb } from '../utils/format';
 
 interface StrengthCategoriesProps {
   data: PostflopCategoriesDto;
+  handSet?: 'action' | 'miss' | 'opportunity';
   selectedCategory: PostflopCategory | null;
   onSelectCategory: (cat: PostflopCategory | null) => void;
 }
@@ -19,6 +20,7 @@ const ORDERED_CATS: Array<{ id: PostflopCategory; ru: string }> = [
 
 export const StrengthCategories: React.FC<StrengthCategoriesProps> = ({
   data,
+  handSet = 'action',
   selectedCategory,
   onSelectCategory,
 }) => {
@@ -78,7 +80,13 @@ export const StrengthCategories: React.FC<StrengthCategoriesProps> = ({
                 onClick={() => onSelectCategory(isSelected ? null : id)}
                 title={
                   row
-                    ? `${ru}: n=${row.count} (${fmtPct(share)}), Действие=${fmtPct(row.action_pct)}, EV=${fmtSignedBb(row.ev_bb_mean)} · Олл-ин:${row.allin} Ставка/Рейз:${row.bet_raise} Колл:${row.call} Чек:${row.check} Пас:${row.fold}`
+                    ? `${ru}: n=${row.count} (${fmtPct(share)}), Действие=${fmtPct(row.action_pct)}, EV=${fmtSignedBb(
+                        handSet === 'action'
+                          ? (row.action_ev_bb_mean ?? row.ev_bb_mean)
+                          : handSet === 'miss'
+                            ? (row.miss_ev_bb_mean ?? row.ev_bb_mean)
+                            : row.ev_bb_mean
+                      )} · Олл-ин:${row.allin} Ставка/Рейз:${row.bet_raise} Колл:${row.call} Чек:${row.check} Пас:${row.fold}`
                     : `${ru}: --`
                 }
               >

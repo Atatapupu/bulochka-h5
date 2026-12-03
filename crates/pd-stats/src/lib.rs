@@ -4383,6 +4383,253 @@ mod tests {
     }
 
     #[test]
+    fn matrix_13x13_splits_action_miss_and_opp_ev_honestly() {
+        let dir = temp_db_dir("matrix_action_miss_ev");
+        let _cleanup = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 100 * UNIT_SCALE;
+
+        // K2o Hand 1 (matched Action on CBET_FLOP): Hero cbets 100 chips and folds to check-raise -> node EV = -1.00 bb
+        let h1 = mk_hand(
+            "k2o_act1",
+            1_700_005_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "Ks 2d"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 100 * UNIT_SCALE),
+                raise_ev(3, Street::Flop, 400 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 300 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 750 * UNIT_SCALE),
+            ],
+            "Ah 9c 4s",
+            0,
+        );
+
+        // K2o Hand 2 (matched Action on CBET_FLOP): Hero cbets 200 chips and folds to check-raise -> node EV = -2.00 bb
+        let h2 = mk_hand(
+            "k2o_act2",
+            1_700_005_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "Kh 2c"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 200 * UNIT_SCALE),
+                raise_ev(3, Street::Flop, 600 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 400 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 950 * UNIT_SCALE),
+            ],
+            "Qs 8d 3c",
+            0,
+        );
+
+        // K2o Hand 3 (Miss on CBET_FLOP): Hero checks flop, wins 550 pot at showdown after investing 250 -> node EV = +5.50 bb
+        let h3 = mk_hand(
+            "k2o_miss1",
+            1_700_005_003,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "Kd 2s"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, "Jc 7s"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 550 * UNIT_SCALE),
+            ],
+            "Ks Td 6h 4c 2h",
+            0,
+        );
+
+        db.ingest_hands("k2o_ev.txt", vec![h1, h2, h3], vec![])
+            .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::PokerStars, "Hero")
+            .unwrap()
+            .unwrap();
+        let reg = canonical_pack();
+        let dist = compute_cell_distribution(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            "CBET_FLOP",
+            &CellDistributionRequest::default(),
+        )
+        .unwrap();
+
+        let idx_k2o = parse_combo_169_label("K2o").unwrap();
+        let k2o = dist.matrix.cell(idx_k2o);
+        assert_eq!(k2o.opps, 3);
+        assert_eq!(k2o.actions, 2);
+        let action_mean = k2o.action_ev_bb_sum / (k2o.actions as f64);
+        let miss_mean = (k2o.ev_bb_sum - k2o.action_ev_bb_sum) / ((k2o.opps - k2o.actions) as f64);
+        let opp_mean = k2o.ev_bb_sum / (k2o.opps as f64);
+        assert!((action_mean - (-1.5)).abs() < 1e-6, "action_mean={action_mean}");
+        assert!((miss_mean - 5.5).abs() < 1e-6, "miss_mean={miss_mean}");
+        assert!((opp_mean - (2.5 / 3.0)).abs() < 1e-6, "opp_mean={opp_mean}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_stat_spec_combines_primary_and_extra_sizing_ranges_with_or() {
+        let dir = temp_db_dir("custom_or_sizing");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 100 * UNIT_SCALE;
+
+        // Pot on flop = 550 * UNIT_SCALE (SB 50 + Hero BTN 250 + BB 250)
+        // h1: bet 220 -> 40.0% pot (matches 33-50% primary)
+        let h1 = mk_hand(
+            "or_40pct",
+            1_700_006_001,
+            Room::GGPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "As Ks"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 220 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 220 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 550 * UNIT_SCALE),
+            ],
+            "Ah 7c 2s",
+            0,
+        );
+        // h2: bet 330 -> 60.0% pot (in the gap between 33-50% and 75-120% -> should MISS)
+        let h2 = mk_hand(
+            "or_60pct",
+            1_700_006_002,
+            Room::GGPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "Qs Qd"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 330 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 330 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 550 * UNIT_SCALE),
+            ],
+            "Kh 8c 3s",
+            0,
+        );
+        // h3: bet 550 -> 100.0% pot (matches 75-120% secondary OR range)
+        let h3 = mk_hand(
+            "or_100pct",
+            1_700_006_003,
+            Room::GGPoker,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10_000 * UNIT_SCALE, "Ac Kd"),
+                seat(2, "SbV", 10_000 * UNIT_SCALE, ""),
+                seat(3, "BbV", 10_000 * UNIT_SCALE, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 50 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 100 * UNIT_SCALE),
+                raise_ev(1, Street::Preflop, 250 * UNIT_SCALE),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 150 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 550 * UNIT_SCALE),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 550 * UNIT_SCALE),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 550 * UNIT_SCALE),
+            ],
+            "Ad 9h 4s",
+            0,
+        );
+
+        db.ingest_hands("or_size.txt", vec![h1, h2, h3], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::GGPoker, "Hero").unwrap().unwrap();
+
+        let mut pspec = PlainBuilderSpec::default();
+        pspec.id = Some("FLOP_OR_SIZE".to_string());
+        pspec.scope = Some("flop".to_string());
+        pspec.action_kinds = vec!["bet".to_string()];
+        pspec.sizing_basis = Some("amount_to_pot".to_string());
+        pspec.min_size_bp = Some(3300);
+        pspec.max_size_bp = Some(5000);
+        pspec.size_ranges_bp = vec![SizeRangeSpec {
+            min_bp: Some(7500),
+            max_bp: Some(12000),
+            basis: None,
+        }];
+        let def = build_plain_stat_from_spec(&pspec).unwrap();
+        let mut reg = StatRegistry::new();
+        reg.register_plain(def);
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::new(),
+            &["FLOP_OR_SIZE"],
+        )
+        .unwrap();
+        let sr = &res["FLOP_OR_SIZE"];
+        assert_eq!(sr.opps, 3);
+        assert_eq!(sr.actions, 2, "must match both 40% (primary) and 100% (extra OR), excluding 60%");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     #[ignore = "external large .pddb player benchmark (set PD_BENCH_DB_PATH and PD_BENCH_PLAYER)"]
     fn bench_external_db_player_wave2() {
         let Ok(raw_path) = std::env::var("PD_BENCH_DB_PATH") else {

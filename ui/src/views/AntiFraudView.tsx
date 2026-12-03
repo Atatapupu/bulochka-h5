@@ -103,6 +103,8 @@ function similarityFlagRu(flag: string, lang: 'ru' | 'en' = 'ru'): string {
     case 'account_change':
     case 'temporal_handoff':
       return en ? 'Account Handoff' : 'Смена аккаунта';
+    case 'account_change_candidate':
+      return en ? 'Account Handoff Candidate' : 'Кандидат на смену аккаунта';
     case 'chipdump':
     case 'h2h_transfer_anomaly':
       return en ? 'H2H Anomaly' : 'Аномалия H2H';
@@ -1614,9 +1616,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
                       <th className="num">{tr('Опен', 'Open')}</th>
                       <th className="num">{tr('Постфлоп', 'Postflop')}</th>
                       <th className="num">{tr('Сайз. пост', 'Post Size')}</th>
+                      <th className="num">{tr('Хэнд-пост', 'Hand-Post')}</th>
                       {showExtraCols ? (
                         <>
-                          <th className="num">{tr('Хэнд-пост', 'Hand-Post')}</th>
                           <th className="num">χ² p</th>
                           <th className="num">{tr('Столы', 'Tables')}</th>
                           <th className="num">{tr('Даты', 'Dates')}</th>
@@ -1665,9 +1667,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
                           <td className="num">{fmtSimPct(pair.components.open_sizes)}</td>
                           <td className="num">{fmtSimPct(pair.components.post_stats)}</td>
                           <td className="num">{fmtSimPct(pair.components.post_sizes)}</td>
+                          <td className="num">{fmtSimPct(pair.components.post_by_hand)}</td>
                           {showExtraCols ? (
                             <>
-                              <td className="num">{fmtSimPct(pair.components.post_by_hand)}</td>
                               <td className="num">{fmtNum(pair.chi2_p_value, 2)}</td>
                               <td className="num">{fmtInt(pair.shared_tables)}</td>
                               <td className="num">{fmtPct(pair.temporal_overlap_pct, 0)}</td>

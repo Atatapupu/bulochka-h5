@@ -192,6 +192,8 @@ interface ViewerHandState {
 export const DetachedPopupWindow: React.FC = () => {
   const { tr } = useI18n();
   const initial = useMemo(() => parseInitialParams(), []);
+  const [activePopupId, setActivePopupId] = useState<number | null>(initial.popupId);
+  const [activePageId, setActivePageId] = useState<string | null>(initial.pageId);
   const [subjectInfo, setSubjectInfo] = useState<ActiveSubjectInfo>(() =>
     buildInitialSubject(initial)
   );
@@ -271,6 +273,50 @@ export const DetachedPopupWindow: React.FC = () => {
       subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
     document.title = `Hand2Note 5 · ${subjectLabelText}`;
   }, [subjectInfo, tr]);
+
+  useEffect(() => {
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      sp.set('popout', 'popup');
+      if (activePopupId != null) {
+        sp.set('popup_id', String(activePopupId));
+      } else {
+        sp.delete('popup_id');
+      }
+      if (activePageId) {
+        sp.set('page_id', activePageId);
+      } else {
+        sp.delete('page_id');
+      }
+      sp.set('subject_kind', subjectInfo.spec.kind);
+      if (subjectInfo.spec.kind === 'player') {
+        sp.set('player_id', String(subjectInfo.spec.player_id));
+        sp.delete('alias_id');
+        sp.delete('cohort_id');
+      } else if (subjectInfo.spec.kind === 'alias') {
+        sp.set('alias_id', String(subjectInfo.spec.alias_id));
+        sp.delete('player_id');
+        sp.delete('cohort_id');
+      } else if (subjectInfo.spec.kind === 'cohort') {
+        sp.set('cohort_id', String(subjectInfo.spec.cohort_id));
+        sp.delete('player_id');
+        sp.delete('alias_id');
+      } else {
+        sp.delete('player_id');
+        sp.delete('alias_id');
+        sp.delete('cohort_id');
+      }
+      if (subjectInfo.label) {
+        sp.set('subject_label', subjectInfo.label);
+      } else {
+        sp.delete('subject_label');
+      }
+      const nextUrl = `${window.location.pathname}?${sp.toString()}${window.location.hash}`;
+      window.history.replaceState(null, '', nextUrl);
+    } catch {
+      // ignore URL update issues
+    }
+  }, [activePopupId, activePageId, subjectInfo]);
 
   // Initial load + periodic server health check (detects DB switch in main window)
   useEffect(() => {
@@ -577,6 +623,8 @@ export const DetachedPopupWindow: React.FC = () => {
               .catch(() => {});
           }}
           onOpenHand={openHand}
+          onActivePopupChanged={setActivePopupId}
+          onActivePageChanged={setActivePageId}
           onNotify={notify}
         />
       </main>

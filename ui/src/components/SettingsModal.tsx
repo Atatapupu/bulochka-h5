@@ -31,6 +31,7 @@ import { useTheme, type UiTheme } from '../theme';
 import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
 import { getUiPref, setUiPref } from '../utils/uiPrefs';
 import { Modal } from './Modal';
+import { PdSelect } from './PdSelect';
 import { PopupConflictModal } from './popups/PopupConflictModal';
 import {
   DEFAULT_BULOCHKA_MODELS,
@@ -871,9 +872,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {tr('Актуальная версия', 'Up to date')}
                 </span>
               ) : updDisplay?.status === 'error' ? (
-                <span className="pd-badge" style={{ fontSize: 10.5, color: 'var(--bad, #f87171)' }}>
-                  {tr('Ошибка проверки', 'Check failed')}
-                </span>
+                updDisplay.error?.startsWith('rollback rejected:') ? (
+                  <span className="pd-badge" style={{ fontSize: 10.5 }}>
+                    {tr('Локальная сборка новее релиза', 'Local build newer than release')}
+                  </span>
+                ) : (
+                  <span className="pd-badge" style={{ fontSize: 10.5, color: 'var(--bad, #f87171)' }}>
+                    {tr('Ошибка проверки', 'Check failed')}
+                  </span>
+                )
               ) : !updDisplay || !updDisplay.key_configured || updDisplay.status === 'not_configured' ? (
                 <span className="pd-badge" style={{ fontSize: 10.5 }}>
                   {tr('Ключ подписи не привязан', 'Signing key not configured')}
@@ -1021,9 +1028,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           ) : null}
 
           {updDisplay?.status === 'error' && updDisplay.error ? (
-            <div style={{ fontSize: 12, color: 'var(--bad, #f87171)', overflowWrap: 'anywhere' }}>
-              {updDisplay.error}
-            </div>
+            updDisplay.error.startsWith('rollback rejected:') ? (
+              <div className="dim" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+                {(() => {
+                  const m = updDisplay.error?.match(/manifest\s+(\S+)\s+<\s+running\s+(\S+)/i);
+                  return m
+                    ? tr(
+                        `Установлена более свежая локальная сборка (v${m[2]} > релиз v${m[1]}) — это штатно, обновление не требуется.`,
+                        `Running a newer local build (v${m[2]} > release v${m[1]}) — no update needed.`
+                      )
+                    : tr(
+                        'Установлена более свежая локальная сборка — обновление не требуется.',
+                        'Running a newer local build than the latest published release.'
+                      );
+                })()}
+              </div>
+            ) : (
+              <div style={{ fontSize: 12, color: 'var(--bad, #f87171)', overflowWrap: 'anywhere' }}>
+                {updDisplay.error}
+              </div>
+            )
           ) : null}
 
           <div className="faint" style={{ fontSize: 11.5, lineHeight: 1.45 }}>
@@ -1040,7 +1064,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <b style={{ fontSize: 13.5, display: 'inline-flex', alignItems: 'center', gap: 6 }}>
                 <Sparkles size={14} style={{ color: 'var(--accent)' }} />
-                {tr('Интеграция Bulochka.gg (Вычитка и разбор раздач)', 'Bulochka.gg Integration (Vychitka & Hand Review)')}
+                {tr('Интеграция Bulochka.gg (Вычитка и разбор раздач)', 'Bulochka.gg Integration (Hand Review & AI Analysis)')}
               </b>
               <span className={`pd-badge ${bulLocal?.connected ? 'green' : ''}`} style={{ fontSize: 10.5 }}>
                 {bulLocal?.connected
@@ -1084,7 +1108,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <>
               <div className="bul-settings-balances">
                 <div className="bul-settings-stat">
-                  <small>{tr('Вычитка (раздачи)', 'Vychitka hands')}</small>
+                  <small>{tr('Вычитка (раздачи)', 'Hand Review hands')}</small>
                   <b>{bulLocal.account?.hands_left != null ? fmtInt(bulLocal.account.hands_left) : '--'}</b>
                 </div>
                 <div className="bul-settings-stat">
@@ -1309,22 +1333,24 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <label htmlFor="settings-popup-conflict-policy" className="dim">
               {tr('При совпадении имён попапов:', 'On popup name conflict:')}
             </label>
-            <select
+            <PdSelect
               id="settings-popup-conflict-policy"
-              className="pd-select sm"
+              size="sm"
               style={{ width: 'auto', minWidth: 210 }}
+              ariaLabel={tr('При совпадении имён попапов', 'On popup name conflict')}
               value={popupConflictPref}
-              onChange={(e) => {
-                const next = e.target.value as 'ask' | PopupConflictPolicy;
+              options={[
+                { value: 'ask', label: tr('Спрашивать при совпадении', 'Ask on conflict') },
+                { value: 'rename', label: tr('Создать копии с суффиксом (2)', 'Keep both — suffix (2)') },
+                { value: 'overwrite', label: tr('Обновить существующие', 'Overwrite existing') },
+                { value: 'skip', label: tr('Пропустить совпавшие', 'Skip existing') },
+              ]}
+              onChange={(val) => {
+                const next = val as 'ask' | PopupConflictPolicy;
                 setPopupConflictPref(next);
                 setUiPref('h2n5:popup-import-conflict-policy', next);
               }}
-            >
-              <option value="ask">{tr('Спрашивать при совпадении', 'Ask on conflict')}</option>
-              <option value="rename">{tr('Создать копии с суффиксом (2)', 'Keep both — suffix (2)')}</option>
-              <option value="overwrite">{tr('Обновить существующие', 'Overwrite existing')}</option>
-              <option value="skip">{tr('Пропустить совпавшие', 'Skip existing')}</option>
-            </select>
+            />
           </div>
 
           {/* Installed Popups Management List */}
@@ -1354,56 +1380,69 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             ) : (
               <div style={{ display: 'grid', gap: 4, maxHeight: 165, overflowY: 'auto' }}>
-                {popups.map((p) => {
-                  const checked = selectedPopupIds.has(p.popup_id);
-                  const safeFile = `${cleanText(p.name).replace(/[\\/:*?"<>|]+/g, '_')}.pdpack.json`;
-                  return (
-                    <div
-                      key={p.popup_id}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: 8,
-                        padding: '5px 8px',
-                        borderRadius: 7,
-                        background: 'var(--panel)',
-                        border: '1px solid var(--line)',
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => togglePopupSel(p.popup_id)}
-                        aria-label={cleanText(p.name)}
-                      />
-                      <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        {cleanText(p.name)}
-                      </b>
-                      <span className="pd-badge" style={{ fontSize: 10 }}>
-                        {p.page_count} {tr('вкл.', 'tabs')}
-                      </span>
-                      <span className="faint" style={{ fontSize: 11 }}>{p.source}</span>
-                      <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost icon-only"
-                          title={tr('Экспортировать только этот попап', 'Export only this popup')}
-                          onClick={() => void handleExportPack([p.popup_id], safeFile)}
-                        >
-                          <Download size={12} />
-                        </button>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost-danger icon-only"
-                          title={tr('Удалить попап', 'Delete popup')}
-                          onClick={() => void handleDeletePopup(p)}
-                        >
-                          <Trash2 size={12} />
-                        </button>
+                {(() => {
+                  const nameCounts = new Map<string, number>();
+                  for (const item of popups) {
+                    const key = cleanText(item.name).trim().toLowerCase();
+                    nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
+                  }
+                  return popups.map((p) => {
+                    const checked = selectedPopupIds.has(p.popup_id);
+                    const safeFile = `${cleanText(p.name).replace(/[\\/:*?"<>|]+/g, '_')}.pdpack.json`;
+                    const isDupName = (nameCounts.get(cleanText(p.name).trim().toLowerCase()) ?? 0) > 1;
+                    return (
+                      <div
+                        key={p.popup_id}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '5px 8px',
+                          borderRadius: 7,
+                          background: 'var(--panel)',
+                          border: '1px solid var(--line)',
+                        }}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => togglePopupSel(p.popup_id)}
+                          aria-label={cleanText(p.name)}
+                        />
+                        <b style={{ fontSize: 12.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {cleanText(p.name)}
+                        </b>
+                        {isDupName ? (
+                          <span className="faint mono" style={{ fontSize: 11 }}>
+                            #{p.popup_id}
+                          </span>
+                        ) : null}
+                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                          {p.page_count} {tr('вкл.', 'tabs')}
+                        </span>
+                        <span className="faint" style={{ fontSize: 11 }}>{p.source}</span>
+                        <div style={{ marginLeft: 'auto', display: 'inline-flex', gap: 4 }}>
+                          <button
+                            type="button"
+                            className="pd-btn xs ghost icon-only"
+                            title={tr('Экспортировать только этот попап', 'Export only this popup')}
+                            onClick={() => void handleExportPack([p.popup_id], safeFile)}
+                          >
+                            <Download size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="pd-btn xs ghost-danger icon-only"
+                            title={tr('Удалить попап', 'Delete popup')}
+                            onClick={() => void handleDeletePopup(p)}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
+                    );
+                  });
+                })()}
               </div>
             )}
           </div>

@@ -6,6 +6,7 @@ import { useI18n } from '../../i18n';
 import { cleanPath, fmtInt } from '../../utils/format';
 import { getUiPref, setUiPref } from '../../utils/uiPrefs';
 import { Modal } from '../Modal';
+import { PdSelect } from '../PdSelect';
 
 interface H2nImportModalProps {
   open: boolean;
@@ -345,21 +346,23 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
                 <label htmlFor="h2n-conflict-policy" className="dim">
                   {tr('При совпадении имени:', 'On name conflict:')}
                 </label>
-                <select
+                <PdSelect
                   id="h2n-conflict-policy"
-                  className="pd-select sm"
+                  size="sm"
                   style={{ width: 'auto', minWidth: 205 }}
+                  ariaLabel={tr('При совпадении имени', 'On name conflict')}
                   value={conflictPolicy}
-                  onChange={(e) => {
-                    const next = e.target.value as PopupConflictPolicy;
+                  options={[
+                    { value: 'rename', label: tr('Создать копии с номером (2)', 'Keep both — suffix (2)') },
+                    { value: 'overwrite', label: tr('Обновить существующие', 'Overwrite existing') },
+                    { value: 'skip', label: tr('Пропустить совпавшие', 'Skip existing') },
+                  ]}
+                  onChange={(val) => {
+                    const next = val as PopupConflictPolicy;
                     setConflictPolicy(next);
                     setUiPref('h2n5:h2n-import-conflict-policy', next);
                   }}
-                >
-                  <option value="rename">{tr('Создать копии с номером (2)', 'Keep both — suffix (2)')}</option>
-                  <option value="overwrite">{tr('Обновить существующие', 'Overwrite existing')}</option>
-                  <option value="skip">{tr('Пропустить совпавшие', 'Skip existing')}</option>
-                </select>
+                />
               </div>
               {selectedConflictsCount > 0 ? (
                 <span className="pd-badge gold">
@@ -387,45 +390,58 @@ export const H2nImportModal: React.FC<H2nImportModalProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {visibleItems.map((item) => {
-                    const isChecked = selected.has(item.name);
-                    return (
-                      <tr
-                        key={`${item.is_hud ? 'h' : 'p'}-${item.id}-${item.name}`}
-                        className={`clickable ${isChecked ? 'selected' : ''}`}
-                        onClick={() => toggleItem(item.name)}
-                      >
-                        <td>
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => toggleItem(item.name)}
-                            onClick={(e) => e.stopPropagation()}
-                          />
-                        </td>
-                        <td style={{ fontWeight: 600 }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                            {item.was_encrypted ? (
-                              <Lock size={12} style={{ color: 'var(--accent)' }} />
-                            ) : null}
-                            <span>{item.name}</span>
-                            {existingNameSet.has(item.name.trim()) ? (
-                              <span className="pd-badge" title={tr('Одноимённый попап уже установлен локально', 'A popup with this name already exists locally')}>
-                                {tr('уже есть', 'exists')}
-                              </span>
-                            ) : null}
-                          </span>
-                        </td>
-                        <td className="dim">{item.pack_name || '--'}</td>
-                        <td className="num">{fmtInt(item.page_count)}</td>
-                        <td>
-                          <span className={`pd-badge ${item.is_hud ? 'blue' : 'gold'}`}>
-                            {item.is_hud ? 'HUD' : 'Popup'}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {(() => {
+                    const itemNameCounts = new Map<string, number>();
+                    for (const it of visibleItems) {
+                      const k = it.name.trim().toLowerCase();
+                      itemNameCounts.set(k, (itemNameCounts.get(k) ?? 0) + 1);
+                    }
+                    return visibleItems.map((item) => {
+                      const isChecked = selected.has(item.name);
+                      const isDupName = (itemNameCounts.get(item.name.trim().toLowerCase()) ?? 0) > 1;
+                      return (
+                        <tr
+                          key={`${item.is_hud ? 'h' : 'p'}-${item.id}-${item.name}`}
+                          className={`clickable ${isChecked ? 'selected' : ''}`}
+                          onClick={() => toggleItem(item.name)}
+                        >
+                          <td>
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleItem(item.name)}
+                              onClick={(e) => e.stopPropagation()}
+                            />
+                          </td>
+                          <td style={{ fontWeight: 600 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                              {item.was_encrypted ? (
+                                <Lock size={12} style={{ color: 'var(--accent)' }} />
+                              ) : null}
+                              <span>{item.name}</span>
+                              {isDupName ? (
+                                <span className="faint mono" style={{ fontSize: 10.5 }}>
+                                  {item.pack_name ? `${item.pack_name} · #${item.id}` : `#${item.id}`}
+                                </span>
+                              ) : null}
+                              {existingNameSet.has(item.name.trim()) ? (
+                                <span className="pd-badge" title={tr('Одноимённый попап уже установлен локально', 'A popup with this name already exists locally')}>
+                                  {tr('уже есть', 'exists')}
+                                </span>
+                              ) : null}
+                            </span>
+                          </td>
+                          <td className="dim">{item.pack_name || '--'}</td>
+                          <td className="num">{fmtInt(item.page_count)}</td>
+                          <td>
+                            <span className={`pd-badge ${item.is_hud ? 'blue' : 'gold'}`}>
+                              {item.is_hud ? 'HUD' : 'Popup'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    });
+                  })()}
                   {visibleItems.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="dim" style={{ textAlign: 'center', padding: 18 }}>

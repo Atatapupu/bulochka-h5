@@ -482,6 +482,34 @@ export function insertSectionHeaderRow(
   );
 }
 
+export function findFreeStatPairSlot(
+  page: RawPopupPage,
+  panelIdx: number,
+  row: number,
+  col: number
+): { row: number; col: number } {
+  const dims = getPanelDimensions(page, panelIdx);
+  const startRow = Math.max(0, row);
+  let startCol = Math.max(0, col);
+  const curHit = findCoveringCell(page, panelIdx, startRow, startCol);
+  if (curHit && curHit.cell.content.kind === 'bound_stat' && startCol > 0) {
+    const leftHit = findCoveringCell(page, panelIdx, startRow, startCol - 1);
+    if (leftHit && leftHit.cell.content.kind === 'text') {
+      startCol = startCol - 1;
+    }
+  }
+  const isCellFree = (r: number, c: number) => {
+    const h = findCoveringCell(page, panelIdx, r, c);
+    return !h || h.cell.content.kind === 'empty';
+  };
+  for (let r = startRow; r < dims.rows; r += 1) {
+    if (isCellFree(r, startCol) && isCellFree(r, startCol + 1)) {
+      return { row: r, col: startCol };
+    }
+  }
+  return { row: Math.max(dims.rows, startRow), col: startCol };
+}
+
 export function insertStatPairAt(
   page: RawPopupPage,
   panelIdx: number,
@@ -490,16 +518,19 @@ export function insertStatPairAt(
   label: string,
   statKey: string
 ): RawPopupPage {
+  const slot = findFreeStatPairSlot(page, panelIdx, row, col);
   let working = page;
   const dims = getPanelDimensions(working, panelIdx);
-  if (col + 1 >= dims.cols) {
-    working = syncPagePanelBounds(working, panelIdx, dims.rows, col + 2);
+  const needRows = Math.max(dims.rows, slot.row + 1);
+  const needCols = Math.max(dims.cols, slot.col + 2);
+  if (needRows > dims.rows || needCols > dims.cols) {
+    working = syncPagePanelBounds(working, panelIdx, needRows, needCols);
   }
-  working = upsertCellAt(working, panelIdx, row, col, () =>
-    makeTextCell(row, col, label, { panelIdx, style: EDITOR_STYLE_PRESETS.label() })
+  working = upsertCellAt(working, panelIdx, slot.row, slot.col, () =>
+    makeTextCell(slot.row, slot.col, label, { panelIdx, style: EDITOR_STYLE_PRESETS.label() })
   );
-  working = upsertCellAt(working, panelIdx, row, col + 1, () =>
-    makeBoundStatCell(row, col + 1, statKey, {
+  working = upsertCellAt(working, panelIdx, slot.row, slot.col + 1, () =>
+    makeBoundStatCell(slot.row, slot.col + 1, statKey, {
       panelIdx,
       label,
       style: EDITOR_STYLE_PRESETS.stat(),
