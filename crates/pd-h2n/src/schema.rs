@@ -212,6 +212,7 @@ pub fn h2n_room_name(room_id: i32) -> &'static str {
         91 => "Clubgg",
         94 => "Pokerrr2",
         96 => "CoinPoker",
+        101 => "WPTGlobal",
         102 => "JackPoker",
         104 => "PokerNow",
         109 => "AAPoker",

@@ -374,11 +374,29 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
         let file_id = msi_id(&format!("File_{idx:02}"), rel);
         let guid = deterministic_msi_guid(rel);
         let win_rel = xml_escape(&rel.replace('/', "\\"));
+        let companion_attr = if rel == "WebView2Loader.dll" {
+            ""
+        } else {
+            " CompanionFile=\"Hand2Note5Exe\""
+        };
         let _ = writeln!(
             xml,
-            "      <Component Id=\"{comp_id}\" Directory=\"{target_dir}\" Guid=\"{guid}\">\n        <File Id=\"{file_id}\" Source=\"$(var.StageDir)\\{win_rel}\" KeyPath=\"no\" />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>"
+            "      <Component Id=\"{comp_id}\" Directory=\"{target_dir}\" Guid=\"{guid}\">\n        <File Id=\"{file_id}\" Source=\"$(var.StageDir)\\{win_rel}\" KeyPath=\"no\"{companion_attr} />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"{comp_id}\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>"
         );
     }
+
+    xml.push_str(
+        "      <Component Id=\"CleanStaleOnInstallComponent\" Directory=\"INSTALLFOLDER\" Guid=\"C8F1A4B2-6D93-5E17-8A4C-91F0B2D3E4A5\" Condition=\"NOT Installed\">\n",
+    );
+    if let Some((_, _, assets_dir_id)) = all_dirs.iter().find(|(_, rel, _)| rel == "ui/dist/assets") {
+        let _ = writeln!(
+            xml,
+            "        <RemoveFile Id=\"RmStaleUiAssets\" Directory=\"{assets_dir_id}\" Name=\"*\" On=\"install\" />"
+        );
+    }
+    xml.push_str(
+        "        <RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"CleanStaleOnInstall\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n",
+    );
 
     xml.push_str(
         "      <Component Id=\"CleanupSubdirsComponent\" Directory=\"INSTALLFOLDER\" Guid=\"A2C4E6F8-1357-49BD-9ACE-2468ACE01357\">\n",
@@ -519,5 +537,63 @@ mod tests {
     fn allows_remapped_paths_and_https_urls() {
         let clean = br"/src/crates/pd-server/src/lib.rs /cargo/registry/src/crate C:\Poker\HandHistory https://github.com/Atatapupu/bulochka-h5 https://example.com/users/profile";
         assert!(scan_bytes_for_leaks("Hand2Note 5.exe", clean).is_ok());
+    }
+
+    #[test]
+    fn generate_app_files_wxs_sets_companion_file_and_cleans_legacy_assets() {
+        let tmp = std::env::temp_dir().join(format!("pd_pack_wxs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wxs_path = tmp.join("AppFiles.wxs");
+
+        let files = vec![
+            ("Hand2Note 5.exe".to_string(), tmp.join("Hand2Note 5.exe")),
+            ("WebView2Loader.dll".to_string(), tmp.join("WebView2Loader.dll")),
+            ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
+            ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
+            (
+                "ui/dist/assets/index-XYZ.js".to_string(),
+                tmp.join("ui/dist/assets/index-XYZ.js"),
+            ),
+        ];
+
+        super::generate_app_files_wxs(&files, &wxs_path);
+        let xml = std::fs::read_to_string(&wxs_path).unwrap();
+
+        let webview_line = xml
+            .lines()
+            .find(|l| l.contains("WebView2Loader.dll"))
+            .expect("WebView2Loader.dll line missing");
+        assert!(
+            !webview_line.contains("CompanionFile="),
+            "versioned WebView2Loader.dll must not set CompanionFile: {webview_line}"
+        );
+
+        let index_line = xml
+            .lines()
+            .find(|l| l.contains("ui\\dist\\index.html"))
+            .expect("index.html line missing");
+        assert!(
+            index_line.contains("CompanionFile=\"Hand2Note5Exe\""),
+            "index.html must bind CompanionFile=\"Hand2Note5Exe\": {index_line}"
+        );
+
+        let dll_line = xml
+            .lines()
+            .find(|l| l.contains("Source=\"$(var.StageDir)\\pokerdesk.dll\""))
+            .expect("pokerdesk.dll line missing");
+        assert!(
+            dll_line.contains("CompanionFile=\"Hand2Note5Exe\""),
+            "pokerdesk.dll must bind CompanionFile=\"Hand2Note5Exe\": {dll_line}"
+        );
+
+        assert!(xml.contains("Id=\"CleanStaleOnInstallComponent\""));
+        assert!(xml.contains("Condition=\"NOT Installed\""));
+        assert!(xml.contains("<RemoveFile Id=\"RmStaleUiAssets\" Directory=\"Dir_ui_dist_assets_"));
+        assert!(xml.contains("Name=\"*\" On=\"install\" />"));
+        assert!(xml.contains("<RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />"));
+        assert!(xml.contains("<RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

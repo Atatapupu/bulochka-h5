@@ -6,6 +6,7 @@ import { useI18n } from '../../i18n';
 import { cleanPath, fileBasename } from '../../utils/format';
 import type { HandViewerMode } from './HandViewerModal';
 import { PlainHandCard } from './PlainHandCard';
+import { getReplayStartStepIdx } from './replayerSteps';
 import { VisualTableReplayer } from './VisualTableReplayer';
 
 function normalizeDbPath(p: string | null | undefined): string {
@@ -245,13 +246,7 @@ export const DetachedHandWindow: React.FC = () => {
       .then((data) => {
         if (ac.signal.aborted) return;
         setHand(data);
-        const firstDec = data.steps.findIndex(
-          (s) =>
-            !s.action.startsWith('post_') &&
-            s.action !== 'observer_enter' &&
-            s.action !== 'observer_sit_down'
-        );
-        setStepIdx(firstDec > 0 ? firstDec - 1 : 0);
+        setStepIdx(getReplayStartStepIdx(data.steps));
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
@@ -327,6 +322,8 @@ export const DetachedHandWindow: React.FC = () => {
     }
   }, [pinned, initial.windowId, notify, tr]);
 
+  const minStepIdx = useMemo(() => (hand ? getReplayStartStepIdx(hand.steps) : 0), [hand]);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -334,10 +331,10 @@ export const DetachedHandWindow: React.FC = () => {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setStepIdx((i) => Math.max(0, i - 1));
+        setStepIdx((i) => Math.max(minStepIdx, i - 1));
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setStepIdx((i) => Math.min((hand?.steps.length ?? 1) - 1, i + 1));
+        setStepIdx((i) => Math.min((hand?.steps.length ?? 1) - 1, Math.max(minStepIdx, i) + 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         goPrev();
@@ -351,7 +348,7 @@ export const DetachedHandWindow: React.FC = () => {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hand, goPrev, goNext, mode, switchMode]);
+  }, [hand, minStepIdx, goPrev, goNext, mode, switchMode]);
 
   return (
     <div className="dh-root" ref={rootRef}>

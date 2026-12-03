@@ -668,6 +668,66 @@ impl Drop for ServerCleanup {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
+fn compute_ui_cache_fingerprint(app_version: &str, ui_dist_dir: Option<&Path>) -> String {
+    if let Some(dir) = ui_dist_dir {
+        let index_path = dir.join("index.html");
+        if let Ok(bytes) = std::fs::read(&index_path) {
+            return format!("{app_version}:{}:{:016x}", bytes.len(), fnv1a_64(&bytes));
+        }
+    }
+    format!("{app_version}:missing")
+}
+
+/// Clears disposable WebView2 HTTP/bytecode caches whenever the installed app version or
+/// `ui/dist/index.html` fingerprint changes, while strictly preserving `Local Storage`,
+/// `IndexedDB`, cookies, and settings.
+fn invalidate_webview_http_cache_if_ui_changed(
+    webview_data_dir: &Path,
+    ui_dist_dir: Option<&Path>,
+    app_version: &str,
+) -> bool {
+    let marker_path = webview_data_dir.join("ui_cache_fingerprint.txt");
+    let fp = compute_ui_cache_fingerprint(app_version, ui_dist_dir);
+    if let Ok(existing) = std::fs::read_to_string(&marker_path) {
+        if existing.trim() == fp {
+            return false;
+        }
+    }
+
+    let profile_default = webview_data_dir.join("EBWebView").join("Default");
+    let mut all_removed = true;
+    for cache_name in ["Cache", "Code Cache"] {
+        let dir = profile_default.join(cache_name);
+        if dir.exists() {
+            if let Err(err) = std::fs::remove_dir_all(&dir) {
+                if dir.exists() {
+                    all_removed = false;
+                    eprintln!(
+                        "[pd-desktop] warning: could not clear WebView2 '{}' at '{}': {err}",
+                        cache_name,
+                        dir.display()
+                    );
+                }
+            }
+        }
+    }
+
+    if all_removed {
+        let _ = std::fs::create_dir_all(webview_data_dir);
+        let _ = std::fs::write(&marker_path, format!("{fp}\n"));
+    }
+    true
+}
+
 fn run() -> Result<()> {
     let cli = DesktopCli::parse();
     let _single_guard: Option<win32::SingleInstanceGuard> = if cli.port == 0 {
@@ -746,6 +806,13 @@ fn run() -> Result<()> {
     }
     #[cfg(not(windows))]
     let _ = taskbar_icon;
+
+    // Purge disposable WebView2 HTTP/bytecode cache on app upgrade or UI bundle change while preserving Local Storage
+    let _ = invalidate_webview_http_cache_if_ui_changed(
+        &env.webview_data_dir,
+        env.server_config.ui_dist_dir.as_deref(),
+        env!("H2N5_APP_VERSION"),
+    );
 
     // Keep WebView2 user data inside `%LOCALAPPDATA%\Hand2Note 5\WebView2` so the app folder stays clean
     let mut web_context = WebContext::new(Some(env.webview_data_dir.clone()));
@@ -1486,5 +1553,69 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("runtime.json")
         );
+    }
+
+    #[test]
+    fn webview_http_cache_invalidation_clears_cache_on_version_or_index_change_and_preserves_local_storage(
+    ) {
+        let tmp = std::env::temp_dir().join(format!(
+            "pd_desktop_wv2_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let wv2_dir = tmp.join("WebView2");
+        let ui_dir = tmp.join("ui_dist");
+        let default_profile = wv2_dir.join("EBWebView").join("Default");
+        let cache_dir = default_profile.join("Cache");
+        let code_cache_dir = default_profile.join("Code Cache");
+        let local_storage_dir = default_profile.join("Local Storage");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&code_cache_dir).unwrap();
+        fs::create_dir_all(&local_storage_dir).unwrap();
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(&cache_dir.join("data_0"), b"stale-http").unwrap();
+        fs::write(&code_cache_dir.join("js.bin"), b"stale-js").unwrap();
+        fs::write(&local_storage_dir.join("keep.ldb"), b"user-prefs").unwrap();
+        fs::write(ui_dir.join("index.html"), b"<html>v45</html>").unwrap();
+
+        assert!(invalidate_webview_http_cache_if_ui_changed(
+            &wv2_dir,
+            Some(&ui_dir),
+            "5.0.45"
+        ));
+        assert!(!cache_dir.exists());
+        assert!(!code_cache_dir.exists());
+        assert!(local_storage_dir.join("keep.ldb").is_file());
+        assert!(wv2_dir.join("ui_cache_fingerprint.txt").is_file());
+
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(&cache_dir.join("f1"), b"fresh").unwrap();
+        assert!(!invalidate_webview_http_cache_if_ui_changed(
+            &wv2_dir,
+            Some(&ui_dir),
+            "5.0.45"
+        ));
+        assert!(cache_dir.join("f1").is_file());
+
+        assert!(invalidate_webview_http_cache_if_ui_changed(
+            &wv2_dir,
+            Some(&ui_dir),
+            "5.0.46"
+        ));
+        assert!(!cache_dir.exists());
+        assert!(local_storage_dir.join("keep.ldb").is_file());
+
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(&cache_dir.join("f2"), b"same-ver-new-ui").unwrap();
+        fs::write(ui_dir.join("index.html"), b"<html>v46-rebuilt</html>").unwrap();
+        assert!(invalidate_webview_http_cache_if_ui_changed(
+            &wv2_dir,
+            Some(&ui_dir),
+            "5.0.46"
+        ));
+        assert!(!cache_dir.exists());
+        assert!(local_storage_dir.join("keep.ldb").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -141,6 +141,31 @@ fn apply_security_headers(headers: &mut axum::http::HeaderMap, dev_origin: Optio
     }
 }
 
+fn apply_cache_headers(req_path: &str, status: StatusCode, headers: &mut axum::http::HeaderMap) {
+    if headers.contains_key(header::CACHE_CONTROL) {
+        return;
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_html = content_type.to_ascii_lowercase().starts_with("text/html");
+    let is_hashed_asset = req_path.starts_with("/assets/") && status.is_success() && !is_html;
+    if is_hashed_asset {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    } else {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+        );
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        headers.insert(header::EXPIRES, HeaderValue::from_static("0"));
+    }
+}
+
 fn security_reject(code: &'static str) -> axum::response::Response {
     let mut resp = (
         StatusCode::FORBIDDEN,
@@ -155,7 +180,8 @@ async fn localhost_security_middleware(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
-    let is_api = req.uri().path().starts_with("/api");
+    let req_path = req.uri().path().to_string();
+    let is_api = req_path.starts_with("/api");
     let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
     if let Some(h) = host_hdr {
         if !is_loopback_hostname(parse_host_hostname(h)) {
@@ -238,6 +264,7 @@ async fn localhost_security_middleware(
 
     let mut resp = next.run(req).await;
     apply_security_headers(resp.headers_mut(), matched_dev_origin.as_deref());
+    apply_cache_headers(&req_path, resp.status(), resp.headers_mut());
     resp
 }
 
@@ -349,6 +376,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/aliases/batch-delete",
             post(handlers_players::batch_delete_aliases),
         )
+        .route("/aliases/scan-h2n", post(handlers_players::scan_h2n_aliases))
         .route("/aliases/import-h2n", post(handlers_players::import_h2n_aliases))
         .route(
             "/cohorts",
@@ -10374,6 +10402,297 @@ Total pot $1.00 | Rake $0
         assert_eq!(h2n_imp.len(), 1);
         assert_eq!(h2n_imp[0]["name"], "Shared Test Popup (4)");
         assert_eq!(h2n_imp[0]["action"], "renamed");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn h2n_aliases_scan_and_import_merges_duplicates_preserves_id_collisions_and_matches_trimmed_nocase() {
+        fn enc_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut byte = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn enc_bytes(field: u32, val: &[u8], out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 2, out);
+            enc_varint(val.len() as u64, out);
+            out.extend_from_slice(val);
+        }
+        fn enc_i32(field: u32, val: i32, out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 0, out);
+            enc_varint(val as u64, out);
+        }
+        fn mk_alias_bytes(id: i32, name: &str, members: &[(&str, i32)]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for (nick, rid) in members {
+                let mut p = Vec::new();
+                enc_bytes(1, nick.as_bytes(), &mut p);
+                enc_i32(2, *rid, &mut p);
+                enc_bytes(1, &p, &mut body);
+            }
+            let mut top = Vec::new();
+            enc_i32(1, id, &mut top);
+            enc_bytes(2, name.as_bytes(), &mut top);
+            enc_bytes(25, &body, &mut top);
+            let mut root = Vec::new();
+            enc_bytes(107, &top, &mut root);
+            root
+        }
+
+        let tmp = TempDir::new("pd_srv_h2n_aliases");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let db_path = tmp.0.join("aliases_qa.pddb");
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        let hh_file = tmp.0.join("hh.txt");
+        fs::write(
+            &hh_file,
+            "\
+PokerStars Hand #9200001001: Tournament #5500001, $10+$1 USD Hold'em No Limit - Level I (10/20) - 2026/11/28 12:00:00 ET
+Table '5500001 1' 6-max Seat #1 is the button
+Seat 1: HeroAlpha (1500 in chips)
+Seat 2: VillainOne (1500 in chips)
+Seat 3: VillainTwo (1500 in chips)
+VillainOne: posts small blind 10
+VillainTwo: posts big blind 20
+*** HOLE CARDS ***
+Dealt to HeroAlpha [As Kd]
+HeroAlpha: raises 40 to 60
+VillainOne: folds
+VillainTwo: folds
+Uncalled bet (40) returned to HeroAlpha
+HeroAlpha collected 50 from pot
+*** SUMMARY ***
+Total pot 50 | Rake 0
+",
+        )
+        .unwrap();
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+
+        let h2n_cfg = tmp.0.join("h2n_cfg");
+        let aliases_dir = h2n_cfg.join("Aliases");
+        fs::create_dir_all(aliases_dir.join("SubA")).unwrap();
+        fs::create_dir_all(aliases_dir.join("SubB")).unwrap();
+
+        fs::write(
+            aliases_dir.join("SubA").join("Club-PS[10].alias"),
+            mk_alias_bytes(10, "Club-PS", &[("heroalpha ", 10), ("GhostPlayer", 10)]),
+        )
+        .unwrap();
+        fs::write(
+            aliases_dir.join("SubB").join("Club-PS[20].alias"),
+            mk_alias_bytes(20, "Club-PS", &[("VillainOne", 10), ("HeroAlpha", 10)]),
+        )
+        .unwrap();
+        fs::write(
+            aliases_dir.join("Club_GG[42].alias"),
+            mk_alias_bytes(42, "Club GG", &[("UnseenGG", 10)]),
+        )
+        .unwrap();
+        fs::write(
+            aliases_dir.join("Club_paren[42].aliasl"),
+            mk_alias_bytes(42, "Club(GG)", &[("KingWpn", 62)]),
+        )
+        .unwrap();
+
+        let scan1 = http_request(
+            addr,
+            "POST",
+            "/api/aliases/scan-h2n",
+            Some(&serde_json::json!({ "config_path": h2n_cfg.display().to_string() })),
+        )
+        .await;
+        assert_eq!(scan1.status, 200);
+        let s1 = scan1.json();
+        assert_eq!(s1["alias_files"], 4);
+        assert_eq!(s1["db_loaded"], true);
+        let a1 = s1["aliases"].as_array().unwrap();
+        assert_eq!(a1.len(), 3, "expected 3 consolidated aliases, got {:?}", a1);
+        let club_ps = a1.iter().find(|x| x["name"] == "Club-PS").unwrap();
+        assert_eq!(club_ps["file_count"], 2);
+        assert_eq!(club_ps["player_count"], 3);
+        assert_eq!(club_ps["matched_players"], 2);
+        assert_eq!(club_ps["total_hands"], 2);
+        assert!(a1.iter().any(|x| x["name"] == "Club GG"));
+        assert!(a1.iter().any(|x| x["name"] == "Club(GG)"));
+
+        // Verify fresh scan (zero stale cache) sees newly created .alias file immediately
+        fs::write(
+            aliases_dir.join("BrandNew[99].alias"),
+            mk_alias_bytes(99, "BrandNew", &[("VillainTwo", 10)]),
+        )
+        .unwrap();
+        let scan2 = http_request(
+            addr,
+            "POST",
+            "/api/aliases/scan-h2n",
+            Some(&serde_json::json!({ "config_path": h2n_cfg.display().to_string() })),
+        )
+        .await;
+        assert_eq!(scan2.status, 200);
+        let a2 = scan2.json()["aliases"].as_array().unwrap().clone();
+        assert_eq!(a2.len(), 4);
+        let brand_new = a2.iter().find(|x| x["name"] == "BrandNew").unwrap();
+        assert_eq!(brand_new["matched_players"], 1);
+        assert_eq!(brand_new["total_hands"], 1);
+
+        // Import all 4 and verify merged members & room 62 -> wpn
+        let imp_al = http_request(
+            addr,
+            "POST",
+            "/api/aliases/import-h2n",
+            Some(&serde_json::json!({
+                "config_path": h2n_cfg.display().to_string(),
+                "alias_names": []
+            })),
+        )
+        .await;
+        assert_eq!(imp_al.status, 200);
+        assert_eq!(imp_al.json()["imported"], 4);
+
+        let list_res = http_request(addr, "GET", "/api/aliases", None).await;
+        assert_eq!(list_res.status, 200);
+        let saved = list_res.json()["aliases"].as_array().unwrap().clone();
+        assert_eq!(saved.len(), 4);
+        let saved_ps = saved.iter().find(|x| x["name"] == "Club-PS").unwrap();
+        assert_eq!(saved_ps["matched_members"], 2);
+        assert_eq!(saved_ps["total_hands"], 2);
+        assert_eq!(saved_ps["members"].as_array().unwrap().len(), 3);
+        let saved_paren = saved.iter().find(|x| x["name"] == "Club(GG)").unwrap();
+        assert_eq!(saved_paren["members"][0]["room"], "wpn");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn static_ui_and_api_cache_headers_prevent_stale_index_html() {
+        fn header_value<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
+            headers.lines().skip(1).find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.trim().eq_ignore_ascii_case(name) {
+                    Some(v.trim())
+                } else {
+                    None
+                }
+            })
+        }
+
+        let tmp = TempDir::new("pd_srv_cache_headers");
+        let ui_dir = tmp.0.join("ui_dist");
+        let assets_dir = ui_dir.join("assets");
+        fs::create_dir_all(&assets_dir).unwrap();
+        fs::write(
+            ui_dir.join("index.html"),
+            "<!doctype html><html><body><script type=\"module\" src=\"/assets/index-TESTHASH.js\"></script></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("index-TESTHASH.js"),
+            "console.log('test-bundle');",
+        )
+        .unwrap();
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: Some(ui_dir),
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let app = build_router(state);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        for path in ["/", "/index.html", "/?window=popup&popup_id=1"] {
+            let res = http_request(addr, "GET", path, None).await;
+            assert_eq!(res.status, 200, "unexpected status for {path}");
+            assert_eq!(
+                header_value(&res.headers, "cache-control"),
+                Some("no-store, no-cache, must-revalidate"),
+                "wrong cache-control for {path}: {}",
+                res.headers
+            );
+            assert_eq!(
+                header_value(&res.headers, "pragma"),
+                Some("no-cache"),
+                "missing pragma for {path}"
+            );
+            assert_eq!(
+                header_value(&res.headers, "expires"),
+                Some("0"),
+                "missing expires for {path}"
+            );
+        }
+
+        let asset_res = http_request(addr, "GET", "/assets/index-TESTHASH.js", None).await;
+        assert_eq!(asset_res.status, 200);
+        assert_eq!(
+            header_value(&asset_res.headers, "cache-control"),
+            Some("public, max-age=31536000, immutable"),
+            "hashed asset should allow immutable caching: {}",
+            asset_res.headers
+        );
+
+        let missing_asset = http_request(addr, "GET", "/assets/missing-OLDHASH.js", None).await;
+        assert_eq!(
+            header_value(&missing_asset.headers, "cache-control"),
+            Some("no-store, no-cache, must-revalidate"),
+            "SPA HTML fallback under /assets/ must never be cached as immutable: {}",
+            missing_asset.headers
+        );
+
+        let health_res = http_request(addr, "GET", "/api/health", None).await;
+        assert_eq!(health_res.status, 200);
+        assert_eq!(
+            header_value(&health_res.headers, "cache-control"),
+            Some("no-store, no-cache, must-revalidate"),
+            "API JSON must never be cached: {}",
+            health_res.headers
+        );
 
         srv_handle.abort();
     }

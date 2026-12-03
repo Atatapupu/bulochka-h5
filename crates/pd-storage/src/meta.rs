@@ -1030,10 +1030,24 @@ impl MetaStore {
 
     pub fn resolve_player_id(&self, room_id: u8, name: &str) -> Result<Option<u64>> {
         let conn = self.conn();
+        if let Some(pid) = conn
+            .query_row(
+                "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 LIMIT 1",
+                params![room_id as i64, name],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(pid as u64));
+        }
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
         let pid: Option<i64> = conn
             .query_row(
-                "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2",
-                params![room_id as i64, name],
+                "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+                params![room_id as i64, trimmed],
                 |r| r.get(0),
             )
             .optional()?;

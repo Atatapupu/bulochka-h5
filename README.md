@@ -45,6 +45,17 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 ---
 
+## What's New in `v5.0.46`
+
+- **Pots, Positions & Stacks Report:** Fixed `EV bb` column header sorting (now sorts by `EV bb` instead of `EV Δ`), added an optional `EV Δ` column, and made the `Total` row clickable to inspect & sort hands across all positions.
+- **Hand Replayer Start State:** Mandatory opening posts (antes, blinds, straddles, dead blinds, splash) now collapse into initial `Step 0 / N` at the left edge of the scrubber so replay starts cleanly at the first real decision.
+- **Inline Raw Hand Toggle:** Added a one-click `Raw` toggle next to `Copy` inside `PlainHandCard` to inspect selectable raw hand history text inline and return to the structured card.
+- **H2N3 `.alias` Import Improvements:** Added `.aliasl` support, preserved distinct aliases sharing the same internal ID, merged duplicate-name `.alias` files without overwrite loss, added fast fresh `Aliases/` scanning (`POST /api/aliases/scan-h2n`), mapped `PokerKing (62)` to WPN, and added trimmed case-insensitive within-room player matching.
+- **Independent Detached Popup Windows:** Removed `Sync Tabs` / `BroadcastChannel` tab coupling so detached popup windows stay 100% independent.
+- **Reliable UI Refresh After Updates:** Added strict `Cache-Control: no-store` headers on HTML/API responses, automatic WebView2 HTTP/bytecode cache invalidation on app version or `index.html` change (preserving `Local Storage`), and MSI `CompanionFile` + stale legacy asset cleanup on upgrades.
+
+---
+
 ## What's New in `v5.0.45`
 
 - **StatBuilder Sizing Ranges Preserved & Editable (`size_ranges_bp`):** Loading and saving custom stats in StatBuilder now preserves all multi-interval sizing rules (`size_ranges_bp`), renders and edits `OR` sizing ranges directly in the builder, and normalizes legacy sizing basis aliases cleanly.

@@ -3,7 +3,7 @@ use crate::dto::{
     SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::handlers_players::get_or_scan_h2n_catalog;
+use crate::handlers_players::{consolidate_h2n_alias_entries, get_or_scan_h2n_catalog};
 use crate::state::{sanitize_imported_popup, AppState, CachedPopup, CachedPopupListMeta, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
@@ -151,12 +151,12 @@ async fn run_h2n_scan(state: Arc<AppState>, path_opt: Option<String>) -> ApiResu
             })
             .collect();
 
-        let aliases: Vec<H2nAliasSummaryDto> = catalog
-            .aliases
-            .values()
+        let consolidated_aliases = consolidate_h2n_alias_entries(&catalog.alias_entries);
+        let aliases: Vec<H2nAliasSummaryDto> = consolidated_aliases
+            .into_iter()
             .map(|a| H2nAliasSummaryDto {
-                id: a.header.id,
-                name: strip_nul(&a.header.name),
+                id: a.id,
+                name: a.name,
                 player_count: a.players.len(),
             })
             .collect();

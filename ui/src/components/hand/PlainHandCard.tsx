@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Check, Copy, Image as ImageIcon, Sparkles } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, Check, Copy, FileText, Image as ImageIcon, Sparkles } from 'lucide-react';
 import { api } from '../../api/client';
 import type { HandDetailResponse, PlainStreetItem } from '../../api/types';
 import { useI18n } from '../../i18n';
@@ -45,6 +45,11 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
 }) => {
   const { lang, tr } = useI18n();
   const [copiedKey, setCopiedKey] = useState<'raw' | 'png' | null>(null);
+  const [showRaw, setShowRaw] = useState(false);
+
+  useEffect(() => {
+    setShowRaw(false);
+  }, [hand.hand_uid]);
   const playersWord = (n: number) =>
     lang === 'en' ? (n === 1 ? 'player' : 'players') : ruPlural(n, 'игрок', 'игрока', 'игроков');
   const foldsWord = (n: number) =>
@@ -357,7 +362,30 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
   return (
     <div className="h2n-card-wrap">
       <div className="h2n-card-scroll">
-        <div className="h2n-card">
+        {showRaw && rawSource.trim() ? (
+          <div className="h2n-raw-pane">
+            <div className="h2n-raw-head">
+              <span className="dim" style={{ fontSize: 12, fontWeight: 600 }}>
+                {hand.raw_text && hand.raw_text.trim().length > 0
+                  ? tr('Оригинал раздачи', 'Original Hand History')
+                  : tr('Восстановленный HH (без сырого текста)', 'Exported HH (no raw text stored)')}
+              </span>
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                onClick={() => setShowRaw(false)}
+              >
+                <ArrowLeft size={12} />
+                {tr('Карточка', 'Card')}
+              </button>
+            </div>
+            <pre className="h2n-raw-pre h2n-raw-pre-full">{rawSource}</pre>
+          </div>
+        ) : null}
+        <div
+          className="h2n-card"
+          style={showRaw && rawSource.trim() ? { display: 'none' } : undefined}
+        >
         {/* Header (no duplicate #hand_uid — already in modal title badge!) */}
         <div className="h2n-top">
           <div className="h2n-top-line1">
@@ -618,6 +646,21 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         >
           {copiedKey === 'raw' ? <Check size={14} /> : <Copy size={14} />}
           {tr('Копировать', 'Copy')}
+        </button>
+        <button
+          type="button"
+          className={`pd-btn sm ${showRaw ? 'active' : 'ghost'}`}
+          style={{ flex: 'none', padding: '0 10px' }}
+          aria-pressed={showRaw}
+          disabled={!rawSource.trim()}
+          onClick={() => setShowRaw((v) => !v)}
+          title={tr(
+            'Показать оригинальный текст раздачи прямо здесь',
+            'Show original raw hand history text inline'
+          )}
+        >
+          <FileText size={13} />
+          {tr('Оригинал', 'Raw')}
         </button>
         <button
           type="button"

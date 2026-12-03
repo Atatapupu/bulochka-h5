@@ -29,6 +29,7 @@ import {
 import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
+import { getReplayStartStepIdx, isOpeningSetupAction } from './replayerSteps';
 
 export interface ReplayerHandNav {
   index: number;
@@ -265,17 +266,49 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     };
   }, []);
 
+  const minStepIdx = useMemo(() => getReplayStartStepIdx(hand.steps), [hand.steps]);
+  const maxStepIdx = hand.steps.length - 1;
+  const totalActionSteps = Math.max(0, maxStepIdx - minStepIdx);
+
+  const openingSetupKind = useMemo<'blinds_antes' | 'blinds' | 'antes' | null>(() => {
+    if (minStepIdx < 0) return null;
+    const setupSteps = hand.steps.slice(0, minStepIdx + 1);
+    const hasAntes =
+      hand.ante > 0 ||
+      setupSteps.some((s) => {
+        const a = s.action.toLowerCase();
+        return a === 'post_ante' || a === 'ante';
+      });
+    const hasBlinds =
+      hand.bb > 0 ||
+      setupSteps.some((s) => {
+        const a = s.action.toLowerCase();
+        return (
+          a === 'post_sb' ||
+          a === 'post_bb' ||
+          a === 'post_straddle' ||
+          a === 'post_dead' ||
+          a === 'post_auto_allin'
+        );
+      });
+    if (hasAntes && hasBlinds) return 'blinds_antes';
+    if (hasBlinds) return 'blinds';
+    if (hasAntes) return 'antes';
+    return null;
+  }, [hand.steps, hand.ante, hand.bb, minStepIdx]);
+
   React.useEffect(() => {
     if (!playing) return;
-    if (stepIdx >= hand.steps.length - 1) {
+    const effectiveCur = Math.max(minStepIdx, Math.min(stepIdx, maxStepIdx));
+    if (effectiveCur >= maxStepIdx) {
       setPlaying(false);
       return;
     }
     const id = window.setInterval(() => {
-      onStepChange(Math.min(hand.steps.length - 1, stepIdx + 1));
+      onStepChange(Math.min(maxStepIdx, effectiveCur + 1));
     }, 900);
     return () => window.clearInterval(id);
-  }, [playing, stepIdx, hand.steps.length, onStepChange]);
+  }, [playing, stepIdx, minStepIdx, maxStepIdx, onStepChange]);
 
   const feltVariant = feltVariantForFormat(hand.format);
 
@@ -289,7 +322,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
   const streetStarts = useMemo(() => {
     const map: Record<'preflop' | 'flop' | 'turn' | 'river', number | null> = {
-      preflop: hand.steps.length > 0 ? 0 : null,
+      preflop: hand.steps.length > 0 ? minStepIdx : null,
       flop: null,
       turn: null,
       river: null,
@@ -301,10 +334,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       if (k === 'river' && map.river === null) map.river = i;
     });
     return map;
-  }, [hand.steps]);
+  }, [hand.steps, minStepIdx]);
 
   const snapshot = useMemo(() => {
-    const clampedIdx = Math.max(-1, Math.min(stepIdx, hand.steps.length - 1));
+    const clampedIdx = Math.max(minStepIdx, Math.min(stepIdx, maxStepIdx));
     const curStep: HandStepDto | null = clampedIdx >= 0 ? hand.steps[clampedIdx] : null;
     const activeStreet = (curStep?.street ?? 'preflop').toLowerCase();
 
@@ -435,7 +468,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       visibleBoards,
       isFinalStep,
     };
-  }, [hand, stepIdx]);
+  }, [hand, stepIdx, minStepIdx, maxStepIdx]);
 
   const isTournament =
     hand.format === 'mtt' ||
@@ -583,9 +616,9 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
           wheelLockRef.current = now;
           setPlaying(false);
           if (e.deltaY > 0) {
-            onStepChange(Math.min(hand.steps.length - 1, snapshot.clampedIdx + 1));
+            onStepChange(Math.min(maxStepIdx, snapshot.clampedIdx + 1));
           } else {
-            onStepChange(Math.max(0, snapshot.clampedIdx - 1));
+            onStepChange(Math.max(minStepIdx, snapshot.clampedIdx - 1));
           }
         }}
       >
@@ -657,7 +690,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
               curStep?.action === 'deal_flop' ||
               curStep?.action === 'deal_turn' ||
               curStep?.action === 'deal_river';
-            const isTurn = !isDealCur && curStep?.actor_seat_no === s.seat_no;
+            const isSetupCur =
+              snapshot.clampedIdx <= minStepIdx ||
+              Boolean(curStep && isOpeningSetupAction(curStep.action));
+            const isTurn = !isDealCur && !isSetupCur && curStep?.actor_seat_no === s.seat_no;
             const isWinner =
               snapshot.isFinalStep && (s.net > 0 || (st.wonAmount > 0 && s.net >= 0));
             const showCards =
@@ -674,11 +710,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
             const lastAct = st.lastAction;
             const actKind = (lastAct?.action || '').toLowerCase();
-            const actIsBlind =
-              actKind === 'post_sb' ||
-              actKind === 'post_bb' ||
-              actKind === 'post_ante' ||
-              actKind === 'post_dead';
+            const actIsBlind = isOpeningSetupAction(actKind);
             const hasFeltBet = st.streetBet > 0 && !snapshot.isFinalStep;
             // Do NOT duplicate bet/raise chip label under plate when the bet chip is already on the felt!
             const showActionTag =
@@ -780,9 +812,31 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       </div>
 
       {/* Bottom Controls: Caption + Scrubber + Street Stepper (100% Russian) */}
+      {(() => {
+        const isInitialSetup = snapshot.clampedIdx <= minStepIdx || !curStep;
+        const openingLabel =
+          openingSetupKind === 'blinds_antes'
+            ? tr('Блайнды и анте выставлены', 'Blinds & antes posted')
+            : openingSetupKind === 'blinds'
+              ? tr('Блайнды выставлены', 'Blinds posted')
+              : openingSetupKind === 'antes'
+                ? tr('Анте выставлены', 'Antes posted')
+                : null;
+        const relStep = Math.max(0, snapshot.clampedIdx - minStepIdx);
+        return (
       <div className="tbl-controls">
         <div className="tbl-caption-bar">
-          {curStep ? (
+          {isInitialSetup ? (
+            openingLabel ? (
+              <>
+                <span className="dim">{streetLabelRu('preflop', lang)}</span>
+                <span>·</span>
+                <span className="dim">{openingLabel}</span>
+              </>
+            ) : (
+              <span className="dim">{tr('Начало раздачи', 'Start of hand')}</span>
+            )
+          ) : curStep ? (
             curStep.action === 'deal_flop' ||
             curStep.action === 'deal_turn' ||
             curStep.action === 'deal_river' ? (
@@ -858,19 +912,20 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
         <div className="tbl-scrubber-row">
           <span className="tbl-step-count">
-            {tr('Шаг', 'Step')} <b>{Math.max(1, snapshot.clampedIdx + 1)}</b> / {Math.max(1, hand.steps.length)}
+            {tr('Шаг', 'Step')} <b>{relStep}</b> / {totalActionSteps}
           </span>
           <input
             type="range"
             className="tbl-range"
-            min={0}
-            max={Math.max(0, hand.steps.length - 1)}
-            value={Math.max(0, snapshot.clampedIdx)}
+            min={minStepIdx}
+            max={Math.max(minStepIdx, maxStepIdx)}
+            value={snapshot.clampedIdx}
+            disabled={totalActionSteps <= 0}
             style={
               {
                 '--scrubber-ratio':
-                  hand.steps.length > 1
-                    ? Math.max(0, snapshot.clampedIdx) / (hand.steps.length - 1)
+                  totalActionSteps > 0
+                    ? relStep / totalActionSteps
                     : 0,
               } as React.CSSProperties
             }
@@ -884,7 +939,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             type="button"
             className={`tbl-auto-btn ${playing ? 'playing' : ''}`}
             onClick={() => setPlaying((p) => !p)}
-            disabled={hand.steps.length <= 1}
+            disabled={totalActionSteps <= 0}
           >
             {playing ? <Pause size={15} /> : <Play size={15} />}
             {playing ? tr('Пауза', 'Pause') : tr('Авто', 'Auto')}
@@ -948,10 +1003,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                 type="button"
                 className="tbl-step-btn"
                 title={tr('Предыдущее действие (← или колесо мыши вверх)', 'Previous action (← or scroll up)')}
-                disabled={snapshot.clampedIdx <= 0}
+                disabled={snapshot.clampedIdx <= minStepIdx}
                 onClick={() => {
                   setPlaying(false);
-                  onStepChange(Math.max(0, snapshot.clampedIdx - 1));
+                  onStepChange(Math.max(minStepIdx, snapshot.clampedIdx - 1));
                 }}
               >
                 <ChevronLeft size={19} />
@@ -962,10 +1017,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                 type="button"
                 className="tbl-step-btn primary"
                 title={tr('Следующее действие (→ или колесо мыши вниз)', 'Next action (→ or scroll down)')}
-                disabled={snapshot.clampedIdx >= hand.steps.length - 1}
+                disabled={snapshot.clampedIdx >= maxStepIdx}
                 onClick={() => {
                   setPlaying(false);
-                  onStepChange(Math.min(hand.steps.length - 1, snapshot.clampedIdx + 1));
+                  onStepChange(Math.min(maxStepIdx, snapshot.clampedIdx + 1));
                 }}
               >
                 <span>{tr('Вперёд', 'Next')}</span>
@@ -1042,6 +1097,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
           </div>
         </div>
       </div>
+        );
+      })()}
     </div>
   );
 };

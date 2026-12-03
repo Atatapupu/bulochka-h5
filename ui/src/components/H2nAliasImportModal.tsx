@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Download, FolderOpen, FolderSearch, Search } from 'lucide-react';
 import { api } from '../api/client';
-import type { H2nScanAliasSummary } from '../api/types';
+import type { ScanH2nAliasItemDto, ScanH2nAliasesResponse } from '../api/types';
 import { useI18n } from '../i18n';
 import { cleanPath, fmtInt } from '../utils/format';
 import { Modal } from './Modal';
@@ -25,10 +25,11 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
 }) => {
   const { tr } = useI18n();
   const [configPath, setConfigPath] = useState(h2nConfigPath);
-  const [aliases, setAliases] = useState<H2nScanAliasSummary[] | null>(null);
+  const [scanInfo, setScanInfo] = useState<ScanH2nAliasesResponse | null>(null);
   const [scanning, setScanning] = useState(false);
   const [importing, setImporting] = useState(false);
   const [search, setSearch] = useState('');
+  const [filterMode, setFilterMode] = useState<'all' | 'with_hands'>('all');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
   const autoScannedRef = useRef(false);
@@ -45,10 +46,14 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
       setScanning(true);
       setError(null);
       try {
-        const res = await api.scanH2nConfig(target);
+        const res = await api.scanH2nAliases(target);
         const list = res.aliases ?? [];
-        setAliases(list);
-        setSelected(new Set(list.map((a) => a.name)));
+        setScanInfo(res);
+        setFilterMode('all');
+        const withHands = res.db_loaded
+          ? list.filter((a) => a.total_hands > 0).map((a) => a.name)
+          : [];
+        setSelected(new Set(withHands));
         lastClickedIdxRef.current = null;
         if (onChangeH2nConfigPath && target !== h2nConfigPath.trim()) {
           onChangeH2nConfigPath(target);
@@ -77,12 +82,26 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
     }
   }, [open, configPath, handleScan]);
 
+  const aliases: ScanH2nAliasItemDto[] | null = scanInfo ? scanInfo.aliases : null;
+  const withHandsCount = useMemo(
+    () => (aliases ? aliases.filter((a) => a.total_hands > 0).length : 0),
+    [aliases]
+  );
+
   const filtered = useMemo(() => {
     if (!aliases) return [];
     const q = search.trim().toLowerCase();
-    if (!q) return aliases;
-    return aliases.filter((a) => a.name.toLowerCase().includes(q));
-  }, [aliases, search]);
+    return aliases.filter((a) => {
+      if (filterMode === 'with_hands' && scanInfo?.db_loaded && a.total_hands <= 0) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        a.name.toLowerCase().includes(q) ||
+        a.sample_players.some((p) => p.toLowerCase().includes(q))
+      );
+    });
+  }, [aliases, filterMode, scanInfo?.db_loaded, search]);
 
   const toggleRow = (idx: number, name: string, shiftKey: boolean) => {
     setSelected((prev) => {
@@ -163,7 +182,7 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
       <div className="form-grid">
         <div className="form-row">
           <label htmlFor="h2n-alias-config-path">
-            {tr('Папка Hand2Note 3 Config', 'Hand2Note 3 Config folder')}
+            {tr('Папка Hand2Note 3 Config (или Aliases)', 'Hand2Note 3 Config (or Aliases) folder')}
           </label>
           <div className="form-inline">
             <input
@@ -220,8 +239,36 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
           <div style={{ color: 'var(--a-allin)', fontSize: 12.5 }}>{error}</div>
         ) : null}
 
-        {aliases ? (
+        {scanInfo && aliases ? (
           <>
+            <div className="form-inline" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 6 }}>
+              <span className="dim" style={{ fontSize: 12 }}>
+                {tr(
+                  `Найдено: ${fmtInt(aliases.length)} (из ${fmtInt(scanInfo.alias_files)} ф.) · ${Math.round(scanInfo.scan_ms)} мс`,
+                  `Found: ${fmtInt(aliases.length)} (from ${fmtInt(scanInfo.alias_files)} files) · ${Math.round(scanInfo.scan_ms)} ms`
+                )}
+                {scanInfo.failures > 0 ? ` · ${tr('ошибок:', 'errors:')} ${scanInfo.failures}` : ''}
+              </span>
+              {scanInfo.db_loaded ? (
+                <div className="pd-seg" role="group" aria-label={tr('Фильтр алиасов', 'Filter aliases')}>
+                  <button
+                    type="button"
+                    aria-pressed={filterMode === 'all'}
+                    onClick={() => setFilterMode('all')}
+                  >
+                    {tr('Все', 'All')} ({fmtInt(aliases.length)})
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={filterMode === 'with_hands'}
+                    onClick={() => setFilterMode('with_hands')}
+                  >
+                    {tr('С руками в базе', 'Matched in DB')} ({fmtInt(withHandsCount)})
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
             <div className="form-inline" style={{ justifyContent: 'space-between' }}>
               <div style={{ position: 'relative', flex: '1 1 200px', display: 'flex', alignItems: 'center' }}>
                 <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)' }} />
@@ -233,7 +280,7 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
                     setSearch(e.target.value);
                     lastClickedIdxRef.current = null;
                   }}
-                  placeholder={tr('Фильтр по названию…', 'Filter aliases…')}
+                  placeholder={tr('Поиск по названию алиаса или нику…', 'Search by alias name or player nick…')}
                 />
               </div>
               <div style={{ display: 'inline-flex', gap: 6 }}>
@@ -266,7 +313,7 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
               <div className="pd-empty">
                 {aliases.length === 0
                   ? tr('В выбранной папке файлы .alias не найдены.', 'No .alias files found in this folder.')
-                  : tr('Ни один алиас не подходит под фильтр.', 'No aliases match the search.')}
+                  : tr('Ни один алиас не подходит под фильтр.', 'No aliases match the filter.')}
               </div>
             ) : (
               <div
@@ -284,7 +331,7 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
                   const isChecked = selected.has(a.name);
                   return (
                     <div
-                      key={`${a.id}:${a.name}`}
+                      key={`${a.name}:${a.id}`}
                       style={{
                         display: 'flex',
                         alignItems: 'center',
@@ -303,7 +350,7 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
                         toggleRow(idx, a.name, e.shiftKey);
                       }}
                     >
-                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 auto' }}>
                         <input
                           type="checkbox"
                           checked={isChecked}
@@ -314,19 +361,54 @@ export const H2nAliasImportModal: React.FC<H2nAliasImportModalProps> = ({
                           }}
                           onChange={() => {}}
                         />
-                        <b
-                          style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            whiteSpace: 'nowrap',
-                          }}
-                        >
-                          {a.name}
-                        </b>
-                      </span>
-                      <span className="pd-badge num">
-                        {fmtInt(a.player_count)} {tr('игр.', 'players')}
-                      </span>
+                        <div style={{ display: 'grid', gap: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                            <b
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {a.name}
+                            </b>
+                            {a.already_imported ? (
+                              <span className="pd-badge" style={{ fontSize: 10, flex: 'none' }}>
+                                {tr('в H2N5', 'imported')}
+                              </span>
+                            ) : null}
+                          </div>
+                          {a.sample_players.length > 0 || a.file_count > 1 ? (
+                            <span
+                              className="faint"
+                              style={{
+                                fontSize: 11,
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {a.sample_players.slice(0, 3).join(', ')}
+                              {a.player_count > 3 ? ` +${a.player_count - 3}` : ''}
+                              {a.file_count > 1
+                                ? ` · ${tr(`объединено ${a.file_count} ф.`, `merged ${a.file_count} files`)}`
+                                : ''}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: 'none' }}>
+                        <span className="pd-badge num">
+                          {scanInfo.db_loaded
+                            ? `${fmtInt(a.matched_players)}/${fmtInt(a.player_count)} ${tr('игр.', 'players')}`
+                            : `${fmtInt(a.player_count)} ${tr('игр.', 'players')}`}
+                        </span>
+                        {a.total_hands > 0 ? (
+                          <span className="pd-badge gold num">
+                            {fmtInt(a.total_hands)} {tr('рук', 'hands')}
+                          </span>
+                        ) : null}
+                      </div>
                     </div>
                   );
                 })}

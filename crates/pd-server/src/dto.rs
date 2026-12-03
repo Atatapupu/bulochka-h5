@@ -114,7 +114,7 @@ pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
         10 => Room::PokerStars,
         13 => Room::IPoker,
         14 => Room::Poker888,
-        15 => Room::Wpn,
+        15 | 62 => Room::Wpn,
         16 => Room::GGPoker,
         21 | 39 | 40 | 80 => Room::Chico,
         89 => Room::Suprema,

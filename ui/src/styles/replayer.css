@@ -617,8 +617,8 @@
   border-top: 1px solid var(--line);
   background: var(--panel);
   display: flex;
-  flex-wrap: nowrap;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
 }
 
 .h2n-footer .pd-btn {
@@ -629,6 +629,13 @@
 
 .h2n-raw-wrap {
   border-top: 1px solid var(--line);
+  background: var(--surface-code);
+}
+
+.h2n-raw-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
   background: var(--surface-code);
 }
 
@@ -653,6 +660,13 @@
   word-break: break-word;
   max-height: 280px;
   overflow-y: auto;
+}
+
+.h2n-raw-pre-full {
+  max-height: none;
+  flex: 1 1 auto;
+  user-select: text;
+  cursor: text;
 }
 
 /* ============================================================================

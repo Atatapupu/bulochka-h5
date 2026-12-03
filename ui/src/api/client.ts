@@ -86,6 +86,7 @@ import type {
   ResearchPresetDto,
   ResearchRunDetail,
   ResearchRunSummary,
+  ScanH2nAliasesResponse,
   ScriptRunResponse,
   SizingBucketsConfig,
   StartBrowserAuthResponse,
@@ -437,6 +438,12 @@ export const api = {
     requestJson<BatchDeleteAliasesResponse>('/api/aliases/batch-delete', {
       method: 'POST',
       body: JSON.stringify({ alias_ids: aliasIds }),
+    }),
+
+  scanH2nAliases: (configPath?: string) =>
+    requestJson<ScanH2nAliasesResponse>('/api/aliases/scan-h2n', {
+      method: 'POST',
+      body: JSON.stringify({ config_path: configPath?.trim() || null }),
     }),
 
   importH2nAliases: (configPath: string, aliasNames: string[] = []) =>

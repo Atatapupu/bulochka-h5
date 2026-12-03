@@ -64,7 +64,6 @@ interface PopupsViewProps {
   initialPageId?: string | null;
   initialZoom?: ZoomMode | null;
   activeDbPath?: string | null;
-  syncTabsEnabled?: boolean;
   onDetachPopup?: (ctx: { popupId: number; pageId: string | null; zoom: ZoomMode }) => void;
   dbLoaded?: boolean;
   subjectReady?: boolean;
@@ -1416,7 +1415,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   initialPageId = null,
   initialZoom = null,
   activeDbPath = null,
-  syncTabsEnabled = true,
   onDetachPopup,
   dbLoaded = true,
   subjectReady = true,
@@ -1459,82 +1457,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   );
   const detachedInitUsedRef = useRef(false);
   const initialPageAppliedRef = useRef(false);
-  const instanceIdRef = useRef<string>(
-    `pv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
-  );
-  const broadcastRef = useRef<BroadcastChannel | null>(null);
-  const activePopupIdRef = useRef<number | null>(activePopupId);
-  activePopupIdRef.current = activePopupId;
-  const popupDetailRef = useRef<PopupDetailDto | null>(popupDetail);
-  popupDetailRef.current = popupDetail;
 
-  const selectPageFromUser = useCallback(
-    (pageId: string) => {
-      setActivePageId(pageId);
-      const pid = activePopupIdRef.current;
-      if (syncTabsEnabled === false || pid == null || typeof BroadcastChannel === 'undefined') {
-        return;
-      }
-      try {
-        const ch = broadcastRef.current ?? new BroadcastChannel('h2n5:popup-sync');
-        broadcastRef.current = ch;
-        ch.postMessage({
-          type: 'select_page',
-          popupId: pid,
-          pageId,
-          sender: instanceIdRef.current,
-        });
-      } catch {
-        // ignore BroadcastChannel errors in restricted webviews
-      }
-    },
-    [syncTabsEnabled]
-  );
-
-  useEffect(() => {
-    if (syncTabsEnabled === false || typeof BroadcastChannel === 'undefined') {
-      if (broadcastRef.current) {
-        broadcastRef.current.close();
-        broadcastRef.current = null;
-      }
-      return;
-    }
-    const ch = new BroadcastChannel('h2n5:popup-sync');
-    broadcastRef.current = ch;
-    const onMsg = (ev: MessageEvent) => {
-      const msg = ev.data as {
-        type?: string;
-        popupId?: number;
-        pageId?: string;
-        sender?: string;
-      } | null;
-      if (
-        !msg ||
-        msg.type !== 'select_page' ||
-        msg.sender === instanceIdRef.current ||
-        typeof msg.popupId !== 'number' ||
-        typeof msg.pageId !== 'string'
-      ) {
-        return;
-      }
-      const curId = activePopupIdRef.current;
-      const curDetail = popupDetailRef.current;
-      if (
-        curId != null &&
-        msg.popupId === curId &&
-        curDetail?.popup_id === curId &&
-        curDetail.pages.some((p) => p.id === msg.pageId)
-      ) {
-        setActivePageId(msg.pageId);
-      }
-    };
-    ch.addEventListener('message', onMsg);
-    return () => {
-      ch.removeEventListener('message', onMsg);
-      if (broadcastRef.current === ch) broadcastRef.current = null;
-      ch.close();
-    };
-  }, [syncTabsEnabled]);
+  const selectPageFromUser = useCallback((pageId: string) => {
+    setActivePageId(pageId);
+  }, []);
   const [localPopupRev, setLocalPopupRev] = useState(0);
   const pendingAddedPageRef = useRef<{ popupId: number; pageId: string } | null>(null);
   const [popupSearch, setPopupSearch] = useState('');

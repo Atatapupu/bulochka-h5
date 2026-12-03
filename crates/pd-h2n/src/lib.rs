@@ -21,9 +21,10 @@ pub use compiler::{
     CompiledH2nFilter, CompiledPopupBundle, FilterCompileNotes,
 };
 pub use config_importer::{
-    import_hud_from_config, import_popup_from_config, scan_h2n3_config,
-    scan_h2n3_config_with_options, CatalogProfileEntry, CollisionDiagnostic, ConfigImportError,
-    ConfigScanStats, H2nConfigCatalog, IndexedStatFile, ScanFailure, ScanOptions,
+    import_hud_from_config, import_popup_from_config, resolve_h2n_aliases_dir, scan_h2n3_aliases_dir,
+    scan_h2n3_config, scan_h2n3_config_with_options, CatalogAliasEntry, CatalogProfileEntry,
+    CollisionDiagnostic, ConfigImportError, ConfigScanStats, H2nConfigCatalog, IndexedStatFile,
+    ScanFailure, ScanOptions,
 };
 pub use crypto::{
     decrypt_h2n_bytes, is_locked_extension, is_valid_protobuf, resolve_h2n_payload, CryptoError,
@@ -2317,5 +2318,80 @@ mod tests {
             err.contains("bogus_metric"),
             "expected invalid display_metric error message, got: {err}"
         );
+    }
+
+    #[test]
+    fn scan_h2n3_aliases_dir_preserves_id_collisions_and_subpaths() {
+        fn enc_varint(mut v: u64, out: &mut Vec<u8>) {
+            loop {
+                let mut byte = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+        }
+        fn enc_bytes(field: u32, val: &[u8], out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 2, out);
+            enc_varint(val.len() as u64, out);
+            out.extend_from_slice(val);
+        }
+        fn enc_i32(field: u32, val: i32, out: &mut Vec<u8>) {
+            enc_varint(((field as u64) << 3) | 0, out);
+            enc_varint(val as u64, out);
+        }
+        fn mk_alias_bytes(id: i32, name: &str, members: &[(&str, i32)]) -> Vec<u8> {
+            let mut body = Vec::new();
+            for (nick, rid) in members {
+                let mut p = Vec::new();
+                enc_bytes(1, nick.as_bytes(), &mut p);
+                enc_i32(2, *rid, &mut p);
+                enc_bytes(1, &p, &mut body);
+            }
+            let mut top = Vec::new();
+            enc_i32(1, id, &mut top);
+            enc_bytes(2, name.as_bytes(), &mut top);
+            enc_bytes(25, &body, &mut top);
+            let mut root = Vec::new();
+            enc_bytes(107, &top, &mut root);
+            root
+        }
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("pd_h2n_alias_dir_test_{nanos}"));
+        let aliases_dir = root_dir.join("Config").join("Aliases");
+        std::fs::create_dir_all(&aliases_dir).unwrap();
+
+        std::fs::write(
+            aliases_dir.join("First[42].alias"),
+            mk_alias_bytes(42, "Club GG", &[("ggbossda", 10)]),
+        )
+        .unwrap();
+        std::fs::write(
+            aliases_dir.join("Second[42].aliasl"),
+            mk_alias_bytes(42, "Club(GG)", &[("gggerman", 62)]),
+        )
+        .unwrap();
+
+        for probe in [root_dir.as_path(), root_dir.join("Config").as_path(), aliases_dir.as_path()] {
+            let (resolved, entries, failures) = scan_h2n3_aliases_dir(probe).unwrap();
+            assert_eq!(resolved, aliases_dir);
+            assert!(failures.is_empty());
+            assert_eq!(entries.len(), 2, "must preserve both colliding-ID alias files");
+            let names: Vec<&str> = entries.iter().map(|e| e.alias.header.name.as_str()).collect();
+            assert!(names.contains(&"Club GG"));
+            assert!(names.contains(&"Club(GG)"));
+        }
+
+        let cat = scan_h2n3_config(root_dir.join("Config")).unwrap();
+        assert_eq!(cat.alias_entries.len(), 2);
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

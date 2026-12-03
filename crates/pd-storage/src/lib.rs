@@ -3612,14 +3612,16 @@ impl Database {
     }
 
     pub fn resolve_player_id(&self, room: Room, name: &str) -> Result<Option<u64>> {
-        if let Some(pid) = self
-            .player_cache
-            .as_ref()
-            .and_then(|c| c.get(&(room as u8)))
-            .and_then(|m| m.get(name))
-            .copied()
-        {
-            return Ok(Some(pid));
+        if let Some(m) = self.player_cache.as_ref().and_then(|c| c.get(&(room as u8))) {
+            if let Some(&pid) = m.get(name) {
+                return Ok(Some(pid));
+            }
+            let trimmed = name.trim();
+            if trimmed != name {
+                if let Some(&pid) = m.get(trimmed) {
+                    return Ok(Some(pid));
+                }
+            }
         }
         self.meta.resolve_player_id(room as u8, name)
     }
@@ -7301,6 +7303,49 @@ mod tests {
     #[cfg(not(windows))]
     fn proc_mem_mb() -> (f64, f64) {
         (0.0, 0.0)
+    }
+
+    #[test]
+    fn resolve_player_id_handles_trimmed_and_case_insensitive_within_room() {
+        let tmp = TempDbDir::new("resolve_player_nocase_trim");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let resolved = db
+            .meta
+            .ensure_players_batch(&[
+                (Room::PokerStars as u8, "SayonaraPOKER".to_string()),
+                (Room::Wpn as u8, "OnlyWpnNick".to_string()),
+            ])
+            .unwrap();
+        let pid_ps = resolved
+            .iter()
+            .find(|r| r.0 == Room::PokerStars as u8)
+            .unwrap()
+            .2;
+
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, "SayonaraPOKER").unwrap(),
+            Some(pid_ps)
+        );
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, "SayonaraPOKER ").unwrap(),
+            Some(pid_ps)
+        );
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, " sayonarapoker  ").unwrap(),
+            Some(pid_ps)
+        );
+        assert_eq!(
+            db.resolve_player_id(Room::GGPoker, "SayonaraPOKER").unwrap(),
+            None
+        );
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, "OnlyWpnNick").unwrap(),
+            None
+        );
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, "   ").unwrap(),
+            None
+        );
     }
 
     #[test]

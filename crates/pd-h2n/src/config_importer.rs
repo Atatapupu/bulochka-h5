@@ -68,6 +68,13 @@ pub struct CatalogProfileEntry<T> {
     pub profile: T,
 }
 
+#[derive(Debug, Clone)]
+pub struct CatalogAliasEntry {
+    pub path: PathBuf,
+    pub mtime_secs: i64,
+    pub alias: PlayerAliasEntity,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollisionDiagnostic {
     pub entity_kind: String,
@@ -114,6 +121,7 @@ pub struct H2nConfigCatalog {
     pub border_templates: BTreeMap<i32, BorderTemplate>,
     pub filter_groups: BTreeMap<i32, FilterGroupEntity>,
     pub aliases: BTreeMap<i32, PlayerAliasEntity>,
+    pub alias_entries: Vec<CatalogAliasEntry>,
     pub bet_sizing: Option<BetSizingConfig>,
     pub game_types: Option<GameTypesConfig>,
     /// All filter files indexed by `filterId` (multiple entries when IDs collide across packs).
@@ -270,6 +278,110 @@ enum ScannedItem {
     Ignored,
 }
 
+fn file_mtime_secs(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn is_alias_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("alias" | "aliasl")
+    )
+}
+
+/// Resolves a Hand2Note root, `Config`, or `Aliases` folder down to the folder containing `.alias` files.
+pub fn resolve_h2n_aliases_dir(input: &Path) -> Option<PathBuf> {
+    if !input.is_dir() {
+        return None;
+    }
+    if input
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("aliases"))
+    {
+        return Some(input.to_path_buf());
+    }
+    if std::fs::read_dir(input)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| is_alias_ext(&e.path()))
+    {
+        return Some(input.to_path_buf());
+    }
+    let sub_aliases = input.join("Aliases");
+    if sub_aliases.is_dir() {
+        return Some(sub_aliases);
+    }
+    let sub_cfg_aliases = input.join("Config").join("Aliases");
+    if sub_cfg_aliases.is_dir() {
+        return Some(sub_cfg_aliases);
+    }
+    Some(input.to_path_buf())
+}
+
+/// Scans ONLY the resolved H2N3 `Aliases` directory in parallel (< 10 ms even on large configs),
+/// preserving all `.alias`/`.aliasl` entries including ID collisions and file mtime metadata.
+pub fn scan_h2n3_aliases_dir(
+    input: &Path,
+) -> Result<(PathBuf, Vec<CatalogAliasEntry>, Vec<ScanFailure>), ConfigImportError> {
+    let aliases_dir = resolve_h2n_aliases_dir(input)
+        .ok_or_else(|| ConfigImportError::InvalidDirectory(input.display().to_string()))?;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in WalkDir::new(&aliases_dir)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+    {
+        if entry.file_type().is_file() && is_alias_ext(entry.path()) {
+            paths.push(entry.into_path());
+        }
+    }
+    paths.sort();
+
+    let scan_one = |path: PathBuf| -> Result<CatalogAliasEntry, ScanFailure> {
+        let mtime_secs = file_mtime_secs(&path);
+        match read_and_decode(&path, decode_player_alias) {
+            Ok(alias) => Ok(CatalogAliasEntry {
+                path,
+                mtime_secs,
+                alias,
+            }),
+            Err(e) => Err(ScanFailure {
+                path,
+                reason: e.to_string(),
+            }),
+        }
+    };
+
+    let results: Vec<Result<CatalogAliasEntry, ScanFailure>> =
+        if let Some(pool) = h2n_rayon_pool() {
+            pool.install(|| paths.into_par_iter().map(scan_one).collect())
+        } else {
+            paths.into_iter().map(scan_one).collect()
+        };
+
+    let mut entries = Vec::new();
+    let mut failures = Vec::new();
+    for res in results {
+        match res {
+            Ok(entry) => entries.push(entry),
+            Err(fail) => failures.push(fail),
+        }
+    }
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((aliases_dir, entries, failures))
+}
+
 /// Scans ANY Hand2Note 3 Config directory in parallel using default options (`max_threads = 4`).
 pub fn scan_h2n3_config(dir: impl AsRef<Path>) -> Result<H2nConfigCatalog, ConfigImportError> {
     scan_h2n3_config_with_options(dir, ScanOptions::default())
@@ -373,7 +485,13 @@ pub fn scan_h2n3_config_with_options(
             }
             ScannedItem::Alias(path, alias) => {
                 let id = alias.header.id;
-                alias_paths_by_id.entry(id).or_default().push(path);
+                let mtime_secs = file_mtime_secs(&path);
+                alias_paths_by_id.entry(id).or_default().push(path.clone());
+                catalog.alias_entries.push(CatalogAliasEntry {
+                    path,
+                    mtime_secs,
+                    alias: alias.clone(),
+                });
                 catalog.aliases.entry(id).or_insert(alias);
             }
             ScannedItem::BetSizing(bs) => {
@@ -418,6 +536,7 @@ pub fn scan_h2n3_config_with_options(
     for (idx, e) in catalog.huds.iter().enumerate() {
         catalog.huds_by_id.entry(e.profile.header.id).or_insert(idx);
     }
+    catalog.alias_entries.sort_by(|a, b| a.path.cmp(&b.path));
 
     for list in catalog.filter_index.values_mut() {
         list.sort_by(|a, b| a.path.cmp(&b.path));
@@ -547,7 +666,7 @@ fn classify_and_scan_file(path: PathBuf, eager_decode_stats: bool) -> ScannedIte
                 reason: e.to_string(),
             }),
         },
-        "alias" => match read_and_decode(&path, decode_player_alias) {
+        "alias" | "aliasl" => match read_and_decode(&path, decode_player_alias) {
             Ok(al) => ScannedItem::Alias(path, al),
             Err(e) => ScannedItem::Failure(ScanFailure {
                 path,

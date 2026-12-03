@@ -68,6 +68,7 @@ type HandColId =
   | 'net_bb'
   | 'net_chips'
   | 'ev_bb'
+  | 'ev_diff'
   | 'invested'
   | 'stack'
   | 'spot';
@@ -91,13 +92,14 @@ const HAND_COL_DEFS: HandColDef[] = [
   { id: 'pot', ru: 'Банк', en: 'Pot', defaultWidth: 68, minWidth: 54, align: 'right', sortPair: ['pot_desc', 'pot_asc'] },
   { id: 'net_bb', ru: 'Net bb', en: 'Net bb', defaultWidth: 80, minWidth: 62, align: 'right', sortPair: ['won_desc', 'lost_asc'] },
   { id: 'net_chips', ru: 'Фишки / $', en: 'Chips / $', defaultWidth: 94, minWidth: 72, align: 'right', sortPair: ['chips_desc', 'chips_asc'] },
-  { id: 'ev_bb', ru: 'EV bb', en: 'EV bb', defaultWidth: 76, minWidth: 60, align: 'right', sortPair: ['ev_diff_desc', 'ev_diff_asc'] },
+  { id: 'ev_bb', ru: 'EV bb', en: 'EV bb', defaultWidth: 76, minWidth: 60, align: 'right', sortPair: ['ev_bb_desc', 'ev_bb_asc'] },
+  { id: 'ev_diff', ru: 'EV Δ', en: 'EV Δ', defaultWidth: 74, minWidth: 58, align: 'right', sortPair: ['ev_diff_desc', 'ev_diff_asc'] },
   { id: 'invested', ru: 'Влож.', en: 'Inv', defaultWidth: 64, minWidth: 52, align: 'right', sortPair: ['invested_desc', 'invested_asc'] },
   { id: 'stack', ru: 'Стек', en: 'Stack', defaultWidth: 64, minWidth: 52, align: 'right', sortPair: ['stack_desc', 'stack_asc'] },
   { id: 'spot', ru: 'Спот', en: 'Spot', defaultWidth: 152, minWidth: 96 },
 ];
 
-const DEFAULT_HAND_COLS: HandColId[] = HAND_COL_DEFS.map((c) => c.id);
+const DEFAULT_HAND_COLS: HandColId[] = HAND_COL_DEFS.filter((c) => c.id !== 'ev_diff').map((c) => c.id);
 
 const VALID_POT_SORTS = new Set<PotHandsSort>([
   'won_desc',
@@ -106,6 +108,8 @@ const VALID_POT_SORTS = new Set<PotHandsSort>([
   'chips_asc',
   'pot_desc',
   'pot_asc',
+  'ev_bb_desc',
+  'ev_bb_asc',
   'ev_diff_desc',
   'ev_diff_asc',
   'date_desc',
@@ -346,6 +350,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PotReportResult | null>(null);
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
+  const handsCardRef = useRef<HTMLDivElement | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
   const saveAbortRef = useRef<AbortController | null>(null);
   const reportSeqRef = useRef(0);
@@ -1083,6 +1088,19 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setActiveDrill(nextDrill);
     const req = lastAppliedReqRef.current ?? buildRequestPayload();
     void fetchHandsPage(req, nextDrill, handsSort, 0, false);
+  };
+
+  const handleSelectTotalRow = () => {
+    if (!result || result.summary.hands === 0 || loadingRef.current) return;
+    const wasDrilled = activeDrill !== null;
+    if (wasDrilled) {
+      setActiveDrill(null);
+    }
+    if (wasDrilled || (handsItems.length === 0 && !handsLoading)) {
+      const req = lastAppliedReqRef.current ?? buildRequestPayload();
+      void fetchHandsPage(req, null, handsSort, 0, false);
+    }
+    handsCardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
 
   const handleToggleSortPair = (primary: PotHandsSort, reverse: PotHandsSort) => {
@@ -2100,16 +2118,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   {activeRows.length > 0 ? (
                     <tfoot>
                       <tr
-                        className={`pots-total-row ${activeDrill ? 'pots-row-click' : ''}`}
-                        onClick={() => {
-                          if (!activeDrill || loadingRef.current) return;
-                          setActiveDrill(null);
-                          const req = lastAppliedReqRef.current ?? buildRequestPayload();
-                          void fetchHandsPage(req, null, handsSort, 0, false);
-                        }}
+                        className={`pots-total-row ${result.summary.hands > 0 ? 'pots-row-click' : 'pots-row-empty'} ${
+                          activeDrill === null && result.summary.hands > 0 ? 'pots-row-active' : ''
+                        }`}
+                        onClick={handleSelectTotalRow}
                         title={
-                          activeDrill
-                            ? tr('Показать все раздачи (сбросить выбранный срез)', 'Show all matched hands (clear slice)')
+                          result.summary.hands > 0
+                            ? tr('Показать все раздачи (Итого по всем группам)', 'Show all matched hands (Total across all groups)')
                             : undefined
                         }
                       >
@@ -2128,7 +2143,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
 
         {/* 3. Full Uncapped Paginated Hands Table (ALL matching hands, zero 50-hand truncation!) */}
         {result ? (
-          <div className="pd-panel pots-section-card">
+          <div ref={handsCardRef} className="pd-panel pots-section-card">
             <div className="pots-section-head">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <b style={{ fontSize: 13 }}>{tr('Раздачи', 'Hands')}</b>
@@ -2147,6 +2162,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     {activeDrill.label}
                     <X size={11} />
                   </button>
+                ) : result.summary.hands > 0 ? (
+                  <span className="pd-badge" style={{ fontSize: 10.5 }}>
+                    {breakdownTab === 'position'
+                      ? tr('Итого · все позиции', 'Total · all positions')
+                      : tr('Итого', 'Total')}
+                  </span>
                 ) : null}
               </div>
 
@@ -2257,8 +2278,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                             ? 'EV Δ ↓'
                             : 'EV Δ',
                       title: tr(
-                        'Отклонение от EV: ↓ перебор, ↑ недобор (клик ещё раз — обратный порядок)',
-                        'EV delta: ↓ run above EV, ↑ run below EV (click again to reverse)'
+                        'Отклонение от EV (Net − EV): ↓ перебор, ↑ недобор (клик ещё раз — обратный порядок)',
+                        'EV delta (Net − EV): ↓ run above EV, ↑ run below EV (click again to reverse)'
                       ),
                     },
                     {
@@ -2533,6 +2554,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                         {fmtSigned(h.ev_bb, 1)}
                                       </td>
                                     );
+                                  case 'ev_diff': {
+                                    const evDiff = h.net_bb - h.ev_bb;
+                                    return (
+                                      <td key={col.id} className="num" style={{ color: toneColor(evDiff) }}>
+                                        {fmtSigned(evDiff, 1)}
+                                      </td>
+                                    );
+                                  }
                                   case 'invested':
                                     return (
                                       <td key={col.id} className="num">

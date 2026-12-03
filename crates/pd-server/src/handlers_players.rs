@@ -1,12 +1,12 @@
 use crate::dto::{
-    build_query_filter, h2n_room_id_to_room, parse_room, resolve_subject_global, FilterSpec,
-    SubjectSpec,
+    build_query_filter, h2n_room_id_to_room, parse_room, resolve_subject_global, strip_nul,
+    strip_windows_unc_prefix_str, FilterSpec, SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
-use pd_h2n::scan_h2n3_config;
+use pd_h2n::{scan_h2n3_aliases_dir, scan_h2n3_config, CatalogAliasEntry};
 use pd_model::{pf_flags, ActionKind, Currency, EventV2Rec, Room, Street, UNIT_SCALE};
 use pd_stats::{StatEngine, Subject};
 use pd_storage::{AliasRecord, CohortRecord, Database, PlayerSummaryQuery, PlayerSummaryRecord};
@@ -876,6 +876,266 @@ pub async fn batch_delete_aliases(
     }))
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ConsolidatedH2nPlayer {
+    pub nickname: String,
+    pub room_id: i32,
+    pub room_name: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConsolidatedH2nAlias {
+    pub id: i32,
+    pub name: String,
+    pub file_count: usize,
+    pub players: Vec<ConsolidatedH2nPlayer>,
+}
+
+fn alias_display_name(entry: &CatalogAliasEntry) -> String {
+    let clean = strip_nul(&entry.alias.header.name);
+    let trimmed = clean.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    entry
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .map(|stem| stem.split('[').next().unwrap_or(stem).trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Consolidates decoded H2N3 `.alias`/`.aliasl` files without losing colliding-ID aliases,
+/// merging duplicate-name files (newest/richest first) and trimming whitespace/NUL from nicknames.
+pub(crate) fn consolidate_h2n_alias_entries(
+    entries: &[CatalogAliasEntry],
+) -> Vec<ConsolidatedH2nAlias> {
+    let mut grouped: HashMap<String, Vec<&CatalogAliasEntry>> = HashMap::new();
+    for entry in entries {
+        let name = alias_display_name(entry);
+        if name.is_empty() {
+            continue;
+        }
+        grouped
+            .entry(name.to_ascii_lowercase())
+            .or_default()
+            .push(entry);
+    }
+
+    let mut out = Vec::with_capacity(grouped.len());
+    for (_, mut group) in grouped {
+        group.sort_by(|a, b| {
+            b.mtime_secs
+                .cmp(&a.mtime_secs)
+                .then_with(|| b.alias.players.len().cmp(&a.alias.players.len()))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let primary = group[0];
+        let display_name = alias_display_name(primary);
+        let file_count = group.len();
+        let mut seen_members: HashSet<(u8, i32, String)> = HashSet::new();
+        let mut players = Vec::new();
+        for entry in group {
+            for p in &entry.alias.players {
+                let nick_clean = strip_nul(&p.nickname);
+                let nick = nick_clean.trim();
+                if nick.is_empty() {
+                    continue;
+                }
+                let room = h2n_room_id_to_room(p.room_id);
+                let dedup_key = if room != Room::Unknown {
+                    (room as u8, 0i32, nick.to_ascii_lowercase())
+                } else {
+                    (0u8, p.room_id, nick.to_ascii_lowercase())
+                };
+                if !seen_members.insert(dedup_key) {
+                    continue;
+                }
+                players.push(ConsolidatedH2nPlayer {
+                    nickname: nick.to_string(),
+                    room_id: p.room_id,
+                    room_name: strip_nul(&p.room_name).trim().to_string(),
+                });
+            }
+        }
+        out.push(ConsolidatedH2nAlias {
+            id: primary.alias.header.id,
+            name: display_name,
+            file_count,
+            players,
+        });
+    }
+    out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+    out
+}
+
+#[derive(Deserialize, Default)]
+pub struct ScanH2nAliasesRequest {
+    #[serde(default)]
+    pub config_path: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct ScanH2nAliasItemDto {
+    pub id: i32,
+    pub name: String,
+    pub player_count: usize,
+    pub matched_players: usize,
+    pub total_hands: u64,
+    pub already_imported: bool,
+    pub file_count: usize,
+    pub sample_players: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct ScanH2nAliasesResponse {
+    pub config_path: String,
+    pub aliases_dir: String,
+    pub scan_ms: f64,
+    pub alias_files: usize,
+    pub failures: usize,
+    pub db_loaded: bool,
+    pub aliases: Vec<ScanH2nAliasItemDto>,
+}
+
+pub async fn scan_h2n_aliases(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ScanH2nAliasesRequest>,
+) -> ApiResult<Json<ScanH2nAliasesResponse>> {
+    let active_opt = state.active_db().ok();
+    let cfg_path = req
+        .config_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state.effective_h2n_config_dir());
+    let state_cl = state.clone();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<ScanH2nAliasesResponse> {
+        let t0 = Instant::now();
+        let (aliases_dir, entries, failures) = scan_h2n3_aliases_dir(&cfg_path)?;
+        let alias_files = entries.len();
+        let consolidated = consolidate_h2n_alias_entries(&entries);
+
+        let existing_names: HashSet<String> = {
+            let cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.list_aliases()?
+                .into_iter()
+                .map(|a| a.name.trim().to_ascii_lowercase())
+                .collect()
+        };
+
+        let db_guard = match active_opt {
+            Some((_, ref db_arc)) => Some(
+                db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?,
+            ),
+            None => None,
+        };
+        let db_opt = db_guard.as_deref();
+        let (has_summary_rows, allow_scan_fallback) = match db_opt {
+            Some(db) => {
+                let cnt = db.count_player_summaries().unwrap_or(0);
+                (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
+            }
+            None => (false, false),
+        };
+        let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
+        let mut hands_cache: HashMap<u64, u64> = HashMap::new();
+
+        let mut aliases = Vec::with_capacity(consolidated.len());
+        for al in consolidated {
+            let mut seen_pids: HashSet<u64> = HashSet::new();
+            let mut matched_players = 0usize;
+            let mut total_hands = 0u64;
+            let mut ranked_samples: Vec<(bool, u64, String)> = Vec::with_capacity(al.players.len());
+
+            for p in &al.players {
+                let room = h2n_room_id_to_room(p.room_id);
+                let pid = match db_opt {
+                    Some(db) if room != Room::Unknown => {
+                        let key = (room as u8, p.nickname.to_ascii_lowercase());
+                        if let Some(&cached) = pid_cache.get(&key) {
+                            cached
+                        } else {
+                            let resolved = db.resolve_player_id(room, &p.nickname)?;
+                            pid_cache.insert(key, resolved);
+                            resolved
+                        }
+                    }
+                    _ => None,
+                };
+                if let (Some(db), Some(p_id)) = (db_opt, pid) {
+                    let h = member_hands_in_db_cached(
+                        db,
+                        p_id,
+                        has_summary_rows,
+                        allow_scan_fallback,
+                        &mut hands_cache,
+                    );
+                    if seen_pids.insert(p_id) {
+                        matched_players += 1;
+                        total_hands = total_hands.saturating_add(h);
+                    }
+                    ranked_samples.push((true, h, p.nickname.clone()));
+                } else {
+                    ranked_samples.push((false, 0, p.nickname.clone()));
+                }
+            }
+
+            ranked_samples.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.to_ascii_lowercase().cmp(&b.2.to_ascii_lowercase()))
+            });
+            let sample_players: Vec<String> = ranked_samples
+                .into_iter()
+                .take(4)
+                .map(|(_, _, n)| n)
+                .collect();
+            let already_imported = existing_names.contains(&al.name.to_ascii_lowercase());
+
+            aliases.push(ScanH2nAliasItemDto {
+                id: al.id,
+                name: al.name,
+                player_count: al.players.len(),
+                matched_players,
+                total_hands,
+                already_imported,
+                file_count: al.file_count,
+                sample_players,
+            });
+        }
+
+        aliases.sort_by(|a, b| {
+            b.total_hands
+                .cmp(&a.total_hands)
+                .then_with(|| b.matched_players.cmp(&a.matched_players))
+                .then_with(|| b.player_count.cmp(&a.player_count))
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+
+        Ok(ScanH2nAliasesResponse {
+            config_path: strip_windows_unc_prefix_str(&cfg_path.display().to_string()),
+            aliases_dir: strip_windows_unc_prefix_str(&aliases_dir.display().to_string()),
+            scan_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            alias_files,
+            failures: failures.len(),
+            db_loaded: db_opt.is_some(),
+            aliases,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
 #[derive(Deserialize)]
 pub struct ImportH2nAliasesRequest {
     #[serde(default)]
@@ -913,7 +1173,8 @@ pub async fn import_h2n_aliases(
     let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ImportH2nAliasesResponse> {
-        let catalog = get_or_scan_h2n_catalog(&state_cl, &cfg_path)?;
+        let (_, entries, _) = scan_h2n3_aliases_dir(&cfg_path)?;
+        let consolidated = consolidate_h2n_alias_entries(&entries);
         let db_guard = match active_opt {
             Some((_, ref db_arc)) => Some(
                 db_arc
@@ -923,6 +1184,7 @@ pub async fn import_h2n_aliases(
             None => None,
         };
         let db_opt = db_guard.as_deref();
+        let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
 
         let mut imported = 0usize;
         let mut skipped = 0usize;
@@ -935,8 +1197,8 @@ pub async fn import_h2n_aliases(
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
 
-            for al in catalog.aliases.values() {
-                let name = al.header.name.trim();
+            for al in consolidated {
+                let name = al.name.trim();
                 if name.is_empty() {
                     skipped += 1;
                     continue;
@@ -944,13 +1206,28 @@ pub async fn import_h2n_aliases(
                 if !filter_names.is_empty() && !filter_names.contains(&name.to_ascii_lowercase()) {
                     continue;
                 }
+                let mut seen_pids_in_alias = HashSet::new();
                 let mut members = Vec::with_capacity(al.players.len());
                 for p in &al.players {
                     let room = h2n_room_id_to_room(p.room_id);
                     let pid = match db_opt {
-                        Some(db) if room != Room::Unknown => db.resolve_player_id(room, &p.nickname)?,
+                        Some(db) if room != Room::Unknown => {
+                            let key = (room as u8, p.nickname.to_ascii_lowercase());
+                            if let Some(&cached) = pid_cache.get(&key) {
+                                cached
+                            } else {
+                                let resolved = db.resolve_player_id(room, &p.nickname)?;
+                                pid_cache.insert(key, resolved);
+                                resolved
+                            }
+                        }
                         _ => None,
                     };
+                    if let Some(p_id) = pid {
+                        if !seen_pids_in_alias.insert(p_id) {
+                            continue;
+                        }
+                    }
                     total_member_links += 1;
                     members.push(serde_json::json!({
                         "player_id": pid,

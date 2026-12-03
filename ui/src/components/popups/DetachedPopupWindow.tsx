@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   Filter,
   Layers,
-  Link2,
   Pin,
   PinOff,
   User,
@@ -197,7 +196,6 @@ export const DetachedPopupWindow: React.FC = () => {
     buildInitialSubject(initial)
   );
   const [filter, setFilter] = useState<FilterSpec | null>(() => initial.initialFilter);
-  const [syncTabs, setSyncTabs] = useState<boolean>(true);
   const [pinned, setPinned] = useState<boolean>(false);
   const [pickerOpen, setPickerOpen] = useState<boolean>(false);
 
@@ -509,20 +507,6 @@ export const DetachedPopupWindow: React.FC = () => {
         </div>
 
         <div className="dh-bar-right">
-          <button
-            type="button"
-            className={`pd-btn xs ${syncTabs ? 'active' : 'ghost'}`}
-            aria-pressed={syncTabs}
-            onClick={() => setSyncTabs((v) => !v)}
-            title={tr(
-              'Синхронизировать переключение вкладок попапа между окнами',
-              'Sync popup tab switches across open windows'
-            )}
-          >
-            <Link2 size={12} />
-            <span>{tr('Синхр. вкладок', 'Sync Tabs')}</span>
-          </button>
-
           {initial.windowId != null ? (
             <button
               type="button"
@@ -571,7 +555,6 @@ export const DetachedPopupWindow: React.FC = () => {
           initialPageId={initial.pageId}
           initialZoom={initial.initialZoom}
           activeDbPath={healthDbPath}
-          syncTabsEnabled={syncTabs}
           dbLoaded
           subjectReady
           dbKey={dbKey}

@@ -435,6 +435,27 @@ export interface AliasImportH2nResponse {
   aliases: AliasDto[];
 }
 
+export interface ScanH2nAliasItemDto {
+  id: number;
+  name: string;
+  player_count: number;
+  matched_players: number;
+  total_hands: number;
+  already_imported: boolean;
+  file_count: number;
+  sample_players: string[];
+}
+
+export interface ScanH2nAliasesResponse {
+  config_path: string;
+  aliases_dir: string;
+  scan_ms: number;
+  alias_files: number;
+  failures: number;
+  db_loaded: boolean;
+  aliases: ScanH2nAliasItemDto[];
+}
+
 export interface BatchDeleteAliasesResponse {
   deleted_count: number;
   requested_count: number;
@@ -1536,6 +1557,8 @@ export type PotHandsSort =
   | 'chips_asc'
   | 'pot_desc'
   | 'pot_asc'
+  | 'ev_bb_desc'
+  | 'ev_bb_asc'
   | 'ev_diff_desc'
   | 'ev_diff_asc'
   | 'date_desc'

@@ -3756,6 +3756,8 @@ pub enum PotHandsSort {
     ChipsAsc,
     PotDesc,
     PotAsc,
+    EvBbDesc,
+    EvBbAsc,
     EvDiffDesc,
     EvDiffAsc,
     DateDesc,
@@ -3870,6 +3872,8 @@ fn sort_key_for_hand(a: &AnalyzedHand, ts: i64, sort: PotHandsSort) -> f64 {
         PotHandsSort::ChipsAsc => -(a.net_units as f64),
         PotHandsSort::PotDesc => a.pot_bb,
         PotHandsSort::PotAsc => -a.pot_bb,
+        PotHandsSort::EvBbDesc => a.ev_bb,
+        PotHandsSort::EvBbAsc => -a.ev_bb,
         PotHandsSort::EvDiffDesc => a.net_bb - a.ev_bb,
         PotHandsSort::EvDiffAsc => a.ev_bb - a.net_bb,
         PotHandsSort::DateDesc => ts as f64,
@@ -3974,6 +3978,8 @@ fn sort_key_for_cached(c: &CachedPotHand, sort: PotHandsSort) -> f64 {
         PotHandsSort::ChipsAsc => -(c.net_units as f64),
         PotHandsSort::PotDesc => c.pot_bb,
         PotHandsSort::PotAsc => -c.pot_bb,
+        PotHandsSort::EvBbDesc => c.ev_bb,
+        PotHandsSort::EvBbAsc => -c.ev_bb,
         PotHandsSort::EvDiffDesc => c.net_bb - c.ev_bb,
         PotHandsSort::EvDiffAsc => c.ev_bb - c.net_bb,
         PotHandsSort::DateDesc => c.timestamp_utc as f64,
@@ -5447,7 +5453,10 @@ mod tests {
         let sorts = [
             PotHandsSort::WonDesc,
             PotHandsSort::LostAsc,
+            PotHandsSort::EvBbDesc,
+            PotHandsSort::EvBbAsc,
             PotHandsSort::EvDiffDesc,
+            PotHandsSort::EvDiffAsc,
             PotHandsSort::DateDesc,
         ];
         for drill in &drills {
@@ -5549,6 +5558,166 @@ mod tests {
         let spec = PotReportSpec::default();
         let res = compute_pot_report_with_index_cancellable(&db, &subj, "All", &spec, None, || true);
         assert!(matches!(res, Err(crate::error::StatsError::Cancelled)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ev_bb_sort_orders_by_ev_bb_distinct_from_ev_diff() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd_ev_bb_sort_{}_{nanos}", std::process::id()));
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb: Units = 20_000;
+
+        let mk_hand = |hid: &str, ts: i64, hero_net_bb: i64, hero_ev_bb: i64| {
+            let mut bs = BoardSet::EMPTY;
+            bs.set_board(
+                0,
+                &[
+                    Card::parse("As").unwrap(),
+                    Card::parse("7d").unwrap(),
+                    Card::parse("2c").unwrap(),
+                    Card::parse("9h").unwrap(),
+                    Card::parse("4c").unwrap(),
+                ],
+            );
+            let pot_half = hero_net_bb.unsigned_abs() as i64;
+            let winner_seat = if hero_net_bb >= 0 { 2 } else { 1 };
+            let events = vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: pot_half * bb,
+                    is_raise_to: true,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::Call,
+                    amount: (pot_half - 1) * bb,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(winner_seat, Street::Showdown, ActionKind::Collect, 2 * pot_half * bb),
+            ];
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: hid.to_string(),
+                tournament_id: None,
+                table_name: "NL200".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 2,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Villain".into(),
+                        starting_stack: pot_half * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Kd Qc"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Hero".into(),
+                        starting_stack: pot_half * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Kh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events,
+                boards: bs,
+                raw_text: format!("Hand #{hid}"),
+            };
+            let mut ch = canonicalize_and_verify(raw, 1, 1).expect("hand must verify");
+            for p in &mut ch.players {
+                if p.rec.seat_no == 2 {
+                    p.rec.ev_net_units = hero_ev_bb * bb;
+                } else {
+                    p.rec.ev_net_units = -hero_ev_bb * bb;
+                }
+            }
+            ch
+        };
+
+        // Hand 1: lost -100 bb, EV = +20 bb  => ev_diff = -120 bb
+        // Hand 2: won  +10 bb, EV =  +7 bb  => ev_diff =  +3 bb
+        // Hand 3: won +100 bb, EV = -60 bb  => ev_diff = +160 bb
+        let hands = vec![
+            mk_hand("ev1", 1_700_000_100, -100, 20),
+            mk_hand("ev2", 1_700_000_200, 10, 7),
+            mk_hand("ev3", 1_700_000_300, 100, -60),
+        ];
+        db.ingest_hands("ev_sort_test", hands, vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let subj = Subject::player(hero_id);
+        let spec = PotReportSpec::default();
+        let (_, opt_idx) = compute_pot_report_with_index(&db, &subj, "Hero", &spec, None).unwrap();
+        let idx = opt_idx.expect("cached index");
+
+        let ev_desc_u = query_pot_report_hands(&db, &subj, &spec, None, PotHandsSort::EvBbDesc, 0, 10).unwrap();
+        let ev_desc_c = query_cached_pot_hands(&db, &idx, None, PotHandsSort::EvBbDesc, 0, 10).unwrap();
+        let ev_desc_vals: Vec<f64> = ev_desc_u.items.iter().map(|h| h.ev_bb).collect();
+        assert_eq!(ev_desc_vals, vec![20.0, 7.0, -60.0]);
+        assert_eq!(
+            ev_desc_c.items.iter().map(|h| h.ev_bb).collect::<Vec<_>>(),
+            ev_desc_vals
+        );
+
+        let ev_asc_u = query_pot_report_hands(&db, &subj, &spec, None, PotHandsSort::EvBbAsc, 0, 10).unwrap();
+        let ev_asc_c = query_cached_pot_hands(&db, &idx, None, PotHandsSort::EvBbAsc, 0, 10).unwrap();
+        let ev_asc_vals: Vec<f64> = ev_asc_u.items.iter().map(|h| h.ev_bb).collect();
+        assert_eq!(ev_asc_vals, vec![-60.0, 7.0, 20.0]);
+        assert_eq!(
+            ev_asc_c.items.iter().map(|h| h.ev_bb).collect::<Vec<_>>(),
+            ev_asc_vals
+        );
+
+        // EvDiffDesc sorts by (net_bb - ev_bb): [+160, +3, -120], which gives the opposite ev_bb order!
+        let diff_desc_u = query_pot_report_hands(&db, &subj, &spec, None, PotHandsSort::EvDiffDesc, 0, 10).unwrap();
+        let diff_desc_vals: Vec<f64> = diff_desc_u.items.iter().map(|h| h.ev_bb).collect();
+        assert_eq!(diff_desc_vals, vec![-60.0, 7.0, 20.0]);
+        assert_ne!(ev_desc_vals, diff_desc_vals);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
