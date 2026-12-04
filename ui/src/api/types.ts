@@ -2309,6 +2309,7 @@ export interface StudySetPreviewResponse {
   hero_player_id: number | null;
   hero_nick: string | null;
   is_cabinet_owner: boolean;
+  cabinet_school_auto_upload?: boolean;
   known_cards_pct: number | null;
   recommended_mode: StudySetMode;
   total_input_hands: number;

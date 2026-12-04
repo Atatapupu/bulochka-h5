@@ -459,12 +459,19 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
                 <div className="faint">
                   {tr('Уже проверялись:', 'Already checked:')}{' '}
                   {fmtInt(preview.mistakes_already_sent)}
-                  {preview.is_cabinet_owner
-                    ? tr(
-                        ` · в школьном кабинете: ${fmtInt(preview.mistakes_already_in_cabinet)}`,
-                        ` · in school cabinet: ${fmtInt(preview.mistakes_already_in_cabinet)}`
-                      )
-                    : tr(' · чужой игрок (кабинет не вычитается)', ' · opponent (cabinet excluded)')}
+                  {!preview.is_cabinet_owner
+                    ? tr(' · чужой игрок (кабинет не вычитается)', ' · opponent (cabinet excluded)')
+                    : preview.mistakes_already_in_cabinet > 0
+                      ? preview.cabinet_school_auto_upload
+                        ? tr(
+                            ` · в кабинете школы: ${fmtInt(preview.mistakes_already_in_cabinet)}`,
+                            ` · in school cabinet: ${fmtInt(preview.mistakes_already_in_cabinet)}`
+                          )
+                        : tr(
+                            ` · в кабинете: ${fmtInt(preview.mistakes_already_in_cabinet)}`,
+                            ` · in cabinet: ${fmtInt(preview.mistakes_already_in_cabinet)}`
+                          )
+                      : null}
                 </div>
               </div>
             ) : null}

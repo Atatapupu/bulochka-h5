@@ -1420,9 +1420,25 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               ) : (
                 <button
                   type="button"
-                  className="pd-btn sm gold"
-                  disabled={uploading || syncingCabinet || !preview || preview.will_send === 0}
+                  className={
+                    preview && preview.will_send > 0 ? 'pd-btn sm gold' : 'pd-btn sm'
+                  }
+                  disabled={
+                    uploading ||
+                    syncingCabinet ||
+                    hasActiveUploads ||
+                    !preview ||
+                    (preview.will_send === 0 && preview.eligible_mtt_nlh === 0)
+                  }
                   onClick={openConfirmModal}
+                  title={
+                    preview && preview.will_send === 0 && preview.eligible_mtt_nlh > 0
+                      ? tr(
+                          'Открыть выбор раздач (в том числе ранее отправлявшихся)',
+                          'Open hand selection (including previously uploaded hands)'
+                        )
+                      : undefined
+                  }
                 >
                   <Send size={13} />
                   {uploading
@@ -1431,7 +1447,9 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                       ? tr(`Проверить ${fmtInt(preview.will_send)} раздач`, `Analyze ${fmtInt(preview.will_send)} hands`)
                       : hasActiveUploads
                         ? tr('Идёт проверка…', 'Processing…')
-                        : tr('Нет новых раздач', 'No new hands')}
+                        : preview && preview.eligible_mtt_nlh > 0
+                          ? tr('Повторить / Выбрать', 'Re-upload / Select')
+                          : tr('Нет подходящих раздач', 'No eligible hands')}
                 </button>
               )}
             </>

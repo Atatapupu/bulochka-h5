@@ -2847,6 +2847,15 @@ impl MetaStore {
         Ok(rows)
     }
 
+    pub fn get_all_bulochka_sent_hand_uids(&self) -> Result<Vec<u64>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT hand_uid FROM bulochka_sent_hands")?;
+        let rows = stmt
+            .query_map([], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn lookup_bulochka_hand_uid_by_room_id(
         &self,
         hero_player_id: Option<u64>,

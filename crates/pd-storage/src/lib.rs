@@ -2361,6 +2361,39 @@ impl Database {
         });
     }
 
+    /// Zero-event header-only scan over all live hands for `player_id`,
+    /// preserving tombstone and hole-card overlay merging at pure mmap speed.
+    pub fn for_each_player_hand_header<F>(&self, player_id: u64, mut f: F)
+    where
+        F: FnMut(&HandRec, &PlayerHandRec),
+    {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let has_overlays = self.dedup.has_live_overlays(&self.tombstoned_uploads);
+
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            let hands = seg.hands();
+            seg.for_each_player_hand_rec(player_id, |raw_rec| {
+                if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                    return;
+                }
+                if let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) {
+                    let mut rec = raw_rec;
+                    if has_overlays {
+                        self.dedup.apply_overlay(&mut rec, &self.tombstoned_uploads);
+                    }
+                    f(hand, &rec);
+                }
+            });
+        }
+    }
+
     /// Tight bounded-RAM callback scan over all live hands for `player_id` matching a single `GameType`,
     /// skipping segments whose `header.game_mask` contains zero hands of that discipline.
     pub fn for_each_player_hand_game<F>(&self, player_id: u64, game_type: GameType, mut f: F)
@@ -2451,6 +2484,17 @@ impl Database {
             }
         }
         total
+    }
+
+    /// Zero-allocation header timestamp lookup by `hand_uid`, returning `None` if absent or tombstoned.
+    pub fn hand_timestamp_utc_by_uid(&self, hand_uid: u64) -> Option<i64> {
+        let loc = self.find_hand_location_by_uid(hand_uid)?;
+        let seg = self.segment_by_id(loc.segment_id)?;
+        let base_hand = seg.hand(loc.local_idx)?;
+        if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+            return None;
+        }
+        Some(base_hand.timestamp_utc)
     }
 
     /// Fast summary-only hand lookup (`HandRec` + `Vec<PlayerHandRec>` with card overlays),
@@ -4169,6 +4213,10 @@ impl Database {
 
     pub fn get_bulochka_sent_hand_uids(&self, hero_player_id: u64) -> Result<HashSet<u64>> {
         self.meta.get_bulochka_sent_hand_uids(hero_player_id)
+    }
+
+    pub fn get_all_bulochka_sent_hand_uids(&self) -> Result<Vec<u64>> {
+        self.meta.get_all_bulochka_sent_hand_uids()
     }
 
     pub fn lookup_bulochka_hand_uid_by_room_id(

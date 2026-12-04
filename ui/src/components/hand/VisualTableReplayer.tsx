@@ -642,8 +642,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             const hasTotalPot = snapshot.potBb > 0.001 || snapshot.centerPotBb > 0.001;
             const displayTotalCash = snapshot.potBb > 0.001 ? snapshot.pot : snapshot.centerPot;
             const displayTotalBb = snapshot.potBb > 0.001 ? snapshot.potBb : snapshot.centerPotBb;
-            const showCenterPot =
-              snapshot.centerPotBb > 0.001 && snapshot.potBb > snapshot.centerPotBb + 0.001;
+            const showCenterPot = !snapshot.isFinalStep && snapshot.centerPotBb > 0.001;
             const isDualBoard = snapshot.visibleBoards.length > 1;
             return (
               <div className={`tbl-center ${isDualBoard ? 'is-dual' : ''}`}>
@@ -686,8 +685,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                       : undefined
                   }
                 >
-                  <span className="tbl-pot-chip" aria-hidden="true" />
-                  <span className="tbl-pot-center-val num">
+                  <span className="tbl-chip-dot" aria-hidden="true" />
+                  <span className="num">
                     {fmtAmt(snapshot.centerPot, snapshot.centerPotBb)}
                   </span>
                 </div>

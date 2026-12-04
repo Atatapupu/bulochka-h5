@@ -624,29 +624,45 @@ fn month_msk_from_utc_secs(ts_utc: i64) -> String {
 
 /// Returns `true` if a local hand played at `ts_utc` is already covered by a previously synced
 /// `bulochka.gg` cabinet day (school auto-upload or prior web upload), preventing accidental
-/// double-upload and double quota charge.
+/// double-upload and double quota charge without falsely blocking days where only a partial batch
+/// (e.g. H2N5 upload chunks or a spot analysis batch) was uploaded.
 fn is_hand_covered_by_cabinet(
     cab: &BulochkaCabinetState,
     ts_utc: i64,
-    today_msk: &str,
-    sent_today_count: u64,
+    db_sent_total: u64,
+    db_sent_on_day: u64,
+    unsent_local_on_day: Option<u64>,
 ) -> bool {
     if cab.days.is_empty() && cab.last_hand_at_ms.is_none() {
+        return false;
+    }
+    let cab_effective_total = cab.total_hands.max(cab.days.values().copied().sum::<u64>());
+    if cab_effective_total > 0 && db_sent_total >= cab_effective_total {
         return false;
     }
     let day = day_msk_from_utc_secs(ts_utc);
     let Some(&day_cab_count) = cab.days.get(&day).filter(|&&n| n > 0) else {
         return false;
     };
-    if let Some(last_ms) = cab.last_hand_at_ms {
-        if cab.last_day.as_deref() == Some(day.as_str()) {
-            // On the latest covered day itself, keep fresh hands played AFTER `last_hand_at_ms` eligible as NEW!
-            return ts_utc.saturating_mul(1000) <= last_ms;
-        }
-    } else if !today_msk.is_empty() && day == today_msk && sent_today_count >= day_cab_count {
-        // Partial current MSK day without watermark: all cabinet-counted hands for today are already
-        // accounted for locally in `sent_set`, so newly played hands today stay eligible!
+    let external_on_day = day_cab_count.saturating_sub(db_sent_on_day);
+    if external_on_day == 0 {
         return false;
+    }
+    if let Some(last_ms) = cab.last_hand_at_ms {
+        if cab.last_day.as_deref() == Some(day.as_str())
+            && ts_utc.saturating_mul(1000) > last_ms
+        {
+            return false;
+        }
+    }
+    if !cab.school_auto_upload {
+        if let Some(local_unsent) = unsent_local_on_day {
+            let covered_enough = local_unsent <= external_on_day.saturating_add(5)
+                || external_on_day.saturating_mul(100) >= local_unsent.saturating_mul(80);
+            if !covered_enough {
+                return false;
+            }
+        }
     }
     true
 }
@@ -4373,15 +4389,26 @@ fn scan_vychitka_candidates(
     let in_progress_hands: u64 = active_uploads.iter().map(|u| u.hands_sent).sum();
 
     let max_send = req.max_hands.unwrap_or(100_000).clamp(1, 200_000);
-    let today_msk = day_msk_from_utc_secs(now_unix_secs());
-    let need_today_defer = provisional_owner
-        && cabinet_state.as_ref().is_some_and(|c| {
-            c.last_hand_at_ms.is_none()
-                && !today_msk.is_empty()
-                && c.days.get(&today_msk).is_some_and(|&n| n > 0)
-        });
-    let mut sent_today_count = 0u64;
-    let mut today_unsent_candidates: Vec<(u64, u64, i64)> = Vec::new();
+    let mut db_sent_total = 0u64;
+    let mut db_sent_per_day: HashMap<String, u64> = HashMap::new();
+    let mut need_cabinet_day_check = false;
+    if provisional_owner {
+        if let Some(cab) = cabinet_state.as_ref().filter(|c| !c.days.is_empty()) {
+            let db_sent_uids = db.get_all_bulochka_sent_hand_uids().unwrap_or_default();
+            db_sent_total = db_sent_uids.len() as u64;
+            let cab_effective_total = cab.total_hands.max(cab.days.values().copied().sum::<u64>());
+            need_cabinet_day_check = cab_effective_total == 0 || db_sent_total < cab_effective_total;
+            if need_cabinet_day_check {
+                for uid in db_sent_uids {
+                    if let Some(ts) = db.hand_timestamp_utc_by_uid(uid) {
+                        *db_sent_per_day.entry(day_msk_from_utc_secs(ts)).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    let mut unsent_per_day: HashMap<String, u64> = HashMap::new();
+    let mut cab_day_unsent_candidates: Vec<(u64, u64, i64, String)> = Vec::new();
 
     let mut total_scanned = 0u64;
     let mut eligible_mtt_nlh = 0u64;
@@ -4438,31 +4465,22 @@ fn scan_vychitka_candidates(
             let was_sent = sent_set.contains(&uid);
             if was_sent {
                 already_sent += 1;
-                if need_today_defer && day_msk_from_utc_secs(h.timestamp_utc) == today_msk {
-                    sent_today_count += 1;
-                }
                 if !req.include_already_sent {
                     continue;
                 }
-            } else if need_today_defer && day_msk_from_utc_secs(h.timestamp_utc) == today_msk {
-                today_unsent_candidates.push((uid, p_rec.player_id, h.timestamp_utc));
-                continue;
-            } else {
-                let in_cabinet = provisional_owner
-                    && cabinet_state
-                        .as_ref()
-                        .is_some_and(|c| is_hand_covered_by_cabinet(c, h.timestamp_utc, &today_msk, 0));
-                if in_cabinet {
-                    already_in_cabinet += 1;
-                    if !req.include_already_sent {
-                        if collect_uids && cab_candidate_uids.len() < max_send {
-                            cab_candidate_uids.push((uid, p_rec.player_id));
-                        }
-                        continue;
-                    }
+            } else if need_cabinet_day_check {
+                let day = day_msk_from_utc_secs(h.timestamp_utc);
+                if cabinet_state
+                    .as_ref()
+                    .is_some_and(|c| c.days.get(&day).is_some_and(|&n| n > 0))
+                {
+                    cab_day_unsent_candidates.push((uid, p_rec.player_id, h.timestamp_utc, day));
+                    continue;
                 } else {
                     new_to_send += 1;
                 }
+            } else {
+                new_to_send += 1;
             }
             if collect_uids && chosen.len() < max_send {
                 chosen.push((uid, p_rec.player_id));
@@ -4519,31 +4537,23 @@ fn scan_vychitka_candidates(
                 let was_sent = sent_set.contains(&h.hand_uid);
                 if was_sent {
                     already_sent += 1;
-                    if need_today_defer && day_msk_from_utc_secs(h.timestamp_utc) == today_msk {
-                        sent_today_count += 1;
-                    }
                     if !req.include_already_sent {
                         return;
                     }
-                } else if need_today_defer && day_msk_from_utc_secs(h.timestamp_utc) == today_msk {
-                    today_unsent_candidates.push((h.hand_uid, pid, h.timestamp_utc));
-                    return;
-                } else {
-                    let in_cabinet = provisional_owner
-                        && cabinet_state
-                            .as_ref()
-                            .is_some_and(|c| is_hand_covered_by_cabinet(c, h.timestamp_utc, &today_msk, 0));
-                    if in_cabinet {
-                        already_in_cabinet += 1;
-                        if !req.include_already_sent {
-                            if collect_uids && cab_candidate_uids.len() < max_send {
-                                cab_candidate_uids.push((h.hand_uid, pid));
-                            }
-                            return;
-                        }
+                } else if need_cabinet_day_check {
+                    let day = day_msk_from_utc_secs(h.timestamp_utc);
+                    if cabinet_state
+                        .as_ref()
+                        .is_some_and(|c| c.days.get(&day).is_some_and(|&n| n > 0))
+                    {
+                        *unsent_per_day.entry(day.clone()).or_insert(0) += 1;
+                        cab_day_unsent_candidates.push((h.hand_uid, pid, h.timestamp_utc, day));
+                        return;
                     } else {
                         new_to_send += 1;
                     }
+                } else {
+                    new_to_send += 1;
                 }
                 if collect_uids && chosen.len() < max_send {
                     chosen.push((h.hand_uid, pid));
@@ -4552,11 +4562,48 @@ fn scan_vychitka_candidates(
         }
     }
 
-    if !today_unsent_candidates.is_empty() {
+    if !cab_day_unsent_candidates.is_empty() {
         let cab_ref = cabinet_state.as_ref();
-        for (uid, pid, ts) in today_unsent_candidates {
+        if !req.hand_uids.is_empty() && cab_ref.is_some_and(|c| !c.school_auto_upload) {
+            let mut target_days: HashSet<String> = HashSet::new();
+            for (_, _, _, day) in &cab_day_unsent_candidates {
+                let day_cab_count = cab_ref
+                    .and_then(|c| c.days.get(day).copied())
+                    .unwrap_or(0);
+                let db_sent_on_day = db_sent_per_day.get(day).copied().unwrap_or(0);
+                if day_cab_count > db_sent_on_day {
+                    target_days.insert(day.clone());
+                }
+            }
+            if !target_days.is_empty() {
+                let mut seen_hdr_uids: HashSet<u64> = HashSet::new();
+                for &pid in &hero_pids {
+                    db.for_each_player_hand_header(pid, |h, p| {
+                        if (h.flags & (hand_flags::HAS_RIT | hand_flags::HAS_TWO_BOARDS)) != 0 {
+                            return;
+                        }
+                        if !is_supported_mtt_nlh_format(h) || p.hole_len < 2 {
+                            return;
+                        }
+                        if sent_set.contains(&h.hand_uid) || !seen_hdr_uids.insert(h.hand_uid) {
+                            return;
+                        }
+                        let d = day_msk_from_utc_secs(h.timestamp_utc);
+                        if target_days.contains(&d) {
+                            *unsent_per_day.entry(d).or_insert(0) += 1;
+                        }
+                    });
+                }
+            }
+        }
+
+        for (uid, pid, ts, day) in cab_day_unsent_candidates {
+            let db_sent_on_day = db_sent_per_day.get(&day).copied().unwrap_or(0);
+            let unsent_local = unsent_per_day.get(&day).copied();
             let in_cabinet = provisional_owner
-                && cab_ref.is_some_and(|c| is_hand_covered_by_cabinet(c, ts, &today_msk, sent_today_count));
+                && cab_ref.is_some_and(|c| {
+                    is_hand_covered_by_cabinet(c, ts, db_sent_total, db_sent_on_day, unsent_local)
+                });
             if in_cabinet {
                 already_in_cabinet += 1;
                 if !req.include_already_sent {
@@ -7530,6 +7577,7 @@ pub struct StudySetPreviewResponse {
     pub hero_player_id: Option<u64>,
     pub hero_nick: Option<String>,
     pub is_cabinet_owner: bool,
+    pub cabinet_school_auto_upload: bool,
     pub known_cards_pct: Option<f64>,
     pub recommended_mode: String,
     pub total_input_hands: u64,
@@ -7726,6 +7774,7 @@ pub async fn preview_study_set(
             hero_player_id: mistakes_prev.hero_player_id,
             hero_nick: mistakes_prev.hero_nick,
             is_cabinet_owner: mistakes_prev.is_cabinet_owner,
+            cabinet_school_auto_upload: mistakes_prev.cabinet_school_auto_upload,
             known_cards_pct: mistakes_prev.known_cards_pct,
             recommended_mode,
             total_input_hands,
@@ -11708,25 +11757,98 @@ Seat 3: Hero 123 (big blind) folded on the Flop";
         let ts_same_day_after = DateTime::parse_from_rfc3339("2026-11-28T16:00:00Z").unwrap().timestamp();
         let ts_next_day = DateTime::parse_from_rfc3339("2026-11-29T10:00:00Z").unwrap().timestamp();
 
-        assert!(is_hand_covered_by_cabinet(&cab, ts_prev_day, "2026-11-29", 0), "prior covered day must be excluded");
-        assert!(is_hand_covered_by_cabinet(&cab, ts_same_day_before, "2026-11-29", 0), "hands before watermark on last_day must be excluded");
-        assert!(!is_hand_covered_by_cabinet(&cab, ts_same_day_after, "2026-11-29", 0), "fresh evening hands after watermark must stay NEW");
-        assert!(!is_hand_covered_by_cabinet(&cab, ts_next_day, "2026-11-29", 0), "uncovered next day must stay NEW");
+        assert!(is_hand_covered_by_cabinet(&cab, ts_prev_day, 0, 0, Some(800)), "prior covered school day must be excluded");
+        assert!(is_hand_covered_by_cabinet(&cab, ts_same_day_before, 0, 0, Some(450)), "hands before watermark on last_day must be excluded");
+        assert!(!is_hand_covered_by_cabinet(&cab, ts_same_day_after, 0, 0, Some(450)), "fresh evening hands after watermark must stay NEW");
+        assert!(!is_hand_covered_by_cabinet(&cab, ts_next_day, 0, 0, Some(450)), "uncovered next day must stay NEW");
 
-        // Partial today (MSK) without watermark: once local `sent_set` accounts for >= cab.days[today],
-        // newly played hands today are eligible!
+        // Partial today (MSK) without watermark: once local `db_sent_on_day` accounts for >= cab.days[day],
+        // remaining/new hands on that day are eligible.
         let cab_no_wm = BulochkaCabinetState {
             last_hand_at_ms: None,
             days,
             ..cab
         };
         assert!(
-            is_hand_covered_by_cabinet(&cab_no_wm, ts_same_day_after, "2026-11-28", 100),
-            "partial today with fewer locally sent hands than cabinet count must stay protected"
+            is_hand_covered_by_cabinet(&cab_no_wm, ts_same_day_after, 400, 100, Some(350)),
+            "partial school day with fewer locally sent hands than cabinet count stays protected"
         );
         assert!(
-            !is_hand_covered_by_cabinet(&cab_no_wm, ts_same_day_after, "2026-11-28", 450),
-            "partial today with all cabinet hands already in local sent_set allows new hands"
+            !is_hand_covered_by_cabinet(&cab_no_wm, ts_same_day_after, 1250, 450, Some(50)),
+            "when all cabinet hands are already in local db_sent_hands, remaining hands stay NEW"
         );
+        assert!(
+            !is_hand_covered_by_cabinet(&cab_no_wm, ts_same_day_after, 800, 450, Some(50)),
+            "when db_sent_on_day covers cab.days[day], remaining hands stay NEW"
+        );
+    }
+
+    #[test]
+    fn spider_partial_h2n5_uploads_and_personal_partial_days_never_block_unsent_hands() {
+        // Scenario A: Spider exact repro — personal trial cabinet, 3 H2N5 batches totaling 564 hands across multiple days,
+        // 19,103 unsent hands remaining on those same historical days up to 2026-11-23.
+        let mut spider_days = BTreeMap::new();
+        spider_days.insert("2026-11-05".to_string(), 140);
+        spider_days.insert("2026-11-07".to_string(), 220);
+        spider_days.insert("2026-11-23".to_string(), 204);
+        let spider_cab = BulochkaCabinetState {
+            role: "street".into(),
+            target: "SpiderA".into(),
+            label: "SpiderA".into(),
+            school_auto_upload: false,
+            total_hands: 564,
+            first_day: Some("2026-11-05".into()),
+            last_day: Some("2026-11-23".into()),
+            last_hand_at_ms: None,
+            days: spider_days.clone(),
+            ..Default::default()
+        };
+        let ts_nov05 = DateTime::parse_from_rfc3339("2026-11-05T15:00:00Z").unwrap().timestamp();
+        let ts_nov07 = DateTime::parse_from_rfc3339("2026-11-07T15:00:00Z").unwrap().timestamp();
+        let ts_nov23 = DateTime::parse_from_rfc3339("2026-11-23T15:00:00Z").unwrap().timestamp();
+
+        // Even with slight per-day drift (e.g. db_sent_on_day=138 vs cab=140), db_sent_total >= 564 unblocks everything.
+        assert!(!is_hand_covered_by_cabinet(&spider_cab, ts_nov05, 564, 138, Some(500)));
+        assert!(!is_hand_covered_by_cabinet(&spider_cab, ts_nov07, 564, 219, Some(600)));
+        assert!(!is_hand_covered_by_cabinet(&spider_cab, ts_nov23, 564, 200, Some(700)));
+
+        // Scenario B: Personal cabinet where 36 extra external/web spot hands exist on Nov 07 besides db_sent,
+        // while local DB still has 950 unsent hands on Nov 07 -> partial batch must NOT block the day!
+        let spider_cab_extra = BulochkaCabinetState {
+            total_hands: 600,
+            ..spider_cab
+        };
+        assert!(!is_hand_covered_by_cabinet(&spider_cab_extra, ts_nov07, 564, 184, Some(950)));
+
+        // Scenario C: Personal cabinet where entire Nov 07 day (900 hands) was uploaded via web (db_sent=0),
+        // local DB has 920 unsent hands -> ~98% >= 80%, so day IS protected as covered.
+        let mut full_web_days = BTreeMap::new();
+        full_web_days.insert("2026-11-07".to_string(), 900);
+        let full_web_cab = BulochkaCabinetState {
+            role: "street".into(),
+            school_auto_upload: false,
+            total_hands: 900,
+            days: full_web_days,
+            ..Default::default()
+        };
+        assert!(is_hand_covered_by_cabinet(&full_web_cab, ts_nov07, 0, 0, Some(920)));
+
+        // Scenario D: School auto-upload cabinet (`school_auto_upload = true`) keeps full previous school days protected
+        // even after H2N5 uploads 450 hands today.
+        let mut school_days = BTreeMap::new();
+        school_days.insert("2026-11-27".to_string(), 800);
+        school_days.insert("2026-11-28".to_string(), 450);
+        let school_cab = BulochkaCabinetState {
+            role: "student".into(),
+            school_auto_upload: true,
+            total_hands: 1250,
+            last_day: Some("2026-11-28".into()),
+            days: school_days,
+            ..Default::default()
+        };
+        let ts_nov27 = DateTime::parse_from_rfc3339("2026-11-27T15:00:00Z").unwrap().timestamp();
+        let ts_nov28 = DateTime::parse_from_rfc3339("2026-11-28T15:00:00Z").unwrap().timestamp();
+        assert!(is_hand_covered_by_cabinet(&school_cab, ts_nov27, 450, 0, Some(800)));
+        assert!(!is_hand_covered_by_cabinet(&school_cab, ts_nov28, 450, 450, Some(120)));
     }
 }

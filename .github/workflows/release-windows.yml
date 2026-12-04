@@ -38,9 +38,10 @@ jobs:
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
         with:
+          shared-key: "h2n5-win-release-v1"
+          cache-workspace-crates: true
           workspaces: |
-            .
-            crates/pd-desktop
+            crates/pd-desktop -> ../../target
             crates/pd-installer
 
       - name: Ensure MinGW-w64 & windres on PATH
@@ -102,9 +103,15 @@ jobs:
       - name: Run Rust verification tests
         shell: pwsh
         run: |
-          cargo test -j 4 --workspace
-          cargo test -j 4 --manifest-path crates/pd-desktop/Cargo.toml
-          cargo test -j 4 --manifest-path crates/pd-installer/Cargo.toml
+          $sharedTarget = Join-Path (Get-Location).Path "target"
+          $env:CARGO_TARGET_DIR = $sharedTarget
+          cargo test --release -j 4 --workspace
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          cargo test --release -j 4 --manifest-path crates/pd-installer/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows binaries, zero-leak MSI & SHA256SUMS
         shell: pwsh
@@ -112,15 +119,21 @@ jobs:
           $ver = (Get-Content VERSION -Raw).Trim()
           Write-Host "Building Hand2Note 5 MSI v$ver"
 
+          $sharedTarget = Join-Path (Get-Location).Path "target"
+          $env:CARGO_TARGET_DIR = $sharedTarget
           cargo build --release -j 4 -p pd-ffi -p pd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
           cargo build --release -j 4 --manifest-path crates/pd-installer/Cargo.toml --bin pd-pack --bin pd-sign
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\pokerdesk.dll dist\pokerdesk.dll -Force
           Copy-Item target\release\pokerdesk.exe dist\pokerdesk.exe -Force
-          Copy-Item crates\pd-desktop\target\release\Hand2Note5.exe "dist\Hand2Note 5.exe" -Force
-          $wv2Dll = Get-ChildItem -Path "crates\pd-desktop\target\release\build" -Recurse -Filter "WebView2Loader.dll" |
+          Copy-Item target\release\Hand2Note5.exe "dist\Hand2Note 5.exe" -Force
+          $wv2Dll = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" |
             Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
             Sort-Object LastWriteTime -Descending |
             Select-Object -First 1

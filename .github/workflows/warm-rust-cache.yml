@@ -1,0 +1,107 @@
+name: Warm Rust Cache
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - '.github/workflows/release-windows.yml'
+      - '.github/workflows/warm-rust-cache.yml'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm-cache:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Setup Rust (x86_64-pc-windows-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable-x86_64-pc-windows-gnu
+          targets: x86_64-pc-windows-gnu
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "h2n5-win-release-v1"
+          cache-workspace-crates: true
+          workspaces: |
+            crates/pd-desktop -> ../../target
+            crates/pd-installer
+
+      - name: Ensure MinGW-w64 & windres on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command windres -ErrorAction SilentlyContinue)) {
+            $candidates = @(
+              "C:\ProgramData\mingw64\mingw64\bin",
+              "C:\msys64\mingw64\bin"
+            )
+            foreach ($dir in $candidates) {
+              if (Test-Path (Join-Path $dir "windres.exe")) {
+                $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $env:PATH = "$dir;$env:PATH"
+                break
+              }
+            }
+          }
+          gcc --version
+          windres --version
+
+      - name: Configure reproducible path remapping
+        shell: pwsh
+        run: |
+          $root = (Get-Location).Path
+          $userProfile = $env:USERPROFILE
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userProfile ".cargo" }
+          $rustupHome = if ($env:RUSTUP_HOME) { $env:RUSTUP_HOME } else { Join-Path $userProfile ".rustup" }
+          $remap = @(
+            "--remap-path-prefix=$userProfile=/user"
+            "--remap-path-prefix=$($userProfile -replace '\\','/')=/user"
+            "--remap-path-prefix=$rustupHome=/rustup"
+            "--remap-path-prefix=$($rustupHome -replace '\\','/')=/rustup"
+            "--remap-path-prefix=$cargoHome=/cargo"
+            "--remap-path-prefix=$($cargoHome -replace '\\','/')=/cargo"
+            "--remap-path-prefix=$root=/src"
+            "--remap-path-prefix=$($root -replace '\\','/')=/src"
+          ) -join [char]0x1F
+          "CARGO_ENCODED_RUSTFLAGS=$remap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Build UI assets for pd-desktop
+        shell: pwsh
+        run: |
+          Push-Location ui
+          npm ci
+          npm run build
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path dist/ui | Out-Null
+          if (Test-Path dist/ui/dist) { Remove-Item dist/ui/dist -Recurse -Force }
+          Copy-Item ui/dist dist/ui/dist -Recurse -Force
+
+      - name: Warm shared release cache
+        shell: pwsh
+        run: |
+          $sharedTarget = Join-Path (Get-Location).Path "target"
+          $env:CARGO_TARGET_DIR = $sharedTarget
+          cargo build --release -j 4 -p pd-ffi -p pd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+          cargo build --release -j 4 --manifest-path crates/pd-installer/Cargo.toml --bin pd-pack --bin pd-sign
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
