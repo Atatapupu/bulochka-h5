@@ -83,6 +83,7 @@ import type {
   ResearchCompareResponse,
   ResearchFolderScope,
   ResearchFoldersResponse,
+  ResearchPresetCodeResponse,
   ResearchPresetDto,
   ResearchRunDetail,
   ResearchRunSummary,
@@ -123,6 +124,14 @@ export class ApiError extends Error {
   }
 }
 
+function getApiAuthHeaders(): Record<string, string> {
+  const tok =
+    typeof window !== 'undefined'
+      ? (window as unknown as { __H2N5_API_TOKEN__?: unknown }).__H2N5_API_TOKEN__
+      : undefined;
+  return typeof tok === 'string' && tok.length > 0 ? { 'X-H2N5-Token': tok } : {};
+}
+
 async function requestJson<T>(
   path: string,
   init?: RequestInit & { signal?: AbortSignal }
@@ -130,6 +139,7 @@ async function requestJson<T>(
   const res = await fetch(path, {
     ...init,
     headers: {
+      ...getApiAuthHeaders(),
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
       ...(init?.headers ?? {}),
     },
@@ -552,7 +562,10 @@ export const api = {
   ) => {
     const res = await fetch(`/api/popups/${popupId}/export-xlsx`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        ...getApiAuthHeaders(),
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify(payload),
     });
     if (!res.ok) {
@@ -825,9 +838,17 @@ export const api = {
       }
     ),
 
+  getResearchPresetCode: (presetId: number) =>
+    requestJson<ResearchPresetCodeResponse>(`/api/research/presets/${presetId}/code`),
+
   runResearchPreset: (
     presetId: number,
-    opts?: { args?: string[]; timeout_secs?: number; folder?: string },
+    opts?: {
+      args?: string[];
+      timeout_secs?: number;
+      folder?: string;
+      approve_script_sha256?: string;
+    },
     signal?: AbortSignal
   ) =>
     requestJson<ScriptRunResponse>(`/api/research/presets/${presetId}/run`, {

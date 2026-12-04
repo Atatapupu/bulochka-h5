@@ -34,33 +34,109 @@ async fn api_not_found() -> ApiError {
     ApiError::not_found("API endpoint not found")
 }
 
-fn parse_host_hostname(host_hdr: &str) -> &str {
+/// Generates a cryptographically random 256-bit (64 lowercase hex chars) per-session API token.
+pub fn generate_api_token() -> String {
+    let mut bytes = [0u8; 32];
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        assert!(
+            status == 0,
+            "BCryptGenRandom failed with NTSTATUS 0x{status:08x}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom").expect("open /dev/urandom");
+        f.read_exact(&mut bytes).expect("read /dev/urandom");
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn extract_request_api_token(headers: &axum::http::HeaderMap) -> Option<&str> {
+    if let Some(val) = headers.get("x-h2n5-token") {
+        let s = val.to_str().ok()?.trim();
+        return (!s.is_empty()).then_some(s);
+    }
+    if let Some(auth) = headers.get(header::AUTHORIZATION) {
+        let t = auth.to_str().ok()?.trim();
+        if t.len() > 7 && t[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = t[7..].trim();
+            return (!tok.is_empty()).then_some(tok);
+        }
+    }
+    None
+}
+
+fn parse_host_and_port(host_hdr: &str) -> (&str, Option<u16>) {
     let t = host_hdr.trim();
     if t.is_empty() {
-        return "";
+        return ("", None);
     }
     if let Some(rest) = t.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
-            return "";
+            return ("", None);
         };
         let after = &rest[end + 1..];
-        if !after.is_empty() {
-            let Some(port) = after.strip_prefix(':') else {
-                return "";
-            };
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return "";
-            }
+        if after.is_empty() {
+            return (&rest[..end], None);
         }
-        return &rest[..end];
+        let Some(port_str) = after.strip_prefix(':') else {
+            return ("", None);
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            return ("", None);
+        };
+        if port == 0 {
+            return ("", None);
+        }
+        return (&rest[..end], Some(port));
     }
-    if let Some((host, port)) = t.split_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return "";
+    if let Some((host, port_str)) = t.split_once(':') {
+        let Ok(port) = port_str.parse::<u16>() else {
+            return ("", None);
+        };
+        if port == 0 {
+            return ("", None);
         }
-        host
+        (host, Some(port))
     } else {
-        t
+        (t, None)
     }
 }
 
@@ -176,7 +252,19 @@ fn security_reject(code: &'static str) -> axum::response::Response {
     resp
 }
 
+fn security_unauthorized() -> axum::response::Response {
+    let mut resp = ApiError::with_status(
+        StatusCode::UNAUTHORIZED,
+        "UNAUTHORIZED",
+        "Missing or invalid session API token",
+    )
+    .into_response();
+    apply_security_headers(resp.headers_mut(), None);
+    resp
+}
+
 async fn localhost_security_middleware(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
@@ -184,7 +272,12 @@ async fn localhost_security_middleware(
     let is_api = req_path.starts_with("/api");
     let host_hdr = req.headers().get(header::HOST).and_then(|v| v.to_str().ok());
     if let Some(h) = host_hdr {
-        if !is_loopback_hostname(parse_host_hostname(h)) {
+        let (hostname, parsed_port) = parse_host_and_port(h);
+        if !is_loopback_hostname(hostname) {
+            return security_reject("forbidden_host");
+        }
+        let expected_port = state.bound_port();
+        if expected_port != 0 && parsed_port != Some(expected_port) {
             return security_reject("forbidden_host");
         }
     } else if req.headers().contains_key(header::HOST) || is_api {
@@ -256,10 +349,20 @@ async fn localhost_security_middleware(
             );
             resp.headers_mut().insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
-                HeaderValue::from_static("content-type, authorization"),
+                HeaderValue::from_static("content-type, authorization, x-h2n5-token"),
             );
         }
         return resp;
+    }
+
+    if is_api {
+        if let Some(expected_token) = state.api_token() {
+            let ok = extract_request_api_token(req.headers())
+                .is_some_and(|provided| constant_time_eq(provided.as_bytes(), expected_token.as_bytes()));
+            if !ok {
+                return security_unauthorized();
+            }
+        }
     }
 
     let mut resp = next.run(req).await;
@@ -616,6 +719,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             patch(handlers_research::move_research_preset_folder),
         )
         .route(
+            "/research/presets/{preset_id}/code",
+            get(handlers_research::get_research_preset_code),
+        )
+        .route(
             "/research/presets/{preset_id}/run",
             post(handlers_research::run_research_preset),
         )
@@ -678,7 +785,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         router = router.fallback_service(serve);
     }
 
-    router.layer(axum::middleware::from_fn(localhost_security_middleware))
+    router.layer(axum::middleware::from_fn_with_state(
+        state,
+        localhost_security_middleware,
+    ))
 }
 
 /// Launches the PokerDesk Axum HTTP server (`pokerdesk serve`) using an explicit `config.sqlite` path.
@@ -689,10 +799,18 @@ pub async fn start_server_with_config_path(
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let state = AppState::new_with_config_path(config, config_path)?;
     handlers_auto_import::spawn_auto_import_worker(state.clone());
-    let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("PokerDesk server listening on http://{addr}");
+    let actual_addr = listener.local_addr()?;
+    state.set_bound_port(actual_addr.port());
+    if let Ok(tok) = std::env::var("H2N5_API_TOKEN") {
+        let trimmed = tok.trim().to_string();
+        if !trimmed.is_empty() {
+            state.set_api_token(Some(trimmed));
+        }
+    }
+    let app = build_router(state);
+    tracing::info!("PokerDesk server listening on http://{actual_addr}");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -831,9 +949,10 @@ mod tests {
             ..Default::default()
         };
         let state = AppState::new_with_config_path(cfg, config_path).unwrap();
-        let app = build_router(state);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        state.set_bound_port(addr.port());
+        let app = build_router(state);
         let handle = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -11800,5 +11919,340 @@ Total pot 100 | Rake 0
 
         srv_handle.abort();
         mock_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn v5054_session_token_exact_port_and_untrusted_script_approval_gate() {
+        let tmp = TempDir::new("v5054_sec");
+        let cfg_a = tmp.0.join("cfg_a.sqlite");
+        let cfg_b = tmp.0.join("cfg_b.sqlite");
+        let ui_dir = tmp.0.join("ui_dist");
+        let db_path = tmp.0.join("sec_test.pddb");
+        let pack_path = tmp.0.join("untrusted.pdpack.json");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(ui_dir.join("index.html"), "<!doctype html><title>H2N5</title>").unwrap();
+
+        let state = AppState::new_with_config_path(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: None,
+                ui_dist_dir: Some(ui_dir),
+                ..Default::default()
+            },
+            cfg_a,
+        )
+        .unwrap();
+        let token = generate_api_token();
+        assert_eq!(token.len(), 64);
+        assert!(token.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        state.set_api_token(Some(token.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        state.set_bound_port(addr.port());
+        let app = build_router(state);
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        async fn send_req_hdrs(
+            addr: SocketAddr,
+            host_header: &str,
+            method: &str,
+            path: &str,
+            extra_headers: &[(&str, &str)],
+            json_body: Option<&serde_json::Value>,
+        ) -> HttpResponse {
+            let mut stream = TcpStream::connect(addr).await.unwrap();
+            let payload = json_body.map(|v| serde_json::to_vec(v).unwrap());
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n");
+            for (k, v) in extra_headers {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+            if let Some(ref p) = payload {
+                req.push_str("Content-Type: application/json\r\n");
+                req.push_str(&format!("Content-Length: {}\r\n", p.len()));
+            }
+            req.push_str("\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            if let Some(ref p) = payload {
+                stream.write_all(p).await.unwrap();
+            }
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let split = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("HTTP response split");
+            let headers = String::from_utf8_lossy(&raw[..split]).to_string();
+            let status = headers
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            HttpResponse {
+                status,
+                headers,
+                body: raw[split + 4..].to_vec(),
+            }
+        }
+
+        let host_ok = addr.to_string();
+        let wrong_port = if addr.port() == 65000 { 65001 } else { addr.port() + 1 };
+        let host_wrong_port = format!("127.0.0.1:{wrong_port}");
+
+        // 1. Static root `/` loads without API token
+        let r_root = send_req_hdrs(addr, &host_ok, "GET", "/", &[], None).await;
+        assert_eq!(r_root.status, 200);
+
+        // 2. `/api/*` without token or with wrong token -> 401 UNAUTHORIZED
+        let r_no_tok = send_req_hdrs(addr, &host_ok, "GET", "/api/health", &[], None).await;
+        assert_eq!(r_no_tok.status, 401);
+        assert_eq!(r_no_tok.json()["error"]["code"], "UNAUTHORIZED");
+
+        let r_bad_tok = send_req_hdrs(
+            addr,
+            &host_ok,
+            "GET",
+            "/api/health",
+            &[("X-H2N5-Token", "00000000000000000000000000000000")],
+            None,
+        )
+        .await;
+        assert_eq!(r_bad_tok.status, 401);
+
+        // 3. Wrong Host port rejected with 403 forbidden_host even when token is valid
+        let r_bad_port = send_req_hdrs(
+            addr,
+            &host_wrong_port,
+            "GET",
+            "/api/health",
+            &[("X-H2N5-Token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(r_bad_port.status, 403);
+        assert!(String::from_utf8_lossy(&r_bad_port.body).contains("forbidden_host"));
+
+        // 4. Both `X-H2N5-Token` and `Authorization: Bearer` succeed on exact port
+        assert_eq!(
+            send_req_hdrs(
+                addr,
+                &host_ok,
+                "GET",
+                "/api/health",
+                &[("X-H2N5-Token", &token)],
+                None,
+            )
+            .await
+            .status,
+            200
+        );
+        let bearer = format!("Bearer {token}");
+        assert_eq!(
+            send_req_hdrs(
+                addr,
+                &host_ok,
+                "GET",
+                "/api/health",
+                &[("Authorization", &bearer)],
+                None,
+            )
+            .await
+            .status,
+            200
+        );
+
+        // Open a temp DB so approved script execution can run cleanly
+        assert_eq!(
+            send_req_hdrs(
+                addr,
+                &host_ok,
+                "POST",
+                "/api/databases",
+                &[("X-H2N5-Token", &token)],
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 5. Create preset with inline `script_code` (no local file on disk) -> untrusted!
+        let inline_code = "print('APPROVED_INLINE_OK')";
+        let save_res = send_req_hdrs(
+            addr,
+            &host_ok,
+            "POST",
+            "/api/research/presets",
+            &[("X-H2N5-Token", &token)],
+            Some(&serde_json::json!({
+                "name": "Untrusted Inline Script",
+                "kind": "script",
+                "params": { "script_code": inline_code }
+            })),
+        )
+        .await;
+        assert_eq!(save_res.status, 200);
+        let pj = save_res.json();
+        let pid = pj["preset_id"].as_i64().unwrap();
+        let code_sha = pj["embedded_code_sha256"].as_str().unwrap().to_string();
+        assert_eq!(code_sha.len(), 64);
+        assert_eq!(pj["has_embedded_code"], true);
+        assert_eq!(pj["script_exists"], false);
+        assert_eq!(pj["embedded_code_trusted"], false);
+
+        // 6. Running without approval OR with mismatched sha256 -> 409 SCRIPT_APPROVAL_REQUIRED
+        let run_unapproved = send_req_hdrs(
+            addr,
+            &host_ok,
+            "POST",
+            &format!("/api/research/presets/{pid}/run"),
+            &[("X-H2N5-Token", &token)],
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(run_unapproved.status, 409);
+        assert_eq!(
+            run_unapproved.json()["error"]["code"],
+            "SCRIPT_APPROVAL_REQUIRED"
+        );
+
+        let run_wrong_hash = send_req_hdrs(
+            addr,
+            &host_ok,
+            "POST",
+            &format!("/api/research/presets/{pid}/run"),
+            &[("X-H2N5-Token", &token)],
+            Some(&serde_json::json!({ "approve_script_sha256": "0".repeat(64) })),
+        )
+        .await;
+        assert_eq!(run_wrong_hash.status, 409);
+        assert_eq!(
+            run_wrong_hash.json()["error"]["code"],
+            "SCRIPT_APPROVAL_REQUIRED"
+        );
+
+        // 7. Code preview endpoint exposes exact script + sha256
+        let code_res = send_req_hdrs(
+            addr,
+            &host_ok,
+            "GET",
+            &format!("/api/research/presets/{pid}/code"),
+            &[("X-H2N5-Token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(code_res.status, 200);
+        let cj = code_res.json();
+        assert_eq!(cj["script_code"], inline_code);
+        assert_eq!(cj["sha256"], code_sha);
+        assert_eq!(cj["trusted"], false);
+
+        // 8. Approve by exact SHA-256 -> executes Python cleanly and persists trust
+        let run_approved = send_req_hdrs(
+            addr,
+            &host_ok,
+            "POST",
+            &format!("/api/research/presets/{pid}/run"),
+            &[("X-H2N5-Token", &token)],
+            Some(&serde_json::json!({ "approve_script_sha256": code_sha })),
+        )
+        .await;
+        assert_eq!(
+            run_approved.status,
+            200,
+            "approved run failed: {}",
+            String::from_utf8_lossy(&run_approved.body)
+        );
+        let raj = run_approved.json();
+        assert_eq!(raj["success"], true);
+        assert!(raj["stdout"].as_str().unwrap().contains("APPROVED_INLINE_OK"));
+
+        // 9. Second run without `approve_script_sha256` runs directly (trust remembered)
+        let run_second = send_req_hdrs(
+            addr,
+            &host_ok,
+            "POST",
+            &format!("/api/research/presets/{pid}/run"),
+            &[("X-H2N5-Token", &token)],
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(run_second.status, 200);
+        assert_eq!(run_second.json()["success"], true);
+
+        let list_trusted = send_req_hdrs(
+            addr,
+            &host_ok,
+            "GET",
+            "/api/research/presets",
+            &[("X-H2N5-Token", &token)],
+            None,
+        )
+        .await;
+        assert_eq!(list_trusted.json()["presets"][0]["embedded_code_trusted"], true);
+
+        // 10. Export to `.pdpack.json` and import into a fresh config -> NOT trusted until approved!
+        let exp = send_req_hdrs(
+            addr,
+            &host_ok,
+            "POST",
+            "/api/config/export",
+            &[("X-H2N5-Token", &token)],
+            Some(&serde_json::json!({
+                "include_all_popups": false,
+                "include_custom_stats": false,
+                "include_sizing_buckets": false,
+                "include_research_presets": true,
+                "output_path": pack_path.display().to_string()
+            })),
+        )
+        .await;
+        assert_eq!(exp.status, 200);
+        assert_eq!(exp.json()["research_presets_count"], 1);
+        srv_handle.abort();
+
+        let (addr_b, srv_b) = spawn_test_server(None, cfg_b).await;
+        let imp = http_request(
+            addr_b,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "file_path": pack_path.display().to_string(),
+                "import_popups": false,
+                "import_custom_stats": false,
+                "import_sizing_buckets": false,
+                "import_research_presets": true
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["research_presets_imported"], 1);
+
+        let list_b = http_request(addr_b, "GET", "/api/research/presets", None).await;
+        let b_preset = &list_b.json()["presets"][0];
+        let b_pid = b_preset["preset_id"].as_i64().unwrap();
+        assert_eq!(b_preset["embedded_code_trusted"], false);
+
+        let b_run = http_request(
+            addr_b,
+            "POST",
+            &format!("/api/research/presets/{b_pid}/run"),
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(b_run.status, 409);
+        assert_eq!(b_run.json()["error"]["code"], "SCRIPT_APPROVAL_REQUIRED");
+
+        srv_b.abort();
     }
 }

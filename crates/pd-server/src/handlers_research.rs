@@ -3,6 +3,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::handlers_stats::{looks_like_h2n_stat_id, resolve_stat_id_in_registry};
 use crate::state::{AppState, CachedPopup, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use pd_antifraud::{
     build_subjects_compare_cancellable, CompareStatRowSpec, CompareSubjectSpec,
@@ -15,8 +16,9 @@ use pd_stats::{
     PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry,
     TriFilter,
 };
-use pd_storage::{normalize_folder_path, ResearchRunRecord, ScriptPresetRecord};
+use pd_storage::{normalize_folder_path, GlobalConfigStore, ResearchRunRecord, ScriptPresetRecord};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -200,23 +202,92 @@ pub struct ResearchPresetDto {
     pub folder: String,
     pub has_embedded_code: bool,
     pub script_exists: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded_code_sha256: Option<String>,
+    pub embedded_code_trusted: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
 
-fn preset_record_to_dto(rec: ScriptPresetRecord) -> ResearchPresetDto {
+#[derive(Serialize)]
+pub struct ResearchPresetCodeResponse {
+    pub preset_id: i64,
+    pub name: String,
+    pub script_path: String,
+    pub sha256: String,
+    pub trusted: bool,
+    pub script_code: String,
+}
+
+const SETTING_TRUSTED_SCRIPT_HASHES: &str = "trusted_research_script_sha256_json";
+const MAX_TRUSTED_SCRIPT_HASHES: usize = 512;
+
+fn script_code_sha256(code: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(code.as_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn load_trusted_script_hashes_vec(cfg: &GlobalConfigStore) -> Vec<String> {
+    let Ok(Some(raw)) = cfg.get_setting(SETTING_TRUSTED_SCRIPT_HASHES) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn load_trusted_script_hashes(cfg: &GlobalConfigStore) -> HashSet<String> {
+    load_trusted_script_hashes_vec(cfg).into_iter().collect()
+}
+
+fn trust_script_hash(cfg: &mut GlobalConfigStore, hash: &str) -> pd_storage::Result<()> {
+    let norm = hash.trim().to_ascii_lowercase();
+    if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(());
+    }
+    let mut list = load_trusted_script_hashes_vec(cfg);
+    list.retain(|x| x != &norm);
+    list.push(norm);
+    if list.len() > MAX_TRUSTED_SCRIPT_HASHES {
+        let drop_n = list.len() - MAX_TRUSTED_SCRIPT_HASHES;
+        list.drain(..drop_n);
+    }
+    let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+    cfg.set_setting(SETTING_TRUSTED_SCRIPT_HASHES, &json)
+}
+
+fn preset_record_to_dto(
+    rec: ScriptPresetRecord,
+    trusted_hashes: &HashSet<String>,
+) -> ResearchPresetDto {
     let mut params: serde_json::Value =
         serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
-    let has_embedded_code = params
+    let embedded_code_sha256 = params
         .get("script_code")
         .and_then(|v| v.as_str())
-        .is_some_and(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .map(script_code_sha256);
+    let has_embedded_code = embedded_code_sha256.is_some();
     // Strip raw script_code from lightweight listing payload so preset lists stay tiny & instant
     if let Some(obj) = params.as_object_mut() {
         obj.remove("script_code");
     }
     let trimmed_path = rec.script_path.trim();
     let script_exists = !trimmed_path.is_empty() && Path::new(trimmed_path).is_file();
+    let embedded_code_trusted = match embedded_code_sha256.as_deref() {
+        None => true,
+        Some(h) => script_exists || trusted_hashes.contains(h),
+    };
     ResearchPresetDto {
         preset_id: rec.preset_id,
         name: rec.name,
@@ -227,6 +298,8 @@ fn preset_record_to_dto(rec: ScriptPresetRecord) -> ResearchPresetDto {
         folder: rec.folder,
         has_embedded_code,
         script_exists,
+        embedded_code_sha256,
+        embedded_code_trusted,
         created_at: rec.created_at,
         updated_at: rec.updated_at,
     }
@@ -268,12 +341,18 @@ pub async fn list_research_presets(
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
             let rows = cfg.list_script_presets(kind.as_deref())?;
+            let trusted_hashes = load_trusted_script_hashes(&cfg);
             let folders = if kind.as_deref() == Some("pots_spot") {
                 cfg.list_spot_folders()?
             } else {
                 cfg.list_preset_folders()?
             };
-            Ok((rows.into_iter().map(preset_record_to_dto).collect(), folders))
+            Ok((
+                rows.into_iter()
+                    .map(|r| preset_record_to_dto(r, &trusted_hashes))
+                    .collect(),
+                folders,
+            ))
         },
     )
     .await
@@ -339,8 +418,10 @@ pub async fn upsert_research_preset(
         } else {
             serde_json::json!({})
         };
+        let mut trusted_disk_hash: Option<String> = None;
         if kind == "script" && req.embed_script_code && !script_path.is_empty() {
             if let Some(code) = read_script_code_if_small(Path::new(&script_path)) {
+                trusted_disk_hash = Some(script_code_sha256(&code));
                 if let Some(obj) = params_val.as_object_mut() {
                     obj.insert("script_code".to_string(), serde_json::Value::String(code));
                 }
@@ -351,6 +432,9 @@ pub async fn upsert_research_preset(
             .global_config
             .lock()
             .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        if let Some(ref h) = trusted_disk_hash {
+            trust_script_hash(&mut cfg, h)?;
+        }
         let rec = cfg.upsert_script_preset_in_folder(
             &name,
             &kind,
@@ -359,7 +443,8 @@ pub async fn upsert_research_preset(
             req.description.trim(),
             &folder,
         )?;
-        Ok(preset_record_to_dto(rec))
+        let trusted_hashes = load_trusted_script_hashes(&cfg);
+        Ok(preset_record_to_dto(rec, &trusted_hashes))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -399,6 +484,8 @@ pub struct RunPresetRequest {
     pub timeout_secs: Option<u64>,
     #[serde(default)]
     pub folder: Option<String>,
+    #[serde(default)]
+    pub approve_script_sha256: Option<String>,
 }
 
 #[cfg(windows)]
@@ -631,23 +718,67 @@ async fn execute_python_research_script(
     })
 }
 
+pub async fn get_research_preset_code(
+    State(state): State<Arc<AppState>>,
+    AxumPath(preset_id): AxumPath<i64>,
+) -> ApiResult<Json<ResearchPresetCodeResponse>> {
+    let state_cl = state.clone();
+    let dto = tokio::task::spawn_blocking(move || -> ApiResult<ResearchPresetCodeResponse> {
+        let cfg = state_cl
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let rec = cfg
+            .get_script_preset(preset_id)?
+            .ok_or_else(|| ApiError::not_found(format!("research preset {preset_id} not found")))?;
+        let params: serde_json::Value =
+            serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+        let Some(code) = params
+            .get("script_code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+        else {
+            return Err(ApiError::not_found(format!(
+                "research preset {preset_id} has no embedded Python script code"
+            )));
+        };
+        let sha256 = script_code_sha256(&code);
+        let trusted_hashes = load_trusted_script_hashes(&cfg);
+        let script_exists =
+            !rec.script_path.trim().is_empty() && Path::new(rec.script_path.trim()).is_file();
+        let trusted = script_exists || trusted_hashes.contains(&sha256);
+        Ok(ResearchPresetCodeResponse {
+            preset_id: rec.preset_id,
+            name: rec.name,
+            script_path: rec.script_path,
+            sha256,
+            trusted,
+            script_code: code,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(dto))
+}
+
 pub async fn run_research_preset(
     State(state): State<Arc<AppState>>,
     AxumPath(preset_id): AxumPath<i64>,
     body: Option<Json<RunPresetRequest>>,
 ) -> ApiResult<Json<RunScriptResponse>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
+    let approve_hash = req.approve_script_sha256.clone();
     let state_cl = state.clone();
     let (script_path, default_args, preset_folder) = tokio::task::spawn_blocking(
         move || -> ApiResult<(PathBuf, Vec<String>, String)> {
-            let rec = {
-                let cfg = state_cl
-                    .global_config
-                    .lock()
-                    .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-                cfg.get_script_preset(preset_id)?
-                    .ok_or_else(|| ApiError::not_found(format!("research preset {preset_id} not found")))?
-            };
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let rec = cfg
+                .get_script_preset(preset_id)?
+                .ok_or_else(|| ApiError::not_found(format!("research preset {preset_id} not found")))?;
             if rec.kind != "script" {
                 return Err(ApiError::bad_request(
                     "only Python script presets can be executed via /run",
@@ -671,6 +802,24 @@ pub async fn run_research_preset(
             }
             if let Some(code) = params.get("script_code").and_then(|v| v.as_str()) {
                 if !code.trim().is_empty() {
+                    let code_hash = script_code_sha256(code);
+                    let trusted_hashes = load_trusted_script_hashes(&cfg);
+                    if !trusted_hashes.contains(&code_hash) {
+                        let approved = approve_hash
+                            .as_deref()
+                            .is_some_and(|h| h.trim().eq_ignore_ascii_case(&code_hash));
+                        if approved {
+                            trust_script_hash(&mut cfg, &code_hash)?;
+                        } else {
+                            return Err(ApiError::with_status(
+                                StatusCode::CONFLICT,
+                                "SCRIPT_APPROVAL_REQUIRED",
+                                format!(
+                                    "Требуется подтверждение запуска встроенного Python-скрипта (sha256: {code_hash})"
+                                ),
+                            ));
+                        }
+                    }
                     let cache_dir = state_cl.preset_scripts_dir();
                     std::fs::create_dir_all(&cache_dir).map_err(|e| {
                         ApiError::internal(format!("cannot create preset scripts dir: {e}"))
@@ -747,7 +896,9 @@ pub async fn run_research_script(
         let state_cl = state.clone();
         let saved = tokio::task::spawn_blocking(move || -> ApiResult<ResearchPresetDto> {
             let mut params_val = serde_json::json!({ "args": args_cl });
+            let mut trusted_disk_hash: Option<String> = None;
             if let Some(code) = read_script_code_if_small(&script_path) {
+                trusted_disk_hash = Some(script_code_sha256(&code));
                 if let Some(obj) = params_val.as_object_mut() {
                     obj.insert("script_code".to_string(), serde_json::Value::String(code));
                 }
@@ -757,6 +908,9 @@ pub async fn run_research_script(
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            if let Some(ref h) = trusted_disk_hash {
+                trust_script_hash(&mut cfg, h)?;
+            }
             let rec = cfg.upsert_script_preset_in_folder(
                 &preset_name,
                 "script",
@@ -765,7 +919,8 @@ pub async fn run_research_script(
                 &desc,
                 &preset_folder,
             )?;
-            Ok(preset_record_to_dto(rec))
+            let trusted_hashes = load_trusted_script_hashes(&cfg);
+            Ok(preset_record_to_dto(rec, &trusted_hashes))
         })
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1887,7 +2042,8 @@ pub async fn compute_pots_report(
                 desc,
                 &preset_folder,
             )?;
-            Some(preset_record_to_dto(rec))
+            let trusted_hashes = load_trusted_script_hashes(&cfg);
+            Some(preset_record_to_dto(rec, &trusted_hashes))
         } else {
             None
         };

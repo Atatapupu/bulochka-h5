@@ -69,6 +69,8 @@ pub struct RuntimeInfo {
     pub host: String,
     pub port: u16,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     pub ui_dist_dir: Option<String>,
     pub dll_path: Option<String>,
     pub initial_db: Option<String>,
@@ -399,19 +401,30 @@ pub fn resolve_default_runtime_info_path() -> PathBuf {
     resolve_app_data_dir(&exe_dir).join("runtime.json")
 }
 
-pub fn write_runtime_info(path: &Path, bound_addr: SocketAddr, cfg: &ServerConfig) {
+pub fn write_runtime_info(
+    path: &Path,
+    bound_addr: SocketAddr,
+    cfg: &ServerConfig,
+    api_token: &str,
+) {
     let info = RuntimeInfo {
         version: env!("H2N5_APP_VERSION").to_string(),
         pid: std::process::id(),
         host: bound_addr.ip().to_string(),
         port: bound_addr.port(),
         url: format!("http://{bound_addr}"),
+        token: Some(api_token.to_string()),
         ui_dist_dir: cfg.ui_dist_dir.as_deref().map(strip_win_verbatim_prefix),
         dll_path: cfg.dll_path.as_deref().map(strip_win_verbatim_prefix),
         initial_db: cfg.initial_db.as_deref().map(strip_win_verbatim_prefix),
     };
     if let Ok(json) = serde_json::to_vec_pretty(&info) {
         write_file_atomic(path, &json);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
     }
 }
 

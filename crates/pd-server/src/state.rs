@@ -17,7 +17,7 @@ use pd_storage::{
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -582,6 +582,10 @@ pub struct AppState {
     pub updater: Mutex<crate::updater::UpdaterState>,
     /// Last observed SQLite `PRAGMA data_version` on `global_config` (detects external writes from `pokerdesk.dll`).
     pub last_config_data_version: AtomicI64,
+    /// Optional per-session bearer token required on `/api/*` (`None` in unit tests/CLI unless configured).
+    pub api_token: RwLock<Option<String>>,
+    /// Bound local HTTP port used for strict `Host` validation (`0` = any port).
+    pub bound_port: AtomicU16,
 }
 
 impl AppState {
@@ -679,6 +683,8 @@ impl AppState {
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),
             last_config_data_version: AtomicI64::new(initial_config_data_version),
+            api_token: RwLock::new(None),
+            bound_port: AtomicU16::new(0),
         });
 
         if let Some(ref db_path) = config.initial_db {
@@ -712,6 +718,25 @@ impl AppState {
 
     pub fn window_host(&self) -> Option<Arc<dyn DesktopWindowHost>> {
         self.window_host.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_api_token(&self, token: Option<String>) {
+        let normalized = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        if let Ok(mut g) = self.api_token.write() {
+            *g = normalized;
+        }
+    }
+
+    pub fn api_token(&self) -> Option<String> {
+        self.api_token.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_bound_port(&self, port: u16) {
+        self.bound_port.store(port, Ordering::Release);
+    }
+
+    pub fn bound_port(&self) -> u16 {
+        self.bound_port.load(Ordering::Acquire)
     }
 
     /// Bumps and returns the per-popup evaluation generation counter + assigned ticket.

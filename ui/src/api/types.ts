@@ -1518,8 +1518,19 @@ export interface ResearchPresetDto {
   folder: string;
   has_embedded_code: boolean;
   script_exists: boolean;
+  embedded_code_sha256?: string | null;
+  embedded_code_trusted?: boolean;
   created_at: number;
   updated_at: number;
+}
+
+export interface ResearchPresetCodeResponse {
+  preset_id: number;
+  name: string;
+  script_path: string;
+  sha256: string;
+  trusted: boolean;
+  script_code: string;
 }
 
 export interface UpsertResearchPresetRequest {

@@ -21,12 +21,13 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, ApiError } from '../api/client';
 import type {
   BulochkaStatusDto,
   FilterSpec,
   OpenHandFn,
   ResearchFolderScope,
+  ResearchPresetCodeResponse,
   ResearchPresetDto,
   ResearchRunDetail,
   ResearchRunSummary,
@@ -221,6 +222,11 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   } | null>(null);
   const [moveTargetFolder, setMoveTargetFolder] = useState('');
   const [folderBusy, setFolderBusy] = useState(false);
+  const [scriptApprovalModal, setScriptApprovalModal] = useState<{
+    preset: ResearchPresetDto;
+    codeInfo: ResearchPresetCodeResponse;
+  } | null>(null);
+  const [loadingScriptApproval, setLoadingScriptApproval] = useState(false);
   const importReportInputRef = useRef<HTMLInputElement | null>(null);
 
   const [runnerOpen, setRunnerOpen] = useState(false);
@@ -519,7 +525,25 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
   };
 
-  const handleRunPreset = async (preset: ResearchPresetDto) => {
+  const openScriptApprovalForPreset = async (preset: ResearchPresetDto) => {
+    if (loadingScriptApproval) return;
+    setLoadingScriptApproval(true);
+    try {
+      const codeInfo = await api.getResearchPresetCode(preset.preset_id);
+      setScriptApprovalModal({ preset, codeInfo });
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось загрузить код скрипта для проверки', 'Failed to load embedded script code for review')
+      );
+    } finally {
+      setLoadingScriptApproval(false);
+    }
+  };
+
+  const handleRunPreset = async (preset: ResearchPresetDto, approveSha256?: string) => {
     if (preset.kind === 'pots_report') {
       setPotsMounted(true);
       setLoadedPotsPreset({
@@ -530,6 +554,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       setInnerTab('pots');
       return;
     }
+    if (
+      !approveSha256 &&
+      preset.kind === 'script' &&
+      !preset.script_exists &&
+      preset.has_embedded_code &&
+      preset.embedded_code_trusted === false
+    ) {
+      await openScriptApprovalForPreset(preset);
+      return;
+    }
     scriptAbortRef.current?.abort();
     const ac = new AbortController();
     scriptAbortRef.current = ac;
@@ -537,8 +571,18 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     setRunningLabel(preset.name);
     setScriptResult(null);
     try {
-      const res = await api.runResearchPreset(preset.preset_id, { timeout_secs: 300 }, ac.signal);
+      const res = await api.runResearchPreset(
+        preset.preset_id,
+        {
+          timeout_secs: 300,
+          ...(approveSha256 ? { approve_script_sha256: approveSha256 } : {}),
+        },
+        ac.signal
+      );
       if (ac.signal.aborted) return;
+      if (approveSha256) {
+        void loadScriptPresets();
+      }
       setScriptResult(res);
       if (res.success) {
         onNotify(
@@ -561,6 +605,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       }
     } catch (err: unknown) {
       if (ac.signal.aborted) return;
+      if (!approveSha256 && err instanceof ApiError && err.code === 'SCRIPT_APPROVAL_REQUIRED') {
+        await openScriptApprovalForPreset(preset);
+        return;
+      }
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка запуска шаблона', 'Failed to run template'));
     } finally {
       if (scriptAbortRef.current === ac) {
@@ -1933,6 +1981,83 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             )}
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        open={Boolean(scriptApprovalModal)}
+        onClose={() => setScriptApprovalModal(null)}
+        title={tr('Подтверждение запуска Python-скрипта', 'Confirm Python Script Execution')}
+        size="wide"
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm"
+              onClick={() => setScriptApprovalModal(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              onClick={() => {
+                if (!scriptApprovalModal) return;
+                const { preset, codeInfo } = scriptApprovalModal;
+                setScriptApprovalModal(null);
+                void handleRunPreset(preset, codeInfo.sha256);
+              }}
+            >
+              <Play size={13} />
+              {tr('Доверять и запустить', 'Trust & Run')}
+            </button>
+          </>
+        }
+      >
+        {scriptApprovalModal ? (
+          <div style={{ display: 'grid', gap: 10 }}>
+            <div style={{ fontSize: 12.5, lineHeight: 1.45 }}>
+              <b>{scriptApprovalModal.codeInfo.name || scriptApprovalModal.preset.name}</b>
+              <div className="faint" style={{ marginTop: 4 }}>
+                {tr(
+                  'Этот шаблон импортирован или не привязан к локальному .py-файлу на диске. Проверьте код перед первым запуском — после подтверждения этот SHA-256 запомнится как доверенный:',
+                  'This template was imported or has no local .py file on disk. Review the code before first execution — once confirmed, this SHA-256 hash will be remembered as trusted:'
+                )}
+              </div>
+            </div>
+            <div
+              className="mono"
+              style={{
+                fontSize: 11,
+                color: 'var(--dim)',
+                background: 'var(--bg-2)',
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                padding: '6px 9px',
+                wordBreak: 'break-all',
+              }}
+            >
+              SHA-256: {scriptApprovalModal.codeInfo.sha256}
+            </div>
+            <pre
+              className="mono"
+              style={{
+                margin: 0,
+                maxHeight: 340,
+                overflow: 'auto',
+                background: '#0d0f11',
+                border: '1px solid var(--border)',
+                borderRadius: 6,
+                padding: '10px 12px',
+                fontSize: 11.5,
+                lineHeight: 1.45,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+              }}
+            >
+              {scriptApprovalModal.codeInfo.script_code}
+            </pre>
+          </div>
+        ) : null}
       </Modal>
     </div>
   );

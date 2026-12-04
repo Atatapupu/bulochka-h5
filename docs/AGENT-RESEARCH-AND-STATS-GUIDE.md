@@ -14,7 +14,7 @@
 | CLI-движок *(опционально)* | *в MSI не входит — всё доступно через UI/HTTP/SDK* | `target/release/pokerdesk.exe` (`cargo build --release -p pd-cli`) | Headless-импорт, статы, раздачи, H2N3-конвертер, антифрод, запуск скриптов |
 | Инструкция для AI-агентов | `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` | `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` | Актуальный путь отдаёт `GET /api/health` → `agent_guide_path` |
 | Общие конфиги (попапы и статы) | `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` | тот же или `--config-dir` / `HAND2NOTE5_CONFIG_DIR` | Не зависит от баз `.pddb` |
-| Текущий порт запущенного UI | `%LOCALAPPDATA%\Hand2Note 5\runtime.json` | тот же | Содержит `port`, `pid`, `version` для подключения к живому окну |
+| Текущий порт и токен UI | `%LOCALAPPDATA%\Hand2Note 5\runtime.json` | тот же | Содержит `port`, `token`, `pid`, `version` для подключения к живому окну |
 | База рук | `D:\Hand2Note5\my_base.pddb\` | `D:\Hand2Note5\my_base.pddb\` | Сегментное `mmap`-хранилище v2 + `meta.sqlite` (`research_runs`, когорты, карантин) |
 
 **Системное требование для `.py`-ресерчей:** установленный **Python 3.10+** в `PATH`. Сырые папки с руками (`C:\Poker\HandHistory`) и конфиги Hand2Note 3 (`C:\Program Files\Hand2Note\Config`) открываются **строго read-only**.
@@ -105,7 +105,9 @@ add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page
 
 ### 3.3 Через локальный HTTP API
 
-Пока запущен `Hand2Note 5.exe` (порт берётся из `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
+Пока запущен `Hand2Note 5.exe` (`runtime.json` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
+
+> **Авторизация сессии (v5.0.54+):** при запуске `Hand2Note 5.exe` создаёт одноразовый 256-битный `token` и записывает `{ "port": ..., "token": "..." }` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (доступ только у текущего пользователя). Все HTTP-запросы к `/api/*` обязаны передавать точный заголовок `Host: 127.0.0.1:<port>` и заголовок `X-H2N5-Token: <token>` (либо `Authorization: Bearer <token>`). При работе оффлайн через `pokerdesk.dll` (раздел 3.2) токен не нужен.
 
 - `GET /api/stats/catalog` — список всех встроенных и кастомных статов (с их `group`) + полный список из **79** числовых полей `numeric_fields`.
 - `GET /api/stats/def/{stat_id}` (`?popup_id=`) — точное определение любого встроенного, кастомного или H2N3 стата (`kind`, `scope`, `value_mode`, `opp`/`act` AST, `formula`, `referenced_stat_ids`, `custom_spec`).

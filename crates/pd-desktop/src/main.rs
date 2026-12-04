@@ -61,6 +61,7 @@ struct EmbeddedServer {
     server_task: Option<tokio::task::JoinHandle<()>>,
     event_proxy: Arc<Mutex<Option<EventLoopProxy<DesktopCommand>>>>,
     bound_addr: SocketAddr,
+    api_token: String,
     settings_path: PathBuf,
     runtime_info_path: PathBuf,
 }
@@ -134,6 +135,8 @@ impl EmbeddedServer {
 
         let state = AppState::new(startup_cfg)
             .context("failed to initialize PokerDesk AppState")?;
+        let api_token = pd_server::generate_api_token();
+        state.set_api_token(Some(api_token.clone()));
 
         let mut router = build_router(state.clone());
         if !env.ui_dist_found {
@@ -168,6 +171,7 @@ impl EmbeddedServer {
                 .context("failed to query bound local address")?;
             Ok::<_, anyhow::Error>((listener, addr))
         })?;
+        state.set_bound_port(bound_addr.port());
 
         let event_proxy = Arc::new(Mutex::new(None::<EventLoopProxy<DesktopCommand>>));
         let proxy_slot = Arc::clone(&event_proxy);
@@ -195,7 +199,7 @@ impl EmbeddedServer {
             }
         });
 
-        write_runtime_info(&env.runtime_info_path, bound_addr, &env.server_config);
+        write_runtime_info(&env.runtime_info_path, bound_addr, &env.server_config, &api_token);
 
         if let Some(db_path) = bg_open_db {
             state.start_background_open_db(db_path);
@@ -208,6 +212,7 @@ impl EmbeddedServer {
             server_task: Some(server_task),
             event_proxy,
             bound_addr,
+            api_token,
             settings_path: env.settings_path.clone(),
             runtime_info_path: env.runtime_info_path.clone(),
         })
@@ -488,10 +493,32 @@ struct DeferredQueues {
     closing: Vec<DetachedWindowEntry>,
 }
 
+fn build_webview_token_init_script(bound_addr: SocketAddr, token: &str) -> String {
+    let port = bound_addr.port();
+    let tok_json = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        r#"(function(){{
+  var o = window.location && window.location.origin;
+  if (o !== 'http://127.0.0.1:{port}' && o !== 'http://localhost:{port}' && o !== 'http://[::1]:{port}') return;
+  try {{
+    Object.defineProperty(window, '__H2N5_API_TOKEN__', {{
+      value: {tok_json},
+      writable: false,
+      configurable: false,
+      enumerable: false
+    }});
+  }} catch (_e) {{
+    window.__H2N5_API_TOKEN__ = {tok_json};
+  }}
+}})();"#,
+    )
+}
+
 fn build_detached_webview(
     ctx: &mut WebContext,
     pending: PendingDetachedOpen,
     devtools_enabled: bool,
+    token_init_script: &str,
 ) -> Option<DetachedWindowEntry> {
     let PendingDetachedOpen {
         app_id,
@@ -501,6 +528,7 @@ fn build_detached_webview(
     } = pending;
     let mut wvb = WebViewBuilder::new_with_web_context(ctx)
         .with_url(&child_url)
+        .with_initialization_script(token_init_script)
         .with_background_color(GRAPHITE_BG_RGBA)
         .with_hotkeys_zoom(true)
         .with_focused(true)
@@ -645,8 +673,13 @@ fn forward_db_open_to_primary_instance(db_path: &Path) -> bool {
     };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+    let token_hdr = info
+        .token
+        .as_deref()
+        .map(|t| format!("X-H2N5-Token: {t}\r\n"))
+        .unwrap_or_default();
     let req = format!(
-        "POST /api/databases HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/databases HTTP/1.1\r\nHost: {addr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     if std::io::Write::write_all(&mut stream, req.as_bytes()).is_err() {
@@ -752,6 +785,7 @@ fn run() -> Result<()> {
     // Ensure embedded HTTP server is bound and ready before opening the native window
     let server = EmbeddedServer::start(&env)?;
     let url = server.url();
+    let token_init_script = build_webview_token_init_script(server.bound_addr, &server.api_token);
 
     let mut event_loop_builder = EventLoopBuilder::<DesktopCommand>::with_user_event();
     #[cfg(windows)]
@@ -818,6 +852,7 @@ fn run() -> Result<()> {
     let mut web_context = WebContext::new(Some(env.webview_data_dir.clone()));
     let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&url)
+        .with_initialization_script(&token_init_script)
         .with_background_color(GRAPHITE_BG_RGBA)
         .with_hotkeys_zoom(true)
         .with_focused(true)
@@ -880,6 +915,7 @@ fn run() -> Result<()> {
         let pwc_rc = Rc::clone(&pending_window_cmds);
         let inflight_rc = Rc::clone(&in_flight_open_id);
         let replay_proxy = proxy.clone();
+        let detached_init_script = token_init_script.clone();
         win32::set_deferred_ops_handler(Some(Rc::new(move || {
             let to_close = {
                 let mut q = q_rc.borrow_mut();
@@ -909,7 +945,7 @@ fn run() -> Result<()> {
                     break;
                 };
                 inflight_rc.set(Some(pending_id));
-                let built = build_detached_webview(&mut ctx, pending, devtools_enabled);
+                let built = build_detached_webview(&mut ctx, pending, devtools_enabled, &detached_init_script);
                 *wc_rc.borrow_mut() = Some(ctx);
                 if let Some(entry) = built {
                     let app_id = entry.app_id;
@@ -1048,7 +1084,7 @@ fn run() -> Result<()> {
                         let mut ctx_guard = web_context_rc.borrow_mut();
                         ctx_guard
                             .as_mut()
-                            .and_then(|ctx| build_detached_webview(ctx, pending, devtools_enabled))
+                            .and_then(|ctx| build_detached_webview(ctx, pending, devtools_enabled, &token_init_script))
                     };
                     if let Some(entry) = built {
                         let wid = entry.window.id();
@@ -1417,12 +1453,53 @@ mod tests {
         assert!(server.bound_addr.port() > 0);
         assert!(env.runtime_info_path.is_file());
 
-        // Hit live /api/health over TCP
+        // 1. Direct HTTP without token must fail with 401
+        let mut s_unauth = TcpStream::connect(server.bound_addr).expect("connect unauth");
+        s_unauth
+            .write_all(
+                format!(
+                    "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    server.bound_addr
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp_unauth = String::new();
+        s_unauth.read_to_string(&mut resp_unauth).unwrap();
+        assert!(
+            resp_unauth.starts_with("HTTP/1.1 401"),
+            "expected 401 without token, got: {resp_unauth}"
+        );
+
+        // 2. Wrong Host port must fail with 403 even with valid token
+        let rt_raw = fs::read_to_string(&env.runtime_info_path).expect("read runtime.json");
+        let rt_info: RuntimeInfo = serde_json::from_str(&rt_raw).expect("parse runtime.json");
+        let tok = rt_info.token.expect("runtime.json must contain token");
+        assert_eq!(tok.len(), 64);
+        assert!(tok.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let mut s_bad_port = TcpStream::connect(server.bound_addr).expect("connect bad port");
+        s_bad_port
+            .write_all(
+                format!(
+                    "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:9999\r\nX-H2N5-Token: {tok}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut resp_bad_port = String::new();
+        s_bad_port.read_to_string(&mut resp_bad_port).unwrap();
+        assert!(
+            resp_bad_port.starts_with("HTTP/1.1 403"),
+            "expected 403 on wrong Host port, got: {resp_bad_port}"
+        );
+
+        // 3. Valid X-H2N5-Token + exact bound port succeeds with 200 OK
         let mut stream = TcpStream::connect(server.bound_addr).expect("connect to embedded server");
         stream
             .write_all(
                 format!(
-                    "GET /api/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    "GET /api/health HTTP/1.1\r\nHost: {}\r\nX-H2N5-Token: {tok}\r\nConnection: close\r\n\r\n",
                     server.bound_addr
                 )
                 .as_bytes(),
