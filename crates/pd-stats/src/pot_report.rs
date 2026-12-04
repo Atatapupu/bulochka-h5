@@ -9,6 +9,7 @@ use pd_storage::Database;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
@@ -4310,6 +4311,50 @@ fn hydrate_cached_top_hand(c: &CachedPotHand, hand: &HandRec) -> PotTopHand {
     }
 }
 
+fn collect_cached_pot_matches(
+    index: &CachedPotHandIndex,
+    drill: Option<&PotBucketDrill>,
+    sort: PotHandsSort,
+    only_with_hole_cards: bool,
+) -> Vec<(f64, u32)> {
+    let mut matched: Vec<(f64, u32)> = Vec::new();
+    match drill {
+        Some(d) => {
+            for (i, c) in index.hands.iter().enumerate() {
+                if only_with_hole_cards && c.hole_len < 2 {
+                    continue;
+                }
+                if matches_cached_drill(c, d) {
+                    matched.push((sort_key_for_cached(c, sort), i as u32));
+                }
+            }
+        }
+        None => {
+            matched.reserve(index.hands.len());
+            for (i, c) in index.hands.iter().enumerate() {
+                if only_with_hole_cards && c.hole_len < 2 {
+                    continue;
+                }
+                matched.push((sort_key_for_cached(c, sort), i as u32));
+            }
+        }
+    }
+    matched
+}
+
+fn cmp_cached_pot_match(
+    index: &CachedPotHandIndex,
+    &(sa, ia): &(f64, u32),
+    &(sb, ib): &(f64, u32),
+) -> std::cmp::Ordering {
+    let a = &index.hands[ia as usize];
+    let b = &index.hands[ib as usize];
+    sb.total_cmp(&sa)
+        .then_with(|| b.hand_uid.cmp(&a.hand_uid))
+        .then_with(|| a.player_id.cmp(&b.player_id))
+        .then_with(|| a.seat_idx.cmp(&b.seat_idx))
+}
+
 /// Fast O(N) in-RAM query over [`CachedPotHandIndex`] for row drilldowns, sorting, and pagination.
 /// Hydrates only the requested `[offset..offset+limit]` slice directly via mmap without
 /// decompressing `events.zst` or `players.zst`!
@@ -4324,28 +4369,7 @@ pub fn query_cached_pot_hands(
     let t0 = Instant::now();
     let limit = limit.clamp(1, 500);
 
-    let mut matched: Vec<(f64, u32)> = Vec::new();
-    if let Some(d) = drill {
-        for (i, c) in index.hands.iter().enumerate() {
-            if matches_cached_drill(c, d) {
-                matched.push((sort_key_for_cached(c, sort), i as u32));
-            }
-        }
-    } else {
-        matched.reserve(index.hands.len());
-        for (i, c) in index.hands.iter().enumerate() {
-            matched.push((sort_key_for_cached(c, sort), i as u32));
-        }
-    }
-
-    let cmp_match = |&(sa, ia): &(f64, u32), &(sb, ib): &(f64, u32)| {
-        let a = &index.hands[ia as usize];
-        let b = &index.hands[ib as usize];
-        sb.total_cmp(&sa)
-            .then_with(|| b.hand_uid.cmp(&a.hand_uid))
-            .then_with(|| a.player_id.cmp(&b.player_id))
-            .then_with(|| a.seat_idx.cmp(&b.seat_idx))
-    };
+    let mut matched = collect_cached_pot_matches(index, drill, sort, false);
 
     let total_count = matched.len() as u64;
     let offset = offset.min(100_000).min(matched.len());
@@ -4355,9 +4379,9 @@ pub fn query_cached_pot_hands(
     let mut items = Vec::with_capacity(end.saturating_sub(offset));
     if offset < end {
         if end < matched.len() {
-            matched.select_nth_unstable_by(end - 1, cmp_match);
+            matched.select_nth_unstable_by(end - 1, |a, b| cmp_cached_pot_match(index, a, b));
         }
-        matched[..end].sort_unstable_by(cmp_match);
+        matched[..end].sort_unstable_by(|a, b| cmp_cached_pot_match(index, a, b));
         let segs = db.segments();
         for &(_, idx) in &matched[offset..end] {
             let c = &index.hands[idx as usize];
@@ -4381,6 +4405,36 @@ pub fn query_cached_pot_hands(
     })
 }
 
+/// Fast in-RAM `hand_uid` extraction over [`CachedPotHandIndex`] (up to `50_000` unique hands)
+/// for Vychitka / Spot Study selection without hydrating full hand rows.
+pub fn query_cached_pot_hand_uids(
+    index: &CachedPotHandIndex,
+    drill: Option<&PotBucketDrill>,
+    sort: PotHandsSort,
+    limit: usize,
+    only_with_hole_cards: bool,
+) -> (Vec<u64>, u64) {
+    let limit = limit.clamp(1, 50_000);
+    let mut matched = collect_cached_pot_matches(index, drill, sort, only_with_hole_cards);
+    let total_count = matched.len() as u64;
+    if matched.is_empty() {
+        return (Vec::new(), 0);
+    }
+    matched.sort_unstable_by(|a, b| cmp_cached_pot_match(index, a, b));
+    let mut seen = HashSet::with_capacity(limit.min(matched.len()));
+    let mut uids = Vec::with_capacity(limit.min(matched.len()));
+    for &(_, idx) in &matched {
+        let uid = index.hands[idx as usize].hand_uid;
+        if seen.insert(uid) {
+            uids.push(uid);
+            if uids.len() >= limit {
+                break;
+            }
+        }
+    }
+    (uids, total_count)
+}
+
 /// Paginated, completely uncapped hand query for any Pots Report filter + optional clicked row drilldown.
 /// Supports stepping through EVERY matching hand (thousands or hundreds of thousands) via `offset` + `limit`!
 pub fn query_pot_report_hands(
@@ -4395,29 +4449,25 @@ pub fn query_pot_report_hands(
     query_pot_report_hands_cancellable(db, subject, spec, drill, sort, offset, limit, &|| false)
 }
 
-/// Cooperatively cancellable variant of [`query_pot_report_hands`].
 #[allow(clippy::too_many_arguments)]
-pub fn query_pot_report_hands_cancellable<F>(
+fn rank_pot_report_hands_cancellable<F>(
     db: &Database,
     subject: &Subject,
     spec: &PotReportSpec,
     drill: Option<&PotBucketDrill>,
     sort: PotHandsSort,
-    offset: usize,
-    limit: usize,
+    keep_target: usize,
+    only_with_hole_cards: bool,
     is_cancelled: &F,
-) -> Result<PotHandsPageResult>
+) -> Result<(Vec<RankedHandRef>, u64)>
 where
     F: Fn() -> bool + Sync,
 {
-    let t0 = Instant::now();
     if is_cancelled() {
         return Err(crate::error::StatsError::Cancelled);
     }
     let cancel_flag = AtomicBool::new(false);
     let cancel: Option<&(dyn Fn() -> bool + Sync)> = Some(is_cancelled);
-    let offset = offset.min(100_000);
-    let limit = limit.clamp(1, 500);
     let mut required_stas_mask = 0u8;
     for &t in &spec.stas_tags {
         required_stas_mask |= t.bit();
@@ -4438,19 +4488,13 @@ where
         _ => None,
     };
     if compiled_filter.impossible {
-        return Ok(PotHandsPageResult {
-            eval_ms: round1(t0.elapsed().as_secs_f64() * 1000.0),
-            total_count: 0,
-            offset,
-            limit,
-            has_more: false,
-            items: Vec::new(),
-        });
+        return Ok((Vec::new(), 0));
     }
 
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
     let has_overlays = db_has_live_overlays(db);
+    let need_hole_cards = compiled_filter.only_with_hole_cards || only_with_hole_cards;
     // Never filter by `HAS_HOLE_CARDS` before `apply_card_overlay` when live overlays exist!
     let req_pf_flags: u64 = if spec.vpip_only { pf_flags::VPIP } else { 0 }
         | if spec.went_to_sd == TriFilter::Only {
@@ -4458,13 +4502,12 @@ where
         } else {
             0
         }
-        | if spec.filter.only_with_hole_cards && !has_overlays {
+        | if need_hole_cards && !has_overlays {
             pf_flags::HAS_HOLE_CARDS
         } else {
             0
         };
     let allin_mode = spec.filter.allin_mode;
-    let keep_target = offset.saturating_add(limit).saturating_add(1).max(2_000);
 
     let segs = db.segments();
     let (mut ranked, exact_all_count): (Vec<RankedHandRef>, Option<u64>) = match subject.explicit_members() {
@@ -4522,9 +4565,9 @@ where
                     let mut rec = *raw_rec;
                     if has_overlays {
                         db.apply_card_overlay(&mut rec);
-                        if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
-                            continue;
-                        }
+                    }
+                    if need_hole_cards && rec.hole_len < 2 {
+                        continue;
                     }
                     if is_v2 {
                         let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
@@ -4838,9 +4881,9 @@ where
                                     let mut rec = raw_rec;
                                     if has_overlays {
                                         db.apply_card_overlay(&mut rec);
-                                        if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                            continue;
-                                        }
+                                    }
+                                    if need_hole_cards && rec.hole_len < 2 {
+                                        continue;
                                     }
                                     if let Some(pos_str) = drill_pos_filter {
                                         if !Position::from_u8(canonical_hero_position(hand, &rec))
@@ -4947,6 +4990,41 @@ where
     ranked.dedup_by_key(|r| (r.hand_uid, r.rec.player_id, r.rec.seat_idx));
 
     let total_count = exact_all_count.map_or(ranked.len() as u64, |c| c.max(ranked.len() as u64));
+    Ok((ranked, total_count))
+}
+
+/// Cooperatively cancellable variant of [`query_pot_report_hands`].
+#[allow(clippy::too_many_arguments)]
+pub fn query_pot_report_hands_cancellable<F>(
+    db: &Database,
+    subject: &Subject,
+    spec: &PotReportSpec,
+    drill: Option<&PotBucketDrill>,
+    sort: PotHandsSort,
+    offset: usize,
+    limit: usize,
+    is_cancelled: &F,
+) -> Result<PotHandsPageResult>
+where
+    F: Fn() -> bool + Sync,
+{
+    let t0 = Instant::now();
+    let offset = offset.min(100_000);
+    let limit = limit.clamp(1, 500);
+    let keep_target = offset.saturating_add(limit).saturating_add(1).max(2_000);
+    let (ranked, total_count) = rank_pot_report_hands_cancellable(
+        db,
+        subject,
+        spec,
+        drill,
+        sort,
+        keep_target,
+        false,
+        is_cancelled,
+    )?;
+
+    let segs = db.segments();
+    let allin_mode = spec.filter.allin_mode;
     let end = offset.saturating_add(limit).min(ranked.len());
     let has_more = (end as u64) < total_count && end > offset;
 
@@ -4998,6 +5076,47 @@ where
         has_more,
         items,
     })
+}
+
+/// Cooperatively cancellable extraction of up to `50_000` deduplicated `hand_uid`s
+/// matching a Pots Report filter + optional row drilldown (without hydrating full hand rows).
+#[allow(clippy::too_many_arguments)]
+pub fn query_pot_report_hand_uids_cancellable<F>(
+    db: &Database,
+    subject: &Subject,
+    spec: &PotReportSpec,
+    drill: Option<&PotBucketDrill>,
+    sort: PotHandsSort,
+    limit: usize,
+    only_with_hole_cards: bool,
+    is_cancelled: &F,
+) -> Result<(Vec<u64>, u64)>
+where
+    F: Fn() -> bool + Sync,
+{
+    let limit = limit.clamp(1, 50_000);
+    let keep_target = limit.saturating_mul(2).max(2_000);
+    let (ranked, total_count) = rank_pot_report_hands_cancellable(
+        db,
+        subject,
+        spec,
+        drill,
+        sort,
+        keep_target,
+        only_with_hole_cards,
+        is_cancelled,
+    )?;
+    let mut seen = HashSet::with_capacity(limit.min(ranked.len()));
+    let mut uids = Vec::with_capacity(limit.min(ranked.len()));
+    for r in ranked {
+        if seen.insert(r.hand_uid) {
+            uids.push(r.hand_uid);
+            if uids.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok((uids, total_count))
 }
 
 #[cfg(test)]

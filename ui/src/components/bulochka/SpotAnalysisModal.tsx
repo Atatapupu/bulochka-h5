@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, BookOpen, Compass, Layers, Sparkles, Target } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { AlertTriangle, BookOpen, Compass, ExternalLink, Sparkles, Target } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   BulochkaStatusDto,
@@ -12,6 +12,8 @@ import type {
 import { useI18n } from '../../i18n';
 import { fmtInt } from '../../utils/format';
 import { Modal } from '../Modal';
+import { BulochkaLimitBar, BulochkaQuotaNotice } from './BulochkaQuotaBar';
+import { openBulochkaTopup, recommendVychitkaTopupTab } from './bulochkaModels';
 
 export interface SpotAnalysisModalProps {
   open: boolean;
@@ -29,8 +31,6 @@ export interface SpotAnalysisModalProps {
   onStarted: (res: StartStudySetResponse, mode: StudySetMode) => void;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
-
-const SAMPLE_PRESETS = [25, 50, 100, 200] as const;
 
 const STREET_CHOICES = [
   { id: '', ru: 'Авто / Все', en: 'Auto / All' },
@@ -80,23 +80,17 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
   const { lang, tr } = useI18n();
   const isRu = lang === 'ru';
 
-  const defaultLimit = useMemo(() => {
-    const base = initialHandUids.length;
-    if (base > 100) return 200;
-    if (base > 50) return 100;
-    if (base > 25 || totalAvailableHands == null || totalAvailableHands >= 50) return 50;
-    return 25;
-  }, [initialHandUids.length, totalAvailableHands]);
-
-  const [sampleSize, setSampleSize] = useState<number>(defaultLimit);
   const [setName, setSetName] = useState<string>('');
   const [focusStreet, setFocusStreet] = useState<string>('');
-  const [mode, setMode] = useState<StudySetMode>('study_all');
+  const [mode, setMode] = useState<StudySetMode>('mistakes');
   const [modeTouched, setModeTouched] = useState<boolean>(false);
+  const [mistakesLimit, setMistakesLimit] = useState<number | null>(null);
+  const [studyLimit, setStudyLimit] = useState<number>(50);
   const [coachPlayer, setCoachPlayer] = useState<string>('');
   const [includeAlreadySent, setIncludeAlreadySent] = useState<boolean>(false);
 
   const [handUids, setHandUids] = useState<number[]>(initialHandUids);
+  const [handsReady, setHandsReady] = useState<boolean>(false);
   const [loadingHands, setLoadingHands] = useState<boolean>(false);
   const [preview, setPreview] = useState<StudySetPreviewResponse | null>(null);
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
@@ -105,61 +99,94 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
 
   const handsAbortRef = useRef<AbortController | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const mistakesTouchedRef = useRef<boolean>(false);
+  const studyTouchedRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (!open) {
       handsAbortRef.current?.abort();
       previewAbortRef.current?.abort();
+      setHandsReady(false);
       return;
     }
+
     const street = inferInitialStreet(rawFocusStreet, spotTitle, statId);
     const hasSubjectInTitle =
       subjectLabel && spotTitle.toLowerCase().includes(subjectLabel.toLowerCase());
     const cleanTitle = spotTitle.trim() || tr('Разбор спота', 'Spot Analysis');
     setSetName(hasSubjectInTitle || !subjectLabel ? cleanTitle : `${cleanTitle} · ${subjectLabel}`);
     setFocusStreet(street);
-    setSampleSize(defaultLimit);
+    setMode('mistakes');
     setModeTouched(false);
+    setMistakesLimit(null);
+    setStudyLimit(50);
+    mistakesTouchedRef.current = false;
+    studyTouchedRef.current = false;
     setCoachPlayer('');
     setIncludeAlreadySent(false);
     setPreview(null);
     setPreviewErr(null);
-    setHandUids(initialHandUids);
-  }, [open, rawFocusStreet, spotTitle, statId, subjectLabel, defaultLimit, initialHandUids, tr]);
 
-  useEffect(() => {
-    if (!open) return;
     if (!fetchKnownHandUids) {
-      setHandUids(initialHandUids.slice(0, sampleSize));
+      setHandUids(initialHandUids);
+      setLoadingHands(false);
+      setHandsReady(true);
       return;
     }
+
     handsAbortRef.current?.abort();
     const ac = new AbortController();
     handsAbortRef.current = ac;
+    setHandsReady(false);
     setLoadingHands(true);
-    fetchKnownHandUids(sampleSize, ac.signal)
+    const fetchTarget =
+      totalAvailableHands != null && totalAvailableHands > 0
+        ? Math.min(50_000, totalAvailableHands)
+        : 20_000;
+    fetchKnownHandUids(fetchTarget, ac.signal)
       .then((uids) => {
         if (ac.signal.aborted) return;
-        setHandUids(uids.slice(0, sampleSize));
+        setHandUids(uids.length > 0 ? uids : initialHandUids);
+        setHandsReady(true);
       })
       .catch(() => {
         if (!ac.signal.aborted) {
-          setHandUids(initialHandUids.slice(0, sampleSize));
+          setHandUids(initialHandUids);
+          setHandsReady(true);
         }
       })
       .finally(() => {
         if (!ac.signal.aborted) setLoadingHands(false);
       });
+
     return () => ac.abort();
-  }, [open, sampleSize, fetchKnownHandUids, initialHandUids]);
+  }, [
+    open,
+    rawFocusStreet,
+    spotTitle,
+    statId,
+    subjectLabel,
+    totalAvailableHands,
+    fetchKnownHandUids,
+    initialHandUids,
+    tr,
+  ]);
+
+  const activeMaxHands: number | null = mode === 'study_all' ? studyLimit : mistakesLimit;
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !handsReady) return;
     previewAbortRef.current?.abort();
     const ac = new AbortController();
     previewAbortRef.current = ac;
     setPreviewLoading(true);
     setPreviewErr(null);
+
+    const requestMax =
+      mode === 'study_all'
+        ? studyLimit
+        : mistakesLimit;
+
     api
       .bulochkaStudyPreview(
         {
@@ -170,14 +197,26 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
           stat_id: statId || null,
           coach_player_name: coachPlayer.trim() || null,
           include_already_sent: includeAlreadySent,
+          max_hands: requestMax ?? undefined,
         },
         ac.signal
       )
       .then((res) => {
         if (ac.signal.aborted) return;
         setPreview(res);
+
         if (!modeTouched) {
           setMode(res.recommended_mode);
+        }
+        const hl = res.hands_left ?? bulochkaStatus?.account?.hands_left ?? null;
+        if (
+          !mistakesTouchedRef.current &&
+          hl != null &&
+          hl > 0 &&
+          res.mistakes_new_to_send > hl
+        ) {
+          mistakesTouchedRef.current = true;
+          setMistakesLimit(hl);
         }
       })
       .catch((err: unknown) => {
@@ -192,6 +231,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
     return () => ac.abort();
   }, [
     open,
+    handsReady,
     subject,
     filter,
     handUids,
@@ -199,22 +239,71 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
     statId,
     coachPlayer,
     includeAlreadySent,
+    mode,
+    mistakesLimit,
+    studyLimit,
     modeTouched,
+    bulochkaStatus?.account?.hands_left,
     tr,
   ]);
 
   const connected = bulochkaStatus?.connected ?? true;
+  const acc = bulochkaStatus?.account ?? null;
+  const handsLeft = preview?.hands_left ?? acc?.hands_left ?? null;
+  const evalLeft = preview?.eval_left ?? acc?.eval_left ?? acc?.trial?.eval_left ?? null;
+  const evalPrice = Math.max(1, preview?.evaluate_price_hands ?? acc?.limits.evaluate_price_hands ?? 20);
+  const usingEvalQuota = evalLeft != null;
+
+  const studyCost = preview?.study_all_cost_hands ?? 0;
+  const mistakesCost = preview?.mistakes_will_send ?? 0;
+
+  const activeAvailable =
+    mode === 'study_all' && usingEvalQuota ? evalLeft : handsLeft;
+  const activeCost = mode === 'study_all' ? studyCost : mistakesCost;
+
+  const maxStudyAffordable =
+    mode === 'study_all'
+      ? Math.min(
+          500,
+          Math.max(
+            0,
+            (preview?.cached_eval_hands ?? 0) +
+              (usingEvalQuota
+                ? (evalLeft ?? 0)
+                : Math.floor((handsLeft ?? 0) / evalPrice))
+          )
+        )
+      : null;
+
+  const fitCap =
+    mode === 'mistakes'
+      ? handsLeft != null && handsLeft > 0
+        ? handsLeft
+        : null
+      : maxStudyAffordable != null && maxStudyAffordable > 0
+        ? maxStudyAffordable
+        : null;
+
+  const needsQuotaGuard =
+    mode === 'mistakes'
+      ? handsLeft != null && (handsLeft <= 0 || mistakesCost > handsLeft)
+      : activeAvailable != null && activeCost > 0 && activeCost > activeAvailable;
+
+  const topupTab = recommendVychitkaTopupTab(acc);
+
   const canStart =
     open &&
     connected &&
+    handsReady &&
     !loadingHands &&
     !previewLoading &&
     !starting &&
     preview != null &&
+    !needsQuotaGuard &&
     (mode === 'study_all' ? preview.eligible_hands > 0 : preview.mistakes_will_send > 0);
 
   const handleStart = async () => {
-    if (!preview || starting) return;
+    if (!preview || starting || !canStart) return;
     setStarting(true);
     try {
       const res = await api.bulochkaStudyStart({
@@ -227,7 +316,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
         stat_id: statId || null,
         coach_player_name: mode === 'mistakes' && coachPlayer.trim() ? coachPlayer.trim() : null,
         include_already_sent: mode === 'mistakes' ? includeAlreadySent : true,
-        max_hands: mode === 'study_all' ? sampleSize : undefined,
+        max_hands: activeMaxHands ?? undefined,
       });
       onClose();
       onStarted(res, mode);
@@ -241,6 +330,10 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
     }
   };
 
+  const spotTotalDisplay = totalAvailableHands != null && totalAvailableHands > 0
+    ? totalAvailableHands
+    : (preview?.total_input_hands ?? handUids.length);
+
   return (
     <Modal
       open={open}
@@ -252,6 +345,17 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
           <button type="button" className="pd-btn sm" disabled={starting} onClick={onClose}>
             {tr('Отмена', 'Cancel')}
           </button>
+          {needsQuotaGuard ? (
+            <button
+              type="button"
+              className="pd-btn sm"
+              disabled={starting}
+              onClick={() => openBulochkaTopup(topupTab)}
+            >
+              <ExternalLink size={13} />
+              {tr('Докупить на bulochka.gg', 'Top up on bulochka.gg')}
+            </button>
+          ) : null}
           <button
             type="button"
             className="pd-btn sm gold"
@@ -302,127 +406,8 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
           </div>
         </div>
 
-        <div className="bul-spot-sample-bar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <Layers size={13} style={{ color: 'var(--accent)' }} />
-            <span className="faint" style={{ fontSize: 12 }}>
-              {tr('Выборка рук с известными картами:', 'Known-card sample size:')}
-            </span>
-            <div className="pd-seg sm">
-              {SAMPLE_PRESETS.map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  aria-pressed={sampleSize === n}
-                  disabled={loadingHands || starting}
-                  onClick={() => setSampleSize(n)}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
-            {totalAvailableHands != null && totalAvailableHands > 0 ? (
-              <span className="faint" style={{ fontSize: 11.5 }}>
-                {tr(`всего в споте: ${fmtInt(totalAvailableHands)}`, `spot total: ${fmtInt(totalAvailableHands)}`)}
-              </span>
-            ) : null}
-          </div>
-          {loadingHands || previewLoading ? (
-            <span className="faint" style={{ fontSize: 11.5 }}>
-              {tr('Подсчёт рук…', 'Scanning hands…')}
-            </span>
-          ) : null}
-        </div>
-
-        {preview ? (
-          <div className="bul-spot-stats-strip">
-            <span>
-              {tr('Отобрано:', 'Loaded:')} <b>{fmtInt(preview.total_input_hands)}</b>
-            </span>
-            <span>
-              {tr('Подходят (MTT NLH с картами):', 'Eligible (MTT NLH w/ cards):')}{' '}
-              <b>{fmtInt(preview.eligible_hands)}</b>
-            </span>
-            {preview.skipped_no_cards > 0 ? (
-              <span className="faint">
-                {tr(`без карт: ${fmtInt(preview.skipped_no_cards)}`, `no cards: ${fmtInt(preview.skipped_no_cards)}`)}
-              </span>
-            ) : null}
-            {preview.skipped_non_mtt_or_plo > 0 ? (
-              <span className="faint">
-                {tr(`не MTT NLH: ${fmtInt(preview.skipped_non_mtt_or_plo)}`, `non-MTT NLH: ${fmtInt(preview.skipped_non_mtt_or_plo)}`)}
-              </span>
-            ) : null}
-            {preview.skipped_rit > 0 ? (
-              <span className="faint">
-                {tr(`RIT/2x: ${fmtInt(preview.skipped_rit)}`, `RIT/2x: ${fmtInt(preview.skipped_rit)}`)}
-              </span>
-            ) : null}
-            {preview.skipped_no_decision > 0 ? (
-              <span className="faint">
-                {tr(`без хода: ${fmtInt(preview.skipped_no_decision)}`, `no decision: ${fmtInt(preview.skipped_no_decision)}`)}
-              </span>
-            ) : null}
-          </div>
-        ) : null}
-
+        {/* Step 1: Clear choice of goal BEFORE quantity presets */}
         <div className="bul-spot-modes" role="radiogroup" aria-label={tr('Цель анализа спота', 'Analysis purpose')}>
-          <button
-            type="button"
-            role="radio"
-            aria-checked={mode === 'study_all'}
-            className={`bul-spot-mode-card ${mode === 'study_all' ? 'active' : ''}`}
-            onClick={() => {
-              setMode('study_all');
-              setModeTouched(true);
-            }}
-          >
-            <div className="bul-spot-mode-head">
-              <span className="bul-spot-mode-title">
-                <BookOpen size={14} />
-                {tr('Изучение спота · Все ходы моделей', 'Spot Study · All Model Actions')}
-              </span>
-              {preview?.recommended_mode === 'study_all' ? (
-                <span className="pd-badge gold" style={{ fontSize: 10 }}>
-                  {tr('Рекомендуется', 'Recommended')}
-                </span>
-              ) : null}
-            </div>
-            <p className="bul-spot-mode-desc">
-              {tr(
-                'Разбирает каждую руку через /evaluate (оставляя и верные OK-решения), строит средние частоты моделей и не загрязняет ваш личный кабинет.',
-                'Evaluates every hand (retaining OK decisions), computes arithmetic-mean model frequencies, and never pollutes your personal cabinet.'
-              )}
-            </p>
-            {preview ? (
-              <div className="bul-spot-mode-meta">
-                <div>
-                  {tr('Уже в локальном кэше (бесплатно):', 'Cached locally (free):')}{' '}
-                  <b>{fmtInt(preview.cached_eval_hands)}</b>
-                </div>
-                <div>
-                  {tr('Новых к оценке:', 'To evaluate:')}{' '}
-                  <b>{fmtInt(preview.capped_evaluate_hands)}</b>
-                  {' · '}
-                  {preview.eval_left != null
-                    ? tr(
-                        `списание: ${fmtInt(preview.study_all_cost_hands)} eval (остаток: ${fmtInt(preview.eval_left)})`,
-                        `cost: ${fmtInt(preview.study_all_cost_hands)} eval (${fmtInt(preview.eval_left)} left)`
-                      )
-                    : tr(
-                        `списание: ${fmtInt(preview.study_all_cost_hands)} рук (${fmtInt(preview.capped_evaluate_hands)}×${preview.evaluate_price_hands} из ${preview.hands_left != null ? fmtInt(preview.hands_left) : '--'})`,
-                        `cost: ${fmtInt(preview.study_all_cost_hands)} hands (${fmtInt(preview.capped_evaluate_hands)}×${preview.evaluate_price_hands} of ${preview.hands_left != null ? fmtInt(preview.hands_left) : '--'})`
-                      )}
-                </div>
-                <div className="faint">
-                  <Compass size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
-                  {tr('Время:', 'ETA:')} {fmtEta(preview.study_all_eta_seconds, isRu)} ·{' '}
-                  {tr('мгновенно без очереди', 'no upload queue')}
-                </div>
-              </div>
-            ) : null}
-          </button>
-
           <button
             type="button"
             role="radio"
@@ -436,7 +421,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
             <div className="bul-spot-mode-head">
               <span className="bul-spot-mode-title">
                 <Target size={14} />
-                {tr('Поиск ошибок (<20%)', 'Find Mistakes (<20%)')}
+                {tr('Поиск ошибок (<20%) · 1×', 'Find Mistakes (<20%) · 1×')}
               </span>
               {preview?.recommended_mode === 'mistakes' ? (
                 <span className="pd-badge gold" style={{ fontSize: 10 }}>
@@ -446,15 +431,18 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
             </div>
             <p className="bul-spot-mode-desc">
               {tr(
-                'Пакетная загрузка в Вычитку по цене 1×. Сохраняет только решения с отклонением от моделей ниже 20%.',
-                'Batch Vychitka upload at 1× cost. Stores only decisions below 20% model probability.'
+                'Пакетная проверка по цене 1 раздача за руку. Пропускает уже проверенные и сохраняет ошибки в ваш кабинет.',
+                'Batch scan at 1× cost. Automatically skips previously analyzed hands and saves leaks to your cabinet.'
               )}
             </p>
             {preview ? (
               <div className="bul-spot-mode-meta">
                 <div>
-                  {tr('Новых к отправке:', 'New to send:')}{' '}
-                  <b>{fmtInt(preview.mistakes_will_send)}</b>
+                  {tr('Новых в споте:', 'New in spot:')}{' '}
+                  <b>{fmtInt(preview.mistakes_new_to_send)}</b>
+                  {' · '}
+                  {tr('К отправке:', 'Will send:')}{' '}
+                  <b style={{ color: 'var(--accent)' }}>{fmtInt(preview.mistakes_will_send)}</b>
                 </div>
                 <div className="faint">
                   {tr('Уже проверялись:', 'Already checked:')}{' '}
@@ -476,7 +464,173 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
               </div>
             ) : null}
           </button>
+
+          <button
+            type="button"
+            role="radio"
+            aria-checked={mode === 'study_all'}
+            className={`bul-spot-mode-card ${mode === 'study_all' ? 'active' : ''}`}
+            onClick={() => {
+              setMode('study_all');
+              setModeTouched(true);
+            }}
+          >
+            <div className="bul-spot-mode-head">
+              <span className="bul-spot-mode-title">
+                <BookOpen size={14} />
+                {tr(`Изучение спота · ×${evalPrice}`, `Spot Study · ×${evalPrice}`)}
+              </span>
+              {preview?.recommended_mode === 'study_all' ? (
+                <span className="pd-badge gold" style={{ fontSize: 10 }}>
+                  {tr('Рекомендуется', 'Recommended')}
+                </span>
+              ) : null}
+            </div>
+            <p className="bul-spot-mode-desc">
+              {tr(
+                'Разбирает каждую руку через /evaluate (с верными OK-решениями), строит средние частоты моделей и не трогает кабинет.',
+                'Evaluates every hand (including OK lines), computes arithmetic-mean model frequencies, and never touches your cabinet.'
+              )}
+            </p>
+            {preview ? (
+              <div className="bul-spot-mode-meta">
+                <div>
+                  {tr('В кэше (бесплатно):', 'Cached (free):')}{' '}
+                  <b>{fmtInt(preview.cached_eval_hands)}</b>
+                  {' · '}
+                  {tr('К оценке:', 'To evaluate:')}{' '}
+                  <b>{fmtInt(preview.capped_evaluate_hands)}</b>
+                </div>
+                <div className="faint">
+                  <Compass size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                  {usingEvalQuota
+                    ? tr(
+                        `списание: ${fmtInt(studyCost)} eval`,
+                        `cost: ${fmtInt(studyCost)} eval`
+                      )
+                    : tr(
+                        `списание: ${fmtInt(studyCost)} разд.`,
+                        `cost: ${fmtInt(studyCost)} hands`
+                      )}{' '}
+                  · {fmtEta(preview.study_all_eta_seconds, isRu)}
+                </div>
+              </div>
+            ) : null}
+          </button>
         </div>
+
+        {/* Step 2: Mode-tailored exact hand count & presets */}
+        {mode === 'mistakes' ? (
+          <BulochkaLimitBar
+            label={tr('Сколько новых рук отправить на поиск ошибок:', 'New hands to analyze for mistakes:')}
+            presets={[100, 500, 2000]}
+            allowAll
+            allLabel={
+              preview
+                ? tr(
+                    `Все (${fmtInt(includeAlreadySent ? (preview.mistakes_eligible_hands ?? preview.eligible_hands) : preview.mistakes_new_to_send)})`,
+                    `All (${fmtInt(includeAlreadySent ? (preview.mistakes_eligible_hands ?? preview.eligible_hands) : preview.mistakes_new_to_send)})`
+                  )
+                : tr('Все новые', 'All new')
+            }
+            value={mistakesLimit}
+            onChange={(next) => {
+              mistakesTouchedRef.current = true;
+              setMistakesLimit(next);
+            }}
+            balanceCap={handsLeft}
+            maxValue={100_000}
+            disabled={loadingHands || starting}
+            rightMeta={
+              loadingHands || previewLoading
+                ? tr('Подсчёт рук…', 'Scanning…')
+                : tr(`всего в споте: ${fmtInt(spotTotalDisplay)}`, `spot total: ${fmtInt(spotTotalDisplay)}`)
+            }
+          />
+        ) : (
+          <BulochkaLimitBar
+            label={tr('Сколько рук разобрать в споте (до 500):', 'Hands to evaluate in spot (max 500):')}
+            presets={[25, 50, 100, 200]}
+            allowAll={false}
+            value={studyLimit}
+            onChange={(next) => {
+              if (next != null) {
+                studyTouchedRef.current = true;
+                setStudyLimit(next);
+              }
+            }}
+            balanceCap={maxStudyAffordable}
+            maxValue={500}
+            disabled={loadingHands || starting}
+            rightMeta={
+              loadingHands || previewLoading
+                ? tr('Подсчёт рук…', 'Scanning…')
+                : tr(`всего в споте: ${fmtInt(spotTotalDisplay)}`, `spot total: ${fmtInt(spotTotalDisplay)}`)
+            }
+          />
+        )}
+
+        {preview ? (
+          <BulochkaQuotaNotice
+            available={activeAvailable}
+            cost={activeCost}
+            unitWord={mode === 'study_all' && usingEvalQuota ? 'eval' : tr('рук', 'hands')}
+            fitCap={fitCap}
+            topupTab={topupTab}
+            onFitToBalance={
+              fitCap != null && fitCap > 0
+                ? () => {
+                    if (mode === 'mistakes') {
+                      mistakesTouchedRef.current = true;
+                      setMistakesLimit(fitCap);
+                    } else {
+                      studyTouchedRef.current = true;
+                      setStudyLimit(fitCap);
+                    }
+                  }
+                : undefined
+            }
+            extraLeft={
+              <>
+                <span>
+                  {tr('С картами:', 'Loaded w/ cards:')} <b>{fmtInt(preview.total_input_hands)}</b>
+                </span>
+                <span>
+                  {tr('Подходят MTT NLH:', 'Eligible MTT NLH:')}{' '}
+                  <b>{fmtInt(preview.mistakes_eligible_hands ?? preview.eligible_hands)}</b>
+                </span>
+                {preview.skipped_no_cards > 0 ? (
+                  <span className="faint">
+                    {tr(`без карт: ${fmtInt(preview.skipped_no_cards)}`, `no cards: ${fmtInt(preview.skipped_no_cards)}`)}
+                  </span>
+                ) : null}
+                {preview.skipped_non_mtt_or_plo > 0 ? (
+                  <span className="faint">
+                    {tr(`не MTT NLH: ${fmtInt(preview.skipped_non_mtt_or_plo)}`, `non-MTT NLH: ${fmtInt(preview.skipped_non_mtt_or_plo)}`)}
+                  </span>
+                ) : null}
+                {preview.skipped_rit > 0 ? (
+                  <span className="faint">
+                    {tr(`RIT/2x: ${fmtInt(preview.skipped_rit)}`, `RIT/2x: ${fmtInt(preview.skipped_rit)}`)}
+                  </span>
+                ) : null}
+                {preview.skipped_no_decision > 0 ? (
+                  <span className="faint">
+                    {tr(`без хода: ${fmtInt(preview.skipped_no_decision)}`, `no decision: ${fmtInt(preview.skipped_no_decision)}`)}
+                  </span>
+                ) : null}
+              </>
+            }
+          />
+        ) : loadingHands || previewLoading ? (
+          <div className="bul-spot-sample-bar">
+            <span className="faint" style={{ fontSize: 12 }}>
+              {loadingHands
+                ? tr('Загружаем руки спота с известными картами…', 'Loading spot hands with known cards…')
+                : tr('Подсчёт выборки…', 'Scanning spot…')}
+            </span>
+          </div>
+        ) : null}
 
         {mode === 'mistakes' && preview ? (
           <div className="bul-spot-dest-box">
@@ -523,11 +677,6 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
           <div className="bul-spot-warn bad">
             <AlertTriangle size={14} style={{ flexShrink: 0 }} />
             <span>{previewErr}</span>
-          </div>
-        ) : mode === 'study_all' && preview?.study_warning ? (
-          <div className="bul-spot-warn">
-            <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-            <span>{preview.study_warning}</span>
           </div>
         ) : mode === 'mistakes' && preview?.mistakes_warning ? (
           <div className="bul-spot-warn">

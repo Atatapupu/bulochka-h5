@@ -1602,6 +1602,12 @@ export interface PotHandsPageResult {
   has_more: boolean;
   items: PotTopHand[];
 }
+
+export interface PotsReportHandUidsResponse {
+  eval_ms: number;
+  total_count: number;
+  hand_uids: number[];
+}
 export type NetThresholdScope = 'whole_hand' | 'postflop';
 
 export interface PotReportSections {
@@ -2313,6 +2319,7 @@ export interface StudySetPreviewRequest {
   stat_id?: string | null;
   coach_player_name?: string | null;
   include_already_sent?: boolean;
+  max_hands?: number | null;
 }
 
 export interface StudySetPreviewResponse {
@@ -2325,6 +2332,7 @@ export interface StudySetPreviewResponse {
   recommended_mode: StudySetMode;
   total_input_hands: number;
   eligible_hands: number;
+  mistakes_eligible_hands?: number;
   cached_eval_hands: number;
   to_evaluate_hands: number;
   capped_evaluate_hands: number;

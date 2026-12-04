@@ -75,6 +75,7 @@ import type {
   PortableResearchReport,
   PotBucketDrill,
   PotHandsPageResult,
+  PotsReportHandUidsResponse,
   PotHandsSort,
   PotsReportRequest,
   PotsReportResponse,
@@ -759,6 +760,21 @@ export const api = {
     signal?: AbortSignal
   ) =>
     requestJson<PotHandsPageResult>('/api/research/pots-report/hands', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  queryPotsReportHandUids: (
+    payload: PotsReportRequest & {
+      drill?: PotBucketDrill | null;
+      sort?: PotHandsSort;
+      limit?: number;
+      only_with_hole_cards?: boolean;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<PotsReportHandUidsResponse>('/api/research/pots-report/hand-uids', {
       method: 'POST',
       body: JSON.stringify(payload),
       signal,

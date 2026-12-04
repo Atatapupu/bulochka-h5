@@ -7569,6 +7569,8 @@ pub struct StudySetPreviewRequest {
     pub coach_player_name: Option<String>,
     #[serde(default)]
     pub include_already_sent: bool,
+    #[serde(default)]
+    pub max_hands: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -7582,6 +7584,7 @@ pub struct StudySetPreviewResponse {
     pub recommended_mode: String,
     pub total_input_hands: u64,
     pub eligible_hands: u64,
+    pub mistakes_eligible_hands: u64,
     pub cached_eval_hands: u64,
     pub to_evaluate_hands: u64,
     pub capped_evaluate_hands: u64,
@@ -7659,12 +7662,16 @@ pub async fn preview_study_set(
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
 
+            let study_cap = req
+                .max_hands
+                .unwrap_or(MAX_STUDY_ALL_HANDS)
+                .clamp(1, MAX_STUDY_ALL_HANDS);
             let study_sel = VychitkaSelectionRequest {
                 subject: req.subject.clone(),
                 filter: req.filter.clone(),
                 hand_uids: req.hand_uids.clone(),
                 include_already_sent: true,
-                max_hands: Some(MAX_STUDY_ALL_HANDS),
+                max_hands: Some(study_cap),
                 upload_name: None,
                 coach_player_name: req.coach_player_name.clone(),
             };
@@ -7675,7 +7682,7 @@ pub async fn preview_study_set(
                 filter: req.filter,
                 hand_uids: req.hand_uids.clone(),
                 include_already_sent: req.include_already_sent,
-                max_hands: None,
+                max_hands: req.max_hands.map(|n| n.clamp(1, 200_000)),
                 upload_name: None,
                 coach_player_name: req.coach_player_name,
             };
@@ -7779,6 +7786,7 @@ pub async fn preview_study_set(
             recommended_mode,
             total_input_hands,
             eligible_hands,
+            mistakes_eligible_hands: mistakes_prev.eligible_mtt_nlh,
             cached_eval_hands,
             to_evaluate_hands,
             capped_evaluate_hands,

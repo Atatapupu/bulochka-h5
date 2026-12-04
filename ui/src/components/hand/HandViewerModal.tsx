@@ -18,7 +18,7 @@ import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { detachHandToWindow } from './DetachedHandWindow';
 import { PlainHandCard } from './PlainHandCard';
-import { getReplayStartStepIdx } from './replayerSteps';
+import { getReplayStartStepIdx, stepReplayNav } from './replayerSteps';
 import { VisualTableReplayer } from './VisualTableReplayer';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 
@@ -360,8 +360,6 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     );
   }, [handUid, starred, onNotify, tr]);
 
-  const minStepIdx = useMemo(() => (hand ? getReplayStartStepIdx(hand.steps) : 0), [hand]);
-
   // Keyboard shortcuts: ←/→ steps, ↑/↓ hands, P switch mode, M star
   useEffect(() => {
     if (handUid == null) return;
@@ -371,10 +369,10 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        setStepIdx((i) => Math.max(minStepIdx, i - 1));
+        setStepIdx((i) => stepReplayNav(hand, i, -1));
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        setStepIdx((i) => Math.min((hand?.steps.length ?? 1) - 1, Math.max(minStepIdx, i) + 1));
+        setStepIdx((i) => stepReplayNav(hand, i, 1));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         goPrevHand();
@@ -391,7 +389,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handUid, hand, minStepIdx, goPrevHand, goNextHand, toggleStar]);
+  }, [handUid, hand, goPrevHand, goNextHand, toggleStar]);
 
   const isStarred = handUid != null && starred.has(handUid);
   const showRail = hasList && railOpen;

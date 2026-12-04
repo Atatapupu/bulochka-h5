@@ -105,12 +105,14 @@ jobs:
         run: |
           $sharedTarget = Join-Path (Get-Location).Path "target"
           $env:CARGO_TARGET_DIR = $sharedTarget
-          cargo test --release -j 4 --workspace
+          $env:CARGO_PROFILE_DEV_DEBUG = "0"
+          $env:CARGO_PROFILE_TEST_DEBUG = "0"
+          cargo test -j 4 --workspace
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --release -j 4 --manifest-path crates/pd-desktop/Cargo.toml
+          cargo test -j 4 --manifest-path crates/pd-desktop/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-          cargo test --release -j 4 --manifest-path crates/pd-installer/Cargo.toml
+          cargo test -j 4 --manifest-path crates/pd-installer/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build Windows binaries, zero-leak MSI & SHA256SUMS

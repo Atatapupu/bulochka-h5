@@ -10,7 +10,8 @@ use pd_antifraud::{
     SubjectsComparePayload, SubjectsCompareSpec,
 };
 use pd_stats::{
-    compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json, query_cached_pot_hands,
+    compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json,
+    query_cached_pot_hand_uids, query_cached_pot_hands, query_pot_report_hand_uids_cancellable,
     query_pot_report_hands_cancellable, FlopPlayersFilter, HandStrengthStreet, NetThresholdScope,
     PotBucketDrill, PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections,
     PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry,
@@ -2080,6 +2081,60 @@ fn default_pots_hands_limit() -> usize {
     100
 }
 
+fn default_pots_hand_uids_limit() -> usize {
+    50_000
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PotsReportHandUidsRequest {
+    #[serde(flatten)]
+    pub report_req: PotsReportRequest,
+    #[serde(default)]
+    pub drill: Option<PotBucketDrill>,
+    #[serde(default)]
+    pub sort: PotHandsSort,
+    #[serde(default = "default_pots_hand_uids_limit")]
+    pub limit: usize,
+    #[serde(default = "default_true")]
+    pub only_with_hole_cards: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PotsReportHandUidsResponse {
+    pub eval_ms: f64,
+    pub total_count: u64,
+    pub hand_uids: Vec<u64>,
+}
+
+fn build_pot_report_spec_for_hands(r: &PotsReportRequest) -> ApiResult<PotReportSpec> {
+    Ok(PotReportSpec {
+        filter: build_query_filter(r.filter.as_ref())?,
+        stack_basis: r.stack_basis,
+        min_stack_bb: r.min_stack_bb,
+        max_stack_bb: r.max_stack_bb,
+        min_pot_bb: r.min_pot_bb,
+        max_pot_bb: r.max_pot_bb,
+        net_scope: r.net_scope,
+        min_won_bb: r.min_won_bb,
+        min_lost_bb: r.min_lost_bb,
+        min_abs_net_bb: r.min_abs_net_bb,
+        min_invested_bb: r.min_invested_bb,
+        max_invested_bb: r.max_invested_bb,
+        pot_types: r.pot_types.clone(),
+        flop_players: r.flop_players,
+        allin_preflop: r.allin_preflop,
+        saw_flop: r.saw_flop,
+        went_to_sd: r.went_to_sd,
+        vpip_only: r.vpip_only,
+        busted_only: r.busted_only,
+        stas_tags: r.stas_tags.clone(),
+        hand_strength_street: r.hand_strength_street,
+        spot_stat_spec: r.spot_stat_spec.clone(),
+        spot_stat_match: r.spot_stat_match.clone(),
+        ..PotReportSpec::default()
+    })
+}
+
 pub async fn query_pots_report_hands(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PotsReportHandsRequest>,
@@ -2106,32 +2161,7 @@ pub async fn query_pots_report_hands(
             return Err(ApiError::cancelled("pots report hands query cancelled by client"));
         }
         let r = &req.report_req;
-        let spec = PotReportSpec {
-            filter: build_query_filter(r.filter.as_ref())?,
-            stack_basis: r.stack_basis,
-            min_stack_bb: r.min_stack_bb,
-            max_stack_bb: r.max_stack_bb,
-            min_pot_bb: r.min_pot_bb,
-            max_pot_bb: r.max_pot_bb,
-            net_scope: r.net_scope,
-            min_won_bb: r.min_won_bb,
-            min_lost_bb: r.min_lost_bb,
-            min_abs_net_bb: r.min_abs_net_bb,
-            min_invested_bb: r.min_invested_bb,
-            max_invested_bb: r.max_invested_bb,
-            pot_types: r.pot_types.clone(),
-            flop_players: r.flop_players,
-            allin_preflop: r.allin_preflop,
-            saw_flop: r.saw_flop,
-            went_to_sd: r.went_to_sd,
-            vpip_only: r.vpip_only,
-            busted_only: r.busted_only,
-            stas_tags: r.stas_tags.clone(),
-            hand_strength_street: r.hand_strength_street,
-            spot_stat_spec: r.spot_stat_spec.clone(),
-            spot_stat_match: r.spot_stat_match.clone(),
-            ..PotReportSpec::default()
-        };
+        let spec = build_pot_report_spec_for_hands(r)?;
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -2179,4 +2209,87 @@ pub async fn query_pots_report_hands(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(page))
+}
+
+pub async fn query_pots_report_hand_uids(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PotsReportHandUidsRequest>,
+) -> ApiResult<Json<PotsReportHandUidsResponse>> {
+    let t0 = Instant::now();
+    let (db_path, db_arc) = state.active_db()?;
+    let db_path_str = crate::dto::strip_windows_unc_prefix_str(&db_path.display().to_string());
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("pots report hand uids query cancelled by client"));
+    }
+    let state_cl = state.clone();
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<PotsReportHandUidsResponse> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("pots report hand uids query cancelled by client"));
+        }
+        let r = &req.report_req;
+        let spec = build_pot_report_spec_for_hands(r)?;
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let db_sig = db.db_snapshot_sig();
+        state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
+        let (subject, _label) = resolve_subject_global(&state_cl, &db, &r.subject)?;
+        let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
+        let can_use_cached = match req.drill.as_ref() {
+            Some(PotBucketDrill::HandStrength { street, .. }) => {
+                *street == spec.hand_strength_street && spec.sections.by_hand_strength
+            }
+            _ => true,
+        };
+        let cached_idx = if can_use_cached {
+            state_cl
+                .pots_report_index_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&pots_key))
+        } else {
+            None
+        };
+        let (hand_uids, total_count) = if let Some(idx) = cached_idx {
+            query_cached_pot_hand_uids(
+                &idx,
+                req.drill.as_ref(),
+                req.sort,
+                req.limit,
+                req.only_with_hole_cards,
+            )
+        } else {
+            query_pot_report_hand_uids_cancellable(
+                &db,
+                &subject,
+                &spec,
+                req.drill.as_ref(),
+                req.sort,
+                req.limit,
+                req.only_with_hole_cards,
+                &is_aborted,
+            )?
+        };
+        let eval_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+        Ok(PotsReportHandUidsResponse {
+            eval_ms,
+            total_count,
+            hand_uids,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
 }

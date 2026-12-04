@@ -975,7 +975,8 @@ pub async fn inspect_stat(
         Some(s) if !s.trim().is_empty() => Some(parse_postflop_category(s)?),
         _ => None,
     };
-    let limit = req.limit.unwrap_or(50).clamp(1, 2000);
+    let max_limit = if req.hands_only { 50_000 } else { 2000 };
+    let limit = req.limit.unwrap_or(50).clamp(1, max_limit);
     let offset = req.offset.unwrap_or(0);
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());

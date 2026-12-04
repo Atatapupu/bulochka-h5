@@ -699,6 +699,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_research::query_pots_report_hands),
         )
         .route(
+            "/research/pots-report/hand-uids",
+            post(handlers_research::query_pots_report_hand_uids),
+        )
+        .route(
             "/research/folders",
             get(handlers_research::list_research_folders)
                 .post(handlers_research::create_research_folder)
@@ -12254,5 +12258,181 @@ Total pot 100 | Rake 0
         assert_eq!(b_run.json()["error"]["code"], "SCRIPT_APPROVAL_REQUIRED");
 
         srv_b.abort();
+    }
+
+    #[tokio::test]
+    async fn v5055_spot_preview_and_pots_hand_uids_skip_already_sent_before_applying_limit() {
+        let tmp = TempDir::new("v5055_spot_dedup");
+        let db_dir = tmp.0.join("spot_dedup.pddb");
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.sqlite");
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
+
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        let mut hh_buf = String::new();
+        for idx in 0..20u64 {
+            let hid = 99505500 + idx;
+            let min = format!("{:02}", idx);
+            hh_buf.push_str(&format!(
+                "PokerStars Hand #{hid}: Tournament #77750550, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:{min}:00 UTC
+Table '77750550 1' 6-max Seat #1 is the button
+Seat 1: SpotHero (10000 in chips)
+Seat 2: OppOne (10000 in chips)
+SpotHero: posts the ante 10
+OppOne: posts the ante 10
+SpotHero: posts small blind 50
+OppOne: posts big blind 100
+*** HOLE CARDS ***
+Dealt to SpotHero [As Kd]
+SpotHero: raises 150 to 250
+OppOne: folds
+Uncalled bet (150) returned to SpotHero
+SpotHero collected 220 from pot
+*** SUMMARY ***
+Total pot 220 | Rake 0
+
+"
+            ));
+        }
+        let hh_file = tmp.0.join("spot_20.txt");
+        std::fs::write(&hh_file, hh_buf).unwrap();
+
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["hands_inserted"], 20);
+
+        let pl = http_request(addr, "GET", "/api/players?q=spothero", None).await;
+        assert_eq!(pl.status, 200);
+        let hero_pid = pl.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // Compute pots report first so cache index is also exercised
+        let pr = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid }
+            })),
+        )
+        .await;
+        assert_eq!(pr.status, 200);
+        assert_eq!(pr.json()["report"]["matched_hands"], 20);
+
+        let uids_resp = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hand-uids",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "sort": "date_asc",
+                "limit": 50000,
+                "only_with_hole_cards": true
+            })),
+        )
+        .await;
+        assert_eq!(uids_resp.status, 200);
+        let all_uids: Vec<u64> = uids_resp.json()["hand_uids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(all_uids.len(), 20);
+
+        // Shut down briefly to mark the first 8 hands as already sent in `bulochka_sent_hands`
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let db = pd_storage::Database::open_or_create(&db_dir).unwrap();
+            let first_8: Vec<(u64, String)> = all_uids
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, &u)| (u, format!("{}", 99505500 + i)))
+                .collect();
+            db.record_bulochka_sent_hands(hero_pid, "test_prior_up", &first_8)
+                .unwrap();
+        }
+
+        let (addr2, srv_handle2) = spawn_test_server(None, cfg_path).await;
+
+        let open_db2 = http_request(
+            addr2,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db2.status, 200);
+
+        // Study-sets preview with all 20 UIDs and max_hands=10 MUST skip the 8 already-sent hands FIRST
+        // and yield mistakes_will_send == 10 (NOT 10-8 = 2!).
+        let prev_10 = http_request(
+            addr2,
+            "POST",
+            "/api/bulochka/study-sets/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_uids": all_uids,
+                "include_already_sent": false,
+                "max_hands": 10
+            })),
+        )
+        .await;
+        assert_eq!(prev_10.status, 200);
+        let j10 = prev_10.json();
+        assert_eq!(j10["mistakes_eligible_hands"], 20);
+        assert_eq!(j10["mistakes_already_sent"], 8);
+        assert_eq!(j10["mistakes_new_to_send"], 12);
+        assert_eq!(j10["mistakes_will_send"], 10);
+        assert_eq!(j10["eligible_hands"], 10);
+
+        let prev_5 = http_request(
+            addr2,
+            "POST",
+            "/api/bulochka/study-sets/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_uids": all_uids,
+                "include_already_sent": false,
+                "max_hands": 5
+            })),
+        )
+        .await;
+        assert_eq!(prev_5.status, 200);
+        let j5 = prev_5.json();
+        assert_eq!(j5["mistakes_new_to_send"], 12);
+        assert_eq!(j5["mistakes_will_send"], 5);
+        assert_eq!(j5["eligible_hands"], 5);
+
+        srv_handle2.abort();
     }
 }

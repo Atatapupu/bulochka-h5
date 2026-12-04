@@ -29,6 +29,7 @@ import {
   getBulochkaModelButtonLabel,
   getBulochkaModelTooltip,
   normalizeBulochkaAskModel,
+  openBulochkaTopup,
 } from './bulochkaModels';
 
 /** Map hero decision index (0-based across hero's fold/check/call/bet/raise) to HandDetail step_index */
@@ -1338,18 +1339,34 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
             {elig.reason}
           </div>
         ) : (
-          <button
-            type="button"
-            className="pd-btn sm gold"
-            disabled={evaluating || !connected}
-            onClick={() => void handleEvaluate(false)}
-            style={{ justifyContent: 'center' }}
-          >
-            <Sparkles size={13} />
-            {evaluating
-              ? tr('Считаем модели…', 'Running models…')
-              : tr(`Запросить вероятности (${evalPriceText})`, `Get model probabilities (${evalPriceText})`)}
-          </button>
+          <div style={{ display: 'grid', gap: 6 }}>
+            <button
+              type="button"
+              className="pd-btn sm gold"
+              disabled={evaluating || !connected}
+              onClick={() => void handleEvaluate(false)}
+              style={{ justifyContent: 'center' }}
+            >
+              <Sparkles size={13} />
+              {evaluating
+                ? tr('Считаем модели…', 'Running models…')
+                : tr(`Запросить вероятности (${evalPriceText})`, `Get model probabilities (${evalPriceText})`)}
+            </button>
+            {acc &&
+            (acc.eval_left == null || acc.eval_left <= 0) &&
+            acc.hands_left != null &&
+            acc.hands_left < (acc.limits.evaluate_price_hands || 20) ? (
+              <button
+                type="button"
+                className="pd-btn xs"
+                onClick={() => openBulochkaTopup('hands')}
+                style={{ justifySelf: 'start' }}
+              >
+                <ExternalLink size={11} />
+                {tr('Докупить раздачи на bulochka.gg', 'Top up hands on bulochka.gg')}
+              </button>
+            ) : null}
+          </div>
         )}
       </div>
 
@@ -1361,9 +1378,24 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
             {tr('Спросить Булочку', 'Ask Bulochka')}
           </span>
           {acc?.credits_balance != null ? (
-            <span className="faint" style={{ fontSize: 11.5 }}>
-              {tr('Кредиты:', 'Credits:')} <b style={{ color: 'var(--text)' }}>{fmtInt(acc.credits_balance)}</b>
-            </span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              <span className="faint" style={{ fontSize: 11.5 }}>
+                {tr('Кредиты:', 'Credits:')}{' '}
+                <b style={{ color: acc.credits_balance <= 0 ? 'var(--a-allin)' : 'var(--text)' }}>
+                  {fmtInt(acc.credits_balance)}
+                </b>
+              </span>
+              {acc.credits_balance <= 0 ? (
+                <button
+                  type="button"
+                  className="pd-btn xs gold"
+                  onClick={() => openBulochkaTopup('credits')}
+                >
+                  <ExternalLink size={10} />
+                  {tr('Докупить', 'Top up')}
+                </button>
+              ) : null}
+            </div>
           ) : null}
         </div>
 

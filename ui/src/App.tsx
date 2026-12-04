@@ -173,14 +173,32 @@ export const App: React.FC = () => {
   const [pendingVychitkaMode, setPendingVychitkaMode] = useState<'mistakes' | 'study' | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateStatusDto | null>(null);
 
+  const lastFocusBulochkaSyncRef = useRef<number>(0);
   const refreshBulochkaStatus = useCallback(async (forceRefresh = false) => {
     try {
       const st = await api.bulochkaStatus(forceRefresh);
       setBulochkaStatus(st);
+      lastFocusBulochkaSyncRef.current = Date.now();
     } catch {
       // ignore transient error
     }
   }, []);
+
+  useEffect(() => {
+    if (!bulochkaStatus?.connected) return;
+    const onFocusBack = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastFocusBulochkaSyncRef.current < 15_000) return;
+      void refreshBulochkaStatus(true);
+    };
+    window.addEventListener('focus', onFocusBack);
+    document.addEventListener('visibilitychange', onFocusBack);
+    return () => {
+      window.removeEventListener('focus', onFocusBack);
+      document.removeEventListener('visibilitychange', onFocusBack);
+    };
+  }, [bulochkaStatus?.connected, refreshBulochkaStatus]);
 
   const openVychitkaTab = useCallback((handUids?: number[], spotLabel?: string) => {
     setPendingStudySetId(null);

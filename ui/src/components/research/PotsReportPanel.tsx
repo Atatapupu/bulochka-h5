@@ -799,27 +799,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const fetchKnownPotHandUids = useCallback(
     async (limit: number, signal?: AbortSignal): Promise<number[]> => {
       const reqBase = lastAppliedReqRef.current ?? buildRequestPayload();
-      const targetReq = Math.min(500, Math.max(limit * 3, 200));
-      const page = await api.queryPotsReportHands(
+      const targetReq = Math.min(50_000, Math.max(limit, 1));
+      const res = await api.queryPotsReportHandUids(
         {
           ...reqBase,
           drill: activeDrill?.drill ?? null,
           sort: handsSort,
-          offset: 0,
           limit: targetReq,
+          only_with_hole_cards: true,
         },
         signal
       );
-      const out: number[] = [];
-      const seen = new Set<number>();
-      for (const h of page.items) {
-        if (h.hole_cards.length >= 2 && !seen.has(h.hand_uid)) {
-          seen.add(h.hand_uid);
-          out.push(h.hand_uid);
-          if (out.length >= limit) break;
-        }
-      }
-      return out.length > 0 ? out : page.items.slice(0, limit).map((h) => h.hand_uid);
+      return res.hand_uids;
     },
     [buildRequestPayload, activeDrill, handsSort]
   );

@@ -443,7 +443,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           hand_class_slot: selectedStrengthSlot,
           only_with_hole_cards: true,
           is_facing_bet: activeHist?.is_facing_bet ?? null,
-          limit: Math.min(Math.max(limit, 1), 500),
+          limit: Math.min(Math.max(limit, 1), 20_000),
           offset: 0,
           hands_only: true,
         },

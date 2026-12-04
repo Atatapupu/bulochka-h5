@@ -47,7 +47,9 @@ import {
   bulochkaStreetLabel,
   zoneCssClass,
 } from './BulochkaHandPanel';
+import { BulochkaLimitBar, BulochkaQuotaNotice } from './BulochkaQuotaBar';
 import { BulochkaStudySpotsPane } from './BulochkaStudySpotsPane';
+import { openBulochkaTopup, recommendVychitkaTopupTab } from './bulochkaModels';
 
 function isActiveUploadStatus(status?: string | null): boolean {
   const s = (status || '').trim().toLowerCase();
@@ -55,7 +57,6 @@ function isActiveUploadStatus(status?: string | null): boolean {
 }
 
 type ConfirmPeriodPreset = '7d' | '30d' | '90d' | 'all';
-type ConfirmLimitPreset = 100 | 500 | 2000 | 10000 | null;
 
 function buildScopedUploadFilter(
   baseFilter: FilterSpec | null,
@@ -211,7 +212,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   // Upload Confirmation Modal state (replaces unsafe 1-click upload)
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmPeriod, setConfirmPeriod] = useState<ConfirmPeriodPreset>('all');
-  const [confirmLimit, setConfirmLimit] = useState<ConfirmLimitPreset>(null);
+  const [confirmLimit, setConfirmLimit] = useState<number | null>(null);
   const [confirmIncludeSent, setConfirmIncludeSent] = useState(false);
   const [confirmCoachPlayer, setConfirmCoachPlayer] = useState('');
   const [confirmPreview, setConfirmPreview] = useState<VychitkaPreviewResponse | null>(null);
@@ -795,11 +796,14 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   ]);
 
   const openConfirmModal = () => {
+    const hl = acc?.hands_left ?? null;
+    const initCap =
+      hl != null && hl > 0 && preview && preview.new_to_send > hl ? hl : null;
     setConfirmPeriod('all');
-    setConfirmLimit(null);
+    setConfirmLimit(initCap);
     setConfirmIncludeSent(false);
     setConfirmCoachPlayer('');
-    setConfirmPreview(preview);
+    setConfirmPreview(initCap == null ? preview : null);
     setConfirmOpen(true);
   };
 
@@ -1272,7 +1276,9 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
         <div className="vy-stat-pills">
           {acc ? (
             <>
-              <span className="vy-balance-pill">
+              <span
+                className={`vy-balance-pill ${acc.hands_left != null && acc.hands_left <= 0 ? 'warn' : ''}`}
+              >
                 <span>{tr('Вычитка:', 'Hands:')}</span>
                 <b>{acc.hands_left != null ? fmtInt(acc.hands_left) : '--'}</b>
               </span>
@@ -1286,6 +1292,19 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                 <span>{tr('Булочка:', 'Credits:')}</span>
                 <b>{acc.credits_balance != null ? fmtInt(acc.credits_balance) : '--'}</b>
               </span>
+              {trial?.active ||
+              (acc.hands_left != null && acc.hands_left < 3000) ||
+              (acc.credits_balance != null && acc.credits_balance === 0) ? (
+                <button
+                  type="button"
+                  className="pd-btn xs gold"
+                  onClick={() => openBulochkaTopup(recommendVychitkaTopupTab(acc))}
+                  title={tr('Оформить подписку или докупить раздачи на bulochka.gg', 'Upgrade plan or buy hand packs on bulochka.gg')}
+                >
+                  <ExternalLink size={11} />
+                  {tr('Докупить', 'Top up')}
+                </button>
+              ) : null}
             </>
           ) : null}
 
@@ -2027,178 +2046,203 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       )}
 
       {/* Explicit Confirmation Modal before batch Vychitka upload (period, limit, destination & quota protection) */}
-      <Modal
-        open={confirmOpen}
-        onClose={() => !uploading && setConfirmOpen(false)}
-        title={tr('Подтверждение отправки в Вычитку (<20%)', 'Confirm Batch Vychitka Upload (<20%)')}
-        size="wide"
-        footer={
-          <>
-            <button
-              type="button"
-              className="pd-btn sm"
-              disabled={uploading}
-              onClick={() => setConfirmOpen(false)}
-            >
-              {tr('Отмена', 'Cancel')}
-            </button>
-            <button
-              type="button"
-              className="pd-btn sm gold"
-              disabled={
-                uploading ||
-                confirmLoading ||
-                !confirmPreview ||
-                confirmPreview.will_send === 0
-              }
-              onClick={() => void handleStartUpload()}
-            >
-              <Send size={13} />
-              {uploading
-                ? tr('Отправка…', 'Uploading…')
-                : tr(
-                    `Отправить ${fmtInt(confirmPreview?.will_send ?? 0)} раздач`,
-                    `Upload ${fmtInt(confirmPreview?.will_send ?? 0)} hands`
-                  )}
-            </button>
-          </>
-        }
-      >
-        <div className="bul-spot-modal">
-          <div className="bul-spot-row">
-            <div className="bul-spot-field">
-              <span>{tr('Период', 'Period')}</span>
-              <div className="pd-seg sm">
-                {(
-                  [
-                    { id: '7d', label: tr('7 дн', '7d') },
-                    { id: '30d', label: tr('30 дн', '30d') },
-                    { id: '90d', label: tr('90 дн', '90d') },
-                    { id: 'all', label: tr('Всё время', 'All time') },
-                  ] as const
-                ).map((p) => (
+      {(() => {
+        const handsLeft = acc?.hands_left ?? null;
+        const willSend = confirmPreview?.will_send ?? 0;
+        const zeroBalance = handsLeft != null && handsLeft <= 0;
+        const overQuota = handsLeft != null && willSend > handsLeft;
+        const topupTab = recommendVychitkaTopupTab(acc);
+        return (
+          <Modal
+            open={confirmOpen}
+            onClose={() => !uploading && setConfirmOpen(false)}
+            title={tr('Подтверждение отправки в Вычитку (<20%)', 'Confirm Batch Vychitka Upload (<20%)')}
+            size="wide"
+            footer={
+              <>
+                <button
+                  type="button"
+                  className="pd-btn sm"
+                  disabled={uploading}
+                  onClick={() => setConfirmOpen(false)}
+                >
+                  {tr('Отмена', 'Cancel')}
+                </button>
+                {zeroBalance || overQuota ? (
                   <button
-                    key={p.id}
                     type="button"
-                    aria-pressed={confirmPeriod === p.id}
-                    disabled={hasPendingSpot || uploading}
-                    onClick={() => setConfirmPeriod(p.id)}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="bul-spot-field">
-              <span>{tr('Лимит рук', 'Hand cap')}</span>
-              <div className="pd-seg sm">
-                {(
-                  [
-                    { id: 100, label: '100' },
-                    { id: 500, label: '500' },
-                    { id: 2000, label: '2 000' },
-                    { id: 10000, label: '10 000' },
-                    { id: null, label: tr('Все', 'All') },
-                  ] as const
-                ).map((lim) => (
-                  <button
-                    key={lim.label}
-                    type="button"
-                    aria-pressed={confirmLimit === lim.id}
+                    className="pd-btn sm"
                     disabled={uploading}
-                    onClick={() => setConfirmLimit(lim.id)}
+                    onClick={() => openBulochkaTopup(topupTab)}
                   >
-                    {lim.label}
+                    <ExternalLink size={13} />
+                    {tr('Докупить на bulochka.gg', 'Top up on bulochka.gg')}
                   </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div className="bul-spot-sample-bar">
-            {confirmLoading ? (
-              <span className="faint" style={{ fontSize: 12 }}>
-                {tr('Пересчёт выборки…', 'Recalculating preview…')}
-              </span>
-            ) : confirmPreview ? (
-              <div className="bul-spot-stats-strip">
-                <span>
-                  {tr('К отправке:', 'Will send:')}{' '}
-                  <b style={{ color: 'var(--accent)' }}>{fmtInt(confirmPreview.will_send)}</b>
-                </span>
-                <span>
-                  {tr('Уже проверялись:', 'Already sent:')}{' '}
-                  <b>{fmtInt(confirmPreview.already_sent)}</b>
-                </span>
-                {confirmPreview.is_cabinet_owner !== false &&
-                (confirmPreview.already_in_cabinet ?? 0) > 0 ? (
-                  <span style={{ color: 'var(--hero)' }}>
-                    {tr('В кабинете:', 'In cabinet:')}{' '}
-                    <b>{fmtInt(confirmPreview.already_in_cabinet ?? 0)}</b>
-                  </span>
                 ) : null}
-                <span>
-                  {tr('Баланс (1×):', 'Quota (1×):')}{' '}
-                  <b>{acc?.hands_left != null ? fmtInt(acc.hands_left) : '--'}</b>
-                </span>
+                <button
+                  type="button"
+                  className="pd-btn sm gold"
+                  disabled={
+                    uploading ||
+                    confirmLoading ||
+                    !confirmPreview ||
+                    willSend === 0 ||
+                    zeroBalance ||
+                    overQuota
+                  }
+                  onClick={() => void handleStartUpload()}
+                >
+                  <Send size={13} />
+                  {uploading
+                    ? tr('Отправка…', 'Uploading…')
+                    : tr(
+                        `Отправить ${fmtInt(willSend)} раздач`,
+                        `Upload ${fmtInt(willSend)} hands`
+                      )}
+                </button>
+              </>
+            }
+          >
+            <div className="bul-spot-modal">
+              <div className="bul-spot-row">
+                <div className="bul-spot-field">
+                  <span>{tr('Период', 'Period')}</span>
+                  <div className="pd-seg sm">
+                    {(
+                      [
+                        { id: '7d', label: tr('7 дн', '7d') },
+                        { id: '30d', label: tr('30 дн', '30d') },
+                        { id: '90d', label: tr('90 дн', '90d') },
+                        { id: 'all', label: tr('Всё время', 'All time') },
+                      ] as const
+                    ).map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        aria-pressed={confirmPeriod === p.id}
+                        disabled={hasPendingSpot || uploading}
+                        onClick={() => setConfirmPeriod(p.id)}
+                      >
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
-            ) : null}
-          </div>
 
-          {confirmPreview?.known_cards_pct != null && confirmPreview.known_cards_pct < 50 ? (
-            <div className="bul-spot-warn">
-              <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-              <span>
-                {tr(
-                  `Известные карты только в ${confirmPreview.known_cards_pct.toFixed(1)}% рук (майнинг). Попадут только раздачи с известными картами.`,
-                  `Only ${confirmPreview.known_cards_pct.toFixed(1)}% of hands have known hole cards (mining sample). Only known-card hands are included.`
-                )}
-              </span>
-            </div>
-          ) : null}
-
-          <div className="bul-spot-dest-box">
-            {confirmPreview?.is_cabinet_owner !== false ? (
-              <div className="faint" style={{ fontSize: 12 }}>
-                {tr(
-                  `Игрок: ${subjectLabel}. Раздачи уйдут в ваш кабинет bulochka.gg (ошибки <20%).`,
-                  `Subject: ${subjectLabel}. Hands go to your bulochka.gg cabinet (<20% mistakes).`
-                )}
-              </div>
-            ) : acc?.coach_mode ? (
-              <label className="bul-spot-field">
-                <span>{tr('Режим тренера — профиль ученика на bulochka.gg', 'Coach Mode — student profile on bulochka.gg')}</span>
-                <input
-                  className="pd-input"
-                  value={confirmCoachPlayer}
-                  onChange={(e) => setConfirmCoachPlayer(e.target.value)}
-                  placeholder={tr('Ник ученика (оставьте пустым для своего кабинета)', 'Student profile (empty = own cabinet)')}
-                />
-              </label>
-            ) : (
-              <div className="bul-spot-warn">
-                <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
-                <span>
-                  {tr(
-                    `Выбран чужой игрок «${subjectLabel}». Без режима тренера найденные ошибки попадут в ваш личный кабинет bulochka.gg.`,
-                    `"${subjectLabel}" is not the cabinet owner. Without Coach Mode, detected mistakes will be saved into your own bulochka.gg cabinet.`
-                  )}
-                </span>
-              </div>
-            )}
-
-            <label className="bul-check-inline" style={{ fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={confirmIncludeSent}
-                onChange={(e) => setConfirmIncludeSent(e.target.checked)}
+              <BulochkaLimitBar
+                label={tr('Сколько новых раздач отправить (1×)', 'How many new hands to upload (1×)')}
+                presets={[500, 2000, 5000]}
+                allowAll
+                allLabel={confirmIncludeSent ? tr('Все подходящие', 'All eligible') : tr('Все новые', 'All new')}
+                value={confirmLimit}
+                onChange={setConfirmLimit}
+                balanceCap={handsLeft}
+                maxValue={200_000}
+                disabled={uploading}
+                rightMeta={
+                  confirmPreview
+                    ? tr(
+                        `новых в периоде: ${fmtInt(confirmPreview.new_to_send)}`,
+                        `new in period: ${fmtInt(confirmPreview.new_to_send)}`
+                      )
+                    : undefined
+                }
               />
-              {tr('Включить уже отправлявшиеся ранее раздачи', 'Include previously uploaded hands')}
-            </label>
-          </div>
-        </div>
-      </Modal>
+
+              {confirmLoading ? (
+                <div className="bul-spot-sample-bar">
+                  <span className="faint" style={{ fontSize: 12 }}>
+                    {tr('Пересчёт выборки…', 'Recalculating preview…')}
+                  </span>
+                </div>
+              ) : confirmPreview ? (
+                <BulochkaQuotaNotice
+                  available={handsLeft}
+                  cost={willSend}
+                  unitWord={tr('рук', 'hands')}
+                  fitCap={handsLeft != null && handsLeft > 0 ? handsLeft : null}
+                  topupTab={topupTab}
+                  onFitToBalance={
+                    handsLeft != null && handsLeft > 0 ? () => setConfirmLimit(handsLeft) : undefined
+                  }
+                  extraLeft={
+                    <>
+                      <span>
+                        {tr('Подходят MTT NLH:', 'Eligible MTT NLH:')}{' '}
+                        <b>{fmtInt(confirmPreview.eligible_mtt_nlh)}</b>
+                      </span>
+                      <span>
+                        {tr('Уже проверялись:', 'Already sent:')}{' '}
+                        <b>{fmtInt(confirmPreview.already_sent)}</b>
+                      </span>
+                      {confirmPreview.is_cabinet_owner !== false &&
+                      (confirmPreview.already_in_cabinet ?? 0) > 0 ? (
+                        <span style={{ color: 'var(--hero)' }}>
+                          {tr('В кабинете:', 'In cabinet:')}{' '}
+                          <b>{fmtInt(confirmPreview.already_in_cabinet ?? 0)}</b>
+                        </span>
+                      ) : null}
+                    </>
+                  }
+                />
+              ) : null}
+
+              {confirmPreview?.known_cards_pct != null && confirmPreview.known_cards_pct < 50 ? (
+                <div className="bul-spot-warn">
+                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    {tr(
+                      `Известные карты только в ${confirmPreview.known_cards_pct.toFixed(1)}% рук (майнинг). Попадут только раздачи с известными картами.`,
+                      `Only ${confirmPreview.known_cards_pct.toFixed(1)}% of hands have known hole cards (mining sample). Only known-card hands are included.`
+                    )}
+                  </span>
+                </div>
+              ) : null}
+
+              <div className="bul-spot-dest-box">
+                {confirmPreview?.is_cabinet_owner !== false ? (
+                  <div className="faint" style={{ fontSize: 12 }}>
+                    {tr(
+                      `Игрок: ${subjectLabel}. Раздачи уйдут в ваш кабинет bulochka.gg (ошибки <20%).`,
+                      `Subject: ${subjectLabel}. Hands go to your bulochka.gg cabinet (<20% mistakes).`
+                    )}
+                  </div>
+                ) : acc?.coach_mode ? (
+                  <label className="bul-spot-field">
+                    <span>{tr('Режим тренера — профиль ученика на bulochka.gg', 'Coach Mode — student profile on bulochka.gg')}</span>
+                    <input
+                      className="pd-input"
+                      value={confirmCoachPlayer}
+                      onChange={(e) => setConfirmCoachPlayer(e.target.value)}
+                      placeholder={tr('Ник ученика (оставьте пустым для своего кабинета)', 'Student profile (empty = own cabinet)')}
+                    />
+                  </label>
+                ) : (
+                  <div className="bul-spot-warn">
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span>
+                      {tr(
+                        `Выбран чужой игрок «${subjectLabel}». Без режима тренера найденные ошибки попадут в ваш личный кабинет bulochka.gg.`,
+                        `"${subjectLabel}" is not the cabinet owner. Without Coach Mode, detected mistakes will be saved into your own bulochka.gg cabinet.`
+                      )}
+                    </span>
+                  </div>
+                )}
+
+                <label className="bul-check-inline" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={confirmIncludeSent}
+                    onChange={(e) => setConfirmIncludeSent(e.target.checked)}
+                  />
+                  {tr('Включить уже отправлявшиеся ранее раздачи', 'Include previously uploaded hands')}
+                </label>
+              </div>
+            </div>
+          </Modal>
+        );
+      })()}
     </div>
   );
 };

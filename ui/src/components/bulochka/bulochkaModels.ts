@@ -59,3 +59,28 @@ export function getBulochkaModelTooltip(
   const real = getBulochkaRealModelName(m);
   return `${real} · ${m.credits} ${lang === 'ru' ? 'кр.' : 'cr.'}`;
 }
+
+export type BulochkaTopupTab = 'sub' | 'hands' | 'credits';
+
+export function getBulochkaTopupUrl(tab: BulochkaTopupTab = 'sub'): string {
+  return `https://bulochka.gg/account/topup?tab=${tab}`;
+}
+
+export function openBulochkaTopup(tab: BulochkaTopupTab = 'sub'): void {
+  window.open(getBulochkaTopupUrl(tab), '_blank', 'noopener');
+}
+
+export function recommendVychitkaTopupTab(
+  acc?: { trial?: { active?: boolean } | null; hands_left?: number | null } | null
+): BulochkaTopupTab {
+  if (acc?.trial?.active || (acc?.hands_left ?? 0) < 2000) return 'sub';
+  return 'hands';
+}
+
+export function sanitizeHandLimitInput(raw: string, max = 200_000): number | null {
+  const digits = raw.replace(/\s+/g, '').trim();
+  if (!digits) return null;
+  const parsed = Number.parseInt(digits, 10);
+  if (!Number.isFinite(parsed) || parsed <= 0) return null;
+  return Math.min(max, Math.max(1, parsed));
+}

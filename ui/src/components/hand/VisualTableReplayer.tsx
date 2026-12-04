@@ -24,12 +24,18 @@ import {
   fmtPct,
   fmtSignedBb,
   roomLabel,
+  ruPlural,
   streetLabelRu,
 } from '../../utils/format';
 import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
-import { getReplayStartStepIdx, isOpeningSetupAction } from './replayerSteps';
+import {
+  buildReplayNavStops,
+  findNavStopIndex,
+  getReplayStartStepIdx,
+  isOpeningSetupAction,
+} from './replayerSteps';
 
 export interface ReplayerHandNav {
   index: number;
@@ -268,7 +274,17 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
   const minStepIdx = useMemo(() => getReplayStartStepIdx(hand.steps), [hand.steps]);
   const maxStepIdx = hand.steps.length - 1;
-  const totalActionSteps = Math.max(0, maxStepIdx - minStepIdx);
+  const navStops = useMemo(
+    () => buildReplayNavStops({ steps: hand.steps, seats: hand.seats }),
+    [hand.steps, hand.seats]
+  );
+  const totalNavSteps = Math.max(0, navStops.length - 1);
+  const curStopIdx = useMemo(
+    () => findNavStopIndex(navStops, Math.max(minStepIdx, Math.min(stepIdx, maxStepIdx))),
+    [navStops, stepIdx, minStepIdx, maxStepIdx]
+  );
+  const curNavStop = navStops[curStopIdx] ?? null;
+  const isCollapsedFoldStop = Boolean(curNavStop && curNavStop.collapsedFolds.length >= 2);
 
   const openingSetupKind = useMemo<'blinds_antes' | 'blinds' | 'antes' | null>(() => {
     if (minStepIdx < 0) return null;
@@ -299,16 +315,16 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
   React.useEffect(() => {
     if (!playing) return;
-    const effectiveCur = Math.max(minStepIdx, Math.min(stepIdx, maxStepIdx));
-    if (effectiveCur >= maxStepIdx) {
+    if (curStopIdx >= totalNavSteps) {
       setPlaying(false);
       return;
     }
     const id = window.setInterval(() => {
-      onStepChange(Math.min(maxStepIdx, effectiveCur + 1));
+      const nextStop = navStops[Math.min(totalNavSteps, curStopIdx + 1)];
+      if (nextStop) onStepChange(nextStop.stepIdx);
     }, 900);
     return () => window.clearInterval(id);
-  }, [playing, stepIdx, minStepIdx, maxStepIdx, onStepChange]);
+  }, [playing, curStopIdx, totalNavSteps, navStops, onStepChange]);
 
   const feltVariant = feltVariantForFormat(hand.format);
 
@@ -614,16 +630,16 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
         ref={stageRef}
         data-felt={feltVariant}
         onWheel={(e) => {
-          if (Math.abs(e.deltaY) < 4) return;
+          if (Math.abs(e.deltaY) < 4 || navStops.length === 0) return;
           const now = Date.now();
           if (now - wheelLockRef.current < 90) return;
           wheelLockRef.current = now;
           setPlaying(false);
-          if (e.deltaY > 0) {
-            onStepChange(Math.min(maxStepIdx, snapshot.clampedIdx + 1));
-          } else {
-            onStepChange(Math.max(minStepIdx, snapshot.clampedIdx - 1));
-          }
+          const nextIdx =
+            e.deltaY > 0
+              ? Math.min(totalNavSteps, curStopIdx + 1)
+              : Math.max(0, curStopIdx - 1);
+          onStepChange(navStops[nextIdx].stepIdx);
         }}
       >
         <div
@@ -718,7 +734,11 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             const isSetupCur =
               snapshot.clampedIdx <= minStepIdx ||
               Boolean(curStep && isOpeningSetupAction(curStep.action));
-            const isTurn = !isDealCur && !isSetupCur && curStep?.actor_seat_no === s.seat_no;
+            const isTurn =
+              !isDealCur &&
+              !isSetupCur &&
+              !isCollapsedFoldStop &&
+              curStep?.actor_seat_no === s.seat_no;
             const isWinner =
               snapshot.isFinalStep && (s.net > 0 || (st.wonAmount > 0 && s.net >= 0));
             const showCards =
@@ -847,7 +867,6 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
               : openingSetupKind === 'antes'
                 ? tr('Анте выставлены', 'Antes posted')
                 : null;
-        const relStep = Math.max(0, snapshot.clampedIdx - minStepIdx);
         return (
       <div className="tbl-controls">
         <div className="tbl-caption-bar">
@@ -861,6 +880,23 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             ) : (
               <span className="dim">{tr('Начало раздачи', 'Start of hand')}</span>
             )
+          ) : curStep && isCollapsedFoldStop && curNavStop ? (
+            <>
+              <span className="dim">{streetLabelRu(curStep.street, lang)}</span>
+              <span>·</span>
+              <span style={{ color: actionColor('fold'), fontWeight: 700 }}>
+                {lang === 'en'
+                  ? `${curNavStop.collapsedFolds.length} folds`
+                  : `${curNavStop.collapsedFolds.length} ${ruPlural(curNavStop.collapsedFolds.length, 'пас', 'паса', 'пасов')}`}
+              </span>
+              <span className="dim">
+                (
+                {curNavStop.collapsedFolds
+                  .map((f) => f.position || (maskNames ? tr('Игрок', 'Player') : f.name))
+                  .join(', ')}
+                )
+              </span>
+            </>
           ) : curStep ? (
             curStep.action === 'deal_flop' ||
             curStep.action === 'deal_turn' ||
@@ -937,26 +973,27 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
         <div className="tbl-scrubber-row">
           <span className="tbl-step-count">
-            {tr('Шаг', 'Step')} <b>{relStep}</b> / {totalActionSteps}
+            {tr('Шаг', 'Step')} <b>{curStopIdx}</b> / {totalNavSteps}
           </span>
           <input
             type="range"
             className="tbl-range"
-            min={minStepIdx}
-            max={Math.max(minStepIdx, maxStepIdx)}
-            value={snapshot.clampedIdx}
-            disabled={totalActionSteps <= 0}
+            min={0}
+            max={totalNavSteps}
+            value={curStopIdx}
+            disabled={totalNavSteps <= 0}
             style={
               {
                 '--scrubber-ratio':
-                  totalActionSteps > 0
-                    ? relStep / totalActionSteps
+                  totalNavSteps > 0
+                    ? curStopIdx / totalNavSteps
                     : 0,
               } as React.CSSProperties
             }
             onChange={(e) => {
               setPlaying(false);
-              onStepChange(Number(e.target.value));
+              const target = navStops[Number(e.target.value)];
+              if (target) onStepChange(target.stepIdx);
             }}
             aria-label={tr('Перемотка шагов раздачи', 'Hand step scrubber')}
           />
@@ -964,7 +1001,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             type="button"
             className={`tbl-auto-btn ${playing ? 'playing' : ''}`}
             onClick={() => setPlaying((p) => !p)}
-            disabled={totalActionSteps <= 0}
+            disabled={totalNavSteps <= 0}
           >
             {playing ? <Pause size={15} /> : <Play size={15} />}
             {playing ? tr('Пауза', 'Pause') : tr('Авто', 'Auto')}
@@ -1028,10 +1065,11 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                 type="button"
                 className="tbl-step-btn"
                 title={tr('Предыдущее действие (← или колесо мыши вверх)', 'Previous action (← or scroll up)')}
-                disabled={snapshot.clampedIdx <= minStepIdx}
+                disabled={curStopIdx <= 0}
                 onClick={() => {
                   setPlaying(false);
-                  onStepChange(Math.max(minStepIdx, snapshot.clampedIdx - 1));
+                  const prev = navStops[Math.max(0, curStopIdx - 1)];
+                  if (prev) onStepChange(prev.stepIdx);
                 }}
               >
                 <ChevronLeft size={19} />
@@ -1042,10 +1080,11 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                 type="button"
                 className="tbl-step-btn primary"
                 title={tr('Следующее действие (→ или колесо мыши вниз)', 'Next action (→ or scroll down)')}
-                disabled={snapshot.clampedIdx >= maxStepIdx}
+                disabled={curStopIdx >= totalNavSteps}
                 onClick={() => {
                   setPlaying(false);
-                  onStepChange(Math.min(maxStepIdx, snapshot.clampedIdx + 1));
+                  const next = navStops[Math.min(totalNavSteps, curStopIdx + 1)];
+                  if (next) onStepChange(next.stepIdx);
                 }}
               >
                 <span>{tr('Вперёд', 'Next')}</span>
