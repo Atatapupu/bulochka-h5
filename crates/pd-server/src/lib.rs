@@ -765,7 +765,27 @@ mod tests {
         path: &str,
         json_body: Option<&serde_json::Value>,
     ) -> HttpResponse {
-        let mut stream = TcpStream::connect(addr).await.expect("connect live server");
+        let mut stream = {
+            let mut last_err = None;
+            let mut connected = None;
+            for attempt in 0..6u32 {
+                match TcpStream::connect(addr).await {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) if e.raw_os_error() == Some(10055) && attempt < 5 => {
+                        last_err = Some(e);
+                        tokio::time::sleep(std::time::Duration::from_millis(50u64 << attempt)).await;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            connected.unwrap_or_else(|| panic!("connect live server: {}", last_err.unwrap()))
+        };
         let payload = json_body.map(|v| serde_json::to_vec(v).unwrap());
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
         if let Some(ref p) = payload {
@@ -5764,7 +5784,13 @@ Board [Ts 7s 2c 4d Jd]
         )
         .await;
         assert_eq!(m_detail.status, 200);
-        assert_eq!(m_detail.json()["set"]["status"], "done");
+        let md = m_detail.json();
+        assert_eq!(md["set"]["status"], "done");
+        assert_eq!(md["summary"]["pending_hands"], 0);
+        assert_eq!(md["summary"]["ok_hands"], 1);
+        assert_eq!(md["summary"]["evaluated_hands"], 1);
+        assert_eq!(md["items"][0]["status"], "done");
+        assert_eq!(md["items"][0]["worst_zone"], "ok");
 
         // 4. Study-sets preview & start (`study_all`, focus_street = "river") on ForeignOp!
         let sp = http_request(
@@ -11328,5 +11354,451 @@ Total pot $2.00 | Rake $0.00
         );
 
         srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn v5051_study_set_mistakes_clean_ok_ordering_and_stale_recovery() {
+        use axum::extract::Path as AxPath;
+        use axum::routing::{get, post, put};
+        use axum::Router;
+        use tokio::net::TcpListener;
+
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        let mock_base = format!("http://{mock_addr}");
+        let mock_base_for_url = mock_base.clone();
+
+        let stale_sync_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let stale_sync_calls_srv = stale_sync_calls.clone();
+
+        let mock_app = Router::new()
+            .route(
+                "/api/v1/me",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "auth_kind": "api_key",
+                        "key_last4": "5051",
+                        "hands_left": 9800,
+                        "hands_held": 0,
+                        "eval_left": null,
+                        "credits_balance": 10,
+                        "credits_held": 0,
+                        "plan": { "kind": "free", "name": "trial_h2n5", "expires_at": "2026-12-31T00:00:00Z", "renews": false },
+                        "coach_mode": false,
+                        "limits": {
+                            "upload_max_files": 50,
+                            "upload_max_file_bytes": 314572800,
+                            "upload_max_hands": 100000,
+                            "evaluate_price_hands": 20,
+                            "evaluate_min_age_minutes": 0,
+                            "evaluate_rate_per_minute": 60
+                        },
+                        "trial": { "active": true, "ask_models_allowed": [] }
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "role": "user",
+                        "target": "someoneelse",
+                        "label": "SomeoneElse",
+                        "school_auto_upload": false,
+                        "total_hands": 0,
+                        "days": {},
+                        "months": []
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/mistakes",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "total": 0,
+                        "has_more": false,
+                        "mistakes": []
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/evals",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "ok": true,
+                        "evals": [],
+                        "has_more": false
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/uploads/url",
+                post(move || {
+                    let base = mock_base_for_url.clone();
+                    async move {
+                        axum::Json(serde_json::json!({
+                            "id": "up_v5051_1",
+                            "files": [{ "upload_url": format!("{base}/mock-put-v5051") }]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mock-put-v5051",
+                put(|| async { axum::http::StatusCode::OK }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/start",
+                post(|| async { axum::Json(serde_json::json!({ "ok": true, "status": "queued" })) }),
+            )
+            .route(
+                "/api/v1/uploads/{id}",
+                get(move |AxPath(id): AxPath<String>| {
+                    let stale_cnt = stale_sync_calls_srv.clone();
+                    async move {
+                        if id == "up_stale_1" {
+                            stale_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            axum::Json(serde_json::json!({
+                                "status": "done",
+                                "hands": 1,
+                                "mistakes": 0,
+                                "charged": 1,
+                                "hands_left": 9796
+                            }))
+                        } else {
+                            axum::Json(serde_json::json!({
+                                "status": "done",
+                                "hands": 3,
+                                "mistakes": 2,
+                                "charged": 3,
+                                "hands_left": 9797
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/uploads/{id}/mistakes",
+                get(|AxPath(id): AxPath<String>| async move {
+                    if id == "up_stale_1" {
+                        axum::Json(serde_json::json!({
+                            "total": 0,
+                            "has_more": false,
+                            "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                            "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                            "mistakes": []
+                        }))
+                    } else {
+                        axum::Json(serde_json::json!({
+                            "total": 2,
+                            "has_more": false,
+                            "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
+                            "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
+                            "mistakes": [
+                                {
+                                    "hand_id": "9300001001",
+                                    "room": "PokerStars",
+                                    "nick": "SpiderHero",
+                                    "flag_key": "fk_9301",
+                                    "zone": "10-20%",
+                                    "hero_action": "call",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.14,
+                                    "hero_dec_index": 0,
+                                    "topic": "Open",
+                                    "spot": { "street": "preflop", "pot_bb": 1.5, "to_call_bb": 1.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.06, "check": 0.0, "call": 0.14, "raise": 0.80, "allin": 0.0 }
+                                    ]
+                                },
+                                {
+                                    "hand_id": "9300001003",
+                                    "room": "PokerStars",
+                                    "nick": "SpiderHero",
+                                    "flag_key": "fk_9303",
+                                    "zone": "<10%",
+                                    "hero_action": "fold",
+                                    "models_consensus": "raise",
+                                    "hero_action_prob_avg": 0.02,
+                                    "hero_dec_index": 0,
+                                    "topic": "Open",
+                                    "spot": { "street": "preflop", "pot_bb": 1.5, "to_call_bb": 1.0 },
+                                    "models": [
+                                        { "model": "Glum", "fold": 0.02, "check": 0.0, "call": 0.08, "raise": 0.90, "allin": 0.0 }
+                                    ]
+                                }
+                            ]
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/study-sets",
+                get(|| async { axum::Json(serde_json::json!({ "ok": true, "study_sets": [] })) })
+                    .put(|| async { axum::Json(serde_json::json!({ "ok": true, "updated_at": 1_764_800_000_000i64 })) }),
+            );
+
+        let mock_handle = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app).await;
+        });
+
+        let tmp = TempDir::new("v5051_study_clean_ok");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("spider.pddb");
+        let hh_file = tmp.0.join("spider_hands.txt");
+
+        let hands_txt = "\
+PokerStars Hand #9300001001: Tournament #889001, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/12/01 10:00:00 UTC [2026/12/01 10:00:00 UTC]
+Table '889001 1' 6-max Seat #1 is the button
+Seat 1: SpiderHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SpiderHero [Kd Jh]
+SpiderHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to SpiderHero
+SpiderHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+
+PokerStars Hand #9300001002: Tournament #889002, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/12/01 10:05:00 UTC [2026/12/01 10:05:00 UTC]
+Table '889002 1' 6-max Seat #1 is the button
+Seat 1: SpiderHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SpiderHero [Ac Ad]
+SpiderHero: raises 50 to 100
+VilA: folds
+VilB: folds
+Uncalled bet (50) returned to SpiderHero
+SpiderHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+
+PokerStars Hand #9300001003: Tournament #889003, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/12/01 10:10:00 UTC [2026/12/01 10:10:00 UTC]
+Table '889003 1' 6-max Seat #1 is the button
+Seat 1: SpiderHero (5000 in chips)
+Seat 2: VilA (5000 in chips)
+Seat 3: VilB (5000 in chips)
+VilA: posts small blind 25
+VilB: posts big blind 50
+*** HOLE CARDS ***
+Dealt to SpiderHero [7c 2d]
+SpiderHero: folds
+VilA: raises 50 to 100
+VilB: folds
+Uncalled bet (50) returned to VilA
+VilA collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        std::fs::write(&hh_file, hands_txt).unwrap();
+
+        let state = AppState::new_with_config_path(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: None,
+                ui_dist_dir: None,
+                ..Default::default()
+            },
+            cfg_path,
+        )
+        .unwrap();
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": hh_file.display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let pl = http_request(addr, "GET", "/api/players?q=SpiderHero", None).await;
+        let hero_pid = pl.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/bulochka/connect",
+                Some(&serde_json::json!({
+                    "api_key": "vyk_v5051_spider_key_0123456789",
+                    "base_url": mock_base
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/bulochka/vychitka/sync-cabinet",
+                Some(&serde_json::json!({})),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let start = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/study-sets/start",
+            Some(&serde_json::json!({
+                "name": "Spider 3 Hands Spot",
+                "mode": "mistakes",
+                "subject": { "kind": "player", "player_id": hero_pid }
+            })),
+        )
+        .await;
+        assert_eq!(start.status, 200, "start: {}", String::from_utf8_lossy(&start.body));
+        let start_j = start.json();
+        let set_id = start_j["set"]["set_id"].as_str().unwrap().to_string();
+        let remote_up_id = start_j["uploads"][0]["remote_upload_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let sync = http_request(
+            addr,
+            "POST",
+            &format!("/api/bulochka/vychitka/sync/{remote_up_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(sync.status, 200);
+        assert_eq!(sync.json()["status"], "done");
+
+        let detail = http_request(
+            addr,
+            "GET",
+            &format!("/api/bulochka/study-sets/{set_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(detail.status, 200);
+        let dj = detail.json();
+        assert_eq!(dj["set"]["status"], "done");
+        assert_eq!(dj["summary"]["total_hands"], 3);
+        assert_eq!(dj["summary"]["evaluated_hands"], 3);
+        assert_eq!(dj["summary"]["ok_hands"], 1);
+        assert_eq!(dj["summary"]["zone_10_20_hands"], 1);
+        assert_eq!(dj["summary"]["zone_lt10_hands"], 1);
+        assert_eq!(dj["summary"]["pending_hands"], 0);
+
+        let items = dj["items"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["worst_zone"], "<10%");
+        assert_eq!(items[1]["worst_zone"], "10-20%");
+        assert_eq!(items[2]["worst_zone"], "ok");
+        assert_eq!(items[2]["status"], "done");
+        assert!(items[2]["eval"].is_null());
+
+        // Seed a stale active `mistakes` study set (simulating restart losing in-memory poller)
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        {
+            let mut store = state.bulochka_cabinet.lock().unwrap();
+            let stale_set = pd_storage::BulochkaStudySetRecord {
+                set_id: "study_stale_v5051".to_string(),
+                name: "Stale Queued Spot".to_string(),
+                mode: "mistakes".to_string(),
+                subject_label: "SpiderHero".to_string(),
+                hero_player_id: hero_pid,
+                alias_id: None,
+                focus_street: String::new(),
+                stat_id: String::new(),
+                remote_upload_id: "up_stale_1".to_string(),
+                status: "queued".to_string(),
+                total_hands: 1,
+                done_hands: 0,
+                cached_hands: 0,
+                failed_hands: 0,
+                charged_hands: 0,
+                error_text: String::new(),
+                created_at: now_s - 60,
+                updated_at: now_s - 60,
+            };
+            store
+                .upsert_global_study_set(&stale_set, &db_path.display().to_string())
+                .unwrap();
+            store
+                .replace_global_study_set_hands(
+                    "study_stale_v5051",
+                    &[pd_storage::BulochkaGlobalStudySetHandRecord {
+                        set_id: "study_stale_v5051".to_string(),
+                        ord: 0,
+                        eval_key: "stale_eval_key_1".to_string(),
+                        hand_uid: 2,
+                        hero_player_id: hero_pid,
+                        dedup_key: 0,
+                        room_hand_id: "9300001002".to_string(),
+                        room: "PokerStars".to_string(),
+                        hero_nick: "SpiderHero".to_string(),
+                        position: "BTN".to_string(),
+                        hole_cards: "Ac Ad".to_string(),
+                        board_cards: String::new(),
+                        timestamp_utc: now_s - 300,
+                        net_bb: 1.5,
+                        raw_text: String::new(),
+                        status: "pending".to_string(),
+                        error_text: String::new(),
+                    }],
+                )
+                .unwrap();
+        }
+
+        let recovered = http_request(addr, "GET", "/api/bulochka/study-sets/study_stale_v5051", None).await;
+        assert_eq!(recovered.status, 200);
+        let rj = recovered.json();
+        assert_eq!(rj["set"]["status"], "done");
+        assert_eq!(rj["summary"]["pending_hands"], 0);
+        assert_eq!(rj["summary"]["ok_hands"], 1);
+        assert_eq!(rj["summary"]["evaluated_hands"], 1);
+        assert_eq!(rj["items"][0]["status"], "done");
+        assert_eq!(rj["items"][0]["worst_zone"], "ok");
+        assert!(stale_sync_calls.load(std::sync::atomic::Ordering::Relaxed) >= 1);
+
+        srv_handle.abort();
+        mock_handle.abort();
     }
 }

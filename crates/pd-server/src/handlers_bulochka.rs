@@ -7469,6 +7469,9 @@ pub async fn get_hand_badges(
 // ============================================================================
 
 static STUDY_SET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static LAST_STUDY_UPLOAD_SYNC: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, std::time::Instant>>,
+> = std::sync::OnceLock::new();
 
 const MAX_STUDY_ALL_HANDS: usize = 500;
 const SINGLE_EVALS_SET_ID: &str = "__single_evals__";
@@ -8587,6 +8590,63 @@ pub async fn get_study_set_detail(
     AxumPath(set_id): AxumPath<String>,
     Query(q): Query<StudySetDetailQuery>,
 ) -> ApiResult<Json<StudySetDetailResponse>> {
+    // Recover stale active `mistakes` uploads (e.g. after app restart lost in-memory poller).
+    if set_id != SINGLE_EVALS_SET_ID {
+        let stale_upload = {
+            state
+                .bulochka_cabinet
+                .lock()
+                .ok()
+                .and_then(|store| store.get_global_study_set(&set_id).ok().flatten())
+                .and_then(|(set_rec, _)| {
+                    let age_s = now_unix_secs().saturating_sub(set_rec.updated_at);
+                    if set_rec.mode == "mistakes"
+                        && is_active_upload_status(&set_rec.status)
+                        && !set_rec.remote_upload_id.trim().is_empty()
+                        && age_s >= 12
+                    {
+                        Some(set_rec.remote_upload_id)
+                    } else {
+                        None
+                    }
+                })
+        };
+        if let Some(remote_id) = stale_upload {
+            let sync_allowed = {
+                let lock = LAST_STUDY_UPLOAD_SYNC
+                    .get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+                if let Ok(mut guard) = lock.lock() {
+                    let now_inst = std::time::Instant::now();
+                    let ok = guard
+                        .get(&remote_id)
+                        .map_or(true, |prev| now_inst.duration_since(*prev).as_secs() >= 8);
+                    if ok {
+                        guard.insert(remote_id.clone(), now_inst);
+                    }
+                    ok
+                } else {
+                    false
+                }
+            };
+            if sync_allowed {
+                if let (Some((_, db_arc)), Ok(local)) =
+                    (active_db_opt(&state), read_local_config(&state))
+                {
+                    if let Some(api_key) = local.api_key {
+                        let _ = sync_single_upload_inner(
+                            &state,
+                            &db_arc,
+                            &local.base_url,
+                            &api_key,
+                            &remote_id,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StudySetDetailResponse> {
         ensure_all_known_study_dbs_migrated(&state_cl);
@@ -8723,9 +8783,16 @@ pub async fn get_study_set_detail(
                     }
                     if ev_opt.is_none() && is_mistakes_mode {
                         if let Some(ref sk) = scope_key_opt {
+                            let fallback_rid = if !hr.room_hand_id.is_empty() {
+                                Some(hr.room_hand_id.clone())
+                            } else if hr.hand_uid > 0 {
+                                Some(hr.hand_uid.to_string())
+                            } else {
+                                None
+                            };
                             if let Ok(Some(cab)) = store.find_cabinet_mistake_by_room_or_dedup(
                                 sk,
-                                (!hr.room_hand_id.is_empty()).then_some(hr.room_hand_id.as_str()),
+                                fallback_rid.as_deref(),
                                 (hr.dedup_key != 0).then_some(hr.dedup_key),
                                 (!hr.hero_nick.trim().is_empty()).then_some(hr.hero_nick.as_str()),
                             ) {
@@ -8813,6 +8880,8 @@ pub async fn get_study_set_detail(
             }
         };
 
+        let is_mistakes_mode = set_rec.mode == "mistakes";
+        let set_is_done = set_rec.status == "done";
         let focus_street = normalize_focus_street(Some(&set_rec.focus_street));
         let mut items: Vec<StudySetHandItemDto> = Vec::with_capacity(item_rows.len());
         let mut evaluated_hands = 0u64;
@@ -8856,10 +8925,12 @@ pub async fn get_study_set_detail(
                 .map(String::from)
                 .collect();
 
+            let mut item_status = row.status;
+            let mut item_worst_zone = worst_zone;
             let (focus_street_matched, focus_dec_index, focus_hero_action, focus_models_consensus, focus_hero_prob, pot_bb) =
                 if let Some(ref payload) = parsed_eval {
                     evaluated_hands += 1;
-                    match worst_zone.as_str() {
+                    match item_worst_zone.as_str() {
                         "<10%" => zone_lt10_hands += 1,
                         "10-20%" => zone_10_20_hands += 1,
                         _ => ok_hands += 1,
@@ -8886,7 +8957,7 @@ pub async fn get_study_set_detail(
                             payload
                                 .decisions
                                 .iter()
-                                .find(|d| d.zone == worst_zone)
+                                .find(|d| d.zone == item_worst_zone)
                         })
                         .or_else(|| payload.decisions.first());
                     let dec_idx = focus_dec
@@ -8906,9 +8977,16 @@ pub async fn get_study_set_detail(
                     let pot = focus_dec.map(|d| d.pot_bb).unwrap_or(0.0);
                     (matched, dec_idx, hero_act, consensus, hero_prob, pot)
                 } else {
-                    if row.status == "error" || row.status == "skipped" {
+                    if item_status == "error" || item_status == "skipped" {
                         failed_hands += 1;
-                    } else {
+                    } else if is_mistakes_mode
+                        && (item_status == "done" || item_status == "cached" || set_is_done)
+                    {
+                        evaluated_hands += 1;
+                        ok_hands += 1;
+                        item_status = "done".to_string();
+                        item_worst_zone = "ok".to_string();
+                    } else if set_rec.status != "cancelled" {
                         pending_hands += 1;
                     }
                     (false, 0, String::new(), String::new(), 1.0, 0.0)
@@ -8919,7 +8997,7 @@ pub async fn get_study_set_detail(
                 ord: row.ord,
                 hand_uid: row.hand_uid,
                 hero_player_id: row.hero_player_id,
-                status: row.status,
+                status: item_status,
                 error_text: row.error_text,
                 hero_name: row.hero_name,
                 position: row.position,
@@ -8927,7 +9005,7 @@ pub async fn get_study_set_detail(
                 board_cards,
                 net_bb: row.net_bb,
                 timestamp_utc: row.timestamp_utc,
-                worst_zone,
+                worst_zone: item_worst_zone,
                 primary_topic,
                 primary_street,
                 focus_street_matched,
@@ -8939,6 +9017,29 @@ pub async fn get_study_set_detail(
                 reviewed,
                 starred,
                 eval: parsed_eval,
+            });
+        }
+
+        if is_mistakes_mode {
+            fn mistake_item_rank(it: &StudySetHandItemDto) -> u8 {
+                if it.eval.is_some() {
+                    match it.worst_zone.as_str() {
+                        "<10%" => 0,
+                        "10-20%" => 1,
+                        _ => 2,
+                    }
+                } else if it.status == "done" || it.status == "cached" {
+                    3
+                } else if it.status == "error" || it.status == "skipped" {
+                    4
+                } else {
+                    5
+                }
+            }
+            items.sort_by(|a, b| {
+                mistake_item_rank(a)
+                    .cmp(&mistake_item_rank(b))
+                    .then_with(|| a.ord.cmp(&b.ord))
             });
         }
 

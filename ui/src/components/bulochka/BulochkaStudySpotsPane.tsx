@@ -65,6 +65,17 @@ function zonePillClass(zone: string): string {
   return zoneCssClass(zone);
 }
 
+function isCleanMistakesHand(
+  item: StudySetHandItemDto,
+  set?: BulochkaStudySetRecord | null
+): boolean {
+  return (
+    !item.eval &&
+    set?.mode === 'mistakes' &&
+    (item.status === 'done' || item.status === 'cached' || set?.status === 'done')
+  );
+}
+
 interface BulochkaStudySpotsPaneProps {
   dbKey: string;
   subject: SubjectSpec;
@@ -271,11 +282,15 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   const filteredItems = useMemo(() => {
     return items.filter((item) => {
       if (zoneFilter !== 'all') {
-        if (!item.eval) return false;
-        const z = item.worst_zone || 'ok';
-        if (zoneFilter === 'ok' && z !== 'ok') return false;
-        if (zoneFilter === '10-20%' && z !== '10-20%') return false;
-        if (zoneFilter === '<10%' && z !== '<10%') return false;
+        if (zoneFilter === 'ok') {
+          const evalOk = Boolean(item.eval) && (item.worst_zone || 'ok') === 'ok';
+          if (!evalOk && !isCleanMistakesHand(item, detail?.set)) return false;
+        } else {
+          if (!item.eval) return false;
+          const z = item.worst_zone || 'ok';
+          if (zoneFilter === '10-20%' && z !== '10-20%') return false;
+          if (zoneFilter === '<10%' && z !== '<10%') return false;
+        }
       }
       if (streetFilter) {
         const focusMatch = detail?.set.focus_street
@@ -708,6 +723,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                       {summary.ok_hands > 0 ? <> · OK: <b style={{ color: 'var(--hero)' }}>{fmtInt(summary.ok_hands)}</b></> : null}
                       {summary.zone_10_20_hands > 0 ? <> · 10–20%: <b style={{ color: 'var(--warn)' }}>{fmtInt(summary.zone_10_20_hands)}</b></> : null}
                       {summary.zone_lt10_hands > 0 ? <> · &lt;10%: <b style={{ color: 'var(--a-allin)' }}>{fmtInt(summary.zone_lt10_hands)}</b></> : null}
+                      {summary.pending_hands > 0 ? <> · {tr('ждёт', 'pending')}: {fmtInt(summary.pending_hands)}</> : null}
                       {summary.failed_hands > 0 ? <> · {tr('ошибок расчёта', 'failed')}: {fmtInt(summary.failed_hands)}</> : null}
                     </>
                   ) : null}
@@ -928,6 +944,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                   const keyStr = itemKey(it);
                   const active = selectedKey === keyStr;
                   const zone = it.eval ? it.worst_zone || 'ok' : it.status;
+                  const cleanDone = isCleanMistakesHand(it, curSet);
                   return (
                     <button
                       key={keyStr}
@@ -950,11 +967,20 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                           <span className={`bul-zone-pill ${zonePillClass(zone)}`}>
                             {zone === 'ok' ? 'OK' : zone}
                           </span>
+                        ) : cleanDone ? (
+                          <span
+                            className="bul-zone-pill zone-ok"
+                            title={tr('Вычитка завершена: ошибок <20% не найдено', 'Vychitka complete: no <20% mistakes found')}
+                          >
+                            OK
+                          </span>
                         ) : (
                           <span className="pd-badge" style={{ fontSize: 10 }}>
                             {it.status === 'error'
                               ? tr('ошибка', 'err')
-                              : tr('ждёт', 'pending')}
+                              : curSet?.status === 'cancelled'
+                                ? tr('остановлен', 'stopped')
+                                : tr('ждёт', 'pending')}
                           </span>
                         )}
                       </div>
@@ -974,6 +1000,19 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                               {bulochkaActionLabel(it.focus_models_consensus, lang)}
                             </b>
                           </span>
+                          <span
+                            className="num"
+                            style={{
+                              fontWeight: 650,
+                              color: it.net_bb >= 0 ? 'var(--hero)' : 'var(--a-allin)',
+                            }}
+                          >
+                            {fmtSignedBb(it.net_bb, 1)}
+                          </span>
+                        </div>
+                      ) : cleanDone ? (
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, fontSize: 11.5 }}>
+                          <span className="faint">{tr('Без ошибок <20%', 'No mistakes <20%')}</span>
                           <span
                             className="num"
                             style={{

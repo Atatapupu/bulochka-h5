@@ -2,7 +2,7 @@
 
 [package]
 name = "pd-installer"
-version = "5.0.50"
+version = "5.0.51"
 edition = "2024"
 description = "Hand2Note 5 — Native Self-Contained Windows Setup & Uninstaller"
 build = "build.rs"

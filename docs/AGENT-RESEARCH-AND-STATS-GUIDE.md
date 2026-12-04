@@ -52,7 +52,7 @@
     - `rooms`: `["PokerStars"]`, `["Poker888"]`, `["GGPoker"]`, `["Wpn"]`, `["Winamax"]`, `["IPoker"]`, `["CoinPoker"]`, `["Chico"]`, `["ClubGG"]`, `["Suprema"]` и т.д.
     - `positions`: строго PascalCase `["Utg", "Utg1", "Utg2", "Lj", "Hj", "Co", "Btn", "Sb", "Bb"]` (алиасы/верхний регистр `"UTG"`, `"BTN"` допустимы только в `PlainBuilderSpec` → `plain.positions`, но не в `QueryFilter`)
     - Числовые границы и флаги: `min_bb_units`, `max_bb_units`, `min_buyin_cents`, `max_buyin_cents`, `min_timestamp_utc`, `max_timestamp_utc`, `min_table_max`, `max_table_max`, `min_players`, `max_players`, `stack_filters`, `allin_mode`, `exclude_walks`, `only_with_hole_cards`, `board_texture_all/any/none`, `hand_flags_all/none`.
-  - HTTP `POST /api/stats/preview` и `/api/stats/inspect` (ключ `filter`, в preview также алиас `query`) принимают **`FilterSpec`**: строки регистронезависимы (`"nlh"`, `"plo4"`, `"888"`, `"ps"`), лимиты задаются в BB (`min_bb`, `max_bb`).
+  - HTTP `POST /api/stats/preview` и `/api/stats/inspect` (ключ `filter`, в preview также алиас `query`) принимают **`FilterSpec`**: строки регистронезависимы (`"nlh"`, `"plo4"`, `"888"`, `"ps"`), лимиты задаются в BB (`min_bb`, `max_bb`), а глубина стека — через `stack_filters: [{"basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 40.0}]`.
   - **Быстрый список рук (`hands_only: true`):** в `POST /api/stats/inspect` режим `hands_only: true` пропускает тяжёлую агрегацию (возвращает `"stat_skipped": true`, реальный `stat_scope` и точную выборку рук); без `hands_only` также заполняются `stat.won_any_pot`, `stat.went_to_sd`, `stat.won_at_sd`.
 - **Единицы и drilldown в SDK (`StatResult` / `DrilldownEntry`):**
   - `StatResult` содержит точные поля `actions`, `opps`, `pct` (`None` при `opps == 0` или нечастотном стате), `value` (`None` = `NO_DATA`), `ev_net_bb_total`, `ev_from_node_bb_total`, `net_bb_total`, `net_from_node_bb_total`, `won_any_pot_cases`, `went_to_sd_cases`, `won_at_sd_cases`, `lost_at_sd_cases` (полей `count`/`frequency_pct` в `StatResult` нет). Сайзинг задаётся в базисных пунктах (`10_000 bp = 100%` пота), EV/профит — в `bb`.
@@ -241,6 +241,8 @@ def main() -> None:
 
         # 1A) Быстрый bounded-RAM проход по ЦЕЛЫМ раздачам (hand + ВСЕ игроки за столом + events)
         #     Идеален для ресерчей «кластер SB vs кластер BB», 3BP по текстурам, мультивей-спотов!
+        #     `player_id != 0` включает CSR fast-path (`PdHandBatchItemV2`, сканирует только сегменты и блоки игрока).
+        #     Числовой `#Game No` (`hand.room_hand_id_num`) доступен даже при импорте с `--no-raw` (sidecar `room_hand_ids.bin`).
         def on_hands(items_ptr, count):
             nonlocal scanned_hands
             scanned_hands += count
@@ -249,7 +251,7 @@ def main() -> None:
                     sample_uids.append(int(items_ptr[i].hand.contents.hand_uid))
             return False  # True = досрочная остановка
 
-        db.scan_hands_raw(on_hands, game_type=game_code, min_players=2, batch_size=256)
+        db.scan_hands_raw(on_hands, game_type=game_code, min_players=2, batch_size=256, player_id=0)
 
         # 1B) Либо по записям «игрок-рука» (player_id=0 — все игроки, либо конкретный player_id):
         # db.scan_player_hands_raw(0, on_batch, batch_size=1024)
@@ -529,6 +531,10 @@ if __name__ == "__main__":
 5. **`post_sizes`**: распределение постфлоп-сайзингов по точным границам `% пота` (`25 / 35 / 45 / 55 / 67 / 80 / 100 / 130 / 200%`).
 6. **`post_by_hand`**: распределение действий × сайзингов по 6 категориям силы руки (`Air / Draw / Weak / Medium / Strong / Monster`).
 - **4 детектора связей:** общие столы (`coseat`), смена аккаунта по времени (`temporal_handoff`), перелив H2H (`h2h_transfer_anomaly`), заниженная агрессия H2H (`softplay_signal`).
+- **Spin / BLAST-пресет и CSR-режим «1 игрок против всей базы»:**
+  - `db.spin_blast_report(player_id, config=...)` (Python SDK) и HTTP `POST /api/antifraud/spin-blast-report` (`{"player_id": ..., "filter": ..., "config": ...}`) строят Spin/BLAST-профиль (1-bb префлоп-корзины `1..=25 bb` для `3max_BTN/SB/BB` и `hu_SB/BB`, энтропия Шеннона по 169 рукам, реконструкция серий по `room_hand_id_num` / `stack_graph` и `cEV/game`).
+  - `db.compare_players(pid_a, pid_b, preset="spin_blast")` — сравнение игроков в Spin/BLAST-пресете.
+  - `db.detect_behavioral(detector, target_player_id=...)` — быстрый двухпроходный CSR-поиск пар для одного целевого игрока против всей базы (для `coseat` и `chipdump` / `softplay`).
 
 **Если дефолтные 6 осей не подходят под вашу задачу** (например, нужен поиск клонов в PLO4/5, учёт таймингов `ev.time_ms`, свои корзины сайзингов, узкие 3BP/ICM-споты или нестандартные веса осей):
 - Агент пишет **Python-скрипт** поверх `bindings/python/pokerdesk.py` (`scan_hands_raw` + `eval_stats` / `player_portrait`), считает любую свою метрику сходства без медиан и сохраняет результат через `db.save_research_run(kind="dashboard", ...)` (с таблицей пар, графиками и `sample_hand_uids` для клика в раздачи).
@@ -619,7 +625,7 @@ POST /api/popups
 
 ### 7.2 Вложенные папки и перенос отчётов (`.pdreport.json`)
 
-- `GET /api/research/folders?scope=presets|runs` — список папок (пути через `/`, корень = `""`).
+- `GET /api/research/folders?scope=presets|runs|spots` — список папок (пути через `/`, корень = `""`).
 - `POST /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер" }` — создать папку/подпапку.
 - `PUT /api/research/folders` `{ "scope": "runs", "old_folder": "Постфлоп/Ривер", "new_folder": "Постфлоп/Овербеты" }` — каскадное переименование.
 - `DELETE /api/research/folders` `{ "scope": "runs", "folder": "Постфлоп/Ривер" }` — безопасное удаление папки (вложенные отчёты и подпапки поднимаются на уровень выше, ничего не удаляется).

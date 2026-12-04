@@ -38,60 +38,23 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 
 ---
 
-## Memory Guidance for Very Large Databases (`v5.0.44`)
+## Memory Guidance for Very Large Databases
 
 - Databases up to **50–100M hands** run smoothly on typical 16–32 GB RAM workstations.
-- Starting in **`v5.0.44`**, segment compaction streams deduplication indexes directly to crash-safe temporary files on disk (`dedup.idx.tmp` / `dedup_masks.bin.tmp`) and bounds active database memory by keeping only the active database mounted in memory (`evict_idle_inactive_dbs`), significantly reducing peak RAM on 250M–800M+ hand collections without sacrificing popup speed (**>= 64 GB RAM** remains recommended for smooth multi-hundred-million-hand workflows).
+- Segment compaction streams deduplication indexes directly to crash-safe temporary files on disk (`dedup.idx.tmp` / `dedup_masks.bin.tmp`) and bounds active memory by keeping only the active database mounted (`evict_idle_inactive_dbs`), significantly reducing peak RAM on 250M–800M+ hand collections without sacrificing popup speed (**>= 64 GB RAM** remains recommended for smooth multi-hundred-million-hand workflows).
 
 ---
 
-## What's New in `v5.0.47`
+## Key Capabilities & Releases
 
-- **13x13 Matrix & Categories EV Split:** `Action`, `Miss`, and `All` tabs in `CellInspectorDrawer` now compute separate mean EV values strictly from each slice (`action_ev_bb_mean`, `miss_ev_bb_mean`) while keeping the hand-strip `Net` column clean.
-- **StatBuilder `OR` Sizing & Safeguards:** Combining primary (`min/max_size_bp`) and additional (`size_ranges_bp`) sizing ranges now compiles as `OR` instead of empty `AND`; clearing primary fields or adding `OR` ranges keeps the modal open, and stat-chip insertion after `Value(`/`Cases(`/`Opps(` avoids double-wrapping.
-- **Startup, Database & Export Fixes:** Clean no-DB launches emit zero HTTP 400 calls/toasts, switching to an empty DB clears stale `Freezeout` format badges, post-rollback/compaction player counts reflect live hands (`count_live_players`), rollbacks/deletes use dark in-app modals, and web config export triggers an instant Blob download without blocking.
-- **Popups, Editor, Catalog & Detached Popout:** Toggling `RU ↔ EN` no longer wipes evaluated popup stats or resets `Auto XX%` zoom labels; `+ Pair (Label+Stat)` in `PopupEditor` appends cleanly below without overwriting occupied cells and keeps matching left labels in sync; `PopupCatalogModal` filters trigger fresh queries; detached popup windows sync `page_id` / subject URL parameters via `history.replaceState`.
-- **Reports, Replayer, AntiFraud & Polish:** `PotsReportPanel` hides tournament-only `Bust (MTT)` controls in Cash and aligns MTT header `Re-entry` / `Late reg` metrics; saved `ReportCanvas` tables display localized column headers, conditional `Δ`/`n/N` toggles, side-by-side desktop sidebar layout, and proper pluralization; `VisualTableReplayer` refines 9-max badge coordinates, binds `Eff. stack` to chip/bb units, and clarifies Step 0 center + total pot; `AntiFraud` reveals all 6 similarity axes directly with translated `account_change_candidate` signals; unified single-chevron `<PdSelect>` controls and calm neutral updater status when local builds are newer than the published release.
+For per-version release notes and signed Windows `.msi` downloads, see **[GitHub Releases](https://github.com/Atatapupu/bulochka-h5/releases)**.
 
----
-
-## What's New in `v5.0.46`
-
-- **Pots, Positions & Stacks Report:** Fixed `EV bb` column header sorting (now sorts by `EV bb` instead of `EV Δ`), added an optional `EV Δ` column, and made the `Total` row clickable to inspect & sort hands across all positions.
-- **Hand Replayer Start State:** Mandatory opening posts (antes, blinds, straddles, dead blinds, splash) now collapse into initial `Step 0 / N` at the left edge of the scrubber so replay starts cleanly at the first real decision.
-- **Inline Raw Hand Toggle:** Added a one-click `Raw` toggle next to `Copy` inside `PlainHandCard` to inspect selectable raw hand history text inline and return to the structured card.
-- **H2N3 `.alias` Import Improvements:** Added `.aliasl` support, preserved distinct aliases sharing the same internal ID, merged duplicate-name `.alias` files without overwrite loss, added fast fresh `Aliases/` scanning (`POST /api/aliases/scan-h2n`), mapped `PokerKing (62)` to WPN, and added trimmed case-insensitive within-room player matching.
-- **Independent Detached Popup Windows:** Removed `Sync Tabs` / `BroadcastChannel` tab coupling so detached popup windows stay 100% independent.
-- **Reliable UI Refresh After Updates:** Added strict `Cache-Control: no-store` headers on HTML/API responses, automatic WebView2 HTTP/bytecode cache invalidation on app version or `index.html` change (preserving `Local Storage`), and MSI `CompanionFile` + stale legacy asset cleanup on upgrades.
-
----
-
-## What's New in `v5.0.45`
-
-- **StatBuilder Sizing Ranges Preserved & Editable (`size_ranges_bp`):** Loading and saving custom stats in StatBuilder now preserves all multi-interval sizing rules (`size_ranges_bp`), renders and edits `OR` sizing ranges directly in the builder, and normalizes legacy sizing basis aliases cleanly.
-- **StatBuilder Stale-Preview Guard & Label Lock:** Changing builder conditions or formulas after a preview now dims the prior card with a clear **Conditions changed** indicator, locks the card header to the previously evaluated stat name until recalculated, and offers a 1-click inline **Recalculate** action.
-- **Popup Import Name-Conflict Policy:** Importing `.pdpack.json` packs or H2N3 / PopupStudio popups no longer silently overwrites same-named popups. `.pdpack.json` imports run a zero-write `dry_run` pre-check and pass through in 1 click when there are no collisions, or let you choose **Keep both `(2)`**, **Overwrite existing**, or **Skip conflicting** (configurable in Settings and `Импорт H2N3`).
-- **Python SDK Global Alias Support (`config.sqlite`):** `PokerDesk.eval_stats`, `inspect_cell`, and `preview_stat` now resolve global aliases stored in `config.sqlite` across `alias_name`, `alias_id`, and `subject: {"kind": "alias", ...}` (with automatic fallback to legacy DB-local aliases), alongside new `list_aliases()` and `resolve_alias()` SDK helpers.
-
----
-
-## What's New in `v5.0.44`
-
-- **Free Community Popup Catalog:** Browse, search, filter by game format (`Cash`, `MTT`, `PLO`, `Spin`, `Other`) and table size (`HU`, `6-max`, `8-max`, `9-max`, `Any`), sort by installs/rating/newest, and install community popups (+ bundled custom stats) in 1 click directly from the Popups workspace via `bulochka.gg`. Includes gzipped single-popup publishing, SHA-256 download verification, collision-safe local naming, encrypted commercial H2N3 pack protection, explicit public author nickname prompting, idempotent likes, versioning (`PUT`), and author deletion.
-- **Compaction Memory & Multi-DB Scaling:** Compaction streams deduplication entries and update masks directly to disk instead of buffering full tables in heap RAM, filters live-hand overlays cleanly, and evicts idle inactive `.pddb` handles when switching active databases.
-- **Non-Intrusive `summary_dirty` Counter Refresh:** Databases whose player summaries need recomputation now display a calm inline **Refresh counters** action (`POST /api/databases/rebuild-summary`) instead of auto-stalling big databases or spamming error banners.
-- **Offline Cloud Study-Set Delete Queue:** Deleting a synced study set while offline queues reliably in SQLite (`pending_study_set_deletes`) and reconciles cleanly on the next sync without reviving deleted sets.
-
----
-
-### Previous Release (`v5.0.43`)
-
-- **Security Hardening:** Strict localhost `Host` / `Origin` / `Sec-Fetch-Site` / `Referer` enforcement blocking cross-site browser requests and DNS rebinding, strict `https://bulochka.gg` API allowlist, offline bundled `Archivo 800` fonts, and bundled `AGPL-3.0` `LICENSE`.
-- **Detached Popup Windows:** Pop out any player, alias, cohort, or pool popup into its own window for side-by-side comparison, complete with an independent subject picker and live `BroadcastChannel` **`Sync Tabs`** mode.
-- **Strict Street-Order Quarantine & Math Fixes:** Malformed hand histories with out-of-order streets (e.g. Turn before Flop) or invalid boards now go directly to visible Quarantine; fixed ClubGG `Meta` street replay stops, batch `need_after_hero_fold` independence, `cashout_fee_units` imbalance masking, and multi-room archive framing (`Chico`, `WPTGlobal`, `Suprema`).
-- **Aliases Bulk UX & Selective H2N3 Import:** Unified alias pane with `All` / `With hands` / `Empty` chips, Shift+click range checkboxes, sticky batch delete via dark confirmation modal, multi-line nick entry, and selective `.alias` preview before importing from Hand2Note 3.
-- **Study Spots Folders & `bulochka.gg` Cloud Sync:** Nested folders with drag-and-drop, pinned **Single Evaluations**, and bidirectional cloud sync for `/evaluate` records and thematic study sets.
-- **UI Polish & Full RU/EN Localization:** React `ErrorBoundary`, non-zero `--` honest missing-data rendering, responsive numeric inputs, and complete RU/EN translation sync across windows.
+- **Popups, WYSIWYG Editor & Community Catalog:** Fast native popup engine with full Hand2Note 3 `Config/` and `.pdpack.json` compatibility, detached independent popup windows, RU/EN UI without state wipe, collision-safe `.pdpack.json` imports, and a free Community Popup Catalog (gzipped sharing, SHA-256 verification, search/filter, likes).
+- **Pots, Positions & Stacks, My Spots & Hand Strength:** Breakdown report across positions, effective/own stacks, pot sizes, pot types, MTT entries (`Bust`, `Re-entry`, `Late reg`), persistent **My Spots** with nested folders and custom line conditions (`spot_stat_spec`), and 1-click **Hand Strength** (`Final / Flop / Turn / River`) drilldown into the replayer.
+- **StatBuilder & Exact Sizing/Texture Compiler:** Visual and `expression` stat builder with `size_ranges_bp` `OR` intervals, live `Action / Miss` EV split (`13x13` matrix + hand strip), stale-preview lock guards, positive virtual `board_textures` tags (`unpaired`, `not_monotone`, `no_flush_draw`, `no_straight_draw`, `turn_blank`, `river_blank`), and axis-aware `OR` grouping under default `AND`.
+- **Game-Isolated Hand Replayer & Honest Quarantine:** Visual table replayer with collapsed Step 0 opening posts, inline `Raw` hand toggle, strict game-type isolation (`NLH / PLO4 / PLO5 / PLO6`) for live stat tooltips, multi-room parsers (PokerStars, 888poker + BLAST, GG, iPoker, Winamax, WPN, CoinPoker, Chico, ClubGG, Suprema, Pokerdom), and zero silent hand drops.
+- **Anti-Fraud & Spin/BLAST Analytics:** Explainable JSON profiles (`reduce -> prove -> veto`, `--` / `NO_DATA` without zero-imputation), 6-axis player similarity, behavioral detectors (`coseat`, `temporal_handoff`, `h2h_transfer_anomaly`, `softplay_signal`) with CSR single-target scan, and dedicated Spin/BLAST `1-bb` bucket reporting (`cEV/game`, entropy).
+- **Python SDK & Agent Automation:** Direct `ctypes` access via `bindings/python/pokerdesk.py` + `pokerdesk.dll` with global `config.sqlite` alias resolution, CSR-filtered `scan_hands_raw(player_id=...)`, `--no-raw` `#Game No` sidecar IDs (`room_hand_id_num`), nested research folders, and `save_research_run` interactive dashboards.
 
 ---
 

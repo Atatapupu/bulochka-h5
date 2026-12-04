@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "pd-installer"
-version = "5.0.50"
+version = "5.0.51"
 dependencies = [
  "base64",
  "chrono",
