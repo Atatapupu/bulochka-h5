@@ -637,49 +637,63 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
         >
           <div className="tbl-felt" />
 
-          {/* Center Pot & Board(s) */}
-          <div className="tbl-center">
-            <div
-              className="tbl-pot-pill"
-              style={
-                snapshot.centerPotBb <= 0.001 && snapshot.potBb <= 0.001
-                  ? { visibility: 'hidden' }
-                  : undefined
-              }
-              title={
-                snapshot.potBb > snapshot.centerPotBb + 0.001
-                  ? `${tr('В центре (прошлые улицы / анте)', 'Center (prior streets / antes)')}: ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)} · ${tr('всего со ставками', 'total incl. bets')}: ${fmtAmt(snapshot.pot, snapshot.potBb)}`
-                  : undefined
-              }
-            >
-              <span className="tbl-chip-dot" aria-hidden="true" />
-              <span>
-                {snapshot.potBb > snapshot.centerPotBb + 0.001
-                  ? `${tr('Банк', 'Pot')} ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)} · ${tr('всего', 'total')} ${fmtAmt(snapshot.pot, snapshot.potBb)}`
-                  : `${tr('Банк', 'Pot')} ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)}`}
-              </span>
-            </div>
+          {/* Center Pot (GG-inspired two-layer hierarchy) & Board(s) */}
+          {(() => {
+            const hasTotalPot = snapshot.potBb > 0.001 || snapshot.centerPotBb > 0.001;
+            const displayTotalCash = snapshot.potBb > 0.001 ? snapshot.pot : snapshot.centerPot;
+            const displayTotalBb = snapshot.potBb > 0.001 ? snapshot.potBb : snapshot.centerPotBb;
+            const showCenterPot =
+              snapshot.centerPotBb > 0.001 && snapshot.potBb > snapshot.centerPotBb + 0.001;
+            const isDualBoard = snapshot.visibleBoards.length > 1;
+            return (
+              <div className={`tbl-center ${isDualBoard ? 'is-dual' : ''}`}>
+                <div
+                  className="tbl-pot-total"
+                  style={!hasTotalPot ? { visibility: 'hidden' } : undefined}
+                  title={
+                    showCenterPot
+                      ? `${tr('Общий банк со ставками улицы', 'Total pot incl. street bets')}: ${fmtAmt(displayTotalCash, displayTotalBb)} (${tr('в центре', 'center')}: ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)})`
+                      : `${tr('Общий банк', 'Total pot')}: ${fmtAmt(displayTotalCash, displayTotalBb)}`
+                  }
+                >
+                  <span className="tbl-pot-total-lbl">{tr('Общий банк:', 'Total pot:')}</span>
+                  <span className="tbl-pot-total-val num">{fmtAmt(displayTotalCash, displayTotalBb)}</span>
+                </div>
 
-            <div className="tbl-boards-stack">
-              {(snapshot.visibleBoards.length > 0 ? snapshot.visibleBoards : [[]]).map(
-                (board, bi) => {
-                  const isDual = snapshot.visibleBoards.length > 1;
-                  return (
-                    <div key={bi} className={`tbl-board-row ${isDual ? 'dual' : ''}`}>
-                      {isDual ? <span className="tbl-board-label">#{bi + 1}</span> : null}
-                      {Array.from({ length: 5 }).map((_, ci) => {
-                        const card = board[ci];
-                        if (card) {
-                          return <CardTile key={`${bi}-${ci}-${card}`} card={card} />;
-                        }
-                        return <span key={`${bi}-${ci}-empty`} className="tbl-board-slot" />;
-                      })}
-                    </div>
-                  );
-                }
-              )}
-            </div>
-          </div>
+                <div className="tbl-boards-stack">
+                  {(snapshot.visibleBoards.length > 0 ? snapshot.visibleBoards : [[]]).map(
+                    (board, bi) => (
+                      <div key={bi} className={`tbl-board-row ${isDualBoard ? 'dual' : ''}`}>
+                        {isDualBoard ? <span className="tbl-board-label">#{bi + 1}</span> : null}
+                        {Array.from({ length: 5 }).map((_, ci) => {
+                          const card = board[ci];
+                          if (card) {
+                            return <CardTile key={`${bi}-${ci}-${card}`} card={card} />;
+                          }
+                          return <span key={`${bi}-${ci}-empty`} className="tbl-board-slot" />;
+                        })}
+                      </div>
+                    )
+                  )}
+                </div>
+
+                <div
+                  className="tbl-pot-center"
+                  style={!showCenterPot ? { visibility: 'hidden' } : undefined}
+                  title={
+                    showCenterPot
+                      ? `${tr('Собранный банк в центре (прошлые улицы / анте)', 'Collected center pot (prior streets / antes)')}: ${fmtAmt(snapshot.centerPot, snapshot.centerPotBb)}`
+                      : undefined
+                  }
+                >
+                  <span className="tbl-pot-chip" aria-hidden="true" />
+                  <span className="tbl-pot-center-val num">
+                    {fmtAmt(snapshot.centerPot, snapshot.centerPotBb)}
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Dealer Button */}
           {dealerCoord ? (
