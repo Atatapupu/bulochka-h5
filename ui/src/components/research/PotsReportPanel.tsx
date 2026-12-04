@@ -5,21 +5,29 @@ import {
   ChevronDown,
   ChevronUp,
   Columns3,
+  FolderOpen,
+  FolderPlus,
   Layers,
+  Pencil,
   Play,
   RotateCcw,
   Save,
+  Search,
   SlidersHorizontal,
   Sparkles,
+  Star,
+  Trash2,
   X,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   BulochkaStatusDto,
+  CustomStatDto,
   FilterSpec,
   FlopPlayersFilter,
   HandListPager,
   HandPreviewItemDto,
+  HandStrengthStreet,
   MttEntrySlice,
   NetThresholdScope,
   OpenHandFn,
@@ -33,6 +41,7 @@ import type {
   PotsReportRequest,
   PotTopHand,
   PotTypeFilter,
+  ResearchPresetDto,
   StasFilterTag,
   StudySetMode,
   SubjectSpec,
@@ -44,6 +53,7 @@ import { CardRow } from '../CardTile';
 import { DateRangeControl } from '../DateRangeControl';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
+import { ResearchFolderTree, type FolderTreeItem } from './ResearchFolderTree';
 import { useI18n } from '../../i18n';
 import { fmtDateCompact, fmtInt, fmtMoney } from '../../utils/format';
 import {
@@ -158,10 +168,57 @@ const ALL_SECTIONS: PotReportSections = {
   by_pot_size: true,
   by_pot_type: true,
   by_stas_filters: true,
+  by_hand_strength: true,
   top_hands: false, // live view uses uncapped /pots-report/hands pagination
 };
 
-type BreakdownTab = 'position' | 'stack' | 'pot' | 'stas' | 'spot' | 'mtt_entries';
+const STRENGTH_KEY_TO_SLOT: Record<string, number> = {
+  trash: 0,
+  air_1_over: 1,
+  air_2_over: 2,
+  gutshot: 3,
+  oesd: 4,
+  flush_draw: 5,
+  underpair: 6,
+  weak_pair: 7,
+  third_pair: 8,
+  second_pair: 9,
+  top_pair_weak: 10,
+  top_pair_strong: 11,
+  overpair: 12,
+  two_pair: 13,
+  trips: 14,
+  set: 15,
+  straight: 16,
+  flush: 17,
+  full_house_plus: 18,
+};
+
+const EXAMPLE_SPOT_LINE_SPEC = {
+  id: 'spot_open_call_3b',
+  description: 'Опен -> колл 3-бета',
+  scope: 'Preflop',
+  line_dsl: 'pre:H.r -> pre:O1.r',
+  line_anchor: 'Suffix',
+  action_kinds: ['call'],
+};
+
+interface SpotTreeItem extends FolderTreeItem<number> {
+  spot: ResearchPresetDto;
+}
+
+function describeSpotSpec(spec: Record<string, unknown> | null, fallbackName?: string): string {
+  if (!spec) return fallbackName ?? '';
+  const desc = typeof spec.description === 'string' ? spec.description.trim() : '';
+  if (desc) return desc;
+  const line = typeof spec.line_dsl === 'string' ? spec.line_dsl.trim() : '';
+  const scope = typeof spec.scope === 'string' ? spec.scope.trim() : '';
+  const acts = Array.isArray(spec.action_kinds) ? spec.action_kinds.join('/') : '';
+  const parts = [fallbackName?.trim(), scope, line, acts].filter(Boolean);
+  return parts.join(' · ') || 'Условие линии';
+}
+
+type BreakdownTab = 'position' | 'stack' | 'pot' | 'stas' | 'spot' | 'hand_strength' | 'mtt_entries';
 
 interface ActiveDrill {
   label: string;
@@ -343,7 +400,57 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [bustedOnly, setBustedOnly] = useState(false);
   const [onlyHoleCards, setOnlyHoleCards] = useState(false);
   const [stasTags, setStasTags] = useState<StasFilterTag[]>([]);
+  const [handStrengthStreet, setHandStrengthStreetState] = useState<HandStrengthStreet>(() => {
+    const saved = getUiPref<string>('pots_hs_street', 'last');
+    return saved === 'flop' || saved === 'turn' || saved === 'river' ? saved : 'last';
+  });
+  const setHandStrengthStreet = useCallback((st: HandStrengthStreet) => {
+    setHandStrengthStreetState(st);
+    setUiPref('pots_hs_street', st);
+  }, []);
+  const [spotStatSpec, setSpotStatSpec] = useState<Record<string, unknown> | null>(null);
+  const [spotStatMatch, setSpotStatMatch] = useState<'act' | 'opp'>('act');
+  const [spotStatLabel, setSpotStatLabel] = useState('');
+  const [activeSpotId, setActiveSpotId] = useState<number | null>(null);
   const [activeQuick, setActiveQuick] = useState<string>('default');
+
+  // Permanent "Мои споты" catalog with nested folders (persisted in global config.sqlite across DBs & updates)
+  const [mySpots, setMySpots] = useState<ResearchPresetDto[]>([]);
+  const [spotFolders, setSpotFolders] = useState<string[]>([]);
+  const [spotsPopoverOpen, setSpotsPopoverOpen] = useState(false);
+  const spotsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const closeSpotsPopover = useCallback(() => setSpotsPopoverOpen(false), []);
+  const [spotSearch, setSpotSearch] = useState('');
+  const [spotFolderEditor, setSpotFolderEditor] = useState<
+    | { mode: 'create'; parent: string; value: string }
+    | { mode: 'rename'; oldPath: string; value: string }
+    | null
+  >(null);
+  const [pinnedSpotIds, setPinnedSpotIdsState] = useState<number[]>(() => {
+    const saved = getUiPref<unknown>('pots_pinned_spots', []);
+    return Array.isArray(saved) ? saved.filter((x): x is number => typeof x === 'number') : [];
+  });
+  const setPinnedSpotIds = useCallback((updater: number[] | ((prev: number[]) => number[])) => {
+    setPinnedSpotIdsState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      setUiPref('pots_pinned_spots', next);
+      return next;
+    });
+  }, []);
+
+  // Save/Edit Spot modal state
+  const [spotModalOpen, setSpotModalOpen] = useState(false);
+  const [editingSpot, setEditingSpot] = useState<ResearchPresetDto | null>(null);
+  const [spotNameInput, setSpotNameInput] = useState('');
+  const [spotFolderInput, setSpotFolderInput] = useState('');
+  const [spotDescInput, setSpotDescInput] = useState('');
+  const [spotPinInput, setSpotPinInput] = useState(true);
+  const [spotHasLineInput, setSpotHasLineInput] = useState(false);
+  const [spotMatchInput, setSpotMatchInput] = useState<'act' | 'opp'>('act');
+  const [spotJsonInput, setSpotJsonInput] = useState('');
+  const [spotJsonError, setSpotJsonError] = useState<string | null>(null);
+  const [customPlainStats, setCustomPlainStats] = useState<CustomStatDto[]>([]);
+  const [spotSaving, setSpotSaving] = useState(false);
 
   // Report aggregate state
   const [loading, setLoading] = useState(false);
@@ -519,6 +626,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         vpip_only: vpipOnly,
         busted_only: bustedOnly,
         stas_tags: stasTags,
+        hand_strength_street: handStrengthStreet,
+        spot_stat_spec: spotStatSpec,
+        spot_stat_match: spotStatSpec ? spotStatMatch : null,
         sections: ALL_SECTIONS,
         top_hands_limit: 0,
         max_bucket_sample_hands: 0,
@@ -552,8 +662,25 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       vpipOnly,
       bustedOnly,
       stasTags,
+      handStrengthStreet,
+      spotStatSpec,
+      spotStatMatch,
     ]
   );
+
+  const reloadMySpots = useCallback(async () => {
+    try {
+      const res = await api.listResearchPresets('pots_spot');
+      setMySpots(res.presets);
+      setSpotFolders(res.folders);
+    } catch {
+      // Non-fatal on initial mount
+    }
+  }, []);
+
+  useEffect(() => {
+    void reloadMySpots();
+  }, [reloadMySpots]);
 
   const abortAllRequests = useCallback(() => {
     reportSeqRef.current += 1;
@@ -649,7 +776,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     [onNotify, tr]
   );
 
-  const [spotModalOpen, setSpotModalOpen] = useState(false);
+  const [aiModalOpen, setAiModalOpen] = useState(false);
   const potsInitialHandUids = useMemo(() => {
     const out: number[] = [];
     const seen = new Set<number>();
@@ -794,88 +921,128 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     }
   }, [breakdownTab, result?.mtt_entries]);
 
+  const applySavedFilterParams = useCallback(
+    (
+      p: Record<string, unknown>,
+      opts?: { spotId?: number | null; spotLabel?: string }
+    ): PotsReportRequest => {
+      const rawF = (p.filter as FilterSpec | null | undefined) ?? null;
+      const f = stripGlobalFilterKeys(rawF);
+      const parsedStasTags = Array.isArray(p.stas_tags)
+        ? (p.stas_tags as string[])
+            .map(normalizeStasTag)
+            .filter((x): x is StasFilterTag => x !== null)
+        : [];
+      const presetFrom = utcSecToDateStr(f?.min_timestamp_utc);
+      const presetTo = utcSecToDateStr(f?.max_timestamp_utc);
+      const nextRange: DateRangeSpec =
+        presetFrom || presetTo ? { mode: 'range', from: presetFrom, to: presetTo } : EMPTY_DATE_RANGE;
+      setLocalDateRangeState(nextRange);
+      setUiPref('pots_date_range', nextRange.mode === 'all' ? null : nextRange);
+      setPositions(Array.isArray(f?.positions) ? (f.positions as Position[]) : []);
+      setOnlyHoleCards(Boolean(f?.only_with_hole_cards));
+      setStackBasis((p.stack_basis as PotReportStackBasis) || 'effective');
+      setMinStack(p.min_stack_bb != null ? String(p.min_stack_bb) : '');
+      setMaxStack(p.max_stack_bb != null ? String(p.max_stack_bb) : '');
+      setStackEdgesText(
+        Array.isArray(p.stack_edges_bb) && p.stack_edges_bb.length > 0
+          ? (p.stack_edges_bb as number[]).join(', ')
+          : DEFAULT_STACK_EDGES
+      );
+      setMinPot(p.min_pot_bb != null ? String(p.min_pot_bb) : '');
+      setMaxPot(p.max_pot_bb != null ? String(p.max_pot_bb) : '');
+      setPotEdgesText(
+        Array.isArray(p.pot_edges_bb) && p.pot_edges_bb.length > 0
+          ? (p.pot_edges_bb as number[]).join(', ')
+          : DEFAULT_POT_EDGES
+      );
+      setNetScope((p.net_scope as NetThresholdScope) || 'whole_hand');
+      setMinWon(p.min_won_bb != null ? String(p.min_won_bb) : '');
+      setMinLost(p.min_lost_bb != null ? String(p.min_lost_bb) : '');
+      setMinAbsNet(p.min_abs_net_bb != null ? String(p.min_abs_net_bb) : '');
+      setMinInv(p.min_invested_bb != null ? String(p.min_invested_bb) : '');
+      setMaxInv(p.max_invested_bb != null ? String(p.max_invested_bb) : '');
+      setPotTypes(Array.isArray(p.pot_types) ? (p.pot_types as PotTypeFilter[]) : []);
+      setFlopPlayers((p.flop_players as FlopPlayersFilter) || 'any');
+      setAllinPreflop((p.allin_preflop as TriFilter) || 'any');
+      setSawFlop((p.saw_flop as TriFilter) || 'any');
+      setWentToSd((p.went_to_sd as TriFilter) || 'any');
+      setVpipOnly(Boolean(p.vpip_only));
+      setBustedOnly(Boolean(p.busted_only));
+      setStasTags(parsedStasTags);
+      const hsStreet: HandStrengthStreet =
+        p.hand_strength_street === 'flop' ||
+        p.hand_strength_street === 'turn' ||
+        p.hand_strength_street === 'river'
+          ? p.hand_strength_street
+          : 'last';
+      setHandStrengthStreet(hsStreet);
+      const nextSpotSpec =
+        p.spot_stat_spec && typeof p.spot_stat_spec === 'object' && !Array.isArray(p.spot_stat_spec)
+          ? (p.spot_stat_spec as Record<string, unknown>)
+          : null;
+      const nextSpotMatch: 'act' | 'opp' = p.spot_stat_match === 'opp' ? 'opp' : 'act';
+      setSpotStatSpec(nextSpotSpec);
+      setSpotStatMatch(nextSpotMatch);
+      setSpotStatLabel(nextSpotSpec ? describeSpotSpec(nextSpotSpec, opts?.spotLabel) : '');
+      setActiveSpotId(opts?.spotId ?? null);
+      setActiveQuick('custom');
+
+      return {
+        subject,
+        filter: f ? { ...(filter ?? {}), ...f } : filter,
+        stack_basis: (p.stack_basis as PotReportStackBasis) || 'effective',
+        min_stack_bb: (p.min_stack_bb as number | null) ?? null,
+        max_stack_bb: (p.max_stack_bb as number | null) ?? null,
+        stack_edges_bb: Array.isArray(p.stack_edges_bb) ? (p.stack_edges_bb as number[]) : undefined,
+        min_pot_bb: (p.min_pot_bb as number | null) ?? null,
+        max_pot_bb: (p.max_pot_bb as number | null) ?? null,
+        pot_edges_bb: Array.isArray(p.pot_edges_bb) ? (p.pot_edges_bb as number[]) : undefined,
+        net_scope: (p.net_scope as NetThresholdScope) || 'whole_hand',
+        min_won_bb: (p.min_won_bb as number | null) ?? null,
+        min_lost_bb: (p.min_lost_bb as number | null) ?? null,
+        min_abs_net_bb: (p.min_abs_net_bb as number | null) ?? null,
+        min_invested_bb: (p.min_invested_bb as number | null) ?? null,
+        max_invested_bb: (p.max_invested_bb as number | null) ?? null,
+        pot_types: Array.isArray(p.pot_types) ? (p.pot_types as PotTypeFilter[]) : [],
+        flop_players: (p.flop_players as FlopPlayersFilter) || 'any',
+        allin_preflop: (p.allin_preflop as TriFilter) || 'any',
+        saw_flop: (p.saw_flop as TriFilter) || 'any',
+        went_to_sd: (p.went_to_sd as TriFilter) || 'any',
+        vpip_only: Boolean(p.vpip_only),
+        busted_only: Boolean(p.busted_only),
+        stas_tags: parsedStasTags,
+        hand_strength_street: hsStreet,
+        spot_stat_spec: nextSpotSpec,
+        spot_stat_match: nextSpotSpec ? nextSpotMatch : null,
+        sections: ALL_SECTIONS,
+        top_hands_limit: 0,
+        max_bucket_sample_hands: 0,
+      };
+    },
+    [subject, filter, setHandStrengthStreet]
+  );
+
   // Load saved `pots_report` template from sidebar
   useEffect(() => {
     if (!loadedPreset) return;
-    const p = loadedPreset.params ?? {};
-    const rawF = (p.filter as FilterSpec | null | undefined) ?? null;
-    const f = stripGlobalFilterKeys(rawF);
-    const parsedStasTags = Array.isArray(p.stas_tags)
-      ? (p.stas_tags as string[])
-          .map(normalizeStasTag)
-          .filter((x): x is StasFilterTag => x !== null)
-      : [];
-    const presetFrom = utcSecToDateStr(f?.min_timestamp_utc);
-    const presetTo = utcSecToDateStr(f?.max_timestamp_utc);
-    const nextRange: DateRangeSpec =
-      presetFrom || presetTo ? { mode: 'range', from: presetFrom, to: presetTo } : EMPTY_DATE_RANGE;
-    setLocalDateRangeState(nextRange);
-    setUiPref('pots_date_range', nextRange.mode === 'all' ? null : nextRange);
-    setPositions(Array.isArray(f?.positions) ? (f.positions as Position[]) : []);
-    setOnlyHoleCards(Boolean(f?.only_with_hole_cards));
-    setStackBasis((p.stack_basis as PotReportStackBasis) || 'effective');
-    setMinStack(p.min_stack_bb != null ? String(p.min_stack_bb) : '');
-    setMaxStack(p.max_stack_bb != null ? String(p.max_stack_bb) : '');
-    setStackEdgesText(
-      Array.isArray(p.stack_edges_bb) && p.stack_edges_bb.length > 0
-        ? (p.stack_edges_bb as number[]).join(', ')
-        : DEFAULT_STACK_EDGES
-    );
-    setMinPot(p.min_pot_bb != null ? String(p.min_pot_bb) : '');
-    setMaxPot(p.max_pot_bb != null ? String(p.max_pot_bb) : '');
-    setPotEdgesText(
-      Array.isArray(p.pot_edges_bb) && p.pot_edges_bb.length > 0
-        ? (p.pot_edges_bb as number[]).join(', ')
-        : DEFAULT_POT_EDGES
-    );
-    setNetScope((p.net_scope as NetThresholdScope) || 'whole_hand');
-    setMinWon(p.min_won_bb != null ? String(p.min_won_bb) : '');
-    setMinLost(p.min_lost_bb != null ? String(p.min_lost_bb) : '');
-    setMinAbsNet(p.min_abs_net_bb != null ? String(p.min_abs_net_bb) : '');
-    setMinInv(p.min_invested_bb != null ? String(p.min_invested_bb) : '');
-    setMaxInv(p.max_invested_bb != null ? String(p.max_invested_bb) : '');
-    setPotTypes(Array.isArray(p.pot_types) ? (p.pot_types as PotTypeFilter[]) : []);
-    setFlopPlayers((p.flop_players as FlopPlayersFilter) || 'any');
-    setAllinPreflop((p.allin_preflop as TriFilter) || 'any');
-    setSawFlop((p.saw_flop as TriFilter) || 'any');
-    setWentToSd((p.went_to_sd as TriFilter) || 'any');
-    setVpipOnly(Boolean(p.vpip_only));
-    setBustedOnly(Boolean(p.busted_only));
-    setStasTags(parsedStasTags);
-    setActiveQuick('custom');
-
-    const reqPayload: PotsReportRequest = {
-      subject,
-      filter: f ? { ...(filter ?? {}), ...f } : filter,
-      stack_basis: (p.stack_basis as PotReportStackBasis) || 'effective',
-      min_stack_bb: (p.min_stack_bb as number | null) ?? null,
-      max_stack_bb: (p.max_stack_bb as number | null) ?? null,
-      stack_edges_bb: Array.isArray(p.stack_edges_bb) ? (p.stack_edges_bb as number[]) : undefined,
-      min_pot_bb: (p.min_pot_bb as number | null) ?? null,
-      max_pot_bb: (p.max_pot_bb as number | null) ?? null,
-      pot_edges_bb: Array.isArray(p.pot_edges_bb) ? (p.pot_edges_bb as number[]) : undefined,
-      net_scope: (p.net_scope as NetThresholdScope) || 'whole_hand',
-      min_won_bb: (p.min_won_bb as number | null) ?? null,
-      min_lost_bb: (p.min_lost_bb as number | null) ?? null,
-      min_abs_net_bb: (p.min_abs_net_bb as number | null) ?? null,
-      min_invested_bb: (p.min_invested_bb as number | null) ?? null,
-      max_invested_bb: (p.max_invested_bb as number | null) ?? null,
-      pot_types: Array.isArray(p.pot_types) ? (p.pot_types as PotTypeFilter[]) : [],
-      flop_players: (p.flop_players as FlopPlayersFilter) || 'any',
-      allin_preflop: (p.allin_preflop as TriFilter) || 'any',
-      saw_flop: (p.saw_flop as TriFilter) || 'any',
-      went_to_sd: (p.went_to_sd as TriFilter) || 'any',
-      vpip_only: Boolean(p.vpip_only),
-      busted_only: Boolean(p.busted_only),
-      stas_tags: parsedStasTags,
-      sections: ALL_SECTIONS,
-      top_hands_limit: 0,
-      max_bucket_sample_hands: 0,
-    };
+    const reqPayload = applySavedFilterParams(loadedPreset.params ?? {});
     onConsumedLoadedPreset?.();
     void runReportRef.current(reqPayload);
     onNotify('info', tr(`Применён шаблон «${loadedPreset.name}»`, `Loaded template "${loadedPreset.name}"`));
-  }, [loadedPreset, onConsumedLoadedPreset, subject, filter, onNotify, tr]);
+  }, [loadedPreset, applySavedFilterParams, onConsumedLoadedPreset, onNotify, tr]);
+
+  const handleApplySavedSpot = useCallback(
+    (spot: ResearchPresetDto) => {
+      const reqPayload = applySavedFilterParams(spot.params ?? {}, {
+        spotId: spot.preset_id,
+        spotLabel: spot.description || spot.name,
+      });
+      setSpotsPopoverOpen(false);
+      void runReportRef.current(reqPayload);
+    },
+    [applySavedFilterParams]
+  );
 
   const handleLocalDateChange = useCallback(
     (next: DateRangeSpec, runImmediately = true) => {
@@ -916,6 +1083,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setBustedOnly(false);
     setOnlyHoleCards(false);
     setStasTags([]);
+    setSpotStatSpec(null);
+    setSpotStatMatch('act');
+    setSpotStatLabel('');
+    setActiveSpotId(null);
     setActiveQuick('default');
     setHandsSort('won_desc');
     void runReport(
@@ -924,6 +1095,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         filter,
         stack_edges_bb: parseEdgesInput(DEFAULT_STACK_EDGES),
         pot_edges_bb: parseEdgesInput(DEFAULT_POT_EDGES),
+        hand_strength_street: handStrengthStreet,
+        spot_stat_spec: null,
+        spot_stat_match: null,
         sections: ALL_SECTIONS,
         top_hands_limit: 0,
         max_bucket_sample_hands: 0,
@@ -950,6 +1124,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setVpipOnly(false);
     setBustedOnly(false);
     setStasTags([]);
+    setSpotStatSpec(null);
+    setSpotStatMatch('act');
+    setSpotStatLabel('');
+    setActiveSpotId(null);
     setNetScope('whole_hand');
     setActiveQuick(id);
 
@@ -967,6 +1145,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       vpip_only: false,
       busted_only: false,
       stas_tags: [],
+      spot_stat_spec: null,
+      spot_stat_match: null,
       net_scope: 'whole_hand',
     });
 
@@ -1082,6 +1262,13 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         break;
       case 'spot':
         drill = { kind: 'pot_type_row', key: row.key };
+        break;
+      case 'hand_strength':
+        drill = {
+          kind: 'hand_strength',
+          slot: rSlotOrNull(row.key),
+          street: handStrengthStreet,
+        };
         break;
     }
     const nextDrill: ActiveDrill = { key, label: row.label, drill };
@@ -1236,6 +1423,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     if (bustedOnly) n++;
     if (onlyHoleCards) n++;
     if (stasTags.length > 0) n++;
+    if (spotStatSpec) n++;
     return n;
   }, [
     localDateRange,
@@ -1258,6 +1446,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     bustedOnly,
     onlyHoleCards,
     stasTags,
+    spotStatSpec,
   ]);
 
   const activeRows: PotBucketRow[] = useMemo(() => {
@@ -1273,10 +1462,236 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         return result.by_stas_filters;
       case 'spot':
         return result.by_pot_type;
+      case 'hand_strength':
+        return result.by_hand_strength ?? [];
       case 'mtt_entries':
         return [];
     }
   }, [result, breakdownTab]);
+
+  const rSlotOrNull = (key: string): number | null =>
+    key === 'no_strength_data' ? null : (STRENGTH_KEY_TO_SLOT[key] ?? null);
+
+  const visibleBarSpots = useMemo(() => {
+    const byId = new Map(mySpots.map((s) => [s.preset_id, s]));
+    const pinned: ResearchPresetDto[] = [];
+    for (const id of pinnedSpotIds) {
+      const s = byId.get(id);
+      if (s) pinned.push(s);
+    }
+    const base =
+      pinned.length > 0
+        ? pinned
+        : [...mySpots].sort((a, b) => b.updated_at - a.updated_at).slice(0, 6);
+    if (activeSpotId != null && !base.some((s) => s.preset_id === activeSpotId)) {
+      const act = byId.get(activeSpotId);
+      if (act) return [...base, act];
+    }
+    return base;
+  }, [mySpots, pinnedSpotIds, activeSpotId]);
+
+  const { filteredSpotFolders, filteredSpotTreeItems } = useMemo(() => {
+    const q = spotSearch.trim().toLowerCase();
+    const matchedSpots = q
+      ? mySpots.filter(
+          (s) =>
+            s.name.toLowerCase().includes(q) ||
+            s.description.toLowerCase().includes(q) ||
+            s.folder.toLowerCase().includes(q)
+        )
+      : mySpots;
+    const items: SpotTreeItem[] = matchedSpots.map((s) => ({
+      id: s.preset_id,
+      folder: s.folder,
+      spot: s,
+    }));
+    if (!q) {
+      return { filteredSpotFolders: spotFolders, filteredSpotTreeItems: items };
+    }
+    const keepFolders = new Set<string>();
+    for (const it of items) {
+      if (!it.folder) continue;
+      const parts = it.folder.split('/');
+      for (let i = 1; i <= parts.length; i++) {
+        keepFolders.add(parts.slice(0, i).join('/'));
+      }
+    }
+    return {
+      filteredSpotFolders: spotFolders.filter((f) => keepFolders.has(f)),
+      filteredSpotTreeItems: items,
+    };
+  }, [mySpots, spotFolders, spotSearch]);
+
+  const openSaveSpotModal = useCallback(
+    (editSpot?: ResearchPresetDto | null) => {
+      setEditingSpot(editSpot ?? null);
+      if (editSpot) {
+        const p = editSpot.params ?? {};
+        const pSpec =
+          p.spot_stat_spec && typeof p.spot_stat_spec === 'object' && !Array.isArray(p.spot_stat_spec)
+            ? (p.spot_stat_spec as Record<string, unknown>)
+            : null;
+        setSpotNameInput(editSpot.name);
+        setSpotFolderInput(editSpot.folder);
+        setSpotDescInput(editSpot.description);
+        setSpotPinInput(pinnedSpotIds.length === 0 || pinnedSpotIds.includes(editSpot.preset_id));
+        setSpotHasLineInput(Boolean(pSpec));
+        setSpotMatchInput(p.spot_stat_match === 'opp' ? 'opp' : 'act');
+        setSpotJsonInput(
+          pSpec ? JSON.stringify(pSpec, null, 2) : JSON.stringify(EXAMPLE_SPOT_LINE_SPEC, null, 2)
+        );
+      } else {
+        setSpotNameInput(
+          spotStatLabel || tr('Новый спот', 'New Spot')
+        );
+        setSpotFolderInput('');
+        setSpotDescInput('');
+        setSpotPinInput(true);
+        setSpotHasLineInput(Boolean(spotStatSpec));
+        setSpotMatchInput(spotStatMatch);
+        setSpotJsonInput(
+          spotStatSpec
+            ? JSON.stringify(spotStatSpec, null, 2)
+            : JSON.stringify(EXAMPLE_SPOT_LINE_SPEC, null, 2)
+        );
+      }
+      setSpotJsonError(null);
+      setSpotModalOpen(true);
+      if (customPlainStats.length === 0) {
+        void api
+          .listCustomStats()
+          .then((res) => setCustomPlainStats(res.stats.filter((st) => st.kind === 'plain')))
+          .catch(() => {});
+      }
+    },
+    [pinnedSpotIds, spotStatLabel, spotStatSpec, spotStatMatch, customPlainStats.length, tr]
+  );
+
+  const handleSaveSpotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nm = spotNameInput.trim();
+    if (!nm) return;
+    let nextLineSpec: Record<string, unknown> | null = null;
+    if (spotHasLineInput) {
+      try {
+        const parsed = JSON.parse(spotJsonInput);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          setSpotJsonError(tr('Ожидается JSON-объект PlainBuilderSpec', 'Expected PlainBuilderSpec JSON object'));
+          return;
+        }
+        nextLineSpec = parsed as Record<string, unknown>;
+      } catch (err: unknown) {
+        setSpotJsonError(
+          err instanceof Error ? err.message : tr('Некорректный JSON', 'Invalid JSON')
+        );
+        return;
+      }
+    }
+    setSpotJsonError(null);
+    setSpotSaving(true);
+    try {
+      const baseReq = editingSpot
+        ? ((editingSpot.params ?? {}) as Record<string, unknown>)
+        : (() => {
+            const req = buildRequestPayload();
+            const { subject: _subj, filter: fullFilter, ...restParams } = req;
+            return {
+              ...restParams,
+              filter: stripGlobalFilterKeys(fullFilter),
+            };
+          })();
+      const params: Record<string, unknown> = {
+        ...baseReq,
+        spot_stat_spec: nextLineSpec,
+        spot_stat_match: nextLineSpec ? spotMatchInput : null,
+      };
+      const saved = await api.saveResearchPreset({
+        name: nm,
+        kind: 'pots_spot',
+        script_path: '',
+        params,
+        description: spotDescInput.trim(),
+        folder: spotFolderInput.trim(),
+      });
+      if (editingSpot && editingSpot.name !== nm) {
+        await api.deleteResearchPreset(editingSpot.preset_id);
+      }
+      if (spotPinInput) {
+        setPinnedSpotIds((prev) =>
+          prev.includes(saved.preset_id) ? prev : [...prev, saved.preset_id]
+        );
+      } else {
+        setPinnedSpotIds((prev) => prev.filter((id) => id !== saved.preset_id));
+      }
+      await reloadMySpots();
+      if (!editingSpot || activeSpotId === editingSpot.preset_id) {
+        handleApplySavedSpot(saved);
+      }
+      setSpotModalOpen(false);
+      onNotify('good', tr(`Спот «${nm}» сохранён`, `Spot "${nm}" saved`));
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error ? err.message : tr('Не удалось сохранить спот', 'Failed to save spot')
+      );
+    } finally {
+      setSpotSaving(false);
+    }
+  };
+
+  const handleDeleteSpot = async (spot: ResearchPresetDto) => {
+    try {
+      await api.deleteResearchPreset(spot.preset_id);
+      setPinnedSpotIds((prev) => prev.filter((id) => id !== spot.preset_id));
+      if (activeSpotId === spot.preset_id) {
+        setActiveSpotId(null);
+      }
+      await reloadMySpots();
+      onNotify('info', tr(`Спот «${spot.name}» удалён`, `Spot "${spot.name}" deleted`));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления', 'Delete failed'));
+    }
+  };
+
+  const handleDropSpotToFolder = async (spotId: number, folder: string) => {
+    try {
+      await api.moveResearchPresetFolder(spotId, folder);
+      await reloadMySpots();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка перемещения', 'Move failed'));
+    }
+  };
+
+  const handleSubmitFolderEditor = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!spotFolderEditor) return;
+    const raw = spotFolderEditor.value.trim();
+    if (!raw) return;
+    try {
+      if (spotFolderEditor.mode === 'create') {
+        const target = spotFolderEditor.parent
+          ? `${spotFolderEditor.parent}/${raw.replace(/^\/+|\/+$/g, '')}`
+          : raw;
+        await api.createResearchFolder('spots', target);
+      } else {
+        await api.renameResearchFolder('spots', spotFolderEditor.oldPath, raw);
+      }
+      setSpotFolderEditor(null);
+      await reloadMySpots();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка работы с папкой', 'Folder error'));
+    }
+  };
+
+  const handleDeleteSpotFolder = async (folderPath: string) => {
+    try {
+      await api.deleteResearchFolder('spots', folderPath);
+      await reloadMySpots();
+      onNotify('info', tr(`Папка «${folderPath}» удалена (споты подняты выше)`, `Folder "${folderPath}" removed`));
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления папки', 'Folder delete failed'));
+    }
+  };
 
   const maxAbsBb100 = useMemo(
     () => Math.max(1, ...activeRows.map((r) => Math.abs(r.bb_per_100 ?? 0))),
@@ -1466,6 +1881,250 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               </button>
             ))}
           </div>
+
+          {/* Compact Quick Filters Row 3: Permanent «Мои споты» with nested folders */}
+          <div className="pots-quick-row">
+            <span className="pots-quick-label">{tr('Мои споты:', 'My spots:')}</span>
+            <div className="pd-popover-anchor" ref={spotsPopoverRef}>
+              <button
+                type="button"
+                className={`pd-btn xs ${spotsPopoverOpen ? 'active' : ''}`}
+                aria-expanded={spotsPopoverOpen}
+                onClick={() => setSpotsPopoverOpen((v) => !v)}
+                title={tr('Все споты и папки', 'All spots and nested folders')}
+              >
+                <FolderOpen size={12} />
+                {tr('Папки', 'Folders')} ({mySpots.length})
+              </button>
+              <AnchoredPopover
+                open={spotsPopoverOpen}
+                anchorRef={spotsPopoverRef}
+                onClose={closeSpotsPopover}
+                align="left"
+                className="pd-filter-popover pots-spots-popover"
+                ariaLabel={tr('Каталог спотов по папкам', 'Spots folder tree')}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                  <div style={{ position: 'relative', flex: '1 1 auto', minWidth: 0 }}>
+                    <Search
+                      size={12}
+                      style={{
+                        position: 'absolute',
+                        left: 7,
+                        top: '50%',
+                        transform: 'translateY(-50%)',
+                        color: 'var(--faint)',
+                        pointerEvents: 'none',
+                      }}
+                    />
+                    <input
+                      className="pd-input xs"
+                      style={{ width: '100%', paddingLeft: 24 }}
+                      placeholder={tr('Поиск спота или папки…', 'Search spot or folder…')}
+                      value={spotSearch}
+                      onChange={(e) => setSpotSearch(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    title={tr('Создать папку для спотов', 'Create spots folder')}
+                    onClick={() =>
+                      setSpotFolderEditor({ mode: 'create', parent: '', value: '' })
+                    }
+                  >
+                    <FolderPlus size={12} />
+                    {tr('Папка', 'Folder')}
+                  </button>
+                </div>
+
+                {spotFolderEditor ? (
+                  <form
+                    onSubmit={(e) => void handleSubmitFolderEditor(e)}
+                    style={{ display: 'flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <input
+                      className="pd-input xs"
+                      style={{ flex: '1 1 auto', minWidth: 0 }}
+                      autoFocus
+                      placeholder={
+                        spotFolderEditor.mode === 'create'
+                          ? spotFolderEditor.parent
+                            ? tr(`Подпапка в ${spotFolderEditor.parent}`, `Subfolder in ${spotFolderEditor.parent}`)
+                            : tr('Путь папки (напр. 3-Bet Pots/OOP)', 'Folder path (e.g. 3-Bet Pots/OOP)')
+                          : tr('Новое имя папки', 'New folder path')
+                      }
+                      value={spotFolderEditor.value}
+                      onChange={(e) =>
+                        setSpotFolderEditor((prev) =>
+                          prev ? { ...prev, value: e.target.value } : null
+                        )
+                      }
+                    />
+                    <button type="submit" className="pd-btn xs gold">
+                      OK
+                    </button>
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost"
+                      onClick={() => setSpotFolderEditor(null)}
+                    >
+                      <X size={11} />
+                    </button>
+                  </form>
+                ) : null}
+
+                <div className="pots-spots-tree-scroll">
+                  <ResearchFolderTree
+                    scope="spots"
+                    folders={filteredSpotFolders}
+                    items={filteredSpotTreeItems}
+                    emptyText={tr(
+                      'Пока нет сохранённых спотов. Нажмите «+ Сохранить текущие фильтры».',
+                      'No saved spots yet. Click "+ Save current filters".'
+                    )}
+                    onCreateSubfolder={(parent) =>
+                      setSpotFolderEditor({ mode: 'create', parent, value: '' })
+                    }
+                    onRenameFolder={(oldPath) =>
+                      setSpotFolderEditor({ mode: 'rename', oldPath, value: oldPath })
+                    }
+                    onDeleteFolder={(folderPath) => void handleDeleteSpotFolder(folderPath)}
+                    onDropItemToFolder={(id, folder) => void handleDropSpotToFolder(id, folder)}
+                    renderItem={({ spot }) => {
+                      const isActive = activeSpotId === spot.preset_id;
+                      const isPinned = pinnedSpotIds.includes(spot.preset_id);
+                      const hasLine = Boolean(spot.params?.spot_stat_spec);
+                      return (
+                        <div className={`pots-spot-tree-row ${isActive ? 'active' : ''}`}>
+                          <button
+                            type="button"
+                            className="pots-spot-tree-btn"
+                            title={spot.description || spot.name}
+                            onClick={() => handleApplySavedSpot(spot)}
+                          >
+                            {hasLine ? '⚡ ' : ''}
+                            {spot.name}
+                          </button>
+                          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
+                            <button
+                              type="button"
+                              className={`pd-btn xs ghost icon-only ${isPinned ? 'active' : ''}`}
+                              title={isPinned ? tr('Убрать с панели', 'Unpin') : tr('Закрепить на панели', 'Pin to bar')}
+                              aria-label={tr('Закрепить', 'Pin')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPinnedSpotIds((prev) =>
+                                  prev.includes(spot.preset_id)
+                                    ? prev.filter((x) => x !== spot.preset_id)
+                                    : [...prev, spot.preset_id]
+                                );
+                              }}
+                            >
+                              <Star size={11} fill={isPinned ? 'currentColor' : 'none'} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost icon-only"
+                              title={tr('Редактировать спот', 'Edit spot')}
+                              aria-label={tr('Редактировать', 'Edit')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSpotsPopoverOpen(false);
+                                openSaveSpotModal(spot);
+                              }}
+                            >
+                              <Pencil size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost-danger icon-only"
+                              title={tr('Удалить спот', 'Delete spot')}
+                              aria-label={tr('Удалить', 'Delete')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDeleteSpot(spot);
+                              }}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    }}
+                  />
+                </div>
+              </AnchoredPopover>
+            </div>
+
+            {visibleBarSpots.map((spot) => (
+              <button
+                key={spot.preset_id}
+                type="button"
+                className={`pd-btn xs ${activeSpotId === spot.preset_id ? 'gold' : ''}`}
+                disabled={loading}
+                title={spot.folder ? `${spot.folder} · ${spot.description || spot.name}` : spot.description || spot.name}
+                onClick={() => handleApplySavedSpot(spot)}
+              >
+                {spot.name}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              className="pd-btn xs"
+              disabled={loading}
+              onClick={() => openSaveSpotModal(null)}
+              title={tr('Сохранить текущие фильтры в «Мои споты» (во всех базах и после обновлений)', 'Save current filters to My Spots')}
+            >
+              + {tr('Сохранить текущие фильтры', 'Save current filters')}
+            </button>
+          </div>
+
+          {spotStatSpec ? (
+            <div className="pots-spot-line-banner">
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <Sparkles size={13} style={{ color: 'var(--accent)', flex: 'none' }} />
+                <span style={{ color: 'var(--text)' }}>
+                  {spotStatLabel || describeSpotSpec(spotStatSpec)}
+                </span>
+                <span className="pd-badge" style={{ fontSize: 10 }}>
+                  {spotStatMatch === 'opp' ? tr('Ситуация (opp)', 'Opp') : tr('Действие (act)', 'Act')}
+                </span>
+              </div>
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  disabled={loading}
+                  onClick={() => {
+                    const activeObj = activeSpotId != null ? mySpots.find((s) => s.preset_id === activeSpotId) : null;
+                    openSaveSpotModal(activeObj ?? null);
+                  }}
+                >
+                  {tr('Изменить', 'Edit')}
+                </button>
+                <button
+                  type="button"
+                  className="pd-btn xs"
+                  disabled={loading}
+                  onClick={() => {
+                    setSpotStatSpec(null);
+                    setSpotStatMatch('act');
+                    setSpotStatLabel('');
+                    setActiveSpotId(null);
+                    void runReport(
+                      buildRequestPayload({ spot_stat_spec: null, spot_stat_match: null }),
+                      undefined,
+                      true
+                    );
+                  }}
+                >
+                  {tr('Убрать условие линии', 'Remove line condition')}
+                </button>
+              </div>
+            </div>
+          ) : null}
 
           {/* Expandable Deep Customization Panel (clean 3-column CSS Grid, zero overlap!) */}
           {configOpen ? (
@@ -1841,6 +2500,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     ['pot', tr('Размер банка', 'Pot Size')],
                     ['stas', tr('Фильтры банков', 'Pot Filters')],
                     ['spot', tr('Типы банков', 'Pot Types')],
+                    ['hand_strength', tr('Сила руки', 'Hand Strength')],
                     ...(result.mtt_entries
                       ? ([['mtt_entries', tr('MTT входы', 'MTT Entries')]] as const)
                       : []),
@@ -1858,7 +2518,43 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   </button>
                 ))}
               </div>
-              {result.mtt_entries && !result.mtt_entries.needs_backfill && breakdownTab !== 'mtt_entries' ? (
+              {breakdownTab === 'hand_strength' ? (
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <div className="pd-seg sm" role="group" aria-label={tr('Улица оценки силы руки', 'Hand strength street')}>
+                    {(
+                      [
+                        ['last', tr('Итоговая', 'Final')],
+                        ['flop', tr('Флоп', 'Flop')],
+                        ['turn', tr('Тёрн', 'Turn')],
+                        ['river', tr('Ривер', 'River')],
+                      ] as const
+                    ).map(([stKey, stLbl]) => (
+                      <button
+                        key={stKey}
+                        type="button"
+                        className={handStrengthStreet === stKey ? 'active' : ''}
+                        aria-pressed={handStrengthStreet === stKey}
+                        disabled={loading}
+                        onClick={() => {
+                          if (handStrengthStreet === stKey) return;
+                          setHandStrengthStreet(stKey);
+                          const keepOtherDrill = !activeDrill?.key.startsWith('hand_strength:');
+                          void runReport(
+                            buildRequestPayload({ hand_strength_street: stKey }),
+                            undefined,
+                            keepOtherDrill
+                          );
+                        }}
+                      >
+                        {stLbl}
+                      </button>
+                    ))}
+                  </div>
+                  <span className="faint" style={{ fontSize: 11.5 }}>
+                    {tr('Клик по строке отфильтрует раздачи', 'Click a row to filter hands')}
+                  </span>
+                </div>
+              ) : result.mtt_entries && !result.mtt_entries.needs_backfill && breakdownTab !== 'mtt_entries' ? (
                 <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10, fontSize: 11.5 }}>
                   <span className="dim">
                     {tr('Реентри:', 'Re-entry:')}{' '}
@@ -2182,7 +2878,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   <span className="pd-badge" style={{ fontSize: 10.5 }}>
                     {breakdownTab === 'position'
                       ? tr('Итого · все позиции', 'Total · all positions')
-                      : tr('Итого', 'Total')}
+                      : breakdownTab === 'hand_strength'
+                        ? tr('Итого · сила руки', 'Total · hand strength')
+                        : tr('Итого', 'Total')}
                   </span>
                 ) : null}
               </div>
@@ -2407,7 +3105,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     className="pd-btn xs"
                     onClick={() => {
                       if (onOpenStudySet) {
-                        setSpotModalOpen(true);
+                        setAiModalOpen(true);
                       } else {
                         onSendHandsToVychitka?.(
                           handsItems.map((h) => h.hand_uid),
@@ -2709,9 +3407,133 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         </form>
       </Modal>
 
-      <SpotAnalysisModal
+      {/* Save / Edit Spot Modal («Мои споты») */}
+      <Modal
         open={spotModalOpen}
-        onClose={() => setSpotModalOpen(false)}
+        title={
+          editingSpot
+            ? tr(`Редактировать спот «${editingSpot.name}»`, `Edit Spot "${editingSpot.name}"`)
+            : tr('Сохранить текущие фильтры в «Мои споты»', 'Save Current Filters to My Spots')
+        }
+        onClose={() => !spotSaving && setSpotModalOpen(false)}
+      >
+        <form onSubmit={(e) => void handleSaveSpotSubmit(e)} style={{ display: 'grid', gap: 10 }}>
+          <label className="pots-field-col">
+            <span>{tr('Название спота', 'Spot Name')}</span>
+            <input
+              className="pd-input"
+              required
+              autoFocus
+              value={spotNameInput}
+              onChange={(e) => setSpotNameInput(e.target.value)}
+            />
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Папка (вложенные через /)', 'Folder (use / for nested)')}</span>
+            <input
+              className="pd-input"
+              list="pots-spot-folder-suggestions"
+              value={spotFolderInput}
+              onChange={(e) => setSpotFolderInput(e.target.value)}
+              placeholder={tr('Корень (напр. 3-Bet Pots/OOP)', 'Root (e.g. 3-Bet Pots/OOP)')}
+            />
+            <datalist id="pots-spot-folder-suggestions">
+              {spotFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
+          </label>
+          <label className="pots-field-col">
+            <span>{tr('Описание / заметка', 'Description / Note')}</span>
+            <input
+              className="pd-input"
+              value={spotDescInput}
+              onChange={(e) => setSpotDescInput(e.target.value)}
+              placeholder={tr('Напр.: Колл 3-бета на поздних позициях', 'e.g. Late position call vs 3-bet')}
+            />
+          </label>
+          <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+            <label className="pots-chk">
+              <input
+                type="checkbox"
+                checked={spotPinInput}
+                onChange={(e) => setSpotPinInput(e.target.checked)}
+              />
+              {tr('Закрепить на панели «Мои споты»', 'Pin to My Spots bar')}
+            </label>
+            <label className="pots-chk">
+              <input
+                type="checkbox"
+                checked={spotHasLineInput}
+                onChange={(e) => setSpotHasLineInput(e.target.checked)}
+              />
+              {tr('Условие линии (PlainBuilderSpec)', 'Line condition (PlainBuilderSpec)')}
+            </label>
+          </div>
+          {spotHasLineInput ? (
+            <div style={{ display: 'grid', gap: 7, padding: 9, borderRadius: 8, border: '1px solid var(--line)', background: 'var(--surface-sub)' }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                <PdSelect
+                  size="sm"
+                  ariaLabel={tr('Режим совпадения линии', 'Line match mode')}
+                  value={spotMatchInput}
+                  options={[
+                    { value: 'act', label: tr('Действие (act)', 'Action (act)') },
+                    { value: 'opp', label: tr('Ситуация (opp)', 'Opportunity (opp)') },
+                  ]}
+                  onChange={(v) => setSpotMatchInput(v === 'opp' ? 'opp' : 'act')}
+                />
+                {customPlainStats.length > 0 ? (
+                  <PdSelect
+                    size="sm"
+                    ariaLabel={tr('Подставить из моих статов', 'Load from custom stats')}
+                    value=""
+                    options={[
+                      { value: '', label: tr('Взять из конструктора статов…', 'Pick custom stat spec…') },
+                      ...customPlainStats.map((st) => ({
+                        value: st.stat_id,
+                        label: `${st.name} (${st.stat_id})`,
+                      })),
+                    ]}
+                    onChange={(statId) => {
+                      const picked = customPlainStats.find((st) => st.stat_id === statId);
+                      if (!picked) return;
+                      setSpotJsonInput(JSON.stringify(picked.definition, null, 2));
+                      if (!spotDescInput.trim()) setSpotDescInput(picked.name);
+                      setSpotJsonError(null);
+                    }}
+                  />
+                ) : null}
+              </div>
+              <textarea
+                className="pd-input"
+                rows={6}
+                style={{ fontFamily: 'var(--mono)', fontSize: 11.5, lineHeight: 1.4, resize: 'vertical' }}
+                value={spotJsonInput}
+                onChange={(e) => {
+                  setSpotJsonInput(e.target.value);
+                  if (spotJsonError) setSpotJsonError(null);
+                }}
+              />
+              {spotJsonError ? (
+                <div style={{ color: 'var(--bad)', fontSize: 11.5 }}>{spotJsonError}</div>
+              ) : null}
+            </div>
+          ) : null}
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+            <button type="button" className="pd-btn" disabled={spotSaving} onClick={() => setSpotModalOpen(false)}>
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button type="submit" className="pd-btn gold" disabled={spotSaving || !spotNameInput.trim()}>
+              {spotSaving ? tr('Сохраняю…', 'Saving…') : tr('Сохранить спот', 'Save Spot')}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      <SpotAnalysisModal
+        open={aiModalOpen}
+        onClose={() => setAiModalOpen(false)}
         subject={subject}
         subjectLabel={subjectLabel}
         filter={filter}

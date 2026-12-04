@@ -3017,6 +3017,68 @@
   min-width: 0;
 }
 
+.pots-spot-line-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(232, 184, 115, 0.25);
+  background: rgba(232, 184, 115, 0.06);
+  font-size: 11.5px;
+  min-width: 0;
+}
+
+.pots-spots-popover {
+  width: min(390px, calc(100vw - 24px));
+  max-height: 460px;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  gap: 7px;
+  padding: 9px;
+}
+
+.pots-spots-tree-scroll {
+  overflow-y: auto;
+  max-height: 330px;
+  padding-right: 2px;
+}
+
+.pots-spot-tree-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 3px 5px;
+  border-radius: 6px;
+  min-width: 0;
+}
+
+.pots-spot-tree-row:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.pots-spot-tree-row.active {
+  background: rgba(232, 184, 115, 0.14);
+}
+
+.pots-spot-tree-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 3px;
+}
+
 .pots-quick-label {
   font-size: 11px;
   color: var(--faint);

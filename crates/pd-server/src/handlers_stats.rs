@@ -405,8 +405,8 @@ fn action_kind_slug(a: ActionKind) -> &'static str {
 
 fn enrich_drilldown_entry(db: &Database, e: DrilldownEntry) -> DrilldownHandDto {
     let player_name = db
-        .player_name(e.player_id)
-        .map(|(_, n)| n.to_string())
+        .player_name_owned(e.player_id)
+        .map(|(_, n)| n)
         .unwrap_or_else(|| format!("Player #{}", e.player_id));
 
     let mut hole_cards = Vec::with_capacity(e.hole_len as usize);
@@ -2180,8 +2180,8 @@ fn try_stats_by_player_summary_fast_path(
     let mut rows = Vec::with_capacity(summary_rows.len());
     for (pid, s) in summary_rows {
         let (room, name) = db
-            .player_name(pid)
-            .map(|(r, n)| (r.as_str().to_string(), n.to_string()))
+            .player_name_owned(pid)
+            .map(|(r, n)| (r.as_str().to_string(), n))
             .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
         let mut stats_out = std::collections::BTreeMap::new();
         for (raw_key, rid) in resolved_ids {
@@ -2348,8 +2348,8 @@ pub async fn stats_by_player(
         let mut rows: Vec<PlayerStatsRowDto> = Vec::with_capacity(by_player.len());
         for (pid, smap) in by_player {
             let (room, name) = db
-                .player_name(pid)
-                .map(|(r, n)| (r.as_str().to_string(), n.to_string()))
+                .player_name_owned(pid)
+                .map(|(r, n)| (r.as_str().to_string(), n))
                 .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
             let hands = hands_map.get(&pid).copied().unwrap_or(0);
             let mut stats_out = std::collections::BTreeMap::new();

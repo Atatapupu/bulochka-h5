@@ -352,7 +352,7 @@ where
     match spec {
         SubjectSpec::All => Ok((Subject::AllPlayers, "All Players".to_string())),
         SubjectSpec::Player { player_id } => {
-            let label = match db.player_name(*player_id) {
+            let label = match db.player_name_owned(*player_id) {
                 Some((room, name)) => format!("{name} ({})", room.as_str()),
                 None => format!("Player #{player_id}"),
             };

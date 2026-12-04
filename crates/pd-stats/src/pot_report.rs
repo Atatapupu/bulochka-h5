@@ -201,6 +201,17 @@ pub enum NetThresholdScope {
     Postflop,
 }
 
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandStrengthStreet {
+    /// Last postflop street reached by the hero (`River` -> `Turn` -> `Flop`).
+    #[default]
+    Last,
+    Flop,
+    Turn,
+    River,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PotReportSections {
     #[serde(default = "default_true")]
@@ -216,6 +227,8 @@ pub struct PotReportSections {
     #[serde(default = "default_true")]
     pub by_stas_filters: bool,
     #[serde(default = "default_true")]
+    pub by_hand_strength: bool,
+    #[serde(default = "default_true")]
     pub top_hands: bool,
 }
 
@@ -228,6 +241,7 @@ impl Default for PotReportSections {
             by_pot_size: true,
             by_pot_type: true,
             by_stas_filters: true,
+            by_hand_strength: true,
             top_hands: true,
         }
     }
@@ -282,6 +296,12 @@ pub struct PotReportSpec {
     #[serde(default)]
     pub stas_tags: Vec<StasFilterTag>,
     #[serde(default)]
+    pub hand_strength_street: HandStrengthStreet,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_stat_spec: Option<crate::custom_spec::PlainBuilderSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_stat_match: Option<String>,
+    #[serde(default)]
     pub sections: PotReportSections,
     #[serde(default = "default_top_hands_limit")]
     pub top_hands_limit: usize,
@@ -314,6 +334,9 @@ impl Default for PotReportSpec {
             vpip_only: false,
             busted_only: false,
             stas_tags: Vec::new(),
+            hand_strength_street: HandStrengthStreet::Last,
+            spot_stat_spec: None,
+            spot_stat_match: None,
             sections: PotReportSections::default(),
             top_hands_limit: default_top_hands_limit(),
             max_bucket_sample_hands: default_bucket_sample_hands(),
@@ -467,6 +490,8 @@ pub struct PotReportResult {
     pub by_pot_size: Vec<PotBucketRow>,
     pub by_pot_type: Vec<PotBucketRow>,
     pub by_stas_filters: Vec<PotBucketRow>,
+    #[serde(default)]
+    pub by_hand_strength: Vec<PotBucketRow>,
     pub top_won: Vec<PotTopHand>,
     pub top_lost: Vec<PotTopHand>,
     pub largest_pots: Vec<PotTopHand>,
@@ -921,6 +946,7 @@ struct AnalyzedHand {
     wwsf_won: bool,
     busted: bool,
     stas_mask: u8,
+    strength_slot: Option<u8>,
 }
 
 fn analyze_hand(
@@ -929,6 +955,7 @@ fn analyze_hand(
     events: &[EventV2Rec],
     stack_basis: PotReportStackBasis,
     _allin_mode: AllInMode,
+    hand_strength_street: Option<HandStrengthStreet>,
 ) -> AnalyzedHand {
     let bb = (hand.bb_units.max(1)) as f64;
     let hero_seat = player.seat_idx;
@@ -950,6 +977,7 @@ fn analyze_hand(
     let mut hero_inv_excl_ante: Units = 0;
     let mut hero_inv_preflop: Units = 0;
     let mut hero_folded_pf = false;
+    let mut hero_folded_street: u8 = 0xFF;
     let mut hero_first_eff_stack: Units = 0;
     let mut max_other_stack: Units = 0;
 
@@ -1079,6 +1107,9 @@ fn analyze_hand(
                         hero_folded_pf = true;
                     }
                 }
+                if seat == hero_seat && ev.street < hero_folded_street {
+                    hero_folded_street = ev.street;
+                }
             }
             ActionKind::UncalledReturn => {
                 pot = (pot - ev.amount).max(0);
@@ -1118,6 +1149,32 @@ fn analyze_hand(
     let invested_bb = hero_inv_excl_ante.max(0) as f64 / bb;
 
     let saw_flop = saw_flop_flag || (hand.board_lens[0] >= 3 && !hero_folded_pf);
+    let strength_slot = hand_strength_street.and_then(|hs_street| {
+        let saw_turn = saw_flop
+            && hand.board_lens[0] >= 4
+            && ((player.preflop_flags & pf_flags::SAW_TURN) != 0 || hero_folded_street > 1);
+        let saw_river = saw_turn
+            && hand.board_lens[0] >= 5
+            && ((player.preflop_flags & pf_flags::SAW_RIVER) != 0 || hero_folded_street > 2);
+        let target_street = match hs_street {
+            HandStrengthStreet::Last => {
+                if saw_river {
+                    Some(pd_model::Street::River)
+                } else if saw_turn {
+                    Some(pd_model::Street::Turn)
+                } else if saw_flop {
+                    Some(pd_model::Street::Flop)
+                } else {
+                    None
+                }
+            }
+            HandStrengthStreet::Flop => saw_flop.then_some(pd_model::Street::Flop),
+            HandStrengthStreet::Turn => saw_turn.then_some(pd_model::Street::Turn),
+            HandStrengthStreet::River => saw_river.then_some(pd_model::Street::River),
+        };
+        target_street
+            .and_then(|st| crate::distributions::resolve_postflop_strength_slot(hand, player, st))
+    });
     // Strict preflop all-in definition:
     // - Requires `saw_flop` (excludes uncalled preflop shoves!).
     // - Uses strict all-in only (never `H2n15Bb`!).
@@ -1230,6 +1287,7 @@ fn analyze_hand(
         wwsf_won,
         busted,
         stas_mask,
+        strength_slot,
     }
 }
 
@@ -1379,6 +1437,7 @@ pub struct CachedPotHand {
     pub stas_mask: u8,
     pub flags: u8,
     pub hole_len: u8,
+    pub strength_slot: Option<u8>,
     pub hole_cards: [u8; 6],
 }
 
@@ -1400,6 +1459,8 @@ struct ReportState {
     by_pot: Vec<BucketAcc>,
     by_pot_type: Vec<BucketAcc>, // len 9
     by_stas: Vec<BucketAcc>,     // len 6
+    by_hand_strength: Vec<BucketAcc>, // len H2N_STRENGTH_SLOTS
+    hand_strength_unknown: BucketAcc,
     top_won: TopHandBuf,
     top_lost: TopHandBuf,
     largest_pots: TopHandBuf,
@@ -1428,6 +1489,11 @@ impl ReportState {
         for _ in 0..6 {
             by_stas.push(BucketAcc::new());
         }
+        let mut by_hand_strength =
+            Vec::with_capacity(crate::distributions::H2N_STRENGTH_SLOTS);
+        for _ in 0..crate::distributions::H2N_STRENGTH_SLOTS {
+            by_hand_strength.push(BucketAcc::new());
+        }
         Box::new(Self {
             scanned: 0,
             matched: 0,
@@ -1441,6 +1507,8 @@ impl ReportState {
             by_pot,
             by_pot_type,
             by_stas,
+            by_hand_strength,
+            hand_strength_unknown: BucketAcc::new(),
             top_won: TopHandBuf::new(),
             top_lost: TopHandBuf::new(),
             largest_pots: TopHandBuf::new(),
@@ -1488,6 +1556,11 @@ impl ReportState {
         for (a, b) in self.by_stas.iter_mut().zip(other.by_stas) {
             a.merge(b, sample_cap);
         }
+        for (a, b) in self.by_hand_strength.iter_mut().zip(other.by_hand_strength) {
+            a.merge(b, sample_cap);
+        }
+        self.hand_strength_unknown
+            .merge(other.hand_strength_unknown, sample_cap);
         if top_cap > 0 {
             self.top_won
                 .merge(other.top_won, top_cap, cmp_won, |h| h.net_bb);
@@ -1768,6 +1841,79 @@ fn passes_full_spec(a: &AnalyzedHand, spec: &PotReportSpec, required_stas_mask: 
     true
 }
 
+struct SpotStatRuntime {
+    batch: crate::vm::CompiledBatch,
+    empty_filter: crate::query::CompiledFilter,
+    match_opp: bool,
+}
+
+impl SpotStatRuntime {
+    fn compile(
+        spec: Option<&crate::custom_spec::PlainBuilderSpec>,
+        match_mode: Option<&str>,
+        allin_mode: AllInMode,
+    ) -> Result<Option<Self>> {
+        let Some(ps) = spec else {
+            return Ok(None);
+        };
+        let def = crate::custom_spec::build_plain_stat_from_spec(ps)?;
+        let batch = crate::vm::CompiledBatch::compile(&[def]);
+        let mut qf = QueryFilter::default();
+        qf.allin_mode = allin_mode;
+        let empty_filter = qf.compile(&Subject::AllPlayers);
+        let match_opp = match_mode
+            .map(|s| s.trim().eq_ignore_ascii_case("opp"))
+            .unwrap_or(false);
+        Ok(Some(Self {
+            batch,
+            empty_filter,
+            match_opp,
+        }))
+    }
+
+    #[inline]
+    fn matches(
+        &self,
+        hand: &HandRec,
+        rec: &PlayerHandRec,
+        events: &[EventV2Rec],
+        scratch: &mut crate::vm::HandScratch,
+    ) -> bool {
+        let mut fired = [0u32; 1];
+        let mut accs = [crate::vm::StatAccumulator::default(); 1];
+        self.batch.eval_hand_into(
+            hand,
+            rec,
+            events,
+            &self.empty_filter,
+            scratch,
+            &mut fired,
+            1,
+            &mut accs,
+        );
+        if self.match_opp {
+            accs[0].opps > 0
+        } else {
+            accs[0].actions > 0
+        }
+    }
+}
+
+#[inline]
+fn passes_spot_stat(
+    spot_rt: Option<&SpotStatRuntime>,
+    spot_scratch: &mut Option<crate::vm::HandScratch>,
+    hand: &HandRec,
+    rec: &PlayerHandRec,
+    events: &[EventV2Rec],
+) -> bool {
+    let Some(rt) = spot_rt else {
+        return true;
+    };
+    let scratch = spot_scratch.get_or_insert_with(crate::vm::HandScratch::new);
+    rt.matches(hand, rec, events, scratch)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn record_matched_hand(
@@ -1829,6 +1975,7 @@ fn record_matched_hand(
                 stas_mask: a.stas_mask,
                 flags,
                 hole_len: player.hole_len,
+                strength_slot: a.strength_slot,
                 hole_cards: player.hole_cards,
             });
         }
@@ -1884,6 +2031,16 @@ fn record_matched_hand(
             if (a.stas_mask & tag.bit()) != 0 {
                 st.by_stas[i].add(a, sample_cap);
             }
+        }
+    }
+    if spec.sections.by_hand_strength {
+        if let Some(slot) = a
+            .strength_slot
+            .filter(|&s| (s as usize) < st.by_hand_strength.len())
+        {
+            st.by_hand_strength[slot as usize].add(a, sample_cap);
+        } else {
+            st.hand_strength_unknown.add(a, sample_cap);
         }
     }
     if spec.sections.top_hands && top_cap > 0 {
@@ -2042,6 +2199,15 @@ fn compute_pot_report_inner(
     }
 
     let compiled_filter = spec.filter.compile(subject);
+    let spot_rt = SpotStatRuntime::compile(
+        spec.spot_stat_spec.as_ref(),
+        spec.spot_stat_match.as_deref(),
+        spec.filter.allin_mode,
+    )?;
+    let strength_street_opt = spec
+        .sections
+        .by_hand_strength
+        .then_some(spec.hand_strength_street);
     if cancel.is_some_and(|c| c()) {
         return Err(crate::error::StatsError::Cancelled);
     }
@@ -2062,6 +2228,7 @@ fn compute_pot_report_inner(
                 sample_cap,
                 top_cap,
                 &spec.sections,
+                spec.hand_strength_street,
                 mtt,
             ),
             empty_idx,
@@ -2125,6 +2292,7 @@ fn compute_pot_report_inner(
         && !spec.busted_only
         && spec.pot_types.is_empty()
         && spec.stas_tags.is_empty()
+        && spec.spot_stat_spec.is_none()
         && spec.min_won_bb.is_none()
         && spec.min_lost_bb.is_none()
         && spec.min_abs_net_bb.is_none()
@@ -2286,9 +2454,10 @@ fn compute_pot_report_inner(
                                                 collect_index,
                                             ),
                                             Vec::<EventV2Rec>::new(),
+                                            None::<crate::vm::HandScratch>,
                                         )
                                     },
-                                    |(mut st, mut ev_buf), (rs, re)| -> Result<_> {
+                                    |(mut st, mut ev_buf, mut spot_scratch), (rs, re)| -> Result<_> {
                                         if pot_poll_cancel(&cancel_flag, cancel) {
                                             return Err(crate::error::StatsError::Cancelled);
                                         }
@@ -2332,8 +2501,17 @@ fn compute_pot_report_inner(
                                                 events,
                                                 spec.stack_basis,
                                                 allin_mode,
+                                                strength_street_opt,
                                             );
-                                            if passes_full_spec(&a, spec, required_stas_mask) {
+                                            if passes_full_spec(&a, spec, required_stas_mask)
+                                                && passes_spot_stat(
+                                                    spot_rt.as_ref(),
+                                                    &mut spot_scratch,
+                                                    hand,
+                                                    &rec,
+                                                    events,
+                                                )
+                                            {
                                                 record_matched_hand(
                                                     &mut st,
                                                     &total_cached_hands,
@@ -2349,10 +2527,10 @@ fn compute_pot_report_inner(
                                                 );
                                             }
                                         }
-                                        Ok((st, ev_buf))
+                                        Ok((st, ev_buf, spot_scratch))
                                     },
                                 )
-                                .map(|res| res.map(|(st, _)| st))
+                                .map(|res| res.map(|(st, _, _)| st))
                                 .try_reduce(
                                     || {
                                         ReportState::new_boxed(
@@ -2371,6 +2549,7 @@ fn compute_pot_report_inner(
                     } else {
                         let mut ev_buf = Vec::<EventV2Rec>::new();
                         let mut cur_blk: Option<(usize, u64, usize)> = None;
+                        let mut spot_scratch: Option<crate::vm::HandScratch> = None;
                         for (idx_r, raw_rec) in recs.into_iter().enumerate() {
                             if (idx_r & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
                                 return Err(crate::error::StatsError::Cancelled);
@@ -2402,9 +2581,23 @@ fn compute_pot_report_inner(
                                 &mut cur_blk,
                                 &mut ev_buf,
                             )?;
-                            let a =
-                                analyze_hand(hand, &rec, events, spec.stack_basis, allin_mode);
-                            if passes_full_spec(&a, spec, required_stas_mask) {
+                            let a = analyze_hand(
+                                hand,
+                                &rec,
+                                events,
+                                spec.stack_basis,
+                                allin_mode,
+                                strength_street_opt,
+                            );
+                            if passes_full_spec(&a, spec, required_stas_mask)
+                                && passes_spot_stat(
+                                    spot_rt.as_ref(),
+                                    &mut spot_scratch,
+                                    hand,
+                                    &rec,
+                                    events,
+                                )
+                            {
                                 record_matched_hand(
                                     &mut total,
                                     &total_cached_hands,
@@ -2435,9 +2628,10 @@ fn compute_pot_report_inner(
                                         collect_index,
                                     ),
                                     Vec::<EventV2Rec>::new(),
+                                    None::<crate::vm::HandScratch>,
                                 )
                             },
-                            |(mut st, mut ev_buf), (seg_idx, seg, seg_members)| -> Result<_> {
+                            |(mut st, mut ev_buf, mut spot_scratch), (seg_idx, seg, seg_members)| -> Result<_> {
                                 if pot_poll_cancel(&cancel_flag, cancel) {
                                     return Err(crate::error::StatsError::Cancelled);
                                 }
@@ -2477,7 +2671,7 @@ fn compute_pot_report_inner(
                                     },
                                 )?;
                                 if recs.is_empty() {
-                                    return Ok((st, ev_buf));
+                                    return Ok((st, ev_buf, spot_scratch));
                                 }
                                 if seg_members.len() > 1 {
                                     recs.sort_unstable_by_key(|r| {
@@ -2561,8 +2755,17 @@ fn compute_pot_report_inner(
                                         events,
                                         spec.stack_basis,
                                         allin_mode,
+                                        strength_street_opt,
                                     );
-                                    if passes_full_spec(&a, spec, required_stas_mask) {
+                                    if passes_full_spec(&a, spec, required_stas_mask)
+                                        && passes_spot_stat(
+                                            spot_rt.as_ref(),
+                                            &mut spot_scratch,
+                                            hand,
+                                            &rec,
+                                            events,
+                                        )
+                                    {
                                         record_matched_hand(
                                             &mut st,
                                             &total_cached_hands,
@@ -2578,10 +2781,10 @@ fn compute_pot_report_inner(
                                         );
                                     }
                                 }
-                                Ok((st, ev_buf))
+                                Ok((st, ev_buf, spot_scratch))
                             },
                         )
-                        .map(|res| res.map(|(st, _)| st))
+                        .map(|res| res.map(|(st, _, _)| st))
                         .try_reduce(
                             || {
                                 ReportState::new_boxed(
@@ -2626,9 +2829,10 @@ fn compute_pot_report_inner(
                                 Vec::<PlayerHandRec>::with_capacity(4096),
                                 Vec::<PlayerHandRec>::new(),
                                 Vec::<EventV2Rec>::new(),
+                                None::<crate::vm::HandScratch>,
                             )
                         },
-                        |(mut st, mut blk_buf, mut pending, mut ev_buf), (seg_idx, seg)| -> Result<_> {
+                        |(mut st, mut blk_buf, mut pending, mut ev_buf, mut spot_scratch), (seg_idx, seg)| -> Result<_> {
                             if pot_poll_cancel(&cancel_flag, cancel) {
                                 return Err(crate::error::StatsError::Cancelled);
                             }
@@ -2642,6 +2846,7 @@ fn compute_pot_report_inner(
                                                  st: &mut ReportState,
                                                  cur_blk: &mut Option<(usize, u64, usize)>,
                                                  ev_buf: &mut Vec<EventV2Rec>,
+                                                 spot_scratch: &mut Option<crate::vm::HandScratch>,
                                                  flush_err: &mut Option<crate::error::StatsError>| {
                                 if pending.is_empty() || flush_err.is_some() {
                                     pending.clear();
@@ -2686,8 +2891,17 @@ fn compute_pot_report_inner(
                                         events,
                                         spec.stack_basis,
                                         allin_mode,
+                                        strength_street_opt,
                                     );
-                                    if passes_full_spec(&a, spec, required_stas_mask) {
+                                    if passes_full_spec(&a, spec, required_stas_mask)
+                                        && passes_spot_stat(
+                                            spot_rt.as_ref(),
+                                            spot_scratch,
+                                            hand,
+                                            &rec,
+                                            events,
+                                        )
+                                    {
                                         record_matched_hand(
                                             st,
                                             &total_cached_hands,
@@ -2753,8 +2967,17 @@ fn compute_pot_report_inner(
                                             events,
                                             spec.stack_basis,
                                             allin_mode,
+                                            strength_street_opt,
                                         );
-                                        if passes_full_spec(&a, spec, required_stas_mask) {
+                                        if passes_full_spec(&a, spec, required_stas_mask)
+                                            && passes_spot_stat(
+                                                spot_rt.as_ref(),
+                                                &mut spot_scratch,
+                                                hand,
+                                                &rec,
+                                                events,
+                                            )
+                                        {
                                             record_matched_hand(
                                                 &mut st,
                                                 &total_cached_hands,
@@ -2777,6 +3000,7 @@ fn compute_pot_report_inner(
                                                 &mut st,
                                                 &mut cur_blk,
                                                 &mut ev_buf,
+                                                &mut spot_scratch,
                                                 &mut flush_err,
                                             );
                                             if flush_err.is_some() {
@@ -2791,15 +3015,16 @@ fn compute_pot_report_inner(
                                 &mut st,
                                 &mut cur_blk,
                                 &mut ev_buf,
+                                &mut spot_scratch,
                                 &mut flush_err,
                             );
                             if let Some(e) = flush_err {
                                 return Err(e);
                             }
-                            Ok((st, blk_buf, pending, ev_buf))
+                            Ok((st, blk_buf, pending, ev_buf, spot_scratch))
                         },
                     )
-                    .map(|res| res.map(|(st, _, _, _)| st))
+                    .map(|res| res.map(|(st, _, _, _, _)| st))
                     .try_reduce(
                         || ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
                         |mut a, b| {
@@ -2838,6 +3063,7 @@ fn compute_pot_report_inner(
         sample_cap,
         top_cap,
         &spec.sections,
+        spec.hand_strength_street,
         mtt_entries,
     );
     Ok((report, cached_index))
@@ -3464,6 +3690,7 @@ fn finalize_report(
     sample_cap: usize,
     top_cap: usize,
     sections: &PotReportSections,
+    hand_strength_street: HandStrengthStreet,
     mtt_entries: Option<MttEntriesSummary>,
 ) -> PotReportResult {
     let summary = st
@@ -3541,6 +3768,36 @@ fn finalize_report(
         Vec::new()
     };
 
+    let by_hand_strength = if sections.by_hand_strength {
+        let mut rows = Vec::new();
+        for (acc, &(key, label, _, _)) in st
+            .by_hand_strength
+            .into_iter()
+            .zip(crate::distributions::H2N_STRENGTH_META.iter())
+            .rev()
+        {
+            if acc.hands > 0 {
+                rows.push(acc.into_row(key.to_string(), label.to_string(), sample_cap));
+            }
+        }
+        if st.hand_strength_unknown.hands > 0 {
+            let unk_label = match hand_strength_street {
+                HandStrengthStreet::Last => "Префлоп / без карт",
+                HandStrengthStreet::Flop => "Без флопа / без карт",
+                HandStrengthStreet::Turn => "Без тёрна / без карт",
+                HandStrengthStreet::River => "Без ривера / без карт",
+            };
+            rows.push(st.hand_strength_unknown.into_row(
+                "no_strength_data".to_string(),
+                unk_label.to_string(),
+                sample_cap,
+            ));
+        }
+        rows
+    } else {
+        Vec::new()
+    };
+
     let top_won = st.top_won.finish(top_cap, cmp_won);
     let top_lost = st.top_lost.finish(top_cap, cmp_lost);
     let largest_pots = st.largest_pots.finish(top_cap, cmp_largest_pot);
@@ -3559,6 +3816,7 @@ fn finalize_report(
         by_pot_size,
         by_pot_type,
         by_stas_filters,
+        by_hand_strength,
         top_won,
         top_lost,
         largest_pots,
@@ -3710,6 +3968,15 @@ pub fn pot_report_to_dashboard_json(title: &str, res: &PotReportResult) -> serde
             is_cash,
         ));
     }
+    if !res.by_hand_strength.is_empty() {
+        blocks.push(bucket_rows_to_table_block(
+            "by_hand_strength",
+            "Сила руки",
+            &res.by_hand_strength,
+            s,
+            is_cash,
+        ));
+    }
     if !res.top_won.is_empty() {
         blocks.push(top_hands_to_table_block(
             "top_won",
@@ -3792,6 +4059,12 @@ pub enum PotBucketDrill {
     PotTypeRow {
         key: String,
     },
+    HandStrength {
+        #[serde(default)]
+        slot: Option<u8>,
+        #[serde(default)]
+        street: HandStrengthStreet,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3860,6 +4133,7 @@ fn matches_drill(a: &AnalyzedHand, drill: &PotBucketDrill) -> bool {
             "preflop_only" => !a.saw_flop,
             _ => true,
         },
+        PotBucketDrill::HandStrength { slot, .. } => a.strength_slot == *slot,
     }
 }
 
@@ -3966,6 +4240,7 @@ fn matches_cached_drill(c: &CachedPotHand, drill: &PotBucketDrill) -> bool {
                 _ => true,
             }
         }
+        PotBucketDrill::HandStrength { slot, .. } => c.strength_slot == *slot,
     }
 }
 
@@ -4153,6 +4428,15 @@ where
     };
 
     let compiled_filter = spec.filter.compile(subject);
+    let spot_rt = SpotStatRuntime::compile(
+        spec.spot_stat_spec.as_ref(),
+        spec.spot_stat_match.as_deref(),
+        spec.filter.allin_mode,
+    )?;
+    let strength_street_opt = match drill {
+        Some(PotBucketDrill::HandStrength { street, .. }) => Some(*street),
+        _ => None,
+    };
     if compiled_filter.impossible {
         return Ok(PotHandsPageResult {
             eval_ms: round1(t0.elapsed().as_secs_f64() * 1000.0),
@@ -4227,6 +4511,7 @@ where
                 let mut cnt = 0u64;
                 let mut ev_buf: Vec<EventV2Rec> = Vec::new();
                 let mut cur_blk: Option<(usize, u64, usize)> = None;
+                let mut spot_scratch: Option<crate::vm::HandScratch> = None;
                 for (idx_c, raw_rec) in chunk.iter().enumerate() {
                     if (idx_c & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
                         return Err(crate::error::StatsError::Cancelled);
@@ -4257,8 +4542,23 @@ where
                         &mut cur_blk,
                         &mut ev_buf,
                     )?;
-                    let a = analyze_hand(hand, &rec, events, spec.stack_basis, allin_mode);
-                    if !passes_full_spec(&a, spec, required_stas_mask) {
+                    let a = analyze_hand(
+                        hand,
+                        &rec,
+                        events,
+                        spec.stack_basis,
+                        allin_mode,
+                        strength_street_opt,
+                    );
+                    if !passes_full_spec(&a, spec, required_stas_mask)
+                        || !passes_spot_stat(
+                            spot_rt.as_ref(),
+                            &mut spot_scratch,
+                            hand,
+                            &rec,
+                            events,
+                        )
+                    {
                         continue;
                     }
                     if let Some(d) = drill {
@@ -4412,9 +4712,10 @@ where
                                 Vec::<PlayerHandRec>::with_capacity(4096),
                                 Vec::<PlayerHandRec>::new(),
                                 Vec::<EventV2Rec>::new(),
+                                None::<crate::vm::HandScratch>,
                             )
                         },
-                        |(mut acc, mut cnt, mut blk_buf, mut pending, mut ev_buf),
+                        |(mut acc, mut cnt, mut blk_buf, mut pending, mut ev_buf, mut spot_scratch),
                          (seg_idx, seg)|
                          -> Result<_> {
                             if pot_poll_cancel(&cancel_flag, cancel) {
@@ -4431,6 +4732,7 @@ where
                                                  cnt: &mut u64,
                                                  cur_blk: &mut Option<(usize, u64, usize)>,
                                                  ev_buf: &mut Vec<EventV2Rec>,
+                                                 spot_scratch: &mut Option<crate::vm::HandScratch>,
                                                  flush_err: &mut Option<crate::error::StatsError>| {
                                 if pending.is_empty() || flush_err.is_some() {
                                     pending.clear();
@@ -4474,8 +4776,17 @@ where
                                         events,
                                         spec.stack_basis,
                                         allin_mode,
+                                        strength_street_opt,
                                     );
-                                    if !passes_full_spec(&a, spec, required_stas_mask) {
+                                    if !passes_full_spec(&a, spec, required_stas_mask)
+                                        || !passes_spot_stat(
+                                            spot_rt.as_ref(),
+                                            spot_scratch,
+                                            hand,
+                                            &rec,
+                                            events,
+                                        )
+                                    {
                                         continue;
                                     }
                                     if let Some(d) = drill {
@@ -4550,8 +4861,17 @@ where
                                             events,
                                             spec.stack_basis,
                                             allin_mode,
+                                            strength_street_opt,
                                         );
-                                        if !passes_full_spec(&a, spec, required_stas_mask) {
+                                        if !passes_full_spec(&a, spec, required_stas_mask)
+                                            || !passes_spot_stat(
+                                                spot_rt.as_ref(),
+                                                &mut spot_scratch,
+                                                hand,
+                                                &rec,
+                                                events,
+                                            )
+                                        {
                                             continue;
                                         }
                                         if let Some(d) = drill {
@@ -4577,6 +4897,7 @@ where
                                                 &mut cnt,
                                                 &mut cur_blk,
                                                 &mut ev_buf,
+                                                &mut spot_scratch,
                                                 &mut flush_err,
                                             );
                                             if flush_err.is_some() {
@@ -4592,23 +4913,24 @@ where
                                 &mut cnt,
                                 &mut cur_blk,
                                 &mut ev_buf,
+                                &mut spot_scratch,
                                 &mut flush_err,
                             );
                             if let Some(e) = flush_err {
                                 return Err(e);
                             }
-                            Ok((acc, cnt, blk_buf, pending, ev_buf))
+                            Ok((acc, cnt, blk_buf, pending, ev_buf, spot_scratch))
                         },
                     )
                     .try_reduce(
-                        || (Vec::new(), 0u64, Vec::new(), Vec::new(), Vec::new()),
-                        |(mut a, ca, b1, b2, b3), (mut b, cb, _, _, _)| {
+                        || (Vec::new(), 0u64, Vec::new(), Vec::new(), Vec::new(), None),
+                        |(mut a, ca, b1, b2, b3, _), (mut b, cb, _, _, _, _)| {
                             a.append(&mut b);
                             trim_ranked_keep(&mut a, keep_target);
-                            Ok((a, ca + cb, b1, b2, b3))
+                            Ok((a, ca + cb, b1, b2, b3, None))
                         },
                     )
-                    .map(|(v, total, _, _, _)| (v, Some(total)))
+                    .map(|(v, total, _, _, _, _)| (v, Some(total)))
             })?
         }
     };
@@ -4662,7 +4984,7 @@ where
                 &mut ev_buf,
             )?;
             cur_blk_seg = blk_opt.map(|(b, off, len)| (r.seg_idx, b, off, len));
-            let a = analyze_hand(hand, &r.rec, events, spec.stack_basis, allin_mode);
+            let a = analyze_hand(hand, &r.rec, events, spec.stack_basis, allin_mode, None);
             slots[orig_i] = Some(make_top_hand(hand, &r.rec, &a));
         }
         items.extend(slots.into_iter().flatten());
@@ -4833,6 +5155,7 @@ mod tests {
             ],
             PotReportStackBasis::Effective,
             AllInMode::Strict,
+            None,
         );
         assert!(a1.allin_preflop, "AA 31bb vs 3x12bb must be allin_preflop");
         assert_ne!(a1.stas_mask & StasFilterTag::AllinPf.bit(), 0);
@@ -4877,6 +5200,7 @@ mod tests {
             &[shove_uncalled, opp_fold, uncalled_ret],
             PotReportStackBasis::Effective,
             AllInMode::H2n15Bb,
+            None,
         );
         assert!(!a2.allin_preflop, "uncalled shove without flop is NOT allin_pf");
         assert_eq!(a2.stas_mask & StasFilterTag::AllinPf.bit(), 0);
@@ -4927,6 +5251,7 @@ mod tests {
             &[hero_pf, v1_call, mk_shove(2, 6 * bb), flop_chk],
             PotReportStackBasis::Effective,
             AllInMode::H2n15Bb,
+            None,
         );
         assert!(!a3.allin_preflop, "2 deep players behind short all-in is NOT allin_pf");
         assert_ne!(a3.stas_mask & StasFilterTag::Way3Flop.bit(), 0);
@@ -4960,6 +5285,7 @@ mod tests {
             &[fbet],
             PotReportStackBasis::Own,
             AllInMode::Strict,
+            None,
         );
         assert!(!a4.allin_preflop);
         assert_ne!(a4.stas_mask & StasFilterTag::Net2To13.bit(), 0);
@@ -5717,6 +6043,399 @@ mod tests {
         let diff_desc_vals: Vec<f64> = diff_desc_u.items.iter().map(|h| h.ev_bb).collect();
         assert_eq!(diff_desc_vals, vec![-60.0, 7.0, 20.0]);
         assert_ne!(ev_desc_vals, diff_desc_vals);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5050_pot_report_hand_strength_and_spot_stat_spec() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd_pot_v5050_{}_{nanos}", std::process::id()));
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb: Units = 10_000;
+
+        let parse_cards = |s: &str| -> Vec<Card> {
+            s.split_whitespace()
+                .map(|t| Card::parse(t).expect("valid card"))
+                .collect()
+        };
+        let raise_to = |seat: u8, street: Street, to_amt: Units| RawEvent {
+            actor_seat: seat,
+            street,
+            action: ActionKind::Raise,
+            amount: to_amt,
+            is_raise_to: true,
+            is_allin_marked: false,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        };
+
+        // Hand 1 (1001): Hero BTN opens, BB 3-bets, Hero calls -> flop As Kh 7d -> turn 2c -> river Qd -> Hero AhQh makes Top Two Pair (`two_pair`, slot 13).
+        let mut h1_bs = BoardSet::EMPTY;
+        h1_bs.set_board(0, &parse_cards("As Kh 7d 2c Qd"));
+        let h1 = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "1001".to_string(),
+                tournament_id: None,
+                table_name: "T1".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_100_100,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Qh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Jd Td"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    raise_to(1, Street::Preflop, 3 * bb),
+                    raise_to(2, Street::Preflop, 10 * bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, 7 * bb),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Bet, 10 * bb),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Call, 10 * bb),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 40 * bb),
+                ],
+                boards: h1_bs,
+                raw_text: "Hand #1001".to_string(),
+            },
+            1,
+            1,
+        )
+        .expect("hand 1001 must verify");
+
+        // Hand 2 (1002): 3-way flop where Hero opens & folds on Flop (`hero_folded_street == 1`) while V1 & V2 see Turn/River.
+        let mut h2_bs = BoardSet::EMPTY;
+        h2_bs.set_board(0, &parse_cards("9s 9h 2d Tc Ts"));
+        let h2 = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "1002".to_string(),
+                tournament_id: None,
+                table_name: "T1".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_100_200,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Qs Jh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "V1".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Kc Qd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "V2".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("As Ad"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                    raise_to(1, Street::Preflop, 3 * bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 25_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Bet, 3 * bb),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Call, 3 * bb),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 15 * bb),
+                ],
+                boards: h2_bs,
+                raw_text: "Hand #1002".to_string(),
+            },
+            1,
+            1,
+        )
+        .expect("hand 1002 must verify");
+
+        // Hand 3 (1003): Preflop fold (never saw flop).
+        let h3 = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "1003".to_string(),
+                tournament_id: None,
+                table_name: "T1".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_700_100_300,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("7c 2s"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens(""),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: "Hand #1003".to_string(),
+            },
+            1,
+            1,
+        )
+        .expect("hand 1003 must verify");
+
+        db.ingest_hands("v5050_pot", vec![h1, h2, h3], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let subj = Subject::player(hero_id);
+
+        // 1. HandStrengthStreet::Last should classify all 3 hands (sum == 3):
+        //    - #1001 saw river (AhQh on As Kh 7d 2c Kc -> Two Pair Aces & Kings)
+        //    - #1002 folded on flop (QsJh on 9s 9h 2d -> Air + 2 Overcards, NOT turn/river Two Pair!)
+        //    - #1003 folded pf -> no_strength_data
+        let spec_last = PotReportSpec::default();
+        let (res_last, idx_opt) =
+            compute_pot_report_with_index(&db, &subj, "Hero", &spec_last, None).unwrap();
+        let idx = idx_opt.unwrap();
+        let total_hs_hands: u64 = res_last.by_hand_strength.iter().map(|r| r.hands).sum();
+        assert_eq!(total_hs_hands, 3, "by_hand_strength must account for 100% of matched hands");
+        assert!(res_last.by_hand_strength.iter().any(|r| r.key == "two_pair" && r.hands == 1));
+        assert!(res_last.by_hand_strength.iter().any(|r| r.key == "air_2_over" && r.hands == 1));
+        assert!(res_last.by_hand_strength.iter().any(|r| r.key == "no_strength_data" && r.hands == 1));
+
+        // Cached drilldown == Streaming uncached drilldown on HandStrength::slot = Some(13) (Two Pair)
+        let d_tp = PotBucketDrill::HandStrength {
+            slot: Some(13),
+            street: HandStrengthStreet::Last,
+        };
+        let p_tp_c = query_cached_pot_hands(&db, &idx, Some(&d_tp), PotHandsSort::DateAsc, 0, 10).unwrap();
+        let p_tp_u = query_pot_report_hands(&db, &subj, &spec_last, Some(&d_tp), PotHandsSort::DateAsc, 0, 10).unwrap();
+        assert_eq!(p_tp_c.total_count, 1);
+        assert_eq!(p_tp_u.total_count, 1);
+        assert_eq!(p_tp_c.items[0].hand_uid, p_tp_u.items[0].hand_uid);
+
+        // HandStrengthStreet::Flop puts #1001 in TopPairStrong (11), #1002 in AirTwoOver (2), #1003 in no_strength_data
+        let spec_flop = PotReportSpec {
+            hand_strength_street: HandStrengthStreet::Flop,
+            ..PotReportSpec::default()
+        };
+        let (res_flop, _) =
+            compute_pot_report_with_index(&db, &subj, "Hero", &spec_flop, None).unwrap();
+        assert!(res_flop.by_hand_strength.iter().any(|r| r.key == "top_pair_strong" && r.hands == 1));
+        assert!(res_flop.by_hand_strength.iter().any(|r| r.key == "air_2_over" && r.hands == 1));
+
+        // HandStrengthStreet::River sees ONLY #1001 on river (#1002 folded on flop -> no_strength_data!)
+        let spec_river = PotReportSpec {
+            hand_strength_street: HandStrengthStreet::River,
+            ..PotReportSpec::default()
+        };
+        let (res_river, _) =
+            compute_pot_report_with_index(&db, &subj, "Hero", &spec_river, None).unwrap();
+        assert_eq!(res_river.by_hand_strength.iter().find(|r| r.key == "no_strength_data").map(|r| r.hands), Some(2));
+
+        // 2. spot_stat_spec:
+        //    (a) Hero Open -> faced 3-bet -> Call (`act` matches #1001)
+        let spot_call3b: crate::custom_spec::PlainBuilderSpec = serde_json::from_value(serde_json::json!({
+            "id": "spot_open_call_3b",
+            "description": "Опен -> колл 3-бета",
+            "scope": "Preflop",
+            "line_dsl": "pre:H.r -> pre:O1.r",
+            "line_anchor": "Suffix",
+            "action_kinds": ["call"]
+        }))
+        .unwrap();
+        let spec_spot = PotReportSpec {
+            spot_stat_spec: Some(spot_call3b),
+            spot_stat_match: Some("act".to_string()),
+            ..PotReportSpec::default()
+        };
+        let (res_spot, idx_spot) =
+            compute_pot_report_with_index(&db, &subj, "Hero", &spec_spot, None).unwrap();
+        assert_eq!(res_spot.matched_hands, 1, "only #1001 matches open->call 3bet");
+        assert_eq!(idx_spot.unwrap().hands.len(), 1);
+        let q_spot = query_pot_report_hands(&db, &subj, &spec_spot, None, PotHandsSort::DateDesc, 0, 10).unwrap();
+        assert_eq!(q_spot.total_count, 1);
+
+        //    (b) `spot_stat_match: "act"` vs `"opp"` on unopened RFI raise (`#1001` & `#1002` raised, `#1003` only had opp and folded!)
+        let spot_rfi: crate::custom_spec::PlainBuilderSpec = serde_json::from_value(serde_json::json!({
+            "id": "spot_rfi_chk",
+            "scope": "Preflop",
+            "unopened": true,
+            "raise_available": true,
+            "action_kinds": ["raise"]
+        }))
+        .unwrap();
+        let (rfi_act, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                spot_stat_spec: Some(spot_rfi.clone()),
+                spot_stat_match: Some("act".to_string()),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        let (rfi_opp, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                spot_stat_spec: Some(spot_rfi),
+                spot_stat_match: Some("opp".to_string()),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(rfi_act.matched_hands, 2, "RFI act matches #1001 and #1002");
+        assert_eq!(rfi_opp.matched_hands, 3, "RFI opp also includes #1003 fold");
+
+        //    (c) Invalid spot_stat_spec (missing scope) returns explicit Err
+        let bad_ps: crate::custom_spec::PlainBuilderSpec = serde_json::from_value(serde_json::json!({
+            "positions": ["BTN"],
+            "action_kinds": ["raise"]
+        }))
+        .unwrap();
+        let bad_res = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                spot_stat_spec: Some(bad_ps),
+                ..PotReportSpec::default()
+            },
+            None,
+        );
+        assert!(bad_res.is_err(), "invalid spot_stat_spec must fail loudly");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

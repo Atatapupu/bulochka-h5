@@ -155,6 +155,7 @@ pub const SETTING_IMPORT_RENAME_HERO_ENABLED: &str = "import_rename_hero_enabled
 pub const SETTING_IMPORT_RENAME_HERO_NICK: &str = "import_rename_hero_nick";
 pub const SETTING_HERO_NICK_PRESETS: &str = "hero_nick_presets_json";
 pub const SETTING_RESEARCH_PRESET_FOLDERS: &str = "research_preset_folders_json";
+pub const SETTING_RESEARCH_SPOT_FOLDERS: &str = "research_spot_folders_json";
 pub const SETTING_AUTO_IMPORT_CONFIG: &str = "auto_import_config_json";
 pub const SETTING_AUTO_IMPORT_SEEN: &str = "auto_import_seen_json";
 
@@ -779,7 +780,11 @@ impl GlobalConfigStore {
         let now = now_unix_secs();
         let norm_folder = normalize_folder_path(folder);
         if !norm_folder.is_empty() {
-            let _ = self.create_preset_folder(&norm_folder);
+            if kind == "pots_spot" {
+                let _ = self.create_spot_folder(&norm_folder);
+            } else {
+                let _ = self.create_preset_folder(&norm_folder);
+            }
         }
         self.conn.execute(
             "INSERT INTO script_presets (
@@ -801,7 +806,19 @@ impl GlobalConfigStore {
     pub fn set_script_preset_folder(&mut self, preset_id: i64, folder: &str) -> Result<bool> {
         let norm = normalize_folder_path(folder);
         if !norm.is_empty() {
-            let _ = self.create_preset_folder(&norm);
+            let kind: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT kind FROM script_presets WHERE preset_id = ?1",
+                    params![preset_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if kind.as_deref() == Some("pots_spot") {
+                let _ = self.create_spot_folder(&norm);
+            } else {
+                let _ = self.create_preset_folder(&norm);
+            }
         }
         let now = now_unix_secs();
         let changed = self.conn.execute(
@@ -811,8 +828,8 @@ impl GlobalConfigStore {
         Ok(changed > 0)
     }
 
-    fn read_saved_preset_folders(&self) -> Result<Vec<String>> {
-        match self.get_setting(SETTING_RESEARCH_PRESET_FOLDERS)? {
+    fn read_saved_folders_for(&self, setting_key: &str) -> Result<Vec<String>> {
+        match self.get_setting(setting_key)? {
             Some(raw) if !raw.trim().is_empty() => {
                 Ok(serde_json::from_str::<Vec<String>>(&raw).unwrap_or_default())
             }
@@ -820,22 +837,23 @@ impl GlobalConfigStore {
         }
     }
 
-    fn write_saved_preset_folders(&mut self, folders: &[String]) -> Result<()> {
+    fn write_saved_folders_for(&mut self, setting_key: &str, folders: &[String]) -> Result<()> {
         let json = serde_json::to_string(folders)?;
-        self.set_setting(SETTING_RESEARCH_PRESET_FOLDERS, &json)
+        self.set_setting(setting_key, &json)
     }
 
-    pub fn list_preset_folders(&self) -> Result<Vec<String>> {
+    fn list_folders_scoped(&self, setting_key: &str, kind_where: &str) -> Result<Vec<String>> {
         let mut set = std::collections::BTreeSet::new();
-        for f in self.read_saved_preset_folders()? {
+        for f in self.read_saved_folders_for(setting_key)? {
             let norm = normalize_folder_path(&f);
             for anc in folder_ancestors(&norm) {
                 set.insert(anc);
             }
         }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT DISTINCT folder FROM script_presets WHERE folder != ''")?;
+        let sql = format!(
+            "SELECT DISTINCT folder FROM script_presets WHERE folder != '' AND {kind_where}"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for r in rows {
             let norm = normalize_folder_path(&r?);
@@ -846,30 +864,46 @@ impl GlobalConfigStore {
         Ok(set.into_iter().collect())
     }
 
-    pub fn create_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+    fn create_folder_scoped(
+        &mut self,
+        setting_key: &str,
+        kind_where: &str,
+        folder: &str,
+    ) -> Result<Vec<String>> {
         let norm = normalize_folder_path(folder);
-        let mut set: std::collections::BTreeSet<String> = self.list_preset_folders()?.into_iter().collect();
+        let mut set: std::collections::BTreeSet<String> = self
+            .list_folders_scoped(setting_key, kind_where)?
+            .into_iter()
+            .collect();
         for anc in folder_ancestors(&norm) {
             set.insert(anc);
         }
         let out: Vec<String> = set.into_iter().collect();
-        self.write_saved_preset_folders(&out)?;
+        self.write_saved_folders_for(setting_key, &out)?;
         Ok(out)
     }
 
-    pub fn rename_preset_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+    fn rename_folder_scoped(
+        &mut self,
+        setting_key: &str,
+        kind_where: &str,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<String>> {
         let old_norm = normalize_folder_path(old_folder);
         let new_norm = normalize_folder_path(new_folder);
         if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
-            return self.list_preset_folders();
+            return self.list_folders_scoped(setting_key, kind_where);
         }
         {
             let tx = self.conn.transaction()?;
-            // Remap script_presets rows
+            let select_sql = format!(
+                "SELECT preset_id, folder FROM script_presets WHERE folder != '' AND {kind_where}"
+            );
             let rows: Vec<(i64, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut stmt = tx.prepare(&select_sql)?;
+                let mapped =
+                    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
                 let mut acc = Vec::new();
                 for row in mapped {
                     acc.push(row?);
@@ -889,7 +923,7 @@ impl GlobalConfigStore {
             let saved_raw: Option<String> = tx
                 .query_row(
                     "SELECT value FROM settings WHERE key = ?1",
-                    params![SETTING_RESEARCH_PRESET_FOLDERS],
+                    params![setting_key],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -916,25 +950,33 @@ impl GlobalConfigStore {
                  ON CONFLICT(key) DO UPDATE SET
                      value = excluded.value,
                      updated_at = excluded.updated_at",
-                params![SETTING_RESEARCH_PRESET_FOLDERS, json, now],
+                params![setting_key, json, now],
             )?;
             tx.commit()?;
         }
-        self.list_preset_folders()
+        self.list_folders_scoped(setting_key, kind_where)
     }
 
-    pub fn delete_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+    fn delete_folder_scoped(
+        &mut self,
+        setting_key: &str,
+        kind_where: &str,
+        folder: &str,
+    ) -> Result<Vec<String>> {
         let target = normalize_folder_path(folder);
         if target.is_empty() {
-            return self.list_preset_folders();
+            return self.list_folders_scoped(setting_key, kind_where);
         }
         let parent = parent_folder(&target);
         {
             let tx = self.conn.transaction()?;
+            let select_sql = format!(
+                "SELECT preset_id, folder FROM script_presets WHERE folder != '' AND {kind_where}"
+            );
             let rows: Vec<(i64, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT preset_id, folder FROM script_presets WHERE folder != ''")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                let mut stmt = tx.prepare(&select_sql)?;
+                let mapped =
+                    stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
                 let mut acc = Vec::new();
                 for row in mapped {
                     acc.push(row?);
@@ -954,7 +996,7 @@ impl GlobalConfigStore {
             let saved_raw: Option<String> = tx
                 .query_row(
                     "SELECT value FROM settings WHERE key = ?1",
-                    params![SETTING_RESEARCH_PRESET_FOLDERS],
+                    params![setting_key],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -981,11 +1023,53 @@ impl GlobalConfigStore {
                  ON CONFLICT(key) DO UPDATE SET
                      value = excluded.value,
                      updated_at = excluded.updated_at",
-                params![SETTING_RESEARCH_PRESET_FOLDERS, json, now],
+                params![setting_key, json, now],
             )?;
             tx.commit()?;
         }
-        self.list_preset_folders()
+        self.list_folders_scoped(setting_key, kind_where)
+    }
+
+    pub fn list_preset_folders(&self) -> Result<Vec<String>> {
+        self.list_folders_scoped(SETTING_RESEARCH_PRESET_FOLDERS, "kind != 'pots_spot'")
+    }
+
+    pub fn create_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        self.create_folder_scoped(SETTING_RESEARCH_PRESET_FOLDERS, "kind != 'pots_spot'", folder)
+    }
+
+    pub fn rename_preset_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+        self.rename_folder_scoped(
+            SETTING_RESEARCH_PRESET_FOLDERS,
+            "kind != 'pots_spot'",
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        self.delete_folder_scoped(SETTING_RESEARCH_PRESET_FOLDERS, "kind != 'pots_spot'", folder)
+    }
+
+    pub fn list_spot_folders(&self) -> Result<Vec<String>> {
+        self.list_folders_scoped(SETTING_RESEARCH_SPOT_FOLDERS, "kind = 'pots_spot'")
+    }
+
+    pub fn create_spot_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        self.create_folder_scoped(SETTING_RESEARCH_SPOT_FOLDERS, "kind = 'pots_spot'", folder)
+    }
+
+    pub fn rename_spot_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+        self.rename_folder_scoped(
+            SETTING_RESEARCH_SPOT_FOLDERS,
+            "kind = 'pots_spot'",
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_spot_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        self.delete_folder_scoped(SETTING_RESEARCH_SPOT_FOLDERS, "kind = 'pots_spot'", folder)
     }
 
     pub fn get_script_preset(&self, preset_id: i64) -> Result<Option<ScriptPresetRecord>> {

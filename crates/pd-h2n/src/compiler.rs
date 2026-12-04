@@ -1019,6 +1019,43 @@ fn compile_scoring_hero_action(
                     opp.push(pr);
                 } else {
                     act_preds.push(pr);
+                    if act.action_type == H2nActionType::Raise {
+                        // A raise capped by `<= v * eff_stack` is only a legal opportunity when even the
+                        // minimum raise does not already exceed `v * EffTotalStreetStackBb`.
+                        let min_raise_expr = if has_excl_allin {
+                            ArithExpr::Field(NumericField::MinRaiseToBb)
+                        } else {
+                            ArithExpr::Min(
+                                Box::new(ArithExpr::Field(NumericField::MinRaiseToBb)),
+                                Box::new(ArithExpr::Field(NumericField::EffTotalStreetStackBb)),
+                            )
+                        };
+                        opp.push(Pred::ArithCmp {
+                            lhs: min_raise_expr,
+                            op: CmpOp::Le,
+                            rhs: ArithExpr::Mul(
+                                Box::new(ArithExpr::Const(v)),
+                                Box::new(ArithExpr::Field(NumericField::EffTotalStreetStackBb)),
+                            ),
+                        });
+                    } else if act.action_type == H2nActionType::Bet {
+                        let min_bet_expr = if has_excl_allin {
+                            ArithExpr::Const(1.0)
+                        } else {
+                            ArithExpr::Min(
+                                Box::new(ArithExpr::Const(1.0)),
+                                Box::new(ArithExpr::Field(NumericField::EffStackAtDecisionBb)),
+                            )
+                        };
+                        opp.push(Pred::ArithCmp {
+                            lhs: min_bet_expr,
+                            op: CmpOp::Le,
+                            rhs: ArithExpr::Mul(
+                                Box::new(ArithExpr::Const(v)),
+                                Box::new(ArithExpr::Field(NumericField::EffStackAtDecisionBb)),
+                            ),
+                        });
+                    }
                 }
             }
 

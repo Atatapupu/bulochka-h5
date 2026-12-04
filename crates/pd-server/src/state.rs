@@ -549,6 +549,8 @@ pub struct AppState {
     pub inspect_stat_cache: Mutex<InspectStatCache>,
     pub pots_report_index_cache: Mutex<LruDbCache<Arc<CachedPotHandIndex>>>,
     pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
+    pub quick_stats_game_cache:
+        Mutex<HashMap<(String, u64, u8), crate::handlers_players::PlayerQuickStats>>,
     /// Monotonic epoch bumped by `invalidate_popup_caches()` so stale background evaluations cannot repopulate caches.
     pub cache_epoch: AtomicU64,
     /// Bounded semaphore capping concurrent heavy `.pddb` scans (prevents 38-thread pool thrash).
@@ -650,6 +652,7 @@ impl AppState {
             inspect_stat_cache: Mutex::new(InspectStatCache::default()),
             pots_report_index_cache: Mutex::new(LruDbCache::with_cap(2)),
             mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
+            quick_stats_game_cache: Mutex::new(HashMap::new()),
             cache_epoch: AtomicU64::new(0),
             heavy_query_sem: Arc::new(tokio::sync::Semaphore::new(
                 std::env::var("POKERDESK_MAX_CONCURRENT_SCANS")
@@ -1739,8 +1742,8 @@ impl AppState {
         }
 
         let legacy_aliases = db.list_aliases()?;
-        // Resolve all `db.player_name(...)` member enrichments BEFORE acquiring `global_config.lock()`,
-        // because `player_name()` may trigger a one-time `players` table read on `db`.
+        // Resolve all `db.player_name_owned(...)` member enrichments BEFORE acquiring `global_config.lock()`,
+        // avoiding any full-table `players` load on large DBs.
         let mut prepared_aliases: Vec<(String, String)> = Vec::with_capacity(legacy_aliases.len());
         for rec in legacy_aliases {
             let clean_name = strip_nul(&rec.name).trim().to_string();
@@ -1753,7 +1756,7 @@ impl AppState {
             if let Some(arr) = val.as_array() {
                 for item in arr {
                     if let Some(pid) = item.as_u64() {
-                        if let Some((r, n)) = db.player_name(pid) {
+                        if let Some((r, n)) = db.player_name_owned(pid) {
                             normalized.push(serde_json::json!({
                                 "player_id": pid,
                                 "room_id": r as u8,
@@ -1776,10 +1779,10 @@ impl AppState {
                             .and_then(|v| v.as_str())
                             .map(String::from);
                         if let Some(p) = pid {
-                            if let Some((r, n)) = db.player_name(p) {
+                            if let Some((r, n)) = db.player_name_owned(p) {
                                 rid.get_or_insert(r as u8);
                                 room_s.get_or_insert_with(|| r.as_str().to_string());
-                                pname.get_or_insert_with(|| n.to_string());
+                                pname.get_or_insert(n);
                             }
                         }
                         if room_s.is_none() {
@@ -1881,6 +1884,9 @@ impl AppState {
         }
         if let Ok(mut mc) = self.mtt_entries_cache.lock() {
             mc.clear();
+        }
+        if let Ok(mut qc) = self.quick_stats_game_cache.lock() {
+            qc.clear();
         }
     }
 

@@ -2616,4 +2616,38 @@ mod tests {
         let cleaned_json = serde_json::to_string(&imported).unwrap();
         assert!(!cleaned_json.contains("\"value\":null"));
     }
+
+    #[test]
+    fn compiler_p77_bet_to_eff_stack_adds_opportunity_feasibility_guard() {
+        let entity = FilterEntity {
+            header: MultiEntityHeader {
+                id: 7701,
+                name: "RFI_NAI_LE_35PCT".into(),
+                ..Default::default()
+            },
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: None,
+                branches: vec![ActionRow {
+                    actions: vec![ActionInFilter {
+                        action_type: H2nActionType::Raise,
+                        is_players_action: true,
+                        params: vec![
+                            ActionParam { id: 0, name: None, value: 0.0 },
+                            ActionParam { id: 35, name: Some("ExcludeAllin".into()), value: 0.0 },
+                            ActionParam { id: 77, name: Some("BetSizeToEffStackRight".into()), value: 0.35 },
+                        ],
+                        ..Default::default()
+                    }],
+                }],
+            }],
+            ..Default::default()
+        };
+        let compiled = compile_h2n_filter(&entity);
+        let opp_dbg = format!("{:?}", compiled.def.opp);
+        assert!(opp_dbg.contains("NaiRaiseAvail"), "expected NaiRaiseAvail in {opp_dbg}");
+        assert!(opp_dbg.contains("MinRaiseToBb"), "expected MinRaiseToBb feasibility guard in {opp_dbg}");
+        assert!(opp_dbg.contains("EffTotalStreetStackBb"), "expected EffTotalStreetStackBb in {opp_dbg}");
+        assert!(opp_dbg.contains("Const(0.35)"), "expected Const(0.35) in {opp_dbg}");
+    }
 }

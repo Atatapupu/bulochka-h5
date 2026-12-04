@@ -175,40 +175,118 @@ fn parse_sizing_basis_str(s: &str) -> Result<SizingBasis> {
     }
 }
 
-fn parse_board_texture_bit(slug: &str) -> Result<u32> {
+#[derive(Copy, Clone)]
+enum BoardTexSpec {
+    Bit(u32),
+    AllNone { require_all: u32, forbid_any: u32 },
+    Any(u32),
+}
+
+impl BoardTexSpec {
+    fn to_pred(self) -> Pred {
+        match self {
+            Self::Bit(b) => Pred::BoardTextureAll(b),
+            Self::AllNone {
+                require_all,
+                forbid_any,
+            } => Pred::and(vec![
+                Pred::BoardTextureAll(require_all),
+                Pred::BoardTextureNone(forbid_any),
+            ]),
+            Self::Any(m) => Pred::BoardTextureAny(m),
+        }
+    }
+}
+
+const FLOP_HIGH_CARD_AXIS: u32 = board_bits::FLOP_ACE_HIGH
+    | board_bits::FLOP_KING_HIGH
+    | board_bits::FLOP_QUEEN_HIGH
+    | board_bits::FLOP_JACK_TEN_HIGH
+    | board_bits::FLOP_LOW;
+
+const FLOP_SUIT_AXIS: u32 =
+    board_bits::FLOP_RAINBOW | board_bits::FLOP_TWO_TONE | board_bits::FLOP_MONOTONE;
+
+const TURN_BLANK_FORBID: u32 = board_bits::TURN_OVERCARD
+    | board_bits::TURN_PAIRS_BOARD
+    | board_bits::TURN_FLUSH_COMPLETE
+    | board_bits::TURN_FOUR_FLUSH
+    | board_bits::TURN_STRAIGHT_CHANGE;
+
+const RIVER_BLANK_FORBID: u32 = board_bits::RIVER_OVERCARD
+    | board_bits::RIVER_PAIRS_BOARD
+    | board_bits::RIVER_FLUSH_COMPLETE
+    | board_bits::RIVER_FOUR_FLUSH
+    | board_bits::RIVER_STRAIGHT_CHANGE;
+
+fn parse_board_texture_spec(slug: &str) -> Result<BoardTexSpec> {
     match slug.trim().to_ascii_lowercase().as_str() {
-        "has_flop" => Ok(board_bits::HAS_FLOP),
-        "paired" | "flop_paired" => Ok(board_bits::FLOP_PAIRED),
-        "trips" | "flop_trips" => Ok(board_bits::FLOP_TRIPS),
-        "monotone" | "flop_monotone" => Ok(board_bits::FLOP_MONOTONE),
-        "two_tone" | "flop_two_tone" | "twotone" => Ok(board_bits::FLOP_TWO_TONE),
-        "rainbow" | "flop_rainbow" => Ok(board_bits::FLOP_RAINBOW),
-        "ace_high" | "flop_ace_high" => Ok(board_bits::FLOP_ACE_HIGH),
-        "king_high" | "flop_king_high" => Ok(board_bits::FLOP_KING_HIGH),
-        "queen_high" | "flop_queen_high" => Ok(board_bits::FLOP_QUEEN_HIGH),
-        "jt_high" | "flop_jt_high" | "flop_jack_ten_high" => Ok(board_bits::FLOP_JACK_TEN_HIGH),
-        "low" | "flop_low" => Ok(board_bits::FLOP_LOW),
-        "broadway_2plus" | "flop_broadway_2plus" => Ok(board_bits::FLOP_BROADWAY_2PLUS),
-        "straight_draw" | "flop_straight_draw" => Ok(board_bits::FLOP_STRAIGHT_DRAW),
-        "connected" | "flop_connected" => Ok(board_bits::FLOP_CONNECTED),
-        "scattered" | "flop_scattered" | "dry" => Ok(board_bits::FLOP_SCATTERED),
-        "paired_high" | "flop_paired_high" => Ok(board_bits::FLOP_PAIRED_HIGH),
-        "has_turn" => Ok(board_bits::HAS_TURN),
-        "turn_overcard" => Ok(board_bits::TURN_OVERCARD),
-        "turn_pairs_board" => Ok(board_bits::TURN_PAIRS_BOARD),
-        "turn_flush_complete" => Ok(board_bits::TURN_FLUSH_COMPLETE),
-        "turn_four_flush" => Ok(board_bits::TURN_FOUR_FLUSH),
-        "turn_straight_change" => Ok(board_bits::TURN_STRAIGHT_CHANGE),
-        "turn_double_paired" => Ok(board_bits::TURN_DOUBLE_PAIRED),
-        "turn_brings_fd" => Ok(board_bits::TURN_BRINGS_FD),
-        "has_river" => Ok(board_bits::HAS_RIVER),
-        "river_overcard" => Ok(board_bits::RIVER_OVERCARD),
-        "river_pairs_board" => Ok(board_bits::RIVER_PAIRS_BOARD),
-        "river_flush_complete" => Ok(board_bits::RIVER_FLUSH_COMPLETE),
-        "river_four_flush" => Ok(board_bits::RIVER_FOUR_FLUSH),
-        "river_straight_change" => Ok(board_bits::RIVER_STRAIGHT_CHANGE),
-        "river_four_straight" => Ok(board_bits::RIVER_FOUR_STRAIGHT),
-        "river_double_paired_or_trips" => Ok(board_bits::RIVER_DOUBLE_PAIRED_OR_TRIPS),
+        "has_flop" => Ok(BoardTexSpec::Bit(board_bits::HAS_FLOP)),
+        "paired" | "flop_paired" => Ok(BoardTexSpec::Bit(board_bits::FLOP_PAIRED)),
+        "trips" | "flop_trips" => Ok(BoardTexSpec::Bit(board_bits::FLOP_TRIPS)),
+        "monotone" | "flop_monotone" => Ok(BoardTexSpec::Bit(board_bits::FLOP_MONOTONE)),
+        "two_tone" | "flop_two_tone" | "twotone" => {
+            Ok(BoardTexSpec::Bit(board_bits::FLOP_TWO_TONE))
+        }
+        "rainbow" | "flop_rainbow" => Ok(BoardTexSpec::Bit(board_bits::FLOP_RAINBOW)),
+        "ace_high" | "flop_ace_high" => Ok(BoardTexSpec::Bit(board_bits::FLOP_ACE_HIGH)),
+        "king_high" | "flop_king_high" => Ok(BoardTexSpec::Bit(board_bits::FLOP_KING_HIGH)),
+        "queen_high" | "flop_queen_high" => Ok(BoardTexSpec::Bit(board_bits::FLOP_QUEEN_HIGH)),
+        "jt_high" | "flop_jt_high" | "flop_jack_ten_high" => {
+            Ok(BoardTexSpec::Bit(board_bits::FLOP_JACK_TEN_HIGH))
+        }
+        "low" | "flop_low" => Ok(BoardTexSpec::Bit(board_bits::FLOP_LOW)),
+        "broadway_2plus" | "flop_broadway_2plus" => {
+            Ok(BoardTexSpec::Bit(board_bits::FLOP_BROADWAY_2PLUS))
+        }
+        "straight_draw" | "flop_straight_draw" => {
+            Ok(BoardTexSpec::Bit(board_bits::FLOP_STRAIGHT_DRAW))
+        }
+        "connected" | "flop_connected" => Ok(BoardTexSpec::Bit(board_bits::FLOP_CONNECTED)),
+        "scattered" | "flop_scattered" | "dry" => Ok(BoardTexSpec::Bit(board_bits::FLOP_SCATTERED)),
+        "paired_high" | "flop_paired_high" => Ok(BoardTexSpec::Bit(board_bits::FLOP_PAIRED_HIGH)),
+        "has_turn" => Ok(BoardTexSpec::Bit(board_bits::HAS_TURN)),
+        "turn_overcard" => Ok(BoardTexSpec::Bit(board_bits::TURN_OVERCARD)),
+        "turn_pairs_board" => Ok(BoardTexSpec::Bit(board_bits::TURN_PAIRS_BOARD)),
+        "turn_flush_complete" => Ok(BoardTexSpec::Bit(board_bits::TURN_FLUSH_COMPLETE)),
+        "turn_four_flush" => Ok(BoardTexSpec::Bit(board_bits::TURN_FOUR_FLUSH)),
+        "turn_straight_change" => Ok(BoardTexSpec::Bit(board_bits::TURN_STRAIGHT_CHANGE)),
+        "turn_double_paired" => Ok(BoardTexSpec::Bit(board_bits::TURN_DOUBLE_PAIRED)),
+        "turn_brings_fd" => Ok(BoardTexSpec::Bit(board_bits::TURN_BRINGS_FD)),
+        "has_river" => Ok(BoardTexSpec::Bit(board_bits::HAS_RIVER)),
+        "river_overcard" => Ok(BoardTexSpec::Bit(board_bits::RIVER_OVERCARD)),
+        "river_pairs_board" => Ok(BoardTexSpec::Bit(board_bits::RIVER_PAIRS_BOARD)),
+        "river_flush_complete" => Ok(BoardTexSpec::Bit(board_bits::RIVER_FLUSH_COMPLETE)),
+        "river_four_flush" => Ok(BoardTexSpec::Bit(board_bits::RIVER_FOUR_FLUSH)),
+        "river_straight_change" => Ok(BoardTexSpec::Bit(board_bits::RIVER_STRAIGHT_CHANGE)),
+        "river_four_straight" => Ok(BoardTexSpec::Bit(board_bits::RIVER_FOUR_STRAIGHT)),
+        "river_double_paired_or_trips" => {
+            Ok(BoardTexSpec::Bit(board_bits::RIVER_DOUBLE_PAIRED_OR_TRIPS))
+        }
+        // Virtual positive tags (require street presence bit so preflop hands never falsely match)
+        "unpaired" | "flop_unpaired" => Ok(BoardTexSpec::AllNone {
+            require_all: board_bits::HAS_FLOP,
+            forbid_any: board_bits::FLOP_PAIRED,
+        }),
+        "not_monotone" | "flop_not_monotone" => Ok(BoardTexSpec::Any(
+            board_bits::FLOP_RAINBOW | board_bits::FLOP_TWO_TONE,
+        )),
+        "no_flush_draw" | "flop_no_flush_draw" => Ok(BoardTexSpec::AllNone {
+            require_all: board_bits::HAS_FLOP,
+            forbid_any: board_bits::FLOP_TWO_TONE,
+        }),
+        "no_straight_draw" | "flop_no_straight_draw" => Ok(BoardTexSpec::AllNone {
+            require_all: board_bits::HAS_FLOP,
+            forbid_any: board_bits::FLOP_STRAIGHT_DRAW,
+        }),
+        "turn_blank" => Ok(BoardTexSpec::AllNone {
+            require_all: board_bits::HAS_TURN,
+            forbid_any: TURN_BLANK_FORBID,
+        }),
+        "river_blank" => Ok(BoardTexSpec::AllNone {
+            require_all: board_bits::HAS_RIVER,
+            forbid_any: RIVER_BLANK_FORBID,
+        }),
         other => Err(StatsError::ParseError(format!(
             "unknown board_texture '{other}'"
         ))),
@@ -432,32 +510,69 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
         }
     };
     if !spec.board_textures.is_empty() {
-        let mut mask = 0u32;
+        let mut raw_mask = 0u32;
+        let mut virtual_specs: Vec<BoardTexSpec> = Vec::new();
         for tex in &spec.board_textures {
             let trimmed = tex.trim();
             if !trimmed.is_empty() {
-                mask |= parse_board_texture_bit(trimmed)?;
+                match parse_board_texture_spec(trimmed)? {
+                    BoardTexSpec::Bit(b) => raw_mask |= b,
+                    v => virtual_specs.push(v),
+                }
             }
         }
-        if mask != 0 {
-            opp_preds.push(if bt_mode_any {
-                Pred::BoardTextureAny(mask)
-            } else {
-                Pred::BoardTextureAll(mask)
-            });
+        if bt_mode_any {
+            let mut any_parts: Vec<Pred> = Vec::new();
+            if raw_mask != 0 {
+                any_parts.push(Pred::BoardTextureAny(raw_mask));
+            }
+            for v in virtual_specs {
+                any_parts.push(v.to_pred());
+            }
+            if any_parts.len() == 1 {
+                opp_preds.push(any_parts.pop().unwrap());
+            } else if !any_parts.is_empty() {
+                opp_preds.push(Pred::or(any_parts));
+            }
+        } else {
+            // Axis-aware default ("all"): multiple tags on a mutually-exclusive axis
+            // (`ace_high` + `king_high`, or `rainbow` + `two_tone`) combine with OR within
+            // that axis, while separate axes (`monotone` + `ace_high`) stay AND!
+            let mut rem = raw_mask;
+            let high_bits = rem & FLOP_HIGH_CARD_AXIS;
+            if high_bits.count_ones() > 1 {
+                opp_preds.push(Pred::BoardTextureAny(high_bits));
+                rem &= !FLOP_HIGH_CARD_AXIS;
+            }
+            let suit_bits = rem & FLOP_SUIT_AXIS;
+            if suit_bits.count_ones() > 1 {
+                opp_preds.push(Pred::BoardTextureAny(suit_bits));
+                rem &= !FLOP_SUIT_AXIS;
+            }
+            if rem != 0 {
+                opp_preds.push(Pred::BoardTextureAll(rem));
+            }
+            for v in virtual_specs {
+                opp_preds.push(v.to_pred());
+            }
         }
     }
     if !spec.exclude_board_textures.is_empty() {
         let mut mask = 0u32;
+        let mut virtual_excl: Vec<Pred> = Vec::new();
         for tex in &spec.exclude_board_textures {
             let trimmed = tex.trim();
             if !trimmed.is_empty() {
-                mask |= parse_board_texture_bit(trimmed)?;
+                match parse_board_texture_spec(trimmed)? {
+                    BoardTexSpec::Bit(b) => mask |= b,
+                    v => virtual_excl.push(Pred::not(v.to_pred())),
+                }
             }
         }
         if mask != 0 {
             opp_preds.push(Pred::BoardTextureNone(mask));
         }
+        opp_preds.extend(virtual_excl);
     }
 
     let hc_mode_all = match spec

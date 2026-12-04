@@ -5206,12 +5206,14 @@ impl HandScratch {
                     break;
                 }
             }
+            let dead_sb = (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
             infer_seat_positions(
                 n_players,
                 sb_seat,
                 bb_seat,
                 hero_seat,
                 hero_canon_pos,
+                dead_sb,
                 &mut self.seat_positions,
             );
             if n_players >= 2 {
@@ -5232,7 +5234,11 @@ impl HandScratch {
                 } else if (bb_seat as usize) < n_players {
                     Some(bb_seat as usize)
                 } else {
-                    None
+                    (0..n_players)
+                        .find(|&j| self.seat_positions[j] == Position::Sb as u8)
+                        .or_else(|| {
+                            (0..n_players).find(|&j| self.seat_positions[j] == Position::Bb as u8)
+                        })
                 };
                 if let Some(fp) = first_pf {
                     for j in 0..n_players {
@@ -5990,6 +5996,7 @@ impl HandScratch {
                     if is_incomplete_ai {
                         if ev.total_street_bet > cur_bet {
                             cur_bet = ev.total_street_bet;
+                            aggr_seat = seat;
                             aggr_eff_allin = aggr_eff_allin || is_eff_ai;
                             aggr_h2n_allin = aggr_h2n_allin || is_h2n_ai;
                         }
@@ -6122,13 +6129,14 @@ impl HandScratch {
     }
 }
 
-/// Infer seat positions for non-hero seats from `sb_seat` / `bb_seat` and `n_players`.
+/// Infer seat positions for non-hero seats from `sb_seat` / `bb_seat` / `hero_pos` and `n_players`.
 fn infer_seat_positions(
     n: usize,
     sb_seat: u8,
     bb_seat: u8,
     hero_seat: u8,
     hero_pos: u8,
+    dead_sb: bool,
     out: &mut [u8; 16],
 ) {
     if n < 2 || n > 16 {
@@ -6146,6 +6154,15 @@ fn infer_seat_positions(
         }
         return;
     }
+    const FROM_BTN: [Position; 7] = [
+        Position::Btn,
+        Position::Co,
+        Position::Hj,
+        Position::Lj,
+        Position::Utg2,
+        Position::Utg1,
+        Position::Utg,
+    ];
     if (bb_seat as usize) < n {
         let bb = bb_seat as usize;
         out[bb] = Position::Bb as u8;
@@ -6157,15 +6174,6 @@ fn infer_seat_positions(
             n.saturating_sub(1)
         };
         // Walk backwards from SB (or BB if dead SB) assigning BTN, CO, HJ, LJ, UTG+2, UTG+1, UTG
-        const FROM_BTN: [Position; 7] = [
-            Position::Btn,
-            Position::Co,
-            Position::Hj,
-            Position::Lj,
-            Position::Utg2,
-            Position::Utg1,
-            Position::Utg,
-        ];
         let anchor = if has_sb { sb_seat as usize } else { bb };
         for k in 0..non_blind_count {
             let s = (anchor + n - 1 - k) % n;
@@ -6173,6 +6181,57 @@ fn infer_seat_positions(
                 continue;
             }
             out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+        }
+    } else if (sb_seat as usize) < n {
+        // E.g. 888 `posts big blind [0]` (BB all-in on ante -> no PostBb event): derive BB from SB.
+        let sb = sb_seat as usize;
+        let bb = (sb + 1) % n;
+        out[bb] = Position::Bb as u8;
+        if dead_sb {
+            // In two-slot dead-SB (`SB on BTN`), SB seat is also BTN.
+            out[sb] = Position::Btn as u8;
+            for k in 1..n.saturating_sub(1) {
+                let s = (sb + n - k) % n;
+                if s == bb || s == sb {
+                    continue;
+                }
+                out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+            }
+        } else {
+            out[sb] = Position::Sb as u8;
+            for k in 0..n.saturating_sub(2) {
+                let s = (sb + n - 1 - k) % n;
+                if s == bb || s == sb {
+                    continue;
+                }
+                out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+            }
+        }
+    } else if (hero_seat as usize) < n && hero_pos != 0 {
+        // Both SB and BB posted 0 chips: reconstruct full clockwise ring from Hero's canonical position.
+        let mut ring_pos: Vec<u8> = Vec::with_capacity(n);
+        if dead_sb {
+            ring_pos.push(Position::Btn as u8);
+            ring_pos.push(Position::Bb as u8);
+            let m = n.saturating_sub(2);
+            for k in (1..=m).rev() {
+                ring_pos.push(FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8);
+            }
+        } else {
+            ring_pos.push(Position::Btn as u8);
+            ring_pos.push(Position::Sb as u8);
+            ring_pos.push(Position::Bb as u8);
+            let m = n.saturating_sub(3);
+            for k in (1..=m).rev() {
+                ring_pos.push(FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8);
+            }
+        }
+        if let Some(hero_ring_idx) = ring_pos.iter().position(|&p| p == hero_pos) {
+            let hs = hero_seat as usize;
+            for (j, &pos_val) in ring_pos.iter().enumerate() {
+                let s = (hs + n + j - hero_ring_idx) % n;
+                out[s] = pos_val;
+            }
         }
     }
     if (hero_seat as usize) < 16 && hero_pos != 0 {

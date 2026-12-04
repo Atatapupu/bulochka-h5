@@ -10872,4 +10872,461 @@ Total pot 50 | Rake 0
 
         srv_handle.abort();
     }
+
+    #[tokio::test]
+    async fn v5050_server_e2e_888_mixed_replayer_spots_and_hand_strength() {
+        let tmp = TempDir::new("v5050_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+
+        // 1. Real 888 hands DB (full-stack BB repair on lagged headers + NOCASE lookup)
+        let db_888_path = tmp.0.join("raw888.pddb");
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_888_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        let hh_888_file = tmp.0.join("hands_888.txt");
+        let inline_888 = "\
+***** 888poker Hand History for Game 1516580609 *****
+$0.10/$0.20 Blinds No Limit Holdem - *** 02 12 2026 10:00:00
+Tournament #999111 Free - Table #1 9 Max (Real Money)
+Seat 1 is the button
+Total number of players : 2
+Seat 1: Hero888 ( $1,000 )
+Seat 2: Opp888 ( $1,000 )
+Hero888 posts small blind [$50]
+Opp888 posts big blind [$100]
+** Dealing down cards **
+Dealt to Hero888 [ As, Kd ]
+Hero888 raises [$200]
+Opp888 folds
+** Summary **
+Hero888 collected [ $250 ]
+
+#Game No : 1352865792
+***** 888poker Hand History for Game 1352865792 *****
+30/300 Blinds No Limit Holdem - *** 01 01 2025 18:07:40
+Tournament #265137499 $2.50 + $0.50 - Table #8 6 Max (Real Money)
+Seat 2 is the button
+Total number of players : 6
+Seat 1: Player1 ( 6485 )
+Seat 2: Player2 ( 4014 )
+Seat 4: Player3 ( 10879 )
+Seat 6: Player4 ( 6163 )
+Seat 7: Player5 ( 3842 )
+Seat 9: Hero888 ( 390 )
+Hero888 posts ante [40]
+Player3 posts ante [40]
+Player2 posts ante [40]
+Player4 posts ante [40]
+Player5 posts ante [40]
+Player1 posts ante [40]
+Player3 posts small blind [150]
+Player4 posts big blind [300]
+** Dealing down cards **
+Player5 folds
+Hero888 folds
+Player1 folds
+Player2 folds
+Player3 calls [150]
+Player4 checks
+** Dealing flop ** [ 3d, 9h, Qh ]
+Player3 checks
+Player4 checks
+** Dealing turn ** [ 4d ]
+Player3 bets [400]
+Player4 folds
+** Summary **
+Player3 collected [ 840 ]
+";
+        std::fs::write(&hh_888_file, inline_888).unwrap();
+        let imp_888 = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": hh_888_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp_888.status, 200);
+        let imp_888_j = imp_888.json();
+        assert_eq!(imp_888_j["hands_inserted"], 2);
+        assert_eq!(imp_888_j["hands_quarantined"], 0);
+
+        // 2. Mixed NLH (3 hands) + PLO4 (1 hand) DB for game-isolated replayer live_stats, Spots CRUD, and HandStrength
+        let db_mix_path = tmp.0.join("mixed_nlh_plo.pddb");
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_mix_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        let mixed_hh = "\
+PokerStars Hand #99505001: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:00:00 UTC
+Table 'Mix1' 6-max Seat #1 is the button
+Seat 1: MixedHero ($100.00 in chips)
+Seat 2: VillA ($100.00 in chips)
+Seat 3: VillB ($100.00 in chips)
+VillA: posts small blind $0.50
+VillB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedHero [Ah Qh]
+MixedHero: raises $2.00 to $3.00
+VillA: folds
+VillB: raises $7.00 to $10.00
+MixedHero: calls $7.00
+*** FLOP *** [As Kh 7d]
+VillB: bets $10.00
+MixedHero: calls $10.00
+*** TURN *** [As Kh 7d] [2c]
+VillB: checks
+MixedHero: checks
+*** RIVER *** [As Kh 7d 2c] [Qd]
+VillB: checks
+MixedHero: checks
+*** SHOW DOWN ***
+VillB: shows [Jd Td] (high card Ace)
+MixedHero: shows [Ah Qh] (two pair, Aces and Queens)
+MixedHero collected $40.50 from pot
+*** SUMMARY ***
+Total pot $40.50 | Rake $0.00
+
+PokerStars Hand #99505002: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:05:00 UTC
+Table 'Mix1' 6-max Seat #1 is the button
+Seat 1: MixedHero ($100.00 in chips)
+Seat 2: VillA ($100.00 in chips)
+MixedHero: posts small blind $0.50
+VillA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedHero [Kc Ks]
+MixedHero: raises $1.50 to $2.00
+VillA: folds
+Uncalled bet ($1.00) returned to MixedHero
+MixedHero collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0.00
+
+PokerStars Hand #99505003: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 12:10:00 UTC
+Table 'Mix1' 6-max Seat #1 is the button
+Seat 1: MixedHero ($100.00 in chips)
+Seat 2: VillA ($100.00 in chips)
+MixedHero: posts small blind $0.50
+VillA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedHero [7c 2s]
+MixedHero: folds
+Uncalled bet ($0.50) returned to VillA
+VillA collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00
+
+PokerStars Hand #99505004: Omaha Pot Limit ($0.50/$1.00 USD) - 2026/12/01 12:15:00 UTC
+Table 'OmahaMix' 6-max Seat #1 is the button
+Seat 1: MixedHero ($100.00 in chips)
+Seat 2: VillA ($100.00 in chips)
+MixedHero: posts small blind $0.50
+VillA: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedHero [As Kd Qc Jh]
+MixedHero: calls $0.50
+VillA: checks
+*** FLOP *** [2h 5d 9s]
+VillA: bets $1.00
+MixedHero: folds
+Uncalled bet ($1.00) returned to VillA
+VillA collected $2.00 from pot
+*** SUMMARY ***
+Total pot $2.00 | Rake $0.00
+";
+        let mix_file = tmp.0.join("mixed_hands.txt");
+        std::fs::write(&mix_file, mixed_hh).unwrap();
+        let imp_mix = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": mix_file.display().to_string(),
+                "store_raw_text": true,
+                "threads": 2
+            })),
+        )
+        .await;
+        assert_eq!(imp_mix.status, 200);
+        assert_eq!(imp_mix.json()["hands_inserted"], 4);
+
+        let pl = http_request(addr, "GET", "/api/players?q=mixedhero", None).await;
+        assert_eq!(pl.status, 200);
+        let hero_pid = pl.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // Check Replayer live_stats isolation: NLH hand #99505001 shows 3 NLH hands (~66.7% VPIP / ~66.7% PFR),
+        // while PLO4 hand #99505004 shows 1 PLO4 hand (100% VPIP / 0% PFR)!
+        let hands_list = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "sort": "date_asc",
+                "offset": 0,
+                "limit": 20
+            })),
+        )
+        .await;
+        assert_eq!(hands_list.status, 200);
+        let items = hands_list.json()["items"].as_array().unwrap().clone();
+        assert_eq!(items.len(), 4);
+        let mut nlh_uid = None;
+        let mut plo_uid = None;
+        for h in &items {
+            let uid = h["hand_uid"].as_u64().unwrap();
+            if h["hole_cards"].as_array().unwrap().len() == 4 {
+                plo_uid = Some(uid);
+            } else if h["pot_bb"].as_f64().unwrap() > 30.0 {
+                nlh_uid = Some(uid);
+            }
+        }
+        let nlh_uid = nlh_uid.unwrap();
+        let plo_uid = plo_uid.unwrap();
+
+        let d_nlh = http_request(addr, "GET", &format!("/api/hands/{nlh_uid}"), None).await;
+        assert_eq!(d_nlh.status, 200);
+        let nlh_seats = d_nlh.json()["seats"].as_array().unwrap().clone();
+        let hero_nlh_live = &nlh_seats
+            .iter()
+            .find(|s| s["player_name"] == "MixedHero")
+            .unwrap()["live_stats"];
+        assert_eq!(hero_nlh_live["hands"], 3);
+        assert_eq!(hero_nlh_live["game_type"], "NL Hold'em");
+        assert!((hero_nlh_live["vpip_pct"].as_f64().unwrap() - 66.666).abs() < 0.5);
+        assert!((hero_nlh_live["pfr_pct"].as_f64().unwrap() - 66.666).abs() < 0.5);
+
+        let d_plo = http_request(addr, "GET", &format!("/api/hands/{plo_uid}"), None).await;
+        assert_eq!(d_plo.status, 200);
+        let plo_seats = d_plo.json()["seats"].as_array().unwrap().clone();
+        let hero_plo_live = &plo_seats
+            .iter()
+            .find(|s| s["player_name"] == "MixedHero")
+            .unwrap()["live_stats"];
+        assert_eq!(hero_plo_live["hands"], 1);
+        assert_eq!(hero_plo_live["game_type"], "PLO4");
+        assert!((hero_plo_live["vpip_pct"].as_f64().unwrap() - 100.0).abs() < 0.1);
+        assert!(hero_plo_live["pfr_pct"].as_f64().unwrap().abs() < 0.1);
+
+        // 3. Nested spot folders + permanent pots_spot isolation from pots_report
+        let f_create = http_request(
+            addr,
+            "POST",
+            "/api/research/folders",
+            Some(&serde_json::json!({
+                "scope": "spots",
+                "folder": "3-Bet Pots/OOP"
+            })),
+        )
+        .await;
+        assert_eq!(f_create.status, 200);
+        assert_eq!(f_create.json()["scope"], "spots");
+        assert!(f_create.json()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "3-Bet Pots/OOP"));
+
+        let save_spot = http_request(
+            addr,
+            "POST",
+            "/api/research/presets",
+            Some(&serde_json::json!({
+                "name": "Open Call 3B",
+                "kind": "pots_spot",
+                "folder": "3-Bet Pots/OOP",
+                "description": "Hero open -> call 3bet",
+                "params": {
+                    "hand_strength_street": "flop",
+                    "spot_stat_match": "act",
+                    "spot_stat_spec": {
+                        "id": "spot_open_call_3b",
+                        "scope": "Preflop",
+                        "line_dsl": "pre:H.r -> pre:O1.r",
+                        "line_anchor": "Suffix",
+                        "action_kinds": ["call"]
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(save_spot.status, 200);
+        let spot_id = save_spot.json()["preset_id"].as_i64().unwrap();
+        assert_eq!(save_spot.json()["kind"], "pots_spot");
+
+        let spots_list = http_request(addr, "GET", "/api/research/presets?kind=pots_spot", None).await;
+        assert_eq!(spots_list.status, 200);
+        assert_eq!(spots_list.json()["presets"].as_array().unwrap().len(), 1);
+        assert!(spots_list.json()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "3-Bet Pots/OOP"));
+
+        let reports_list =
+            http_request(addr, "GET", "/api/research/presets?kind=pots_report", None).await;
+        assert_eq!(reports_list.status, 200);
+        assert!(reports_list.json()["presets"].as_array().unwrap().is_empty());
+        assert!(!reports_list.json()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f == "3-Bet Pots/OOP"));
+
+        // Rename spot folder and confirm preset moves
+        let f_ren = http_request(
+            addr,
+            "PUT",
+            "/api/research/folders",
+            Some(&serde_json::json!({
+                "scope": "spots",
+                "old_folder": "3-Bet Pots/OOP",
+                "new_folder": "3-Bet Pots/CO"
+            })),
+        )
+        .await;
+        assert_eq!(f_ren.status, 200);
+        let spots_after_ren =
+            http_request(addr, "GET", "/api/research/presets?kind=pots_spot", None).await;
+        assert_eq!(spots_after_ren.json()["presets"][0]["folder"], "3-Bet Pots/CO");
+
+        // 4. Pots report with HandStrength breakdown + Flop toggle + HandStrength drilldown + spot_stat_spec
+        let pots_last = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_types": ["Nlh"] },
+                "hand_strength_street": "last"
+            })),
+        )
+        .await;
+        assert_eq!(pots_last.status, 200);
+        let hs_last = pots_last.json()["report"]["by_hand_strength"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(hs_last.iter().map(|r| r["hands"].as_u64().unwrap()).sum::<u64>(), 3);
+        assert!(hs_last.iter().any(|r| r["key"] == "two_pair" && r["hands"] == 1));
+
+        let pots_flop = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_types": ["Nlh"] },
+                "hand_strength_street": "flop"
+            })),
+        )
+        .await;
+        assert_eq!(pots_flop.status, 200);
+        assert!(pots_flop.json()["report"]["by_hand_strength"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["key"] == "top_pair_strong" && r["hands"] == 1));
+
+        let drill_tp = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_types": ["Nlh"] },
+                "hand_strength_street": "last",
+                "drill": { "kind": "hand_strength", "slot": 13, "street": "last" },
+                "sort": "won_desc",
+                "offset": 0,
+                "limit": 10
+            })),
+        )
+        .await;
+        assert_eq!(drill_tp.status, 200);
+        assert_eq!(drill_tp.json()["total_count"], 1);
+
+        let pots_spot = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_types": ["Nlh"] },
+                "spot_stat_match": "act",
+                "spot_stat_spec": {
+                    "id": "spot_open_call_3b",
+                    "scope": "Preflop",
+                    "line_dsl": "pre:H.r -> pre:O1.r",
+                    "line_anchor": "Suffix",
+                    "action_kinds": ["call"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(pots_spot.status, 200);
+        assert_eq!(pots_spot.json()["report"]["matched_hands"], 1);
+
+        // Invalid spot_stat_spec returns explicit HTTP error
+        let bad_spot = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "spot_stat_spec": { "positions": ["BTN"], "action_kinds": ["raise"] }
+            })),
+        )
+        .await;
+        assert_eq!(bad_spot.status, 400);
+
+        // Cleanup spot + folder
+        assert_eq!(
+            http_request(addr, "DELETE", &format!("/api/research/presets/{spot_id}"), None)
+                .await
+                .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "DELETE",
+                "/api/research/folders",
+                Some(&serde_json::json!({ "scope": "spots", "folder": "3-Bet Pots" })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        srv_handle.abort();
+    }
 }

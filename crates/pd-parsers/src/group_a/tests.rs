@@ -1363,3 +1363,119 @@ Jehbuffy collected [ 46 ]
     assert_eq!(mtt_path.format, pd_model::GameFormat::Mtt);
     mtt_3max_late.clear();
 }
+
+#[test]
+fn p888_full_stack_posted_bb_overrides_lagged_header_blinds() {
+    // Real 888poker MTT hands (#1516580609 & #1355253194): header says `30/60 Blinds` while
+    // full-stack players post SB 20 / BB 40.
+    let h1 = "\
+#Game No : 1516580609
+***** 888poker Hand History for Game 1516580609 *****
+30/60 Blinds No Limit Holdem - *** 25 01 2025 17:40:55
+Tournament #266480199 $2.50 + $0.50 - Table #17 8 Max (Real Money)
+Seat 5 is the button
+Total number of players : 7
+Seat 1: Player1 ( 4520 )
+Seat 3: Player2 ( 4995 )
+Seat 5: Player3 ( 4975 )
+Seat 6: Hero ( 10105 )
+Seat 7: Player5 ( 12455 )
+Seat 8: Player6 ( 4855 )
+Seat 10: Player7 ( 5378 )
+Player3 posts ante [5]
+Player2 posts ante [5]
+Hero posts ante [5]
+Player5 posts ante [5]
+Player6 posts ante [5]
+Player7 posts ante [5]
+Player1 posts ante [5]
+Hero posts small blind [20]
+Player5 posts big blind [40]
+** Dealing down cards **
+Player6 folds
+Player7 folds
+Player1 folds
+Player2 folds
+Player3 folds
+Hero raises [120]
+Player5 calls [100]
+** Dealing flop ** [ 7s, 9c, 8s ]
+Hero checks
+Player5 checks
+** Dealing turn ** [ 3h ]
+Hero checks
+Player5 checks
+** Dealing river ** [ 7d ]
+Hero checks
+Player5 checks
+** Summary **
+Hero shows [ Ac, 2h ]
+Hero collected [ 315 ]
+";
+    let p1 = parse_hand_auto(h1).expect("parse 888 hand #1516580609");
+    assert_eq!(p1.sb_units, 20 * UNIT_SCALE);
+    assert_eq!(p1.bb_units, 40 * UNIT_SCALE);
+    let ch1 = canonicalize_and_verify(p1, 100, 1).expect("canonicalize #1516580609");
+    assert_eq!(ch1.accounting.imbalance_units, 0);
+    let hero1 = ch1.players.iter().find(|p| p.player_name == "Hero").unwrap();
+    // Hero put 5 + 140 = 145, collected 315 => net +170 chips = +4.25 bb at BB=40
+    assert_eq!(hero1.rec.net_units, 170 * UNIT_SCALE);
+    let hero1_bb = hero1.rec.net_units as f64 / ch1.hand_rec.bb_units as f64;
+    assert!((hero1_bb - 4.25).abs() < 1e-9, "got {hero1_bb}");
+
+    let h2 = "\
+#Game No : 1355253194
+***** 888poker Hand History for Game 1355253194 *****
+30/60 Blinds No Limit Holdem - *** 18 01 2025 17:41:02
+Tournament #266091580 $2.50 + $0.50 - Table #23 8 Max (Real Money)
+Seat 5 is the button
+Total number of players : 7
+Seat 1: Hero ( 5060 )
+Seat 2: Player2 ( 8701 )
+Seat 5: Player3 ( 5000 )
+Seat 6: Player4 ( 4374 )
+Seat 7: Player5 ( 4749 )
+Seat 8: Player6 ( 6101 )
+Seat 10: Player7 ( 4859 )
+Player3 posts ante [5]
+Player4 posts ante [5]
+Player5 posts ante [5]
+Player6 posts ante [5]
+Player7 posts ante [5]
+Hero posts ante [5]
+Player2 posts ante [5]
+Player4 posts small blind [20]
+Player5 posts big blind [40]
+** Dealing down cards **
+Player6 folds
+Player7 folds
+Hero folds
+Player2 folds
+Player3 raises [100]
+Player4 calls [80]
+Player5 calls [60]
+** Dealing flop ** [ Th, Ts, 6d ]
+Player4 checks
+Player5 checks
+Player3 bets [110]
+Player4 folds
+Player5 calls [110]
+** Dealing turn ** [ 4d ]
+Player5 checks
+Player3 checks
+** Dealing river ** [ Qc ]
+Player5 checks
+Player3 checks
+** Summary **
+Player5 shows [ 7s, 4s ]
+Player5 collected [ 555 ]
+";
+    let p2 = parse_hand_auto(h2).expect("parse 888 hand #1355253194");
+    assert_eq!(p2.sb_units, 20 * UNIT_SCALE);
+    assert_eq!(p2.bb_units, 40 * UNIT_SCALE);
+    let ch2 = canonicalize_and_verify(p2, 101, 1).expect("canonicalize #1355253194");
+    assert_eq!(ch2.accounting.imbalance_units, 0);
+    let hero2 = ch2.players.iter().find(|p| p.player_name == "Hero").unwrap();
+    let hero2_bb = hero2.rec.net_units as f64 / ch2.hand_rec.bb_units as f64;
+    assert!((hero2_bb - (-0.125)).abs() < 1e-9, "got {hero2_bb}");
+}

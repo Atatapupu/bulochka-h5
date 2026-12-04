@@ -3,7 +3,7 @@ use crate::dto::{
     game_type_str, street_str,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::handlers_players::quick_stats_for_player;
+use crate::handlers_players::{quick_stats_for_player_game, PlayerQuickStats};
 use crate::state::AppState;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
@@ -42,6 +42,8 @@ pub struct SeatLiveStatsDto {
     pub hands: u64,
     pub vpip_pct: Option<f64>,
     pub pfr_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub game_type: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -332,7 +334,7 @@ pub async fn get_hand(
         let stored = db
             .get_hand_by_uid(hand_uid)?
             .ok_or_else(|| ApiError::not_found(format!("hand {hand_uid} not found")))?;
-        build_hand_detail_from_stored(&db, &stored, target_pid)
+        build_hand_detail_from_stored_with_state(&db, &stored, target_pid, Some(&state))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -346,21 +348,67 @@ pub(crate) fn build_hand_detail_from_stored(
     stored: &StoredHand,
     target_pid: Option<u64>,
 ) -> ApiResult<HandDetailResponse> {
+    build_hand_detail_from_stored_with_state(db, stored, target_pid, None)
+}
+
+fn resolve_seat_quick_stats(
+    db: &Database,
+    player_id: u64,
+    game_type: GameType,
+    state: Option<&AppState>,
+    db_sig: &str,
+) -> PlayerQuickStats {
+    if let Some(st) = state {
+        let key = (db_sig.to_string(), player_id, game_type as u8);
+        if let Ok(cache) = st.quick_stats_game_cache.lock() {
+            if let Some(&cached) = cache.get(&key) {
+                return cached;
+            }
+        }
+        let computed = quick_stats_for_player_game(db, player_id, game_type);
+        if let Ok(mut cache) = st.quick_stats_game_cache.lock() {
+            if cache.len() >= 8_192 {
+                cache.clear();
+            }
+            cache.insert(key, computed);
+        }
+        computed
+    } else {
+        quick_stats_for_player_game(db, player_id, game_type)
+    }
+}
+
+pub(crate) fn build_hand_detail_from_stored_with_state(
+    db: &Database,
+    stored: &StoredHand,
+    target_pid: Option<u64>,
+    state: Option<&AppState>,
+) -> ApiResult<HandDetailResponse> {
     let mut sorted_players = stored.players.clone();
     sorted_players.sort_by_key(|p| p.seat_idx);
+    let gt = GameType::from_u8(stored.hand.game_type);
+    let gt_label = game_type_display(gt).to_string();
+    let db_sig = if state.is_some() {
+        db.db_snapshot_sig()
+    } else {
+        String::new()
+    };
+    let pids: Vec<u64> = sorted_players.iter().map(|p| p.player_id).collect();
+    let names_map = db.player_names_batch(&pids);
 
     let resolved_players = sorted_players
         .into_iter()
         .map(|p| {
-            let live = quick_stats_for_player(db, p.player_id);
-            let name = db
-                .player_name(p.player_id)
-                .map(|(_, n)| n.to_string())
+            let live = resolve_seat_quick_stats(db, p.player_id, gt, state, &db_sig);
+            let name = names_map
+                .get(&p.player_id)
+                .map(|(_, n)| n.clone())
                 .unwrap_or_else(|| format!("Seat {}", p.seat_no));
             let stats = SeatLiveStatsDto {
                 hands: live.hands,
                 vpip_pct: live.vpip_pct(),
                 pfr_pct: live.pfr_pct(),
+                game_type: Some(gt_label.clone()),
             };
             (p, name, stats)
         })
@@ -394,6 +442,7 @@ pub(crate) fn build_hand_detail_from_canonical(
                 hands: 0,
                 vpip_pct: None,
                 pfr_pct: None,
+                game_type: None,
             };
             (p.rec, p.player_name, stats)
         })
@@ -1213,8 +1262,8 @@ pub async fn batch_hand_summaries(
 
             let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
                 let name = db
-                    .player_name(p.player_id)
-                    .map(|(_, n)| n.to_string())
+                    .player_name_owned(p.player_id)
+                    .map(|(_, n)| n)
                     .unwrap_or_else(|| format!("Seat {}", p.seat_no));
                 let mut hc = Vec::with_capacity(p.hole_len as usize);
                 for i in 0..(p.hole_len as usize).min(6) {
@@ -1748,8 +1797,8 @@ pub fn build_export_hh(
     let mut used_names: HashSet<String> = HashSet::new();
     for p in &players_sorted {
         let raw_name = db
-            .player_name(p.player_id)
-            .map(|(_, n)| n.to_string())
+            .player_name_owned(p.player_id)
+            .map(|(_, n)| n)
             .unwrap_or_else(|| format!("Player_{}", p.player_id));
         let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
         let mut clean = if clean.is_empty() {

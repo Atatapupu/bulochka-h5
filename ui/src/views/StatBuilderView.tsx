@@ -723,9 +723,11 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   const boardTextureList = useMemo(
     () => [
       { id: 'monotone', label: tr('Монотон', 'Monotone') },
+      { id: 'not_monotone', label: tr('Не монотон', 'Not monotone') },
       { id: 'two_tone', label: tr('2 масти', 'Two-tone') },
       { id: 'rainbow', label: tr('Радуга', 'Rainbow') },
       { id: 'paired', label: tr('Спаренный', 'Paired') },
+      { id: 'unpaired', label: tr('Не спаренный', 'Unpaired') },
       { id: 'trips', label: tr('Трипс на доске', 'Trips board') },
       { id: 'ace_high', label: tr('Туз-хай', 'Ace-high') },
       { id: 'king_high', label: tr('Король-хай', 'King-high') },
@@ -737,7 +739,9 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
       { id: 'scattered', label: tr('Разрозненный', 'Dry / scattered') },
       { id: 'turn_overcard', label: tr('Тёрн оверкарта', 'Turn overcard') },
       { id: 'turn_flush_complete', label: tr('Тёрн закрыл флеш', 'Turn completes flush') },
+      { id: 'turn_blank', label: tr('Бланк на тёрне', 'Turn blank') },
       { id: 'river_flush_complete', label: tr('Ривер закрыл флеш', 'River completes flush') },
+      { id: 'river_blank', label: tr('Бланк на ривере', 'River blank') },
     ],
     [tr]
   );

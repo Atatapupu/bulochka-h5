@@ -43,9 +43,9 @@ pub use pot_report::{
     compute_pot_report, compute_pot_report_with_index, compute_pot_report_with_index_cancellable,
     pot_report_to_dashboard_json, query_cached_pot_hands, query_pot_report_hands,
     query_pot_report_hands_cancellable, CachedPotHand, CachedPotHandIndex, FlopPlayersFilter,
-    NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult, PotHandsSort,
-    PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis, PotTopHand,
-    PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
+    HandStrengthStreet, NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult,
+    PotHandsSort, PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis,
+    PotTopHand, PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };
 pub use query::{
     canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, StackBasis,
@@ -5110,6 +5110,326 @@ mod tests {
             solo_river["HERO_CHECK_RIVER"].opps,
             batched_river["HERO_CHECK_RIVER"].opps
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5050_vm_positions_no_postbb_incomplete_allin_aggr_and_board_texture_axes() {
+        let dir = temp_db_dir("pd_stats_v5050_fixes");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 1. Hand with NO PostBb event (BB all-in on ante), UTG (seat 4, canonical HJ in 5p) limps, Hero CO folds
+        let mut h_no_bb_real = mk_hand(
+            "no_postbb_real",
+            1_740_000_002,
+            Room::Poker888,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "BtnZero", 100 * bb, ""),
+                seat(2, "SbPost", 100 * bb, ""),
+                seat(3, "BbZero", 0, ""),
+                seat(4, "LimperHJ", 100 * bb, ""),
+                seat(5, "HeroCO", 100 * bb, "Ks Qd"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 10_000),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Collect, 10_000),
+            ],
+            "",
+            0,
+        );
+        // Set LimperHJ as Hj, HeroCO as Co
+        h_no_bb_real.players[3].rec.position = pd_model::Position::Hj as u8;
+        h_no_bb_real.players[4].rec.position = pd_model::Position::Co as u8;
+
+        // 2. Incomplete all-in raise by SB over HeroCO's open -> aggr_seat must update to SB!
+        let mut h_inc_ai = mk_hand(
+            "inc_allin_aggr",
+            1_740_000_003,
+            Room::Poker888,
+            GameFormat::Mtt,
+            bb,
+            vec![
+                seat(1, "BtnAi", 100 * bb, ""),
+                seat(2, "SbShort", 25_300, "Kh 7d"),
+                seat(3, "BbAi", 100 * bb, ""),
+                seat(4, "HeroCO", 100 * bb, "Ad Kc"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(4, Street::Preflop, 20_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::AllIn, 20_300),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 5_300),
+                RawEvent::simple(4, Street::Showdown, ActionKind::Collect, 60_600),
+            ],
+            "Ac 4h Ks Jc 2d",
+            0,
+        );
+        h_inc_ai.players[3].rec.position = pd_model::Position::Co as u8;
+
+        // 3. Flop / Turn / River texture hands for virtual tags & axis-aware grouping:
+        //    - h_ak_unpaired_turn_blank: Ah Kd 7c (A-high rainbow unpaired) + 2s (turn_blank, brings_fd only) + 3h (river_blank)
+        //    - h_king_paired: Ks Kh 4c (K-high paired rainbow) + Qc (turn_pairs? no, Qs = neither overcard nor flush)
+        //    - h_preflop_fold: Hero folds preflop (board_texture_bits == 0) -> must NOT match `unpaired`!
+        let h_ah_blank = mk_hand(
+            "tex_ah_blank",
+            1_740_000_004,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroCO", 100 * bb, "As Qh"),
+                seat(2, "SbTex", 100 * bb, ""),
+                seat(3, "BbTex", 100 * bb, "Jh Th"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Bet, 30_000),
+                RawEvent::simple(3, Street::River, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::River, ActionKind::UncalledReturn, 30_000),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 95_000),
+            ],
+            "Ah Kd 7c 2s 9h",
+            0,
+        );
+        let h_kh_paired_turn_overcard = mk_hand(
+            "tex_kh_paired",
+            1_740_000_005,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroCO", 100 * bb, "Kd Jd"),
+                seat(2, "SbTex2", 100 * bb, ""),
+                seat(3, "BbTex2", 100 * bb, "9c 8c"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 20_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Bet, 40_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::UncalledReturn, 40_000),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 95_000),
+            ],
+            "Ks Kh 4c Ad 9s",
+            0,
+        );
+
+        let h_no_flop_only = mk_hand(
+            "tex_noflop_only",
+            1_740_000_006,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "HeroNoFlop", 100 * bb, "7c 2d"),
+                seat(2, "SbNf", 100 * bb, ""),
+                seat(3, "BbNf", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 10_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands(
+            "v5050_tests.txt",
+            vec![
+                h_no_bb_real,
+                h_inc_ai,
+                h_ah_blank,
+                h_kh_paired_turn_overcard,
+                h_no_flop_only,
+            ],
+            vec![],
+        )
+        .unwrap();
+        let hero_id = db
+            .resolve_player_id(Room::Poker888, "HeroCO")
+            .unwrap()
+            .unwrap();
+        let tex_hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroCO")
+            .unwrap()
+            .unwrap();
+        let noflop_hero_id = db
+            .resolve_player_id(Room::PokerStars, "HeroNoFlop")
+            .unwrap()
+            .unwrap();
+
+        let mut reg = StatRegistry::new();
+        // Stat 1 (Step 2): Hero CO folds vs EP..CO limp when BB posted 0
+        let mut iso_pat = LinePattern::parse_dsl("pre:O1.c", Some(Street::Preflop), LineAnchor::Suffix).unwrap();
+        iso_pat.steps[0].position_mask = Some(
+            pos_bit(pd_model::Position::Utg)
+                | pos_bit(pd_model::Position::Utg1)
+                | pos_bit(pd_model::Position::Utg2)
+                | pos_bit(pd_model::Position::Lj)
+                | pos_bit(pd_model::Position::Hj)
+                | pos_bit(pd_model::Position::Co),
+        );
+        let iso_vs_hj = PlainStatDef::freq(
+            "ISO_VS_HJ_NO_POSTBB",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(pd_model::Position::Co)),
+                Pred::LineMatch(iso_pat),
+            ]),
+            Pred::ActionIs(ActionMask::RAISE),
+            "ISO vs EP-CO limp without PostBb",
+        );
+        // Stat 2 (Step 3): Hero opens then calls incomplete all-in raise from SB|BB with AggrPosIn
+        let mut inc_pat = LinePattern::parse_dsl("pre:H.r -> pre:O1.r", Some(Street::Preflop), LineAnchor::Suffix).unwrap();
+        inc_pat.steps[1].position_mask =
+            Some(pos_bit(pd_model::Position::Sb) | pos_bit(pd_model::Position::Bb));
+        let call_vs_sb_bb = PlainStatDef::freq(
+            "CALL_VS_INC_ALLIN_SB_BB",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::AggrPosIn(pos_bit(pd_model::Position::Sb) | pos_bit(pd_model::Position::Bb)),
+                Pred::LineMatch(inc_pat),
+            ]),
+            Pred::ActionIs(ActionMask::CALL),
+            "Call vs incomplete allin raise from SB|BB",
+        );
+        // Stat 3 (Step 7): Axis-aware OR on A-high / K-high, plus unpaired virtual tag
+        let axis_or = build_plain_stat_from_spec(
+            &serde_json::from_value(serde_json::json!({
+                "id": "TEX_AK_OR",
+                "scope": "Flop",
+                "board_textures": ["ace_high", "king_high"],
+                "action_kinds": ["bet"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let axis_unpaired = build_plain_stat_from_spec(
+            &serde_json::from_value(serde_json::json!({
+                "id": "TEX_AK_UNPAIRED_RAINBOW",
+                "scope": "Flop",
+                "board_textures": ["ace_high", "king_high", "rainbow", "two_tone", "unpaired", "not_monotone"],
+                "action_kinds": ["bet"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let turn_blank_bet = build_plain_stat_from_spec(
+            &serde_json::from_value(serde_json::json!({
+                "id": "TEX_TURN_BLANK",
+                "scope": "Turn",
+                "board_textures": ["turn_blank"],
+                "action_kinds": ["check"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let river_blank_bet = build_plain_stat_from_spec(
+            &serde_json::from_value(serde_json::json!({
+                "id": "TEX_RIVER_BLANK",
+                "scope": "River",
+                "board_textures": ["river_blank"],
+                "action_kinds": ["bet"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Preflop-only hand must NEVER falsely match `unpaired`
+        let preflop_never_unpaired = build_plain_stat_from_spec(
+            &serde_json::from_value(serde_json::json!({
+                "id": "TEX_NOFLOP_UNPAIRED",
+                "scope": "Preflop",
+                "board_textures": ["unpaired"],
+                "action_kinds": ["fold"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        reg.register_plain(iso_vs_hj);
+        reg.register_plain(call_vs_sb_bb);
+        reg.register_plain(axis_or);
+        reg.register_plain(axis_unpaired);
+        reg.register_plain(turn_blank_bet);
+        reg.register_plain(river_blank_bet);
+        reg.register_plain(preflop_never_unpaired);
+
+        let r_888 = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["ISO_VS_HJ_NO_POSTBB", "CALL_VS_INC_ALLIN_SB_BB"],
+        )
+        .unwrap();
+        assert_eq!(r_888["ISO_VS_HJ_NO_POSTBB"].opps, 1, "PostBb[0] must infer LimperHJ=HJ");
+        assert_eq!(r_888["ISO_VS_HJ_NO_POSTBB"].actions, 0);
+        assert_eq!(r_888["CALL_VS_INC_ALLIN_SB_BB"].opps, 1, "incomplete all-in SB must set aggr_seat=SB");
+        assert_eq!(r_888["CALL_VS_INC_ALLIN_SB_BB"].actions, 1);
+
+        let r_tex = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(tex_hero_id),
+            &QueryFilter::default(),
+            &[
+                "TEX_AK_OR",
+                "TEX_AK_UNPAIRED_RAINBOW",
+                "TEX_TURN_BLANK",
+                "TEX_RIVER_BLANK",
+                "TEX_NOFLOP_UNPAIRED",
+            ],
+        )
+        .unwrap();
+        assert_eq!(r_tex["TEX_AK_OR"].actions, 2, "ace_high + king_high in default mode must OR within axis");
+        assert_eq!(r_tex["TEX_AK_UNPAIRED_RAINBOW"].actions, 1, "unpaired excludes Ks Kh 4c");
+        assert_eq!(r_tex["TEX_TURN_BLANK"].opps, 1, "2s turn on AhKd7c is blank, Ad on KsKh4c is overcard");
+        assert_eq!(r_tex["TEX_TURN_BLANK"].actions, 1);
+        assert_eq!(r_tex["TEX_RIVER_BLANK"].actions, 1, "3h river on AhKd7c2s is blank");
+
+        let r_noflop = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(noflop_hero_id),
+            &QueryFilter::default(),
+            &["TEX_NOFLOP_UNPAIRED"],
+        )
+        .unwrap();
+        assert_eq!(r_noflop["TEX_NOFLOP_UNPAIRED"].opps, 0, "preflop fold with no flop must never match unpaired");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

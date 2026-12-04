@@ -413,7 +413,9 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                 : null;
             const seatTooltip =
               s.live_stats && s.live_stats.hands > 0 && vpip != null && pfr != null
-                ? `${dispName(s.player_name)} · VPIP ${vpip}% / PFR ${pfr}% (${s.live_stats.hands} ${tr('рук', 'hands')})`
+                ? `${dispName(s.player_name)} · ${
+                    s.live_stats.game_type ? `${s.live_stats.game_type} · ` : ''
+                  }VPIP ${vpip}% / PFR ${pfr}% (${s.live_stats.hands} ${tr('рук', 'hands')})`
                 : dispName(s.player_name);
             return (
               <div

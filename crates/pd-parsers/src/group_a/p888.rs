@@ -454,19 +454,17 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     }
 
     // Short-BB all-in header corruption repair (`fix-888-raw.mjs` logic)
-    // AND HisHands 2026 MTT corrupted SB header repair (e.g. header `600/2500` when non-short SB actually posted `1250`).
+    // AND HisHands / 888 MTT lagged-header blind repair:
+    // - when a full-stack BB posts `bb_amt != bb_units`, trust the actual posted BB (e.g. header `30/60` while posts are `20/40`);
+    // - when a full-stack SB posts `sb_amt < bb_units`, trust the actual posted SB (e.g. header `600/2500` while SB posted `1250`).
     let mut fixed_short_bb = false;
-    if let Some((sb_idx, sb_amt)) = sb_post {
-        let sb_stack = seats[sb_idx].starting_stack;
-        let sb_short = sb_stack <= sb_amt.saturating_add(max_ante_posted);
-        if !sb_short && sb_amt > 0 && sb_amt < bb_units && sb_amt != sb_units {
-            sb_units = sb_amt;
-        }
-    }
     if let Some((bb_idx, bb_amt)) = bb_post {
         let bb_stack = seats[bb_idx].starting_stack;
         let is_short_bb =
             bb_stack <= bb_amt.saturating_add(max_ante_posted) || bb_units < sb_units;
+        if !is_short_bb && bb_amt > 0 && bb_amt != bb_units {
+            bb_units = bb_amt;
+        }
         if is_short_bb {
             if let Some((sb_idx, sb_amt)) = sb_post {
                 let sb_stack = seats[sb_idx].starting_stack;
@@ -492,6 +490,13 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     .ok_or(QuarantineReason::InvalidBigBlind)?;
                 fixed_short_bb = true;
             }
+        }
+    }
+    if let Some((sb_idx, sb_amt)) = sb_post {
+        let sb_stack = seats[sb_idx].starting_stack;
+        let sb_short = sb_stack <= sb_amt.saturating_add(max_ante_posted);
+        if !sb_short && sb_amt > 0 && sb_amt < bb_units && sb_amt != sb_units {
+            sb_units = sb_amt;
         }
     }
 

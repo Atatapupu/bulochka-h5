@@ -10,9 +10,10 @@ use pd_antifraud::{
 };
 use pd_stats::{
     compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json, query_cached_pot_hands,
-    query_pot_report_hands_cancellable, FlopPlayersFilter, NetThresholdScope, PotBucketDrill,
-    PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections, PotReportSpec,
-    PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry, TriFilter,
+    query_pot_report_hands_cancellable, FlopPlayersFilter, HandStrengthStreet, NetThresholdScope,
+    PotBucketDrill, PotHandsPageResult, PotHandsSort, PotReportResult, PotReportSections,
+    PotReportSpec, PotReportStackBasis, PotTypeFilter, StasFilterTag, StatDef, StatRegistry,
+    TriFilter,
 };
 use pd_storage::{normalize_folder_path, ResearchRunRecord, ScriptPresetRecord};
 use serde::{Deserialize, Serialize};
@@ -267,7 +268,11 @@ pub async fn list_research_presets(
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
             let rows = cfg.list_script_presets(kind.as_deref())?;
-            let folders = cfg.list_preset_folders()?;
+            let folders = if kind.as_deref() == Some("pots_spot") {
+                cfg.list_spot_folders()?
+            } else {
+                cfg.list_preset_folders()?
+            };
             Ok((rows.into_iter().map(preset_record_to_dto).collect(), folders))
         },
     )
@@ -309,6 +314,7 @@ pub async fn upsert_research_preset(
     let kind = match req.kind.trim().to_ascii_lowercase().as_str() {
         "compare_matrix" | "compare" | "matrix" => "compare_matrix".to_string(),
         "pots_report" | "pots" | "pot_report" => "pots_report".to_string(),
+        "pots_spot" | "my_spot" | "spot" => "pots_spot".to_string(),
         _ => "script".to_string(),
     };
     let script_path = req.script_path.trim().to_string();
@@ -1115,8 +1121,9 @@ fn parse_folder_scope(raw: &str) -> ApiResult<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "presets" | "preset" | "templates" | "template" => Ok("presets"),
         "runs" | "run" | "reports" | "report" => Ok("runs"),
+        "spots" | "spot" | "pots_spot" | "pots_spots" => Ok("spots"),
         other => Err(ApiError::bad_request(format!(
-            "unknown folder scope '{other}' (expected 'presets' or 'runs')"
+            "unknown folder scope '{other}' (expected 'presets', 'runs', or 'spots')"
         ))),
     }
 }
@@ -1126,27 +1133,35 @@ pub async fn list_research_folders(
     Query(q): Query<FolderScopeQuery>,
 ) -> ApiResult<Json<ResearchFoldersResponse>> {
     let scope = parse_folder_scope(&q.scope)?;
-    let folders = if scope == "presets" {
-        let state_cl = state.clone();
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            Ok(cfg.list_preset_folders()?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
-    } else {
-        let (_p, db_arc) = state.active_db()?;
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            Ok(db.list_research_run_folders()?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    let folders = match scope {
+        "presets" | "spots" => {
+            let state_cl = state.clone();
+            let is_spots = scope == "spots";
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let cfg = state_cl
+                    .global_config
+                    .lock()
+                    .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+                Ok(if is_spots {
+                    cfg.list_spot_folders()?
+                } else {
+                    cfg.list_preset_folders()?
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
+        _ => {
+            let (_p, db_arc) = state.active_db()?;
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                Ok(db.list_research_run_folders()?)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
     };
     Ok(Json(ResearchFoldersResponse {
         scope: scope.to_string(),
@@ -1163,27 +1178,35 @@ pub async fn create_research_folder(
     if norm.is_empty() {
         return Err(ApiError::bad_request("folder name cannot be empty"));
     }
-    let folders = if scope == "presets" {
-        let state_cl = state.clone();
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let mut cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            Ok(cfg.create_preset_folder(&norm)?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
-    } else {
-        let (_p, db_arc) = state.active_db()?;
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            Ok(db.create_research_run_folder(&norm)?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    let folders = match scope {
+        "presets" | "spots" => {
+            let state_cl = state.clone();
+            let is_spots = scope == "spots";
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let mut cfg = state_cl
+                    .global_config
+                    .lock()
+                    .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+                Ok(if is_spots {
+                    cfg.create_spot_folder(&norm)?
+                } else {
+                    cfg.create_preset_folder(&norm)?
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
+        _ => {
+            let (_p, db_arc) = state.active_db()?;
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                Ok(db.create_research_run_folder(&norm)?)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
     };
     Ok(Json(ResearchFoldersResponse {
         scope: scope.to_string(),
@@ -1208,27 +1231,35 @@ pub async fn rename_research_folder(
             "cannot move a folder inside its own subfolder",
         ));
     }
-    let folders = if scope == "presets" {
-        let state_cl = state.clone();
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let mut cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            Ok(cfg.rename_preset_folder(&old_norm, &new_norm)?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
-    } else {
-        let (_p, db_arc) = state.active_db()?;
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            Ok(db.rename_research_run_folder(&old_norm, &new_norm)?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    let folders = match scope {
+        "presets" | "spots" => {
+            let state_cl = state.clone();
+            let is_spots = scope == "spots";
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let mut cfg = state_cl
+                    .global_config
+                    .lock()
+                    .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+                Ok(if is_spots {
+                    cfg.rename_spot_folder(&old_norm, &new_norm)?
+                } else {
+                    cfg.rename_preset_folder(&old_norm, &new_norm)?
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
+        _ => {
+            let (_p, db_arc) = state.active_db()?;
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                Ok(db.rename_research_run_folder(&old_norm, &new_norm)?)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
     };
     Ok(Json(ResearchFoldersResponse {
         scope: scope.to_string(),
@@ -1245,27 +1276,35 @@ pub async fn delete_research_folder(
     if norm.is_empty() {
         return Err(ApiError::bad_request("folder path cannot be empty"));
     }
-    let folders = if scope == "presets" {
-        let state_cl = state.clone();
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let mut cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            Ok(cfg.delete_preset_folder(&norm)?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
-    } else {
-        let (_p, db_arc) = state.active_db()?;
-        tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            Ok(db.delete_research_run_folder(&norm)?)
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+    let folders = match scope {
+        "presets" | "spots" => {
+            let state_cl = state.clone();
+            let is_spots = scope == "spots";
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let mut cfg = state_cl
+                    .global_config
+                    .lock()
+                    .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+                Ok(if is_spots {
+                    cfg.delete_spot_folder(&norm)?
+                } else {
+                    cfg.delete_preset_folder(&norm)?
+                })
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
+        _ => {
+            let (_p, db_arc) = state.active_db()?;
+            tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                Ok(db.delete_research_run_folder(&norm)?)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))??
+        }
     };
     Ok(Json(ResearchFoldersResponse {
         scope: scope.to_string(),
@@ -1527,6 +1566,12 @@ pub struct PotsReportRequest {
     #[serde(default)]
     pub stas_tags: Vec<StasFilterTag>,
     #[serde(default)]
+    pub hand_strength_street: HandStrengthStreet,
+    #[serde(default)]
+    pub spot_stat_spec: Option<pd_stats::PlainBuilderSpec>,
+    #[serde(default)]
+    pub spot_stat_match: Option<String>,
+    #[serde(default)]
     pub sections: Option<PotReportSections>,
     #[serde(default)]
     pub top_hands_limit: Option<usize>,
@@ -1602,6 +1647,9 @@ fn pots_report_cache_key(
             spec.vpip_only,
             spec.busted_only,
             &spec.stas_tags,
+            spec.hand_strength_street,
+            &spec.spot_stat_spec,
+            &spec.spot_stat_match,
         ),
     ))
     .unwrap_or_default()
@@ -1668,6 +1716,9 @@ pub async fn compute_pots_report(
             vpip_only: req.vpip_only,
             busted_only: req.busted_only,
             stas_tags: req.stas_tags.clone(),
+            hand_strength_street: req.hand_strength_street,
+            spot_stat_spec: req.spot_stat_spec.clone(),
+            spot_stat_match: req.spot_stat_match.clone(),
             sections: req.sections.clone().unwrap_or_default(),
             top_hands_limit: req.top_hands_limit.unwrap_or(50).min(200),
             max_bucket_sample_hands: req.max_bucket_sample_hands.unwrap_or(40).min(100),
@@ -1817,6 +1868,9 @@ pub async fn compute_pots_report(
                 "vpip_only": req.vpip_only,
                 "busted_only": req.busted_only,
                 "stas_tags": req.stas_tags,
+                "hand_strength_street": req.hand_strength_street,
+                "spot_stat_spec": req.spot_stat_spec,
+                "spot_stat_match": req.spot_stat_match,
                 "sections": spec.sections,
                 "top_hands_limit": spec.top_hands_limit,
             });
@@ -1917,6 +1971,9 @@ pub async fn query_pots_report_hands(
             vpip_only: r.vpip_only,
             busted_only: r.busted_only,
             stas_tags: r.stas_tags.clone(),
+            hand_strength_street: r.hand_strength_street,
+            spot_stat_spec: r.spot_stat_spec.clone(),
+            spot_stat_match: r.spot_stat_match.clone(),
             ..PotReportSpec::default()
         };
         let db = db_arc
@@ -1926,11 +1983,21 @@ pub async fn query_pots_report_hands(
         state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &r.subject)?;
         let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
-        let cached_idx = state_cl
-            .pots_report_index_cache
-            .lock()
-            .ok()
-            .and_then(|mut c| c.get(&pots_key));
+        let can_use_cached = match req.drill.as_ref() {
+            Some(PotBucketDrill::HandStrength { street, .. }) => {
+                *street == spec.hand_strength_street && spec.sections.by_hand_strength
+            }
+            _ => true,
+        };
+        let cached_idx = if can_use_cached {
+            state_cl
+                .pots_report_index_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&pots_key))
+        } else {
+            None
+        };
         if let Some(idx) = cached_idx {
             return Ok(query_cached_pot_hands(
                 &db,

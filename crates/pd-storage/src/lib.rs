@@ -17,9 +17,9 @@ pub use config_store::{
     SETTING_BULOCHKA_SHOW_PROMO, SETTING_DB_SUMMARIES_CACHE, SETTING_H2N_CONFIG_DIR,
     SETTING_HERO_NICK_PRESETS, SETTING_IMPORT_RENAME_HERO_ENABLED,
     SETTING_IMPORT_RENAME_HERO_NICK, SETTING_LAST_DB_PATH, SETTING_LAST_SUBJECT_BY_DB,
-    SETTING_RECENT_DBS, SETTING_RESEARCH_PRESET_FOLDERS, SETTING_SIZING_BUCKETS,
-    SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN, SETTING_UI_LANGUAGE, SETTING_UI_PREFS,
-    SETTING_UI_THEME,
+    SETTING_RECENT_DBS, SETTING_RESEARCH_PRESET_FOLDERS, SETTING_RESEARCH_SPOT_FOLDERS,
+    SETTING_SIZING_BUCKETS, SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN,
+    SETTING_UI_LANGUAGE, SETTING_UI_PREFS, SETTING_UI_THEME,
 };
 pub use dedup::{
     full_hole_card_count, seat_exposed_bit, CardOverlayRec, DedupEntry, DedupReadHandle,
@@ -46,7 +46,7 @@ pub use segment::{
 use error::{atomic_write_file, now_unix_secs};
 use pd_model::{
     compute_hand_dedup_key, compute_tournament_hash, hand_flags, pf_flags, CanonicalHand,
-    EventV2Rec, GameFormat, HandRec, PlayerHandRec, QuarantineReason, Room,
+    EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, QuarantineReason, Room,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -632,6 +632,8 @@ pub struct Database {
     player_cache: Option<HashMap<u8, FastStrMap<u64>>>,
     /// Lazy reverse lookup (`player_id -> (room_id, player_name)`) populated on first `player_name` lookup.
     player_by_id: OnceLock<HashMap<u64, (u8, String)>>,
+    /// Bounded point-lookup cache (`player_id -> Option<(room_id, name)>`) populated lazily by `player_name_owned` / `player_names_batch` without ever loading all players.
+    player_point_cache: RwLock<HashMap<u64, Option<(u8, String)>>>,
     /// In-progress streaming chunked uploads keyed by `upload_id`.
     active_uploads: HashMap<u32, StreamingUploadHandle>,
     /// Lazy cache of live quarantine entry fingerprints to avoid duplicating already-logged broken hands on re-import.
@@ -997,6 +999,7 @@ impl Database {
             tombstoned_uploads,
             player_cache: None,
             player_by_id: OnceLock::new(),
+            player_point_cache: RwLock::new(HashMap::new()),
             active_uploads: HashMap::new(),
             quarantine_seen: None,
             cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
@@ -1243,6 +1246,91 @@ impl Database {
             .get()?
             .get(&player_id)
             .map(|(rid, name)| (Room::from_u8(*rid), name.as_str()))
+    }
+
+    /// Fast bounded O(1) lookup of `(Room, String)` by `player_id`.
+    /// Uses `player_by_id` if already materialized, otherwise hits a bounded SQLite primary-key cache
+    /// (`meta.get_player(player_id)`) without EVER loading millions of rows into memory.
+    #[inline]
+    pub fn player_name_owned(&self, player_id: u64) -> Option<(Room, String)> {
+        if let Some(map) = self.player_by_id.get() {
+            return map
+                .get(&player_id)
+                .map(|(rid, name)| (Room::from_u8(*rid), name.clone()));
+        }
+        if let Ok(guard) = self.player_point_cache.read() {
+            if let Some(cached) = guard.get(&player_id) {
+                return cached
+                    .as_ref()
+                    .map(|(rid, name)| (Room::from_u8(*rid), name.clone()));
+            }
+        }
+        let fetched = self
+            .meta
+            .get_player(player_id)
+            .ok()
+            .flatten()
+            .map(|p| (p.room_id, p.name));
+        if let Ok(mut guard) = self.player_point_cache.write() {
+            if guard.len() >= 65_536 {
+                guard.clear();
+            }
+            guard.insert(player_id, fetched.clone());
+        }
+        fetched.map(|(rid, name)| (Room::from_u8(rid), name))
+    }
+
+    /// Batch O(K) lookup of `(Room, String)` for a slice of `player_id`s without loading the full `players` table.
+    pub fn player_names_batch(&self, player_ids: &[u64]) -> HashMap<u64, (Room, String)> {
+        let mut out = HashMap::new();
+        if player_ids.is_empty() {
+            return out;
+        }
+        if let Some(map) = self.player_by_id.get() {
+            for &pid in player_ids {
+                if let Some((rid, name)) = map.get(&pid) {
+                    out.insert(pid, (Room::from_u8(*rid), name.clone()));
+                }
+            }
+            return out;
+        }
+        let mut misses = Vec::new();
+        if let Ok(guard) = self.player_point_cache.read() {
+            for &pid in player_ids {
+                if pid == 0 {
+                    continue;
+                }
+                match guard.get(&pid) {
+                    Some(Some((rid, name))) => {
+                        out.insert(pid, (Room::from_u8(*rid), name.clone()));
+                    }
+                    Some(None) => {}
+                    None => misses.push(pid),
+                }
+            }
+        } else {
+            misses.extend(player_ids.iter().copied().filter(|&p| p > 0));
+        }
+        misses.sort_unstable();
+        misses.dedup();
+        if misses.is_empty() {
+            return out;
+        }
+        let fetched = self.meta.get_players_batch(&misses).unwrap_or_default();
+        let mut fetched_map: HashMap<u64, (u8, String)> = HashMap::with_capacity(fetched.len());
+        for p in fetched {
+            out.insert(p.player_id, (Room::from_u8(p.room_id), p.name.clone()));
+            fetched_map.insert(p.player_id, (p.room_id, p.name));
+        }
+        if let Ok(mut guard) = self.player_point_cache.write() {
+            if guard.len() + misses.len() >= 65_536 {
+                guard.clear();
+            }
+            for pid in misses {
+                guard.insert(pid, fetched_map.get(&pid).cloned());
+            }
+        }
+        out
     }
 
     fn ensure_player_cache_loaded(&mut self) -> Result<()> {
@@ -1745,7 +1833,13 @@ impl Database {
                 for (rid, name, pid) in resolved {
                     cache.entry(rid).or_default().insert(name.clone(), pid);
                     if let Some(by_id) = self.player_by_id.get_mut() {
-                        by_id.insert(pid, (rid, name));
+                        by_id.insert(pid, (rid, name.clone()));
+                    }
+                    if let Ok(mut pt) = self.player_point_cache.write() {
+                        if pt.len() >= 65_536 {
+                            pt.clear();
+                        }
+                        pt.insert(pid, Some((rid, name)));
                     }
                 }
             }
@@ -2170,13 +2264,42 @@ impl Database {
         }
     }
 
-    fn for_each_player_hand_control<F>(&self, player_id: u64, mut f: F)
-    where
+    /// Union of `header.game_mask` across all non-tombstoned segments containing `player_id`.
+    /// Uses O(log P) CSR binary searches in memory (0 disk scans!). Returns `u32::MAX` if a segment
+    /// containing `player_id` has an unpopulated (`0`) legacy `game_mask`.
+    pub fn player_segments_game_mask(&self, player_id: u64) -> u32 {
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut mask = 0u32;
+        for seg in &self.segments {
+            let hdr = seg.header();
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                continue;
+            }
+            if seg.player_csr_entry(player_id).is_some() {
+                if hdr.game_mask == 0 {
+                    return u32::MAX;
+                }
+                mask |= hdr.game_mask;
+            }
+        }
+        mask
+    }
+
+    fn for_each_player_hand_control<F>(
+        &self,
+        player_id: u64,
+        game_type_filter: Option<GameType>,
+        mut f: F,
+    ) where
         F: FnMut(PlayerHandItem<'_>) -> bool,
     {
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let has_overlays = self.dedup.has_live_overlays(&self.tombstoned_uploads);
         let mut keep_going = true;
+        let gt_filter = game_type_filter.map(|g| (g as u8, 1u32 << (g as u8)));
 
         for seg in &self.segments {
             if !keep_going {
@@ -2189,6 +2312,11 @@ impl Database {
             {
                 continue;
             }
+            if let Some((_, gt_bit)) = gt_filter {
+                if hdr.game_mask != 0 && (hdr.game_mask & gt_bit) == 0 {
+                    continue;
+                }
+            }
             let seg_id = hdr.segment_id;
             let hands = seg.hands();
             seg.for_each_player_hand_rec(player_id, |raw_rec| {
@@ -2198,11 +2326,16 @@ impl Database {
                 if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
                     return;
                 }
-                let mut rec = raw_rec;
-                if has_overlays {
-                    self.dedup.apply_overlay(&mut rec, &self.tombstoned_uploads);
-                }
-                if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
+                if let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) {
+                    if let Some((gt_u8, _)) = gt_filter {
+                        if hand.game_type != gt_u8 {
+                            return;
+                        }
+                    }
+                    let mut rec = raw_rec;
+                    if has_overlays {
+                        self.dedup.apply_overlay(&mut rec, &self.tombstoned_uploads);
+                    }
                     seg.with_hand_events(hand, |events| {
                         keep_going = f(PlayerHandItem {
                             player: rec,
@@ -2222,7 +2355,19 @@ impl Database {
     where
         F: FnMut(PlayerHandItem<'_>),
     {
-        self.for_each_player_hand_control(player_id, |item| {
+        self.for_each_player_hand_control(player_id, None, |item| {
+            f(item);
+            true
+        });
+    }
+
+    /// Tight bounded-RAM callback scan over all live hands for `player_id` matching a single `GameType`,
+    /// skipping segments whose `header.game_mask` contains zero hands of that discipline.
+    pub fn for_each_player_hand_game<F>(&self, player_id: u64, game_type: GameType, mut f: F)
+    where
+        F: FnMut(PlayerHandItem<'_>),
+    {
+        self.for_each_player_hand_control(player_id, Some(game_type), |item| {
             f(item);
             true
         });
@@ -2238,7 +2383,7 @@ impl Database {
         F: FnMut(PlayerHandItem<'_>) -> std::result::Result<(), E>,
     {
         let mut err: Option<E> = None;
-        self.for_each_player_hand_control(player_id, |item| match f(item) {
+        self.for_each_player_hand_control(player_id, None, |item| match f(item) {
             Ok(()) => true,
             Err(e) => {
                 err = Some(e);
@@ -7601,5 +7746,69 @@ mod tests {
 
     fn write_pod_for_test(path: &Path, vals: &[u64]) {
         fs::write(path, bytemuck::cast_slice(vals)).unwrap();
+    }
+
+    #[test]
+    fn v5050_point_player_lookup_and_nocase_index_plan() {
+        let dir = TempDbDir::new("pd_storage_v5050_player_lookup");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+        let pid = db
+            .meta
+            .ensure_players_batch(&[(Room::PokerStars as u8, "HeroPointTest".to_string())])
+            .unwrap()[0]
+            .2;
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, "heropointtest").unwrap(),
+            Some(pid)
+        );
+        assert_eq!(
+            db.resolve_player_id(Room::PokerStars, "MissingAliasNick").unwrap(),
+            None
+        );
+
+        // Read-only reopen: verify `player_name_owned` and `player_names_batch` do NOT materialize `player_by_id`!
+        drop(db);
+        let ro = Database::open_read_only(&dir.0).unwrap();
+        assert!(ro.player_by_id.get().is_none());
+        assert_eq!(
+            ro.player_name_owned(pid),
+            Some((Room::PokerStars, "HeroPointTest".to_string()))
+        );
+        assert!(
+            ro.player_by_id.get().is_none(),
+            "player_name_owned must NEVER call load_all_players()"
+        );
+        let batch = ro.player_names_batch(&[pid, 999_999]);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(
+            batch.get(&pid),
+            Some(&(Room::PokerStars, "HeroPointTest".to_string()))
+        );
+        assert!(ro.player_by_id.get().is_none());
+
+        // Verify EXPLAIN QUERY PLAN uses `idx_players_name_nocase` with `+room_id = ?1`.
+        let conn = rusqlite::Connection::open_with_flags(
+            dir.path().join("meta.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut plan = String::new();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT player_id FROM players WHERE +room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+            )
+            .unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params![Room::PokerStars as i64, "MissingAliasNick"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap();
+        for r in rows {
+            plan.push_str(&r.unwrap());
+        }
+        assert!(
+            plan.contains("idx_players_name_nocase"),
+            "expected idx_players_name_nocase in plan, got: {plan}"
+        );
     }
 }

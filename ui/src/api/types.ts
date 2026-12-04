@@ -1243,6 +1243,7 @@ export interface HandSeatDto {
     hands: number;
     vpip_pct: number | null;
     pfr_pct: number | null;
+    game_type?: string | null;
   } | null;
 }
 
@@ -1510,7 +1511,7 @@ export interface ResearchRunDetail extends ResearchRunSummary {
 export interface ResearchPresetDto {
   preset_id: number;
   name: string;
-  kind: 'script' | 'compare_matrix' | 'pots_report' | string;
+  kind: 'script' | 'compare_matrix' | 'pots_report' | 'pots_spot' | string;
   script_path: string;
   params: Record<string, unknown>;
   description: string;
@@ -1523,7 +1524,7 @@ export interface ResearchPresetDto {
 
 export interface UpsertResearchPresetRequest {
   name: string;
-  kind?: 'script' | 'compare_matrix' | 'pots_report';
+  kind?: 'script' | 'compare_matrix' | 'pots_report' | 'pots_spot';
   script_path?: string;
   params?: Record<string, unknown>;
   description?: string;
@@ -1531,7 +1532,7 @@ export interface UpsertResearchPresetRequest {
   embed_script_code?: boolean;
 }
 
-export type ResearchFolderScope = 'presets' | 'runs';
+export type ResearchFolderScope = 'presets' | 'runs' | 'spots';
 
 export interface ResearchFoldersResponse {
   scope: ResearchFolderScope;
@@ -1572,12 +1573,15 @@ export type PotHandsSort =
   | 'invested_desc'
   | 'invested_asc';
 
+export type HandStrengthStreet = 'last' | 'flop' | 'turn' | 'river';
+
 export type PotBucketDrill =
   | { kind: 'position'; position: string }
   | { kind: 'stack_bucket'; min_bb?: number | null; max_bb?: number | null }
   | { kind: 'pot_bucket'; min_bb?: number | null; max_bb?: number | null }
   | { kind: 'stas_tag'; tag: StasFilterTag }
-  | { kind: 'pot_type_row'; key: string };
+  | { kind: 'pot_type_row'; key: string }
+  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet };
 
 export interface PotHandsPageResult {
   eval_ms: number;
@@ -1596,6 +1600,7 @@ export interface PotReportSections {
   by_pot_size: boolean;
   by_pot_type: boolean;
   by_stas_filters: boolean;
+  by_hand_strength?: boolean;
   top_hands: boolean;
 }
 
@@ -1623,6 +1628,9 @@ export interface PotsReportRequest {
   vpip_only?: boolean;
   busted_only?: boolean;
   stas_tags?: StasFilterTag[];
+  hand_strength_street?: HandStrengthStreet;
+  spot_stat_spec?: Record<string, unknown> | null;
+  spot_stat_match?: 'act' | 'opp' | null;
   sections?: PotReportSections;
   top_hands_limit?: number;
   max_bucket_sample_hands?: number;
@@ -1743,6 +1751,7 @@ export interface PotReportResult {
   by_pot_size: PotBucketRow[];
   by_pot_type: PotBucketRow[];
   by_stas_filters: PotBucketRow[];
+  by_hand_strength?: PotBucketRow[];
   top_won: PotTopHand[];
   top_lost: PotTopHand[];
   largest_pots: PotTopHand[];

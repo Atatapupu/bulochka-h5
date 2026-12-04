@@ -24,7 +24,7 @@ interface TreeNode<T extends FolderTreeItem<TId>, TId extends string | number = 
 }
 
 interface ResearchFolderTreeProps<T extends FolderTreeItem<TId>, TId extends string | number = T['id']> {
-  scope: 'presets' | 'runs' | 'study-sets';
+  scope: 'presets' | 'runs' | 'study-sets' | 'spots';
   folders: string[];
   items: T[];
   renderItem: (item: T) => React.ReactNode;

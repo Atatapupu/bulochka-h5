@@ -449,6 +449,7 @@ pub struct MetaStore {
     has_db_settings_table: bool,
     has_player_summary_table: bool,
     has_bulochka_study_tables: bool,
+    has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
 }
 
@@ -531,6 +532,14 @@ impl MetaStore {
             )
             .optional()?
             .is_some();
+        let has_name_nocase_idx = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_players_name_nocase' LIMIT 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
         Ok(Self {
             conn: Mutex::new(conn),
             has_research_folder_col,
@@ -538,6 +547,7 @@ impl MetaStore {
             has_db_settings_table,
             has_player_summary_table,
             has_bulochka_study_tables,
+            has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
         })
     }
@@ -1045,9 +1055,17 @@ impl MetaStore {
         if trimmed.is_empty() {
             return Ok(None);
         }
+        // Prefixing `room_id` with `+` disables `sqlite_autoindex_players_1 (room_id=?)` so SQLite
+        // jumps straight to `idx_players_name_nocase (name COLLATE NOCASE)` and post-filters `room_id`
+        // instead of scanning all players in the room on missing/differently-cased alias nicks.
+        let nocase_sql = if self.has_name_nocase_idx {
+            "SELECT player_id FROM players WHERE +room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1"
+        } else {
+            "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1"
+        };
         let pid: Option<i64> = conn
             .query_row(
-                "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1",
+                nocase_sql,
                 params![room_id as i64, trimmed],
                 |r| r.get(0),
             )
@@ -1071,6 +1089,46 @@ impl MetaStore {
             )
             .optional()
             .map_err(StorageError::Sqlite)
+    }
+
+    /// Batch point lookup by primary key (`player_id IN (...)`) without loading the full `players` table.
+    pub fn get_players_batch(&self, player_ids: &[u64]) -> Result<Vec<PlayerInfo>> {
+        if player_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pids: Vec<u64> = player_ids.iter().copied().filter(|&p| p > 0).collect();
+        if pids.is_empty() {
+            return Ok(Vec::new());
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        let conn = self.conn();
+        let mut out = Vec::with_capacity(pids.len());
+        for chunk in pids.chunks(400) {
+            let phs = (0..chunk.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let vals: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&p| rusqlite::types::Value::Integer(p as i64))
+                .collect();
+            let sql = format!(
+                "SELECT player_id, room_id, name FROM players WHERE player_id IN ({phs})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(PlayerInfo {
+                    player_id: r.get::<_, i64>(0)? as u64,
+                    room_id: r.get::<_, i64>(1)? as u8,
+                    name: r.get(2)?,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        Ok(out)
     }
 
     pub fn count_players(&self) -> Result<u64> {

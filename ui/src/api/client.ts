@@ -799,7 +799,7 @@ export const api = {
       signal,
     }),
 
-  listResearchPresets: (kind?: 'script' | 'compare_matrix' | 'pots_report') =>
+  listResearchPresets: (kind?: 'script' | 'compare_matrix' | 'pots_report' | 'pots_spot') =>
     requestJson<{ presets: ResearchPresetDto[]; folders: string[] }>(
       `/api/research/presets${buildQuery({ kind })}`
     ),

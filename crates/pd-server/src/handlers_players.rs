@@ -7,7 +7,7 @@ use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_h2n::{scan_h2n3_aliases_dir, scan_h2n3_config, CatalogAliasEntry};
-use pd_model::{pf_flags, ActionKind, Currency, EventV2Rec, Room, Street, UNIT_SCALE};
+use pd_model::{pf_flags, ActionKind, Currency, EventV2Rec, GameType, Room, Street, UNIT_SCALE};
 use pd_stats::{StatEngine, Subject};
 use pd_storage::{AliasRecord, CohortRecord, Database, PlayerSummaryQuery, PlayerSummaryRecord};
 use rayon::prelude::*;
@@ -184,6 +184,24 @@ pub fn aggregate_all_player_quick_stats_cancellable(
     Ok(map)
 }
 
+#[inline]
+fn accumulate_quick_stats_item(st: &mut PlayerQuickStats, item: pd_storage::PlayerHandItem<'_>) {
+    let bb = item.hand.bb_units.max(1) as f64;
+    let (acted, vpip, pfr) = preflop_acted_vpip_pfr(item.events, item.player.seat_idx);
+    st.hands += 1;
+    if acted {
+        st.vpip_opps += 1;
+        if vpip {
+            st.vpip_acts += 1;
+        }
+        if pfr {
+            st.pfr_acts += 1;
+        }
+    }
+    st.net_bb += (item.player.net_units as f64) / bb;
+    st.ev_bb += (item.player.ev_net_units as f64) / bb;
+}
+
 pub fn quick_stats_for_player(db: &Database, player_id: u64) -> PlayerQuickStats {
     // O(1) lookup from incremental `meta.sqlite::player_summary` (< 0.1 ms even on 90M hands!)
     if let Ok(Some(summary)) = db.get_player_summary(player_id) {
@@ -194,21 +212,28 @@ pub fn quick_stats_for_player(db: &Database, player_id: u64) -> PlayerQuickStats
     }
 
     let mut st = PlayerQuickStats::default();
-    db.for_each_player_hand(player_id, |item| {
-        let bb = item.hand.bb_units.max(1) as f64;
-        let (acted, vpip, pfr) = preflop_acted_vpip_pfr(item.events, item.player.seat_idx);
-        st.hands += 1;
-        if acted {
-            st.vpip_opps += 1;
-            if vpip {
-                st.vpip_acts += 1;
-            }
-            if pfr {
-                st.pfr_acts += 1;
-            }
-        }
-        st.net_bb += (item.player.net_units as f64) / bb;
-        st.ev_bb += (item.player.ev_net_units as f64) / bb;
+    db.for_each_player_hand(player_id, |item| accumulate_quick_stats_item(&mut st, item));
+    st
+}
+
+/// Discipline-scoped quick stats for `player_id` (used by Replayer seat tooltips so mixed NLH + PLO4
+/// databases never blend VPIP/PFR across disciplines, while single-discipline DBs stay O(1) via `player_summary`).
+pub fn quick_stats_for_player_game(
+    db: &Database,
+    player_id: u64,
+    game_type: GameType,
+) -> PlayerQuickStats {
+    let seg_mask = db.player_segments_game_mask(player_id);
+    let gt_bit = 1u32 << (game_type as u8);
+    if seg_mask == 0 {
+        return PlayerQuickStats::default();
+    }
+    if (seg_mask & !gt_bit) == 0 {
+        return quick_stats_for_player(db, player_id);
+    }
+    let mut st = PlayerQuickStats::default();
+    db.for_each_player_hand_game(player_id, game_type, |item| {
+        accumulate_quick_stats_item(&mut st, item);
     });
     st
 }
@@ -477,7 +502,7 @@ fn alias_record_to_dto_cached(
         for item in arr {
             if let Some(pid) = item.as_u64() {
                 let (room_s, pname, rid, resolved_pid, hands) = match db_opt {
-                    Some(db) => match db.player_name(pid) {
+                    Some(db) => match db.player_name_owned(pid) {
                         Some((r, n)) => {
                             let h = member_hands_in_db_cached(
                                 db,
@@ -492,7 +517,7 @@ fn alias_record_to_dto_cached(
                             }
                             (
                                 Some(r.as_str().to_string()),
-                                Some(n.to_string()),
+                                Some(n),
                                 Some(r as u8),
                                 Some(pid),
                                 Some(h),
@@ -547,10 +572,10 @@ fn alias_record_to_dto_cached(
                                 None
                             }
                         } else if let Some(p) = stored_pid {
-                            if let Some((r, n)) = db.player_name(p) {
+                            if let Some((r, n)) = db.player_name_owned(p) {
                                 rid_opt.get_or_insert(r as u8);
                                 room_s.get_or_insert_with(|| r.as_str().to_string());
-                                pname.get_or_insert_with(|| n.to_string());
+                                pname.get_or_insert(n);
                                 Some(p)
                             } else {
                                 None
@@ -559,10 +584,12 @@ fn alias_record_to_dto_cached(
                             None
                         };
                         if let Some(p) = pid {
-                            if let Some((r, n)) = db.player_name(p) {
-                                rid_opt.get_or_insert(r as u8);
-                                room_s.get_or_insert_with(|| r.as_str().to_string());
-                                pname.get_or_insert_with(|| n.to_string());
+                            if rid_opt.is_none() || pname.is_none() || room_s.is_none() {
+                                if let Some((r, n)) = db.player_name_owned(p) {
+                                    rid_opt.get_or_insert(r as u8);
+                                    room_s.get_or_insert_with(|| r.as_str().to_string());
+                                    pname.get_or_insert(n);
+                                }
                             }
                             let h = member_hands_in_db_cached(
                                 db,
@@ -763,9 +790,9 @@ pub async fn upsert_alias(
                         pid = db.resolve_player_id(r, n)?;
                     }
                 } else if let Some(p) = pid {
-                    if let Some((r, n)) = db.player_name(p) {
+                    if let Some((r, n)) = db.player_name_owned(p) {
                         room_id.get_or_insert(r as u8);
-                        pname.get_or_insert_with(|| n.to_string());
+                        pname.get_or_insert(n);
                     }
                 }
             }

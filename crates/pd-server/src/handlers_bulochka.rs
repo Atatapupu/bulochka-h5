@@ -561,7 +561,7 @@ fn subject_matches_cabinet_owner(
             for r in rows {
                 if r.hero_player_id > 0 && r.source != "evaluate" {
                     effective_pids.insert(r.hero_player_id);
-                    if let Some((_, nm)) = db.player_name(r.hero_player_id) {
+                    if let Some((_, nm)) = db.player_name_owned(r.hero_player_id) {
                         let lc = nm.trim().to_ascii_lowercase();
                         if !lc.is_empty() {
                             effective_nicks_lower.insert(lc);
@@ -585,7 +585,7 @@ fn subject_matches_cabinet_owner(
             subject_nicks_lc.push(hn.to_ascii_lowercase());
         }
         for &pid in hero_pids {
-            if let Some((_, nm)) = db.player_name(pid) {
+            if let Some((_, nm)) = db.player_name_owned(pid) {
                 let lc = nm.trim().to_ascii_lowercase();
                 if !lc.is_empty() {
                     subject_nicks_lc.push(lc);
@@ -988,7 +988,7 @@ pub fn migrate_live_db_study_data_if_needed(
         }
     }
 
-    let resolve_name = |pid: u64| db.player_name(pid).map(|(_, n)| n.to_string());
+    let resolve_name = |pid: u64| db.player_name_owned(pid).map(|(_, n)| n.to_string());
     let mut snap_cache: HashMap<(u64, u64, bool), HandSnapshot> = HashMap::new();
     let mut get_snap = |uid: u64, pid: u64, room_hid: Option<&str>, include_raw: bool| -> HandSnapshot {
         if let Some(s) = snap_cache.get(&(uid, pid, include_raw)) {
@@ -1412,7 +1412,7 @@ fn build_cabinet_mistake_record(
                         .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2));
                     if let Some(hp) = hero_p {
                         if hero_nick.is_empty() {
-                            if let Some((_, nm)) = db.player_name(hp.player_id) {
+                            if let Some((_, nm)) = db.player_name_owned(hp.player_id) {
                                 hero_nick = nm.trim().to_string();
                             }
                         }
@@ -2285,7 +2285,7 @@ pub fn format_hand_as_ps_tournament_utc(
     hero_player_id: u64,
 ) -> Option<(String, String, String)> {
     format_hand_as_ps_tournament_utc_with_names(stored, hero_player_id, |pid| {
-        db.player_name(pid).map(|(_, n)| n.to_string())
+        db.player_name_owned(pid).map(|(_, n)| n.to_string())
     })
 }
 
@@ -2687,7 +2687,7 @@ fn compute_hand_eligibility(
             .any(|e| e.actor_seat == p.seat_idx && ActionKind::from_u8(e.action).is_decision())
     });
     let hero_player_id = hero_rec.map(|p| p.player_id);
-    let hero_nick = hero_player_id.and_then(|pid| db.player_name(pid).map(|(_, n)| n.to_string()));
+    let hero_nick = hero_player_id.and_then(|pid| db.player_name_owned(pid).map(|(_, n)| n.to_string()));
     let age_minutes = ((now_unix_secs() - h.timestamp_utc) / 60).max(0);
     let too_fresh_rta = (age_minutes as u64) < min_age_minutes;
 
@@ -2919,7 +2919,7 @@ pub(crate) async fn evaluate_hand_remote_and_save(
                 None,
                 &db_key_cl,
                 true,
-                |pid| db.player_name(pid).map(|(_, n)| n.to_string()),
+                |pid| db.player_name_owned(pid).map(|(_, n)| n.to_string()),
             );
             let mut carry: Option<ExistingEvalCarry> = None;
             if let Some(existing) = db.get_bulochka_hand_eval(hand_uid, Some(hero_pid))? {
@@ -4244,7 +4244,7 @@ fn resolve_hero_pids(
     let (subj, label) = resolve_subject_global(state, db, spec)?;
     match subj {
         Subject::SinglePlayer(pid) => {
-            let nick = db.player_name(pid).map(|(_, n)| n.to_string());
+            let nick = db.player_name_owned(pid).map(|(_, n)| n.to_string());
             Ok((vec![pid], label, nick))
         }
         Subject::Alias { members, .. } => {
@@ -4253,7 +4253,7 @@ fn resolve_hero_pids(
             pids.dedup();
             let nick = pids
                 .first()
-                .and_then(|pid| db.player_name(*pid).map(|(_, n)| n.to_string()));
+                .and_then(|pid| db.player_name_owned(*pid).map(|(_, n)| n.to_string()));
             Ok((pids, label, nick))
         }
         Subject::Cohort { mut player_ids, .. } => {
@@ -4261,7 +4261,7 @@ fn resolve_hero_pids(
             player_ids.dedup();
             let nick = player_ids
                 .first()
-                .and_then(|pid| db.player_name(*pid).map(|(_, n)| n.to_string()));
+                .and_then(|pid| db.player_name_owned(*pid).map(|(_, n)| n.to_string()));
             Ok((player_ids, label, nick))
         }
         Subject::AllPlayers | Subject::RoomFilter(_) => Ok((Vec::new(), label, None)),
@@ -5471,7 +5471,7 @@ fn resolve_hero_pid_in_hand(
         if let Some(nick) = hero_nick.filter(|s| !s.trim().is_empty()) {
             let needle = nick.trim();
             if let Some(p) = players.iter().find(|p| {
-                db.player_name(p.player_id)
+                db.player_name_owned(p.player_id)
                     .is_some_and(|(_, n)| n.eq_ignore_ascii_case(needle))
             }) {
                 return p.player_id;
@@ -5612,7 +5612,7 @@ fn persist_remote_mistakes_into_db(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(String::from)
-                    .or_else(|| db.player_name(hero_pid).map(|(_, n)| n.to_string()))
+                    .or_else(|| db.player_name_owned(hero_pid).map(|(_, n)| n.to_string()))
                     .unwrap_or_default();
                 let slot = matched_heroes.entry(hero_pid).or_default();
                 if slot.is_empty() && !nick.is_empty() {
@@ -6847,7 +6847,7 @@ pub async fn list_vychitka_mistakes(
                         .find(|p| p.player_id == rec.hero_player_id)
                         .or_else(|| players.iter().find(|p| p.hole_len >= 2));
                     let hn = p_rec
-                        .and_then(|p| db.player_name(p.player_id).map(|(_, n)| n.to_string()))
+                        .and_then(|p| db.player_name_owned(p.player_id).map(|(_, n)| n.to_string()))
                         .unwrap_or_else(|| "Hero".to_string());
                     let pos = p_rec
                         .map(|p| Position::from_u8(p.position).as_str().to_string())
@@ -7268,7 +7268,7 @@ pub async fn mark_vychitka_mistake(
                         .or_else(|| eval_rec.as_ref().map(|e| e.hero_player_id))
                         .unwrap_or(0);
                     let hero_nick_opt = (pid > 0)
-                        .then(|| db.player_name(pid).map(|(_, n)| n.to_string()))
+                        .then(|| db.player_name_owned(pid).map(|(_, n)| n.to_string()))
                         .flatten();
                     let snap = stored_opt.as_ref().map(|st| {
                         build_hand_snapshot_from_stored(
@@ -7278,7 +7278,7 @@ pub async fn mark_vychitka_mistake(
                             rid_opt.as_deref(),
                             &db_key_cl,
                             true,
-                            |p| db.player_name(p).map(|(_, n)| n.to_string()),
+                            |p| db.player_name_owned(p).map(|(_, n)| n.to_string()),
                         )
                     });
                     (
@@ -7644,7 +7644,7 @@ pub async fn preview_study_set(
                     if let Ok(Some((h, _))) = db.get_hand_summary_by_uid(uid) {
                         if h.dedup_key != 0 {
                             let hnick = (pid > 0)
-                                .then(|| db.player_name(pid).map(|(_, n)| n.to_string()))
+                                .then(|| db.player_name_owned(pid).map(|(_, n)| n.to_string()))
                                 .flatten();
                             missing_dedups.push((idx, h.dedup_key, hnick));
                         }
@@ -7904,11 +7904,11 @@ pub async fn start_study_set(
                                 None,
                                 &db_key_w,
                                 true,
-                                |p| db.player_name(p).map(|(_, n)| n.to_string()),
+                                |p| db.player_name_owned(p).map(|(_, n)| n.to_string()),
                             )
                         } else {
                             let hn = db
-                                .player_name(pid)
+                                .player_name_owned(pid)
                                 .map(|(_, n)| n.to_string())
                                 .unwrap_or_default();
                             HandSnapshot {
@@ -7924,8 +7924,8 @@ pub async fn start_study_set(
                             .or_else(|| players.iter().find(|p| p.hole_len >= 2))
                             .or_else(|| players.first());
                         let hn = hero_rec
-                            .and_then(|p| db.player_name(p.player_id).map(|(_, n)| n.to_string()))
-                            .or_else(|| db.player_name(pid).map(|(_, n)| n.to_string()))
+                            .and_then(|p| db.player_name_owned(p.player_id).map(|(_, n)| n.to_string()))
+                            .or_else(|| db.player_name_owned(pid).map(|(_, n)| n.to_string()))
                             .unwrap_or_else(|| "Hero".to_string());
                         let pos = hero_rec
                             .map(|p| Position::from_u8(p.position).as_str().to_string())
@@ -7950,7 +7950,7 @@ pub async fn start_study_set(
                         }
                     } else {
                         let hn = db
-                            .player_name(pid)
+                            .player_name_owned(pid)
                             .map(|(_, n)| n.to_string())
                             .unwrap_or_default();
                         HandSnapshot {
@@ -8080,11 +8080,11 @@ pub async fn start_study_set(
                             parsed_hid.as_deref(),
                             &db_key_cl,
                             true,
-                            |p| db.player_name(p).map(|(_, n)| n.to_string()),
+                            |p| db.player_name_owned(p).map(|(_, n)| n.to_string()),
                         )
                     } else {
                         let hn = db
-                            .player_name(pid)
+                            .player_name_owned(pid)
                             .map(|(_, n)| n.to_string())
                             .unwrap_or_default();
                         let rid = parsed_hid.unwrap_or_default();
@@ -8609,14 +8609,14 @@ pub async fn get_study_set_detail(
                         {
                             let nicks: Vec<String> = pids
                                 .into_iter()
-                                .filter_map(|p| db.player_name(p).map(|(_, n)| n.to_string()))
+                                .filter_map(|p| db.player_name_owned(p).map(|(_, n)| n.to_string()))
                                 .collect();
                             Some(nicks)
                         } else {
                             None
                         }
                     } else if let Some(pid) = q.hero_player_id {
-                        db.player_name(pid)
+                        db.player_name_owned(pid)
                             .map(|(_, n)| vec![n.to_string()])
                             .or_else(|| Some(Vec::new()))
                     } else {
