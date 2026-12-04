@@ -165,7 +165,7 @@ pub const ZSTD_COLUMN_LEVEL: i32 = 1;
 pub const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
 /// Number of decompressed blocks cached in each v2 segment's LRU block cache.
-pub const BLOCK_LRU_SLOTS: usize = 16;
+pub const BLOCK_LRU_SLOTS: usize = 4;
 
 const HAND_PLAYERS_MAGIC: [u8; 8] = *b"PDDBHPI1";
 const RAW_BLOCK_CACHE_SLOTS: usize = 4;
@@ -214,16 +214,56 @@ thread_local! {
     static ZSTD_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { RefCell::new(None) };
     static ZSTD_COMPRESSOR: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> = const { RefCell::new(None) };
     static COMPRESSED_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static PLAYER_BLK_BUF: RefCell<Vec<PlayerHandRec>> = const { RefCell::new(Vec::new()) };
+    static EVENT_BLK_BUF: RefCell<Vec<EventV2Rec>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_player_blk_buf<R, F: FnOnce(&mut Vec<PlayerHandRec>) -> R>(f: F) -> R {
+    PLAYER_BLK_BUF.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => {
+            let res = f(&mut guard);
+            if guard.capacity() > PLAYER_BLOCK_RECS * 2 {
+                *guard = Vec::new();
+            }
+            res
+        }
+        Err(_) => {
+            let mut local = Vec::new();
+            f(&mut local)
+        }
+    })
+}
+
+pub(crate) fn with_event_blk_buf<R, F: FnOnce(&mut Vec<EventV2Rec>) -> R>(f: F) -> R {
+    EVENT_BLK_BUF.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut guard) => {
+            let res = f(&mut guard);
+            if guard.capacity() > 65_536 {
+                *guard = Vec::new();
+            }
+            res
+        }
+        Err(_) => {
+            let mut local = Vec::new();
+            f(&mut local)
+        }
+    })
 }
 
 #[cfg(windows)]
-fn read_file_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8], path: &Path) -> Result<()> {
+fn read_file_exact_at(
+    file: &File,
+    mut offset: u64,
+    mut dst: &mut [u8],
+    dir: &Path,
+    file_name: &str,
+) -> Result<()> {
     use std::os::windows::fs::FileExt;
     while !dst.is_empty() {
         let n = file.seek_read(dst, offset)?;
         if n == 0 {
             return Err(StorageError::Corrupt {
-                path: path.to_path_buf(),
+                path: dir.join(file_name),
                 detail: format!(
                     "unexpected EOF at offset {offset} ({} bytes remaining)",
                     dst.len()
@@ -237,13 +277,19 @@ fn read_file_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8], path: &P
 }
 
 #[cfg(unix)]
-fn read_file_exact_at(file: &File, mut offset: u64, mut dst: &mut [u8], path: &Path) -> Result<()> {
+fn read_file_exact_at(
+    file: &File,
+    mut offset: u64,
+    mut dst: &mut [u8],
+    dir: &Path,
+    file_name: &str,
+) -> Result<()> {
     use std::os::unix::fs::FileExt;
     while !dst.is_empty() {
         let n = file.read_at(dst, offset)?;
         if n == 0 {
             return Err(StorageError::Corrupt {
-                path: path.to_path_buf(),
+                path: dir.join(file_name),
                 detail: format!(
                     "unexpected EOF at offset {offset} ({} bytes remaining)",
                     dst.len()
@@ -261,7 +307,8 @@ fn with_compressed_block<R, F>(
     file_len: u64,
     offset: u64,
     comp_len: u32,
-    path: &Path,
+    dir: &Path,
+    file_name: &str,
     f: F,
 ) -> Result<R>
 where
@@ -269,12 +316,12 @@ where
 {
     let n = comp_len as usize;
     let end = offset.checked_add(n as u64).ok_or_else(|| StorageError::Corrupt {
-        path: path.to_path_buf(),
+        path: dir.join(file_name),
         detail: format!("block offset overflow: {offset} + {n}"),
     })?;
     if end > file_len {
         return Err(StorageError::Corrupt {
-            path: path.to_path_buf(),
+            path: dir.join(file_name),
             detail: format!("block slice {offset}..{end} exceeds file len {file_len}"),
         });
     }
@@ -286,7 +333,7 @@ where
         if buf.len() < n {
             buf.resize(n, 0);
         }
-        read_file_exact_at(file, offset, &mut buf[..n], path)?;
+        read_file_exact_at(file, offset, &mut buf[..n], dir, file_name)?;
         let res = f(&buf[..n]);
         if buf.capacity() > 8 * 1024 * 1024 {
             *buf = Vec::new();
@@ -335,7 +382,8 @@ pub(crate) fn decompress_block(compressed: &[u8], uncompressed_len: usize) -> Re
 fn decompress_pod_into_slice<T: Pod>(
     compressed: &[u8],
     dst: &mut [T],
-    path: &Path,
+    dir: &Path,
+    file_name: &str,
 ) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
@@ -355,7 +403,7 @@ fn decompress_pod_into_slice<T: Pod>(
     })?;
     if written != expected_bytes {
         return Err(StorageError::Corrupt {
-            path: path.to_path_buf(),
+            path: dir.join(file_name),
             detail: format!(
                 "decompressed block size mismatch: expected {expected_bytes} bytes, got {written}"
             ),
@@ -367,7 +415,8 @@ fn decompress_pod_into_slice<T: Pod>(
 fn decompress_pod_block_into<T: Pod>(
     compressed: &[u8],
     expected_count: usize,
-    path: &Path,
+    dir: &Path,
+    file_name: &str,
     buf: &mut Vec<T>,
 ) -> Result<usize> {
     if expected_count == 0 {
@@ -376,7 +425,7 @@ fn decompress_pod_block_into<T: Pod>(
     if buf.len() < expected_count {
         buf.resize(expected_count, T::zeroed());
     }
-    decompress_pod_into_slice(compressed, &mut buf[..expected_count], path)?;
+    decompress_pod_into_slice(compressed, &mut buf[..expected_count], dir, file_name)?;
     Ok(expected_count)
 }
 
@@ -386,12 +435,13 @@ fn decompress_block_from_file(
     offset: u64,
     comp_len: u32,
     uncompressed_len: usize,
-    path: &Path,
+    dir: &Path,
+    file_name: &str,
 ) -> Result<Vec<u8>> {
     if uncompressed_len == 0 {
         return Ok(Vec::new());
     }
-    with_compressed_block(file, file_len, offset, comp_len, path, |comp| {
+    with_compressed_block(file, file_len, offset, comp_len, dir, file_name, |comp| {
         decompress_block(comp, uncompressed_len)
     })
 }
@@ -402,13 +452,14 @@ fn decompress_pod_from_file_into_slice<T: Pod>(
     offset: u64,
     comp_len: u32,
     dst: &mut [T],
-    path: &Path,
+    dir: &Path,
+    file_name: &str,
 ) -> Result<()> {
     if dst.is_empty() {
         return Ok(());
     }
-    with_compressed_block(file, file_len, offset, comp_len, path, |comp| {
-        decompress_pod_into_slice(comp, dst, path)
+    with_compressed_block(file, file_len, offset, comp_len, dir, file_name, |comp| {
+        decompress_pod_into_slice(comp, dst, dir, file_name)
     })
 }
 
@@ -418,14 +469,15 @@ fn decompress_pod_from_file_into<T: Pod>(
     offset: u64,
     comp_len: u32,
     expected_count: usize,
-    path: &Path,
+    dir: &Path,
+    file_name: &str,
     buf: &mut Vec<T>,
 ) -> Result<usize> {
     if expected_count == 0 {
         return Ok(0);
     }
-    with_compressed_block(file, file_len, offset, comp_len, path, |comp| {
-        decompress_pod_block_into(comp, expected_count, path, buf)
+    with_compressed_block(file, file_len, offset, comp_len, dir, file_name, |comp| {
+        decompress_pod_block_into(comp, expected_count, dir, file_name, buf)
     })
 }
 
@@ -1225,6 +1277,8 @@ enum SegmentPayload {
 pub struct SegmentReader {
     dir: PathBuf,
     header: SegmentHeader,
+    first_hand_uid: u64,
+    last_hand_uid: u64,
     event_block_hands: usize,
     hands_mmap: MmapFile,
     player_csr_mmap: MmapFile,
@@ -1388,9 +1442,17 @@ impl SegmentReader {
             )
         };
 
+        let hands_slice: &[HandRec] = bytemuck::cast_slice(hands_mmap.as_bytes());
+        let (first_hand_uid, last_hand_uid) = match (hands_slice.first(), hands_slice.last()) {
+            (Some(f), Some(l)) => (f.hand_uid, l.hand_uid),
+            _ => (0, 0),
+        };
+
         Ok(Self {
             dir,
             header,
+            first_hand_uid,
+            last_hand_uid,
             event_block_hands,
             hands_mmap,
             player_csr_mmap,
@@ -1410,6 +1472,15 @@ impl SegmentReader {
     #[inline]
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    #[inline]
+    pub fn hand_uid_range(&self) -> Option<(u64, u64)> {
+        if self.header.n_hands == 0 {
+            None
+        } else {
+            Some((self.first_hand_uid, self.last_hand_uid))
+        }
     }
 
     #[inline]
@@ -1960,8 +2031,9 @@ impl SegmentReader {
     where
         F: FnMut(&[PlayerHandRec]),
     {
-        let mut blk_buf = Vec::new();
-        self.for_each_player_block_into_cancellable(cancel, &mut blk_buf, f)
+        with_player_blk_buf(|blk_buf| {
+            self.for_each_player_block_into_cancellable(cancel, blk_buf, f)
+        })
     }
 
     #[inline]
@@ -2092,7 +2164,8 @@ impl SegmentReader {
                     blk_off,
                     blk_comp,
                     blk_uncomp as usize,
-                    &blocks_path,
+                    &self.dir,
+                    "raw_blocks.zst",
                 )?;
                 for &h_idx in &wanted_in_block {
                     let e = &index[h_idx];
@@ -2583,12 +2656,11 @@ impl SegmentReader {
                     let parts: Vec<Result<Vec<PlayerHandRec>>> = compression_pool().install(|| {
                         groups
                             .par_iter()
-                            .map_init(
-                                || Vec::<PlayerHandRec>::with_capacity(PLAYER_BLOCK_RECS),
-                                |blk_buf, &(b, gs, ge)| -> Result<Vec<PlayerHandRec>> {
-                                    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                                        return Err(StorageError::Cancelled);
-                                    }
+                            .map(|&(b, gs, ge)| -> Result<Vec<PlayerHandRec>> {
+                                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                    return Err(StorageError::Cancelled);
+                                }
+                                with_player_blk_buf(|blk_buf| {
                                     let mut local = Vec::new();
                                     let slice_ref: &[PlayerHandRec] = if let Some(existing) =
                                         player_slice_slots.get(b).and_then(|s| s.get())
@@ -2612,8 +2684,8 @@ impl SegmentReader {
                                         }
                                     }
                                     Ok(local)
-                                },
-                            )
+                                })
+                            })
                             .collect()
                     });
                     let mut total_len = 0usize;
@@ -2634,34 +2706,35 @@ impl SegmentReader {
                     } else {
                         (est_total / 4).max(64)
                     });
-                    let mut blk_buf: Vec<PlayerHandRec> = Vec::new();
-                    for (b, gs, ge) in groups {
-                        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                            return Err(StorageError::Cancelled);
-                        }
-                        let slice_ref: &[PlayerHandRec] = if let Some(existing) =
-                            player_slice_slots.get(b).and_then(|s| s.get())
-                        {
-                            existing
-                        } else {
-                            let n = self.decompress_player_block_into(b, &mut blk_buf)?;
-                            &blk_buf[..n]
-                        };
-                        for &(_, from, to, min_ts, max_ts) in &slices[gs..ge] {
-                            let clamped_to = (to as usize).min(slice_ref.len());
-                            let f = from as usize;
-                            if f < clamped_to {
-                                for &rec in &slice_ref[f..clamped_to] {
-                                    if (rec.preflop_flags & req_pf_flags) == req_pf_flags
-                                        && accept(&rec, min_ts, max_ts)
-                                    {
-                                        out.push(rec);
+                    with_player_blk_buf(|blk_buf| {
+                        for (b, gs, ge) in groups {
+                            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                                return Err(StorageError::Cancelled);
+                            }
+                            let slice_ref: &[PlayerHandRec] = if let Some(existing) =
+                                player_slice_slots.get(b).and_then(|s| s.get())
+                            {
+                                existing
+                            } else {
+                                let n = self.decompress_player_block_into(b, blk_buf)?;
+                                &blk_buf[..n]
+                            };
+                            for &(_, from, to, min_ts, max_ts) in &slices[gs..ge] {
+                                let clamped_to = (to as usize).min(slice_ref.len());
+                                let f = from as usize;
+                                if f < clamped_to {
+                                    for &rec in &slice_ref[f..clamped_to] {
+                                        if (rec.preflop_flags & req_pf_flags) == req_pf_flags
+                                            && accept(&rec, min_ts, max_ts)
+                                        {
+                                            out.push(rec);
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    Ok(out)
+                        Ok(out)
+                    })
                 }
             }
         }
@@ -2725,11 +2798,13 @@ impl SegmentReader {
                         }
                         continue;
                     }
-                    if let Ok(blk) = self.load_player_block_cached(b) {
-                        for &rec in blk.get(rel_start..rel_end).unwrap_or(&[]) {
-                            f(rec);
+                    with_player_blk_buf(|blk_buf| {
+                        if let Ok(n) = self.decompress_player_block_into(b, blk_buf) {
+                            for &rec in blk_buf[..n].get(rel_start..rel_end).unwrap_or(&[]) {
+                                f(rec);
+                            }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -2760,11 +2835,13 @@ impl SegmentReader {
                         }
                         continue;
                     }
-                    if let Ok(blk) = self.load_player_block_cached(b) {
-                        for &rec in blk.iter() {
-                            f(rec);
+                    with_player_blk_buf(|blk_buf| {
+                        if let Ok(n) = self.decompress_player_block_into(b, blk_buf) {
+                            for &rec in &blk_buf[..n] {
+                                f(rec);
+                            }
                         }
-                    }
+                    });
                 }
             }
         }
@@ -3023,7 +3100,8 @@ impl SegmentReader {
             entry.block_offset,
             entry.compressed_len,
             entry.event_count as usize,
-            &self.dir.join("events.zst"),
+            &self.dir,
+            "events.zst",
             buf,
         )
     }
@@ -3092,7 +3170,8 @@ impl SegmentReader {
             entry.block_offset,
             entry.compressed_len,
             dst,
-            &self.dir.join("player_hands.zst"),
+            &self.dir,
+            "player_hands.zst",
         )
     }
 
@@ -3126,7 +3205,8 @@ impl SegmentReader {
             entry.block_offset,
             entry.compressed_len,
             entry.rec_count as usize,
-            &self.dir.join("player_hands.zst"),
+            &self.dir,
+            "player_hands.zst",
             buf,
         )
     }
@@ -3193,7 +3273,8 @@ impl SegmentReader {
             entry.block_offset,
             entry.block_compressed_len,
             entry.block_uncompressed_len as usize,
-            &self.dir.join("raw_blocks.zst"),
+            &self.dir,
+            "raw_blocks.zst",
         )
     }
 }

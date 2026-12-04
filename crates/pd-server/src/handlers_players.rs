@@ -184,10 +184,18 @@ pub fn aggregate_all_player_quick_stats_cancellable(
     Ok(map)
 }
 
+const QUICK_STATS_MAX_FAST_SEGS: usize = 96;
+const QUICK_STATS_MAX_FAST_HANDS: usize = 50_000;
+
 #[inline]
-fn accumulate_quick_stats_item(st: &mut PlayerQuickStats, item: pd_storage::PlayerHandItem<'_>) {
-    let bb = item.hand.bb_units.max(1) as f64;
-    let (acted, vpip, pfr) = preflop_acted_vpip_pfr(item.events, item.player.seat_idx);
+fn accumulate_quick_stats_raw(
+    st: &mut PlayerQuickStats,
+    hand: &pd_model::HandRec,
+    player: &pd_model::PlayerHandRec,
+    events: &[EventV2Rec],
+) {
+    let bb = hand.bb_units.max(1) as f64;
+    let (acted, vpip, pfr) = preflop_acted_vpip_pfr(events, player.seat_idx);
     st.hands += 1;
     if acted {
         st.vpip_opps += 1;
@@ -198,8 +206,13 @@ fn accumulate_quick_stats_item(st: &mut PlayerQuickStats, item: pd_storage::Play
             st.pfr_acts += 1;
         }
     }
-    st.net_bb += (item.player.net_units as f64) / bb;
-    st.ev_bb += (item.player.ev_net_units as f64) / bb;
+    st.net_bb += (player.net_units as f64) / bb;
+    st.ev_bb += (player.ev_net_units as f64) / bb;
+}
+
+#[inline]
+fn accumulate_quick_stats_item(st: &mut PlayerQuickStats, item: pd_storage::PlayerHandItem<'_>) {
+    accumulate_quick_stats_raw(st, item.hand, &item.player, item.events);
 }
 
 pub fn quick_stats_for_player(db: &Database, player_id: u64) -> PlayerQuickStats {
@@ -216,6 +229,167 @@ pub fn quick_stats_for_player(db: &Database, player_id: u64) -> PlayerQuickStats
     st
 }
 
+fn collect_csr_hit_segments(
+    db: &Database,
+    candidate_indices: &[usize],
+    player_id: u64,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<(Vec<usize>, usize)> {
+    let segments = db.segments();
+    let mut hits = Vec::new();
+    let mut hands_cap = 0usize;
+    for (idx, &seg_idx) in candidate_indices.iter().enumerate() {
+        if (idx & 63) == 0 && is_cancelled() {
+            return None;
+        }
+        let Some(seg) = segments.get(seg_idx) else {
+            continue;
+        };
+        if let Some(entry) = seg.player_csr_entry(player_id) {
+            if entry.count > 0 {
+                hits.push(seg_idx);
+                hands_cap = hands_cap.saturating_add(entry.count as usize);
+            }
+        }
+    }
+    Some((hits, hands_cap))
+}
+
+/// Cooperatively cancellable, bounded-work discipline-scoped quick stats for `player_id`.
+///
+/// Uses `O(1)` `meta.sqlite::player_summary` directly when the player has zero hands in segments
+/// containing other disciplines, or subtracts the small non-target discipline subset (`summary - other`)
+/// / scans only target segments directly when faster, bounded by `QUICK_STATS_MAX_FAST_SEGS` &
+/// `QUICK_STATS_MAX_FAST_HANDS` so multi-hundred-million-hand DBs never stall Replayer opens.
+/// Returns `None` if cancelled via `is_cancelled()`.
+pub fn quick_stats_for_player_game_cancellable(
+    db: &Database,
+    player_id: u64,
+    game_type: GameType,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<PlayerQuickStats> {
+    if is_cancelled() {
+        return None;
+    }
+    let gt_bit = 1u32 << (game_type as u8);
+    let segments = db.segments();
+    let mut other_segs: Vec<usize> = Vec::new();
+    let mut target_segs: Vec<usize> = Vec::new();
+
+    for (seg_idx, seg) in segments.iter().enumerate() {
+        let hdr = seg.header();
+        if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+            continue;
+        }
+        if hdr.game_mask == 0 || (hdr.game_mask & !gt_bit) != 0 {
+            other_segs.push(seg_idx);
+        }
+        if hdr.game_mask == 0 || (hdr.game_mask & gt_bit) != 0 {
+            target_segs.push(seg_idx);
+        }
+    }
+
+    if other_segs.is_empty() {
+        return Some(quick_stats_for_player(db, player_id));
+    }
+
+    let summary_opt = db.get_player_summary(player_id).ok().flatten();
+    if summary_opt.is_none() && db.count_player_summaries().unwrap_or(0) > 0 {
+        return Some(PlayerQuickStats::default());
+    }
+
+    // Strategy A (`summary - non_target_hands`): check CSR only on `other_segs` (e.g. mixed segments)
+    let mut other_plan: Option<(Vec<usize>, usize)> = None;
+    if summary_opt.is_some() {
+        let (hits, cap) = collect_csr_hit_segments(db, &other_segs, player_id, is_cancelled)?;
+        if hits.is_empty() {
+            return Some(PlayerQuickStats::from(summary_opt.unwrap()));
+        }
+        other_plan = Some((hits, cap));
+    }
+
+    let other_fits = other_plan
+        .as_ref()
+        .is_some_and(|(h, cap)| h.len() <= QUICK_STATS_MAX_FAST_SEGS && *cap <= QUICK_STATS_MAX_FAST_HANDS);
+
+    // Strategy B (direct target scan): needed if no summary, if target side has fewer candidate segments,
+    // or if Strategy A exceeded the fast budget.
+    let mut target_plan: Option<(Vec<usize>, usize)> = None;
+    if summary_opt.is_none() || target_segs.len() < other_segs.len() || !other_fits {
+        let (hits, cap) = collect_csr_hit_segments(db, &target_segs, player_id, is_cancelled)?;
+        if hits.is_empty() {
+            return Some(PlayerQuickStats::default());
+        }
+        target_plan = Some((hits, cap));
+    }
+
+    let target_fits = target_plan
+        .as_ref()
+        .is_some_and(|(h, cap)| h.len() <= QUICK_STATS_MAX_FAST_SEGS && *cap <= QUICK_STATS_MAX_FAST_HANDS);
+
+    // Pick whichever exact strategy stays within budget and touches fewer hands/segments
+    let use_strategy_a = match (other_fits, target_fits) {
+        (true, true) => {
+            let (oh, ocap) = other_plan.as_ref().unwrap();
+            let (th, tcap) = target_plan.as_ref().unwrap();
+            (ocap, oh.len()) <= (tcap, th.len())
+        }
+        (true, false) => true,
+        (false, true) => false,
+        (false, false) => return Some(PlayerQuickStats::default()),
+    };
+
+    if use_strategy_a {
+        let summary = summary_opt.unwrap();
+        let (other_hits, _) = other_plan.unwrap();
+        let mut other_st = PlayerQuickStats::default();
+        let ok = db
+            .scan_player_game_segments_cancellable(
+                player_id,
+                &other_hits,
+                game_type,
+                false,
+                is_cancelled,
+                |hand, rec, events| accumulate_quick_stats_raw(&mut other_st, hand, rec, events),
+            )
+            .ok()?;
+        if !ok {
+            return None;
+        }
+        let base = PlayerQuickStats::from(summary);
+        let rem_hands = base.hands.saturating_sub(other_st.hands);
+        if rem_hands == 0 {
+            return Some(PlayerQuickStats::default());
+        }
+        let clean = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
+        Some(PlayerQuickStats {
+            hands: rem_hands,
+            vpip_opps: base.vpip_opps.saturating_sub(other_st.vpip_opps),
+            vpip_acts: base.vpip_acts.saturating_sub(other_st.vpip_acts),
+            pfr_acts: base.pfr_acts.saturating_sub(other_st.pfr_acts),
+            net_bb: clean(base.net_bb - other_st.net_bb),
+            ev_bb: clean(base.ev_bb - other_st.ev_bb),
+        })
+    } else {
+        let (target_hits, _) = target_plan.unwrap();
+        let mut st = PlayerQuickStats::default();
+        let ok = db
+            .scan_player_game_segments_cancellable(
+                player_id,
+                &target_hits,
+                game_type,
+                true,
+                is_cancelled,
+                |hand, rec, events| accumulate_quick_stats_raw(&mut st, hand, rec, events),
+            )
+            .ok()?;
+        if !ok {
+            return None;
+        }
+        Some(st)
+    }
+}
+
 /// Discipline-scoped quick stats for `player_id` (used by Replayer seat tooltips so mixed NLH + PLO4
 /// databases never blend VPIP/PFR across disciplines, while single-discipline DBs stay O(1) via `player_summary`).
 pub fn quick_stats_for_player_game(
@@ -223,19 +397,7 @@ pub fn quick_stats_for_player_game(
     player_id: u64,
     game_type: GameType,
 ) -> PlayerQuickStats {
-    let seg_mask = db.player_segments_game_mask(player_id);
-    let gt_bit = 1u32 << (game_type as u8);
-    if seg_mask == 0 {
-        return PlayerQuickStats::default();
-    }
-    if (seg_mask & !gt_bit) == 0 {
-        return quick_stats_for_player(db, player_id);
-    }
-    let mut st = PlayerQuickStats::default();
-    db.for_each_player_hand_game(player_id, game_type, |item| {
-        accumulate_quick_stats_item(&mut st, item);
-    });
-    st
+    quick_stats_for_player_game_cancellable(db, player_id, game_type, &|| false).unwrap_or_default()
 }
 
 // ============================================================================

@@ -1444,15 +1444,16 @@ impl Database {
     /// O(log S + log H) binary search for a live hand's location by monotonic `hand_uid`,
     /// eliminating the duplicate `by_hand_uid` HashMap (~50% RAM reduction on 10M–100M+ hand DBs).
     fn find_hand_location_by_uid(&self, hand_uid: u64) -> Option<HandLocation> {
-        // Segments are usually appended with monotonically increasing hand_uids; check range in O(1) per segment.
+        // Segments are usually appended with monotonically increasing hand_uids; check cached RAM range
+        // first without touching any `hands.bin` mmap page across non-matching segments.
         for seg in self.segments.iter().rev() {
-            let hands = seg.hands();
-            let (Some(first), Some(last)) = (hands.first(), hands.last()) else {
+            let Some((first_uid, last_uid)) = seg.hand_uid_range() else {
                 continue;
             };
-            if hand_uid < first.hand_uid || hand_uid > last.hand_uid {
+            if hand_uid < first_uid || hand_uid > last_uid {
                 continue;
             }
+            let hands = seg.hands();
             if let Ok(local_idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
                 return Some(HandLocation {
                     hand_uid,
@@ -2404,6 +2405,107 @@ impl Database {
             f(item);
             true
         });
+    }
+
+    /// Ephemeral, cooperatively cancellable single-player scan over an explicit list of segment
+    /// indices (`seg_indices`), visiting either hands matching `game_type` (`want_same_game == true`)
+    /// or non-matching hands (`want_same_game == false`).
+    ///
+    /// Decompresses `player_hands.zst` and `events.zst` blocks ephemerally in reusable thread-local
+    /// buffers (sorted by `hand_local_idx`, zero LRU cache bloat, zero unnecessary event decoding
+    /// for skipped hands). Returns `Ok(true)` if finished cleanly or `Ok(false)` if cancelled.
+    pub fn scan_player_game_segments_cancellable<F>(
+        &self,
+        player_id: u64,
+        seg_indices: &[usize],
+        game_type: GameType,
+        want_same_game: bool,
+        is_cancelled: &dyn Fn() -> bool,
+        mut f: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(&HandRec, &PlayerHandRec, &[EventV2Rec]),
+    {
+        if seg_indices.is_empty() {
+            return Ok(!is_cancelled());
+        }
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let target_gt = game_type as u8;
+
+        for &seg_idx in seg_indices {
+            if is_cancelled() {
+                return Ok(false);
+            }
+            let Some(seg) = self.segments.get(seg_idx) else {
+                continue;
+            };
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && self.tombstoned_uploads.contains(&hdr.upload_id) {
+                continue;
+            }
+            let hands = seg.hands();
+            let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                &[(player_id, None, None)],
+                0,
+                false,
+                None,
+                |raw_rec, _, _| {
+                    if has_tombstones && self.tombstoned_uploads.contains(&raw_rec.upload_id) {
+                        return false;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        return false;
+                    };
+                    (hand.game_type == target_gt) == want_same_game
+                },
+            )?;
+            if recs.is_empty() {
+                continue;
+            }
+            if recs.len() > 1 {
+                recs.sort_unstable_by_key(|r| r.hand_local_idx);
+            }
+            let is_v2 = seg.is_v2();
+            let completed = segment::with_event_blk_buf(|ev_buf| -> Result<bool> {
+                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                for (idx_r, rec) in recs.iter().enumerate() {
+                    if (idx_r & 63) == 0 && is_cancelled() {
+                        return Ok(false);
+                    }
+                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                        continue;
+                    };
+                    let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                        &[]
+                    } else if !is_v2 {
+                        seg.hand_events(hand)
+                    } else {
+                        let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
+                        if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+                            if is_cancelled() {
+                                return Ok(false);
+                            }
+                            cur_blk = seg
+                                .read_event_block_into(b_idx, ev_buf)?
+                                .map(|(_, _, base_off, len)| (b_idx, base_off, len));
+                        }
+                        if let Some((_, base_off, ev_len)) = cur_blk {
+                            let s_off = hand.event_offset.saturating_sub(base_off) as usize;
+                            let e_off = s_off.saturating_add(hand.event_count as usize);
+                            ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
+                        } else {
+                            &[]
+                        }
+                    };
+                    f(hand, rec, ev_slice);
+                }
+                Ok(true)
+            })?;
+            if !completed {
+                return Ok(false);
+            }
+        }
+        Ok(!is_cancelled())
     }
 
     /// Fallible bounded-RAM streaming variant of [`Database::for_each_player_hand`].

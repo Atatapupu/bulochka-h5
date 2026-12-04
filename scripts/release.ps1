@@ -44,14 +44,8 @@ if ($BumpPatch) {
 }
 Write-Host "RELEASE_VERSION=$ver"
 
-# Keep Cargo.toml versions of standalone desktop & installer crates in sync with VERSION
-foreach ($toml in @("crates\pd-desktop\Cargo.toml", "crates\pd-installer\Cargo.toml")) {
-    $raw = Get-Content $toml -Raw
-    $updated = $raw -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`""
-    if ($updated -ne $raw) {
-        [System.IO.File]::WriteAllText((Join-Path $root $toml), $updated)
-    }
-}
+# pd-desktop, pd-installer, pd-server, and pd-cli read root VERSION directly in build.rs;
+# keep Cargo.toml/Cargo.lock versions unchanged across patch bumps so CI rust-cache stays warm.
 
 if (-not $SkipUi) {
     Write-Host "=== 1. Build UI & sync dist\ui\dist ==="

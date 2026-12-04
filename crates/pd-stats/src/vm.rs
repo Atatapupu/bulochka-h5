@@ -1,5 +1,7 @@
 use crate::error::{Result, StatsError};
-use crate::query::{canonical_hero_position, AllInMode, CompiledFilter, QueryFilter, Subject};
+use crate::query::{
+    canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, Subject,
+};
 use pd_equity::classify::{
     classify_hand, classify_omaha_made, omaha_draws, unpack_draws, unpack_hand_class,
     unpack_postflop_category, OmahaMade,
@@ -31,6 +33,102 @@ pub(crate) fn stats_pool() -> &'static rayon::ThreadPool {
             .build()
             .expect("failed to build pd-stats thread pool")
     })
+}
+
+#[inline]
+pub(crate) fn match_segment_members(
+    seg: &SegmentReader,
+    members: &[AliasMember],
+    global_filter: &CompiledFilter,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+) -> Option<Vec<(u64, Option<i64>, Option<i64>)>> {
+    let hdr = seg.header();
+    if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+        return None;
+    }
+    if !global_filter.segment_may_match(hdr) {
+        return None;
+    }
+    let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
+    for m in members {
+        if let Some(lo) = m.min_timestamp_utc {
+            if hdr.max_timestamp_utc < lo {
+                continue;
+            }
+        }
+        if let Some(hi) = m.max_timestamp_utc {
+            if hdr.min_timestamp_utc > hi {
+                continue;
+            }
+        }
+        if seg.player_csr_entry(m.player_id).is_some() {
+            seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
+        }
+    }
+    if seg_members.is_empty() {
+        None
+    } else {
+        Some(seg_members)
+    }
+}
+
+pub(crate) fn collect_seg_groups_from_slice<'a>(
+    segments: &'a [SegmentReader],
+    members: &[AliasMember],
+    global_filter: &CompiledFilter,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+) -> Vec<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> {
+    if segments.len() >= 256 {
+        stats_pool().install(|| {
+            segments
+                .par_iter()
+                .filter_map(|seg| {
+                    match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
+                        .map(|m| (seg, m))
+                })
+                .collect()
+        })
+    } else {
+        segments
+            .iter()
+            .filter_map(|seg| {
+                match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
+                    .map(|m| (seg, m))
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn collect_seg_groups_from_refs<'a>(
+    seg_refs: &[&'a SegmentReader],
+    members: &[AliasMember],
+    global_filter: &CompiledFilter,
+    has_tombstones: bool,
+    tombstoned: &HashSet<u32>,
+) -> Vec<(&'a SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> {
+    if seg_refs.len() >= 256 {
+        stats_pool().install(|| {
+            seg_refs
+                .par_iter()
+                .copied()
+                .filter_map(|seg| {
+                    match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
+                        .map(|m| (seg, m))
+                })
+                .collect()
+        })
+    } else {
+        seg_refs
+            .iter()
+            .copied()
+            .filter_map(|seg| {
+                match_segment_members(seg, members, global_filter, has_tombstones, tombstoned)
+                    .map(|m| (seg, m))
+            })
+            .collect()
+    }
 }
 
 // ============================================================================
@@ -8640,36 +8738,13 @@ impl StatEngine {
                     // intra-segment parallelism when few segments exist!
                     let segments = db.segments();
                     let overlays = db.card_overlay_view();
-                    let mut seg_groups: Vec<(&SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> =
-                        Vec::new();
-                    for seg in segments {
-                        let hdr = seg.header();
-                        if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                            continue;
-                        }
-                        if !global_filter.segment_may_match(hdr) {
-                            continue;
-                        }
-                        let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
-                        for m in &members {
-                            if let Some(lo) = m.min_timestamp_utc {
-                                if hdr.max_timestamp_utc < lo {
-                                    continue;
-                                }
-                            }
-                            if let Some(hi) = m.max_timestamp_utc {
-                                if hdr.min_timestamp_utc > hi {
-                                    continue;
-                                }
-                            }
-                            if seg.player_csr_entry(m.player_id).is_some() {
-                                seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
-                            }
-                        }
-                        if !seg_members.is_empty() {
-                            seg_groups.push((seg, seg_members));
-                        }
-                    }
+                    let seg_groups = collect_seg_groups_from_slice(
+                        segments,
+                        &members,
+                        &global_filter,
+                        has_tombstones,
+                        &tombstoned,
+                    );
 
                     if seg_groups.is_empty() {
                         vec![StatAccumulator::default(); n_stats]

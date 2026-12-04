@@ -3,8 +3,8 @@ use crate::dto::{
     game_type_str, street_str,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::handlers_players::{quick_stats_for_player_game, PlayerQuickStats};
-use crate::state::AppState;
+use crate::handlers_players::{quick_stats_for_player_game_cancellable, PlayerQuickStats};
+use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -19,6 +19,7 @@ use pd_storage::{Database, StoredHand};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Deserialize)]
@@ -326,15 +327,25 @@ pub async fn get_hand(
 ) -> ApiResult<Json<HandDetailResponse>> {
     let (_p, db_arc) = state.active_db()?;
     let target_pid = query.target_player_id;
+    let client_cancelled = Arc::new(AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let state_cl = state.clone();
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HandDetailResponse> {
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("hand detail cancelled by client"));
+        }
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        if is_aborted() {
+            return Err(ApiError::cancelled("hand detail cancelled by client"));
+        }
         let stored = db
             .get_hand_by_uid(hand_uid)?
             .ok_or_else(|| ApiError::not_found(format!("hand {hand_uid} not found")))?;
-        build_hand_detail_from_stored_with_state(&db, &stored, target_pid, Some(&state))
+        build_hand_detail_from_stored_with_cancel(&db, &stored, target_pid, Some(&state_cl), &is_aborted)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -357,24 +368,30 @@ fn resolve_seat_quick_stats(
     game_type: GameType,
     state: Option<&AppState>,
     db_sig: &str,
-) -> PlayerQuickStats {
+    is_cancelled: &dyn Fn() -> bool,
+) -> ApiResult<PlayerQuickStats> {
+    if is_cancelled() {
+        return Err(ApiError::cancelled("hand detail cancelled by client"));
+    }
     if let Some(st) = state {
         let key = (db_sig.to_string(), player_id, game_type as u8);
         if let Ok(cache) = st.quick_stats_game_cache.lock() {
             if let Some(&cached) = cache.get(&key) {
-                return cached;
+                return Ok(cached);
             }
         }
-        let computed = quick_stats_for_player_game(db, player_id, game_type);
+        let computed = quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)
+            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))?;
         if let Ok(mut cache) = st.quick_stats_game_cache.lock() {
             if cache.len() >= 8_192 {
                 cache.clear();
             }
             cache.insert(key, computed);
         }
-        computed
+        Ok(computed)
     } else {
-        quick_stats_for_player_game(db, player_id, game_type)
+        quick_stats_for_player_game_cancellable(db, player_id, game_type, is_cancelled)
+            .ok_or_else(|| ApiError::cancelled("hand detail cancelled by client"))
     }
 }
 
@@ -384,6 +401,19 @@ pub(crate) fn build_hand_detail_from_stored_with_state(
     target_pid: Option<u64>,
     state: Option<&AppState>,
 ) -> ApiResult<HandDetailResponse> {
+    build_hand_detail_from_stored_with_cancel(db, stored, target_pid, state, &|| false)
+}
+
+fn build_hand_detail_from_stored_with_cancel(
+    db: &Database,
+    stored: &StoredHand,
+    target_pid: Option<u64>,
+    state: Option<&AppState>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> ApiResult<HandDetailResponse> {
+    if is_cancelled() {
+        return Err(ApiError::cancelled("hand detail cancelled by client"));
+    }
     let mut sorted_players = stored.players.clone();
     sorted_players.sort_by_key(|p| p.seat_idx);
     let gt = GameType::from_u8(stored.hand.game_type);
@@ -396,23 +426,24 @@ pub(crate) fn build_hand_detail_from_stored_with_state(
     let pids: Vec<u64> = sorted_players.iter().map(|p| p.player_id).collect();
     let names_map = db.player_names_batch(&pids);
 
-    let resolved_players = sorted_players
-        .into_iter()
-        .map(|p| {
-            let live = resolve_seat_quick_stats(db, p.player_id, gt, state, &db_sig);
-            let name = names_map
-                .get(&p.player_id)
-                .map(|(_, n)| n.clone())
-                .unwrap_or_else(|| format!("Seat {}", p.seat_no));
-            let stats = SeatLiveStatsDto {
-                hands: live.hands,
-                vpip_pct: live.vpip_pct(),
-                pfr_pct: live.pfr_pct(),
-                game_type: Some(gt_label.clone()),
-            };
-            (p, name, stats)
-        })
-        .collect();
+    let mut resolved_players = Vec::with_capacity(sorted_players.len());
+    for p in sorted_players {
+        if is_cancelled() {
+            return Err(ApiError::cancelled("hand detail cancelled by client"));
+        }
+        let live = resolve_seat_quick_stats(db, p.player_id, gt, state, &db_sig, is_cancelled)?;
+        let name = names_map
+            .get(&p.player_id)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_else(|| format!("Seat {}", p.seat_no));
+        let stats = SeatLiveStatsDto {
+            hands: live.hands,
+            vpip_pct: live.vpip_pct(),
+            pfr_pct: live.pfr_pct(),
+            game_type: Some(gt_label.clone()),
+        };
+        resolved_players.push((p, name, stats));
+    }
 
     let export_hh = build_export_hh(db, stored, target_pid);
     build_hand_detail_core(

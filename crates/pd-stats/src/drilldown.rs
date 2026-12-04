@@ -6,9 +6,9 @@ use crate::distributions::{
 use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, QueryFilter, Subject};
 use crate::vm::{
-    db_has_live_overlays, load_tombstoned_set, poll_cancel, stats_pool, CompiledBatch, EvalView,
-    HandScratch, PlainStatDef, StatRegistry, StatResult, StatScope, StatValueMode, DTAG_HERO_PFR,
-    DTAG_HERO_VPIP, DTAG_IS_PFA,
+    collect_seg_groups_from_refs, db_has_live_overlays, load_tombstoned_set, poll_cancel,
+    stats_pool, CompiledBatch, EvalView, HandScratch, PlainStatDef, StatRegistry, StatResult,
+    StatScope, StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP, DTAG_IS_PFA,
 };
 use pd_equity::classify::PostflopCategory;
 use pd_model::{ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec, Position, Room, Street};
@@ -804,36 +804,13 @@ where
             // - Complete wave/segment execution + exact `cutoff_ts` pruning guarantees 100%
             //   deterministic pagination with ZERO overlap across pages even with overlapping
             //   segment timestamps!
-            let mut seg_groups: Vec<(&pd_storage::SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> =
-                Vec::new();
-            for seg in seg_refs.iter().copied() {
-                let hdr = seg.header();
-                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                    continue;
-                }
-                if !global_filter.segment_may_match(hdr) {
-                    continue;
-                }
-                let mut seg_members = Vec::new();
-                for m in &members {
-                    if let Some(lo) = m.min_timestamp_utc {
-                        if hdr.max_timestamp_utc < lo {
-                            continue;
-                        }
-                    }
-                    if let Some(hi) = m.max_timestamp_utc {
-                        if hdr.min_timestamp_utc > hi {
-                            continue;
-                        }
-                    }
-                    if seg.player_csr_entry(m.player_id).is_some() {
-                        seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
-                    }
-                }
-                if !seg_members.is_empty() {
-                    seg_groups.push((seg, seg_members));
-                }
-            }
+            let seg_groups = collect_seg_groups_from_refs(
+                &seg_refs,
+                &members,
+                &global_filter,
+                has_tombstones,
+                &tombstoned,
+            );
 
             if !seg_groups.is_empty() {
                 if seg_groups.len() <= 8 {

@@ -12435,4 +12435,213 @@ Total pot 220 | Rake 0
 
         srv_handle2.abort();
     }
+
+    #[tokio::test]
+    async fn v5056_quick_stats_for_player_game_exact_on_mixed_nlh_plo4_segments() {
+        let tmp = TempDir::new("v5056_mixed_quick_stats");
+        let db_dir = tmp.0.join("mixed.pddb");
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.sqlite");
+
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        // Upload 1 (Segment 1): pure NLH segment (`game_mask == 1`)
+        // Hand 1: MixedReg raises preflop (VPIP=1, PFR=1), PureNlhPlayer folds (VPIP=0, PFR=0)
+        // Hand 2: PureNlhPlayer raises preflop (VPIP=1, PFR=1), MixedReg raises? No, PureNlhPlayer raises vs VillainSB fold
+        let hh_seg1 = "\
+PokerStars Hand #99505601:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/02 10:00:00 UTC
+Table 'Mixed1' 6-max Seat #1 is the button
+Seat 1: MixedReg ($100.00 in chips)
+Seat 2: PureNlhPlayer ($100.00 in chips)
+PureNlhPlayer: posts small blind $0.50
+MixedReg: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedReg [Ah Kd]
+PureNlhPlayer: folds
+Uncalled bet ($0.50) returned to MixedReg
+MixedReg collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00
+
+PokerStars Hand #99505602:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/02 10:01:00 UTC
+Table 'Mixed1' 6-max Seat #1 is the button
+Seat 1: MixedReg ($100.00 in chips)
+Seat 2: PureNlhPlayer ($100.00 in chips)
+MixedReg: posts small blind $0.50
+PureNlhPlayer: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedReg [Qs Qh]
+MixedReg: raises $1.50 to $2.50
+PureNlhPlayer: calls $1.50
+*** FLOP *** [2c 7d 9s]
+PureNlhPlayer: checks
+MixedReg: bets $2.00
+PureNlhPlayer: folds
+Uncalled bet ($2.00) returned to MixedReg
+MixedReg collected $4.75 from pot
+*** SUMMARY ***
+Total pot $5.00 | Rake $0.25
+
+";
+        let f1 = tmp.0.join("seg1_nlh.txt");
+        std::fs::write(&f1, hh_seg1).unwrap();
+        let imp1 = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": f1.display().to_string(), "threads": 1 })),
+        )
+        .await;
+        assert_eq!(imp1.status, 200);
+        assert_eq!(imp1.json()["hands_inserted"], 2);
+
+        // Upload 2 (Segment 2): mixed NLH + PLO4 segment (`game_mask == 3`)
+        // Hand 3 (NLH): PureNlhPlayer calls? Let MixedReg call (VPIP=1, PFR=0) vs OppNlh raise!
+        //   -> MixedReg NLH total across 3 NLH hands: acted=2 (walks in Hand 1? wait: PureNlh folded SB so MixedReg didn't act in H1, raised in H2, called in H3 -> NLH: hands=3, vpip_opps=2, vpip=2 (100%), pfr=1 (50%)!)
+        // Hand 4 & 5 (PLO4): MixedReg folds preflop in both -> PLO4: hands=2, vpip_opps=2, vpip=0 (0%), pfr=0 (0%)!
+        let hh_seg2 = "\
+PokerStars Hand #99505603:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/02 10:02:00 UTC
+Table 'Mixed2' 6-max Seat #1 is the button
+Seat 1: OppNlh ($100.00 in chips)
+Seat 2: MixedReg ($100.00 in chips)
+OppNlh: posts small blind $0.50
+MixedReg: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedReg [Jd Td]
+OppNlh: raises $1.50 to $2.50
+MixedReg: calls $1.50
+*** FLOP *** [3h 8c Ks]
+MixedReg: checks
+OppNlh: bets $2.00
+MixedReg: folds
+Uncalled bet ($2.00) returned to OppNlh
+OppNlh collected $4.75 from pot
+*** SUMMARY ***
+Total pot $5.00 | Rake $0.25
+
+PokerStars Hand #99505604:  Omaha Pot Limit ($0.50/$1.00 USD) - 2026/12/02 10:03:00 UTC
+Table 'PloMixed' 6-max Seat #1 is the button
+Seat 1: MixedReg ($100.00 in chips)
+Seat 2: PloOpp ($100.00 in chips)
+MixedReg: posts small blind $0.50
+PloOpp: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedReg [Ah As Kh Ks]
+MixedReg: folds
+Uncalled bet ($0.50) returned to PloOpp
+PloOpp collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00
+
+PokerStars Hand #99505605:  Omaha Pot Limit ($0.50/$1.00 USD) - 2026/12/02 10:04:00 UTC
+Table 'PloMixed' 6-max Seat #1 is the button
+Seat 1: MixedReg ($100.00 in chips)
+Seat 2: PloOpp ($100.00 in chips)
+MixedReg: posts small blind $0.50
+PloOpp: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to MixedReg [Qh Qs Jh Js]
+MixedReg: folds
+Uncalled bet ($0.50) returned to PloOpp
+PloOpp collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00
+
+";
+        let f2 = tmp.0.join("seg2_mixed.txt");
+        std::fs::write(&f2, hh_seg2).unwrap();
+        let imp2 = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({ "path": f2.display().to_string(), "threads": 1 })),
+        )
+        .await;
+        assert_eq!(imp2.status, 200);
+        assert_eq!(imp2.json()["hands_inserted"], 3);
+
+        // Fetch UIDs of an NLH hand (#2/#3) and a PLO4 hand (#4)
+        let pr = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hand-uids",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "sort": "date_asc",
+                "limit": 100
+            })),
+        )
+        .await;
+        assert_eq!(pr.status, 200);
+        let uids: Vec<u64> = pr.json()["hand_uids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(uids.len(), 5);
+
+        // Check NLH hand (uid[1] -> MixedReg raised, PureNlh called)
+        let nlh_resp = http_request(addr, "GET", &format!("/api/hands/{}", uids[1]), None).await;
+        assert_eq!(nlh_resp.status, 200);
+        let nlh_seats = nlh_resp.json()["seats"].as_array().unwrap().clone();
+        let mixed_nlh = nlh_seats
+            .iter()
+            .find(|s| s["player_name"] == "MixedReg")
+            .unwrap();
+        assert_eq!(mixed_nlh["live_stats"]["hands"], 3);
+        assert!((mixed_nlh["live_stats"]["vpip_pct"].as_f64().unwrap() - 100.0).abs() < 0.01);
+        assert!((mixed_nlh["live_stats"]["pfr_pct"].as_f64().unwrap() - 50.0).abs() < 0.01);
+
+        let pure_nlh = nlh_seats
+            .iter()
+            .find(|s| s["player_name"] == "PureNlhPlayer")
+            .unwrap();
+        assert_eq!(pure_nlh["live_stats"]["hands"], 2);
+        assert!((pure_nlh["live_stats"]["vpip_pct"].as_f64().unwrap() - 50.0).abs() < 0.01);
+        assert!((pure_nlh["live_stats"]["pfr_pct"].as_f64().unwrap() - 0.0).abs() < 0.01);
+
+        // Check PLO4 hand (uid[3] -> MixedReg folded preflop)
+        let plo_resp = http_request(addr, "GET", &format!("/api/hands/{}", uids[3]), None).await;
+        assert_eq!(plo_resp.status, 200);
+        let plo_seats = plo_resp.json()["seats"].as_array().unwrap().clone();
+        let mixed_plo = plo_seats
+            .iter()
+            .find(|s| s["player_name"] == "MixedReg")
+            .unwrap();
+        assert_eq!(mixed_plo["live_stats"]["hands"], 2);
+        assert!((mixed_plo["live_stats"]["vpip_pct"].as_f64().unwrap() - 0.0).abs() < 0.01);
+        assert!((mixed_plo["live_stats"]["pfr_pct"].as_f64().unwrap() - 0.0).abs() < 0.01);
+
+        // Also check cooperative cancellation directly
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let db = pd_storage::Database::open_read_only(&db_dir).unwrap();
+        let pid_mixed = nlh_seats
+            .iter()
+            .find(|s| s["player_name"] == "MixedReg")
+            .unwrap()["player_id"]
+            .as_u64()
+            .unwrap();
+        assert!(crate::handlers_players::quick_stats_for_player_game_cancellable(
+            &db,
+            pid_mixed,
+            pd_model::GameType::Nlh,
+            &|| true
+        )
+        .is_none());
+    }
 }

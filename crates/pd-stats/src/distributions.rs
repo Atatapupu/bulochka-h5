@@ -2,10 +2,10 @@ use crate::drilldown::{DrilldownEntry, HandDrilldownResult, HandSet};
 use crate::error::{Result, StatsError};
 use crate::query::{canonical_hero_position, QueryFilter, Subject};
 use crate::vm::{
-    db_has_live_overlays, load_tombstoned_set, poll_cancel, stats_pool, CompiledBatch,
-    DecisionCtx, EvalView, HandScratch, PlainStatDef, StatAccumulator, StatDef, StatEngine,
-    StatRegistry, StatResult, StatScope, StatValueMode, DTAG_HERO_PFR, DTAG_HERO_VPIP,
-    DTAG_IS_PFA,
+    collect_seg_groups_from_slice, db_has_live_overlays, load_tombstoned_set, poll_cancel,
+    stats_pool, CompiledBatch, DecisionCtx, EvalView, HandScratch, PlainStatDef, StatAccumulator,
+    StatDef, StatEngine, StatRegistry, StatResult, StatScope, StatValueMode, DTAG_HERO_PFR,
+    DTAG_HERO_VPIP, DTAG_IS_PFA,
 };
 use pd_equity::classify::{
     classify_hand, unpack_draws, unpack_hand_class, unpack_postflop_category, HandClass,
@@ -2389,36 +2389,13 @@ where
             // - Each 256-hand `events.zst` block decompressed AT MOST ONCE into a reusable buffer
             // - Block-aligned intra-segment parallelism when few segments exist (e.g. 1-segment DBs)!
             let overlays = db.card_overlay_view();
-            let mut seg_groups: Vec<(&SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> =
-                Vec::new();
-            for seg in db.segments() {
-                let hdr = seg.header();
-                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                    continue;
-                }
-                if !global_filter.segment_may_match(hdr) {
-                    continue;
-                }
-                let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
-                for m in &members {
-                    if let Some(lo) = m.min_timestamp_utc {
-                        if hdr.max_timestamp_utc < lo {
-                            continue;
-                        }
-                    }
-                    if let Some(hi) = m.max_timestamp_utc {
-                        if hdr.min_timestamp_utc > hi {
-                            continue;
-                        }
-                    }
-                    if seg.player_csr_entry(m.player_id).is_some() {
-                        seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
-                    }
-                }
-                if !seg_members.is_empty() {
-                    seg_groups.push((seg, seg_members));
-                }
-            }
+            let seg_groups = collect_seg_groups_from_slice(
+                db.segments(),
+                &members,
+                &global_filter,
+                has_tombstones,
+                &tombstoned,
+            );
 
             if seg_groups.is_empty() {
                 DistState::new(req, dd_cap)
