@@ -53,8 +53,32 @@ pub async fn stats_catalog(
 ) -> ApiResult<Json<StatsCatalogResponse>> {
     let resp = tokio::task::spawn_blocking(move || -> StatsCatalogResponse {
         let reg = state.build_registry_with_custom_stats();
-        let mut stats = Vec::with_capacity(reg.len());
+        // Expose only canonical built-in stats + user's saved custom stats in the UI catalog
+        // (portrait-cubes legacy aliases remain in default_registry for AntiFraud / CLI / SDK).
+        let canonical = pd_stats::canonical_pack();
+        let canonical_ids: std::collections::HashSet<String> = canonical
+            .all_ids()
+            .into_iter()
+            .map(|id| id.to_ascii_lowercase())
+            .collect();
+        let custom_ids: std::collections::HashSet<String> = state
+            .global_config
+            .lock()
+            .ok()
+            .and_then(|cfg| cfg.list_custom_stats(None).ok())
+            .map(|list| {
+                list.into_iter()
+                    .map(|rec| rec.stat_id.to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut stats = Vec::with_capacity(canonical_ids.len() + custom_ids.len());
         for id in reg.all_ids() {
+            let lower = id.to_ascii_lowercase();
+            if !canonical_ids.contains(&lower) && !custom_ids.contains(&lower) {
+                continue;
+            }
             if let Some(def) = reg.get(id) {
                 match def {
                     StatDef::Plain(p) => {

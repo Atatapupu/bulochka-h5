@@ -353,7 +353,8 @@ pub fn canonicalize_and_verify(
     let mut pfa_seat: u8 = 0xFF;
     let mut preflop_raise_count: u8 = 0;
     let mut preflop_limp_seen = false;
-    let mut flop_aggr_seen = false;
+    let mut flop_full_bet_count: u8 = 0;
+    let mut flop_first_bettor: u8 = 0xFF;
     let mut any_timings = false;
     let mut street_last_aggr_ev_idx: [Option<usize>; 4] = [None; 4];
 
@@ -693,8 +694,8 @@ pub fn canonicalize_and_verify(
                         preflop_raise_count,
                         preflop_limp_seen,
                         pfa_seat,
-                        aggressor_seat,
-                        flop_aggr_seen,
+                        flop_full_bet_count,
+                        flop_first_bettor,
                         current_bet,
                         invested_street[idx],
                         raise_avail,
@@ -719,8 +720,8 @@ pub fn canonicalize_and_verify(
                     preflop_raise_count,
                     preflop_limp_seen,
                     pfa_seat,
-                    aggressor_seat,
-                    flop_aggr_seen,
+                    flop_full_bet_count,
+                    flop_first_bettor,
                     current_bet,
                     invested_street[idx],
                     raise_avail,
@@ -741,8 +742,8 @@ pub fn canonicalize_and_verify(
                     preflop_raise_count,
                     preflop_limp_seen,
                     pfa_seat,
-                    aggressor_seat,
-                    flop_aggr_seen,
+                    flop_full_bet_count,
+                    flop_first_bettor,
                     current_bet,
                     invested_street[idx],
                     raise_avail,
@@ -814,8 +815,8 @@ pub fn canonicalize_and_verify(
                     preflop_raise_count,
                     preflop_limp_seen,
                     pfa_seat,
-                    aggressor_seat,
-                    flop_aggr_seen,
+                    flop_full_bet_count,
+                    flop_first_bettor,
                     current_bet,
                     invested_street[idx],
                     raise_avail,
@@ -890,10 +891,13 @@ pub fn canonicalize_and_verify(
                         } else if preflop_raise_count == 3 {
                             pf_bits[idx] |= pf_flags::FOUR_BET;
                         }
-                    } else if current_street == Street::Flop && !flop_aggr_seen {
-                        flop_aggr_seen = true;
-                        if pfa_seat == idx as u8 {
-                            pf_bits[idx] |= pf_flags::CBET_FLOP;
+                    } else if current_street == Street::Flop && is_full_raise {
+                        flop_full_bet_count = flop_full_bet_count.saturating_add(1);
+                        if flop_first_bettor == 0xFF {
+                            flop_first_bettor = idx as u8;
+                            if pfa_seat == idx as u8 {
+                                pf_bits[idx] |= pf_flags::CBET_FLOP;
+                            }
                         }
                     }
 
@@ -1220,8 +1224,8 @@ fn record_decision_opportunities(
     preflop_raise_count: u8,
     preflop_limp_seen: bool,
     pfa_seat: u8,
-    aggressor_seat: u8,
-    flop_aggr_seen: bool,
+    flop_full_bet_count: u8,
+    flop_first_bettor: u8,
     current_bet: Units,
     actor_street_bet: Units,
     raise_avail: bool,
@@ -1254,12 +1258,13 @@ fn record_decision_opportunities(
             }
         }
         Street::Flop => {
-            if !flop_aggr_seen && current_bet == 0 && pfa_seat == idx as u8 {
+            if flop_full_bet_count == 0 && current_bet == 0 && pfa_seat == idx as u8 {
                 pf_bits[idx] |= pf_flags::CBET_FLOP_OPP;
-            } else if flop_aggr_seen
+            } else if flop_full_bet_count == 1
+                && flop_first_bettor == pfa_seat
                 && current_bet > actor_street_bet
+                && actor_street_bet == 0
                 && pfa_seat != idx as u8
-                && aggressor_seat == pfa_seat
             {
                 if (pf_bits[idx] & pf_flags::FOLD_TO_CBET_FLOP_OPP) == 0 {
                     pf_bits[idx] |= pf_flags::FOLD_TO_CBET_FLOP_OPP;

@@ -2508,6 +2508,144 @@ impl Database {
         Ok(!is_cancelled())
     }
 
+    /// Parallel segment-level fold over all live hands for `player_id`, merging card overlays and
+    /// filtering tombstones while lazily decompressing `events.zst` ONLY when `with_events` is invoked.
+    ///
+    /// Preserves exact deterministic segment order and returns `Ok(None)` if `is_cancelled()` fires.
+    pub fn fold_player_hands_lazy_events_parallel<S, Init, F>(
+        &self,
+        player_id: u64,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
+        init_seg: Init,
+        visit: F,
+    ) -> Result<Option<Vec<S>>>
+    where
+        S: Send,
+        Init: Fn() -> S + Sync,
+        F: Fn(&mut S, &HandRec, &PlayerHandRec, &mut dyn FnMut(&mut dyn FnMut(&[EventV2Rec])))
+            + Sync,
+    {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let tombstoned = &self.tombstoned_uploads;
+        let matching_segs: Vec<&SegmentReader> = self
+            .segments
+            .iter()
+            .filter(|seg| {
+                let hdr = seg.header();
+                if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                    return false;
+                }
+                seg.player_csr_entry(player_id).is_some_and(|e| e.count > 0)
+            })
+            .collect();
+
+        if matching_segs.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let overlay = self.card_overlay_view();
+        let has_overlays = self.dedup.has_live_overlays(tombstoned);
+
+        let process_seg = |seg: &SegmentReader| -> Result<Option<S>> {
+            if is_cancelled() {
+                return Ok(None);
+            }
+            let mut acc = init_seg();
+            let hands = seg.hands();
+            let is_v2 = seg.is_v2();
+            let mut aborted = false;
+            let mut seen = 0usize;
+            let mut err: Option<StorageError> = None;
+
+            segment::with_event_blk_buf(|ev_buf| {
+                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                seg.for_each_player_hand_rec(player_id, |raw_rec| {
+                    if aborted || err.is_some() {
+                        return;
+                    }
+                    if (seen & 255) == 0 && is_cancelled() {
+                        aborted = true;
+                        return;
+                    }
+                    seen += 1;
+                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                        return;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        return;
+                    };
+                    let mut rec = raw_rec;
+                    if has_overlays {
+                        overlay.apply(&mut rec);
+                    }
+                    let mut with_events = |cb: &mut dyn FnMut(&[EventV2Rec])| {
+                        let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
+                            &[]
+                        } else if !is_v2 {
+                            seg.hand_events(hand)
+                        } else {
+                            let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
+                            if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
+                                if is_cancelled() {
+                                    aborted = true;
+                                    return;
+                                }
+                                match seg.read_event_block_into(b_idx, ev_buf) {
+                                    Ok(info) => {
+                                        cur_blk =
+                                            info.map(|(_, _, base_off, len)| (b_idx, base_off, len));
+                                    }
+                                    Err(e) => {
+                                        err = Some(e);
+                                        return;
+                                    }
+                                }
+                            }
+                            if let Some((_, base_off, ev_len)) = cur_blk {
+                                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
+                                let e_off = s_off.saturating_add(hand.event_count as usize);
+                                ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
+                            } else {
+                                &[]
+                            }
+                        };
+                        cb(ev_slice);
+                    };
+                    visit(&mut acc, hand, &rec, &mut with_events);
+                });
+            });
+
+            if let Some(e) = err {
+                return Err(e);
+            }
+            if aborted || is_cancelled() {
+                return Ok(None);
+            }
+            Ok(Some(acc))
+        };
+
+        let parts: Vec<Result<Option<S>>> = if matching_segs.len() >= 4 {
+            matching_segs.into_par_iter().map(process_seg).collect()
+        } else {
+            matching_segs.into_iter().map(process_seg).collect()
+        };
+
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(parts.len());
+        for p in parts {
+            match p? {
+                Some(s) => out.push(s),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Fallible bounded-RAM streaming variant of [`Database::for_each_player_hand`].
     pub fn try_for_each_player_hand<E, F>(
         &self,

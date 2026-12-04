@@ -555,4 +555,254 @@ mod tests {
             .expect_err("Turn event preceding Flop event must quarantine");
         assert!(matches!(err, QuarantineReason::InvalidAction(_)));
     }
+
+    #[test]
+    fn v5057_fold_to_cbet_flop_guards_donk_incomplete_ai_and_3bet() {
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("As").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("2c").unwrap(),
+            ],
+        );
+        let mk_raw = |id: &str, stacks: [i64; 4], events: Vec<RawEvent>| RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: id.into(),
+            tournament_id: None,
+            table_name: "CbetGuard".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Mtt,
+            currency: Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_745_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 10_900,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "BtnPfa".into(),
+                    starting_stack: stacks[0],
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "SbObs".into(),
+                    starting_stack: stacks[1],
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "BbDonk".into(),
+                    starting_stack: stacks[2],
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 4,
+                    player_name: "UtgLimp".into(),
+                    starting_stack: stacks[3],
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events,
+            boards: bs,
+            raw_text: format!("Hand #{id}"),
+        };
+
+        // 1) BB donk-bets flop, PFA (BTN, 25k remaining) goes incomplete all-in (< full raise), SB folds
+        let h_donk_inc = canonicalize_and_verify(
+            mk_raw(
+                "donk_inc_ai",
+                [50_000, 1_000_000, 1_000_000, 1_000_000],
+                vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::Raise,
+                        amount: 25_000,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 20_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Bet, 20_000),
+                    RawEvent::simple(1, Street::Flop, ActionKind::AllIn, 25_000),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Call, 5_000),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Collect, 125_000),
+                ],
+            ),
+            1,
+            1,
+        )
+        .unwrap();
+        let sb_pf = h_donk_inc.players[1].rec.preflop_flags;
+        assert_eq!(sb_pf & pf_flags::FOLD_TO_CBET_FLOP_OPP, 0);
+        assert_eq!(sb_pf & pf_flags::FOLD_TO_CBET_FLOP, 0);
+        assert_eq!(h_donk_inc.players[0].rec.preflop_flags & pf_flags::CBET_FLOP, 0);
+
+        // 2) BB donk-bets flop 20k, PFA BTN full-raises to 60k, SB folds -> NOT FOLD_TO_CBET_FLOP_OPP
+        let h_donk_full = canonicalize_and_verify(
+            mk_raw(
+                "donk_full_raise",
+                [1_000_000, 1_000_000, 1_000_000, 1_000_000],
+                vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::Raise,
+                        amount: 25_000,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 20_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Bet, 20_000),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Flop,
+                        action: ActionKind::Raise,
+                        amount: 60_000,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 40_000),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Collect, 115_000),
+                ],
+            ),
+            1,
+            2,
+        )
+        .unwrap();
+        assert_eq!(
+            h_donk_full.players[1].rec.preflop_flags & pf_flags::FOLD_TO_CBET_FLOP_OPP,
+            0
+        );
+
+        // 3) PFA CBets flop, BB raises, PFA 3-bets, UTG (who checked flop) folds -> NOT FOLD_TO_CBET_FLOP_OPP
+        let h_3bet_flop = canonicalize_and_verify(
+            mk_raw(
+                "flop_3bet_guard",
+                [1_000_000, 1_000_000, 1_000_000, 1_000_000],
+                vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Call, 10_000),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::Raise,
+                        amount: 30_000,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 20_000),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Call, 20_000),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(4, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Bet, 20_000),
+                    RawEvent {
+                        actor_seat: 3,
+                        street: Street::Flop,
+                        action: ActionKind::Raise,
+                        amount: 60_000,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(4, Street::Flop, ActionKind::Call, 60_000),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Flop,
+                        action: ActionKind::Raise,
+                        amount: 140_000,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 80_000),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Collect, 275_000),
+                ],
+            ),
+            1,
+            3,
+        )
+        .unwrap();
+        assert_ne!(h_3bet_flop.players[0].rec.preflop_flags & pf_flags::CBET_FLOP, 0);
+        // BB (players[2]) checked before CBet, then faced PFA's CBet and Raised -> FOLD_TO_CBET_FLOP_OPP != 0, FOLD_TO_CBET_FLOP == 0;
+        // Later BB folded vs PFA 3-bet -> must NOT flip FOLD_TO_CBET_FLOP.
+        let bb_pf = h_3bet_flop.players[2].rec.preflop_flags;
+        assert_ne!(bb_pf & pf_flags::FOLD_TO_CBET_FLOP_OPP, 0);
+        assert_eq!(bb_pf & pf_flags::FOLD_TO_CBET_FLOP, 0);
+        // UTG (players[3]) checked before CBet, then faced CBet + BB's check-raise (2 bets) before acting -> NOT FOLD_TO_CBET_FLOP_OPP, and folding vs 3-bet does not set FOLD_TO_CBET_FLOP.
+        let utg_pf = h_3bet_flop.players[3].rec.preflop_flags;
+        assert_eq!(utg_pf & pf_flags::FOLD_TO_CBET_FLOP_OPP, 0);
+        assert_eq!(utg_pf & pf_flags::FOLD_TO_CBET_FLOP, 0);
+    }
 }

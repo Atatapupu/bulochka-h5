@@ -12644,4 +12644,277 @@ Total pot $1.00 | Rake $0.00
         )
         .is_none());
     }
+
+    #[tokio::test]
+    async fn v5057_stats_catalog_deduplicates_portrait_aliases_while_preserving_legacy_lookup() {
+        let tmp = TempDir::new("pd_server_v5057_catalog");
+        let db_dir = tmp.0.join("db.pddb");
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.sqlite");
+
+        let (addr, _srv_handle) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        let save_cs = http_request(
+            addr,
+            "POST",
+            "/api/stats/custom",
+            Some(&serde_json::json!({
+                "stat_id": "CUSTOM_EXPLOIT_STAT",
+                "kind": "plain",
+                "group": "CustomExploit",
+                "plain": {
+                    "scope": "Flop",
+                    "action_kinds": ["bet"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(save_cs.status, 200);
+
+        let cat = http_request(addr, "GET", "/api/stats/catalog", None).await;
+        assert_eq!(cat.status, 200);
+        let stats = cat.json()["stats"].as_array().unwrap().clone();
+
+        let mut seen_lower = std::collections::HashSet::new();
+        for s in &stats {
+            let id = s["id"].as_str().unwrap();
+            assert!(
+                seen_lower.insert(id.to_ascii_lowercase()),
+                "duplicate stat id '{id}' in GET /api/stats/catalog"
+            );
+        }
+
+        let has_id = |needle: &str| stats.iter().any(|s| s["id"].as_str() == Some(needle));
+        for canonical_expected in [
+            "CUSTOM_EXPLOIT_STAT",
+            "VPIP",
+            "THREEBET",
+            "FOLD_TO_CBET_FLOP",
+            "FOLD_TO_CBET_TURN",
+            "FOLD_TO_CBET_RIVER",
+            "CBET_RIVER",
+            "WSD",
+            "BET_FLOP",
+            "FOLD_TO_RAISE_FLOP",
+        ] {
+            assert!(
+                has_id(canonical_expected),
+                "expected {canonical_expected} in GET /api/stats/catalog"
+            );
+        }
+        for alias_excluded in [
+            "Fold to CBet",
+            "Fold to DBarrel",
+            "Fold to TBarrel",
+            "Triple Barrel Line",
+            "3Bet",
+            "W$SD",
+        ] {
+            assert!(
+                !has_id(alias_excluded),
+                "redundant portrait-cubes alias '{alias_excluded}' must not clutter GET /api/stats/catalog"
+            );
+        }
+
+        // Legacy portrait-cubes aliases still resolve cleanly on /api/stats/def and /api/stats/inspect
+        let def_cbet = http_request(addr, "GET", "/api/stats/def/Fold%20to%20CBet", None).await;
+        assert_eq!(def_cbet.status, 200);
+        assert_eq!(def_cbet.json()["id"], "Fold to CBet");
+
+        let def_wsd = http_request(addr, "GET", "/api/stats/def/W%24SD", None).await;
+        assert_eq!(def_wsd.status, 200);
+        assert_eq!(def_wsd.json()["id"], "W$SD");
+
+        let insp = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "Fold to CBet",
+                "subject": { "kind": "all" }
+            })),
+        )
+        .await;
+        assert_eq!(insp.status, 200);
+    }
+
+    #[tokio::test]
+    async fn v5057_vychitka_preview_parallel_lazy_events_exact_and_cancellable() {
+        let tmp = TempDir::new("pd_server_v5057_vychitka_preview");
+        let db_dir = tmp.0.join("vych.pddb");
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.sqlite");
+
+        let (addr, _srv_handle) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "create_if_missing": true,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        // Import 5 separate files -> 5 segments (triggers parallel Rayon branch `>= 4` in fold_player_hands_lazy_events_parallel)
+        let hh_files = [
+            // 1) Normal known-card MTT NLH hand with voluntary decision (`VYCHITKA_DEFINITELY_HAD_DECISION_FLAGS` fast path)
+            "PokerStars Hand #88505701: Tournament #77505701, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:01:00 UTC
+Table '77505701 1' 6-max Seat #1 is the button
+Seat 1: VychHero (10000 in chips)
+Seat 2: VychOpp (10000 in chips)
+VychHero: posts small blind 50
+VychOpp: posts big blind 100
+*** HOLE CARDS ***
+Dealt to VychHero [As Kd]
+VychHero: raises 150 to 250
+VychOpp: folds
+Uncalled bet (150) returned to VychHero
+VychHero collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+",
+            // 2) Mining hand where VychHero's hole cards are hidden (`skipped_no_cards`)
+            "PokerStars Hand #88505702: Tournament #77505701, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:02:00 UTC
+Table '77505701 1' 6-max Seat #2 is the button
+Seat 1: VychHero (10000 in chips)
+Seat 2: VychOpp (10000 in chips)
+VychOpp: posts small blind 50
+VychHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to VychOpp [Ah Kh]
+VychOpp: raises 150 to 250
+VychHero: folds
+Uncalled bet (150) returned to VychOpp
+VychOpp collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+",
+            // 3) BB walk with known hole cards -> 0 decisions (`skipped_no_decision`)
+            "PokerStars Hand #88505703: Tournament #77505701, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:03:00 UTC
+Table '77505701 1' 6-max Seat #2 is the button
+Seat 1: VychHero (10000 in chips)
+Seat 2: VychOpp (10000 in chips)
+VychOpp: posts small blind 50
+VychHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to VychHero [Qs Qh]
+VychOpp: folds
+Uncalled bet (50) returned to VychHero
+VychHero collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+",
+            // 4) Forced blind auto-all-in with known hole cards -> 0 decisions (`skipped_no_decision`)
+            "PokerStars Hand #88505704: Tournament #77505701, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:04:00 UTC
+Table '77505701 1' 6-max Seat #2 is the button
+Seat 1: VychHero (90 in chips)
+Seat 2: VychOpp (10000 in chips)
+VychOpp: posts small blind 50
+VychHero: posts big blind 90 and is all-in
+*** HOLE CARDS ***
+Dealt to VychHero [Tc Th]
+Dealt to VychOpp [2c 7s]
+VychOpp: calls 40
+*** FLOP *** [As Kd 4h]
+*** TURN *** [As Kd 4h] [9c]
+*** RIVER *** [As Kd 4h 9c] [3d]
+*** SHOW DOWN ***
+VychOpp: shows [2c 7s] (high card Ace)
+VychHero: shows [Tc Th] (a pair of Tens)
+VychHero collected 180 from pot
+*** SUMMARY ***
+Total pot 180 | Rake 0
+",
+            // 5) Limped-pot BB free check + fold vs non-PFA flop bet: ZERO fast preflop_flags bits set,
+            //    must fall back to lazy events.zst check and count as eligible!
+            "PokerStars Hand #88505705: Tournament #77505701, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:05:00 UTC
+Table '77505701 1' 6-max Seat #2 is the button
+Seat 1: VychHero (10000 in chips)
+Seat 2: VychOpp (10000 in chips)
+VychOpp: posts small blind 50
+VychHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to VychHero [8c 8d]
+VychOpp: calls 50
+VychHero: checks
+*** FLOP *** [Ah Kc 2d]
+VychHero: checks
+VychOpp: bets 100
+VychHero: folds
+Uncalled bet (100) returned to VychOpp
+VychOpp collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+",
+        ];
+
+        for (idx, hh) in hh_files.iter().enumerate() {
+            let p = tmp.0.join(format!("vych_seg_{idx}.txt"));
+            std::fs::write(&p, hh).unwrap();
+            let imp = http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({
+                    "path": p.display().to_string(),
+                    "store_raw_text": false,
+                    "threads": 1
+                })),
+            )
+            .await;
+            assert_eq!(imp.status, 200);
+            assert_eq!(imp.json()["hands_inserted"], 1);
+        }
+
+        let pl = http_request(addr, "GET", "/api/players?q=vychhero", None).await;
+        assert_eq!(pl.status, 200);
+        let hero_pid = pl.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        let prev = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "include_already_sent": false,
+                "max_hands": 100000
+            })),
+        )
+        .await;
+        assert_eq!(prev.status, 200);
+        let j = prev.json();
+        assert_eq!(j["total_scanned"], 5);
+        assert_eq!(j["skipped_no_cards"], 1);
+        assert_eq!(j["skipped_no_decision"], 2);
+        assert_eq!(j["eligible_mtt_nlh"], 2);
+        assert_eq!(j["new_to_send"], 2);
+        assert_eq!(j["will_send"], 2);
+
+        // Verify storage-level lazy-event parallel scan cancels immediately when requested.
+        let ro_db = pd_storage::Database::open_read_only(&db_dir).unwrap();
+        let cancelled = ro_db
+            .fold_player_hands_lazy_events_parallel(hero_pid, &|| true, || 0u64, |c, _, _, _| {
+                *c += 1;
+            })
+            .unwrap();
+        assert!(cancelled.is_none());
+    }
 }

@@ -279,6 +279,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
         setPreview(null);
         return;
       }
+      setPreview(null);
       setPreviewLoading(true);
       try {
         const res = await api.bulochkaVychitkaPreview(
@@ -1440,9 +1441,10 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                 <button
                   type="button"
                   className={
-                    preview && preview.will_send > 0 ? 'pd-btn sm gold' : 'pd-btn sm'
+                    !previewLoading && preview && preview.will_send > 0 ? 'pd-btn sm gold' : 'pd-btn sm'
                   }
                   disabled={
+                    previewLoading ||
                     uploading ||
                     syncingCabinet ||
                     hasActiveUploads ||
@@ -1451,7 +1453,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   }
                   onClick={openConfirmModal}
                   title={
-                    preview && preview.will_send === 0 && preview.eligible_mtt_nlh > 0
+                    !previewLoading && preview && preview.will_send === 0 && preview.eligible_mtt_nlh > 0
                       ? tr(
                           'Открыть выбор раздач (в том числе ранее отправлявшихся)',
                           'Open hand selection (including previously uploaded hands)'
@@ -1460,15 +1462,17 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   }
                 >
                   <Send size={13} />
-                  {uploading
-                    ? tr('Отправка…', 'Uploading…')
-                    : preview && preview.will_send > 0
-                      ? tr(`Проверить ${fmtInt(preview.will_send)} раздач`, `Analyze ${fmtInt(preview.will_send)} hands`)
-                      : hasActiveUploads
-                        ? tr('Идёт проверка…', 'Processing…')
-                        : preview && preview.eligible_mtt_nlh > 0
-                          ? tr('Повторить / Выбрать', 'Re-upload / Select')
-                          : tr('Нет подходящих раздач', 'No eligible hands')}
+                  {previewLoading
+                    ? tr('Считаем…', 'Scanning…')
+                    : uploading
+                      ? tr('Отправка…', 'Uploading…')
+                      : preview && preview.will_send > 0
+                        ? tr(`Проверить ${fmtInt(preview.will_send)} раздач`, `Analyze ${fmtInt(preview.will_send)} hands`)
+                        : hasActiveUploads
+                          ? tr('Идёт проверка…', 'Processing…')
+                          : preview && preview.eligible_mtt_nlh > 0
+                            ? tr('Повторить / Выбрать', 'Re-upload / Select')
+                            : tr('Нет подходящих раздач', 'No eligible hands')}
                 </button>
               )}
             </>

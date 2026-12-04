@@ -5381,6 +5381,7 @@ impl HandScratch {
         let mut n_short: u8 = 0;
         let mut had_raise_on_street = false;
         let mut aggr_seat: u8 = 0xFF;
+        let mut full_aggr_seat: u8 = 0xFF;
         let mut aggr_eff_allin = false;
         let mut aggr_h2n_allin = false;
         let mut aggr_bet_eff: Units = 0;
@@ -5482,6 +5483,7 @@ impl HandScratch {
                 n_short = 0;
                 had_raise_on_street = false;
                 aggr_seat = 0xFF;
+                full_aggr_seat = 0xFF;
                 aggr_eff_allin = false;
                 aggr_h2n_allin = false;
                 aggr_bet_eff = 0;
@@ -5787,7 +5789,7 @@ impl HandScratch {
                     },
                     hu_opp_pos,
                     aggr_allin: aggr_seat < 16 && allin[aggr_seat as usize],
-                    aggr_is_pfa: aggr_seat != 0xFF && aggr_seat == self.pfa_seat,
+                    aggr_is_pfa: full_aggr_seat != 0xFF && full_aggr_seat == self.pfa_seat,
                     pfa_in: self.pfa_seat < 16 && !folded[self.pfa_seat as usize],
                     pfa_before: self.pfa_seat < 16 && seat_acted_street[self.pfa_seat as usize],
                     pfa_allin: self.pfa_seat < 16 && allin[self.pfa_seat as usize],
@@ -6124,6 +6126,7 @@ impl HandScratch {
                         n_bets = n_bets.saturating_add(1);
                         n_callers = 0;
                         aggr_seat = seat;
+                        full_aggr_seat = seat;
                         aggr_eff_allin = is_eff_ai;
                         aggr_h2n_allin = is_h2n_ai;
                         if act == ActionKind::Bet {

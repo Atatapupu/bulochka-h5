@@ -8,7 +8,7 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_hands::HandDetailResponse;
-use crate::state::AppState;
+use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -4284,11 +4284,35 @@ fn resolve_hero_pids(
     }
 }
 
+/// Preflop flags guaranteed to be set strictly when Hero performed a voluntary `ActionKind::is_decision()`.
+/// Checking `(preflop_flags & VYCHITKA_DEFINITELY_HAD_DECISION_FLAGS) != 0` avoids decompressing `events.zst`
+/// on ~99% of known-card hands while falling back to exact event inspection on walks/forced all-ins/calls.
+const VYCHITKA_DEFINITELY_HAD_DECISION_FLAGS: u64 = pf_flags::VPIP
+    | pf_flags::PFR
+    | pf_flags::THREE_BET
+    | pf_flags::THREE_BET_OPP
+    | pf_flags::FOUR_BET
+    | pf_flags::FOUR_BET_OPP
+    | pf_flags::LIMP
+    | pf_flags::LIMP_OPP
+    | pf_flags::RFI
+    | pf_flags::RFI_OPP
+    | pf_flags::COLD_CALL
+    | pf_flags::SQUEEZE
+    | pf_flags::CBET_FLOP
+    | pf_flags::CBET_FLOP_OPP
+    | pf_flags::FOLD_TO_3BET
+    | pf_flags::FOLD_TO_3BET_OPP
+    | pf_flags::CALL_3BET
+    | pf_flags::FOLD_TO_CBET_FLOP
+    | pf_flags::FOLD_TO_CBET_FLOP_OPP;
+
 fn scan_vychitka_candidates(
     state: &AppState,
     db: &Database,
     req: &VychitkaSelectionRequest,
     collect_uids: bool,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
 ) -> ApiResult<(VychitkaPreviewResponse, Vec<(u64, u64)>)> {
     let (hero_pids, subject_label, hero_nick) = resolve_hero_pids(state, db, &req.subject)?;
     let qf = match &req.filter {
@@ -4423,8 +4447,138 @@ fn scan_vychitka_candidates(
     let mut cab_candidate_uids: Vec<(u64, u64)> = Vec::new();
     let mut seen_uid: HashSet<u64> = HashSet::new();
 
-    if !req.hand_uids.is_empty() {
+    if hero_pids.len() == 1 && req.hand_uids.is_empty() {
+        let pid = hero_pids[0];
+        struct SegVychitkaAcc {
+            total_scanned: u64,
+            eligible_mtt_nlh: u64,
+            already_sent: u64,
+            new_to_send: u64,
+            skipped_non_mtt_or_plo: u64,
+            skipped_no_cards: u64,
+            skipped_rit: u64,
+            skipped_no_decision: u64,
+            chosen: Vec<(u64, u64)>,
+            unsent_per_day: HashMap<String, u64>,
+            cab_day_unsent_candidates: Vec<(u64, u64, i64, String)>,
+        }
+        let seg_parts = db
+            .fold_player_hands_lazy_events_parallel(
+                pid,
+                is_cancelled,
+                || SegVychitkaAcc {
+                    total_scanned: 0,
+                    eligible_mtt_nlh: 0,
+                    already_sent: 0,
+                    new_to_send: 0,
+                    skipped_non_mtt_or_plo: 0,
+                    skipped_no_cards: 0,
+                    skipped_rit: 0,
+                    skipped_no_decision: 0,
+                    chosen: Vec::new(),
+                    unsent_per_day: HashMap::new(),
+                    cab_day_unsent_candidates: Vec::new(),
+                },
+                |acc, h, p, with_events| {
+                    if let Some(ref f) = qf {
+                        if !f.rooms.is_empty() && !f.rooms.contains(&Room::from_u8(h.room_id)) {
+                            return;
+                        }
+                        if let Some(min_ts) = f.min_timestamp_utc {
+                            if h.timestamp_utc < min_ts {
+                                return;
+                            }
+                        }
+                        if let Some(max_ts) = f.max_timestamp_utc {
+                            if h.timestamp_utc > max_ts {
+                                return;
+                            }
+                        }
+                    }
+                    acc.total_scanned += 1;
+                    if (h.flags & (hand_flags::HAS_RIT | hand_flags::HAS_TWO_BOARDS)) != 0 {
+                        acc.skipped_rit += 1;
+                        return;
+                    }
+                    if !is_supported_mtt_nlh_format(h) {
+                        acc.skipped_non_mtt_or_plo += 1;
+                        return;
+                    }
+                    if p.hole_len < 2 {
+                        acc.skipped_no_cards += 1;
+                        return;
+                    }
+                    // Match `format_hand_as_ps_tournament_utc` 1:1 without decompressing `events.zst`
+                    // whenever preflop_flags already prove Hero had a voluntary decision.
+                    let has_hero_dec =
+                        if (p.preflop_flags & VYCHITKA_DEFINITELY_HAD_DECISION_FLAGS) != 0 {
+                            true
+                        } else {
+                            let mut found = false;
+                            with_events(&mut |events| {
+                                found = events.iter().any(|e| {
+                                    e.actor_seat == p.seat_idx
+                                        && ActionKind::from_u8(e.action).is_decision()
+                                });
+                            });
+                            found
+                        };
+                    if !has_hero_dec {
+                        acc.skipped_no_decision += 1;
+                        return;
+                    }
+                    acc.eligible_mtt_nlh += 1;
+                    if sent_set.contains(&h.hand_uid) {
+                        acc.already_sent += 1;
+                        if !req.include_already_sent {
+                            return;
+                        }
+                    } else if need_cabinet_day_check {
+                        let day = day_msk_from_utc_secs(h.timestamp_utc);
+                        if cabinet_state
+                            .as_ref()
+                            .is_some_and(|c| c.days.get(&day).is_some_and(|&n| n > 0))
+                        {
+                            *acc.unsent_per_day.entry(day.clone()).or_insert(0) += 1;
+                            acc.cab_day_unsent_candidates
+                                .push((h.hand_uid, pid, h.timestamp_utc, day));
+                            return;
+                        } else {
+                            acc.new_to_send += 1;
+                        }
+                    } else {
+                        acc.new_to_send += 1;
+                    }
+                    if collect_uids && acc.chosen.len() < max_send {
+                        acc.chosen.push((h.hand_uid, pid));
+                    }
+                },
+            )?
+            .ok_or_else(|| ApiError::cancelled("vychitka preview cancelled by client"))?;
+
+        for seg_acc in seg_parts {
+            total_scanned += seg_acc.total_scanned;
+            eligible_mtt_nlh += seg_acc.eligible_mtt_nlh;
+            already_sent += seg_acc.already_sent;
+            new_to_send += seg_acc.new_to_send;
+            skipped_non_mtt_or_plo += seg_acc.skipped_non_mtt_or_plo;
+            skipped_no_cards += seg_acc.skipped_no_cards;
+            skipped_rit += seg_acc.skipped_rit;
+            skipped_no_decision += seg_acc.skipped_no_decision;
+            if collect_uids && chosen.len() < max_send {
+                let rem = max_send - chosen.len();
+                chosen.extend(seg_acc.chosen.into_iter().take(rem));
+            }
+            for (day, cnt) in seg_acc.unsent_per_day {
+                *unsent_per_day.entry(day).or_insert(0) += cnt;
+            }
+            cab_day_unsent_candidates.extend(seg_acc.cab_day_unsent_candidates);
+        }
+    } else if !req.hand_uids.is_empty() {
         for &uid in &req.hand_uids {
+            if is_cancelled() {
+                return Err(ApiError::cancelled("vychitka preview cancelled by client"));
+            }
             if !seen_uid.insert(uid) {
                 continue;
             }
@@ -4487,78 +4641,116 @@ fn scan_vychitka_candidates(
             }
         }
     } else {
+        enum AliasHandOutcome {
+            SkippedRit,
+            SkippedNonMttOrPlo,
+            SkippedNoCards,
+            SkippedNoDecision,
+            Eligible { ts: i64 },
+        }
         for &pid in &hero_pids {
-            // Streaming ephemeral scan (`for_each_player_hand`): ZERO permanent `OnceLock` RAM pin!
-            db.for_each_player_hand(pid, |item| {
-                let h = item.hand;
-                let p = item.player;
-                if let Some(ref f) = qf {
-                    if !f.rooms.is_empty() && !f.rooms.contains(&Room::from_u8(h.room_id)) {
-                        return;
+            let seg_parts = db
+                .fold_player_hands_lazy_events_parallel(
+                    pid,
+                    is_cancelled,
+                    Vec::new,
+                    |acc, h, p, with_events| {
+                        if let Some(ref f) = qf {
+                            if !f.rooms.is_empty() && !f.rooms.contains(&Room::from_u8(h.room_id)) {
+                                return;
+                            }
+                            if let Some(min_ts) = f.min_timestamp_utc {
+                                if h.timestamp_utc < min_ts {
+                                    return;
+                                }
+                            }
+                            if let Some(max_ts) = f.max_timestamp_utc {
+                                if h.timestamp_utc > max_ts {
+                                    return;
+                                }
+                            }
+                        }
+                        let outcome = if (h.flags & (hand_flags::HAS_RIT | hand_flags::HAS_TWO_BOARDS)) != 0 {
+                            AliasHandOutcome::SkippedRit
+                        } else if !is_supported_mtt_nlh_format(h) {
+                            AliasHandOutcome::SkippedNonMttOrPlo
+                        } else if p.hole_len < 2 {
+                            AliasHandOutcome::SkippedNoCards
+                        } else {
+                            let has_hero_dec =
+                                if (p.preflop_flags & VYCHITKA_DEFINITELY_HAD_DECISION_FLAGS) != 0 {
+                                    true
+                                } else {
+                                    let mut found = false;
+                                    with_events(&mut |events| {
+                                        found = events.iter().any(|e| {
+                                            e.actor_seat == p.seat_idx
+                                                && ActionKind::from_u8(e.action).is_decision()
+                                        });
+                                    });
+                                    found
+                                };
+                            if !has_hero_dec {
+                                AliasHandOutcome::SkippedNoDecision
+                            } else {
+                                AliasHandOutcome::Eligible {
+                                    ts: h.timestamp_utc,
+                                }
+                            }
+                        };
+                        acc.push((h.hand_uid, outcome));
+                    },
+                )?
+                .ok_or_else(|| ApiError::cancelled("vychitka preview cancelled by client"))?;
+
+            for seg_items in seg_parts {
+                for (uid, outcome) in seg_items {
+                    if !seen_uid.insert(uid) {
+                        continue;
                     }
-                    if let Some(min_ts) = f.min_timestamp_utc {
-                        if h.timestamp_utc < min_ts {
-                            return;
+                    total_scanned += 1;
+                    match outcome {
+                        AliasHandOutcome::SkippedRit => {
+                            skipped_rit += 1;
+                        }
+                        AliasHandOutcome::SkippedNonMttOrPlo => {
+                            skipped_non_mtt_or_plo += 1;
+                        }
+                        AliasHandOutcome::SkippedNoCards => {
+                            skipped_no_cards += 1;
+                        }
+                        AliasHandOutcome::SkippedNoDecision => {
+                            skipped_no_decision += 1;
+                        }
+                        AliasHandOutcome::Eligible { ts } => {
+                            eligible_mtt_nlh += 1;
+                            if sent_set.contains(&uid) {
+                                already_sent += 1;
+                                if !req.include_already_sent {
+                                    continue;
+                                }
+                            } else if need_cabinet_day_check {
+                                let day = day_msk_from_utc_secs(ts);
+                                if cabinet_state
+                                    .as_ref()
+                                    .is_some_and(|c| c.days.get(&day).is_some_and(|&n| n > 0))
+                                {
+                                    *unsent_per_day.entry(day.clone()).or_insert(0) += 1;
+                                    cab_day_unsent_candidates.push((uid, pid, ts, day));
+                                    continue;
+                                } else {
+                                    new_to_send += 1;
+                                }
+                            } else {
+                                new_to_send += 1;
+                            }
+                            if collect_uids && chosen.len() < max_send {
+                                chosen.push((uid, pid));
+                            }
                         }
                     }
-                    if let Some(max_ts) = f.max_timestamp_utc {
-                        if h.timestamp_utc > max_ts {
-                            return;
-                        }
-                    }
                 }
-                if !seen_uid.insert(h.hand_uid) {
-                    return;
-                }
-                total_scanned += 1;
-                if (h.flags & (hand_flags::HAS_RIT | hand_flags::HAS_TWO_BOARDS)) != 0 {
-                    skipped_rit += 1;
-                    return;
-                }
-                if !is_supported_mtt_nlh_format(h) {
-                    skipped_non_mtt_or_plo += 1;
-                    return;
-                }
-                if p.hole_len < 2 {
-                    skipped_no_cards += 1;
-                    return;
-                }
-                // Match `format_hand_as_ps_tournament_utc` 1:1: skip BB walks & forced blind/ante auto-all-ins
-                // where hero had zero decision points so preview NEVER leaves phantom "new" hands behind!
-                let has_hero_dec = item
-                    .events
-                    .iter()
-                    .any(|e| e.actor_seat == p.seat_idx && ActionKind::from_u8(e.action).is_decision());
-                if !has_hero_dec {
-                    skipped_no_decision += 1;
-                    return;
-                }
-                eligible_mtt_nlh += 1;
-                let was_sent = sent_set.contains(&h.hand_uid);
-                if was_sent {
-                    already_sent += 1;
-                    if !req.include_already_sent {
-                        return;
-                    }
-                } else if need_cabinet_day_check {
-                    let day = day_msk_from_utc_secs(h.timestamp_utc);
-                    if cabinet_state
-                        .as_ref()
-                        .is_some_and(|c| c.days.get(&day).is_some_and(|&n| n > 0))
-                    {
-                        *unsent_per_day.entry(day.clone()).or_insert(0) += 1;
-                        cab_day_unsent_candidates.push((h.hand_uid, pid, h.timestamp_utc, day));
-                        return;
-                    } else {
-                        new_to_send += 1;
-                    }
-                } else {
-                    new_to_send += 1;
-                }
-                if collect_uids && chosen.len() < max_send {
-                    chosen.push((h.hand_uid, pid));
-                }
-            });
+            }
         }
     }
 
@@ -4717,12 +4909,18 @@ pub async fn preview_vychitka(
     Json(req): Json<VychitkaSelectionRequest>,
 ) -> ApiResult<Json<VychitkaPreviewResponse>> {
     let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
     let state_cl = state.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<VychitkaPreviewResponse> {
+        if client_cancelled.load(Ordering::Relaxed) {
+            return Err(ApiError::cancelled("vychitka preview cancelled by client"));
+        }
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let (preview, _) = scan_vychitka_candidates(&state_cl, &db, &req, false)?;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        let (preview, _) = scan_vychitka_candidates(&state_cl, &db, &req, false, &is_aborted)?;
         Ok(preview)
     })
     .await
@@ -4912,7 +5110,8 @@ async fn execute_vychitka_upload(
             let db = db_scan
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let (preview, chosen) = scan_vychitka_candidates(&state_scan, &db, &req_cl, true)?;
+            let (preview, chosen) =
+                scan_vychitka_candidates(&state_scan, &db, &req_cl, true, &|| false)?;
             if chosen.is_empty() {
                 return Err(ApiError::bad_request(
                     preview
@@ -7675,7 +7874,8 @@ pub async fn preview_study_set(
                 upload_name: None,
                 coach_player_name: req.coach_player_name.clone(),
             };
-            let (study_prev, study_chosen) = scan_vychitka_candidates(&state_cl, &db, &study_sel, true)?;
+            let (study_prev, study_chosen) =
+                scan_vychitka_candidates(&state_cl, &db, &study_sel, true, &|| false)?;
 
             let mistakes_sel = VychitkaSelectionRequest {
                 subject: req.subject,
@@ -7686,7 +7886,8 @@ pub async fn preview_study_set(
                 upload_name: None,
                 coach_player_name: req.coach_player_name,
             };
-            let (mistakes_prev, _) = scan_vychitka_candidates(&state_cl, &db, &mistakes_sel, false)?;
+            let (mistakes_prev, _) =
+                scan_vychitka_candidates(&state_cl, &db, &mistakes_sel, false, &|| false)?;
 
             let uids: Vec<u64> = study_chosen.iter().map(|(u, _)| *u).collect();
             let pids_opt = (!study_prev.hero_player_ids.is_empty()).then_some(study_prev.hero_player_ids.as_slice());
@@ -8113,7 +8314,8 @@ pub async fn start_study_set(
                     upload_name: None,
                     coach_player_name: req.coach_player_name,
                 };
-                let (prev, chosen) = scan_vychitka_candidates(&state_cl, &db, &study_sel, true)?;
+                let (prev, chosen) =
+                    scan_vychitka_candidates(&state_cl, &db, &study_sel, true, &|| false)?;
                 if chosen.is_empty() {
                     return Err(ApiError::bad_request(
                         prev.warning
