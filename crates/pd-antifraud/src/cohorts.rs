@@ -186,34 +186,35 @@ fn tokenize_rule(s: &str) -> Result<Vec<Tok>> {
             continue;
         }
         if i + 1 < bytes.len() {
-            let two = &s[i..i + 2];
+            // Compare bytes: slicing `s` here would panic inside a multibyte char.
+            let two = &bytes[i..i + 2];
             match two {
-                "<=" => {
+                b"<=" => {
                     out.push(Tok::Op(LayerOp::Le));
                     i += 2;
                     continue;
                 }
-                ">=" => {
+                b">=" => {
                     out.push(Tok::Op(LayerOp::Ge));
                     i += 2;
                     continue;
                 }
-                "==" => {
+                b"==" => {
                     out.push(Tok::Op(LayerOp::Eq));
                     i += 2;
                     continue;
                 }
-                "!=" => {
+                b"!=" => {
                     out.push(Tok::Op(LayerOp::Ne));
                     i += 2;
                     continue;
                 }
-                "&&" => {
+                b"&&" => {
                     out.push(Tok::And);
                     i += 2;
                     continue;
                 }
-                "||" => {
+                b"||" => {
                     out.push(Tok::Or);
                     i += 2;
                     continue;
