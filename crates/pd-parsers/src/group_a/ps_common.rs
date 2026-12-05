@@ -235,8 +235,21 @@ pub fn extract_header_timestamp(line: &str) -> i64 {
             let d = toks.next().unwrap_or("");
             let t = toks.next().unwrap_or("");
             let tz = toks.next().filter(|tok| !tok.starts_with('['));
+            // PokerStars writes a literal `CET` all year and adds the DST-aware Eastern time in
+            // brackets (`... CET [... ET]`); prefer the bracketed ET over the fixed-offset label.
+            let bracket_ts = tz
+                .and_then(|_| {
+                    let (bd, bt, btz) = (toks.next()?, toks.next()?, toks.next()?);
+                    let bd = bd.strip_prefix('[')?;
+                    (btz.trim_end_matches(']') == "ET").then(|| format!("{bd} {bt}"))
+                })
+                .map_or(0, |et_time| parse_ymd_hms_tz(&et_time, Some("ET")));
             let date_time = format!("{d} {t}");
-            let ts = parse_ymd_hms_tz(&date_time, tz);
+            let ts = if bracket_ts > 0 {
+                bracket_ts
+            } else {
+                parse_ymd_hms_tz(&date_time, tz)
+            };
             if ts > 0 {
                 return ts;
             }
