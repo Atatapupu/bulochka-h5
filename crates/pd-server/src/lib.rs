@@ -6470,6 +6470,96 @@ Seat 3: ForeignBB (big blind) folded before Flop
         srv_handle.abort();
     }
 
+    // VYA-2: the pre-upload cabinet refresh must override a stale global cabinet state.
+    #[tokio::test]
+    async fn vychitka_start_uses_fresh_cabinet_over_stale_global_state() {
+        use axum::extract::Path as AxumPath;
+        let tmp = TempDir::new("pd_server_fresh_cabinet_refresh");
+        let db_dir = tmp.0.join("vh.pddb");
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.sqlite");
+
+        let cab_json = Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "role": "street", "target": "vychhero", "label": "vychhero",
+            "school_auto_upload": true, "total_hands": 1, "last_day": "2026-12-01",
+            "days": { "2026-12-01": 1 }
+        })));
+        let cab_cl = cab_json.clone();
+        let puts: Arc<std::sync::Mutex<Vec<Vec<String>>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let puts_cl = puts.clone();
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_base = format!("http://{}", mock_listener.local_addr().unwrap());
+        let mb2 = mock_base.clone();
+        let mock_app = Router::new()
+            .route("/api/v1/me", get(|| async { axum::Json(serde_json::json!({"ok": true,"auth_kind":"api_key","key_last4":"4242","hands_left":10000,"eval_left":100})) }))
+            .route("/api/v1/cabinet", get(move || { let c = cab_cl.clone(); async move { axum::Json(c.lock().unwrap().clone()) } }))
+            .route("/api/v1/uploads/url", post(move || {
+                let mb = mb2.clone();
+                async move { axum::Json(serde_json::json!({"id": "up_1", "files": [{"name":"a.zip","upload_url": format!("{mb}/put/up_1")}]})) }
+            }))
+            .route("/put/{id}", axum::routing::put(move |body: axum::body::Bytes| {
+                let slot = puts_cl.clone();
+                async move {
+                    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).unwrap();
+                    let mut text = String::new();
+                    std::io::Read::read_to_string(&mut archive.by_index(0).unwrap(), &mut text).unwrap();
+                    let found: Vec<String> = text.lines().filter_map(|l| l.strip_prefix("PokerStars Hand #").and_then(|r| r.split(':').next()).map(|s| s.to_string())).collect();
+                    slot.lock().unwrap().push(found);
+                    axum::http::StatusCode::OK
+                }
+            }))
+            .route("/api/v1/uploads/{id}/start", post(|AxumPath(id): AxumPath<String>| async move { axum::Json(serde_json::json!({"id": id, "status":"queued"})) }))
+            .route("/api/v1/uploads/{id}/mistakes", get(|| async { axum::Json(serde_json::json!({"total":0,"mistakes":[]})) }))
+            .route("/api/v1/uploads/{id}", get(|AxumPath(id): AxumPath<String>| async move {
+                axum::Json(serde_json::json!({"id": id,"status":"done","hands":1,"mistakes":0,"charged":1,"hands_left":9999}))
+            }));
+        let _mh = tokio::spawn(async move { let _ = axum::serve(mock_listener, mock_app).await; });
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(http_request(addr, "POST", "/api/databases", Some(&serde_json::json!({"path": db_dir.display().to_string(),"create_if_missing": true,"activate": true}))).await.status, 200);
+        let mk = |id: u32, ts: &str| format!("PokerStars Hand #{id}: Tournament #77700001, $10+$1 USD Hold'em No Limit - Level I (50/100) - {ts} UTC
+Table '77700001 1' 6-max Seat #1 is the button
+Seat 1: VychHero (10000 in chips)
+Seat 2: VychOpp (10000 in chips)
+VychHero: posts small blind 50
+VychOpp: posts big blind 100
+*** HOLE CARDS ***
+Dealt to VychHero [As Kd]
+VychHero: raises 150 to 250
+VychOpp: folds
+Uncalled bet (150) returned to VychHero
+VychHero collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+");
+        for (id, ts) in [(88700001u32, "2026/12/01 10:00:00"), (88700002, "2026/12/02 10:00:00"), (88700003, "2026/12/03 10:00:00")] {
+            let p = tmp.0.join(format!("h{id}.txt"));
+            std::fs::write(&p, mk(id, ts)).unwrap();
+            let imp = http_request(addr, "POST", "/api/import", Some(&serde_json::json!({"path": p.display().to_string(),"store_raw_text": false,"threads": 1}))).await;
+            assert_eq!(imp.status, 200);
+        }
+        let hero_pid = http_request(addr, "GET", "/api/players?q=vychhero", None).await.json()["players"][0]["player_id"].as_u64().unwrap();
+        let subj = serde_json::json!({"kind":"player","player_id": hero_pid});
+        let conn = http_request(addr, "POST", "/api/bulochka/connect", Some(&serde_json::json!({"api_key":"vyk_probe_token_0000004242","base_url": mock_base}))).await;
+        assert_eq!(conn.status, 200);
+        // One manual sync writes the global cabinet state (covers 12-01 only).
+        let sc = http_request(addr, "POST", "/api/bulochka/vychitka/sync-cabinet", Some(&serde_json::json!({}))).await;
+        assert_eq!(sc.status, 200);
+
+        // The cabinet now also covers 2026-12-02 (e.g. a web upload after the last sync).
+        *cab_json.lock().unwrap() = serde_json::json!({
+            "role": "street", "target": "vychhero", "label": "vychhero",
+            "school_auto_upload": true, "total_hands": 2, "last_day": "2026-12-02",
+            "days": { "2026-12-01": 1, "2026-12-02": 1 }
+        });
+        let st = http_request(addr, "POST", "/api/bulochka/vychitka/start", Some(&serde_json::json!({"subject": subj}))).await;
+        assert_eq!(st.status, 200);
+        assert_eq!(*puts.lock().unwrap(), vec![vec!["3".to_string()]]);
+        assert_eq!(st.json()["hands_sent_total"], 1);
+    }
+
     #[tokio::test]
     async fn bulochka_v5040_upgrade_populates_empty_global_cabinet_despite_legacy_pddb_month_versions() {
         let hand_hero_raw = "\
