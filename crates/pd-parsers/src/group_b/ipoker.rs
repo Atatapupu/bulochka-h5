@@ -821,7 +821,8 @@ fn build_ipoker_hand(
     let mut wins: Vec<Units> = game.players.iter().map(|p| p.win.max(0)).collect();
     let mut total_win: Units = wins.iter().sum();
     if uncalled_amt > 0 {
-        let pot_after_uncalled = total_put - uncalled_amt;
+        // Explicit rake is already deducted from `win`, so it lowers the expected total.
+        let pot_after_uncalled = total_put - uncalled_amt - game.rake.max(0);
         if total_win > pot_after_uncalled {
             let mut over = total_win - pot_after_uncalled;
             for i in 0..n {
