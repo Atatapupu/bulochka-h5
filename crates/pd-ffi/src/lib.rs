@@ -3258,6 +3258,12 @@ pub extern "C" fn pd_save_custom_stat_json(req_json: *const c_char) -> *mut c_ch
         if stat_id.is_empty() {
             return err_json("pd_save_custom_stat_json: stat_id cannot be empty");
         }
+        // A custom stat must never replace one of the public built-in stats (ids are case-insensitive).
+        if is_core_builtin_stat_id(stat_id) {
+            return err_json(format!(
+                "pd_save_custom_stat_json: stat_id '{stat_id}' is a built-in stat id; choose another id"
+            ));
+        }
         let name = req
             .get("name")
             .and_then(|v| v.as_str())

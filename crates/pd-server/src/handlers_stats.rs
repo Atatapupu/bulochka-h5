@@ -1937,6 +1937,13 @@ pub async fn upsert_custom_stat(
     };
     let spec_json = serde_json::to_string(&stored_spec)?;
 
+    // A custom stat must never replace one of the public built-in stats (ids are case-insensitive).
+    if pd_stats::is_core_builtin_stat_id(&stat_id) {
+        return Err(ApiError::bad_request(format!(
+            "stat_id '{stat_id}' is a built-in stat id; choose another id"
+        )));
+    }
+
     let dto = tokio::task::spawn_blocking(move || -> ApiResult<CustomStatDto> {
         // Validate compiling into registry BEFORE persisting!
         let mut reg = state.build_registry_with_custom_stats();
