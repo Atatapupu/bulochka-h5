@@ -83,11 +83,28 @@ pub fn detect_game_type(s: &str) -> GameType {
         GameType::Plo5
     } else if lo.contains("omaha") || crate::group_a::ps_common::contains_plo_word(&lo) {
         GameType::Plo4
-    } else if lo.contains("short deck") || lo.contains("6+") || lo.contains("six plus") {
+    } else if lo.contains("short deck") || has_six_plus_marker(&lo) || lo.contains("six plus") {
         GameType::ShortDeck
     } else {
         GameType::Nlh
     }
+}
+
+/// True when `6+` stands as a game marker ("6+ Hold'em") and not inside a buy-in
+/// such as "$16+$1.60" or "6+0.60", where a digit or a currency sign touches it.
+fn has_six_plus_marker(lo: &str) -> bool {
+    let is_money = |c: char| c.is_ascii_digit() || matches!(c, '$' | '\u{20ac}' | '\u{a3}' | '\u{a5}');
+    let mut from = 0;
+    while let Some(pos) = lo[from..].find("6+") {
+        let at = from + pos;
+        let before = lo[..at].chars().next_back();
+        let after = lo[at + 2..].chars().next();
+        if !before.is_some_and(is_money) && !after.is_some_and(is_money) {
+            return true;
+        }
+        from = at + 2;
+    }
+    false
 }
 
 /// Parse Roman numeral or signed integer tournament level.
