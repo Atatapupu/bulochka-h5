@@ -960,15 +960,13 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
         }
     }
 
-    // Filter out inactive sitting-out seats (keep anyone who posted/acted/collected/was dealt)
+    // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
     let active_seats: Vec<RawSeat> = seats
         .into_iter()
         .enumerate()
-        .filter(|&(i, ref s)| !s.is_sitting_out || seat_active[i])
-        .map(|(i, mut s)| {
-            if seat_active[i] {
-                s.is_sitting_out = false;
-            }
+        .filter(|&(i, _)| seat_active[i])
+        .map(|(_, mut s)| {
+            s.is_sitting_out = false;
             s
         })
         .collect();

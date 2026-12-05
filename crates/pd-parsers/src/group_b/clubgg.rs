@@ -100,6 +100,8 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
 
     let mut seats: Vec<RawSeat> = Vec::new();
     let mut seat_no_to_idx: HashMap<u8, usize> = HashMap::new();
+    let mut seat_active: Vec<bool> = Vec::new();
+    let mut seat_sitout: Vec<bool> = Vec::new();
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
     let mut street_prog = StreetProgression::default();
@@ -109,6 +111,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
     let mut saw_round = false;
     let mut saw_blinds = false;
     let mut saw_ante_post = false;
+    let mut saw_group_ante = false;
     let mut saw_preflop_decision = false;
 
     // Per-second timing tracker (HH:MM:SS -> seconds of day)
@@ -275,6 +278,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                 prev_decision_ts_sec = last_line_ts_sec;
                 // Emit pending group ante across all seated players if not emitted yet
                 if let Some(a) = pending_ante_amount.take() {
+                    saw_group_ante = true;
                     emit_group_ante(&seats, a, &mut events);
                 }
             } else if line.starts_with("*** SHOW DOWN ***") || line.starts_with("*** SHOWDOWN ***") {
@@ -323,6 +327,8 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             if let Some(seat) = parse_clubgg_seat_line(line) {
                 let sidx = seats.len();
                 seat_no_to_idx.insert(seat.seat_no, sidx);
+                seat_active.push(false);
+                seat_sitout.push(false);
                 seats.push(seat);
             }
             continue;
@@ -340,6 +346,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                                 ante_units = amt;
                             }
                             if !seats.is_empty() {
+                                saw_group_ante = true;
                                 emit_group_ante(&seats, amt, &mut events);
                             } else {
                                 pending_ante_amount = Some(amt);
@@ -359,6 +366,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                     let cards = parse_cards_in_brackets(&format!("[{cards_part}"));
                     if !cards.is_empty() {
                         if let Some(&sidx) = seat_no_to_idx.get(&sno) {
+                            seat_active[sidx] = true;
                             seats[sidx].hole_cards = HoleCards::from_slice(&cards);
                             if cards.len() == 6 {
                                 game_type = GameType::Plo6;
@@ -379,6 +387,12 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             let Some((sno, rest)) = parse_leading_seat_no(after_seat) else {
                 continue;
             };
+            if rest.contains("SIT OUT") {
+                if let Some(&sidx) = seat_no_to_idx.get(&sno) {
+                    seat_sitout[sidx] = true;
+                }
+                continue;
+            }
             // Ignore position label lines `Seat 6, BB`, equity lines `Seat 4 Ew:...`, timebank, RIT prompts
             if rest.starts_with(',')
                 || rest.starts_with("Ew:")
@@ -386,7 +400,6 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                 || rest.contains("Request RIT")
                 || rest.contains("Accept RIT")
                 || rest.contains("Decline RIT")
-                || rest.contains("SIT OUT")
             {
                 continue;
             }
@@ -394,6 +407,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             if rest.starts_with(": [") {
                 if current_street == Street::Showdown {
                     if let Some(&sidx) = seat_no_to_idx.get(&sno) {
+                        seat_active[sidx] = true;
                         let cards = parse_cards_in_brackets(rest);
                         if !cards.is_empty() && seats[sidx].hole_cards.is_empty() {
                             seats[sidx].hole_cards = HoleCards::from_slice(&cards);
@@ -407,6 +421,9 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             // Returned uncalled bet: `Seat 2: returned 1.80`
             if let Some(ret_str) = rest.strip_prefix(": returned ") {
                 if let Some(amt) = parse_units(ret_str.split_whitespace().next().unwrap_or("")) {
+                    if let Some(&sidx) = seat_no_to_idx.get(&sno) {
+                        seat_active[sidx] = true;
+                    }
                     events.push(RawEvent::simple(
                         sno,
                         current_street,
@@ -418,10 +435,16 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             }
 
             let act = rest.trim();
+            let mark_active = |seat_no_map: &HashMap<u8, usize>, flags: &mut [bool], s: u8| {
+                if let Some(&sidx) = seat_no_map.get(&s) {
+                    flags[sidx] = true;
+                }
+            };
             // Blind / ante / straddle posts
             if let Some(after_p) = act.strip_prefix("posts small blind ") {
                 if let Some(amt) = parse_units(after_p.split_whitespace().next().unwrap_or("")) {
                     saw_blinds = true;
+                    mark_active(&seat_no_to_idx, &mut seat_active, sno);
                     events.push(RawEvent::simple(sno, Street::Preflop, ActionKind::PostSb, amt));
                 }
                 continue;
@@ -432,6 +455,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             {
                 if let Some(amt) = parse_units(after_p.split_whitespace().next().unwrap_or("")) {
                     saw_blinds = true;
+                    mark_active(&seat_no_to_idx, &mut seat_active, sno);
                     events.push(RawEvent::simple(sno, Street::Preflop, ActionKind::PostBb, amt));
                 }
                 continue;
@@ -439,6 +463,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             if let Some(after_p) = act.strip_prefix("posts ante ") {
                 if let Some(amt) = parse_units(after_p.split_whitespace().next().unwrap_or("")) {
                     saw_ante_post = true;
+                    mark_active(&seat_no_to_idx, &mut seat_active, sno);
                     events.push(RawEvent::simple(sno, Street::Preflop, ActionKind::PostAnte, amt));
                 }
                 continue;
@@ -449,6 +474,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             {
                 if let Some(amt) = parse_units(after_p.split_whitespace().next().unwrap_or("")) {
                     saw_blinds = true;
+                    mark_active(&seat_no_to_idx, &mut seat_active, sno);
                     if amt > straddle_units {
                         straddle_units = amt;
                     }
@@ -466,6 +492,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                 .or_else(|| act.strip_prefix("posts dead "))
             {
                 if let Some(amt) = parse_units(after_p.split_whitespace().next().unwrap_or("")) {
+                    mark_active(&seat_no_to_idx, &mut seat_active, sno);
                     if amt > bb_units && bb_units > 0 {
                         let dead = amt - bb_units;
                         events.push(RawEvent::simple(
@@ -560,6 +587,9 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
             }
 
             if decision_emitted {
+                if let Some(&sidx) = seat_no_to_idx.get(&sno) {
+                    seat_active[sidx] = true;
+                }
                 if current_street == Street::Preflop {
                     saw_preflop_decision = true;
                 }
@@ -570,23 +600,40 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
         }
     }
 
-    if bb_units <= 0 {
-        return Err(QuarantineReason::InvalidBigBlind);
+    // Reconcile ClubGG GROSS collects -> NET collects BEFORE dropping inactive seats
+    for ev in &events {
+        if ev.action == ActionKind::Collect && ev.amount > 0 {
+            if let Some(&sidx) = seat_no_to_idx.get(&ev.actor_seat) {
+                seat_active[sidx] = true;
+            }
+        }
     }
+    let seats: Vec<RawSeat> = seats
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| seat_active[i] || (saw_group_ante && !seat_sitout[i]))
+        .map(|(_, s)| s)
+        .collect();
     if seats.len() < 2 {
         return Err(QuarantineReason::TooFewSeats);
+    }
+
+    if bb_units <= 0 {
+        return Err(QuarantineReason::InvalidBigBlind);
     }
     if table_max == 0 {
         table_max = seats.len() as u8;
     }
 
-    // Reconcile ClubGG GROSS collects -> NET collects by subtracting exact Rake + BBJ fee per sub-pot/board!
+    // Reconcile ClubGG GROSS collects -> NET collects BEFORE filtering out dropped seats
+    // so `collect_entries.event_idx` stays valid!
     reconcile_clubgg_gross_collects(
         &mut events,
         &collect_entries,
         &subpot_fees,
         rake_units + jackpot_units,
     );
+    events.retain(|e| e.actor_seat == 0xFF || seats.iter().any(|s| s.seat_no == e.actor_seat));
 
     let is_bomb_pot = saw_ante_post && !saw_blinds && !saw_preflop_decision && boards.lens[0] >= 3;
 

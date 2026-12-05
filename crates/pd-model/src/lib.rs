@@ -1080,4 +1080,207 @@ mod tests {
         assert_eq!(caller_2nd.flags & ev_flags::RAISE_AVAIL, 0);
         assert_eq!(caller_2nd.flags & ev_flags::RAISE_NONALLIN_AVAIL, 0);
     }
+
+    #[test]
+    fn v5060_showdown_requires_two_eligible_non_sitting_out_seats_matching_river() {
+        let bb = 10_000;
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("8d").unwrap(),
+                Card::parse("Jc").unwrap(),
+                Card::parse("Ad").unwrap(),
+                Card::parse("Jd").unwrap(),
+                Card::parse("3h").unwrap(),
+            ],
+        );
+
+        // A) Unpruned sitting-out seat + Hero River shove + Opponent fold -> ZERO WENT_TO_SD!
+        let uncontested_with_sitout = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "sd_guard_1".into(),
+                tournament_id: None,
+                table_name: "SDGuard".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_745_000_200,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("As Ah"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Opp".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "Ghost".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: true,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::Bet, 10 * bb),
+                    RawEvent::simple(2, Street::River, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::UncalledReturn, 10 * bb),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 2 * bb),
+                ],
+                boards: bs.clone(),
+                raw_text: "Hand #sd_guard_1".into(),
+            },
+            9001,
+            1,
+        )
+        .unwrap();
+        assert!(uncontested_with_sitout
+            .players
+            .iter()
+            .all(|p| (p.rec.preflop_flags & (pf_flags::WENT_TO_SD | pf_flags::WON_AT_SD | pf_flags::LOST_AT_SD)) == 0));
+
+        // B) Genuine 3-way showdown: Player C all-in on Turn, Hero bets River, Player B folds -> Hero & C go to SD!
+        let three_way_sidepot_fold = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "sd_3way_allin".into(),
+                tournament_id: None,
+                table_name: "SD3Way".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_745_000_201,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("As Ah"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "PlayerB".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "PlayerC".into(),
+                        starting_stack: 5 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ks Kd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Turn, ActionKind::AllIn, 4 * bb),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Call, 4 * bb),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Call, 4 * bb),
+                    RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::Bet, 10 * bb),
+                    RawEvent::simple(2, Street::River, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::UncalledReturn, 10 * bb),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 15 * bb),
+                ],
+                boards: bs,
+                raw_text: "Hand #sd_3way_allin".into(),
+            },
+            9002,
+            1,
+        )
+        .unwrap();
+        assert_ne!(three_way_sidepot_fold.players[0].rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
+        assert_eq!(three_way_sidepot_fold.players[1].rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
+        assert_ne!(three_way_sidepot_fold.players[2].rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
+    }
 }

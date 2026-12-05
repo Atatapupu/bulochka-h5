@@ -321,6 +321,8 @@ pub fn canonicalize_and_verify(
     let mut allin_street: Vec<Option<Street>> = vec![None; n];
     let mut participated: Vec<bool> = vec![false; n];
     let mut sitting_out: Vec<bool> = raw.seats.iter().map(|s| s.is_sitting_out).collect();
+    let mut gross_river_bet: Vec<Units> = vec![0; n];
+    let mut max_gross_river_bet: Units = 0;
     let is_cap_table = raw.raw_text.contains("reached the")
         || raw
             .table_name
@@ -763,6 +765,12 @@ pub fn canonicalize_and_verify(
                 if invested_street[idx] > current_bet {
                     current_bet = invested_street[idx];
                 }
+                if current_street == Street::River {
+                    gross_river_bet[idx] += chips_added;
+                    if gross_river_bet[idx] > max_gross_river_bet {
+                        max_gross_river_bet = gross_river_bet[idx];
+                    }
+                }
                 pot += chips_added;
                 if current_street == Street::Preflop {
                     vpiped[idx] = true;
@@ -845,6 +853,12 @@ pub fn canonicalize_and_verify(
                 stacks[idx] -= chips_added;
                 invested_total[idx] += chips_added;
                 invested_street[idx] = new_street_bet;
+                if current_street == Street::River {
+                    gross_river_bet[idx] += chips_added;
+                    if gross_river_bet[idx] > max_gross_river_bet {
+                        max_gross_river_bet = gross_river_bet[idx];
+                    }
+                }
                 pot += chips_added;
                 if current_street == Street::Preflop {
                     vpiped[idx] = true;
@@ -985,12 +999,29 @@ pub fn canonicalize_and_verify(
     }
 
     // Finalize Showdown / BB-walk / Won/Lost at SD flags
-    let non_folded_count = folded.iter().filter(|&&f| !f).count();
+    // Require >= 2 active, non-sitting-out, non-folded seats who actually matched the River bet
+    // (or are already all-in) so uncontested River bets/shoves + fold can NEVER be flagged as WENT_TO_SD.
     let has_full_board = raw.boards.lens[0] == 5 || raw.boards.lens[1] == 5;
-    let reached_sd = non_folded_count >= 2 && has_full_board;
+    let mut sd_eligible = vec![false; n];
+    let mut sd_eligible_count = 0usize;
+    let mut participated_non_folded_count = 0usize;
+    for i in 0..n {
+        if participated[i] && !sitting_out[i] && !folded[i] {
+            participated_non_folded_count += 1;
+            let matched_river = max_gross_river_bet == 0
+                || gross_river_bet[i] + chip_tolerance >= max_gross_river_bet
+                || is_allin_seat[i]
+                || stacks[i].saturating_sub(collected_total[i]) <= chip_tolerance;
+            if matched_river {
+                sd_eligible[i] = true;
+                sd_eligible_count += 1;
+            }
+        }
+    }
+    let reached_sd = sd_eligible_count >= 2 && has_full_board;
     if reached_sd {
         for i in 0..n {
-            if !folded[i] {
+            if sd_eligible[i] {
                 pf_bits[i] |= pf_flags::WENT_TO_SD;
                 if collected_total[i] > 0 {
                     pf_bits[i] |= pf_flags::WON_AT_SD;
@@ -1001,9 +1032,13 @@ pub fn canonicalize_and_verify(
         }
     }
     // BB walk: everyone folded preflop to BB without any VPIP or raise
-    if non_folded_count == 1 && current_street == Street::Preflop && preflop_raise_count == 0 && !preflop_limp_seen {
+    if participated_non_folded_count == 1
+        && current_street == Street::Preflop
+        && preflop_raise_count == 0
+        && !preflop_limp_seen
+    {
         for i in 0..n {
-            if !folded[i] && positions[i] == Position::Bb {
+            if participated[i] && !sitting_out[i] && !folded[i] && positions[i] == Position::Bb {
                 pf_bits[i] |= pf_flags::BB_WALK;
             }
         }

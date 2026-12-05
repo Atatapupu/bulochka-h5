@@ -1902,6 +1902,7 @@ where
 
     let mut chunk_err: Option<anyhow::Error> = None;
     let chunk_limit = effective_import_chunk_hands();
+    let mut total_hands_emitted: u64 = 0;
 
     std::thread::scope(|s| {
         if single_large_non_external || few_huge_non_external {
@@ -2249,6 +2250,7 @@ where
                     std::mem::replace(&mut acc_ok, Vec::with_capacity(chunk_limit));
                 let batch_q = std::mem::take(&mut acc_q);
                 let batch_raw = (batch_ok.len() + batch_q.len()) as u64;
+                total_hands_emitted += batch_raw;
                 progress.files_done = files_done_atomic.load(Ordering::Relaxed);
                 progress.bytes_read = bytes_read_counter.load(Ordering::Relaxed).min(bytes_total);
                 progress.chunk_hands_raw = batch_raw;
@@ -2270,6 +2272,7 @@ where
             let batch_ok = std::mem::take(&mut acc_ok);
             let batch_q = std::mem::take(&mut acc_q);
             let batch_raw = (batch_ok.len() + batch_q.len()) as u64;
+            total_hands_emitted += batch_raw;
             progress.files_done = files_done_atomic.load(Ordering::Relaxed);
             progress.bytes_read = bytes_read_counter.load(Ordering::Relaxed).min(bytes_total);
             progress.chunk_hands_raw = batch_raw;
@@ -2297,6 +2300,17 @@ where
         on_file_progress(&progress);
     }
     let total_fd = fd_counter.load(Ordering::Relaxed);
+    if !cancelled && total_hands_emitted == 0 && total_fd == 0 && files_total > 0 && bytes_total > 0 {
+        let first_name = files
+            .first()
+            .and_then(|(p, _)| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let size_kb = (bytes_total + 1023) / 1024;
+        observer.on_warning(format!(
+            "В {files_total} непустых файлах ({size_kb} КБ, например «{first_name}») не распознано ни одной раздачи: формат истории рук не поддерживается либо файлы не содержат раздач (например, summary турнира)."
+        ));
+    }
     let rooms_vec = fd_rooms
         .lock()
         .map(|g| g.iter().cloned().collect())
@@ -2894,5 +2908,55 @@ Total pot $4 | Rake $0
         assert!(!cancelled);
         assert_eq!(total_ok, 1, "valid hand must import cleanly");
         assert_eq!(total_q, 1, "oversized non-hand file must go to quarantine cleanly");
+    }
+
+    #[test]
+    fn v5060_unrecognized_format_emits_zero_hand_warning() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_importer_unrecognized_warn_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("classic_wpn_unknown.txt"),
+            "Game started at: 2026/01/01 12:00:00\nSeat 1: Hero ($100)\n",
+        )
+        .unwrap();
+
+        let mgr = ImportJobManager::new();
+        let job = mgr.create_job(dir.display().to_string(), true, 0);
+        let mut total_ok = 0usize;
+        let mut total_q = 0usize;
+        let cancelled = stream_process_paths_with_observer(
+            std::slice::from_ref(&dir),
+            true,
+            2,
+            job.cancel.clone(),
+            job.bytes_read.clone(),
+            Some(job.live_hands.clone()),
+            job.as_ref(),
+            |p| job.update_file_progress(p),
+            |ok, q, _| {
+                total_ok += ok.len();
+                total_q += q.len();
+                Ok(())
+            },
+        )
+        .unwrap();
+        let snap = job.snapshot();
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!cancelled);
+        assert_eq!(total_ok, 0);
+        assert_eq!(total_q, 0);
+        assert!(
+            snap.warnings
+                .iter()
+                .any(|w| w.contains("не распознано ни одной раздачи")),
+            "warnings: {:?}",
+            snap.warnings
+        );
     }
 }

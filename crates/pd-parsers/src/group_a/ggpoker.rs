@@ -869,15 +869,13 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         }
     }
 
-    // Keep sitting-out seats ONLY if they participated (all-in on blind/ante post, etc.)
+    // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
     let active_seats: Vec<RawSeat> = seats
         .into_iter()
         .enumerate()
-        .filter(|&(i, ref s)| !s.is_sitting_out || seat_active[i])
-        .map(|(i, mut s)| {
-            if seat_active[i] {
-                s.is_sitting_out = false;
-            }
+        .filter(|&(i, _)| seat_active[i])
+        .map(|(_, mut s)| {
+            s.is_sitting_out = false;
             s
         })
         .collect();

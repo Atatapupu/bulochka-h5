@@ -6764,4 +6764,197 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v5060_a2_multiway_fold_to_xr_and_b1_split_sidepot_wsd_wwsf() {
+        let dir = temp_db_dir("v5060_a2_b1");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 1) A2 Positive (#1005 style): O1(BB).x -> O2(UTG).x -> H(BTN).b -> O1(BB).r -> O2(UTG).f -> H(BTN).f
+        let h_a2_pos = mk_hand(
+            "a2_pos",
+            1_700_001_001,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Kd Td"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "UtgV", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(4, Street::Preflop, 3 * bb),
+                raise_ev(1, Street::Preflop, 9 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 8 * bb + bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 6 * bb),
+                RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(4, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 8 * bb),
+                raise_ev(2, Street::Flop, 24 * bb),
+                RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::UncalledReturn, 16 * bb),
+                RawEvent::simple(2, Street::Flop, ActionKind::Collect, 44 * bb),
+            ],
+            "8s 3d Qd",
+            0,
+        );
+
+        // 2) A2 Negative 1 (IP raise, NOT a check-raise): BbV checks, Hero(Utg) bets, Btn raises, Hero folds -> 0 opps
+        let h_a2_ip = mk_hand(
+            "a2_ip_raise",
+            1_700_001_002,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "Hero", 100 * bb, "Ah Qh"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(4, Street::Preflop, 3 * bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(4, Street::Flop, ActionKind::Bet, 3 * bb),
+                raise_ev(1, Street::Flop, 9 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 6 * bb),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 15 * bb + bb / 2),
+            ],
+            "2c 7h 9s",
+            0,
+        );
+
+        // 3) A2 Negative 2 (3-bet after check-raise): BbV.x -> Hero(Utg).b -> BbV.r -> BtnV.r -> Hero folds -> 0 opps
+        let h_a2_3bet = mk_hand(
+            "a2_3bet",
+            1_700_001_003,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnV", 100 * bb, ""),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "Hero", 100 * bb, "As Ks"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(4, Street::Preflop, 3 * bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(4, Street::Flop, ActionKind::Bet, 3 * bb),
+                raise_ev(3, Street::Flop, 9 * bb),
+                raise_ev(1, Street::Flop, 25 * bb),
+                RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 16 * bb),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 30 * bb + bb / 2),
+            ],
+            "4c 8h Js",
+            0,
+        );
+
+        // 4) B1 Split with rake (`net < 0`, `collected > 0`) -> WSD, WSD_ALL, W$SD, WWSF ALL 1!
+        let bb_cny = 2 * bb;
+        let h_b1_split = mk_hand(
+            "b1_raked_split",
+            1_700_001_004,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb_cny,
+            vec![
+                seat(1, "Hero", 100 * bb_cny, "8c Ad"),
+                seat(2, "SbV", 100 * bb_cny, ""),
+                seat(3, "BbV", 100 * bb_cny, "5s Ac"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 10_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 20_000),
+                raise_ev(1, Street::Preflop, 50_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 30_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 30_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 30_000),
+                RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 79_900),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 79_900),
+            ],
+            "4d 3d 3c Qh Js",
+            10_200,
+        );
+
+        // 5) B1 Side-pot win where Hero loses bigger main pot (`net < 0`, `collected > 0`) -> SD win!
+        let h_b1_sidepot = mk_hand(
+            "b1_sidepot_win",
+            1_700_001_005,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 20 * bb, "Qh Qs"),
+                seat(2, "SbShort", 15 * bb, "Ah Ad"),
+                seat(3, "BbCover", 20 * bb, "Jh Jd"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 2 * bb + bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(2, Street::Flop, ActionKind::AllIn, 12 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::AllIn, 17 * bb),
+                RawEvent::simple(1, Street::Flop, ActionKind::Call, 17 * bb),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 45 * bb),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 10 * bb),
+            ],
+            "2c 5d 8h 9c Ks",
+            0,
+        );
+
+        db.ingest_hands(
+            "v5060_test",
+            vec![h_a2_pos, h_a2_ip, h_a2_3bet, h_b1_split, h_b1_sidepot],
+            vec![],
+        )
+        .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let reg = default_registry();
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["FOLD_TO_XR_FLOP", "WSD", "WSD_ALL", "W$SD", "WWSF"],
+        )
+        .unwrap();
+
+        assert_eq!((res["FOLD_TO_XR_FLOP"].actions, res["FOLD_TO_XR_FLOP"].opps), (1, 1));
+        assert_eq!((res["WSD"].actions, res["WSD"].opps), (2, 2));
+        assert_eq!((res["WSD_ALL"].actions, res["WSD_ALL"].opps), (2, 2));
+        assert_eq!((res["W$SD"].actions, res["W$SD"].opps), (2, 2));
+        assert_eq!((res["WWSF"].actions, res["WWSF"].opps), (2, 5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

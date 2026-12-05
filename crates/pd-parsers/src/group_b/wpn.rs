@@ -258,6 +258,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut total_pot_reported: Option<Units> = None;
     let mut has_action_collect = false;
     let mut summary_collects: Vec<(u8, Units)> = Vec::new();
+    let mut summary_seat_nos: HashSet<u8> = HashSet::new();
     let mut seat_had_activity = vec![false; seats.len()];
     let mut saw_flop_seats: HashSet<u8> = HashSet::new();
     let mut blank_seat_no: Option<u8> = seats
@@ -297,6 +298,8 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 &mut rake_units,
                 &mut jackpot_units,
                 &mut summary_collects,
+                &mut summary_seat_nos,
+                &mut seat_had_activity,
             );
             continue;
         }
@@ -454,19 +457,19 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         }
     }
 
-    // Drop truly inactive sitting-out seats (keep passive non-sitting-out seats so we synthesize their folds!)
+    // Drop inactive sitting-out seats AND passive seats absent from populated `*** SUMMARY ***`
+    // (WPN Cash omits sitting-out seats from `*** SUMMARY ***`, while keeping passive preflop folders).
+    let has_summary_seats = !summary_seat_nos.is_empty();
     let mut keep_seats = Vec::with_capacity(seats.len());
     for (i, mut s) in seats.into_iter().enumerate() {
-        if s.is_sitting_out && !seat_had_activity[i] {
+        if !seat_had_activity[i]
+            && (s.is_sitting_out || (has_summary_seats && !summary_seat_nos.contains(&s.seat_no)))
+        {
             continue;
         }
         if s.is_sitting_out && seat_had_activity[i] {
             s.is_sitting_out = false;
         }
-        // If blank nick was completely passive and never appeared in summary or actions,
-        // still keep it if active? Playbook: if blank nick is passive we can either keep as
-        // `__EMPTY_SEAT_N` with synthesized fold or drop if sitting out. Keeping active
-        // `__EMPTY_SEAT_N` with synthesized fold preserves exact table size & positions!
         let _ = &mut blank_seat_no;
         keep_seats.push(s);
     }
@@ -656,7 +659,11 @@ fn parse_wpn_action(
         rest.trim()
     };
 
-    if clean == "does not show" || clean.starts_with("does not show") || clean.starts_with("sits out") || clean.starts_with("waits for") {
+    if clean == "does not show" || clean.starts_with("does not show") {
+        return Some(Vec::new());
+    }
+    if clean.starts_with("sits out") || clean.starts_with("waits for") {
+        seat.is_sitting_out = true;
         return Some(Vec::new());
     }
     if clean == "folds" || clean.starts_with("folds ") {
@@ -829,6 +836,8 @@ fn parse_wpn_summary_line(
     rake_units: &mut Units,
     jackpot_units: &mut Units,
     summary_collects: &mut Vec<(u8, Units)>,
+    summary_seat_nos: &mut HashSet<u8>,
+    seat_had_activity: &mut [bool],
 ) {
     if line.starts_with("Total pot ") {
         for part in line.split('|') {
@@ -880,16 +889,25 @@ fn parse_wpn_summary_line(
         if let Some(colon) = rest.find(':') {
             if let Ok(sno) = rest[..colon].trim().parse::<u8>() {
                 let tail = &rest[colon + 1..];
+                let tail_lo = tail.to_ascii_lowercase();
+                if tail_lo.contains("sitting out") {
+                    if let Some(seat) = seats.iter_mut().find(|s| s.seat_no == sno) {
+                        seat.is_sitting_out = true;
+                    }
+                } else {
+                    summary_seat_nos.insert(sno);
+                }
                 if let Some(spos) = tail.find(" showed [") {
                     let after = &tail[spos + 8..];
                     if let Some(close) = after.find(']') {
                         let cards = parse_cards_in_brackets(&after[..=close]);
                         if !cards.is_empty() {
-                            if let Some(seat) = seats.iter_mut().find(|s| s.seat_no == sno) {
+                            if let Some((sidx, seat)) = seats.iter_mut().enumerate().find(|(_, s)| s.seat_no == sno) {
                                 if seat.hole_cards.is_empty() {
                                     seat.hole_cards = HoleCards::from_slice(&cards);
                                 }
                                 seat.showed_hand = true;
+                                seat_had_activity[sidx] = true;
                             }
                         }
                     }
@@ -897,20 +915,27 @@ fn parse_wpn_summary_line(
                     let after = &tail[mpos + 8..];
                     if let Some(close) = after.find(']') {
                         let cards = parse_cards_in_brackets(&after[..=close]);
-                        if let Some(seat) = seats.iter_mut().find(|s| s.seat_no == sno) {
+                        if let Some((sidx, seat)) = seats.iter_mut().enumerate().find(|(_, s)| s.seat_no == sno) {
                             if !cards.is_empty() && seat.hole_cards.is_empty() {
                                 seat.hole_cards = HoleCards::from_slice(&cards);
                             }
                             seat.mucked_hand = true;
+                            seat_had_activity[sidx] = true;
                         }
                     }
                 } else if tail.contains(" mucked") {
-                    if let Some(seat) = seats.iter_mut().find(|s| s.seat_no == sno) {
+                    if let Some((sidx, seat)) = seats.iter_mut().enumerate().find(|(_, s)| s.seat_no == sno) {
                         seat.mucked_hand = true;
+                        seat_had_activity[sidx] = true;
                     }
                 }
                 // Handle WPN `did not show and won $X`, `did not showed and won $X`, `showed [...] and won $X`
                 if let Some(amt) = extract_summary_won_amount(tail) {
+                    if amt > 0 {
+                        if let Some(sidx) = seats.iter().position(|s| s.seat_no == sno) {
+                            seat_had_activity[sidx] = true;
+                        }
+                    }
                     summary_collects.push((sno, amt));
                 }
             }

@@ -488,6 +488,7 @@ fn build_ipoker_hand(
     let mut folded: Vec<bool> = vec![false; n];
     let mut uncalled_by_seat: Vec<Units> = vec![0; n];
     let mut uncalled_amt: Units = 0;
+    let mut seat_active: Vec<bool> = vec![false; n];
     let mut max_bet: Units = 0;
     let mut current_street = Street::Preflop;
     let mut ante_units = game.ante;
@@ -543,6 +544,9 @@ fn build_ipoker_hand(
         for c in &round.cards {
             let ct = c.card_type.as_str();
             if ct.eq_ignore_ascii_case("Pocket") {
+                if let Some(&idx) = name_to_idx.get(c.player.trim()) {
+                    seat_active[idx] = true;
+                }
                 if !c.text.contains('X') && !c.text.trim().is_empty() {
                     let parsed: Vec<Card> = c
                         .text
@@ -619,6 +623,7 @@ fn build_ipoker_hand(
             match a.action_type {
                 15 => {
                     // Ante
+                    seat_active[idx] = true;
                     if a.sum > 0 && ante_units == 0 {
                         ante_units = a.sum;
                     }
@@ -639,6 +644,7 @@ fn build_ipoker_hand(
                 }
                 1 => {
                     // Small blind
+                    seat_active[idx] = true;
                     let add = a.sum.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
@@ -660,6 +666,7 @@ fn build_ipoker_hand(
                 }
                 2 => {
                     // Big blind
+                    seat_active[idx] = true;
                     let add = a.sum.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
@@ -681,6 +688,7 @@ fn build_ipoker_hand(
                 }
                 6 | 16 => {
                     // Dead blind / live post out of turn
+                    seat_active[idx] = true;
                     let add = a.sum.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
@@ -693,15 +701,18 @@ fn build_ipoker_hand(
                 }
                 0 => {
                     // Fold
+                    seat_active[idx] = true;
                     folded[idx] = true;
                     events.push(RawEvent::simple(sno, current_street, ActionKind::Fold, 0));
                 }
                 4 => {
                     // Check
+                    seat_active[idx] = true;
                     events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
                 }
                 3 => {
                     // Call
+                    seat_active[idx] = true;
                     let add = a.sum.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
@@ -719,6 +730,7 @@ fn build_ipoker_hand(
                     });
                 }
                 5 | 23 | 7 => {
+                    seat_active[idx] = true;
                     // 5 = Bet (sum is chips added)
                     // 23 = Raise (sum is target street total "to")
                     // 7 = All-in (prefer explicit `sum` when > 0 because HisHands/iPoker XML
@@ -836,11 +848,11 @@ fn build_ipoker_hand(
         }
     }
 
-    // Emit Show events for non-folded players whose cards were revealed at showdown
-    let non_folded: usize = folded.iter().filter(|&&f| !f).count();
+    // Emit Show events for active non-folded players whose cards were revealed at showdown
+    let non_folded: usize = (0..n).filter(|&i| seat_active[i] && !folded[i]).count();
     if non_folded >= 2 && boards.lens[0] == 5 {
         for (i, s) in seats.iter_mut().enumerate() {
-            if !folded[i] && (!s.hole_cards.is_empty() || showed_other.contains(&i)) {
+            if seat_active[i] && !folded[i] && (!s.hole_cards.is_empty() || showed_other.contains(&i)) {
                 s.showed_hand = true;
                 events.push(RawEvent::simple(s.seat_no, Street::Showdown, ActionKind::Show, 0));
             }
@@ -850,6 +862,7 @@ fn build_ipoker_hand(
     // Emit Collect events (handles winner-mucks-hand seamlessly!)
     for (i, &w) in wins.iter().enumerate() {
         if w > 0 {
+            seat_active[i] = true;
             events.push(RawEvent::simple(
                 seats[i].seat_no,
                 Street::Showdown,
@@ -857,6 +870,19 @@ fn build_ipoker_hand(
                 w,
             ));
         }
+    }
+
+    let seats: Vec<RawSeat> = seats
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| seat_active[i] || put[i] > 0 || wins[i] > 0)
+        .map(|(_, mut s)| {
+            s.is_sitting_out = false;
+            s
+        })
+        .collect();
+    if seats.len() < 2 {
+        return Err(QuarantineReason::TooFewSeats);
     }
 
     let table_max = session.table_size.max(seats.len() as u8);
@@ -1031,6 +1057,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut street_put: Vec<Units> = vec![0; n];
     let mut total_put: Vec<Units> = vec![0; n];
     let mut folded: Vec<bool> = vec![false; n];
+    let mut seat_active: Vec<bool> = vec![false; n];
     let mut total_returned: Units = 0;
     let mut total_collected: Units = 0;
 
@@ -1141,6 +1168,9 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
                 if let Some(rest) = act.strip_prefix("wins ") {
                     if let Some(tok) = rest.split_whitespace().next() {
                         if let Some(amt) = parse_units(tok) {
+                            if amt > 0 {
+                                seat_active[sidx] = true;
+                            }
                             total_collected += amt;
                             events.push(RawEvent::simple(
                                 seats[sidx].seat_no,
@@ -1163,6 +1193,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
                     if let Some(&sidx) = name_to_idx.get(pname) {
                         seats[sidx].hole_cards = hc;
                         seats[sidx].is_hero = true;
+                        seat_active[sidx] = true;
                     }
                 }
             }
@@ -1171,6 +1202,7 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
 
         if let Some((sidx, act)) = split_hm3_actor(l, &names_desc) {
             let sno = seats[sidx].seat_no;
+            let prev_ev_len = events.len();
             if let Some(rest) = act.strip_prefix("Post Ante ") {
                 if let Some(amt) = rest.split_whitespace().next().and_then(parse_units) {
                     if amt > 0 {
@@ -1334,6 +1366,9 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
                 seats[sidx].mucked_hand = true;
                 events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0));
             }
+            if events.len() > prev_ev_len {
+                seat_active[sidx] = true;
+            }
         }
     }
 
@@ -1376,6 +1411,19 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
             rake_units = diff;
         }
+    }
+
+    let seats: Vec<RawSeat> = seats
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| seat_active[i])
+        .map(|(_, mut s)| {
+            s.is_sitting_out = false;
+            s
+        })
+        .collect();
+    if seats.len() < 2 {
+        return Err(QuarantineReason::TooFewSeats);
     }
 
     let tname_lo = title_for_format.to_ascii_lowercase();

@@ -1479,3 +1479,186 @@ Player5 collected [ 555 ]
     let hero2_bb = hero2.rec.net_units as f64 / ch2.hand_rec.bb_units as f64;
     assert!((hero2_bb - (-0.125)).abs() < 1e-9, "got {hero2_bb}");
 }
+
+#[test]
+fn v5060_a1_bulochka_stat_diffs_ghost_sitouts_and_p888_trailing_currency() {
+    use pd_model::{pf_flags, Currency, GameFormat, Position, Room};
+
+    // Hand #1001: inactive P4 (¥0) + inactive Hero (no post/action, only SUMMARY folded) dropped!
+    let h1001 = "\
+PokerStars Hand #1001: Hold'em No Limit (¥1/¥2 CNY) - 2023/08/31 21:10:49 UTC
+Table 'T1' 6-max Seat #2 is the button
+Seat 1: P1 (¥303 in chips)
+Seat 2: P2 (¥209.96 in chips)
+Seat 3: P3 (¥304.22 in chips)
+Seat 4: P4 (¥0 in chips)
+Seat 5: P5 (¥271.62 in chips)
+Seat 6: Hero (¥300 in chips)
+P3: posts small blind ¥1
+P5: posts big blind ¥2
+*** HOLE CARDS ***
+P1: folds
+P2: raises ¥2 to ¥4
+P3: folds
+P5: folds
+Uncalled bet (¥2) returned to P2
+P2 collected ¥5 from pot
+*** SUMMARY ***
+Total pot ¥5 | Rake ¥0
+Seat 1: P1 folded before Flop (didn't bet)
+Seat 2: P2 (button) collected (¥5)
+Seat 3: P3 (small blind) folded before Flop
+Seat 4: P4 folded before Flop (didn't bet)
+Seat 5: P5 (big blind) folded before Flop
+Seat 6: Hero folded before Flop (didn't bet)
+";
+    let ch1 = canonicalize_and_verify(parse_hand_auto(h1001).unwrap(), 1001, 1).unwrap();
+    assert_eq!(ch1.players.len(), 4);
+    assert!(ch1.players.iter().all(|p| p.player_name != "Hero" && p.player_name != "P4"));
+
+    // Hand #1002: dead BTN Seat 4 (P3) and Seat 3 (P2) dropped -> 3-max where Hero is BTN!
+    let h1002 = "\
+PokerStars Hand #1002: Hold'em No Limit (¥1/¥2 CNY) - 2021/12/26 10:18:54 UTC
+Table 'T1' 6-max Seat #4 is the button
+Seat 1: P1 (¥300 in chips)
+Seat 2: Hero (¥397.06 in chips)
+Seat 3: P2 (¥232.90 in chips)
+Seat 4: P3 (¥200 in chips)
+Seat 6: P4 (¥207.40 in chips)
+P4: posts small blind ¥1
+P1: posts big blind ¥2
+*** HOLE CARDS ***
+Hero: raises ¥3 to ¥5
+P4: folds
+P1: raises ¥15 to ¥20
+Hero: calls ¥15
+*** FLOP *** [Jc 9d Td]
+P1: bets ¥27.33
+Hero: calls ¥27.33
+*** TURN *** [Jc 9d Td] [6s]
+P1: checks
+Hero: bets ¥63.77
+P1: folds
+Uncalled bet (¥63.77) returned to Hero
+Hero collected ¥92.66 from pot
+*** SUMMARY ***
+Total pot ¥95.66 | Rake ¥3.00
+Board [Jc 9d Td 6s]
+Seat 1: P1 (big blind) folded on the Turn
+Seat 2: Hero collected (¥92.66)
+Seat 3: P2 folded before Flop (didn't bet)
+Seat 4: P3 (button) folded before Flop (didn't bet)
+Seat 6: P4 (small blind) folded before Flop
+";
+    let ch2 = canonicalize_and_verify(parse_hand_auto(h1002).unwrap(), 1002, 1).unwrap();
+    assert_eq!(ch2.players.len(), 3);
+    let hero2 = ch2.players.iter().find(|p| p.player_name == "Hero").unwrap();
+    assert_eq!(Position::from_u8(hero2.rec.position), Position::Btn);
+    assert_ne!(hero2.rec.preflop_flags & pf_flags::RFI, 0);
+
+    // Hand #1003: Seat 4 (P3) dropped -> 5-max where Hero is CO!
+    let h1003 = "\
+PokerStars Hand #1003: Hold'em No Limit (¥1/¥2 CNY) - 2023/08/22 01:31:12 UTC
+Table 'T1' 6-max Seat #5 is the button
+Seat 1: P1 (¥300 in chips)
+Seat 2: P2 (¥304.83 in chips)
+Seat 3: Hero (¥309 in chips)
+Seat 4: P3 (¥196.72 in chips)
+Seat 5: P4 (¥217.38 in chips)
+Seat 6: P5 (¥301 in chips)
+P5: posts small blind ¥1
+P1: posts big blind ¥2
+*** HOLE CARDS ***
+P2: folds
+Hero: raises ¥3 to ¥5
+P4: folds
+P5: folds
+P1: folds
+Uncalled bet (¥3) returned to Hero
+Hero collected ¥5 from pot
+*** SUMMARY ***
+Total pot ¥5 | Rake ¥0
+Seat 1: P1 (big blind) folded before Flop
+Seat 2: P2 folded before Flop (didn't bet)
+Seat 3: Hero collected (¥5)
+Seat 4: P3 folded before Flop (didn't bet)
+Seat 5: P4 (button) folded before Flop (didn't bet)
+Seat 6: P5 (small blind) folded before Flop
+";
+    let ch3 = canonicalize_and_verify(parse_hand_auto(h1003).unwrap(), 1003, 1).unwrap();
+    assert_eq!(ch3.players.len(), 5);
+    let hero3 = ch3.players.iter().find(|p| p.player_name == "Hero").unwrap();
+    assert_eq!(Position::from_u8(hero3.rec.position), Position::Co);
+    assert_ne!(hero3.rec.preflop_flags & pf_flags::RFI, 0);
+
+    // Hand #1004: Seat 3 (P2) dropped; Hero shoves River, P4 folds -> WENT_TO_SD == 0, WON_AT_SD == 0!
+    let h1004 = "\
+PokerStars Hand #1004: Hold'em No Limit (¥1/¥2 CNY) - 2023/08/24 07:45:47 UTC
+Table 'T1' 6-max Seat #5 is the button
+Seat 1: P1 (¥303 in chips)
+Seat 2: Hero (¥333.48 in chips)
+Seat 3: P2 (¥200 in chips)
+Seat 4: P3 (¥284.45 in chips)
+Seat 5: P4 (¥286.57 in chips)
+Seat 6: P5 (¥270.08 in chips)
+P5: posts small blind ¥1
+P1: posts big blind ¥2
+*** HOLE CARDS ***
+Hero: raises ¥3 to ¥5
+P3: folds
+P4: raises ¥10 to ¥15
+P5: folds
+P1: folds
+Hero: calls ¥10
+*** FLOP *** [8d Jc Ad]
+Hero: checks
+P4: bets ¥13
+Hero: raises ¥29 to ¥42
+P4: calls ¥29
+*** TURN *** [8d Jc Ad] [Jd]
+Hero: bets ¥58.50
+P4: calls ¥58.50
+*** RIVER *** [8d Jc Ad Jd] [3h]
+Hero: bets ¥217.98 and is all-in
+P4: folds
+Uncalled bet (¥217.98) returned to Hero
+Hero collected ¥227.50 from pot
+*** SUMMARY ***
+Total pot ¥234 | Rake ¥6.50
+Board [8d Jc Ad Jd 3h]
+Seat 1: P1 (big blind) folded before Flop
+Seat 2: Hero collected (¥227.50)
+Seat 3: P2 folded before Flop (didn't bet)
+Seat 4: P3 folded before Flop (didn't bet)
+Seat 5: P4 (button) folded on the River
+Seat 6: P5 (small blind) folded before Flop
+";
+    let ch4 = canonicalize_and_verify(parse_hand_auto(h1004).unwrap(), 1004, 1).unwrap();
+    assert_eq!(ch4.players.len(), 5);
+    let hero4 = ch4.players.iter().find(|p| p.player_name == "Hero").unwrap();
+    assert_eq!(hero4.rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
+    assert_eq!(hero4.rec.preflop_flags & pf_flags::WON_AT_SD, 0);
+
+    // 888poker trailing currency (`0.50€/1€ Blinds`) -> Cash + Eur
+    let p888_eur = "\
+#Game No : 99887766
+***** 888poker Hand History for Game 99887766 *****
+0.50€/1€ Blinds No Limit Holdem - *** 05 12 2026 12:00:00
+Table Madrid 6 Max (Real Money)
+Seat 1 is the button
+Total number of players : 2
+Seat 1: Hero ( 100€ )
+Seat 2: Villain ( 100€ )
+Hero posts small blind [0.50€]
+Villain posts big blind [1€]
+** Dealing down cards **
+Dealt to Hero [ Ac Ad ]
+Hero folds
+** Summary **
+Villain collected [ 1.50€ ]
+";
+    let raw_888 = parse_hand_auto(p888_eur).expect("parse 888 trailing EUR");
+    assert_eq!(raw_888.room, Room::Poker888);
+    assert_eq!(raw_888.format, GameFormat::Cash);
+    assert_eq!(raw_888.currency, Currency::Eur);
+}

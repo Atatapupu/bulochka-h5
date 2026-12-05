@@ -1,9 +1,9 @@
 use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
     detect_currency, detect_game_type, extract_summary_won_amount, extract_table_name,
-    match_player_prefix, parse_blinds_paren, parse_button_seat, parse_buyin_cents,
-    parse_cards_in_brackets, parse_level, parse_table_max,
-    parse_timestamp_utc,
+    match_player_prefix, parse_blinds_paren_with_slice, parse_button_seat, parse_buyin_cents,
+    parse_cards_in_brackets, parse_level, parse_table_max, parse_timestamp_utc,
+    slice_has_currency_marker,
 };
 use crate::RoomParser;
 use pd_model::{
@@ -55,18 +55,31 @@ impl RoomParser for WinamaxParser {
             QuarantineReason::ParseError(format!("missing Winamax HandId: {header}"))
         })?;
 
+        // Blinds `(ante/sb/bb)` or `(sb/bb)`
+        let (sb_units, bb_units, mut ante_units, blinds_slice) =
+            parse_blinds_paren_with_slice(header).ok_or(QuarantineReason::InvalidBigBlind)?;
+
         let header_lo = header.to_ascii_lowercase();
-        let is_cash = header_lo.contains("cashgame")
-            || header_lo.contains("cash game")
-            || header_lo.contains("go fast");
-        let is_tournament = !is_cash;
+        let blinds_have_currency = slice_has_currency_marker(blinds_slice);
+        let has_explicit_tour = header_lo.contains("tournament")
+            || header_lo.contains("expresso")
+            || header_lo.contains("sit&go")
+            || header_lo.contains("sit & go")
+            || header_lo.contains("buyin:")
+            || header_lo.contains("level:");
+        let is_fast_fold_mode = header_lo.contains("go fast")
+            || header_lo.contains("gofast")
+            || header_lo.contains("hold-up")
+            || header_lo.contains("holdup")
+            || (header_lo.contains("escape") && (!has_explicit_tour || blinds_have_currency));
+        let mut is_tournament = has_explicit_tour && !blinds_have_currency && !is_fast_fold_mode;
 
         let has_ko_word = header_lo
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|w| matches!(w, "ko" | "pko"));
-        let format = if header_lo.contains("go fast") {
+        let mut format = if is_fast_fold_mode {
             GameFormat::SnapZoom
-        } else if is_cash {
+        } else if !is_tournament {
             GameFormat::Cash
         } else if header_lo.contains("expresso") {
             GameFormat::BlastSpin
@@ -87,20 +100,6 @@ impl RoomParser for WinamaxParser {
         };
 
         let game_type = detect_game_type(header);
-        let currency = if is_tournament {
-            Currency::Chips
-        } else {
-            let c = detect_currency(header, false);
-            if c == Currency::Usd && !header.contains('$') {
-                Currency::Eur
-            } else {
-                c
-            }
-        };
-
-        // Blinds `(ante/sb/bb)` or `(sb/bb)`
-        let (sb_units, bb_units, mut ante_units) =
-            parse_blinds_paren(header).ok_or(QuarantineReason::InvalidBigBlind)?;
 
         // Level (may be negative, e.g. `level: -1`!)
         let tournament_level = if let Some(lpos) = header_lo.find("level:") {
@@ -134,6 +133,7 @@ impl RoomParser for WinamaxParser {
         let mut seat_map: HashMap<String, usize> = HashMap::new();
         let mut names_desc: Vec<(String, u8)> = Vec::new();
         let mut has_bounty_in_seats = false;
+        let mut has_currency_in_seat_stacks = false;
         let mut body_start = header_idx + 1;
         let mut saw_table = false;
 
@@ -153,7 +153,7 @@ impl RoomParser for WinamaxParser {
                 continue;
             }
             if line.starts_with("Seat ") {
-                if let Some((seat, saw_bounty)) = parse_winamax_seat_line(line) {
+                if let Some((seat, saw_bounty, stack_has_currency)) = parse_winamax_seat_line(line) {
                     if seat.seat_no == 0 || (seat.seat_no as usize) >= 32 {
                         continue;
                     }
@@ -168,6 +168,9 @@ impl RoomParser for WinamaxParser {
                     }
                     if saw_bounty {
                         has_bounty_in_seats = true;
+                    }
+                    if stack_has_currency {
+                        has_currency_in_seat_stacks = true;
                     }
                     let sidx = seats.len();
                     let sname = seat.player_name.clone();
@@ -190,7 +193,7 @@ impl RoomParser for WinamaxParser {
         }
 
         // Tournament ID from `(512034707)#0001` in table name, fallback to first segment of HandId
-        let tournament_id = if is_tournament {
+        let mut tournament_id = if is_tournament {
             extract_winamax_tour_id(&table_name)
                 .or_else(|| hand_id.split('-').next().map(|s| s.to_string()))
         } else {
@@ -414,6 +417,9 @@ impl RoomParser for WinamaxParser {
                                     seats[idx].showed_hand = true;
                                 }
                                 if let Some(amt) = extract_summary_won_amount(tail) {
+                                    if amt > 0 {
+                                        seat_had_activity[idx] = true;
+                                    }
                                     summary_collects.push((idx, amt));
                                 }
                             }
@@ -744,11 +750,11 @@ impl RoomParser for WinamaxParser {
             }
         }
 
-        // Drop completely inactive sitting-out seats (if any)
+        // Drop inactive / sitting-out seats with zero activity in the hand
         let seats: Vec<RawSeat> = seats
             .into_iter()
             .enumerate()
-            .filter(|(i, s)| !s.is_sitting_out || seat_had_activity[*i])
+            .filter(|(i, _)| seat_had_activity[*i])
             .map(|(_, mut s)| {
                 s.is_sitting_out = false;
                 s
@@ -758,7 +764,39 @@ impl RoomParser for WinamaxParser {
             return Err(QuarantineReason::TooFewSeats);
         }
 
-        let final_format = if format == GameFormat::Mtt && (has_bounty_in_seats || bounty_pool_cents > 0) {
+        // Enforce Cash classification if non-zero rake or currency seat stacks appear without tournament metadata
+        if is_tournament
+            && (rake_units > 0
+                || (has_currency_in_seat_stacks && buyin_cents == 0 && tournament_level == 0))
+        {
+            is_tournament = false;
+            tournament_id = None;
+            format = if is_fast_fold_mode {
+                GameFormat::SnapZoom
+            } else {
+                GameFormat::Cash
+            };
+        }
+        let currency = if is_tournament {
+            Currency::Chips
+        } else {
+            let c = detect_currency(blinds_slice, false);
+            if c != Currency::Usd || blinds_slice.contains('$') {
+                c
+            } else {
+                let hc = detect_currency(header, false);
+                if hc == Currency::Usd && !header.contains('$') {
+                    Currency::Eur
+                } else {
+                    hc
+                }
+            }
+        };
+
+        let final_format = if is_tournament
+            && format == GameFormat::Mtt
+            && (has_bounty_in_seats || bounty_pool_cents > 0)
+        {
             GameFormat::Pko
         } else {
             format
@@ -831,7 +869,7 @@ fn extract_winamax_tour_id(table_name: &str) -> Option<String> {
     None
 }
 
-fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool)> {
+fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool, bool)> {
     let rest = line.strip_prefix("Seat ")?;
     let colon = rest.find(':')?;
     let seat_no = rest[..colon].trim().parse::<u8>().ok()?;
@@ -850,6 +888,7 @@ fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool)> {
     let inside = &after_colon[open + 1..close];
     let mut parts = inside.split(',');
     let stack_tok = parts.next()?.trim();
+    let stack_has_currency = slice_has_currency_marker(stack_tok);
     let starting_stack = parse_units(stack_tok)?;
     let mut bounty: Units = 0;
     let mut saw_bounty = false;
@@ -886,5 +925,6 @@ fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool)> {
             mucked_hand: false,
         },
         saw_bounty,
+        stack_has_currency,
     ))
 }

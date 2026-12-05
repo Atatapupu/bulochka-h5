@@ -19,6 +19,7 @@ use crate::group_a::ps_common::{
     detect_currency, detect_game_type, detect_tournament_format, extract_max_seats,
     merge_hole_cards, parse_buyin_cents, parse_dmy_hms_utc, StreetProgression,
 };
+use crate::group_b::common::slice_has_currency_marker;
 use crate::RoomParser;
 
 pub struct P888Parser;
@@ -724,12 +725,8 @@ fn parse_888_stakes_line(line: &str) -> Option<(Units, Units, GameType, Currency
     if !bb_s.trim().is_empty() && bb == 0 && !bb_s.trim().starts_with('0') {
         return None;
     }
-    let is_cash = sb_s
-        .trim()
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '$' | '€' | '£'));
-    let currency = detect_currency(sb_s, !is_cash);
+    let is_cash = slice_has_currency_marker(sb_s) || slice_has_currency_marker(bb_s);
+    let currency = detect_currency(ratio, !is_cash);
     let rest = &line[blinds_pos + " Blinds ".len()..];
     let game_type = detect_game_type(rest);
     let ts = if let Some(star) = rest.find("***") {

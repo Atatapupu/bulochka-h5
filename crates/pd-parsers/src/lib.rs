@@ -2,6 +2,8 @@ pub mod archive;
 pub mod group_a;
 pub mod group_b;
 
+pub use group_b::common::{parse_blinds_paren_with_slice, slice_has_currency_marker};
+
 use pd_model::{GameFormat, QuarantineReason, RawParsedHand, Room};
 use std::sync::OnceLock;
 

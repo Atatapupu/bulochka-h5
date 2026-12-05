@@ -13,8 +13,8 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use pd_model::{
-    compute_hand_dedup_key, ev_flags, hand_flags, pf_flags, units_to_f64, ActionKind, Card,
-    GameFormat, GameType, HandRec, Position, Room,
+    compute_hand_dedup_key, ev_flags, hand_flags, parse_units, pf_flags, units_to_f64, ActionKind,
+    Card, Currency, GameFormat, GameType, HandRec, Position, Room,
 };
 use pd_stats::Subject;
 use pd_storage::{
@@ -2253,13 +2253,134 @@ pub fn is_supported_mtt_nlh_format(hand: &HandRec) -> bool {
     if GameType::from_u8(hand.game_type) != GameType::Nlh {
         return false;
     }
-    if (hand.flags & (hand_flags::HAS_RIT | hand_flags::HAS_TWO_BOARDS)) != 0 {
+    if (hand.flags
+        & (hand_flags::HAS_RIT
+            | hand_flags::HAS_TWO_BOARDS
+            | hand_flags::HAS_STRADDLE
+            | hand_flags::HAS_BOMB_POT
+            | hand_flags::HAS_CASHOUT
+            | hand_flags::HAS_SPLASH))
+        != 0
+    {
         return false;
     }
-    matches!(
+    if hand.rake_units > 0 || hand.straddle_units > 0 {
+        return false;
+    }
+    if Currency::from_u8(hand.currency) != Currency::Chips {
+        return false;
+    }
+    if !matches!(
         GameFormat::from_u8(hand.format),
-        GameFormat::Mtt | GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::Sng | GameFormat::BlastSpin
-    )
+        GameFormat::Mtt
+            | GameFormat::Pko
+            | GameFormat::MysteryBounty
+            | GameFormat::Sng
+            | GameFormat::BlastSpin
+    ) {
+        return false;
+    }
+    // Legacy Winamax Cash preflop-fold guard (pre-v5.0.60 DBs where cash had 0 rake & GameFormat::Mtt)
+    if Room::from_u8(hand.room_id) == Room::Winamax
+        && hand.buyin_cents == 0
+        && hand.tournament_level == 0
+        && hand.bounty_pool_cents == 0
+        && (hand.flags & hand_flags::HAS_PKO) == 0
+        && hand.ante_units == 0
+    {
+        return false;
+    }
+    true
+}
+
+pub fn raw_text_looks_like_cash(raw_text: &str) -> bool {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(header) = trimmed.lines().find(|l| !l.trim().is_empty()) {
+        let h_lo = header.trim().to_ascii_lowercase();
+        if h_lo.contains("cashgame")
+            || h_lo.contains("cash game")
+            || h_lo.contains("go fast")
+            || h_lo.contains("gofast")
+            || h_lo.contains("hold-up")
+            || h_lo.contains("holdup")
+            || h_lo.contains("short track")
+            || h_lo.contains("incognito")
+            || h_lo.contains("fight club")
+        {
+            return true;
+        }
+        let has_tour_kw = h_lo.contains("tournament")
+            || h_lo.contains("tourney")
+            || h_lo.contains("buyin:")
+            || h_lo.contains("level")
+            || h_lo.contains("expresso")
+            || h_lo.contains("sit&go")
+            || h_lo.contains("sit & go")
+            || h_lo.contains("spin")
+            || h_lo.contains("sng")
+            || h_lo.contains("twister")
+            || h_lo.contains("blast")
+            || h_lo.contains("freeroll")
+            || h_lo.contains("satellite");
+        if h_lo.contains("escape") && !has_tour_kw {
+            return true;
+        }
+        if !has_tour_kw {
+            if let Some((_, _, _, blinds_slice)) =
+                pd_parsers::parse_blinds_paren_with_slice(header)
+            {
+                if pd_parsers::slice_has_currency_marker(blinds_slice) {
+                    return true;
+                }
+            }
+        }
+    }
+    if let Some(sum_pos) = trimmed.find("*** SUMMARY ***") {
+        for raw_line in trimmed[sum_pos..].lines().skip(1) {
+            let line = raw_line.trim();
+            let line_lo = line.to_ascii_lowercase();
+            if line_lo.starts_with("total pot") || line_lo.starts_with("rake") {
+                for part in line.split('|') {
+                    let p = part.trim();
+                    let p_lo = p.to_ascii_lowercase();
+                    let rake_tail = if let Some(rest) = p_lo.strip_prefix("rake") {
+                        rest.starts_with(' ').then_some(&p[4..]).or_else(|| {
+                            rest.starts_with(':').then_some(&p[4..])
+                        })
+                    } else if let Some(pos) = p_lo.find(" rake") {
+                        let tail = &p[pos + 5..];
+                        if tail.starts_with(' ') || tail.starts_with(':') {
+                            Some(tail)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(orig_rest) = rake_tail {
+                        let tok = orig_rest
+                            .trim_start_matches(|c: char| c == ':' || c.is_whitespace())
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or("");
+                        if let Some(rake_u) = parse_units(tok) {
+                            if rake_u > 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn is_supported_mtt_nlh_stored(stored: &StoredHand) -> bool {
+    is_supported_mtt_nlh_format(&stored.hand) && !raw_text_looks_like_cash(&stored.raw_text)
 }
 
 fn fmt_chips_ps(units: i64) -> String {
@@ -2352,7 +2473,7 @@ where
     F: Fn(u64) -> Option<String>,
 {
     let h = &stored.hand;
-    if !is_supported_mtt_nlh_format(h) {
+    if !is_supported_mtt_nlh_stored(stored) {
         return None;
     }
     let hero_rec = stored
@@ -2731,7 +2852,7 @@ fn compute_hand_eligibility(
     min_age_minutes: u64,
 ) -> HandEligibilityDto {
     let h = &stored.hand;
-    let is_mtt_nlh = is_supported_mtt_nlh_format(h);
+    let is_mtt_nlh = is_supported_mtt_nlh_stored(stored);
     let hero_rec = target_player_id
         .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
         .or_else(|| stored.players.iter().find(|p| p.hole_len == 2));
@@ -3607,22 +3728,34 @@ pub async fn ask_bulochka_for_hand(
             .or_else(|| stored.players.iter().find(|p| p.hole_len == 2));
         let hero_pid = hero_rec.map_or(0, |p| p.player_id);
 
+        let eligibility = compute_hand_eligibility(&db, &stored, Some(hero_pid), DEFAULT_EVAL_MIN_AGE_MINUTES);
+        if !eligibility.can_ask {
+            return Err(ApiError::bad_request(
+                eligibility
+                    .reason
+                    .unwrap_or_else(|| {
+                        "Модели и Спросить Булочку поддерживают только турнирный NL Hold'em (без Cash/PLO/RIT).".to_string()
+                    }),
+            ));
+        }
         if is_followup {
             let p = build_ask_prompt(&user_q_cl, &lang_cl, None, req.focus_dec_index, "", true)?;
             return Ok((hero_pid, p));
         }
 
-        let hh_text = if let Some((_, _, ps_hh)) =
-            format_hand_as_ps_tournament_utc(&db, &stored, hero_pid)
-        {
-            ps_hh
-        } else if !stored.raw_text.trim().is_empty() {
-            stored.raw_text.clone()
-        } else {
-            return Err(ApiError::bad_request(
-                "Не удалось собрать текст раздачи для отправки Булочке",
-            ));
-        };
+        let (_, _, hh_text) = format_hand_as_ps_tournament_utc(&db, &stored, hero_pid)
+            .or_else(|| {
+                if is_supported_mtt_nlh_stored(&stored) && !stored.raw_text.trim().is_empty() {
+                    Some((String::new(), String::new(), stored.raw_text.clone()))
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| {
+                ApiError::bad_request(
+                    "Не удалось собрать турнирный текст раздачи для отправки Булочке",
+                )
+            })?;
 
         let cached_eval = db
             .get_bulochka_hand_eval(hand_uid, Some(hero_pid))?
@@ -4631,7 +4764,7 @@ fn scan_vychitka_candidates(
                 skipped_rit += 1;
                 continue;
             }
-            if !is_supported_mtt_nlh_format(h) {
+            if !is_supported_mtt_nlh_stored(&stored) {
                 skipped_non_mtt_or_plo += 1;
                 continue;
             }
@@ -12106,5 +12239,90 @@ Seat 3: Hero 123 (big blind) folded on the Flop";
         let ts_nov28 = DateTime::parse_from_rfc3339("2026-11-28T15:00:00Z").unwrap().timestamp();
         assert!(is_hand_covered_by_cabinet(&school_cab, ts_nov27, 450, 0, Some(800)));
         assert!(!is_hand_covered_by_cabinet(&school_cab, ts_nov28, 450, 450, Some(120)));
+    }
+
+    #[test]
+    fn v5060_cash_blocked_in_format_and_legacy_raw_while_zero_ante_mtt_allowed() {
+        let mut h = pd_model::HandRec {
+            hand_uid: 1,
+            dedup_key: 1,
+            timestamp_utc: 1_745_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            rake_units: 0,
+            splash_units: 0,
+            event_offset: 0,
+            upload_id: 1,
+            flags: 0,
+            buyin_cents: 1_000,
+            bounty_pool_cents: 0,
+            event_count: 2,
+            tournament_level: 1,
+            room_id: Room::PokerStars as u8,
+            game_type: GameType::Nlh as u8,
+            format: GameFormat::Mtt as u8,
+            currency: pd_model::Currency::Chips as u8,
+            table_max: 6,
+            n_players: 6,
+            button_seat: 1,
+            num_boards: 1,
+            board_lens: [0; 3],
+            _pad0: 0,
+            boards: [0xFF; 15],
+            _pad1: 0,
+            board_texture_bits: 0,
+            raw_entry_idx: 0,
+        };
+        assert!(is_supported_mtt_nlh_format(&h));
+
+        // 1) Rake, real currency, straddle, cashout/splash/bombpot all rejected
+        let mut raked = h;
+        raked.rake_units = 100;
+        assert!(!is_supported_mtt_nlh_format(&raked));
+
+        let mut eur = h;
+        eur.currency = pd_model::Currency::Eur as u8;
+        assert!(!is_supported_mtt_nlh_format(&eur));
+
+        let mut straddled = h;
+        straddled.flags |= hand_flags::HAS_STRADDLE;
+        assert!(!is_supported_mtt_nlh_format(&straddled));
+
+        // 2) Legacy Winamax Cash preflop-fold fingerprint rejected
+        let mut wmx_legacy_cash = h;
+        wmx_legacy_cash.room_id = Room::Winamax as u8;
+        wmx_legacy_cash.buyin_cents = 0;
+        wmx_legacy_cash.tournament_level = 0;
+        wmx_legacy_cash.bounty_pool_cents = 0;
+        wmx_legacy_cash.ante_units = 0;
+        assert!(!is_supported_mtt_nlh_format(&wmx_legacy_cash));
+
+        // 3) Legacy `.pddb` Mtt-tagged Winamax ESCAPE / Rake raw_text rejected by is_supported_mtt_nlh_stored,
+        //    while genuine 0-ante Level-1 Winamax/PS MTT hands remain ACCEPTED!
+        h.room_id = Room::Winamax as u8;
+        let stored_escape = StoredHand {
+            hand: h,
+            events: Vec::new(),
+            players: Vec::new(),
+            raw_text: "Winamax Poker - ESCAPE \"Nevada\" - HandId: #1-1-1 - Holdem no limit (0.25€/0.50€) - 2026/05/01 12:00:00 UTC\n".into(),
+            segment_id: 0,
+            local_idx: 0,
+            room_hand_id_num: 1,
+        };
+        assert!(!is_supported_mtt_nlh_stored(&stored_escape));
+
+        let stored_rake = StoredHand {
+            raw_text: "Winamax Poker - Table - HandId: #1-1-1 - Holdem no limit (1/2)\n*** SUMMARY ***\nTotal pot 10 | Rake 1.50€\n".into(),
+            ..stored_escape.clone()
+        };
+        assert!(!is_supported_mtt_nlh_stored(&stored_rake));
+
+        let stored_valid_wmx_mtt = StoredHand {
+            raw_text: "Winamax Poker - Tournament \"Monster\" buyIn: 9€ + 1€ level: 1 - HandId: #1-1-1 - Holdem no limit (50/100)\n*** SUMMARY ***\nTotal pot 150 | No rake\n".into(),
+            ..stored_escape
+        };
+        assert!(is_supported_mtt_nlh_stored(&stored_valid_wmx_mtt));
     }
 }

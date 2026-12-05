@@ -14,6 +14,13 @@ fn line_suffix(spec: &str) -> Pred {
     )
 }
 
+fn line_subseq(spec: &str) -> Pred {
+    Pred::LineMatch(
+        LinePattern::parse_dsl(spec, None, LineAnchor::Subsequence)
+            .expect("built-in subsequence line DSL must be valid"),
+    )
+}
+
 fn line_on(street: Street, spec: &str, anchor: LineAnchor) -> Pred {
     Pred::LineMatch(
         LinePattern::parse_dsl(spec, Some(street), anchor)
@@ -426,8 +433,8 @@ pub fn canonical_pack() -> StatRegistry {
             "WSD",
             StatScope::Hand,
             Pred::and(vec![Pred::ActedFlop, Pred::Wtsd]),
-            Pred::WonNetPositive,
-            "Won chips at showdown, of WTSD showdowns. A split with zero result is not a win.",
+            Pred::WonAtSd,
+            "Won any pot (incl. raked splits and side pots) at showdown, of WTSD showdowns.",
         )
         .with_group("Showdown"),
     );
@@ -436,8 +443,8 @@ pub fn canonical_pack() -> StatRegistry {
             "WSD_ALL",
             StatScope::Hand,
             Pred::WentToSd,
-            Pred::WonNetPositive,
-            "Won chips, of all showdowns, preflop all-ins included.",
+            Pred::WonAtSd,
+            "Won any pot (incl. raked splits and side pots), of all showdowns, preflop all-ins included.",
         )
         .with_group("Showdown"),
     );
@@ -446,8 +453,8 @@ pub fn canonical_pack() -> StatRegistry {
             "WWSF",
             StatScope::Hand,
             Pred::ActedFlop,
-            Pred::WonNetPositive,
-            "Won chips, of hands where the player made a decision on the flop.",
+            Pred::WonAnyPot,
+            "Won any pot (incl. raked splits and side pots), of hands where the player made a decision on the flop.",
         )
         .with_group("Showdown"),
     );
@@ -1316,7 +1323,12 @@ pub fn canonical_pack() -> StatRegistry {
             PlainStatDef::freq(
                 format!("FOLD_TO_XR_{st_name}"),
                 scope,
-                line_suffix("O1.x H.b O1.r"),
+                Pred::and(vec![
+                    cmp_eq(NumericField::NBets, 2.0),
+                    cmp_eq(NumericField::ActionNumOnStreet, 1.0),
+                    Pred::HeroPrevOnStreet(HeroPrevMatch::HasBetOrRaise),
+                    line_subseq("O1.x H.b O1.r"),
+                ]),
                 act_fold.clone(),
                 format!("Bet {} after opponent checked, opponent check-raised, folds (ev_from_node == 0.00 bb).", st_name.to_ascii_lowercase()),
             )
@@ -1866,8 +1878,8 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     // Overall (8 axes: WTSD, W$SD, WWSF, WS HU, LS HU, WN HU, LN HU, WWSF HU)
     let hu_flop = Pred::and(vec![Pred::ActedFlop, cmp_eq(NumericField::NFlop, 2.0)]);
     add(PlainStatDef::freq("WTSD", StatScope::Hand, Pred::ActedFlop, Pred::Wtsd, "WTSD").with_group("Overall"));
-    add(PlainStatDef::freq("W$SD", StatScope::Hand, Pred::and(vec![Pred::ActedFlop, Pred::Wtsd]), Pred::WonNetPositive, "W$SD").with_group("Overall"));
-    add(PlainStatDef::freq("WWSF", StatScope::Hand, Pred::ActedFlop, Pred::WonNetPositive, "WWSF").with_group("Overall"));
+    add(PlainStatDef::freq("W$SD", StatScope::Hand, Pred::and(vec![Pred::ActedFlop, Pred::Wtsd]), Pred::WonAtSd, "W$SD").with_group("Overall"));
+    add(PlainStatDef::freq("WWSF", StatScope::Hand, Pred::ActedFlop, Pred::WonAnyPot, "WWSF").with_group("Overall"));
     add(PlainStatDef::freq("WS HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::WentToSd, Pred::WonAtSd]), "Won at Showdown (HU flop)").with_group("Overall"));
     add(PlainStatDef::freq("LS HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::WentToSd, Pred::not(Pred::WonAtSd)]), "Lost at Showdown (HU flop)").with_group("Overall"));
     add(PlainStatDef::freq("WN HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::not(Pred::WentToSd), Pred::WonAnyPot]), "Won without Showdown (HU flop)").with_group("Overall"));

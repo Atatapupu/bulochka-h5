@@ -371,12 +371,26 @@ fn extract_first_currency_units(s: &str) -> Option<Units> {
     None
 }
 
-/// Parse blinds (and optional ante) from a parenthesized expression like:
-/// `($2.50/$5.00 USD)`, `(4000/8000 - Ante 960)`, `(25/100/200)`, `(1,500/3,000(350))`.
-pub fn parse_blinds_paren(s: &str) -> Option<(Units, Units, Units)> {
+/// Returns `true` when `s` carries an explicit currency symbol or ISO currency code.
+pub fn slice_has_currency_marker(s: &str) -> bool {
+    if s.chars().any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')) {
+        return true;
+    }
+    s.split(|c: char| !c.is_ascii_alphabetic()).any(|tok| {
+        matches!(
+            tok.to_ascii_uppercase().as_str(),
+            "USD" | "EUR" | "GBP" | "CNY" | "RMB" | "CAD" | "BRL" | "USDT"
+        )
+    })
+}
+
+/// Parse blinds (and optional ante) from a parenthesized expression like
+/// `($2.50/$5.00 USD)`, `(4000/8000 - Ante 960)`, `(25/100/200)`, `(1,500/3,000(350))`,
+/// also returning the raw parenthesized slice so callers can inspect currency markers.
+pub fn parse_blinds_paren_with_slice(s: &str) -> Option<(Units, Units, Units, &str)> {
     // Single O(L) stack pass: handles nested groups like `(1,500/3,000(350))` without
     // quadratic rescanning on unmatched `'('`.
-    let mut best: Option<(Units, Units, Units)> = None;
+    let mut best: Option<(Units, Units, Units, &str)> = None;
     let mut open_stack: Vec<usize> = Vec::with_capacity(8);
     for (idx, &b) in s.as_bytes().iter().enumerate() {
         if b == b'(' {
@@ -385,14 +399,20 @@ pub fn parse_blinds_paren(s: &str) -> Option<(Units, Units, Units)> {
             if let Some(start) = open_stack.pop() {
                 let inner = &s[start + 1..idx];
                 if inner.contains('/') {
-                    if let Some(parsed) = parse_blinds_inner(inner) {
-                        best = Some(parsed);
+                    if let Some((sb, bb, ante)) = parse_blinds_inner(inner) {
+                        best = Some((sb, bb, ante, inner));
                     }
                 }
             }
         }
     }
     best
+}
+
+/// Parse blinds (and optional ante) from a parenthesized expression like:
+/// `($2.50/$5.00 USD)`, `(4000/8000 - Ante 960)`, `(25/100/200)`, `(1,500/3,000(350))`.
+pub fn parse_blinds_paren(s: &str) -> Option<(Units, Units, Units)> {
+    parse_blinds_paren_with_slice(s).map(|(sb, bb, ante, _)| (sb, bb, ante))
 }
 
 fn parse_blinds_inner(inner: &str) -> Option<(Units, Units, Units)> {
@@ -906,32 +926,30 @@ pub fn parse_ps_like_hand(
         }
     }
 
-    // Rescue sitting-out players who actually participated (all-in on post / collected / showed)
-    // and drop truly inactive sitting-out seats so position geometry is exact.
-    for (i, s) in seats.iter_mut().enumerate() {
-        if s.is_sitting_out && seat_had_any_activity[i] {
-            s.is_sitting_out = false;
-            active_in_hand[i] = true;
+    // Synthesize collects from summary if action zone had none, and mark winners active
+    if !has_action_collect {
+        for &(sno, amt) in &summary_collects {
+            if amt > 0 {
+                if let Some(sidx) = seats.iter().position(|s| s.seat_no == sno) {
+                    seat_had_any_activity[sidx] = true;
+                }
+                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Collect, amt));
+            }
         }
     }
+
+    // Keep ONLY seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
+    let _ = active_in_hand;
     let mut keep_seats = Vec::with_capacity(seats.len());
-    for (i, s) in seats.into_iter().enumerate() {
-        if active_in_hand[i] {
+    for (i, mut s) in seats.into_iter().enumerate() {
+        if seat_had_any_activity[i] {
+            s.is_sitting_out = false;
             keep_seats.push(s);
         }
     }
     let seats = keep_seats;
     if seats.len() < 2 {
         return Err(QuarantineReason::TooFewSeats);
-    }
-
-    // Synthesize collects from summary if action zone had none
-    if !has_action_collect {
-        for (sno, amt) in summary_collects {
-            if amt > 0 {
-                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Collect, amt));
-            }
-        }
     }
 
     // Chico-style normalization: 1v1 all-in call written as `raises ... + Uncalled bet returned`

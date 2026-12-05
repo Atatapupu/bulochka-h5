@@ -1,6 +1,6 @@
 pub mod chico;
 pub mod clubgg;
-mod common;
+pub mod common;
 pub mod ipoker;
 pub mod suprema;
 pub mod winamax;
@@ -1226,5 +1226,128 @@ Seat 2: Villain (big blind) folded on the pre-flop\n"
             parsed.seats.iter().all(|s| s.seat_no > 0 && s.seat_no < 32 && s.player_name != "Ghost" && s.player_name != "Dup"),
             "Seat 99 and duplicate Seat 1 must be ignored"
         );
+    }
+
+    #[test]
+    fn v5060_winamax_cash_variants_never_mtt_and_wpn_sitout_dropped() {
+        let mk_wmx = |header_mid: &str, blinds: &str, stacks: &str, summary_extra: &str| {
+            format!(
+                "Winamax Poker - {header_mid} - HandId: #2199172320981942274-12-1777636800 - Holdem no limit ({blinds}) - 2026/05/01 12:00:00 UTC\n\
+Table: 'Nevada' 6-max (real money) Seat #1 is the button\n\
+{stacks}\
+*** ANTE/BLINDS ***\n\
+Hero posts small blind 0.25€\n\
+Villain posts big blind 0.50€\n\
+Dealt to Hero [Ah Ad]\n\
+*** PRE-FLOP ***\n\
+Hero folds\n\
+*** SUMMARY ***\n\
+{summary_extra}\
+Seat 1: Hero (small blind) (button) folded on the Pre-Flop\n\
+Seat 2: Villain (big blind) won\n"
+            )
+        };
+        for (mid, expected_fmt) in [
+            ("ESCAPE \"Nevada\"", GameFormat::SnapZoom),
+            ("Hold-up \"Paris\"", GameFormat::SnapZoom),
+            ("GoFast \"London\"", GameFormat::SnapZoom),
+            ("Short Track \"Montreal\"", GameFormat::Cash),
+            ("Incognito \"Rome\"", GameFormat::Cash),
+            ("Fight Club \"Tokyo\"", GameFormat::Cash),
+        ] {
+            let hh = mk_wmx(
+                mid,
+                "0.25€/0.50€",
+                "Seat 1: Hero (50€)\nSeat 2: Villain (50€)\n",
+                "Total pot 0.75€ | No rake\n",
+            );
+            let raw = crate::parse_hand_auto(&hh).expect(mid);
+            assert_eq!(raw.room, Room::Winamax, "{mid}");
+            assert_eq!(raw.format, expected_fmt, "{mid} must never be MTT");
+            assert_eq!(raw.currency, Currency::Eur, "{mid} currency must be EUR");
+            assert!(raw.tournament_id.is_none(), "{mid} tournament_id must be None");
+        }
+
+        // Unmarked Winamax header with Rake > 0 must still be Cash
+        let wmx_raked = "\
+Winamax Poker - SpecialTable - HandId: #7770001-1-1777636800 - Holdem no limit (1/2) - 2026/05/01 12:00:00 UTC
+Table: 'SpecialTable' 6-max (real money) Seat #1 is the button
+Seat 1: Hero (200)
+Seat 2: Villain (200)
+*** ANTE/BLINDS ***
+Hero posts small blind 1
+Villain posts big blind 2
+Dealt to Hero [As Ks]
+*** PRE-FLOP ***
+Hero calls 1
+Villain checks
+*** FLOP *** [2c 7d 9h]
+Villain bets 4
+Hero calls 4
+*** SUMMARY ***
+Total pot 10.50 | Rake 1.50€
+Seat 2: Villain showed [Ah Kd] and won 10.50€
+";
+        let raw_raked = crate::parse_hand_auto(wmx_raked).expect("winamax raked");
+        assert_eq!(raw_raked.format, GameFormat::Cash);
+        assert_ne!(raw_raked.currency, Currency::Chips);
+
+        // Real Winamax Tournament whose title happens to contain "Escape" MUST stay MTT!
+        let wmx_escape_mtt = "\
+Winamax Poker - Tournament \"Great Escape\" buyIn: 9€ + 1€ level: 1 - HandId: #8880001-1-1777636800 - Holdem no limit (50/100) - 2026/05/01 12:00:00 UTC
+Table: 'Great Escape(8880001)#001' 6-max (real money) Seat #1 is the button
+Seat 1: Hero (10000)
+Seat 2: Villain (10000)
+*** ANTE/BLINDS ***
+Hero posts small blind 50
+Villain posts big blind 100
+Dealt to Hero [As Ah]
+*** PRE-FLOP ***
+Hero raises 150 to 250
+Villain folds
+*** SUMMARY ***
+Total pot 350 | No rake
+Seat 1: Hero (small blind) (button) won 350
+Seat 2: Villain (big blind) folded on the pre-flop
+";
+        let raw_esc_mtt = crate::parse_hand_auto(wmx_escape_mtt).expect("winamax escape MTT");
+        assert_eq!(raw_esc_mtt.format, GameFormat::Mtt);
+        assert_eq!(raw_esc_mtt.currency, Currency::Chips);
+
+        // WPN Cash hand (#1594967877 style): Seat 3 sitting out (omitted from SUMMARY) must be dropped,
+        // while passive active folder (Seat 1 in SUMMARY) stays and gets synthesized fold.
+        let wpn_sitout = "\
+Hand #1594967877 - Holdem(No Limit) - $0.50/$1 - 2023/03/06 05:08:40 UTC
+Lakewood 6-max Seat #2 is the button
+Seat 1: PassiveAct ($100)
+Seat 2: BtnPlayer ($100)
+Seat 3: SitOutGhost ($100)
+Seat 4: SbPlayer ($108.45)
+Seat 5: BbPlayer ($45.98)
+Seat 6: CoPlayer ($100)
+SbPlayer posts the small blind $0.50
+BbPlayer posts the big blind $1
+*** HOLE CARDS ***
+CoPlayer raises $3 to $3
+BtnPlayer folds
+SbPlayer folds
+BbPlayer folds
+Uncalled bet ($2) returned to CoPlayer
+CoPlayer does not show
+*** SUMMARY ***
+Total pot $2.50
+Seat 1: PassiveAct and did not bet
+Seat 2: BtnPlayer (button) folded on the Pre-Flop
+Seat 4: SbPlayer (small blind) folded on the Pre-Flop
+Seat 5: BbPlayer (big blind) folded on the Pre-Flop
+Seat 6: CoPlayer did not showed and won $2.50
+";
+        let raw_wpn = crate::parse_hand_auto(wpn_sitout).expect("parse WPN sitout cash");
+        assert_eq!(raw_wpn.seats.len(), 5, "SitOutGhost absent from SUMMARY must be dropped");
+        assert!(raw_wpn.seats.iter().all(|s| s.player_name != "SitOutGhost"));
+        assert!(raw_wpn.seats.iter().any(|s| s.player_name == "PassiveAct"));
+        let ch_wpn = canonicalize_and_verify(raw_wpn, 50, 1).expect("canonicalize WPN");
+        assert_eq!(ch_wpn.players.len(), 5);
+        assert!(ch_wpn.players.iter().all(|p| p.player_name != "SitOutGhost"));
     }
 }
