@@ -71,6 +71,7 @@ import {
   normalizeRect,
   presetTrafficColorRanges,
   presetWinrateColorRanges,
+  sectionInsertRow,
   splitCellAt,
   upsertCellAt,
   type CellCoord,
@@ -1179,7 +1180,9 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
               type="button"
               className="pd-btn xs"
               onClick={() => {
-                const targetRow = activeCellRow + 1;
+                const targetRow = activePage
+                  ? sectionInsertRow(activePage, effectivePanelIdx, activeCellRow + 1)
+                  : activeCellRow + 1;
                 updateActivePage((p) =>
                   insertSectionHeaderRow(p, effectivePanelIdx, targetRow, tr('Новый блок', 'Section'))
                 );

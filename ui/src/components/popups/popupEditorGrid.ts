@@ -460,12 +460,33 @@ export function deleteGridCol(page: RawPopupPage, panelIdx: number, atCol: numbe
   );
 }
 
+// Row where a section header can go without cutting a merged cell: if atRow
+// falls inside a row-span, move it to the row right after that span.
+export function sectionInsertRow(page: RawPopupPage, panelIdx: number, atRow: number): number {
+  let row = atRow;
+  // Moving past one span can land inside a span of another column: repeat until stable.
+  let moved = true;
+  while (moved) {
+    moved = false;
+    for (const c of page.cells) {
+      if (cellPanelIdx(c) !== panelIdx) continue;
+      const end = c.row + Math.max(1, c.row_span || 1);
+      if (c.row < row && end > row) {
+        row = end;
+        moved = true;
+      }
+    }
+  }
+  return row;
+}
+
 export function insertSectionHeaderRow(
   page: RawPopupPage,
   panelIdx: number,
-  atRow: number,
+  requestedRow: number,
   title: string
 ): RawPopupPage {
+  const atRow = sectionInsertRow(page, panelIdx, requestedRow);
   const shifted = insertGridRow(page, panelIdx, atRow);
   const dims = getPanelDimensions(shifted, panelIdx);
   const hdrCell = makeTextCell(atRow, 0, title, {
