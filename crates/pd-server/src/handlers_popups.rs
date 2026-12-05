@@ -708,6 +708,15 @@ pub async fn create_starter_popup(
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            // Keep a popup the user has edited (source no longer "starter").
+            if let Some(existing) = cfg.get_popup_by_name(&popup.name)? {
+                if existing.source != "starter" {
+                    return Err(ApiError::conflict(format!(
+                        "Попап с именем '{}' уже существует и был изменён — переименуйте или удалите его, чтобы установить стартовый попап заново.",
+                        popup.name
+                    )));
+                }
+            }
             cfg.upsert_popup(&popup.name, "starter", &layout_json, "{}")?
         };
         state_cl.invalidate_popup_caches();

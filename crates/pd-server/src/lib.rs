@@ -16,6 +16,9 @@ pub mod importer;
 pub mod state;
 pub mod updater;
 
+#[cfg(test)]
+mod regress_starter_popup;
+
 pub use error::{ApiError, ApiResult};
 pub use state::{
     AppState, DesktopWindowHost, OpenHandWindowRequest, ServerConfig, DEFAULT_H2N_CONFIG_DIR,
