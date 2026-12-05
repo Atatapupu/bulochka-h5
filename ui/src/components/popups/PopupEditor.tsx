@@ -242,7 +242,9 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       return cloned;
     }
     return buildTemplatePopup(initialTemplate, undefined, lang);
-  }, [initialRaw, initialTemplate, lang, tr]);
+    // lang/tr are read when the layout is first built; a language switch must not reset the draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialRaw, initialTemplate]);
 
   const [savedPopupId, setSavedPopupId] = useState<number | null>(
     mode === 'edit' ? (initialRaw?.popup_id ?? popupId ?? null) : null
