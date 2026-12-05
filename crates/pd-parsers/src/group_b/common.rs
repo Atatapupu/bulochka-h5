@@ -81,7 +81,7 @@ pub fn detect_game_type(s: &str) -> GameType {
         || lo.contains("omaha 5")
     {
         GameType::Plo5
-    } else if lo.contains("omaha") || lo.contains("plo") {
+    } else if lo.contains("omaha") || crate::group_a::ps_common::contains_plo_word(&lo) {
         GameType::Plo4
     } else if lo.contains("short deck") || lo.contains("6+") || lo.contains("six plus") {
         GameType::ShortDeck

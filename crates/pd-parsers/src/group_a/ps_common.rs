@@ -315,6 +315,17 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     }
 }
 
+/// True when `plo` stands as its own token (`PLO`, `PLO4`, `Sunday PLO`), not inside a longer
+/// word such as `Explosion` or `Deploy` in a tournament title. `lower` must be lowercase ASCII.
+pub(crate) fn contains_plo_word(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    lower.match_indices("plo").any(|(i, _)| {
+        let before = i == 0 || !b[i - 1].is_ascii_alphabetic();
+        let after = i + 3 >= b.len() || !b[i + 3].is_ascii_alphabetic();
+        before && after
+    })
+}
+
 /// Detect `GameType` from header text.
 pub fn detect_game_type(header: &str) -> GameType {
     let lower = header.to_ascii_lowercase();
@@ -325,7 +336,7 @@ pub fn detect_game_type(header: &str) -> GameType {
         || lower.contains("5-card omaha")
     {
         GameType::Plo5
-    } else if lower.contains("omaha") || lower.contains("plo") {
+    } else if lower.contains("omaha") || contains_plo_word(&lower) {
         GameType::Plo4
     } else if lower.contains("6+ hold") || lower.contains("short deck") || lower.contains("shortdeck")
     {
