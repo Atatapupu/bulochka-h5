@@ -259,6 +259,29 @@ impl LayerRule {
         let actual = values.get(vk).copied().flatten()?;
         op.eval(actual, threshold)
     }
+
+    /// Like `eval`, but an atom with `required: false` and no value is skipped (counts as passed).
+    fn eval_skip_optional(&self, values: &BTreeMap<String, Option<f64>>) -> Option<bool> {
+        if let Some(children) = &self.all {
+            let mut all_true = true;
+            for c in children {
+                match c.eval_skip_optional(values) {
+                    None => return None,
+                    Some(false) => all_true = false,
+                    Some(true) => {}
+                }
+            }
+            return Some(all_true);
+        }
+        let missing = self
+            .value_key
+            .as_ref()
+            .is_some_and(|vk| values.get(vk).copied().flatten().is_none());
+        if self.required == Some(false) && missing {
+            return Some(true);
+        }
+        self.eval(values)
+    }
 }
 
 /// Three-layer declarative structure: `reduce` (AND all), `prove` (OR of groups), `veto` (ANY excludes).
@@ -796,7 +819,7 @@ pub fn evaluate_layers(
             && layers
                 .reduce
                 .iter()
-                .all(|r| r.eval(values) == Some(true))
+                .all(|r| r.eval_skip_optional(values) == Some(true))
     };
 
     let mut prove = true;
