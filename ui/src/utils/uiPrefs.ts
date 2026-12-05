@@ -176,14 +176,14 @@ export function isDateRangeActive(spec: DateRangeSpec): boolean {
 export function dateStrToUtcStart(dateStr: string): number | null {
   const s = dateStr.trim();
   if (!s) return null;
-  const ms = Date.parse(`${s}T00:00:00Z`);
+  const ms = Date.parse(`${s}T00:00:00`);
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
 export function dateStrToUtcEnd(dateStr: string): number | null {
   const s = dateStr.trim();
   if (!s) return null;
-  const ms = Date.parse(`${s}T23:59:59Z`);
+  const ms = Date.parse(`${s}T23:59:59`);
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
