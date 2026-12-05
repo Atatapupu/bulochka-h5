@@ -7,6 +7,8 @@
 //! returning a handle return `NULL`.
 
 mod ingest;
+#[cfg(test)]
+mod regress_player_id;
 
 use pd_antifraud::{
     build_spin_blast_profile, compare_players_in_db, detect_account_changes,
@@ -374,7 +376,10 @@ fn resolve_subject_from_val(db: &Database, obj: &Value) -> Result<Subject, Strin
         return serde_json::from_value(sub_val.clone())
             .map_err(|e| format!("invalid subject JSON: {e}"));
     }
-    if let Some(pid) = obj.get("player_id").and_then(|v| v.as_u64()) {
+    if let Some(pv) = obj.get("player_id").filter(|v| !v.is_null()) {
+        let pid = pv
+            .as_u64()
+            .ok_or_else(|| format!("invalid player_id: {pv} (expected a non-negative integer)"))?;
         return Ok(Subject::player(pid));
     }
     if let Some(alias) = obj
