@@ -9,6 +9,9 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod regress_unc_prefix;
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "Hand2Note 5",
@@ -434,5 +437,9 @@ pub fn remove_runtime_info(path: &Path) {
 
 fn strip_win_verbatim_prefix(p: &Path) -> String {
     let s = p.display().to_string();
+    // `\\?\UNC\srv\share` is the verbatim form of `\\srv\share`.
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
