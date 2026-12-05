@@ -1553,14 +1553,14 @@ impl BulochkaCabinetStore {
         }
         let tx = self.conn.transaction()?;
         let prefix = format!("{norm}/");
-        let like = format!("{}%", escape_sql_like(&prefix));
+        // substr compare is case-sensitive and has no wildcards, unlike LIKE.
         let n_sets = tx.execute(
-            "UPDATE global_study_sets SET folder = '' WHERE folder = ?1 OR folder LIKE ?2 ESCAPE '\\'",
-            params![norm, like],
+            "UPDATE global_study_sets SET folder = '' WHERE folder = ?1 OR substr(folder, 1, length(?2)) = ?2",
+            params![norm, prefix],
         )?;
         let n_folders = tx.execute(
-            "DELETE FROM global_study_folders WHERE name = ?1 OR name LIKE ?2 ESCAPE '\\'",
-            params![norm, like],
+            "DELETE FROM global_study_folders WHERE name = ?1 OR substr(name, 1, length(?2)) = ?2",
+            params![norm, prefix],
         )?;
         tx.commit()?;
         Ok(n_sets + n_folders)
