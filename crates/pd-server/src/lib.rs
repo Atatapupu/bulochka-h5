@@ -8426,12 +8426,12 @@ Total pot 125 | Rake 0";
         .await;
         assert_eq!(save_expr.status, 200, "save custom expr: {}", String::from_utf8_lossy(&save_expr.body));
 
-        // 2. GET /api/stats/catalog returns all 79 numeric_fields + custom group
+        // 2. GET /api/stats/catalog returns all 82 numeric_fields + custom group
         let cat = http_request(addr, "GET", "/api/stats/catalog", None).await;
         assert_eq!(cat.status, 200);
         let cat_j = cat.json();
         let fields = cat_j["numeric_fields"].as_array().unwrap();
-        assert_eq!(fields.len(), 79, "catalog must expose all 79 canonical numeric fields");
+        assert_eq!(fields.len(), 82, "catalog must expose all 82 canonical numeric fields");
         assert!(fields.iter().any(|v| v == "facing_effective_bet_bb"));
         assert!(fields.iter().any(|v| v == "bounty_units"));
         let cs_entry = cat_j["stats"]
@@ -13249,5 +13249,695 @@ Seat 3: VillBB (big blind) folded on the River
         let upd = http_request(addr, "PUT", &format!("/api/popups/{starter_id}"), Some(&upd_payload)).await;
         assert_eq!(upd.status, 200);
         assert_eq!(upd.json()["popup"]["source"], "custom");
+    }
+
+    #[tokio::test]
+    async fn eva_diagnostics_seven_filters_and_sibling_end_to_end_live_vm() {
+        use pd_h2n::{
+            compile_h2n_expression_with_catalog, compile_h2n_filter, ActionInFilter, ActionParam,
+            ActionRow, ExpressionStatEntity, FilterEntity, H2nActionType, H2nStreet,
+            MultiEntityHeader, RangeF64, StatisticalExpression, StreetDetails, StreetFilter,
+        };
+        use pd_stats::{QueryFilter, StatEngine, StatRegistry, Subject};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let tmp = TempDir::new("eva_seven_filters_e2e");
+        let db_dir = tmp.0.join("eva.pddb");
+
+        // 11 realistic PokerStars 6-max (plus 1 HU 2-max) hands covering EVERY EVA filter,
+        // exact ActionProfit node EV, L-c NA pot expression, negative contiguous suffix control,
+        // same-villain across Hero, no-Hero target street, and preflop all-in runout!
+        //
+        // Table layout (6-max): Seat 1=BTN, Seat 2=SB, Seat 3=BB, Seat 4=UTG, Seat 5=HJ, Seat 6=CO
+        // Table layout (2-max): Seat 1=SB/BTN, Seat 2=BB
+        let hh = "\
+PokerStars Hand #9900001001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:01 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: Hero ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: CO ($100.00 in chips)
+SB: posts small blind $0.50
+Hero: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Ah Kd]
+UTG: raises $1.50 to $2.50
+HJ: folds
+CO: folds
+BTN: folds
+SB: folds
+Hero: calls $1.50
+*** FLOP *** [As 7d 2c]
+Hero: checks
+UTG: bets $2.00
+Hero: folds
+Uncalled bet ($2.00) returned to UTG
+UTG collected $5.50 from pot
+*** SUMMARY ***
+Total pot $5.50 | Rake $0.00
+Board [As 7d 2c]
+Seat 3: Hero (big blind) folded on the Flop
+
+PokerStars Hand #9900001002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:02 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: Hero ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: CO ($100.00 in chips)
+Hero: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Qh Js]
+UTG: folds
+HJ: folds
+CO: folds
+BTN: folds
+Hero: calls $0.50
+BB: raises $2.50 to $3.50
+Hero: calls $2.50
+*** FLOP *** [Qd 8c 3h]
+Hero: checks
+BB: checks
+*** TURN *** [Qd 8c 3h] [2s]
+Hero: checks
+BB: checks
+*** RIVER *** [Qd 8c 3h 2s] [4d]
+Hero: checks
+BB: checks
+*** SHOW DOWN ***
+Hero: shows [Qh Js] (a pair of Queens)
+BB: mucks hand
+Hero collected $7.00 from pot
+*** SUMMARY ***
+Total pot $7.00 | Rake $0.00
+Board [Qd 8c 3h 2s 4d]
+Seat 2: Hero (small blind) collected ($7.00)
+
+PokerStars Hand #9900001003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:03 ET
+Table 'EVA_HU' 2-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: BB ($100.00 in chips)
+Hero: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [9s 9c]
+Hero: calls $0.50
+BB: raises $2.00 to $3.00
+Hero: calls $2.00
+*** FLOP *** [7s 4c 2d]
+BB: checks
+Hero: checks
+*** TURN *** [7s 4c 2d] [Jd]
+BB: checks
+Hero: checks
+*** RIVER *** [7s 4c 2d Jd] [Kc]
+BB: checks
+Hero: checks
+*** SHOW DOWN ***
+BB: shows [Ks Qc] (a pair of Kings)
+Hero: mucks hand
+BB collected $6.00 from pot
+*** SUMMARY ***
+Total pot $6.00 | Rake $0.00
+Board [7s 4c 2d Jd Kc]
+Seat 2: BB (big blind) collected ($6.00)
+
+PokerStars Hand #9900001004:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:04 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: Hero ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Kc Qd]
+UTG: folds
+HJ: folds
+Hero: raises $1.50 to $2.50
+BTN: folds
+SB: folds
+BB: calls $1.50
+*** FLOP *** [Kh 8d 2s]
+BB: checks
+Hero: bets $2.00
+BB: calls $2.00
+*** TURN *** [Kh 8d 2s] [3d]
+BB: checks
+Hero: checks
+*** RIVER *** [Kh 8d 2s 3d] [4s]
+BB: checks
+Hero: checks
+*** SHOW DOWN ***
+Hero: shows [Kc Qd] (a pair of Kings)
+BB: mucks hand
+Hero collected $9.50 from pot
+*** SUMMARY ***
+Total pot $9.50 | Rake $0.00
+Board [Kh 8d 2s 3d 4s]
+Seat 6: Hero (cutoff) collected ($9.50)
+
+PokerStars Hand #9900001005:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:05 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: Hero ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: CO ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Ac Jc]
+Hero: raises $1.50 to $2.50
+HJ: folds
+CO: calls $2.50
+BTN: folds
+SB: folds
+BB: folds
+*** FLOP *** [Ad 9c 4h]
+Hero: checks
+CO: checks
+*** TURN *** [Ad 9c 4h] [5d]
+Hero: checks
+CO: checks
+*** RIVER *** [Ad 9c 4h 5d] [2c]
+Hero: checks
+CO: checks
+*** SHOW DOWN ***
+Hero: shows [Ac Jc] (a pair of Aces)
+CO: mucks hand
+Hero collected $6.50 from pot
+*** SUMMARY ***
+Total pot $6.50 | Rake $0.00
+Board [Ad 9c 4h 5d 2c]
+Seat 4: Hero (UTG) collected ($6.50)
+
+PokerStars Hand #9900001006:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:06 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: Hero ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Tc Th]
+UTG: raises $1.50 to $2.50
+HJ: folds
+Hero: calls $2.50
+BTN: folds
+SB: calls $2.00
+BB: folds
+*** FLOP *** [Ts 6c 2d]
+SB: checks
+UTG: checks
+Hero: checks
+*** TURN *** [Ts 6c 2d] [4c]
+SB: checks
+UTG: checks
+Hero: checks
+*** RIVER *** [Ts 6c 2d 4c] [8h]
+SB: checks
+UTG: checks
+Hero: checks
+*** SHOW DOWN ***
+Hero: shows [Tc Th] (three of a kind, Tens)
+SB: mucks hand
+UTG: mucks hand
+Hero collected $8.50 from pot
+*** SUMMARY ***
+Total pot $8.50 | Rake $0.00
+Board [Ts 6c 2d 4c 8h]
+Seat 6: Hero (cutoff) collected ($8.50)
+
+PokerStars Hand #9900001007:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:07 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: Hero ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [9d 9h]
+UTG: raises $1.50 to $2.50
+HJ: folds
+Hero: calls $2.50
+BTN: folds
+SB: folds
+BB: calls $1.50
+*** FLOP *** [9s 5c 2h]
+BB: checks
+UTG: checks
+Hero: checks
+*** TURN *** [9s 5c 2h] [Jd]
+BB: checks
+UTG: checks
+Hero: checks
+*** RIVER *** [9s 5c 2h Jd] [3s]
+BB: checks
+UTG: checks
+Hero: checks
+*** SHOW DOWN ***
+Hero: shows [9d 9h] (three of a kind, Nines)
+BB: mucks hand
+UTG: mucks hand
+Hero collected $8.00 from pot
+*** SUMMARY ***
+Total pot $8.00 | Rake $0.00
+Board [9s 5c 2h Jd 3s]
+Seat 6: Hero (cutoff) collected ($8.00)
+
+PokerStars Hand #9900001008:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:08 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: Hero ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [8c 8h]
+UTG: raises $1.50 to $2.50
+HJ: folds
+Hero: calls $2.50
+BTN: folds
+SB: calls $2.00
+BB: calls $1.50
+*** FLOP *** [8d 4s 2c]
+SB: checks
+BB: checks
+UTG: checks
+Hero: checks
+*** TURN *** [8d 4s 2c] [Ks]
+SB: checks
+BB: checks
+UTG: checks
+Hero: checks
+*** RIVER *** [8d 4s 2c Ks] [7d]
+SB: checks
+BB: checks
+UTG: checks
+Hero: checks
+*** SHOW DOWN ***
+Hero: shows [8c 8h] (three of a kind, Eights)
+SB: mucks hand
+BB: mucks hand
+UTG: mucks hand
+Hero collected $10.00 from pot
+*** SUMMARY ***
+Total pot $10.00 | Rake $0.00
+Board [8d 4s 2c Ks 7d]
+Seat 6: Hero (cutoff) collected ($10.00)
+
+PokerStars Hand #9900001009:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:09 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: Hero ($100.00 in chips)
+Seat 6: CO ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [7c 7h]
+UTG: raises $1.50 to $2.50
+Hero: calls $2.50
+CO: calls $2.50
+BTN: folds
+SB: calls $2.00
+BB: folds
+*** FLOP *** [7s 3c 2d]
+SB: checks
+UTG: checks
+Hero: checks
+CO: checks
+*** TURN *** [7s 3c 2d] [Qd]
+SB: checks
+UTG: checks
+Hero: checks
+CO: checks
+*** RIVER *** [7s 3c 2d Qd] [9s]
+SB: checks
+UTG: checks
+Hero: checks
+CO: checks
+*** SHOW DOWN ***
+Hero: shows [7c 7h] (three of a kind, Sevens)
+SB: mucks hand
+UTG: mucks hand
+CO: mucks hand
+Hero collected $11.00 from pot
+*** SUMMARY ***
+Total pot $11.00 | Rake $0.00
+Board [7s 3c 2d Qd 9s]
+Seat 5: Hero (hijack) collected ($11.00)
+
+PokerStars Hand #9900001010:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:10 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: Hero ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: CO ($100.00 in chips)
+SB: posts small blind $0.50
+Hero: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [6s 6d]
+UTG: raises $1.50 to $2.50
+HJ: folds
+CO: folds
+BTN: folds
+SB: folds
+Hero: folds
+Uncalled bet ($1.50) returned to UTG
+UTG collected $2.50 from pot
+*** SUMMARY ***
+Total pot $2.50 | Rake $0.00
+Seat 3: Hero (big blind) folded before Flop
+
+PokerStars Hand #9900001011:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/05 12:00:11 ET
+Table 'EVA6' 6-max Seat #1 is the button
+Seat 1: BTN ($100.00 in chips)
+Seat 2: SB ($100.00 in chips)
+Seat 3: BB ($100.00 in chips)
+Seat 4: UTG ($100.00 in chips)
+Seat 5: HJ ($100.00 in chips)
+Seat 6: Hero ($100.00 in chips)
+SB: posts small blind $0.50
+BB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Ad Ah]
+UTG: folds
+HJ: folds
+Hero: raises $1.50 to $2.50
+BTN: folds
+SB: folds
+BB: calls $1.50
+*** FLOP *** [As 4d 2h]
+BB: bets $3.00
+Hero: calls $3.00
+*** TURN *** [As 4d 2h] [8c]
+BB: checks
+Hero: checks
+*** RIVER *** [As 4d 2h 8c] [Jd]
+BB: checks
+Hero: checks
+*** SHOW DOWN ***
+Hero: shows [Ad Ah] (three of a kind, Aces)
+BB: mucks hand
+Hero collected $11.50 from pot
+*** SUMMARY ***
+Total pot $11.50 | Rake $0.00
+Board [As 4d 2h 8c Jd]
+Seat 6: Hero (cutoff) collected ($11.50)
+";
+
+        let canonical_hands: Vec<pd_model::CanonicalHand> = hh
+            .replace("\r\n", "\n")
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(i, chunk)| {
+                let raw = pd_parsers::parse_hand_auto(chunk).unwrap();
+                let mut ch = pd_model::canonicalize_and_verify(raw, (i as u64) + 1, 1).unwrap();
+                pd_equity::classify::enrich_hand(&mut ch);
+                ch
+            })
+            .collect();
+        assert_eq!(canonical_hands.len(), 11);
+        let mut db = pd_storage::Database::open_or_create(&db_dir).unwrap();
+        db.ingest_hands("eva_suite", canonical_hands, vec![]).unwrap();
+        let ro = pd_storage::Database::open_read_only(&db_dir).unwrap();
+        let hero_id = ro.resolve_player_id(pd_model::Room::PokerStars, "Hero").unwrap().unwrap();
+
+        let eva_json = r#"{
+          "-1919422402": {
+            "header": { "id": -1919422402, "name": "v1R_BBvR_Free" },
+            "streets": [
+              {
+                "street": "PRE",
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Raise", "is_players_action": false, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": true, "positions_mask": 1, "params": [{ "id": 1, "value": 1.0 }] }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": []
+              }
+            ]
+          },
+          "835407624": {
+            "header": { "id": 835407624, "name": "SB_Limp-Call_Pot" },
+            "streets": [
+              {
+                "street": "PRE",
+                "details": { "initial_players_count": { "left": 3.0, "right": 9.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Call", "is_players_action": true, "positions_mask": 2, "params": [{ "id": 0, "value": 1.0 }] },
+                    { "action_type": "Raise", "is_players_action": false, "positions_mask": 1, "params": [{ "id": 35, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": true }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": []
+              }
+            ]
+          },
+          "-1613452659": {
+            "header": { "id": -1613452659, "name": "SB_OpenLimp" },
+            "streets": [{
+              "street": "PRE",
+              "details": { "initial_players_count": { "left": 3.0, "right": 9.0 } },
+              "branches": [{
+                "actions": [
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2, "params": [{ "id": 0, "value": 1.0 }, { "id": 90, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          },
+          "-1216431069": {
+            "header": { "id": -1216431069, "name": "RvBB_TOT" },
+            "streets": [
+              {
+                "street": "PRE",
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Raise", "is_players_action": true, "positions_mask": 1020, "params": [{ "id": 0, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": false, "positions_mask": 1, "params": [{ "id": 1, "value": 1.0 }] }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 } },
+                "branches": []
+              }
+            ],
+            "hand_options": [{ "id": 7, "name": "PlayersInHandLeft", "value": 3.0 }]
+          },
+          "-1429425900": {
+            "header": { "id": -1429425900, "name": "RvCC_HU_Flop_OOP_TOT" },
+            "streets": [
+              {
+                "street": "PRE",
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Raise", "is_players_action": true, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": false, "positions_mask": 2044, "params": [{ "id": 1, "value": 1.0 }] }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 } },
+                "branches": []
+              }
+            ],
+            "hand_options": [{ "id": 7, "name": "PlayersInHandLeft", "value": 3.0 }]
+          },
+          "-530880635": {
+            "header": { "id": -530880635, "name": "v1R_CCvRvSB_3way" },
+            "streets": [{
+              "street": "PRE",
+              "branches": [{
+                "actions": [
+                  { "action_type": "Raise", "is_players_action": false, "player_id": 1, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2044 },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 2, "positions_mask": 2, "params": [{ "id": 1, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          },
+          "1927771910": {
+            "header": { "id": 1927771910, "name": "v1R_CCvRvBB_3way" },
+            "streets": [{
+              "street": "PRE",
+              "branches": [{
+                "actions": [
+                  { "action_type": "Raise", "is_players_action": false, "player_id": 1, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2044 },
+                  { "action_type": "Fold", "is_players_action": false, "player_id": 2, "positions_mask": 2, "params": [{ "id": 3, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 3, "positions_mask": 1, "params": [{ "id": 1, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          },
+          "-689127115": {
+            "header": { "id": -689127115, "name": "v1R_CCvRvSBvBB_4way" },
+            "streets": [{
+              "street": "PRE",
+              "branches": [{
+                "actions": [
+                  { "action_type": "Raise", "is_players_action": false, "player_id": 1, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2044 },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 2, "positions_mask": 2, "params": [{ "id": 3, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 3, "positions_mask": 1, "params": [{ "id": 3, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          }
+        }"#;
+        let filters: BTreeMap<String, FilterEntity> = serde_json::from_str(eva_json).unwrap();
+        let mut reg = StatRegistry::new();
+        let mut stat_ids = Vec::new();
+        let mut fids = BTreeSet::new();
+        for (ref_id_str, ent) in &filters {
+            let fid: i32 = ref_id_str.parse().unwrap();
+            fids.insert(fid);
+            let compiled = compile_h2n_filter(ent);
+            stat_ids.push(compiled.stat_id.clone());
+            reg.register_plain(compiled.def);
+        }
+
+        // Add sibling No-Hero target street filter (PRE Hero Raise -> BB Opp1 Call, FLOP Opp1 Bet, FLOP NFlop=2, pot >= 5bb)
+        let no_hero_donk = FilterEntity {
+            header: MultiEntityHeader { id: 990001, name: "BB_Donk_Vs_HeroOpen".into(), ..Default::default() },
+            streets: vec![
+                StreetFilter {
+                    street: H2nStreet::Pre,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![
+                            ActionInFilter { action_type: H2nActionType::Raise, is_players_action: true, params: vec![ActionParam { id: 0, name: None, value: 1.0 }], ..Default::default() },
+                            ActionInFilter { action_type: H2nActionType::Call, is_players_action: false, player_id: Some(1), positions_mask: Some(1), params: vec![ActionParam { id: 1, name: None, value: 1.0 }], ..Default::default() },
+                        ],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::Flop,
+                    details: Some(StreetDetails {
+                        initial_players_count: Some(RangeF64 { left: Some(2.0), right: Some(2.0) }),
+                        initial_pot: Some(RangeF64 { left: Some(5.0), right: None }),
+                    }),
+                    branches: vec![ActionRow {
+                        actions: vec![
+                            ActionInFilter { action_type: H2nActionType::Bet, is_players_action: false, player_id: Some(1), ..Default::default() },
+                        ],
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        let c_donk = compile_h2n_filter(&no_hero_donk);
+        stat_ids.push(c_donk.stat_id.clone());
+        reg.register_plain(c_donk.def);
+
+        // Add EVA L-c NA pot and ActionProfit expression stats!
+        let expr_lc_na_pot = ExpressionStatEntity {
+            header: MultiEntityHeader { id: 777001, name: "L-c NA pot".into(), ..Default::default() },
+            expression: StatisticalExpression {
+                formula: "Cases(835407624) / Cases(-1613452659) * 100".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let expr_bbvr_ev = ExpressionStatEntity {
+            header: MultiEntityHeader { id: 777002, name: "EV_BBvR_Free".into(), ..Default::default() },
+            expression: StatisticalExpression {
+                formula: "ActionProfit(-1919422402)".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let expr_limp_ev = ExpressionStatEntity {
+            header: MultiEntityHeader { id: 777003, name: "EV_SB_LimpCall".into(), ..Default::default() },
+            expression: StatisticalExpression {
+                formula: "ActionProfit(835407624)".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let eids: BTreeSet<i32> = [777001, 777002, 777003].into_iter().collect();
+        for ee in [expr_lc_na_pot, expr_bbvr_ev, expr_limp_ev] {
+            let def = compile_h2n_expression_with_catalog(&ee, &fids, &eids).unwrap();
+            stat_ids.push(def.id.clone());
+            reg.register_expression(def);
+        }
+
+        let refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
+        let res = StatEngine::compute(&ro, &reg, &Subject::player(hero_id), &QueryFilter::default(), &refs).unwrap();
+
+        // 1. Problem 1 checks:
+        // v1R_BBvR_Free: Opps=2 (H1 call + H10 fold), Cases=1 (H1 only), EVFromNodeBB=-1.50bb (posted $1 BB sunk before decision, lost $1.50 call!)
+        let r_bbvr = &res["h2n_f_-1919422402"];
+        assert_eq!((r_bbvr.actions, r_bbvr.opps), (1, 2), "v1R_BBvR_Free mismatch: {r_bbvr:?}");
+        assert!((res["h2n_e_777002"].value.unwrap() - (-1.5)).abs() < 1e-6, "ActionProfit(BBvR) must be node EV -1.50 bb (excluding -$1 BB blind), got {:?}", res["h2n_e_777002"]);
+
+        // SB_Limp-Call_Pot: Opps=1 (H2 only; H3 2-max rejected by NPlayers>=3!), Cases=1 (H2), L-c NA pot = 100.0%
+        let r_lc = &res["h2n_f_835407624"];
+        assert_eq!((r_lc.actions, r_lc.opps), (1, 1), "SB_Limp-Call_Pot mismatch: {r_lc:?}");
+        assert!((res["h2n_e_777001"].value.unwrap() - 100.0).abs() < 1e-6, "L-c NA pot must be 100.0%, got {:?}", res["h2n_e_777001"]);
+        // H2: SB posted 0.50, limped 0.50, faced BB raise to 3.50, called 2.50, won $7.00 pot.
+        // At Limp-Call node: invested_before=1.00, net_hand=+3.50 -> EVFromNodeBB = +3.50 + 1.00 = +4.50 bb!
+        assert!((res["h2n_e_777003"].value.unwrap() - 4.5).abs() < 1e-6, "ActionProfit(SB_Limp-Call_Pot) must be node EV +4.50 bb, got {:?}", res["h2n_e_777003"]);
+
+        // RvBB_TOT vs RvCC_HU_Flop_OOP_TOT:
+        // H4 CO open->BB call->HU flop (AND H11 CO open->BB call->HU flop) match RvBB_TOT (actions=2), NOT RvCC!
+        // H5 UTG open->CO call->HU flop matches RvCC_HU_Flop_OOP_TOT (actions=1), NOT RvBB_TOT!
+        let r_rvbb = &res["h2n_f_-1216431069"];
+        let r_rvcc = &res["h2n_f_-1429425900"];
+        assert_eq!(r_rvbb.actions, 2, "RvBB_TOT must match H4 + H11 ONLY: {r_rvbb:?}");
+        assert_eq!(r_rvcc.actions, 1, "RvCC_HU_Flop_OOP_TOT must match H5 ONLY: {r_rvcc:?}");
+
+        // 2. Problem 2 checks:
+        // H6=CO cc + SB call, H7=CO cc + SB fold + BB call, H8=CO cc + SB call + BB call, H9=HJ cc + CO call + SB call (matches NONE!)
+        let r_sb = &res["h2n_f_-530880635"];
+        let r_bb = &res["h2n_f_1927771910"];
+        let r_4w = &res["h2n_f_-689127115"];
+        assert_eq!(r_sb.actions, 1, "v1R_CCvRvSB_3way must match ONLY H6: {r_sb:?}");
+        assert_eq!(r_bb.actions, 1, "v1R_CCvRvBB_3way must match ONLY H7: {r_bb:?}");
+        assert_eq!(r_4w.actions, 1, "v1R_CCvRvSBvBB_4way must match ONLY H8: {r_4w:?}");
+        assert_eq!(r_sb.opps, r_bb.opps);
+        assert_eq!(r_bb.opps, r_4w.opps);
+
+        // 3. Sibling No-Hero target street + cross-street Opp(1) + FlopInitialPot >= 5bb:
+        // H4 (BB check) vs H11 (BB donk bet!) -> opps=2 (H4+H11), actions=1 (H11)!
+        let r_donk = &res[&c_donk.stat_id];
+        assert_eq!((r_donk.actions, r_donk.opps), (1, 2), "No-hero flop donk filter must see H4+H11 opps and H11 action: {r_donk:?}");
     }
 }

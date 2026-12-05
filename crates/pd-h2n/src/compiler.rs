@@ -1372,11 +1372,171 @@ fn compile_scoring_hero_action(
     (opp, act_preds)
 }
 
+#[inline]
+fn street_has_actions(street: &StreetFilter) -> bool {
+    street.branches.iter().any(|b| !b.actions.is_empty())
+}
+
+#[inline]
+fn push_saw_street_pred(street: Street, preds: &mut Vec<Pred>) {
+    match street {
+        Street::Flop => preds.push(Pred::SawFlop),
+        Street::Turn => preds.push(Pred::SawTurn),
+        Street::River => preds.push(Pred::SawRiver),
+        _ => {}
+    }
+}
+
+fn make_hero_anchor_step(act: &ActionInFilter, street: Street) -> Option<LineStep> {
+    let line_act = h2n_action_to_line_action(act.action_type)?;
+    let mut step = LineStep::simple(LineActor::Hero, line_act);
+    step.street = Some(street);
+    if act.params.iter().any(|p| p.id == 0) {
+        step.first_on_street = true;
+    }
+    Some(step)
+}
+
+/// If EVERY non-empty branch of a prior street constrains Hero's position, hoists the union
+/// of those Hero position masks so non-matching hands short-circuit immediately.
+fn hoist_prior_hero_pos(prior_streets: &[&StreetFilter], opp_parts: &mut Vec<Pred>) {
+    for ps in prior_streets {
+        if !street_has_actions(ps) {
+            continue;
+        }
+        let mut all_branches_bound_hero = true;
+        let mut union_mask = 0u16;
+        for br in &ps.branches {
+            if br.actions.is_empty() {
+                continue;
+            }
+            let mut br_mask: Option<u16> = None;
+            for a in &br.actions {
+                if a.is_players_action {
+                    if let Some(pmask) = a.positions_mask {
+                        let pd_m = h2n_pos_mask_to_pd_mask(pmask);
+                        br_mask = Some(match br_mask {
+                            Some(prev) => prev & pd_m,
+                            None => pd_m,
+                        });
+                    }
+                }
+            }
+            if let Some(m) = br_mask {
+                union_mask |= m;
+            } else {
+                all_branches_bound_hero = false;
+                break;
+            }
+        }
+        if all_branches_bound_hero {
+            if union_mask != 0 {
+                opp_parts.push(Pred::HeroPosIn(union_mask));
+            } else {
+                opp_parts.push(Pred::False);
+            }
+        }
+    }
+}
+
+/// Builds bounded (<= 64) chronological combinations of prior-street steps and extra predicates,
+/// sharing `slot_map` so `PlayerId` (`OppVar`) binds consistently across streets.
+fn build_prior_combos(
+    prior_streets: &[&StreetFilter],
+    slot_map: &mut HashMap<i32, u8>,
+    notes: &mut FilterCompileNotes,
+) -> Vec<(Vec<LineStep>, Vec<Pred>)> {
+    let mut prior_combos: Vec<(Vec<LineStep>, Vec<Pred>)> = vec![(Vec::new(), Vec::new())];
+    for ps in prior_streets {
+        let Some(st) = h2n_street_to_pd(ps.street) else {
+            continue;
+        };
+        if !street_has_actions(ps) {
+            continue;
+        }
+        let mut next_combos = Vec::new();
+        for (existing_steps, existing_preds) in &prior_combos {
+            for br in &ps.branches {
+                if br.actions.is_empty() {
+                    continue;
+                }
+                let mut steps = existing_steps.clone();
+                let mut preds = existing_preds.clone();
+                for a in &br.actions {
+                    if let Some(ls) =
+                        compile_history_step(a, st, true, slot_map, Some(&mut preds), notes)
+                    {
+                        steps.push(ls);
+                    }
+                }
+                next_combos.push((steps, preds));
+                // Bound combinatorial explosion on extreme multi-branch filters
+                if next_combos.len() >= 64 {
+                    break;
+                }
+            }
+            if next_combos.len() >= 64 {
+                break;
+            }
+        }
+        if !next_combos.is_empty() {
+            prior_combos = next_combos;
+        }
+    }
+    prior_combos
+}
+
+/// Compiles prior streets as independent per-street OR-of-branches `LinePattern`s.
+fn compile_independent_prior_streets(
+    prior_streets: &[&StreetFilter],
+    opp_parts: &mut Vec<Pred>,
+    notes: &mut FilterCompileNotes,
+) {
+    for ps in prior_streets {
+        let Some(st) = h2n_street_to_pd(ps.street) else {
+            continue;
+        };
+        let mut br_preds = Vec::new();
+        for br in &ps.branches {
+            if br.actions.is_empty() {
+                continue;
+            }
+            let mut local_slots = HashMap::new();
+            let mut br_extra = Vec::new();
+            let steps: Vec<LineStep> = br
+                .actions
+                .iter()
+                .filter_map(|a| {
+                    compile_history_step(a, st, true, &mut local_slots, Some(&mut br_extra), notes)
+                })
+                .collect();
+            if !steps.is_empty() {
+                br_extra.push(Pred::LineMatch(LinePattern {
+                    street: Some(st),
+                    cross_street: false,
+                    anchor: LineAnchor::Contiguous,
+                    steps,
+                }));
+                br_preds.push(simplify_and(br_extra));
+            } else if !br_extra.is_empty() {
+                br_preds.push(simplify_and(br_extra));
+            }
+        }
+        if !br_preds.is_empty() {
+            opp_parts.push(simplify_or(br_preds));
+        }
+    }
+}
+
 /// Compiles `StreetDetails` (`InitialPlayersCountRange` & `InitialPotRange`) into predicates.
-fn compile_street_details(details: &StreetDetails, street: Street, is_target_street: bool) -> Vec<Pred> {
+fn compile_street_details(
+    details: &StreetDetails,
+    street: Street,
+    use_decision_fields: bool,
+) -> Vec<Pred> {
     let mut preds = Vec::new();
     if let Some(p_range) = &details.initial_players_count {
-        let field = if is_target_street {
+        let field = if use_decision_fields {
             NumericField::NStreet
         } else {
             match street {
@@ -1393,13 +1553,23 @@ fn compile_street_details(details: &StreetDetails, street: Street, is_target_str
             preds.push(Pred::cmp_field(field, CmpOp::Le, hi));
         }
     }
-    if is_target_street {
-        if let Some(pot_range) = &details.initial_pot {
+    if let Some(pot_range) = &details.initial_pot {
+        let pot_field = if use_decision_fields {
+            Some(NumericField::StreetInitialPotBb)
+        } else {
+            match street {
+                Street::Flop => Some(NumericField::FlopInitialPotBb),
+                Street::Turn => Some(NumericField::TurnInitialPotBb),
+                Street::River => Some(NumericField::RiverInitialPotBb),
+                _ => None,
+            }
+        };
+        if let Some(pf) = pot_field {
             if let Some(lo) = pot_range.left.filter(|&v| v > 0.0) {
-                preds.push(Pred::cmp_field(NumericField::StreetInitialPotBb, CmpOp::Ge, lo));
+                preds.push(Pred::cmp_field(pf, CmpOp::Ge, lo));
             }
             if let Some(hi) = pot_range.right {
-                preds.push(Pred::cmp_field(NumericField::StreetInitialPotBb, CmpOp::Le, hi));
+                preds.push(Pred::cmp_field(pf, CmpOp::Le, hi));
             }
         }
     }
@@ -1417,9 +1587,15 @@ fn compile_single_street_branch(
     let mut opp_parts = Vec::new();
     let mut act_parts = Vec::new();
 
+    // Locate the scoring Hero action (last HERO action in `target_branch`).
+    let last_hero_idx = target_branch
+        .actions
+        .iter()
+        .rposition(|a| a.is_players_action);
+
     // Target street details (`InitialPlayersCountRange`, `InitialPotRange`)
     if let Some(det) = &target_street_block.details {
-        opp_parts.extend(compile_street_details(det, target_street, true));
+        opp_parts.extend(compile_street_details(det, target_street, last_hero_idx.is_some()));
     }
 
     // Prior street details
@@ -1428,12 +1604,6 @@ fn compile_single_street_branch(
             opp_parts.extend(compile_street_details(det, st, false));
         }
     }
-
-    // Locate the scoring Hero action (last HERO action in `target_branch`).
-    let last_hero_idx = target_branch
-        .actions
-        .iter()
-        .rposition(|a| a.is_players_action);
 
     let has_cross_street_slots = prior_streets.iter().any(|ps| {
         ps.branches
@@ -1449,6 +1619,7 @@ fn compile_single_street_branch(
         act_parts.extend(h_act);
 
         let prefix_actions = &target_branch.actions[..hero_idx];
+        let suffix_actions = &target_branch.actions[hero_idx + 1..];
         // Fast-path hoist: Hero's seat position never changes across a hand, so any `positions_mask`
         // on an earlier Hero action in `prefix_actions` (e.g., Fv3Bet EP, 4Bet EP, FvIso EP) is also
         // a hand-level `HeroPosIn` opportunity constraint.
@@ -1464,79 +1635,13 @@ fn compile_single_street_branch(
                 }
             }
         }
-        // Similarly, if EVERY branch of a prior street constrains Hero's position (e.g. WWSF/WTSD/WaSD EP),
-        // hoist the union of those Hero position masks so non-matching hands short-circuit immediately.
-        for ps in prior_streets {
-            if !ps.branches.is_empty() {
-                let mut all_branches_bound_hero = true;
-                let mut union_mask = 0u16;
-                for br in &ps.branches {
-                    let mut br_mask: Option<u16> = None;
-                    for a in &br.actions {
-                        if a.is_players_action {
-                            if let Some(pmask) = a.positions_mask {
-                                let pd_m = h2n_pos_mask_to_pd_mask(pmask);
-                                br_mask = Some(match br_mask {
-                                    Some(prev) => prev & pd_m,
-                                    None => pd_m,
-                                });
-                            }
-                        }
-                    }
-                    if let Some(m) = br_mask {
-                        union_mask |= m;
-                    } else {
-                        all_branches_bound_hero = false;
-                        break;
-                    }
-                }
-                if all_branches_bound_hero {
-                    if union_mask != 0 {
-                        opp_parts.push(Pred::HeroPosIn(union_mask));
-                    } else {
-                        opp_parts.push(Pred::False);
-                    }
-                }
-            }
-        }
+        hoist_prior_hero_pos(prior_streets, &mut opp_parts);
+
         let mut slot_map: HashMap<i32, u8> = HashMap::new();
 
         if has_cross_street_slots && !prior_streets.is_empty() {
             // Build cross-street LinePattern combining prior streets + target prefix so `PlayerId` (`OppVar`) binds across streets!
-            let mut prior_combos: Vec<(Vec<LineStep>, Vec<Pred>)> = vec![(Vec::new(), Vec::new())];
-            for ps in prior_streets {
-                let Some(st) = h2n_street_to_pd(ps.street) else {
-                    continue;
-                };
-                if ps.branches.is_empty() {
-                    continue;
-                }
-                let mut next_combos = Vec::new();
-                for (existing_steps, existing_preds) in &prior_combos {
-                    for br in &ps.branches {
-                        let mut steps = existing_steps.clone();
-                        let mut preds = existing_preds.clone();
-                        for a in &br.actions {
-                            if let Some(ls) =
-                                compile_history_step(a, st, true, &mut slot_map, Some(&mut preds), notes)
-                            {
-                                steps.push(ls);
-                            }
-                        }
-                        next_combos.push((steps, preds));
-                        // Bound combinatorial explosion on extreme multi-branch filters
-                        if next_combos.len() >= 64 {
-                            break;
-                        }
-                    }
-                    if next_combos.len() >= 64 {
-                        break;
-                    }
-                }
-                if !next_combos.is_empty() {
-                    prior_combos = next_combos;
-                }
-            }
+            let prior_combos = build_prior_combos(prior_streets, &mut slot_map, notes);
             let target_prefix_steps: Vec<LineStep> = prefix_actions
                 .iter()
                 .filter_map(|a| {
@@ -1596,37 +1701,7 @@ fn compile_single_street_branch(
             }
         } else {
             // Prior streets as independent per-street OR-of-branches LinePatterns (fast & exact!)
-            for ps in prior_streets {
-                let Some(st) = h2n_street_to_pd(ps.street) else {
-                    continue;
-                };
-                let mut br_preds = Vec::new();
-                for br in &ps.branches {
-                    let mut local_slots = HashMap::new();
-                    let mut br_extra = Vec::new();
-                    let steps: Vec<LineStep> = br
-                        .actions
-                        .iter()
-                        .filter_map(|a| {
-                            compile_history_step(a, st, true, &mut local_slots, Some(&mut br_extra), notes)
-                        })
-                        .collect();
-                    if !steps.is_empty() {
-                        br_extra.push(Pred::LineMatch(LinePattern {
-                            street: Some(st),
-                            cross_street: false,
-                            anchor: LineAnchor::Contiguous,
-                            steps,
-                        }));
-                        br_preds.push(simplify_and(br_extra));
-                    } else if !br_extra.is_empty() {
-                        br_preds.push(simplify_and(br_extra));
-                    }
-                }
-                if !br_preds.is_empty() {
-                    opp_parts.push(simplify_or(br_preds));
-                }
-            }
+            compile_independent_prior_streets(prior_streets, &mut opp_parts, notes);
 
             // Preceding actions on target street before Hero's scoring decision
             let target_prefix_steps: Vec<LineStep> = prefix_actions
@@ -1650,6 +1725,114 @@ fn compile_single_street_branch(
                     anchor,
                     steps: target_prefix_steps,
                 }));
+            }
+        }
+
+        // Actions AFTER Hero's last scoring decision on `target_street` (e.g. cold-call followups, RvBB vs RvCC)
+        if !suffix_actions.is_empty() {
+            if let Some(hero_step) = make_hero_anchor_step(scoring_action, target_street) {
+                let suffix_shares_prior_slot = !prior_streets.is_empty()
+                    && suffix_actions.iter().any(|sa| {
+                        sa.player_id.is_some_and(|pid| {
+                            pid > 0
+                                && prior_streets.iter().any(|ps| {
+                                    ps.branches.iter().any(|b| {
+                                        b.actions.iter().any(|a| a.player_id == Some(pid))
+                                    })
+                                })
+                        })
+                    });
+
+                if suffix_shares_prior_slot {
+                    let mut act_slots = HashMap::new();
+                    let mut discard_notes = FilterCompileNotes::default();
+                    let act_combos =
+                        build_prior_combos(prior_streets, &mut act_slots, &mut discard_notes);
+                    let cross_prefix_steps: Vec<LineStep> = prefix_actions
+                        .iter()
+                        .filter_map(|a| {
+                            compile_history_step(
+                                a,
+                                target_street,
+                                false,
+                                &mut act_slots,
+                                None,
+                                &mut discard_notes,
+                            )
+                        })
+                        .collect();
+                    let cross_suffix_steps: Vec<LineStep> = suffix_actions
+                        .iter()
+                        .filter_map(|a| {
+                            compile_history_step(a, target_street, true, &mut act_slots, None, notes)
+                        })
+                        .collect();
+                    if !cross_suffix_steps.is_empty() {
+                        let mut combo_preds = Vec::with_capacity(act_combos.len());
+                        for (mut steps, mut extra_preds) in act_combos {
+                            let hero_step_idx = steps.len() + cross_prefix_steps.len();
+                            steps.extend(cross_prefix_steps.iter().cloned());
+                            steps.push(hero_step.clone());
+                            steps.extend(cross_suffix_steps.iter().cloned());
+                            if hero_step_idx <= u8::MAX as usize {
+                                extra_preds.push(Pred::LineMatch(LinePattern {
+                                    street: None,
+                                    cross_street: true,
+                                    anchor: LineAnchor::DecisionFullLine {
+                                        hero_step_idx: hero_step_idx as u8,
+                                    },
+                                    steps,
+                                }));
+                                combo_preds.push(simplify_and(extra_preds));
+                            }
+                        }
+                        if !combo_preds.is_empty() {
+                            act_parts.push(simplify_or(combo_preds));
+                        }
+                    }
+                } else {
+                    let mut full_slots = HashMap::new();
+                    let mut discard_notes = FilterCompileNotes::default();
+                    let mut steps: Vec<LineStep> = prefix_actions
+                        .iter()
+                        .filter_map(|a| {
+                            compile_history_step(
+                                a,
+                                target_street,
+                                false,
+                                &mut full_slots,
+                                None,
+                                &mut discard_notes,
+                            )
+                        })
+                        .collect();
+                    let hero_step_idx = steps.len();
+                    steps.push(hero_step);
+                    let mut suffix_steps: Vec<LineStep> = suffix_actions
+                        .iter()
+                        .filter_map(|a| {
+                            compile_history_step(
+                                a,
+                                target_street,
+                                true,
+                                &mut full_slots,
+                                None,
+                                notes,
+                            )
+                        })
+                        .collect();
+                    if !suffix_steps.is_empty() && hero_step_idx <= u8::MAX as usize {
+                        steps.append(&mut suffix_steps);
+                        act_parts.push(Pred::LineMatch(LinePattern {
+                            street: Some(target_street),
+                            cross_street: false,
+                            anchor: LineAnchor::DecisionFullLine {
+                                hero_step_idx: hero_step_idx as u8,
+                            },
+                            steps,
+                        }));
+                    }
+                }
             }
         }
 
@@ -1770,21 +1953,94 @@ fn compile_single_street_branch(
         }
     } else {
         // Branch contains NO Hero action (e.g., pure board/opponent event filter on this street)
-        let mut slot_map = HashMap::new();
-        let steps: Vec<LineStep> = target_branch
-            .actions
-            .iter()
-            .filter_map(|a| compile_history_step(a, target_street, true, &mut slot_map, None, notes))
-            .collect();
-        if !steps.is_empty() {
-            act_parts.push(Pred::LineMatch(LinePattern {
-                street: Some(target_street),
-                cross_street: false,
-                anchor: LineAnchor::Contiguous,
-                steps,
-            }));
+        push_saw_street_pred(target_street, &mut opp_parts);
+        hoist_prior_hero_pos(prior_streets, &mut opp_parts);
+
+        let target_shares_prior_slot = !prior_streets.is_empty()
+            && target_branch.actions.iter().any(|a| {
+                a.player_id.is_some_and(|pid| {
+                    pid > 0
+                        && prior_streets.iter().any(|ps| {
+                            ps.branches
+                                .iter()
+                                .any(|b| b.actions.iter().any(|pa| pa.player_id == Some(pid)))
+                        })
+                })
+            });
+
+        if !prior_streets.is_empty() {
+            if has_cross_street_slots {
+                let mut opp_slots = HashMap::new();
+                let mut opp_combos = build_prior_combos(prior_streets, &mut opp_slots, notes);
+                let mut combo_preds = Vec::with_capacity(opp_combos.len());
+                for (steps, mut extra_preds) in opp_combos.drain(..) {
+                    if !steps.is_empty() {
+                        extra_preds.push(Pred::LineMatch(LinePattern {
+                            street: None,
+                            cross_street: true,
+                            anchor: LineAnchor::Contiguous,
+                            steps,
+                        }));
+                        combo_preds.push(simplify_and(extra_preds));
+                    } else if !extra_preds.is_empty() {
+                        combo_preds.push(simplify_and(extra_preds));
+                    }
+                }
+                if !combo_preds.is_empty() {
+                    opp_parts.push(simplify_or(combo_preds));
+                }
+            } else {
+                compile_independent_prior_streets(prior_streets, &mut opp_parts, notes);
+            }
+        }
+
+        if target_shares_prior_slot {
+            let mut act_slots = HashMap::new();
+            let mut discard_notes = FilterCompileNotes::default();
+            let act_combos =
+                build_prior_combos(prior_streets, &mut act_slots, &mut discard_notes);
+            let target_steps: Vec<LineStep> = target_branch
+                .actions
+                .iter()
+                .filter_map(|a| {
+                    compile_history_step(a, target_street, true, &mut act_slots, None, notes)
+                })
+                .collect();
+            if !target_steps.is_empty() {
+                let mut combo_preds = Vec::with_capacity(act_combos.len());
+                for (mut steps, mut extra_preds) in act_combos {
+                    steps.extend(target_steps.iter().cloned());
+                    extra_preds.push(Pred::LineMatch(LinePattern {
+                        street: None,
+                        cross_street: true,
+                        anchor: LineAnchor::Contiguous,
+                        steps,
+                    }));
+                    combo_preds.push(simplify_and(extra_preds));
+                }
+                act_parts.push(simplify_or(combo_preds));
+            } else {
+                act_parts.push(Pred::True);
+            }
         } else {
-            act_parts.push(Pred::True);
+            let mut slot_map = HashMap::new();
+            let steps: Vec<LineStep> = target_branch
+                .actions
+                .iter()
+                .filter_map(|a| {
+                    compile_history_step(a, target_street, true, &mut slot_map, None, notes)
+                })
+                .collect();
+            if !steps.is_empty() {
+                act_parts.push(Pred::LineMatch(LinePattern {
+                    street: Some(target_street),
+                    cross_street: false,
+                    anchor: LineAnchor::Contiguous,
+                    steps,
+                }));
+            } else {
+                act_parts.push(Pred::True);
+            }
         }
     }
 
@@ -1881,7 +2137,7 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
             } else {
                 has_postflop = true;
             }
-            if sb.branches.is_empty() {
+            if !street_has_actions(sb) {
                 let mut o = vec![Pred::StreetIs(st)];
                 if let Some(det) = &sb.details {
                     o.extend(compile_street_details(det, st, true));
@@ -1889,6 +2145,9 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
                 branch_pairs.push((simplify_and(o), Pred::True));
             } else {
                 for br in &sb.branches {
+                    if br.actions.is_empty() {
+                        continue;
+                    }
                     let (b_opp, b_act) = compile_single_street_branch(&[], sb, br, st, &mut notes);
                     branch_pairs.push((simplify_and(vec![Pred::StreetIs(st), b_opp]), b_act));
                 }
@@ -1938,36 +2197,18 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
         };
     }
 
-    // Case C: Chronological streets (prior streets AND target street; target street OR-branches).
-    let target_block = *active_streets.last().unwrap();
-    let prior_blocks = &active_streets[..active_streets.len() - 1];
-    let target_street = h2n_street_to_pd(target_block.street).unwrap_or(Street::Preflop);
-
-    // Check if ANY branch on the target street has a Hero action; if none do, use Hand scope.
-    let target_has_hero_action = target_block
-        .branches
-        .iter()
-        .any(|b| b.actions.iter().any(|a| a.is_players_action));
-
-    let scope = if target_has_hero_action {
-        street_to_scope(target_street)
-    } else if target_block.branches.is_empty() {
-        // Street block with only StreetDetails (e.g. "Saw Flop with 3+ players")
-        match target_street {
-            Street::Flop => hand_preds.push(Pred::SawFlop),
-            Street::Turn => hand_preds.push(Pred::SawTurn),
-            Street::River => hand_preds.push(Pred::SawRiver),
-            _ => {}
+    // Case C: Chronological streets (prior streets AND target street OR-branches + optional trailing detail-only streets).
+    let Some(last_action_idx) = active_streets.iter().rposition(|s| street_has_actions(s)) else {
+        // Pure details-only streets (no actions on any street, e.g. PRE NPlayers>=3 + FLOP NFlop==2)
+        for sb in &active_streets {
+            let Some(st) = h2n_street_to_pd(sb.street) else {
+                continue;
+            };
+            push_saw_street_pred(st, &mut hand_preds);
+            if let Some(det) = &sb.details {
+                hand_preds.extend(compile_street_details(det, st, false));
+            }
         }
-        if let Some(det) = &target_block.details {
-            hand_preds.extend(compile_street_details(det, target_street, false));
-        }
-        StatScope::Hand
-    } else {
-        StatScope::Hand
-    };
-
-    if target_block.branches.is_empty() {
         let (final_opp, final_act) = if has_hero_card_filter {
             hand_preds.push(Pred::HasHoleCards);
             (simplify_and(hand_preds), simplify_and(hand_strength_preds))
@@ -1976,7 +2217,7 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
         };
         let mut def = PlainStatDef::freq(
             stat_id.clone(),
-            scope,
+            StatScope::Hand,
             final_opp,
             final_act,
             filter.header.name.clone(),
@@ -1992,10 +2233,42 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
             def,
             notes,
         };
+    };
+
+    let target_block = active_streets[last_action_idx];
+    let prior_blocks = &active_streets[..last_action_idx];
+    let trailing_detail_blocks = &active_streets[last_action_idx + 1..];
+    let target_street = h2n_street_to_pd(target_block.street).unwrap_or(Street::Preflop);
+
+    let mut trailing_preds = Vec::new();
+    for tb in trailing_detail_blocks {
+        let Some(st) = h2n_street_to_pd(tb.street) else {
+            continue;
+        };
+        push_saw_street_pred(st, &mut trailing_preds);
+        if let Some(det) = &tb.details {
+            trailing_preds.extend(compile_street_details(det, st, false));
+        }
     }
+
+    // Check if ANY non-empty branch on the target street has a Hero action; if none do, use Hand scope.
+    let target_has_hero_action = target_block
+        .branches
+        .iter()
+        .filter(|b| !b.actions.is_empty())
+        .any(|b| b.actions.iter().any(|a| a.is_players_action));
+
+    let scope = if target_has_hero_action {
+        street_to_scope(target_street)
+    } else {
+        StatScope::Hand
+    };
 
     let mut branch_pairs: Vec<(Pred, Pred)> = Vec::with_capacity(target_block.branches.len());
     for br in &target_block.branches {
+        if br.actions.is_empty() {
+            continue;
+        }
         branch_pairs.push(compile_single_street_branch(
             prior_blocks,
             target_block,
@@ -2005,7 +2278,7 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
         ));
     }
 
-    let (combined_opp, combined_act) = if branch_pairs.len() == 1 {
+    let (combined_opp, mut combined_act) = if branch_pairs.len() == 1 {
         branch_pairs.pop().unwrap()
     } else {
         let opp_or = simplify_or(branch_pairs.iter().map(|(o, _)| o.clone()).collect());
@@ -2024,6 +2297,11 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
         };
         (opp_or, act_or)
     };
+    if !trailing_preds.is_empty() {
+        let mut full_act = vec![combined_act];
+        full_act.extend(trailing_preds);
+        combined_act = simplify_and(full_act);
+    }
 
     let (final_opp, final_act) = if has_hero_card_filter {
         hand_preds.push(Pred::HasHoleCards);

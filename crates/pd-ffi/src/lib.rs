@@ -4331,7 +4331,7 @@ mod tests {
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
-            assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 79);
+            assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 82);
             assert!(cat0["stats"].as_array().unwrap().iter().any(|s| s["id"] == "VPIP"));
 
             // 2. Preview plain stat (all-in OR-union works + sample hands)

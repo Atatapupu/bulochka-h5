@@ -109,7 +109,7 @@ add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page
 
 > **Авторизация сессии (v5.0.54+):** при запуске `Hand2Note 5.exe` создаёт одноразовый 256-битный `token` и записывает `{ "port": ..., "token": "..." }` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (доступ только у текущего пользователя). Все HTTP-запросы к `/api/*` обязаны передавать точный заголовок `Host: 127.0.0.1:<port>` и заголовок `X-H2N5-Token: <token>` (либо `Authorization: Bearer <token>`). При работе оффлайн через `pokerdesk.dll` (раздел 3.2) токен не нужен.
 
-- `GET /api/stats/catalog` — список всех встроенных и кастомных статов (с их `group`) + полный список из **79** числовых полей `numeric_fields`.
+- `GET /api/stats/catalog` — список всех встроенных и кастомных статов (с их `group`) + полный список из **82** числовых полей `numeric_fields`.
 - `GET /api/stats/def/{stat_id}` (`?popup_id=`) — точное определение любого встроенного, кастомного или H2N3 стата (`kind`, `scope`, `value_mode`, `opp`/`act` AST, `formula`, `referenced_stat_ids`, `custom_spec`).
 - `GET /api/stats/custom` — список сохранённых кастомных статов из `config.sqlite`.
 - `GET /api/popups` и `GET /api/popups/{id}/stats?q=&page_id=&limit=200` — поиск любых статов и формул внутри импортированных H2N3-попапов (`MyPopup` и др., 7k–100k+ статов).

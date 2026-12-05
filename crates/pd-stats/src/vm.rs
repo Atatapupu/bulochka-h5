@@ -444,6 +444,9 @@ pub enum LineAnchor {
     Subsequence,
     /// Prefix matching `steps` followed by zero or more opponent calls (`Hr( [0-9]c!?)*`).
     ExactThenOppCalls,
+    /// Completed street / cross-street sequence pinning `steps[hero_step_idx]` strictly to Hero's current decision token,
+    /// requiring contiguous prefix before Hero and contiguous suffix after Hero on the same street.
+    DecisionFullLine { hero_step_idx: u8 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -688,6 +691,9 @@ fn step_matches_token(
             }
             let s = (slot as usize) & 15;
             if bindings[s] == 0xFF {
+                if bindings.contains(&tok.actor_seat) {
+                    return false;
+                }
                 bindings[s] = tok.actor_seat;
             } else if bindings[s] != tok.actor_seat {
                 return false;
@@ -842,6 +848,7 @@ fn step_matches_token(
     true
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_contiguous_rec(
     want: &[LineStep],
     wi: usize,
@@ -852,6 +859,7 @@ fn eval_contiguous_rec(
     require_no_trailing_nonfold: bool,
     require_trailing_opp_calls: bool,
     cross_street: bool,
+    anchor_step_tok: Option<(usize, usize)>,
     hero_seat: u8,
     pfa_seat: u8,
     allin_mode: AllInMode,
@@ -891,7 +899,54 @@ fn eval_contiguous_rec(
         true
     };
 
-    for j in ti..tokens.len() {
+    if let Some((req_wi, req_ti)) = anchor_step_tok {
+        if wi == req_wi {
+            if req_ti < ti || req_ti >= tokens.len() {
+                return false;
+            }
+            if same_street_contig
+                && tokens[ti..req_ti]
+                    .iter()
+                    .any(|t| (t.flags & TOK_IS_FOLD) == 0)
+            {
+                return false;
+            }
+            let tok = tokens[req_ti];
+            let mut next_b = bindings;
+            return step_matches_token(
+                step,
+                tok,
+                hero_seat,
+                pfa_seat,
+                allin_mode,
+                seat_positions,
+                &mut next_b,
+            ) && eval_contiguous_rec(
+                want,
+                wi + 1,
+                tokens,
+                req_ti + 1,
+                Some(tok.street),
+                require_no_leading_nonfold,
+                require_no_trailing_nonfold,
+                require_trailing_opp_calls,
+                cross_street,
+                anchor_step_tok,
+                hero_seat,
+                pfa_seat,
+                allin_mode,
+                seat_positions,
+                next_b,
+            );
+        }
+    }
+
+    let end_j = match anchor_step_tok {
+        Some((req_wi, req_ti)) if wi < req_wi => req_ti.min(tokens.len()),
+        _ => tokens.len(),
+    };
+
+    for j in ti..end_j {
         let tok = tokens[j];
         let is_fold = (tok.flags & TOK_IS_FOLD) != 0;
         let mut next_b = bindings;
@@ -913,6 +968,7 @@ fn eval_contiguous_rec(
             require_no_trailing_nonfold,
             require_trailing_opp_calls,
             cross_street,
+            anchor_step_tok,
             hero_seat,
             pfa_seat,
             allin_mode,
@@ -932,6 +988,26 @@ fn eval_contiguous_rec(
 fn eval_line_pattern(
     pat: &LinePattern,
     tokens: &[LineToken],
+    hero_seat: u8,
+    pfa_seat: u8,
+    allin_mode: AllInMode,
+    seat_positions: &[u8; 16],
+) -> bool {
+    eval_line_pattern_anchored(
+        pat,
+        tokens,
+        None,
+        hero_seat,
+        pfa_seat,
+        allin_mode,
+        seat_positions,
+    )
+}
+
+fn eval_line_pattern_anchored(
+    pat: &LinePattern,
+    tokens: &[LineToken],
+    anchor_tok: Option<usize>,
     hero_seat: u8,
     pfa_seat: u8,
     allin_mode: AllInMode,
@@ -1060,7 +1136,133 @@ fn eval_line_pattern(
                 }
                 return false;
             }
-            LineAnchor::Subsequence => {}
+            LineAnchor::Subsequence | LineAnchor::DecisionFullLine { .. } => {}
+        }
+    } else if has_folds_in_stream
+        && !pat.cross_street
+        && !matches!(
+            pat.anchor,
+            LineAnchor::DecisionFullLine { .. }
+                | LineAnchor::Subsequence
+                | LineAnchor::Contains
+                | LineAnchor::Contiguous
+        )
+        && !want.iter().any(|s| s.action == LineAction::Fold)
+    {
+        // Zero-recursion fold-skipping fast path when a popup also contains Fold-step stats.
+        match pat.anchor {
+            LineAnchor::Exact => {
+                let mut wi = 0usize;
+                let mut bindings = [0xFFu8; 16];
+                for &tok in tokens {
+                    if (tok.flags & TOK_IS_FOLD) != 0 {
+                        continue;
+                    }
+                    if wi >= want.len()
+                        || !step_matches_token(
+                            &want[wi],
+                            tok,
+                            hero_seat,
+                            pfa_seat,
+                            allin_mode,
+                            seat_positions,
+                            &mut bindings,
+                        )
+                    {
+                        return false;
+                    }
+                    wi += 1;
+                }
+                return wi == want.len();
+            }
+            LineAnchor::Prefix => {
+                if want.is_empty() {
+                    return true;
+                }
+                let mut wi = 0usize;
+                let mut bindings = [0xFFu8; 16];
+                for &tok in tokens {
+                    if (tok.flags & TOK_IS_FOLD) != 0 {
+                        continue;
+                    }
+                    if !step_matches_token(
+                        &want[wi],
+                        tok,
+                        hero_seat,
+                        pfa_seat,
+                        allin_mode,
+                        seat_positions,
+                        &mut bindings,
+                    ) {
+                        return false;
+                    }
+                    wi += 1;
+                    if wi == want.len() {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            LineAnchor::ExactThenOppCalls => {
+                let mut wi = 0usize;
+                let mut bindings = [0xFFu8; 16];
+                for &tok in tokens {
+                    if (tok.flags & TOK_IS_FOLD) != 0 {
+                        continue;
+                    }
+                    if wi < want.len() {
+                        if !step_matches_token(
+                            &want[wi],
+                            tok,
+                            hero_seat,
+                            pfa_seat,
+                            allin_mode,
+                            seat_positions,
+                            &mut bindings,
+                        ) {
+                            return false;
+                        }
+                        wi += 1;
+                    } else if tok.actor_seat == hero_seat
+                        || ActionKind::from_u8(tok.action) != ActionKind::Call
+                    {
+                        return false;
+                    }
+                }
+                return wi == want.len();
+            }
+            LineAnchor::Suffix | LineAnchor::CrossStreetContiguousSuffix => {
+                if want.is_empty() {
+                    return true;
+                }
+                let mut wi = want.len();
+                let mut bindings = [0xFFu8; 16];
+                for &tok in tokens.iter().rev() {
+                    if (tok.flags & TOK_IS_FOLD) != 0 {
+                        continue;
+                    }
+                    wi -= 1;
+                    if !step_matches_token(
+                        &want[wi],
+                        tok,
+                        hero_seat,
+                        pfa_seat,
+                        allin_mode,
+                        seat_positions,
+                        &mut bindings,
+                    ) {
+                        return false;
+                    }
+                    if wi == 0 {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            LineAnchor::Contains
+            | LineAnchor::Contiguous
+            | LineAnchor::Subsequence
+            | LineAnchor::DecisionFullLine { .. } => {}
         }
     }
 
@@ -1075,6 +1277,7 @@ fn eval_line_pattern(
             true,
             false,
             pat.cross_street,
+            None,
             hero_seat,
             pfa_seat,
             allin_mode,
@@ -1091,6 +1294,7 @@ fn eval_line_pattern(
             true,
             false,
             pat.cross_street,
+            None,
             hero_seat,
             pfa_seat,
             allin_mode,
@@ -1107,6 +1311,7 @@ fn eval_line_pattern(
             false,
             false,
             pat.cross_street,
+            None,
             hero_seat,
             pfa_seat,
             allin_mode,
@@ -1123,12 +1328,39 @@ fn eval_line_pattern(
             false,
             true,
             pat.cross_street,
+            None,
             hero_seat,
             pfa_seat,
             allin_mode,
             seat_positions,
             [0xFFu8; 16],
         ),
+        LineAnchor::DecisionFullLine { hero_step_idx } => {
+            let Some(req_ti) = anchor_tok else {
+                return false;
+            };
+            let req_wi = hero_step_idx as usize;
+            if req_wi >= want.len() || req_ti >= tokens.len() {
+                return false;
+            }
+            eval_contiguous_rec(
+                want,
+                0,
+                tokens,
+                0,
+                None,
+                false,
+                false,
+                false,
+                pat.cross_street,
+                Some((req_wi, req_ti)),
+                hero_seat,
+                pfa_seat,
+                allin_mode,
+                seat_positions,
+                [0xFFu8; 16],
+            )
+        }
         LineAnchor::Contains | LineAnchor::Contiguous => {
             if want.is_empty() {
                 return true;
@@ -1143,6 +1375,7 @@ fn eval_line_pattern(
                 false,
                 false,
                 pat.cross_street,
+                None,
                 hero_seat,
                 pfa_seat,
                 allin_mode,
@@ -1238,6 +1471,9 @@ pub enum NumericField {
     RemainingAfterActionBb,
     PotBeforeBb,
     StreetInitialPotBb,
+    FlopInitialPotBb,
+    TurnInitialPotBb,
+    RiverInitialPotBb,
     ToCallBb,
     CallAmountBb,
     CallSizeToPotBp,
@@ -1328,6 +1564,9 @@ impl NumericField {
             "remaining_after_bb" | "rem_bb" => Some(Self::RemainingAfterActionBb),
             "pot" | "pot_bb" | "pot_before_bb" => Some(Self::PotBeforeBb),
             "initial_pot" | "street_initial_pot_bb" => Some(Self::StreetInitialPotBb),
+            "flop_initial_pot_bb" => Some(Self::FlopInitialPotBb),
+            "turn_initial_pot_bb" => Some(Self::TurnInitialPotBb),
+            "river_initial_pot_bb" => Some(Self::RiverInitialPotBb),
             "to_call" | "to_call_bb" => Some(Self::ToCallBb),
             "call_amount" | "call_amount_bb" => Some(Self::CallAmountBb),
             "call_size_to_pot_bp" => Some(Self::CallSizeToPotBp),
@@ -1416,6 +1655,9 @@ pub const CANONICAL_NUMERIC_FIELDS: &[&str] = &[
     "remaining_after_bb",
     "pot_before_bb",
     "street_initial_pot_bb",
+    "flop_initial_pot_bb",
+    "turn_initial_pot_bb",
+    "river_initial_pot_bb",
     "to_call_bb",
     "call_amount_bb",
     "call_size_to_pot_bp",
@@ -2370,6 +2612,7 @@ impl CompiledPred {
             }
             Pred::LineMatch(pat) => {
                 let can_cache = !pat.cross_street
+                    && !matches!(pat.anchor, LineAnchor::DecisionFullLine { .. })
                     && pat.street.is_some_and(|st| {
                         cacheable_max_prior_street.is_some_and(|max_p| (st as u8) <= max_p)
                     });
@@ -2772,7 +3015,57 @@ impl CompiledPred {
                 }
                 PredOp::LineMatch(idx) => {
                     let pat = &self.lines[idx as usize];
-                    let ok = if pat.cross_street {
+                    let ok = if matches!(pat.anchor, LineAnchor::DecisionFullLine { .. }) {
+                        if let Some(d) = ctx.dec {
+                            if pat.cross_street {
+                                if d.action == ActionKind::Fold
+                                    && ctx
+                                        .scratch
+                                        .all_tokens
+                                        .get(d.all_tok_end)
+                                        .is_none_or(|t| t.actor_seat != ctx.player.seat_idx)
+                                {
+                                    false
+                                } else {
+                                    eval_line_pattern_anchored(
+                                        pat,
+                                        &ctx.scratch.all_tokens[..],
+                                        Some(d.all_tok_end),
+                                        ctx.player.seat_idx,
+                                        ctx.scratch.pfa_seat,
+                                        ctx.allin_mode,
+                                        &ctx.scratch.seat_positions,
+                                    )
+                                }
+                            } else {
+                                let req_st = pat.street.unwrap_or(d.street);
+                                if d.street != req_st {
+                                    false
+                                } else {
+                                    let st_idx = (req_st as usize).min(3);
+                                    if d.action == ActionKind::Fold
+                                        && ctx.scratch.street_tokens[st_idx]
+                                            .get(d.street_tok_end)
+                                            .is_none_or(|t| t.actor_seat != ctx.player.seat_idx)
+                                    {
+                                        false
+                                    } else {
+                                        eval_line_pattern_anchored(
+                                            pat,
+                                            &ctx.scratch.street_tokens[st_idx][..],
+                                            Some(d.street_tok_end),
+                                            ctx.player.seat_idx,
+                                            ctx.scratch.pfa_seat,
+                                            ctx.allin_mode,
+                                            &ctx.scratch.seat_positions,
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            false
+                        }
+                    } else if pat.cross_street {
                         let up_to = ctx.dec.map_or(ctx.scratch.all_tokens.len(), |d| d.all_tok_end);
                         eval_line_pattern(
                             pat,
@@ -5032,6 +5325,7 @@ pub(crate) struct HandScratch {
     pub aggr_count_street: [u8; 4],
     pub n_street_start: [u8; 4],
     pub n_active_start: [u8; 4],
+    pub street_initial_pot: [Units; 4],
     pub hero_net_invested_at_street: [Units; 4],
     pub pfa_seat: u8,
     pub opener_seat: u8,
@@ -5099,6 +5393,7 @@ impl HandScratch {
             aggr_count_street: [0; 4],
             n_street_start: [0; 4],
             n_active_start: [0; 4],
+            street_initial_pot: [0; 4],
             hero_net_invested_at_street: [0; 4],
             pfa_seat: 0xFF,
             opener_seat: 0xFF,
@@ -5139,6 +5434,7 @@ impl HandScratch {
         self.aggr_count_street = [0; 4];
         self.n_street_start = [0; 4];
         self.n_active_start = [0; 4];
+        self.street_initial_pot = [0; 4];
         self.hero_net_invested_at_street = [0; 4];
         self.pfa_seat = 0xFF;
         self.opener_seat = 0xFF;
@@ -5260,6 +5556,7 @@ impl HandScratch {
         self.aggr_count_street = [0; 4];
         self.n_street_start = [0; 4];
         self.n_active_start = [0; 4];
+        self.street_initial_pot = [0; 4];
         self.hero_net_invested_at_street = [0; 4];
         self.pfa_seat = 0xFF;
         self.opener_seat = 0xFF;
@@ -5410,6 +5707,8 @@ impl HandScratch {
         let mut dec_street_start: usize = 0;
         let mut last_nonfold_ev_idx: u16 = u16::MAX;
         let mut street_finalized = false;
+        let mut stopped_early = false;
+        let mut running_pot: Units = 0;
         let finalize_street_decisions = |decisions: &mut [DecisionCtx],
                                          start: usize,
                                          hero_nth: u8,
@@ -5422,7 +5721,11 @@ impl HandScratch {
 
         for (ev_idx, ev) in events.iter().enumerate() {
             let st_u8 = ev.street;
+            let act = ActionKind::from_u8(ev.action);
             if st_u8 == Street::Meta as u8 {
+                if act == ActionKind::UncalledReturn {
+                    running_pot = (ev.pot_before - ev.amount).max(0);
+                }
                 continue;
             }
             let invalid_legacy_street = st_u8 < 4
@@ -5449,9 +5752,11 @@ impl HandScratch {
                     }
                     street_finalized = true;
                 }
+                if st_u8 > opts.max_street {
+                    stopped_early = true;
+                }
                 break;
             }
-            let act = ActionKind::from_u8(ev.action);
             let seat = ev.actor_seat;
 
             // Transition between betting streets
@@ -5522,6 +5827,11 @@ impl HandScratch {
                     }
                     self.n_street_start[st_i] = live_cnt;
                     self.n_active_start[st_i] = act_cnt;
+                    self.street_initial_pot[st_i] = if ev.street_initial_pot > 0 {
+                        ev.street_initial_pot
+                    } else {
+                        ev.pot_before
+                    };
                     self.hero_net_invested_at_street[st_i] =
                         hero_invested_so_far - hero_returned_so_far;
                     if (hero_seat as usize) < 16 && !folded[hero_seat as usize] {
@@ -5536,8 +5846,12 @@ impl HandScratch {
             }
 
             if seat >= 16 {
+                if act == ActionKind::SplashDrop {
+                    running_pot = ev.pot_before;
+                }
                 continue;
             }
+            running_pot = ev.pot_before;
             let s = seat as usize;
 
             // Track seat stack continuously for exact pairwise postflop stack & true starting effective stack
@@ -5549,6 +5863,7 @@ impl HandScratch {
             seat_stack_known[s] = true;
 
             if act.is_post() {
+                running_pot = ev.pot_before + ev.amount;
                 seat_stack[s] = (ev.own_stack_before - ev.amount).max(0);
                 if matches!(
                     act,
@@ -5579,6 +5894,7 @@ impl HandScratch {
             }
 
             if act == ActionKind::UncalledReturn {
+                running_pot = (ev.pot_before - ev.amount).max(0);
                 seat_stack[s] = ev.own_stack_before + ev.amount;
                 if seat == hero_seat {
                     hero_returned_so_far += ev.amount;
@@ -6058,6 +6374,7 @@ impl HandScratch {
                     if seat == hero_seat {
                         hero_folded_on_street = st_u8;
                         if !opts.need_after_hero_fold {
+                            stopped_early = true;
                             seat_nth[s] = seat_nth[s].saturating_add(1);
                             break;
                         }
@@ -6073,6 +6390,7 @@ impl HandScratch {
                     }
                 }
                 ActionKind::Call => {
+                    running_pot = ev.pot_before + ev.amount;
                     n_callers = n_callers.saturating_add(1);
                     if st_u8 == 0 {
                         vpiped[s] = true;
@@ -6087,6 +6405,7 @@ impl HandScratch {
                     seat_prev_flags[s] &= !PREV_ONLY_CHECK;
                 }
                 ActionKind::Bet | ActionKind::Raise => {
+                    running_pot = ev.pot_before + ev.amount;
                     self.aggr_count_street[st_i] = self.aggr_count_street[st_i].saturating_add(1);
                     if st_u8 == 0 {
                         vpiped[s] = true;
@@ -6223,6 +6542,25 @@ impl HandScratch {
         }
         if hand.board_lens[0] >= 5 && hero_folded_on_street > 2 {
             self.saw_river = true;
+        }
+        if !stopped_early {
+            let mut live_cnt = 0u8;
+            let mut act_cnt = 0u8;
+            for s in 0..n_players {
+                if !folded[s] {
+                    live_cnt += 1;
+                    if !allin[s] {
+                        act_cnt += 1;
+                    }
+                }
+            }
+            for st_i in 1..=3usize {
+                if hand.board_lens[0] >= (st_i as u8) + 2 && !street_started[st_i] {
+                    self.n_street_start[st_i] = live_cnt;
+                    self.n_active_start[st_i] = act_cnt;
+                    self.street_initial_pot[st_i] = running_pot;
+                }
+            }
         }
 
         // Starting effective stack approximation if hero had no decision (e.g. walk / all-in on post)
@@ -6472,6 +6810,9 @@ impl<'a> EvalView<'a> {
             NumericField::StreetInitialPotBb => {
                 self.dec.map_or(0, |d| d.street_initial_pot) as f64 / bb
             }
+            NumericField::FlopInitialPotBb => self.scratch.street_initial_pot[1] as f64 / bb,
+            NumericField::TurnInitialPotBb => self.scratch.street_initial_pot[2] as f64 / bb,
+            NumericField::RiverInitialPotBb => self.scratch.street_initial_pot[3] as f64 / bb,
             NumericField::ToCallBb => self.dec.map_or(0, |d| d.to_call) as f64 / bb,
             NumericField::CallAmountBb => self
                 .dec
@@ -6947,6 +7288,7 @@ fn extract_curr_street_tok_bounds(pred: &Pred, scope_street: Street) -> (u8, u8)
         }
         Pred::LineMatch(pat)
             if !pat.cross_street
+                && !matches!(pat.anchor, LineAnchor::DecisionFullLine { .. })
                 && (pat.street == Some(scope_street) || pat.street.is_none()) =>
         {
             let nonfold_cnt = pat
@@ -7047,7 +7389,7 @@ fn extract_req_prior_line(
             best
         }
         Pred::LineMatch(pat) => {
-            if !pat.cross_street {
+            if !pat.cross_street && !matches!(pat.anchor, LineAnchor::DecisionFullLine { .. }) {
                 if let Some(st) = pat.street {
                     let st_u8 = st as u8;
                     if st_u8 <= max_prior_street {
@@ -7217,7 +7559,7 @@ fn extract_dec_guard(pred: &Pred) -> (u64, u16, bool) {
                     _ => {}
                 }
             }
-            if !pat.cross_street {
+            if !pat.cross_street && !matches!(pat.anchor, LineAnchor::DecisionFullLine { .. }) {
                 match pat.street {
                     None => {
                         for step in &pat.steps {
@@ -7483,15 +7825,18 @@ fn scan_arith_max_street(expr: &ArithExpr, max_street: &mut u8) {
     match expr {
         ArithExpr::Const(_) => {}
         ArithExpr::Field(f) => match f {
-            NumericField::NFlop | NumericField::NFlopActive | NumericField::NbFlop => {
-                *max_street = (*max_street).max(1)
-            }
-            NumericField::NTurn | NumericField::NTurnActive | NumericField::NbTurn => {
-                *max_street = (*max_street).max(2)
-            }
-            NumericField::NRiver | NumericField::NRiverActive | NumericField::NbRiver => {
-                *max_street = 3
-            }
+            NumericField::NFlop
+            | NumericField::NFlopActive
+            | NumericField::NbFlop
+            | NumericField::FlopInitialPotBb => *max_street = (*max_street).max(1),
+            NumericField::NTurn
+            | NumericField::NTurnActive
+            | NumericField::NbTurn
+            | NumericField::TurnInitialPotBb => *max_street = (*max_street).max(2),
+            NumericField::NRiver
+            | NumericField::NRiverActive
+            | NumericField::NbRiver
+            | NumericField::RiverInitialPotBb => *max_street = 3,
             _ => {}
         },
         ArithExpr::Neg(a) | ArithExpr::Abs(a) => scan_arith_max_street(a, max_street),
@@ -7524,7 +7869,9 @@ fn scan_pred_replay_opts(pred: &Pred, scope: StatScope, opts: &mut ReplayOpts) {
         | Pred::IsOopVpiped => {
             opts.need_seat_positions = true;
         }
-        Pred::ActedFlop => opts.max_street = opts.max_street.max(1),
+        Pred::ActedFlop | Pred::SawFlop => opts.max_street = opts.max_street.max(1),
+        Pred::SawTurn => opts.max_street = opts.max_street.max(2),
+        Pred::SawRiver => opts.max_street = 3,
         Pred::HeroStreetLine { street: st, .. } | Pred::FirstBettorRole { street: st, .. } => {
             opts.max_street = opts.max_street.max((*st as u8).min(3));
         }
@@ -7726,6 +8073,15 @@ fn arith_needs_after_hero_fold(expr: &ArithExpr) -> bool {
                 | NumericField::NbTurn
                 | NumericField::NbRiver
                 | NumericField::OpenToBb
+                | NumericField::NFlop
+                | NumericField::NFlopActive
+                | NumericField::NTurn
+                | NumericField::NTurnActive
+                | NumericField::NRiver
+                | NumericField::NRiverActive
+                | NumericField::FlopInitialPotBb
+                | NumericField::TurnInitialPotBb
+                | NumericField::RiverInitialPotBb
         ),
         ArithExpr::Neg(a) | ArithExpr::Abs(a) => arith_needs_after_hero_fold(a),
         ArithExpr::Add(a, b)
@@ -8468,6 +8824,7 @@ fn hand_pred_max_street(pred: &Pred) -> Option<u8> {
         | Pred::OpenerPosIn(_) => Some(0),
         Pred::SawFlop | Pred::ActedFlop | Pred::Wtsd => Some(1),
         Pred::SawTurn => Some(2),
+        Pred::SawRiver => Some(3),
         Pred::HeroStreetLine { street, .. } | Pred::FirstBettorRole { street, .. } => {
             Some((*street as u8).min(3))
         }

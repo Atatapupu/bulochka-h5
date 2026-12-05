@@ -3365,7 +3365,7 @@ mod tests {
 
     #[test]
     fn test_v5042_canonical_numeric_fields_all_parse() {
-        assert_eq!(CANONICAL_NUMERIC_FIELDS.len(), 79);
+        assert_eq!(CANONICAL_NUMERIC_FIELDS.len(), 82);
         let mut seen = std::collections::HashSet::new();
         for &field in CANONICAL_NUMERIC_FIELDS {
             assert!(seen.insert(field), "duplicate canonical field '{field}'");
@@ -6421,6 +6421,346 @@ mod tests {
         assert_eq!(res["LIMP_H2N"].actions, 0);
         assert_eq!(res["ISO_RAISE"].opps, 1);
         assert_eq!(res["ISO_RAISE"].actions, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decision_full_line_opp_var_distinctness_fold_fast_path_and_allin_runout() {
+        let dir = temp_db_dir("vm_decision_full_line");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        let post_pre_4max = || {
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            ]
+        };
+
+        // Seats: 1=Hero(BTN, button_seat=seats[0]=1), 2=SbV(SB), 3=BbV(BB), 4=UtgV(UTG)
+        // H1: UTG(O1) opens 3bb, Hero(BTN) cold-calls, SB(O2) folds, BB(O3) calls -> Flop + Turn check down
+        let mut h1_evs = post_pre_4max();
+        h1_evs.extend([
+            raise_ev(4, Street::Preflop, 3 * bb),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, 3 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(4, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(4, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Turn, ActionKind::Collect, 9 * bb + bb / 2),
+        ]);
+        let h1 = mk_hand(
+            "91001",
+            1_700_000_100,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "As Ks"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "UtgV", 100 * bb, ""),
+            ],
+            h1_evs,
+            "Kd 7h 2c 4s",
+            0,
+        );
+
+        // H2: Same-villain across streets (UTG raises -> Hero BTN 3bets -> SB/BB fold -> UTG calls; Flop Hero bets, UTG folds)
+        // Also tests Fold in street stream while checking non-fold Exact/Suffix stats!
+        let mut h2_evs = post_pre_4max();
+        h2_evs.extend([
+            raise_ev(4, Street::Preflop, 3 * bb),
+            raise_ev(1, Street::Preflop, 9 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(4, Street::Preflop, ActionKind::Call, 6 * bb),
+            RawEvent::simple(4, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Bet, 6 * bb),
+            RawEvent::simple(4, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 6 * bb),
+            RawEvent::simple(1, Street::Flop, ActionKind::Collect, 19 * bb + bb / 2),
+        ]);
+        let h2 = mk_hand(
+            "91002",
+            1_700_000_101,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "Qh Qc"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "UtgV", 100 * bb, ""),
+            ],
+            h2_evs,
+            "Ad Td 3s",
+            0,
+        );
+
+        // H3: Preflop all-in runout (0 flop/turn/river events, 5-card board dealt!)
+        let mut h3_evs = post_pre_4max();
+        h3_evs.extend([
+            raise_ev(4, Street::Preflop, 3 * bb),
+            RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::Raise,
+                amount: 10 * bb,
+                is_raise_to: true,
+                is_allin_marked: true,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            },
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(4, Street::Preflop, ActionKind::Call, 7 * bb),
+            RawEvent::simple(1, Street::Meta, ActionKind::Collect, 21 * bb + bb / 2),
+        ]);
+        let h3 = mk_hand(
+            "91003",
+            1_700_000_102,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 10 * bb, "Ac Kc"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, ""),
+                seat(4, "UtgV", 10 * bb, "Jh Jd"),
+            ],
+            h3_evs,
+            "2c 8s 4d 9h Ts",
+            0,
+        );
+
+        // H4: Hero folds on Flop -> UtgV and BbV check down Turn & River (SawTurn / SawRiver MUST stay false for Hero!)
+        let mut h4_evs = post_pre_4max();
+        h4_evs.extend([
+            raise_ev(4, Street::Preflop, 3 * bb),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Call, 3 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(4, Street::Flop, ActionKind::Bet, 4 * bb),
+            RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Flop, ActionKind::Call, 4 * bb),
+            RawEvent::simple(3, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(4, Street::Turn, ActionKind::Check, 0),
+            RawEvent::simple(3, Street::River, ActionKind::Check, 0),
+            RawEvent::simple(4, Street::River, ActionKind::Check, 0),
+            RawEvent::simple(4, Street::River, ActionKind::Collect, 17 * bb + bb / 2),
+        ]);
+        let h4 = mk_hand(
+            "91004",
+            1_700_000_103,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 100 * bb, "6c 5c"),
+                seat(2, "SbV", 100 * bb, ""),
+                seat(3, "BbV", 100 * bb, "Kd Th"),
+                seat(4, "UtgV", 100 * bb, "As Js"),
+            ],
+            h4_evs,
+            "Kc 9s 4h 2d 7s",
+            0,
+        );
+
+        db.ingest_hands("vm_full_line", vec![h1, h2, h3, h4], vec![])
+            .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+
+        let mut reg = StatRegistry::new();
+
+        // 1. DecisionFullLine with Fold step in stream: [O1.r H.c O2(SB).f O3(BB).c]
+        let mut s_open = LineStep::simple(LineActor::OppVar(0), LineAction::Raise);
+        s_open.street = Some(Street::Preflop);
+        s_open.first_on_street = true;
+        let mut s_hc = LineStep::simple(LineActor::Hero, LineAction::Call);
+        s_hc.street = Some(Street::Preflop);
+        let mut s_sbf = LineStep::simple(LineActor::OppVar(1), LineAction::Fold);
+        s_sbf.street = Some(Street::Preflop);
+        s_sbf.position_mask = Some(pos_bit(Position::Sb));
+        let mut s_bbc = LineStep::simple(LineActor::OppVar(2), LineAction::Call);
+        s_bbc.street = Some(Street::Preflop);
+        s_bbc.position_mask = Some(pos_bit(Position::Bb));
+        s_bbc.last_nonfold_on_street = true;
+
+        reg.register_plain(PlainStatDef::freq(
+            "DFL_CC_VS_BB",
+            StatScope::Preflop,
+            Pred::HeroPosIn(pos_bit(Position::Btn)),
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::DecisionFullLine { hero_step_idx: 1 },
+                steps: vec![s_open.clone(), s_hc.clone(), s_sbf, s_bbc],
+            }),
+            "Cold call followed by SB fold + BB call",
+        ));
+
+        // 2. OppVar distinctness: require OppVar(0) Raise -> Hero Raise -> OppVar(1) Call ->
+        // on H2/H3 only ONE opponent (UtgV) called, so distinct OppVar(1) != OppVar(0) must NOT match!
+        let mut s_hr = LineStep::simple(LineActor::Hero, LineAction::Raise);
+        s_hr.street = Some(Street::Preflop);
+        let mut s_o0c = LineStep::simple(LineActor::OppVar(0), LineAction::Call);
+        s_o0c.street = Some(Street::Preflop);
+        let mut s_o1c = LineStep::simple(LineActor::OppVar(1), LineAction::Call);
+        s_o1c.street = Some(Street::Preflop);
+
+        reg.register_plain(PlainStatDef::freq(
+            "DFL_SAME_OPP",
+            StatScope::Preflop,
+            Pred::HeroPosIn(pos_bit(Position::Btn)),
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::DecisionFullLine { hero_step_idx: 1 },
+                steps: vec![s_open.clone(), s_hr.clone(), s_o0c],
+            }),
+            "Hero 3B called by original opener O1",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "DFL_OTHER_OPP_DISTINCT",
+            StatScope::Preflop,
+            Pred::HeroPosIn(pos_bit(Position::Btn)),
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::DecisionFullLine { hero_step_idx: 1 },
+                steps: vec![s_open.clone(), s_hr, s_o1c],
+            }),
+            "Hero 3B called by DIFFERENT OppVar(1) (!= opener O1)",
+        ));
+
+        // 3. DecisionFullLine inside `opp` (simulating `has_hero_card_filter == true` + Combo169In in `act`)
+        let ak_idx = Card::matrix_169_index(Card::parse("As").unwrap(), Card::parse("Ks").unwrap()).unwrap() as usize;
+        let mut ak_mask = [0u64; 3];
+        ak_mask[ak_idx >> 6] |= 1u64 << (ak_idx & 63);
+        reg.register_plain(PlainStatDef::freq(
+            "DFL_IN_OPP_CARDS",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::LineMatch(LinePattern {
+                    street: Some(Street::Preflop),
+                    cross_street: false,
+                    anchor: LineAnchor::DecisionFullLine { hero_step_idx: 1 },
+                    steps: vec![
+                        s_open,
+                        s_hc,
+                        {
+                            let mut c = LineStep::simple(LineActor::AnyOpp, LineAction::Call);
+                            c.street = Some(Street::Preflop);
+                            c.position_mask = Some(pos_bit(Position::Bb));
+                            c
+                        },
+                    ],
+                }),
+            ]),
+            Pred::Combo169In(ak_mask),
+            "DecisionFullLine moved into opp by hand strength filter",
+        ));
+
+        // 4. Non-fold Exact & Suffix stats evaluated WITH Fold tokens enabled in batch (tests fold-skipping fast path)
+        reg.register_plain(PlainStatDef::freq(
+            "FOLD_FASTPATH_EXACT",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::line_on(Street::Preflop, "O1.r", LineAnchor::Exact).unwrap(),
+            ]),
+            Pred::ActionIs(ActionMask::CALL),
+            "Exact line check when stream contains Fold tokens",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "FOLD_FASTPATH_SUFFIX",
+            StatScope::Flop,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::line_on(Street::Flop, "O1.x O2.b", LineAnchor::Suffix).unwrap(),
+            ]),
+            Pred::ActionIs(ActionMask::FOLD),
+            "Suffix line check when Flop stream contains Fold tokens",
+        ));
+
+        // 5. All-in preflop runout NFlop == 2 + FlopInitialPotBb == 21.5bb on H3!
+        reg.register_plain(PlainStatDef::freq(
+            "ALLIN_RUNOUT_NFLOP2_POT",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::HeroPosIn(pos_bit(Position::Btn)),
+                Pred::line_on(Street::Preflop, "O1.r", LineAnchor::Exact).unwrap(),
+            ]),
+            Pred::and(vec![
+                Pred::ActionIs(ActionMask::RAISE),
+                Pred::SawFlop,
+                Pred::cmp_field(NumericField::NFlop, CmpOp::Eq, 2.0),
+                Pred::cmp_field(NumericField::FlopInitialPotBb, CmpOp::Ge, 21.0),
+                Pred::cmp_field(NumericField::RiverInitialPotBb, CmpOp::Ge, 21.0),
+            ]),
+            "Preflop all-in 3bet called -> 2-player flop runout with 21.5bb initial pot",
+        ));
+
+        // 6. Hero folds on Flop -> SawTurn / SawRiver MUST remain false (H4 folded Flop; H3 saw Turn & River!)
+        reg.register_plain(PlainStatDef::freq(
+            "PRE_SAW_TURN_ONLY_IF_NOT_FOLDED_FLOP",
+            StatScope::Preflop,
+            Pred::HeroPosIn(pos_bit(Position::Btn)),
+            Pred::and(vec![Pred::ActionIs(ActionMask::CALL), Pred::SawTurn]),
+            "Preflop call + SawTurn must exclude H4 where Hero folded on Flop",
+        ));
+
+        let stat_ids = [
+            "DFL_CC_VS_BB",
+            "DFL_SAME_OPP",
+            "DFL_OTHER_OPP_DISTINCT",
+            "DFL_IN_OPP_CARDS",
+            "FOLD_FASTPATH_EXACT",
+            "FOLD_FASTPATH_SUFFIX",
+            "ALLIN_RUNOUT_NFLOP2_POT",
+            "PRE_SAW_TURN_ONLY_IF_NOT_FOLDED_FLOP",
+        ];
+        let res =
+            StatEngine::compute(&db, &reg, &Subject::player(hero_id), &QueryFilter::default(), &stat_ids)
+                .unwrap();
+
+        assert_eq!((res["DFL_CC_VS_BB"].actions, res["DFL_CC_VS_BB"].opps), (2, 4));
+        assert_eq!((res["DFL_SAME_OPP"].actions, res["DFL_SAME_OPP"].opps), (2, 4));
+        assert_eq!(
+            (res["DFL_OTHER_OPP_DISTINCT"].actions, res["DFL_OTHER_OPP_DISTINCT"].opps),
+            (0, 4),
+            "OppVar(1) must never bind to OppVar(0)'s seat!"
+        );
+        // Both H1 (As Ks) and H4 (6c 5c) match DFL_IN_OPP_CARDS opp (BB calls after BTN), only H1 matches AKs
+        assert_eq!((res["DFL_IN_OPP_CARDS"].actions, res["DFL_IN_OPP_CARDS"].opps), (1, 2));
+        assert_eq!(
+            (res["FOLD_FASTPATH_EXACT"].actions, res["FOLD_FASTPATH_EXACT"].opps),
+            (2, 4)
+        );
+        assert_eq!(
+            (res["FOLD_FASTPATH_SUFFIX"].actions, res["FOLD_FASTPATH_SUFFIX"].opps),
+            (1, 1)
+        );
+        assert_eq!(
+            (res["ALLIN_RUNOUT_NFLOP2_POT"].actions, res["ALLIN_RUNOUT_NFLOP2_POT"].opps),
+            (1, 4),
+            "H3 preflop all-in runout must backfill NFlop=2 and Flop/RiverInitialPotBb=21.5!"
+        );
+        assert_eq!(
+            (res["PRE_SAW_TURN_ONLY_IF_NOT_FOLDED_FLOP"].actions, res["PRE_SAW_TURN_ONLY_IF_NOT_FOLDED_FLOP"].opps),
+            (1, 4),
+            "H1 checked Turn=true, H4 folded Flop=false!"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

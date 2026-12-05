@@ -652,6 +652,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
         );
       }
       if (sortMode === 'pot_desc') {
+        const absDiff = Math.abs(b.net_bb || 0) - Math.abs(a.net_bb || 0);
+        if (Math.abs(absDiff) > 1e-6) return absDiff;
         return (b.pot_bb || 0) - (a.pot_bb || 0) || b.timestamp_utc - a.timestamp_utc;
       }
       // 'severity'
@@ -1812,12 +1814,12 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
             size="sm"
             ariaLabel={tr('Сортировка списка ошибок', 'Sort mistakes list')}
             value={sortMode}
-            style={{ minWidth: 136 }}
+            style={{ minWidth: 168 }}
             options={[
               { value: 'date_desc', label: tr('По дате (новые)', 'Date (newest)') },
               { value: 'date_asc', label: tr('По дате (старые)', 'Date (oldest)') },
               { value: 'severity', label: tr('По тяжести (<10%)', 'Severity (<10%)') },
-              { value: 'pot_desc', label: tr('По банку (bb)', 'Pot size (bb)') },
+              { value: 'pot_desc', label: tr('Крупные банки Hero (|bb|)', 'Hero big pots (|bb|)') },
             ]}
             onChange={(val) => setSortMode(val as VychitkaSortMode)}
           />

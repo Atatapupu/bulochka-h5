@@ -2650,4 +2650,235 @@ mod tests {
         assert!(opp_dbg.contains("EffTotalStreetStackBb"), "expected EffTotalStreetStackBb in {opp_dbg}");
         assert!(opp_dbg.contains("Const(0.35)"), "expected Const(0.35) in {opp_dbg}");
     }
+
+    #[test]
+    fn eva_filters_and_sibling_compiler_invariants() {
+        let eva_json = r#"{
+          "-1919422402": {
+            "header": { "id": -1919422402, "name": "v1R_BBvR_Free" },
+            "streets": [
+              {
+                "street": "PRE",
+                "branches": [{
+                  "actions": [
+                    {
+                      "action_type": "Raise", "is_players_action": false, "positions_mask": 2044,
+                      "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }]
+                    },
+                    {
+                      "action_type": "Call", "is_players_action": true, "positions_mask": 1,
+                      "params": [{ "id": 1, "value": 1.0 }]
+                    }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": []
+              }
+            ]
+          },
+          "835407624": {
+            "header": { "id": 835407624, "name": "SB_Limp-Call_Pot" },
+            "streets": [
+              {
+                "street": "PRE",
+                "details": { "initial_players_count": { "left": 3.0, "right": 9.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Call", "is_players_action": true, "positions_mask": 2, "params": [{ "id": 0, "value": 1.0 }] },
+                    { "action_type": "Raise", "is_players_action": false, "positions_mask": 1, "params": [{ "id": 35, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": true }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": []
+              }
+            ]
+          },
+          "-1216431069": {
+            "header": { "id": -1216431069, "name": "RvBB_TOT" },
+            "streets": [
+              {
+                "street": "PRE",
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Raise", "is_players_action": true, "positions_mask": 1020, "params": [{ "id": 0, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": false, "positions_mask": 1, "params": [{ "id": 1, "value": 1.0 }] }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": []
+              }
+            ],
+            "hand_options": [{ "id": 7, "name": "PlayersInHandLeft", "value": 3.0 }]
+          },
+          "-1429425900": {
+            "header": { "id": -1429425900, "name": "RvCC_HU_Flop_OOP_TOT" },
+            "streets": [
+              {
+                "street": "PRE",
+                "branches": [{
+                  "actions": [
+                    { "action_type": "Raise", "is_players_action": true, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }] },
+                    { "action_type": "Call", "is_players_action": false, "positions_mask": 2044, "params": [{ "id": 1, "value": 1.0 }] }
+                  ]
+                }]
+              },
+              {
+                "street": "FLOP",
+                "details": { "initial_players_count": { "left": 2.0, "right": 2.0 }, "initial_pot": { "left": 0.0 } },
+                "branches": []
+              }
+            ],
+            "hand_options": [{ "id": 7, "name": "PlayersInHandLeft", "value": 3.0 }]
+          },
+          "-530880635": {
+            "header": { "id": -530880635, "name": "v1R_CCvRvSB_3way" },
+            "streets": [{
+              "street": "PRE",
+              "branches": [{
+                "actions": [
+                  { "action_type": "Raise", "is_players_action": false, "player_id": 1, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2044 },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 2, "positions_mask": 2, "params": [{ "id": 1, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          },
+          "1927771910": {
+            "header": { "id": 1927771910, "name": "v1R_CCvRvBB_3way" },
+            "streets": [{
+              "street": "PRE",
+              "branches": [{
+                "actions": [
+                  { "action_type": "Raise", "is_players_action": false, "player_id": 1, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2044 },
+                  { "action_type": "Fold", "is_players_action": false, "player_id": 2, "positions_mask": 2, "params": [{ "id": 3, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 3, "positions_mask": 1, "params": [{ "id": 1, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          },
+          "-689127115": {
+            "header": { "id": -689127115, "name": "v1R_CCvRvSBvBB_4way" },
+            "streets": [{
+              "street": "PRE",
+              "branches": [{
+                "actions": [
+                  { "action_type": "Raise", "is_players_action": false, "player_id": 1, "positions_mask": 2044, "params": [{ "id": 0, "value": 1.0 }, { "id": 35, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": true, "positions_mask": 2044 },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 2, "positions_mask": 2, "params": [{ "id": 3, "value": 1.0 }] },
+                  { "action_type": "Call", "is_players_action": false, "player_id": 3, "positions_mask": 1, "params": [{ "id": 3, "value": 1.0 }] }
+                ]
+              }]
+            }]
+          }
+        }"#;
+        let filters: std::collections::BTreeMap<String, FilterEntity> =
+            serde_json::from_str(eva_json).expect("EVA JSON must deserialize");
+
+        let c_bbvr = compile_h2n_filter(&filters["-1919422402"]);
+        assert_eq!(c_bbvr.def.scope, pd_stats::StatScope::Preflop);
+        let bbvr_opp = format!("{:?}", c_bbvr.def.opp);
+        let bbvr_act = format!("{:?}", c_bbvr.def.act);
+        assert!(bbvr_opp.contains("HeroPosIn") && bbvr_opp.contains("LineMatch"), "BBvR lost preflop opp: {bbvr_opp}");
+        assert!(bbvr_act.contains("ActionIs") && bbvr_act.contains("SawFlop") && bbvr_act.contains("NFlop"), "BBvR act missing SawFlop/NFlop: {bbvr_act}");
+
+        let c_limp = compile_h2n_filter(&filters["835407624"]);
+        assert_eq!(c_limp.def.scope, pd_stats::StatScope::Preflop);
+        let limp_opp = format!("{:?}", c_limp.def.opp);
+        let limp_act = format!("{:?}", c_limp.def.act);
+        assert!(limp_opp.contains("LineMatch") && limp_opp.contains("NStreet"), "SB_Limp-Call_Pot lost PRE line/details: {limp_opp}");
+        assert!(limp_act.contains("ActionIs") && limp_act.contains("SawFlop") && limp_act.contains("NFlop"));
+
+        let c_rvbb = compile_h2n_filter(&filters["-1216431069"]);
+        let c_rvcc = compile_h2n_filter(&filters["-1429425900"]);
+        assert_eq!(c_rvbb.def.scope, pd_stats::StatScope::Preflop);
+        assert_eq!(c_rvcc.def.scope, pd_stats::StatScope::Preflop);
+        assert_ne!(format!("{:?}", c_rvbb.def.act), format!("{:?}", c_rvcc.def.act), "RvBB and RvCC must compile to distinct DecisionFullLine acts");
+        assert!(format!("{:?}", c_rvbb.def.act).contains("DecisionFullLine"));
+
+        let c_sb = compile_h2n_filter(&filters["-530880635"]);
+        let c_bb = compile_h2n_filter(&filters["1927771910"]);
+        let c_4w = compile_h2n_filter(&filters["-689127115"]);
+        let a_sb = format!("{:?}", c_sb.def.act);
+        let a_bb = format!("{:?}", c_bb.def.act);
+        let a_4w = format!("{:?}", c_4w.def.act);
+        assert!(a_sb.contains("DecisionFullLine") && a_bb.contains("DecisionFullLine") && a_4w.contains("DecisionFullLine"));
+        assert_ne!(a_sb, a_bb);
+        assert_ne!(a_bb, a_4w);
+        assert_ne!(a_sb, a_4w);
+
+        // Sibling: multi-street details-only retains prior PRE.details + FlopInitialPotBb
+        let multi_details = FilterEntity {
+            header: MultiEntityHeader { id: 9001, name: "MultiDetails".into(), ..Default::default() },
+            streets: vec![
+                StreetFilter {
+                    street: H2nStreet::Pre,
+                    details: Some(StreetDetails {
+                        initial_players_count: Some(RangeF64 { left: Some(3.0), right: Some(6.0) }),
+                        initial_pot: None,
+                    }),
+                    branches: vec![],
+                },
+                StreetFilter {
+                    street: H2nStreet::Flop,
+                    details: Some(StreetDetails {
+                        initial_players_count: Some(RangeF64 { left: Some(2.0), right: Some(2.0) }),
+                        initial_pot: Some(RangeF64 { left: Some(5.0), right: None }),
+                    }),
+                    branches: vec![ActionRow { actions: vec![] }], // empty trailing ActionRow!
+                },
+            ],
+            ..Default::default()
+        };
+        let c_md = compile_h2n_filter(&multi_details);
+        assert_eq!(c_md.def.scope, pd_stats::StatScope::Hand);
+        let md_opp = format!("{:?}", c_md.def.opp);
+        assert!(md_opp.contains("NPlayers") && md_opp.contains("SawFlop") && md_opp.contains("NFlop") && md_opp.contains("FlopInitialPotBb"), "unexpected md opp: {md_opp}");
+
+        // Sibling: no-Hero target street retains prior street, Flop details, and cross-street Opp(1)
+        let no_hero_flop = FilterEntity {
+            header: MultiEntityHeader { id: 9002, name: "NoHeroFlopDonk".into(), ..Default::default() },
+            streets: vec![
+                StreetFilter {
+                    street: H2nStreet::Pre,
+                    details: None,
+                    branches: vec![ActionRow {
+                        actions: vec![
+                            ActionInFilter { action_type: H2nActionType::Raise, is_players_action: true, params: vec![ActionParam { id: 0, name: None, value: 1.0 }], ..Default::default() },
+                            ActionInFilter { action_type: H2nActionType::Call, is_players_action: false, player_id: Some(1), params: vec![ActionParam { id: 1, name: None, value: 1.0 }], ..Default::default() },
+                        ],
+                    }],
+                },
+                StreetFilter {
+                    street: H2nStreet::Flop,
+                    details: Some(StreetDetails {
+                        initial_players_count: Some(RangeF64 { left: Some(2.0), right: Some(2.0) }),
+                        initial_pot: Some(RangeF64 { left: Some(4.0), right: None }),
+                    }),
+                    branches: vec![ActionRow {
+                        actions: vec![
+                            ActionInFilter { action_type: H2nActionType::Bet, is_players_action: false, player_id: Some(1), ..Default::default() },
+                        ],
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        let c_nh = compile_h2n_filter(&no_hero_flop);
+        assert_eq!(c_nh.def.scope, pd_stats::StatScope::Hand);
+        let nh_opp = format!("{:?}", c_nh.def.opp);
+        let nh_act = format!("{:?}", c_nh.def.act);
+        assert!(nh_opp.contains("SawFlop") && nh_opp.contains("NFlop") && nh_opp.contains("FlopInitialPotBb") && nh_opp.contains("LineMatch"), "no-hero opp missing prior/details: {nh_opp}");
+        assert!(nh_act.contains("cross_street: true"), "no-hero act must bind Opp(1) cross-street: {nh_act}");
+    }
 }
