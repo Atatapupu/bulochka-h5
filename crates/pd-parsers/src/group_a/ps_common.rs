@@ -401,6 +401,14 @@ pub fn parse_buyin_cents(text: &str) -> (i32, i32) {
 /// Detect tournament sub-format (PKO, Mystery Bounty, Spin&Gold, SNG, MTT) from title & bounty presence.
 pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_cents: i32) -> GameFormat {
     let lower = title.to_ascii_lowercase();
+    // "ko" as a word ("Sunday KO", "Sunday-KO", "KO: x", "KOs"), not "Kobe"/"Kong".
+    let has_ko_word = lower.match_indices("ko").any(|(i, _)| {
+        let b = lower.as_bytes();
+        let rest = &b[i + 2..];
+        let rest = rest.strip_prefix(b"s").unwrap_or(rest);
+        (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && rest.first().map_or(true, |c| !c.is_ascii_alphabetic())
+    });
     if lower.contains("mystery") {
         GameFormat::MysteryBounty
     } else if lower.contains("spin&gold")
@@ -414,9 +422,7 @@ pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_
         || lower.contains("bounty")
         || lower.contains("knockout")
         || lower.contains("pko")
-        || lower.contains(" ko")
-        || lower.contains("-ko")
-        || lower.contains("ko:")
+        || has_ko_word
     {
         GameFormat::Pko
     } else if lower.contains("sit & go") || lower.contains("sit&go") || lower.contains("sng") {
