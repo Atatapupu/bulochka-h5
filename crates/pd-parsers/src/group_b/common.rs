@@ -61,9 +61,24 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
         Currency::Brl
     } else if s.contains('$') || s.contains("USD") {
         Currency::Usd
+    } else if has_unlisted_currency_marker(s) {
+        // Explicit marker we have no variant for: do not claim USD.
+        Currency::Other
     } else {
         Currency::Usd
     }
+}
+
+/// `true` when `s` has the ruble sign or an upper-case ISO code of a currency without its own variant.
+fn has_unlisted_currency_marker(s: &str) -> bool {
+    s.contains('₽')
+        || s.split(|c: char| !c.is_ascii_alphabetic()).any(|tok| {
+            matches!(
+                tok,
+                "RUB" | "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF" | "RON" | "BGN" | "UAH"
+                    | "KZT" | "INR" | "JPY" | "KRW" | "AUD" | "NZD" | "MXN" | "HKD" | "SGD" | "ZAR"
+            )
+        })
 }
 
 /// Detect game type from header text.
