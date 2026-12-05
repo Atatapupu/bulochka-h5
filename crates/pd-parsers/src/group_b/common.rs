@@ -1,4 +1,4 @@
-use crate::group_a::ps_common::StreetProgression;
+use crate::group_a::ps_common::{us_eastern_offset_secs, StreetProgression};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use pd_model::{
     parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
@@ -220,23 +220,29 @@ pub fn parse_timestamp_utc(s: &str) -> i64 {
             continue;
         };
         let dt = NaiveDateTime::new(date, time);
-        let tz_offset_secs = tz_offset_seconds(tz_tok);
+        let tz_offset_secs = tz_offset_seconds(tz_tok, y, m, d, hh);
         return dt.and_utc().timestamp() - tz_offset_secs;
     }
     0
 }
 
-fn tz_offset_seconds(tz: &str) -> i64 {
+fn tz_offset_seconds(tz: &str, year: i32, month: u32, day: u32, hour: u32) -> i64 {
     let clean = tz.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-');
     match clean.to_ascii_uppercase().as_str() {
         "UTC" | "GMT" | "Z" | "WET" => 0,
-        "ET" | "EST" => -5 * 3600,
+        // Bare US labels follow DST; the switch happens at 02:00 local in every US zone,
+        // so the Eastern rule applied to the local time gives the zone's DST flag.
+        "ET" => us_eastern_offset_secs(year, month, day, hour),
+        "CT" => us_eastern_offset_secs(year, month, day, hour) - 3600,
+        "MT" => us_eastern_offset_secs(year, month, day, hour) - 2 * 3600,
+        "PT" => us_eastern_offset_secs(year, month, day, hour) - 3 * 3600,
+        "EST" => -5 * 3600,
         "EDT" => -4 * 3600,
-        "CT" | "CST" => -6 * 3600,
+        "CST" => -6 * 3600,
         "CDT" => -5 * 3600,
-        "MT" | "MST" => -7 * 3600,
+        "MST" => -7 * 3600,
         "MDT" => -6 * 3600,
-        "PT" | "PST" => -8 * 3600,
+        "PST" => -8 * 3600,
         "PDT" => -7 * 3600,
         "CET" | "WEST" | "BST" => 3600,
         "CEST" => 2 * 3600,

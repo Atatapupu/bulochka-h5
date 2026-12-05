@@ -98,7 +98,7 @@ fn weekday_sunday0(y: i32, m: u32, d: u32) -> u32 {
 }
 
 #[inline]
-fn us_eastern_offset_secs(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+pub(crate) fn us_eastern_offset_secs(year: i32, month: u32, day: u32, hour: u32) -> i64 {
     // US Energy Policy Act of 2005 (2007+): 2nd Sunday of March 02:00 -> 1st Sunday of November 02:00.
     // Pre-2007 (1987..=2006): 1st Sunday of April 02:00 -> last Sunday of October 02:00.
     let (dst_start_month, dst_start_day, dst_end_month, dst_end_day) = if year >= 2007 {
