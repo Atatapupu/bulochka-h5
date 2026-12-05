@@ -967,10 +967,14 @@ impl MetaStore {
 
         match (room_id, query.filter(|q| !q.is_empty())) {
             (Some(rid), Some(q)) => {
-                let pattern = format!("%{q}%");
+                let escaped = q
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("%{escaped}%");
                 let mut stmt = conn.prepare(
                     "SELECT player_id, room_id, name FROM players
-                     WHERE room_id = ?1 AND name LIKE ?2
+                     WHERE room_id = ?1 AND name LIKE ?2 ESCAPE '\\'
                      ORDER BY name ASC LIMIT ?3 OFFSET ?4",
                 )?;
                 let rows = stmt.query_map(params![rid as i64, pattern, limit_i64, offset_i64], |r| {
@@ -1002,10 +1006,14 @@ impl MetaStore {
                 }
             }
             (None, Some(q)) => {
-                let pattern = format!("%{q}%");
+                let escaped = q
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("%{escaped}%");
                 let mut stmt = conn.prepare(
                     "SELECT player_id, room_id, name FROM players
-                     WHERE name LIKE ?1
+                     WHERE name LIKE ?1 ESCAPE '\\'
                      ORDER BY name ASC LIMIT ?2 OFFSET ?3",
                 )?;
                 let rows = stmt.query_map(params![pattern, limit_i64, offset_i64], |r| {
