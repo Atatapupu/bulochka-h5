@@ -83,7 +83,9 @@ jobs:
           $env:CARGO_TARGET_DIR = $sharedTarget
           $env:CARGO_PROFILE_DEV_DEBUG = "0"
           $env:CARGO_PROFILE_TEST_DEBUG = "0"
-          cargo test -j 4 --workspace
+          cargo test -j 4 --workspace -- --skip benchmark_100k_hands_single_player_under_50ms
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -j 4 -p pd-stats tests::benchmark_100k_hands_single_player_under_50ms -- --exact --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -j 4 --manifest-path crates/pd-desktop/Cargo.toml
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

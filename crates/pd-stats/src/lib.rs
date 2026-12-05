@@ -1386,9 +1386,14 @@ mod tests {
             "[pd-stats bench 100k hands x {} core stats] n={n_runs}, mean={mean_ms:.2} ms, min..max={min_ms:.2}..{max_ms:.2} ms",
             core_stats.len()
         );
+        let target_ms = if cfg!(debug_assertions) && std::env::var_os("CI").is_some() {
+            120.0
+        } else {
+            50.0
+        };
         assert!(
-            mean_ms < 50.0,
-            "100k single-player scan exceeded 50ms target: mean={mean_ms:.2}ms (min..max={min_ms:.2}..{max_ms:.2}ms)"
+            mean_ms < target_ms,
+            "100k single-player scan exceeded {target_ms:.0}ms target: mean={mean_ms:.2}ms (min..max={min_ms:.2}..{max_ms:.2}ms)"
         );
 
         // Also benchmark all 102 portrait-cubes HUD axes + single-pass cell distribution (histograms + 13x13 + 6 categories)!

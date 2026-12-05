@@ -109,6 +109,13 @@ fn peek_manifest_segment_count(db_path: &Path) -> Option<usize> {
 
 impl EmbeddedServer {
     fn start(env: &ResolvedDesktopEnv) -> Result<Self> {
+        Self::start_with_config_path(env, None)
+    }
+
+    fn start_with_config_path(
+        env: &ResolvedDesktopEnv,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .thread_stack_size(8 * 1024 * 1024)
@@ -133,8 +140,11 @@ impl EmbeddedServer {
             startup_cfg.initial_db = None;
         }
 
-        let state = AppState::new(startup_cfg)
-            .context("failed to initialize PokerDesk AppState")?;
+        let state = match config_path {
+            Some(path) => AppState::new_with_config_path(startup_cfg, path),
+            None => AppState::new(startup_cfg),
+        }
+        .context("failed to initialize PokerDesk AppState")?;
         let api_token = pd_server::generate_api_token();
         state.set_api_token(Some(api_token.clone()));
 
@@ -1449,7 +1459,8 @@ mod tests {
             devtools: false,
         };
 
-        let server = EmbeddedServer::start(&env).expect("embedded server should start");
+        let server = EmbeddedServer::start_with_config_path(&env, Some(tmp.join("config.sqlite")))
+            .expect("embedded server should start");
         assert!(server.bound_addr.port() > 0);
         assert!(env.runtime_info_path.is_file());
 
@@ -1572,7 +1583,8 @@ mod tests {
             devtools: false,
         };
 
-        let server = EmbeddedServer::start(&env).expect("embedded server should start");
+        let server = EmbeddedServer::start_with_config_path(&env, Some(tmp.join("config.sqlite")))
+            .expect("embedded server should start");
         assert!(env.runtime_info_path.is_file());
 
         let t0 = std::time::Instant::now();
