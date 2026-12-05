@@ -489,15 +489,21 @@ pub async fn list_popups(
             }
 
             let rec_opt = {
-                let cfg = state_cl
+                let mut cfg = state_cl
                     .global_config
                     .lock()
                     .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-                cfg.get_popup(sum.popup_id)?
+                match cfg.get_popup(sum.popup_id)? {
+                    Some(rec) => Some(maybe_upgrade_legacy_starter_popup_record(&mut cfg, rec)?),
+                    None => None,
+                }
             };
-            let Some(rec) = rec_opt else {
+            let Some((rec, upgraded)) = rec_opt else {
                 continue;
             };
+            if upgraded {
+                state_cl.invalidate_popup_caches();
+            }
 
             #[derive(Deserialize)]
             struct MiniPopup {
@@ -578,7 +584,56 @@ pub async fn delete_popup(
 // Built strictly from canonical open-source stats — NEVER auto-seeded!
 // ============================================================================
 
-fn build_open_source_starter_popup() -> ImportedPopup {
+fn is_legacy_unedited_starter_popup(popup: &ImportedPopup) -> bool {
+    if popup.source_format != "starter_oss" || popup.pages.len() != 2 {
+        return false;
+    }
+    let p0 = &popup.pages[0];
+    if p0.id != "starter_preflop" || p0.cells.len() != 59 {
+        return false;
+    }
+    let mut has_rfi_utg = false;
+    let mut has_rfi_utg1 = false;
+    for c in &p0.cells {
+        if let ImportedCellKind::BoundStat { stat_key, .. } = &c.content {
+            if stat_key == "RFI_UTG" {
+                has_rfi_utg = true;
+            } else if stat_key == "RFI_UTG+1" {
+                has_rfi_utg1 = true;
+            }
+        }
+    }
+    has_rfi_utg && !has_rfi_utg1
+}
+
+pub(crate) fn maybe_upgrade_legacy_starter_popup_record(
+    cfg: &mut pd_storage::GlobalConfigStore,
+    rec: pd_storage::PopupRecord,
+) -> ApiResult<(pd_storage::PopupRecord, bool)> {
+    if rec.source != "starter" {
+        return Ok((rec, false));
+    }
+    let Ok(parsed) = serde_json::from_str::<ImportedPopup>(&rec.layout_json) else {
+        return Ok((rec, false));
+    };
+    if !is_legacy_unedited_starter_popup(&parsed) {
+        return Ok((rec, false));
+    }
+    let upgraded_popup = build_open_source_starter_popup();
+    let layout_json = serde_json::to_string(&upgraded_popup)?;
+    let updated = cfg
+        .update_popup_by_id(
+            rec.popup_id,
+            &upgraded_popup.name,
+            "starter",
+            &layout_json,
+            &rec.theme_json,
+        )?
+        .unwrap_or(rec);
+    Ok((updated, true))
+}
+
+pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
     // Page 1: General & Preflop (compact, scannable, 100% canonical built-in stats)
     let mut p1_cells = vec![
         starter_text(0, 0, 2, "Summary", true),
@@ -622,8 +677,10 @@ fn build_open_source_starter_popup() -> ImportedPopup {
     }
 
     let rfi_rows = [
-        ("UTG", "RFI_UTG"),
-        ("LJ", "RFI_LJ"),
+        ("UTG (9m)", "RFI_UTG"),
+        ("UTG+1 (8m)", "RFI_UTG+1"),
+        ("UTG+2 (7m)", "RFI_UTG+2"),
+        ("LJ (6m)", "RFI_LJ"),
         ("HJ", "RFI_HJ"),
         ("CO", "RFI_CO"),
         ("BTN", "RFI_BTN"),
@@ -655,8 +712,9 @@ fn build_open_source_starter_popup() -> ImportedPopup {
         ("Donk Bet", Some("DONK_FLOP"), Some("DONK_TURN"), Some("DONK_RIVER")),
         ("Check-Raise", Some("CHECK_RAISE_FLOP"), Some("CHECK_RAISE_TURN"), Some("CHECK_RAISE_RIVER")),
         ("Fold vs Bet", Some("FOLD_VS_BET_FLOP"), Some("FOLD_VS_BET_TURN"), Some("FOLD_VS_BET_RIVER")),
-        ("Delayed CB / Probe", None, Some("DELAYED_CBET_TURN"), Some("PROBE_RIVER")),
-        ("Float / Probe", Some("BET_VS_MISSED_CBET_FLOP"), Some("PROBE_TURN"), None),
+        ("Delayed C-Bet", None, Some("DELAYED_CBET_TURN"), None),
+        ("Bet vs Missed CB", Some("BET_VS_MISSED_CBET_FLOP"), Some("BET_VS_MISSED_CBET_TURN"), None),
+        ("Probe", None, Some("PROBE_TURN"), Some("PROBE_RIVER")),
     ];
     for (idx, (lbl, f, t, rv)) in post_matrix.iter().enumerate() {
         let r = (idx + 1) as u32;
@@ -705,7 +763,7 @@ fn build_open_source_starter_popup() -> ImportedPopup {
                 title: "Postflop & C-Bet".to_string(),
                 path: "Postflop & C-Bet".to_string(),
                 tab_id: 2,
-                rows: 12,
+                rows: 13,
                 cols: 4,
                 background: None,
                 theme: None,
@@ -1049,7 +1107,13 @@ pub async fn update_custom_popup(
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(&existing.source)
+                .unwrap_or_else(|| {
+                    if existing.source == "starter" {
+                        "custom"
+                    } else {
+                        existing.source.as_str()
+                    }
+                })
                 .to_string();
             let theme_json = match theme_val {
                 Some(v) => serde_json::to_string(&v)?,

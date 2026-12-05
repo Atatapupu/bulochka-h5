@@ -2834,10 +2834,30 @@ impl MetaStore {
         Ok(inserted)
     }
 
+    pub fn delete_bulochka_sent_hands_for_upload(
+        &self,
+        remote_upload_id: &str,
+    ) -> Result<usize> {
+        let conn = self.conn();
+        let deleted = conn.execute(
+            "DELETE FROM bulochka_sent_hands WHERE remote_upload_id = ?1",
+            params![remote_upload_id],
+        )?;
+        Ok(deleted)
+    }
+
     pub fn get_bulochka_sent_hand_uids(&self, hero_player_id: u64) -> Result<HashSet<u64>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
-            "SELECT hand_uid FROM bulochka_sent_hands WHERE hero_player_id = ?1",
+            "SELECT s.hand_uid
+             FROM bulochka_sent_hands s
+             LEFT JOIN bulochka_uploads u ON u.remote_upload_id = s.remote_upload_id
+             WHERE s.hero_player_id = ?1
+               AND NOT (
+                   LOWER(COALESCE(u.status, '')) = 'error'
+                   AND COALESCE(u.charged_hands, 0) = 0
+                   AND COALESCE(u.hands_parsed, 0) = 0
+               )",
         )?;
         let rows = stmt
             .query_map(params![hero_player_id as i64], |r| {
@@ -2849,7 +2869,16 @@ impl MetaStore {
 
     pub fn get_all_bulochka_sent_hand_uids(&self) -> Result<Vec<u64>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare("SELECT DISTINCT hand_uid FROM bulochka_sent_hands")?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT s.hand_uid
+             FROM bulochka_sent_hands s
+             LEFT JOIN bulochka_uploads u ON u.remote_upload_id = s.remote_upload_id
+             WHERE NOT (
+                   LOWER(COALESCE(u.status, '')) = 'error'
+                   AND COALESCE(u.charged_hands, 0) = 0
+                   AND COALESCE(u.hands_parsed, 0) = 0
+               )",
+        )?;
         let rows = stmt
             .query_map([], |r| Ok(r.get::<_, i64>(0)?.max(0) as u64))?
             .collect::<std::result::Result<Vec<_>, _>>()?;

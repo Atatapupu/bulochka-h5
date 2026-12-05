@@ -222,6 +222,7 @@ pub const STRADDLE_POS_BIT: u16 = 1u16 << 10;
 pub enum HeroPrevMatch {
     Empty,
     Check,
+    HasCheck,
     EmptyOrCheck,
     HasBetOrRaise,
     HasCall,
@@ -4845,6 +4846,7 @@ impl DecisionCtx {
         match m {
             HeroPrevMatch::Empty => self.nth == 0,
             HeroPrevMatch::Check => (self.hero_prev_flags & PREV_ONLY_CHECK) != 0,
+            HeroPrevMatch::HasCheck => (self.hero_prev_flags & PREV_HAS_CHECK) != 0,
             HeroPrevMatch::EmptyOrCheck => {
                 self.nth == 0 || (self.hero_prev_flags & PREV_ONLY_CHECK) != 0
             }
@@ -5359,6 +5361,7 @@ impl HandScratch {
         let mut seat_street_bet = [0i64; 16];
         let mut seat_raise_level = [0u8; 16];
         let mut seat_acted_street = [false; 16];
+        let mut seat_acted_bet = [-1i64; 16];
         let mut seat_nth = [0u8; 16];
         let mut seat_prev_flags = [0u8; 16];
         let mut street_nonfold_cnt = [0u8; 4];
@@ -5498,6 +5501,7 @@ impl HandScratch {
                 short_last = false;
                 seat_street_bet = [0; 16];
                 seat_acted_street = [false; 16];
+                seat_acted_bet = [-1i64; 16];
                 seat_nth = [0; 16];
                 seat_prev_flags = [0; 16];
                 allin_before_street = allin;
@@ -5761,10 +5765,26 @@ impl HandScratch {
                     0
                 };
 
-                let raise_avail = (ev.flags & ev_flags::RAISE_AVAIL) != 0;
-                let nai_raise_avail = (ev.flags & ev_flags::RAISE_NONALLIN_AVAIL) != 0;
-                let full_raise_avail =
-                    raise_avail && ev.own_stack_before >= to_call + last_full_inc;
+                let min_raise_inc = last_full_inc.max(hand.bb_units.max(1));
+                let min_raise_add = if cur_bet == 0 {
+                    hand.bb_units.max(1)
+                } else {
+                    to_call + min_raise_inc
+                };
+                let mut raise_avail = (ev.flags & ev_flags::RAISE_AVAIL) != 0;
+                let mut nai_raise_avail = (ev.flags & ev_flags::RAISE_NONALLIN_AVAIL) != 0;
+                if !raise_avail
+                    && n_short >= 2
+                    && seat_acted_bet[s] >= 0
+                    && (cur_bet - seat_acted_bet[s]) >= min_raise_inc
+                    && ev.eff_stack_at_decision > to_call
+                {
+                    raise_avail = true;
+                    if ev.eff_stack_at_decision > min_raise_add {
+                        nai_raise_avail = true;
+                    }
+                }
+                let full_raise_avail = raise_avail && ev.own_stack_before >= min_raise_add;
 
                 self.decisions.push(DecisionCtx {
                     event_idx: ev_idx.min(u16::MAX as usize) as u16,
@@ -6172,6 +6192,7 @@ impl HandScratch {
 
             seat_nth[s] = seat_nth[s].saturating_add(1);
             seat_acted_street[s] = true;
+            seat_acted_bet[s] = cur_bet;
         }
         self.nb_street[cur_street as usize] = n_bets;
         if !street_finalized && cur_street < 4 {

@@ -4451,6 +4451,15 @@ impl Database {
             .record_bulochka_sent_hands_entries(remote_upload_id, entries)
     }
 
+    pub fn delete_bulochka_sent_hands_for_upload(
+        &self,
+        remote_upload_id: &str,
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta
+            .delete_bulochka_sent_hands_for_upload(remote_upload_id)
+    }
+
     pub fn get_bulochka_sent_hand_uids(&self, hero_player_id: u64) -> Result<HashSet<u64>> {
         self.meta.get_bulochka_sent_hand_uids(hero_player_id)
     }

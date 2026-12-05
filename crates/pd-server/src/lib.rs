@@ -12709,6 +12709,7 @@ Total pot $1.00 | Rake $0.00
             "WSD",
             "BET_FLOP",
             "FOLD_TO_RAISE_FLOP",
+            "RFI_EP",
         ] {
             assert!(
                 has_id(canonical_expected),
@@ -12916,5 +12917,337 @@ Total pot 200 | Rake 0
             })
             .unwrap();
         assert!(cancelled.is_none());
+    }
+
+    #[tokio::test]
+    async fn v5058_ggpoker_original_mtt_vychitka_export_multi_collect_and_starter_upgrade() {
+        let tmp = TempDir::new("pd_server_v5058_fixes");
+        let db_dir = tmp.0.join("db.pddb");
+        let cfg_dir = tmp.0.join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("config.sqlite");
+
+        // Pre-seed legacy unedited 6-row starter popup + a customized starter popup copy
+        {
+            let mut cfg = pd_storage::GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+            let legacy_starter = serde_json::json!({
+                "source_format": "starter_oss",
+                "id": "starter-nlh",
+                "name": "Starter Cash & MTT (NLH)",
+                "is_hud": false,
+                "was_encrypted": false,
+                "layout_version": pd_h2n::CURRENT_POPUP_LAYOUT_VERSION,
+                "pages": [
+                    {
+                        "id": "starter_preflop",
+                        "title": "Overview & Preflop",
+                        "path": "Overview & Preflop",
+                        "tab_id": 1,
+                        "rows": 12,
+                        "cols": 8,
+                        "cells": (0..59).map(|i| {
+                            if i == 0 {
+                                serde_json::to_value(pd_h2n::starter_stat(0, 0, "RFI_UTG", None)).unwrap()
+                            } else {
+                                serde_json::to_value(pd_h2n::starter_text(0, 1, 1, "x", false)).unwrap()
+                            }
+                        }).collect::<Vec<_>>()
+                    },
+                    {
+                        "id": "starter_postflop",
+                        "title": "Postflop & C-Bet",
+                        "path": "Postflop & C-Bet",
+                        "tab_id": 2,
+                        "rows": 12,
+                        "cols": 4,
+                        "cells": []
+                    }
+                ]
+            });
+            cfg.upsert_popup(
+                "Starter Cash & MTT (NLH)",
+                "starter",
+                &serde_json::to_string(&legacy_starter).unwrap(),
+                "{}",
+            )
+            .unwrap();
+        }
+
+        // Pre-seed a DB with a simulated legacy pre-5.0.58 multi-collect hand (2nd Collect own_stack_before == 0)
+        {
+            let mut seed_db = pd_storage::Database::open_or_create(&db_dir).unwrap();
+            const U: i64 = 10_000;
+            let mut ch = pd_model::canonicalize_and_verify(
+                pd_model::RawParsedHand {
+                    room: pd_model::Room::GGPoker,
+                    room_hand_id: "TM6731671557".into(),
+                    tournament_id: Some("999".into()),
+                    table_name: "LegacyTable".into(),
+                    game_type: pd_model::GameType::Nlh,
+                    format: pd_model::GameFormat::Mtt,
+                    currency: pd_model::Currency::Chips,
+                    table_max: 6,
+                    button_seat: 1,
+                    timestamp_utc: 1_745_300_000,
+                    sb_units: 5_000 * U,
+                    bb_units: 10_000 * U,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 1_000,
+                    bounty_pool_cents: 0,
+                    tournament_level: 1,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: None,
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        pd_model::RawSeat {
+                            seat_no: 1,
+                            player_name: "Hero".into(),
+                            starting_stack: 108_189 * U,
+                            bounty: 0,
+                            hole_cards: pd_model::HoleCards::parse_tokens("As Ks"),
+                            is_hero: true,
+                            is_sitting_out: false,
+                            showed_hand: true,
+                            mucked_hand: false,
+                        },
+                        pd_model::RawSeat {
+                            seat_no: 2,
+                            player_name: "Villain".into(),
+                            starting_stack: 108_190 * U,
+                            bounty: 0,
+                            hole_cards: pd_model::HoleCards::parse_tokens("Qh Qd"),
+                            is_hero: false,
+                            is_sitting_out: false,
+                            showed_hand: true,
+                            mucked_hand: false,
+                        },
+                    ],
+                    events: vec![
+                        pd_model::RawEvent::simple(1, pd_model::Street::Preflop, pd_model::ActionKind::PostSb, 5_000 * U),
+                        pd_model::RawEvent::simple(2, pd_model::Street::Preflop, pd_model::ActionKind::PostBb, 10_000 * U),
+                        pd_model::RawEvent::simple(1, pd_model::Street::Preflop, pd_model::ActionKind::AllIn, 103_189 * U),
+                        pd_model::RawEvent::simple(2, pd_model::Street::Preflop, pd_model::ActionKind::Call, 98_190 * U),
+                        pd_model::RawEvent::simple(1, pd_model::Street::Showdown, pd_model::ActionKind::Collect, 171_123 * U),
+                        pd_model::RawEvent::simple(1, pd_model::Street::Showdown, pd_model::ActionKind::Collect, 45_256 * U),
+                    ],
+                    boards: pd_model::BoardSet::EMPTY,
+                    raw_text: "Poker Hand #TM6731671557: Tournament #999, $10+$1 Hold'em No Limit - Level1(5,000/10,000) - 2026/12/04 10:00:00".into(),
+                },
+                32_770,
+                1,
+            )
+            .unwrap();
+            // Force legacy behavior on 2nd Collect event: own_stack_before == 0 on disk!
+            for ev in &mut ch.events {
+                if pd_model::ActionKind::from_u8(ev.action) == pd_model::ActionKind::Collect {
+                    ev.own_stack_before = 0;
+                }
+            }
+            seed_db.ingest_hands("legacy_seed", vec![ch], vec![]).unwrap();
+        }
+
+        let (addr, _srv_handle) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        // Import real GGPoker Tournament raw hand with Hero & two collects (426534 + 65308)
+        let gg_hh = "Poker Hand #TM6731547244: Tournament #249218499, $10+$1 Hold'em No Limit - Level22(5,000/10,000) - 2026/12/04 12:30:00
+Table '42' 6-max Seat #1 is the button
+Seat 1: Hero (245,921 in chips)
+Seat 2: Op1 (245,921 in chips)
+Op1: posts small blind 5,000
+Hero: posts big blind 10,000
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Op1: raises 235,921 to 245,921 and is all-in
+Hero: calls 235,921 and is all-in
+*** FLOP *** [2c 7d 9h]
+*** TURN *** [2c 7d 9h] [Jc]
+*** RIVER *** [2c 7d 9h Jc] [Qs]
+*** SHOWDOWN ***
+Op1: shows [Qh Qd]
+Hero: shows [As Ks]
+Hero collected 426,534 from main pot
+Hero collected 65,308 from side pot
+*** SUMMARY ***
+Total pot 491,842 | Rake 0
+Board [2c 7d 9h Jc Qs]
+Seat 1: Hero (button) (big blind) showed [As Ks] and won (491,842)
+Seat 2: Op1 (small blind) showed [Qh Qd] and lost
+
+Poker Hand #TM6731671558: Tournament #249218888, Bounty Hunters Deepstack Turbo $21.60 Hold'em No Limit - Level10(500/1,000) - 2026/12/04 13:15:00
+Table '19' 8-max Seat #1 is the button
+Seat 1: Hero (42,000 in chips)
+Seat 2: VillSB (19,000 in chips)
+Seat 3: VillBB (35,000 in chips)
+Hero: posts the ante 125
+VillSB: posts the ante 125
+VillBB: posts the ante 125
+VillSB: posts small blind 500
+VillBB: posts big blind 1,000
+*** HOLE CARDS ***
+Dealt to Hero [Ac Jc]
+Hero: raises 1,200 to 2,200
+VillSB: folds
+VillBB: calls 1,200
+*** FLOP *** [Js 8d 3c]
+VillBB: checks
+Hero: bets 1,650
+VillBB: calls 1,650
+*** TURN *** [Js 8d 3c] [2h]
+VillBB: checks
+Hero: checks
+*** RIVER *** [Js 8d 3c 2h] [9d]
+VillBB: checks
+Hero: bets 4,400
+VillBB: folds
+Uncalled bet (4,400) returned to Hero
+Hero collected 8,575 from pot
+*** SUMMARY ***
+Total pot 8,575 | Rake 0
+Board [Js 8d 3c 2h 9d]
+Seat 1: Hero (button) collected (8,575)
+Seat 2: VillSB (small blind) folded before Flop (didn't bet)
+Seat 3: VillBB (big blind) folded on the River
+";
+        let gg_path = tmp.0.join("gg_orig_mtt.txt");
+        std::fs::write(&gg_path, gg_hh).unwrap();
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": gg_path.display().to_string(),
+                "store_raw_text": true,
+                "threads": 1
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["hands_inserted"], 2);
+
+        let pr = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/hand-uids",
+            Some(&serde_json::json!({ "subject": { "kind": "all" }, "sort": "date_asc", "limit": 10 })),
+        )
+        .await;
+        let uids: Vec<u64> = pr.json()["hand_uids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
+        assert_eq!(uids.len(), 3);
+
+        // Verify BOTH legacy and fresh multi-collect hands accumulate own_stack_after cleanly!
+        for (uid, expected_after) in [(uids[0], 216_379.0), (uids[1], 491_842.0)] {
+            let det = http_request(addr, "GET", &format!("/api/hands/{uid}"), None).await;
+            assert_eq!(det.status, 200);
+            let det_json = det.json();
+            let collects: Vec<&serde_json::Value> = det_json["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["action"] == "collect")
+                .collect();
+            assert_eq!(collects.len(), 2);
+            let final_after = collects[1]["own_stack_after"].as_f64().unwrap();
+            assert!((final_after - expected_after).abs() < 0.01, "got {final_after}, expected {expected_after}");
+        }
+
+        // Verify exported GGPoker tournament hands start with pure numeric `PokerStars Hand #<digits>:`
+        let ro_db = pd_storage::Database::open_read_only(&db_dir).unwrap();
+        let stored_new = ro_db.get_hand_by_uid(uids[1]).unwrap().unwrap();
+        let stored_pko = ro_db.get_hand_by_uid(uids[2]).unwrap().unwrap();
+        let hero_pid = stored_new.players[0].player_id;
+        let (ps_id, hn, hh) = crate::handlers_bulochka::format_hand_as_ps_tournament_utc(&ro_db, &stored_new, hero_pid).unwrap();
+        assert_eq!(ps_id, "6731547244");
+        assert_eq!(hn, "Hero");
+        assert!(hh.starts_with("PokerStars Hand #6731547244: Tournament #"));
+        assert!(hh.contains("Dealt to Hero ["));
+
+        let (ps_id_pko, hn_pko, hh_pko) = crate::handlers_bulochka::format_hand_as_ps_tournament_utc(&ro_db, &stored_pko, hero_pid).unwrap();
+        assert_eq!(ps_id_pko, "6731671558");
+        assert_eq!(hn_pko, "Hero");
+        assert!(hh_pko.starts_with("PokerStars Hand #6731671558: Tournament #"));
+        assert!(hh_pko.contains("Dealt to Hero ["));
+
+        if let Ok(out_path) = std::env::var("PD_V5058_EXPORT_OUT") {
+            let trimmed = out_path.trim();
+            if !trimmed.is_empty() {
+                std::fs::write(trimmed, format!("{hh}\n\n{hh_pko}\n")).unwrap();
+            }
+        }
+
+        // Verify remote numeric hand ID dedup maps back to local `Room::GGPoker` `TM6731547244`
+        let cands = crate::handlers_bulochka::candidate_dedup_keys_for_remote_hand(Some("GGPoker"), "6731547244");
+        assert!(cands.contains(&pd_model::compute_hand_dedup_key(pd_model::Room::GGPoker, "TM6731547244")));
+
+        // Verify failed zero-charge upload auto-releases hands in get_bulochka_sent_hand_uids + delete_bulochka_sent_hands_for_upload
+        {
+            let rw = pd_storage::Database::open_or_create(&db_dir).unwrap();
+            rw.upsert_bulochka_upload(&pd_storage::BulochkaUploadRecord {
+                remote_upload_id: "err_up_1".into(),
+                name: "H2N5 Hero (ggpoker)".into(),
+                subject_label: "Hero".into(),
+                hero_player_id: hero_pid,
+                hero_nick: "Hero".into(),
+                status: "error".into(),
+                hands_sent: 1,
+                hands_parsed: 0,
+                mistakes_count: 0,
+                charged_hands: 0,
+                error_text: "В файлах не нашлось турнирных раздач".into(),
+                created_at: 100,
+                updated_at: 101,
+            })
+            .unwrap();
+            rw.record_bulochka_sent_hands_entries("err_up_1", &[(uids[1], hero_pid, "TM6731547244".into())])
+                .unwrap();
+            let sent = rw.get_bulochka_sent_hand_uids(hero_pid).unwrap();
+            assert!(!sent.contains(&uids[1]), "errored zero-charge upload must not lock hands");
+            assert_eq!(rw.delete_bulochka_sent_hands_for_upload("err_up_1").unwrap(), 1);
+        }
+
+        // Verify legacy starter popup auto-upgrades to 8 RFI positions (`RFI_UTG+1`, `RFI_UTG+2`)
+        let pops = http_request(addr, "GET", "/api/popups", None).await;
+        assert_eq!(pops.status, 200);
+        let starter_id = pops.json()["popups"][0]["popup_id"].as_i64().unwrap();
+        let pop_detail = http_request(addr, "GET", &format!("/api/popups/{starter_id}"), None).await;
+        assert_eq!(pop_detail.status, 200);
+        let p0_cells = pop_detail.json()["pages"][0]["cells"].as_array().unwrap().clone();
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+1"));
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+2"));
+
+        // Verify editing a starter popup switches its source to "custom" and preserves edits
+        let mut raw_pop = http_request(addr, "GET", &format!("/api/popups/{starter_id}/raw"), None).await.json();
+        raw_pop["popup"]["description"] = serde_json::json!("User customized");
+        let upd_payload = serde_json::json!({
+            "popup": raw_pop["popup"],
+            "name": raw_pop["name"],
+            "theme": raw_pop["theme"],
+        });
+        let upd = http_request(addr, "PUT", &format!("/api/popups/{starter_id}"), Some(&upd_payload)).await;
+        assert_eq!(upd.status, 200);
+        assert_eq!(upd.json()["popup"]["source"], "custom");
     }
 }

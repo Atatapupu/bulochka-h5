@@ -805,4 +805,279 @@ mod tests {
         assert_eq!(utg_pf & pf_flags::FOLD_TO_CBET_FLOP_OPP, 0);
         assert_eq!(utg_pf & pf_flags::FOLD_TO_CBET_FLOP, 0);
     }
+
+    #[test]
+    fn v5058_multi_collect_accumulates_own_stack_before() {
+        const U: i64 = 10_000;
+        let bs = BoardSet::EMPTY;
+        let h = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: "TM6731547244".into(),
+                tournament_id: Some("100".into()),
+                table_name: "MultiCollect".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Mtt,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_745_000_000,
+                sb_units: 5_000 * U,
+                bb_units: 10_000 * U,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 1_000,
+                bounty_pool_cents: 0,
+                tournament_level: 10,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 245_921 * U,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("As Ks"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: 245_921 * U,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Qh Qd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000 * U),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000 * U),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 240_921 * U),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 235_921 * U),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 426_534 * U),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 65_308 * U),
+                ],
+                boards: bs,
+                raw_text: "Poker Hand #TM6731547244: Tournament #100".into(),
+            },
+            32_411,
+            1,
+        )
+        .unwrap();
+
+        let collects: Vec<&EventV2Rec> = h
+            .events
+            .iter()
+            .filter(|e| ActionKind::from_u8(e.action) == ActionKind::Collect)
+            .collect();
+        assert_eq!(collects.len(), 2);
+        assert_eq!(collects[0].own_stack_before, 0);
+        assert_eq!(collects[0].amount, 426_534 * U);
+        assert_eq!(collects[1].own_stack_before, 426_534 * U);
+        assert_eq!(collects[1].amount, 65_308 * U);
+    }
+
+    #[test]
+    fn v5058_cumulative_short_allins_reopen_betting_selectively() {
+        let bb = 10_000;
+        let mk_sixmax = |id: &str, stacks: [i64; 6], events: Vec<RawEvent>| {
+            canonicalize_and_verify(
+                RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: id.into(),
+                    tournament_id: None,
+                    table_name: "ShortReopen".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Mtt,
+                    currency: Currency::Chips,
+                    table_max: 6,
+                    button_seat: 1,
+                    timestamp_utc: 1_745_000_100,
+                    sb_units: 5_000,
+                    bb_units: bb,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 1_000,
+                    bounty_pool_cents: 0,
+                    tournament_level: 1,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: None,
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    fixed_short_bb: false,
+                    seats: (0..6)
+                        .map(|i| RawSeat {
+                            seat_no: (i + 1) as u8,
+                            player_name: format!("P{}", i + 1),
+                            starting_stack: stacks[i],
+                            bounty: 0,
+                            hole_cards: if i == 4 {
+                                HoleCards::parse_tokens("As Ks")
+                            } else {
+                                HoleCards::EMPTY
+                            },
+                            is_hero: i == 4,
+                            is_sitting_out: false,
+                            showed_hand: false,
+                            mucked_hand: false,
+                        })
+                        .collect(),
+                    events,
+                    boards: BoardSet::EMPTY,
+                    raw_text: format!("Hand #{id}"),
+                },
+                100,
+                1,
+            )
+            .unwrap()
+        };
+
+        // Scenario A: Hero(5=CO) open 3bb -> BTN(1) all-in 4bb -> SB(2) all-in 5bb -> BB(3) call -> Hero
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("2c").unwrap(),
+                Card::parse("7d").unwrap(),
+                Card::parse("9h").unwrap(),
+                Card::parse("Jc").unwrap(),
+                Card::parse("Qs").unwrap(),
+            ],
+        );
+        let h_reopen = mk_sixmax(
+            "reopen_double_short",
+            [4 * bb, 5 * bb, 100 * bb, 100 * bb, 100 * bb, 100 * bb],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 3 * bb,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 4 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::AllIn, 9 * bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 4 * bb),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 19 * bb),
+            ],
+        );
+        let hero_decs_a: Vec<&EventV2Rec> = h_reopen
+            .events
+            .iter()
+            .filter(|e| e.actor_seat == 4 && ActionKind::from_u8(e.action).is_decision())
+            .collect();
+        assert_eq!(hero_decs_a.len(), 2);
+        assert_ne!(hero_decs_a[1].flags & ev_flags::RAISE_AVAIL, 0, "cumulative 4bb+5bb must reopen Hero open 3bb");
+        assert_ne!(hero_decs_a[1].flags & ev_flags::RAISE_NONALLIN_AVAIL, 0, "Hero & BB have 95bb left so non-allin min-raise 7bb is legal");
+
+        // Scenario B: single short all-in 4bb -> SB folds -> BB calls -> Hero CANNOT re-raise
+        let h_capped = mk_sixmax(
+            "capped_single_short",
+            [4 * bb, 100 * bb, 100 * bb, 100 * bb, 100 * bb, 100 * bb],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    actor_seat: 5,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 3 * bb,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 4 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 3 * bb),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Call, bb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 12 * bb + bb / 2),
+            ],
+        );
+        let hero_decs_b: Vec<&EventV2Rec> = h_capped
+            .events
+            .iter()
+            .filter(|e| e.actor_seat == 4 && ActionKind::from_u8(e.action).is_decision())
+            .collect();
+        assert_eq!(hero_decs_b.len(), 2);
+        assert_eq!(hero_decs_b[1].flags & ev_flags::RAISE_AVAIL, 0);
+        assert_eq!(hero_decs_b[1].flags & ev_flags::RAISE_NONALLIN_AVAIL, 0);
+
+        // Scenario C: seat 4 opens 3bb -> seat 5 allin 4bb -> seat 6 calls 4bb -> SB(2) allin 5bb -> BB folds ->
+        // seat 4 reopened (5bb - 3bb >= 2bb), seat 6 still capped (5bb - 4bb < 2bb)!
+        let h_mid_caller = mk_sixmax(
+            "mid_caller_capped",
+            [100 * bb, 5 * bb, 100 * bb, 100 * bb, 4 * bb, 100 * bb],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent {
+                    actor_seat: 4,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 3 * bb,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(5, Street::Preflop, ActionKind::AllIn, 4 * bb),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Call, 4 * bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::AllIn, 9 * bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Call, bb),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Collect, 20 * bb),
+            ],
+        );
+        let opener_2nd = h_mid_caller
+            .events
+            .iter()
+            .filter(|e| e.actor_seat == 3 && ActionKind::from_u8(e.action).is_decision())
+            .nth(1)
+            .unwrap();
+        let caller_2nd = h_mid_caller
+            .events
+            .iter()
+            .filter(|e| e.actor_seat == 5 && ActionKind::from_u8(e.action).is_decision())
+            .nth(1)
+            .unwrap();
+        assert_ne!(opener_2nd.flags & ev_flags::RAISE_AVAIL, 0);
+        assert_ne!(opener_2nd.flags & ev_flags::RAISE_NONALLIN_AVAIL, 0);
+        assert_eq!(caller_2nd.flags & ev_flags::RAISE_AVAIL, 0);
+        assert_eq!(caller_2nd.flags & ev_flags::RAISE_NONALLIN_AVAIL, 0);
+    }
 }

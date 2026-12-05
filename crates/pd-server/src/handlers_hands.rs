@@ -15,6 +15,7 @@ use pd_model::{
     ev_flags, hand_flags, pf_flags, ratio_bp, units_to_f64, ActionKind, CanonicalHand, Card,
     Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room, Street,
 };
+use pd_stats::canonical_table_position;
 use pd_storage::{Database, StoredHand};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -537,7 +538,7 @@ fn build_hand_detail_core(
     let target_nick_trimmed = target_nick.map(str::trim).filter(|s| !s.is_empty());
 
     for (p, name, live_stats) in resolved_players {
-        let pos = Position::from_u8(p.position);
+        let pos = Position::from_u8(canonical_table_position(h, &p));
         let mut hole_cards = Vec::with_capacity(p.hole_len as usize);
         for i in 0..(p.hole_len as usize).min(6) {
             let c = Card(p.hole_cards[i]);
@@ -595,6 +596,7 @@ fn build_hand_detail_core(
     let mut running_pot_units: i64 = h.splash_units.max(0);
     let mut last_players_in_pot: u8 = h.n_players;
     let mut last_active_with_chips: u8 = h.n_players;
+    let mut payout_stack_by_seat: HashMap<u8, i64> = HashMap::new();
 
     let push_deal_step = |steps: &mut Vec<HandStepDto>,
                           st: Street,
@@ -792,9 +794,15 @@ fn build_hand_detail_core(
             max_pot_units = pot_after_units;
         }
 
-        let own_stack_after_units = match action {
+        let (eff_own_stack_before_units, own_stack_after_units) = match action {
             ActionKind::UncalledReturn | ActionKind::Collect | ActionKind::CashOut => {
-                ev.own_stack_before + ev.amount
+                let before = match payout_stack_by_seat.get(&ev.actor_seat) {
+                    Some(&prev_after) => ev.own_stack_before.max(prev_after),
+                    None => ev.own_stack_before,
+                };
+                let after = before + ev.amount;
+                payout_stack_by_seat.insert(ev.actor_seat, after);
+                (before, after)
             }
             ActionKind::Fold
             | ActionKind::Check
@@ -804,8 +812,11 @@ fn build_hand_detail_core(
             | ActionKind::ObserverEnter
             | ActionKind::ObserverSitDown
             | ActionKind::ObserverBuyin
-            | ActionKind::Unknown => ev.own_stack_before,
-            _ => (ev.own_stack_before - ev.amount).max(0),
+            | ActionKind::Unknown => (ev.own_stack_before, ev.own_stack_before),
+            _ => {
+                payout_stack_by_seat.remove(&ev.actor_seat);
+                (ev.own_stack_before, (ev.own_stack_before - ev.amount).max(0))
+            }
         };
 
         let pot_pct = if matches!(action, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn)
@@ -843,8 +854,8 @@ fn build_hand_detail_core(
             pot_after_bb: (pot_after_units as f64) / bb_f,
             street_initial_pot: units_to_f64(ev.street_initial_pot),
             pot_pct,
-            own_stack_before: units_to_f64(ev.own_stack_before),
-            own_stack_before_bb: (ev.own_stack_before as f64) / bb_f,
+            own_stack_before: units_to_f64(eff_own_stack_before_units),
+            own_stack_before_bb: (eff_own_stack_before_units as f64) / bb_f,
             own_stack_after: units_to_f64(own_stack_after_units),
             own_stack_after_bb: (own_stack_after_units as f64) / bb_f,
             eff_stack_at_decision: units_to_f64(ev.eff_stack_at_decision),
@@ -1304,7 +1315,9 @@ pub async fn batch_hand_summaries(
                     }
                 }
                 (
-                    Position::from_u8(p.position).as_str().to_string(),
+                    Position::from_u8(canonical_table_position(&h, p))
+                        .as_str()
+                        .to_string(),
                     name,
                     hc,
                     (p.net_units as f64) / bb_f,

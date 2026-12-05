@@ -2143,14 +2143,19 @@ impl AppState {
                 return Ok(hit.clone());
             }
         }
-        let rec = {
-            let cfg = self
+        let (rec, upgraded) = {
+            let mut cfg = self
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            cfg.get_popup(popup_id)?
+            let rec = cfg
+                .get_popup(popup_id)?
+                .ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?;
+            crate::handlers_popups::maybe_upgrade_legacy_starter_popup_record(&mut cfg, rec)?
         };
-        let rec = rec.ok_or_else(|| ApiError::not_found(format!("popup {popup_id} not found")))?;
+        if upgraded {
+            self.invalidate_popup_caches();
+        }
         self.compile_cached_popup_record(rec)
     }
 

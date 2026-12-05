@@ -1,6 +1,6 @@
 use crate::drilldown::{DrilldownEntry, HandDrilldownResult, HandSet};
 use crate::error::{Result, StatsError};
-use crate::query::{canonical_hero_position, QueryFilter, Subject};
+use crate::query::{canonical_hero_position, canonical_table_position, QueryFilter, Subject};
 use crate::vm::{
     collect_seg_groups_from_slice, db_has_live_overlays, load_tombstoned_set, poll_cancel,
     stats_pool, CompiledBatch, DecisionCtx, EvalView, HandScratch, PlainStatDef, StatAccumulator,
@@ -1933,7 +1933,7 @@ fn eval_dist_hand(
                         seat_idx: player.seat_idx,
                         timestamp_utc: hand.timestamp_utc,
                         room: Room::from_u8(hand.room_id),
-                        position: Position::from_u8(player.position),
+                        position: Position::from_u8(canonical_table_position(hand, player)),
                         hole_cards: player.hole_cards,
                         hole_len: player.hole_len,
                         combo_169: combo_opt,
@@ -2271,7 +2271,7 @@ fn eval_dist_hand(
                             seat_idx: player.seat_idx,
                             timestamp_utc: hand.timestamp_utc,
                             room: Room::from_u8(hand.room_id),
-                            position: Position::from_u8(player.position),
+                            position: Position::from_u8(canonical_table_position(hand, player)),
                             hole_cards: player.hole_cards,
                             hole_len: player.hole_len,
                             combo_169: combo_opt,

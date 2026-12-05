@@ -1674,7 +1674,7 @@ fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
     }
 }
 
-fn candidate_dedup_keys_for_remote_hand(room_str: Option<&str>, hand_id: &str) -> Vec<u64> {
+pub(crate) fn candidate_dedup_keys_for_remote_hand(room_str: Option<&str>, hand_id: &str) -> Vec<u64> {
     let hid = hand_id.trim();
     if hid.is_empty() {
         return Vec::new();
@@ -1693,7 +1693,8 @@ fn candidate_dedup_keys_for_remote_hand(room_str: Option<&str>, hand_id: &str) -
     }
     let stripped = hid.trim_start_matches(|c: char| !c.is_ascii_digit());
     let has_stripped = !stripped.is_empty() && stripped != hid;
-    let mut out = Vec::with_capacity(rooms.len() * 2);
+    let is_all_digits = !hid.is_empty() && hid.bytes().all(|b| b.is_ascii_digit());
+    let mut out = Vec::with_capacity(rooms.len() * 2 + 8);
     for r in rooms {
         let k = compute_hand_dedup_key(r, hid);
         if !out.contains(&k) {
@@ -1705,6 +1706,18 @@ fn candidate_dedup_keys_for_remote_hand(room_str: Option<&str>, hand_id: &str) -
             if !out.contains(&ks) {
                 out.push(ks);
             }
+        }
+    }
+    if is_all_digits {
+        for pref in ["TM", "SG", "MB", "BR", "HD", "RC"] {
+            let k = compute_hand_dedup_key(Room::GGPoker, &format!("{pref}{hid}"));
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        let k_cgg = compute_hand_dedup_key(Room::ClubGG, &format!("CGG{hid}"));
+        if !out.contains(&k_cgg) {
+            out.push(k_cgg);
         }
     }
     out
@@ -2292,6 +2305,31 @@ fn roman_level(lvl: i16) -> String {
     out
 }
 
+/// Formats a numeric PokerStars hand ID token accepted by `bulochka.gg` (`/^PokerStars (?:Zoom )?Hand #(\d+)/`),
+/// stripping letter prefixes like GGPoker `TM`/`SG`/`MB`/`BR` or ClubGG `CGG` while preserving Winamax `a-b-c`.
+pub(crate) fn ps_export_hand_id(raw_id: Option<&str>, hand_uid: u64) -> String {
+    if let Some(s) = raw_id {
+        let trimmed = s.trim().trim_start_matches(|c: char| !c.is_ascii_digit());
+        if !trimmed.is_empty() && trimmed.len() <= 40 {
+            if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return trimmed.to_string();
+            }
+            if trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+                && trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                && trimmed.as_bytes().last().is_some_and(u8::is_ascii_digit)
+                && !trimmed.contains("--")
+            {
+                return trimmed.to_string();
+            }
+            let digits: String = s.chars().filter(|c| c.is_ascii_digit()).collect();
+            if digits.len() >= 6 && digits.len() <= 40 {
+                return digits;
+            }
+        }
+    }
+    hand_uid.to_string()
+}
+
 /// Renders any canonical `StoredHand` as a clean, valid PokerStars Tournament NLH hand history
 /// with strict UTC timestamp (`[YYYY/MM/DD HH:MM:SS UTC]`), single `Dealt to <hero>`, and
 /// `*** SUMMARY ***` — accepted 1:1 by both `av-run.mjs` and `POST /api/v1/hands/evaluate`.
@@ -2357,8 +2395,10 @@ where
         .cloned()
         .unwrap_or_else(|| format!("Hero_{}", hero_rec.player_id));
 
-    let ps_hand_id = extract_room_hand_id_from_raw(&stored.raw_text)
-        .unwrap_or_else(|| format!("{}", h.hand_uid));
+    let ps_hand_id = ps_export_hand_id(
+        extract_room_hand_id_from_raw(&stored.raw_text).as_deref(),
+        h.hand_uid,
+    );
     let tour_id = 900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997);
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
         .unwrap_or_else(Utc::now);
@@ -5571,6 +5611,12 @@ async fn sync_single_upload_inner(
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
                 db.upsert_bulochka_upload(&rec_w)?;
+                if rec_w.status.eq_ignore_ascii_case("error")
+                    && rec_w.charged_hands == 0
+                    && rec_w.hands_parsed == 0
+                {
+                    let _ = db.delete_bulochka_sent_hands_for_upload(&remote_id_cl);
+                }
                 let _ = db.sync_bulochka_study_sets_for_upload(
                     &remote_id_cl,
                     &rec_w.status,

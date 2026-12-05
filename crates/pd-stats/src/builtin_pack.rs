@@ -135,9 +135,19 @@ impl BuiltinPreds {
             cmp_eq(NumericField::NBets, 1.0),
             Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck),
         ]);
-        let facing_raise = Pred::and(vec![
-            cmp_ge(NumericField::NBets, 2.0),
-            Pred::HeroPrevOnStreet(HeroPrevMatch::HasBetOrRaise),
+        let facing_raise = Pred::or(vec![
+            Pred::and(vec![
+                cmp_ge(NumericField::NBets, 2.0),
+                cmp_eq(NumericField::ActionNumOnStreet, 1.0),
+                Pred::HeroPrevOnStreet(HeroPrevMatch::HasBetOrRaise),
+            ]),
+            Pred::and(vec![
+                cmp_ge(NumericField::NBets, 3.0),
+                cmp_eq(NumericField::ActionNumOnStreet, 2.0),
+                Pred::HeroPrevOnStreet(HeroPrevMatch::HasCheck),
+                Pred::HeroPrevOnStreet(HeroPrevMatch::HasBetOrRaise),
+                Pred::not(Pred::HeroPrevOnStreet(HeroPrevMatch::HasCall)),
+            ]),
         ]);
         let opp_checked_before = Pred::and(vec![
             cmp_eq(NumericField::NBets, 0.0),
@@ -540,15 +550,15 @@ pub fn canonical_pack() -> StatRegistry {
         .with_group("Preflop"),
     );
 
-    for (suffix, pos) in [
-        ("UTG", Position::Utg),
-        ("UTG+1", Position::Utg1),
-        ("UTG+2", Position::Utg2),
-        ("LJ", Position::Lj),
-        ("HJ", Position::Hj),
-        ("CO", Position::Co),
-        ("BTN", Position::Btn),
-        ("SB", Position::Sb),
+    for (suffix, pos, desc) in [
+        ("UTG", Position::Utg, "RFI from UTG (9-max seat 1; positions counted backwards from BTN)."),
+        ("UTG+1", Position::Utg1, "RFI from UTG+1 (8-max first seat / 9-max seat 2)."),
+        ("UTG+2", Position::Utg2, "RFI from UTG+2 (7-max first seat / 8-max seat 2 / 9-max seat 3)."),
+        ("LJ", Position::Lj, "RFI from LJ (6-max first seat / 7-9 max LJ)."),
+        ("HJ", Position::Hj, "RFI from HJ."),
+        ("CO", Position::Co, "RFI from CO."),
+        ("BTN", Position::Btn, "RFI from BTN."),
+        ("SB", Position::Sb, "RFI from SB."),
     ] {
         reg.register_plain(
             PlainStatDef::freq(
@@ -560,11 +570,25 @@ pub fn canonical_pack() -> StatRegistry {
                     Pred::RaiseAvail,
                 ]),
                 act_raise.clone(),
-                format!("RFI from {suffix}."),
+                desc,
             )
             .with_group("Preflop"),
         );
     }
+    reg.register_plain(
+        PlainStatDef::freq(
+            "RFI_EP",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::Unopened,
+                Pred::HeroPosIn(pos_bit(Position::Utg) | pos_bit(Position::Utg1) | pos_bit(Position::Utg2)),
+                Pred::RaiseAvail,
+            ]),
+            act_raise.clone(),
+            "RFI from any Early Position (UTG, UTG+1 or UTG+2).",
+        )
+        .with_group("Preflop"),
+    );
 
     // LIMP_OK = "v != 'x' and not (v == 'c' and eff_allin)"
     let limp_ok = Pred::and(vec![
@@ -618,7 +642,7 @@ pub fn canonical_pack() -> StatRegistry {
                 Pred::not(Pred::and(vec![Pred::IsHuTable, Pred::IsSbOnBtn])),
                 Pred::not(Pred::and(vec![
                     Pred::HeroPosIn(pos_bit(Position::Bb)),
-                    act_check.clone(),
+                    cmp_eq(NumericField::ToCallBb, 0.0),
                 ])),
             ]),
             Pred::or(vec![

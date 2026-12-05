@@ -431,6 +431,9 @@ pub fn build_plain_stat_from_spec(spec: &PlainBuilderSpec) -> Result<PlainStatDe
         match hprev.trim().to_ascii_lowercase().as_str() {
             "empty" | "none" => opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::Empty)),
             "check" | "x" => opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::Check)),
+            "has_check" | "hascheck" => {
+                opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::HasCheck))
+            }
             "empty_or_check" | "emptyorcheck" | "empty_or_x" => {
                 opp_preds.push(Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck))
             }

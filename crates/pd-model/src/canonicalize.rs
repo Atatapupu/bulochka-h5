@@ -329,7 +329,7 @@ pub fn canonicalize_and_verify(
     let mut vpiped: Vec<bool> = vec![false; n];
     let mut pf_bits: Vec<u64> = pos_extra_flags;
     let mut action_count_street: Vec<u8> = vec![0; n];
-    let mut acted_since_full_raise: Vec<bool> = vec![false; n];
+    let mut acted_at_bet: Vec<Option<Units>> = vec![None; n];
     let mut street_decisions: [u32; 4] = [0; 4];
     let mut street_live_with_chips: [Option<usize>; 4] = [None; 4];
 
@@ -428,7 +428,7 @@ pub fn canonicalize_and_verify(
             aggressor_seat = 0xFF;
             invested_street.fill(0);
             action_count_street.fill(0);
-            acted_since_full_raise.fill(false);
+            acted_at_bet.fill(None);
 
             // Mark SawFlop / SawTurn / SawRiver for non-folded players
             let saw_bit = match current_street {
@@ -614,12 +614,16 @@ pub fn canonicalize_and_verify(
 
                 // Determine legal raise availability BEFORE action
                 let to_call = (current_bet - invested_street[idx]).max(0);
+                let min_raise_inc = last_full_raise_inc.max(raw.bb_units);
                 let min_raise_add = if current_bet == 0 {
                     raw.bb_units
                 } else {
-                    to_call + last_full_raise_inc.max(raw.bb_units)
+                    to_call + min_raise_inc
                 };
-                let betting_reopened = !acted_since_full_raise[idx];
+                let betting_reopened = match acted_at_bet[idx] {
+                    None => true,
+                    Some(prev_bet) => (current_bet - prev_bet) >= min_raise_inc,
+                };
                 if betting_reopened && own_stack_before > to_call && max_other_stack > to_call {
                     flags |= ev_flags::RAISE_AVAIL;
                     if own_stack_before > min_raise_add && max_other_stack > min_raise_add {
@@ -705,7 +709,9 @@ pub fn canonicalize_and_verify(
                 }
                 folded[idx] = true;
                 folded_street[idx] = Some(current_street);
-                acted_since_full_raise[idx] = true;
+                if !is_forced_post_allin_fold {
+                    acted_at_bet[idx] = Some(current_bet);
+                }
                 let to_call = (current_bet - invested_street[idx]).max(0);
                 effective_amount = if is_forced_post_allin_fold {
                     0
@@ -728,7 +734,7 @@ pub fn canonicalize_and_verify(
                     ActionKind::Check,
                     &mut pf_bits,
                 );
-                acted_since_full_raise[idx] = true;
+                acted_at_bet[idx] = Some(current_bet);
             }
             ActionKind::Call => {
                 let to_call = (current_bet - invested_street[idx]).max(0);
@@ -766,7 +772,7 @@ pub fn canonicalize_and_verify(
                         pf_bits[idx] |= pf_flags::LIMP;
                     }
                 }
-                acted_since_full_raise[idx] = true;
+                acted_at_bet[idx] = Some(current_bet);
                 flags |= ev_flags::IS_VOLUNTARY;
                 if stacks[idx] == 0 || ev.is_allin_marked {
                     if !is_cap_table && ev.is_allin_marked && stacks[idx] > raw.bb_units.max(100) * 2
@@ -868,15 +874,16 @@ pub fn canonicalize_and_verify(
 
                 if is_aggr {
                     let raise_inc = new_street_bet - current_bet;
-                    let is_full_raise = current_bet == 0 || raise_inc >= last_full_raise_inc;
+                    let is_full_raise = (current_bet == 0
+                        && (!is_strict_ai || new_street_bet >= raw.bb_units))
+                        || (current_bet > 0 && raise_inc >= last_full_raise_inc);
                     if is_full_raise {
                         last_full_raise_inc = raise_inc.max(raw.bb_units);
-                        acted_since_full_raise.fill(false);
                     } else if is_strict_ai {
                         flags |= ev_flags::INCOMPLETE_ALLIN;
                     }
-                    acted_since_full_raise[idx] = true;
                     current_bet = new_street_bet;
+                    acted_at_bet[idx] = Some(current_bet);
                     aggressor_seat = idx as u8;
                     flags |= ev_flags::IS_AGGRESSIVE;
 
@@ -905,7 +912,7 @@ pub fn canonicalize_and_verify(
                         street_last_aggr_ev_idx[current_street as usize] = Some(out_events.len());
                     }
                 } else {
-                    acted_since_full_raise[idx] = true;
+                    acted_at_bet[idx] = Some(current_bet);
                 }
             }
             ActionKind::UncalledReturn => {
@@ -926,6 +933,7 @@ pub fn canonicalize_and_verify(
             ActionKind::Collect | ActionKind::CashOut => {
                 sitting_out[idx] = false;
                 let col = ev.amount.max(0);
+                stacks[idx] += col;
                 collected_total[idx] += col;
                 if col > 0 {
                     pf_bits[idx] |= pf_flags::WON_ANY_POT;
@@ -1024,7 +1032,7 @@ pub fn canonicalize_and_verify(
                     && !sitting_out[i]
                     && !folded[i]
                     && !is_allin_seat[i]
-                    && stacks[i] > 0
+                    && stacks[i].saturating_sub(collected_total[i]) > 0
             })
             .count();
         for s in 1..=max_dealt_street {

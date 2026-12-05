@@ -49,8 +49,8 @@ pub use pot_report::{
     PotTopHand, PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };
 pub use query::{
-    canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, StackBasis,
-    StackFilter, Subject,
+    canonical_hero_position, canonical_table_position, AliasMember, AllInMode, CompiledFilter,
+    QueryFilter, StackBasis, StackFilter, Subject,
 };
 pub use vm::{
     evaluate_expression_formula, parse_expression, pos_bit, ActionMask, ArithExpr, CmpOp,
@@ -6154,6 +6154,273 @@ mod tests {
                 "parity mismatch between {canon_k} and {cube_k}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5058_cumulative_short_allin_reopening_and_legacy_db_backfill() {
+        let dir = temp_db_dir("pd_stats_v5058_reopen");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // Freshly canonicalized hand: Hero opens 3bb -> BTN allin 4bb -> SB allin 5bb -> BB calls -> Hero calls
+        let mk_reopen = |id: &str| {
+            mk_hand(
+                id,
+                1_745_100_000,
+                Room::PokerStars,
+                GameFormat::Mtt,
+                bb,
+                vec![
+                    seat(1, "BtnShort", 4 * bb, ""),
+                    seat(2, "SbShort", 5 * bb, ""),
+                    seat(3, "BbDeep", 100 * bb, ""),
+                    seat(4, "UtgFold", 100 * bb, ""),
+                    seat(5, "Hero", 100 * bb, "As Kd"),
+                    seat(6, "BtnFold", 100 * bb, ""),
+                ],
+                vec![
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                    raise_ev(5, Street::Preflop, 3 * bb),
+                    RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 4 * bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::AllIn, 9 * bb / 2),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 4 * bb),
+                    RawEvent::simple(5, Street::Preflop, ActionKind::Call, 2 * bb),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 19 * bb),
+                ],
+                "",
+                0,
+            )
+        };
+
+        let h_fresh = mk_reopen("fresh_reopen");
+        // Simulate legacy pre-5.0.58 DB where Hero's 2nd decision (Call 2bb after two short all-ins) had RAISE_AVAIL cleared.
+        let mut h_legacy = mk_reopen("legacy_reopen");
+        let mut hero_call_cleared = false;
+        for ev in &mut h_legacy.events {
+            if ev.actor_seat == 4 && ActionKind::from_u8(ev.action) == ActionKind::Call {
+                ev.flags &= !(pd_model::ev_flags::RAISE_AVAIL | pd_model::ev_flags::RAISE_NONALLIN_AVAIL);
+                hero_call_cleared = true;
+            }
+        }
+        assert!(hero_call_cleared);
+
+        db.ingest_hands("reopen_test", vec![h_fresh, h_legacy], vec![])
+            .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+
+        let mut reg = StatRegistry::new();
+        let spec_json = r#"{
+            "kind": "plain",
+            "plain": {
+                "scope": "Preflop",
+                "action_kinds": ["call"],
+                "hero_prev_on_street": "acted",
+                "raise_available": true,
+                "raise_nonallin_available": true
+            }
+        }"#;
+        compile_custom_stat_spec_into_registry(&mut reg, "HERO_CALL_WITH_RAISE_AVAIL", spec_json)
+            .unwrap();
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &["HERO_CALL_WITH_RAISE_AVAIL"],
+        )
+        .unwrap();
+        assert_eq!(
+            res["HERO_CALL_WITH_RAISE_AVAIL"].opps, 2,
+            "both fresh & legacy hands must mark Hero's 2nd decision as reopened raise_avail & raise_nonallin_avail"
+        );
+        assert_eq!(res["HERO_CALL_WITH_RAISE_AVAIL"].actions, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5058_facing_raise_closure_and_limp_h2n_bb_guard() {
+        let dir = temp_db_dir("pd_stats_v5058_audit");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 1) Flop: Hero bets -> Opp raises -> Hero 3-bets -> Opp 4-bets -> Hero folds.
+        // FOLD_TO_RAISE_FLOP + CALL_RAISE_FLOP + RERAISE_FLOP must equal Opps (1 / 1)!
+        let h_flop_4bet = mk_hand(
+            "flop_4bet_closure",
+            1_745_200_000,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 200 * bb, "As Ks"),
+                seat(2, "SbF", 200 * bb, ""),
+                seat(3, "VillainBB", 200 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 3 * bb),
+                raise_ev(3, Street::Flop, 9 * bb),
+                raise_ev(1, Street::Flop, 22 * bb),
+                raise_ev(3, Street::Flop, 60 * bb),
+                RawEvent::simple(1, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::UncalledReturn, 38 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 50 * bb + bb / 2),
+            ],
+            "Ah 7d 2c",
+            0,
+        );
+
+        // 2) Preflop: UTG limps -> BTN limps -> SB folds -> Hero in BB iso-raises over limpers!
+        // LIMP_H2N must NOT count BB iso-raising with ToCallBb == 0 as an opportunity.
+        let h_bb_iso = mk_hand(
+            "bb_iso_limp_h2n",
+            1_745_200_100,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnLimp", 100 * bb, ""),
+                seat(2, "SbFold", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "Qh Qs"),
+                seat(4, "UtgLimp", 100 * bb, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Call, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(3, Street::Preflop, 5 * bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, 4 * bb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 3 * bb + bb / 2),
+            ],
+            "",
+            0,
+        );
+
+        // 3) Flop StillLearn #18084259 regression: Hero bets 5bb -> Opp raises 10bb ->
+        // Hero 3-bets 30bb -> Opp short-allin 4-bets 38bb (INCOMPLETE_ALLIN keeps NBets=3) ->
+        // Hero calls 8bb. Branch 1 fired on Hero's 3-bet (RERAISE_FLOP=1), so Branch 2 MUST NOT
+        // fire on Hero's call of the incomplete 4-bet!
+        let h_flop_short_ai_4bet = mk_hand(
+            "flop_short_ai_4bet",
+            1_745_200_200,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "Hero", 200 * bb, "Ah Js"),
+                seat(2, "SbF", 200 * bb, ""),
+                seat(3, "ShortVillainBB", 41 * bb, "Ks Qs"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 5 * bb),
+                raise_ev(3, Street::Flop, 10 * bb),
+                raise_ev(1, Street::Flop, 30 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::AllIn, 28 * bb),
+                RawEvent::simple(1, Street::Flop, ActionKind::Call, 8 * bb),
+                RawEvent::simple(1, Street::Flop, ActionKind::Collect, 82 * bb + bb / 2),
+            ],
+            "7h Ac Tc",
+            0,
+        );
+
+        // 4) Flop Check-Raise vs 3-bet: Hero checks -> Opp bets 4bb -> Hero check-raises 12bb ->
+        // Opp 3-bets 28bb -> Hero calls 16bb. Must count once via Branch 2 (`CALL_RAISE_FLOP=1`).
+        let h_flop_xr_vs_3bet = mk_hand(
+            "flop_xr_vs_3bet",
+            1_745_200_300,
+            Room::PokerStars,
+            GameFormat::Cash,
+            bb,
+            vec![
+                seat(1, "BtnOpen", 100 * bb, ""),
+                seat(2, "SbF", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "Kd Qd"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, 3 * bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 4 * bb),
+                raise_ev(3, Street::Flop, 12 * bb),
+                raise_ev(1, Street::Flop, 28 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Call, 16 * bb),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::Collect, 62 * bb + bb / 2),
+            ],
+            "Qs 9d 4c",
+            0,
+        );
+
+        db.ingest_hands(
+            "v5058_audit",
+            vec![h_flop_4bet, h_bb_iso, h_flop_short_ai_4bet, h_flop_xr_vs_3bet],
+            vec![],
+        )
+        .unwrap();
+        let hero_id = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+        let reg = default_registry();
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(hero_id),
+            &QueryFilter::default(),
+            &[
+                "FOLD_TO_RAISE_FLOP",
+                "CALL_RAISE_FLOP",
+                "RERAISE_FLOP",
+                "Fold to Raise Flop",
+                "Call Raise Flop",
+                "Reraise Flop",
+                "LIMP_H2N",
+                "ISO_RAISE",
+                "RFI_EP",
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(res["FOLD_TO_RAISE_FLOP"].opps, 3);
+        assert_eq!(res["FOLD_TO_RAISE_FLOP"].actions, 0);
+        assert_eq!(res["CALL_RAISE_FLOP"].opps, 3);
+        assert_eq!(res["CALL_RAISE_FLOP"].actions, 1);
+        assert_eq!(res["RERAISE_FLOP"].actions, 2);
+        assert_eq!(res["Fold to Raise Flop"].actions, 0);
+        assert_eq!(res["Call Raise Flop"].actions, 1);
+        assert_eq!(res["Reraise Flop"].actions, 2);
+        assert_eq!(
+            res["LIMP_H2N"].opps, 2,
+            "only the 2 BTN opens (h_flop_4bet, h_flop_short_ai_4bet) are LIMP_H2N opps; BB iso-raise must add 0"
+        );
+        assert_eq!(res["LIMP_H2N"].actions, 0);
+        assert_eq!(res["ISO_RAISE"].opps, 1);
+        assert_eq!(res["ISO_RAISE"].actions, 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

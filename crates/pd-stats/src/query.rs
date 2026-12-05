@@ -4,23 +4,20 @@ use pd_model::{
     SegmentHeader, Units,
 };
 
-/// Normalize `PlayerHandRec::position` to canonical `hh888` seat naming:
-/// - HU (`n_players == 2`): button / SB poster is labeled `Position::Sb` (excluded from `OPEN_LIMP_NO_SB`, counted in `RFI_SB`).
-/// - 7/8-max (and 6/7-max dead-SB): non-blind seats are named backwards from BTN (`CO, HJ, LJ, UTG+2, UTG+1, UTG`),
-///   so `m = 4` maps `Utg -> Utg2` and `m = 5` maps `Utg -> Utg1, Utg1 -> Utg2`.
+/// Normalize `PlayerHandRec::position` backwards from BTN for 7/8-max tables (`m = 4` -> `UTG+2`,
+/// `m = 5` -> `UTG+1, UTG+2`) while preserving `BTN` on HU tables for visual table rendering.
 #[inline]
-pub fn canonical_hero_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
+pub fn canonical_table_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
     let pos = player.position;
-    let n = hand.n_players;
-    if n == 2 && pos == Position::Btn as u8 {
-        return Position::Sb as u8;
+    if hand.n_players <= 2 {
+        return pos;
     }
     let has_dead_sb = (hand.flags & hand_flags::HAS_DEAD_SB) != 0
         || (player.preflop_flags & pf_flags::DEAD_SB_HAND) != 0;
     let m = if has_dead_sb {
-        n.saturating_sub(2)
+        hand.n_players.saturating_sub(2)
     } else {
-        n.saturating_sub(3)
+        hand.n_players.saturating_sub(3)
     };
     match (m, Position::from_u8(pos)) {
         (4, Position::Utg) => Position::Utg2 as u8,
@@ -28,6 +25,19 @@ pub fn canonical_hero_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
         (5, Position::Utg1) => Position::Utg2 as u8,
         _ => pos,
     }
+}
+
+/// Normalize `PlayerHandRec::position` to canonical `hh888` seat naming:
+/// - HU (`n_players == 2`): button / SB poster is labeled `Position::Sb` (excluded from `OPEN_LIMP_NO_SB`, counted in `RFI_SB`).
+/// - 7/8-max (and 6/7-max dead-SB): non-blind seats are named backwards from BTN (`CO, HJ, LJ, UTG+2, UTG+1, UTG`),
+///   so `m = 4` maps `Utg -> Utg2` and `m = 5` maps `Utg -> Utg1, Utg1 -> Utg2`.
+#[inline]
+pub fn canonical_hero_position(hand: &HandRec, player: &PlayerHandRec) -> u8 {
+    let pos = player.position;
+    if hand.n_players == 2 && pos == Position::Btn as u8 {
+        return Position::Sb as u8;
+    }
+    canonical_table_position(hand, player)
 }
 use pd_storage::{AliasRecord, CohortRecord, Database};
 use serde::{Deserialize, Serialize};

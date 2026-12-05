@@ -4,7 +4,7 @@ use crate::distributions::{
     SizingBasis, SizingBucketDef,
 };
 use crate::error::{Result, StatsError};
-use crate::query::{canonical_hero_position, QueryFilter, Subject};
+use crate::query::{canonical_hero_position, canonical_table_position, QueryFilter, Subject};
 use crate::vm::{
     collect_seg_groups_from_refs, db_has_live_overlays, load_tombstoned_set, poll_cancel,
     stats_pool, CompiledBatch, EvalView, HandScratch, PlainStatDef, StatRegistry, StatResult,
@@ -683,9 +683,8 @@ where
             seat_idx: player.seat_idx,
             timestamp_utc: hand.timestamp_utc,
             room: Room::from_u8(hand.room_id),
-            // Display the table's exact seat position label (`UTG, UTG+1, LJ, HJ, CO, BTN, SB, BB`)
-            // so hand strips always match the Replayer table & PlainHandCard seat labels 1:1.
-            position: Position::from_u8(player.position),
+            // Match the table's canonical early-position naming (7/8-max UTG+2/UTG+1) across stats & lists.
+            position: Position::from_u8(canonical_table_position(hand, player)),
             hole_cards: player.hole_cards,
             hole_len: player.hole_len,
             combo_169,
