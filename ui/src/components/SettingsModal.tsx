@@ -1370,14 +1370,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Sparkles size={12} />
                 {busyStarter
                   ? tr('Создание...', 'Creating...')
-                  : tr('Установить стартовый попап (NLH)', 'Install Starter Popup (NLH)')}
+                  : tr('Установить базовый демо-шаблон (17 статов)', 'Install Basic Demo (17 stats)')}
               </button>
             </div>
             {popups.length === 0 ? (
               <div className="faint" style={{ fontSize: 12, padding: '6px 0' }}>
                 {tr(
-                  'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config или установите стартовый.',
-                  'No popups yet. Import .pdpack.json, H2N3 Config, or install the starter popup.'
+                  'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config, скачайте из Каталога или поставьте базовый демо-шаблон (17 статов).',
+                  'No popups yet. Import .pdpack.json, H2N3 Config, browse Catalog, or install the Basic Demo (17 stats).'
                 )}
               </div>
             ) : (

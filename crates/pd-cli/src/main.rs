@@ -26,8 +26,7 @@ use pd_server::importer::{
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
-    canonical_pack, default_registry, portrait_cubes_pack, query_stat_hands, DrilldownFilter,
-    HandSet, QueryFilter, StatEngine, Subject,
+    default_registry, query_stat_hands, DrilldownFilter, HandSet, QueryFilter, StatEngine, Subject,
 };
 use pd_storage::{
     default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
@@ -50,14 +49,6 @@ use std::time::Instant;
 struct Cli {
     #[command(subcommand)]
     command: Commands,
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
-enum StatPackArg {
-    #[value(name = "888")]
-    Pack888,
-    #[value(name = "hud102")]
-    Hud102,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, ValueEnum)]
@@ -162,16 +153,14 @@ enum Commands {
         json: bool,
     },
 
-    /// Compute stats for a player (or built-in 73-stat 888 pack / 102 HUD portrait cubes).
+    /// Compute core built-in stats (or explicit --stat-ids) for a player.
     Stats {
         db: PathBuf,
         #[arg(long)]
         player: String,
         #[arg(long)]
         room: Option<String>,
-        #[arg(long, value_enum)]
-        pack: Option<StatPackArg>,
-        /// Comma-separated list of specific stat IDs (overrides default list).
+        /// Comma-separated list of specific stat IDs (defaults to the minimal core summary).
         #[arg(long)]
         stat_ids: Option<String>,
         #[arg(long)]
@@ -1213,7 +1202,6 @@ async fn main() -> Result<()> {
             db,
             player,
             room,
-            pack,
             stat_ids,
             json,
         } => {
@@ -1229,39 +1217,22 @@ async fn main() -> Result<()> {
                     .collect();
                 (default_registry(), list)
             } else {
-                match pack {
-                    Some(StatPackArg::Pack888) => {
-                        let r = canonical_pack();
-                        let list = r.all_ids().into_iter().map(String::from).collect();
-                        (r, list)
-                    }
-                    Some(StatPackArg::Hud102) => {
-                        let p = portrait_cubes_pack();
-                        (p.registry, p.stat_keys)
-                    }
-                    None => {
-                        let r = default_registry();
-                        let list = vec![
-                            "HANDS",
-                            "VPIP",
-                            "PFR",
-                            "RFI",
-                            "THREEBET",
-                            "FOLD_TO_3BET",
-                            "CBET_FLOP",
-                            "FOLD_TO_CBET_FLOP",
-                            "WTSD",
-                            "WSD",
-                            "WWSF",
-                            "BB_PER_100",
-                            "EV_BB_PER_100",
-                        ]
-                        .into_iter()
-                        .map(String::from)
-                        .collect();
-                        (r, list)
-                    }
-                }
+                let r = default_registry();
+                let list = vec![
+                    "HANDS",
+                    "VPIP",
+                    "PFR",
+                    "RFI",
+                    "WTSD",
+                    "WSD",
+                    "WWSF",
+                    "BB_PER_100",
+                    "EV_BB_PER_100",
+                ]
+                .into_iter()
+                .map(String::from)
+                .collect();
+                (r, list)
             };
 
             let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -1685,8 +1656,16 @@ mod tests {
             &["pokerdesk", "rollback", "db.pddb", "3"],
             &["pokerdesk", "compact", "db.pddb"],
             &["pokerdesk", "verify-money", "hands.txt"],
-            &["pokerdesk", "stats", "db.pddb", "--player", "Hero", "--pack", "888"],
-            &["pokerdesk", "stats", "db.pddb", "--player", "Hero", "--pack", "hud102"],
+            &["pokerdesk", "stats", "db.pddb", "--player", "Hero"],
+            &[
+                "pokerdesk",
+                "stats",
+                "db.pddb",
+                "--player",
+                "Hero",
+                "--stat-ids",
+                "HANDS,VPIP,PFR,RFI_BTN",
+            ],
             &[
                 "pokerdesk",
                 "hands",
@@ -1716,6 +1695,11 @@ mod tests {
         assert!(
             Cli::try_parse_from(["pokerdesk", "import", "db.pddb", "hands.txt", "--no-ev"]).is_err(),
             "--no-ev flag MUST NOT exist; All-in EV is always ON"
+        );
+        // Verify --pack was removed (no opinionated 888/hud102 packs on CLI)
+        assert!(
+            Cli::try_parse_from(["pokerdesk", "stats", "db.pddb", "--player", "Hero", "--pack", "888"]).is_err(),
+            "--pack flag MUST NOT exist"
         );
     }
 }

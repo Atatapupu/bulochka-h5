@@ -580,30 +580,15 @@ pub async fn delete_popup(
 }
 
 // ============================================================================
-// Opt-in Open-Source Starter Popup (`POST /api/popups/starter`)
-// Built strictly from canonical open-source stats — NEVER auto-seeded!
+// Opt-in Minimal Starter Demo Popup (`POST /api/popups/starter`)
+// Built strictly from the 17 indisputable core stats — NEVER auto-seeded!
 // ============================================================================
 
 fn is_legacy_unedited_starter_popup(popup: &ImportedPopup) -> bool {
-    if popup.source_format != "starter_oss" || popup.pages.len() != 2 {
-        return false;
-    }
-    let p0 = &popup.pages[0];
-    if p0.id != "starter_preflop" || p0.cells.len() != 59 {
-        return false;
-    }
-    let mut has_rfi_utg = false;
-    let mut has_rfi_utg1 = false;
-    for c in &p0.cells {
-        if let ImportedCellKind::BoundStat { stat_key, .. } = &c.content {
-            if stat_key == "RFI_UTG" {
-                has_rfi_utg = true;
-            } else if stat_key == "RFI_UTG+1" {
-                has_rfi_utg1 = true;
-            }
-        }
-    }
-    has_rfi_utg && !has_rfi_utg1
+    popup.source_format == "starter_oss"
+        && popup.pages.len() == 2
+        && popup.pages[0].id == "starter_preflop"
+        && popup.pages[1].id == "starter_postflop"
 }
 
 pub(crate) fn maybe_upgrade_legacy_starter_popup_record(
@@ -634,11 +619,10 @@ pub(crate) fn maybe_upgrade_legacy_starter_popup_record(
 }
 
 pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
-    // Page 1: General & Preflop (compact, scannable, 100% canonical built-in stats)
-    let mut p1_cells = vec![
+    // Single clean demo page built strictly from the 17 indisputable core stats.
+    let mut cells = vec![
         starter_text(0, 0, 2, "Summary", true),
-        starter_text(0, 3, 2, "Preflop Core", true),
-        starter_text(0, 6, 2, "RFI by Position", true),
+        starter_text(0, 3, 2, "RFI by Position", true),
     ];
 
     let summary_rows = [
@@ -653,30 +637,12 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
     ];
     for (idx, (lbl, sid, metric)) in summary_rows.iter().enumerate() {
         let r = (idx + 1) as u32;
-        p1_cells.push(starter_text(r, 0, 1, lbl, false));
-        p1_cells.push(starter_stat(r, 1, sid, *metric));
-    }
-
-    let preflop_rows = [
-        ("RFI Total", "RFI"),
-        ("Steal (CO/BTN/SB)", "STEAL"),
-        ("Open Limp", "OPEN_LIMP"),
-        ("Cold Call", "COLD_CALL"),
-        ("3-Bet", "THREEBET"),
-        ("Fold to 3-Bet", "FOLD_TO_3BET"),
-        ("Call 3-Bet", "CALL_3BET"),
-        ("4-Bet", "FOURBET"),
-        ("BB Fold vs Steal", "BB_FOLD_VS_STEAL"),
-        ("BB Call vs Steal", "BB_CALL_VS_STEAL"),
-        ("BB 3-Bet vs Steal", "BB_3BET_VS_STEAL"),
-    ];
-    for (idx, (lbl, sid)) in preflop_rows.iter().enumerate() {
-        let r = (idx + 1) as u32;
-        p1_cells.push(starter_text(r, 3, 1, lbl, false));
-        p1_cells.push(starter_stat(r, 4, sid, None));
+        cells.push(starter_text(r, 0, 1, lbl, false));
+        cells.push(starter_stat(r, 1, sid, *metric));
     }
 
     let rfi_rows = [
+        ("RFI Total", "RFI"),
         ("UTG (9m)", "RFI_UTG"),
         ("UTG+1 (8m)", "RFI_UTG+1"),
         ("UTG+2 (7m)", "RFI_UTG+2"),
@@ -685,58 +651,21 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
         ("CO", "RFI_CO"),
         ("BTN", "RFI_BTN"),
         ("SB", "RFI_SB"),
-        ("Iso Raise", "ISO_RAISE"),
-        ("Squeeze", "SQUEEZE"),
-        ("Fold to 4-Bet", "FOLD_TO_4BET"),
     ];
     for (idx, (lbl, sid)) in rfi_rows.iter().enumerate() {
         let r = (idx + 1) as u32;
-        p1_cells.push(starter_text(r, 6, 1, lbl, false));
-        p1_cells.push(starter_stat(r, 7, sid, None));
-    }
-
-    // Page 2: Postflop C-Bet, Defense & Showdown
-    let mut p2_cells = vec![
-        starter_text(0, 0, 1, "Postflop Line", true),
-        starter_text(0, 1, 1, "F", true),
-        starter_text(0, 2, 1, "T", true),
-        starter_text(0, 3, 1, "R", true),
-    ];
-    let post_matrix = [
-        ("C-Bet", Some("CBET_FLOP"), Some("CBET_TURN"), Some("CBET_RIVER")),
-        ("C-Bet IP", Some("CBET_FLOP_IP"), Some("CBET_TURN_IP"), Some("CBET_RIVER_IP")),
-        ("C-Bet OOP", Some("CBET_FLOP_OOP"), Some("CBET_TURN_OOP"), Some("CBET_RIVER_OOP")),
-        ("Fold to C-Bet", Some("FOLD_TO_CBET_FLOP"), Some("FOLD_TO_CBET_TURN"), Some("FOLD_TO_CBET_RIVER")),
-        ("Call C-Bet", Some("CALL_CBET_FLOP"), Some("CALL_CBET_TURN"), Some("CALL_CBET_RIVER")),
-        ("Raise C-Bet", Some("RAISE_CBET_FLOP"), Some("RAISE_CBET_TURN"), Some("RAISE_CBET_RIVER")),
-        ("Donk Bet", Some("DONK_FLOP"), Some("DONK_TURN"), Some("DONK_RIVER")),
-        ("Check-Raise", Some("CHECK_RAISE_FLOP"), Some("CHECK_RAISE_TURN"), Some("CHECK_RAISE_RIVER")),
-        ("Fold vs Bet", Some("FOLD_VS_BET_FLOP"), Some("FOLD_VS_BET_TURN"), Some("FOLD_VS_BET_RIVER")),
-        ("Delayed C-Bet", None, Some("DELAYED_CBET_TURN"), None),
-        ("Bet vs Missed CB", Some("BET_VS_MISSED_CBET_FLOP"), Some("BET_VS_MISSED_CBET_TURN"), None),
-        ("Probe", None, Some("PROBE_TURN"), Some("PROBE_RIVER")),
-    ];
-    for (idx, (lbl, f, t, rv)) in post_matrix.iter().enumerate() {
-        let r = (idx + 1) as u32;
-        p2_cells.push(starter_text(r, 0, 1, lbl, false));
-        if let Some(sid) = f {
-            p2_cells.push(starter_stat(r, 1, sid, None));
-        }
-        if let Some(sid) = t {
-            p2_cells.push(starter_stat(r, 2, sid, None));
-        }
-        if let Some(sid) = rv {
-            p2_cells.push(starter_stat(r, 3, sid, None));
-        }
+        cells.push(starter_text(r, 3, 1, lbl, false));
+        cells.push(starter_stat(r, 4, sid, None));
     }
 
     ImportedPopup {
         source_format: "starter_oss".to_string(),
         id: "starter-nlh".to_string(),
         source_id: None,
-        name: "Starter Cash & MTT (NLH)".to_string(),
+        name: "Starter Demo (NLH)".to_string(),
         description: Some(
-            "Clean open-source starter popup built from canonical Hand2Note 5 stats.".to_string(),
+            "Minimal 17-stat demo popup (Overview & RFI). Import H2N3 Config, install a popup from the Community Catalog, or create your own stats in StatBuilder."
+                .to_string(),
         ),
         is_hud: false,
         was_encrypted: false,
@@ -744,34 +673,19 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
         tabs_placement: pd_h2n::PopupTabsPlacement::TopLeft,
         group_tabs_placement: BTreeMap::new(),
         tab_dividers_before: Vec::new(),
-        pages: vec![
-            ImportedPage {
-                id: "starter_preflop".to_string(),
-                title: "Overview & Preflop".to_string(),
-                path: "Overview & Preflop".to_string(),
-                tab_id: 1,
-                rows: 12,
-                cols: 8,
-                background: None,
-                theme: None,
-                layout: None,
-                panels: Vec::new(),
-                cells: p1_cells,
-            },
-            ImportedPage {
-                id: "starter_postflop".to_string(),
-                title: "Postflop & C-Bet".to_string(),
-                path: "Postflop & C-Bet".to_string(),
-                tab_id: 2,
-                rows: 13,
-                cols: 4,
-                background: None,
-                theme: None,
-                layout: None,
-                panels: Vec::new(),
-                cells: p2_cells,
-            },
-        ],
+        pages: vec![ImportedPage {
+            id: "starter_overview".to_string(),
+            title: "Overview & RFI".to_string(),
+            path: "Overview & RFI".to_string(),
+            tab_id: 1,
+            rows: 10,
+            cols: 5,
+            background: None,
+            theme: None,
+            layout: None,
+            panels: Vec::new(),
+            cells,
+        }],
         filters: BTreeMap::new(),
         expressions: BTreeMap::new(),
         sub_popups: BTreeMap::new(),

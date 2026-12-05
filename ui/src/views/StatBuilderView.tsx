@@ -154,42 +154,6 @@ const QUICK_STAT_PRESETS: QuickStatPreset[] = [
     actionKinds: ['raise'],
   },
   {
-    id: 'probe_turn',
-    labelRu: 'Probe Turn',
-    labelEn: 'Probe Turn',
-    nameRu: 'Проб-бет тёрна',
-    nameEn: 'Turn Probe Bet',
-    mode: 'plain',
-    scope: 'Turn',
-    positions: [],
-    potTypes: ['Srp'],
-    ipMode: 'oop',
-    isPfa: 'no',
-    lineAnchor: 'Suffix',
-    crossStreet: true,
-    steps: [
-      { actor: 'H', action: 'x', street: 'flop' },
-      { actor: 'PFA', action: 'x', street: 'flop' },
-    ],
-    actionKinds: ['bet'],
-  },
-  {
-    id: 'donk_river',
-    labelRu: 'Donk River',
-    labelEn: 'Donk River',
-    nameRu: 'Донк ривера',
-    nameEn: 'River Donk Bet',
-    mode: 'plain',
-    scope: 'River',
-    positions: [],
-    potTypes: [],
-    ipMode: 'oop',
-    isPfa: 'no',
-    lineAnchor: 'Suffix',
-    steps: [],
-    actionKinds: ['bet'],
-  },
-  {
     id: 'vpip_pfr_gap',
     labelRu: 'VPIP − PFR (Формула)',
     labelEn: 'VPIP − PFR (Formula)',
@@ -2844,7 +2808,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     className="pd-input"
                     value={exprSearch}
                     onChange={(e) => setExprSearch(e.target.value)}
-                    placeholder={tr('Поиск стата (CBET, 3BET, WTSD...)', 'Search stat (CBET, 3BET, WTSD...)')}
+                    placeholder={tr('Поиск стата (VPIP, PFR, RFI, свой...)', 'Search stat (VPIP, PFR, RFI, custom...)')}
                   />
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
                     {formulaCatalog.map((s) => (

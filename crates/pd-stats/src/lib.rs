@@ -8,7 +8,8 @@ pub mod query;
 pub mod vm;
 
 pub use builtin_pack::{
-    canonical_pack, default_registry, portrait_cubes_pack, PortraitCubesPack, PortraitGroup,
+    canonical_pack, core_builtin_pack, default_registry, is_core_builtin_stat_id,
+    portrait_cubes_pack, PortraitCubesPack, PortraitGroup, CORE_BUILTIN_STAT_IDS,
 };
 pub use custom_spec::{
     build_plain_stat_from_spec, compile_custom_stat_spec_into_registry,
@@ -6956,5 +6957,40 @@ mod tests {
         assert_eq!((res["WWSF"].actions, res["WWSF"].opps), (2, 5));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5061_core_builtin_pack_is_minimal_17_stats_without_postflop_or_allin_sd_slop() {
+        let core = core_builtin_pack();
+        assert_eq!(core.len(), 17);
+        assert_eq!(CORE_BUILTIN_STAT_IDS.len(), 17);
+        for &id in CORE_BUILTIN_STAT_IDS {
+            assert!(is_core_builtin_stat_id(id), "expected {id} in CORE_BUILTIN_STAT_IDS");
+            assert!(core.get(id).is_some(), "missing {id} in core_builtin_pack()");
+        }
+        assert!(is_core_builtin_stat_id("vpip"));
+        for removed in [
+            "CBET_FLOP",
+            "CBET_TURN",
+            "CBET_RIVER",
+            "DONK_FLOP",
+            "DONK_TURN",
+            "DONK_RIVER",
+            "PROBE_TURN",
+            "PROBE_RIVER",
+            "THREEBET",
+            "FOURBET",
+            "FIVEBET",
+            "WTSD_ALL_FLOPS",
+            "WSD_ALL",
+            "VPIP_H2N",
+            "LIMP_H2N",
+            "RFI_EP",
+            "STEAL",
+            "FOLD_TO_XR_FLOP",
+        ] {
+            assert!(!is_core_builtin_stat_id(removed), "{removed} must NOT be in CORE_BUILTIN_STAT_IDS");
+            assert!(core.get(removed).is_none(), "{removed} must NOT be in core_builtin_pack()");
+        }
     }
 }

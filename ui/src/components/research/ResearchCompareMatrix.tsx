@@ -52,12 +52,11 @@ const DEFAULT_CUSTOM_STATS: SelectedCustomStat[] = [
   { stat_id: 'VPIP', label: 'VPIP', popup_id: null, source_name: 'Каталог' },
   { stat_id: 'PFR', label: 'PFR', popup_id: null, source_name: 'Каталог' },
   { stat_id: 'RFI', label: 'RFI', popup_id: null, source_name: 'Каталог' },
-  { stat_id: 'THREEBET', label: '3-Bet', popup_id: null, source_name: 'Каталог' },
-  { stat_id: 'CBET_FLOP', label: 'CBet Flop', popup_id: null, source_name: 'Каталог' },
-  { stat_id: 'FOLD_TO_CBET_FLOP', label: 'Fold vs CBet F', popup_id: null, source_name: 'Каталог' },
   { stat_id: 'WWSF', label: 'WWSF', popup_id: null, source_name: 'Каталог' },
   { stat_id: 'WTSD', label: 'WTSD', popup_id: null, source_name: 'Каталог' },
   { stat_id: 'WSD', label: 'W$SD', popup_id: null, source_name: 'Каталог' },
+  { stat_id: 'BB_PER_100', label: 'bb/100', popup_id: null, source_name: 'Каталог' },
+  { stat_id: 'EV_BB_PER_100', label: 'EV bb/100', popup_id: null, source_name: 'Каталог' },
 ];
 
 const MAX_COMPARE_STATS = 150;
@@ -69,66 +68,35 @@ interface MatrixSubject {
   spec: SubjectSpec;
 }
 
-type StatPresetId = 'core' | 'preflop' | 'postflop' | 'custom';
+type StatPresetId = 'core' | 'rfi' | 'custom';
 
 const STAT_PRESETS: Record<Exclude<StatPresetId, 'custom'>, { label: string; stats: ResearchCompareStatReq[] }> = {
   core: {
-    label: 'Ядро (14)',
+    label: 'База (9)',
     stats: [
+      { stat_id: 'HANDS', label: 'Hands' },
       { stat_id: 'VPIP', label: 'VPIP' },
       { stat_id: 'PFR', label: 'PFR' },
       { stat_id: 'RFI', label: 'RFI' },
-      { stat_id: 'THREEBET', label: '3-Bet' },
-      { stat_id: 'FOLD_TO_3BET', label: 'Fold vs 3-Bet' },
-      { stat_id: 'FOURBET', label: '4-Bet' },
-      { stat_id: 'CBET_FLOP', label: 'CBet Flop' },
-      { stat_id: 'CBET_TURN', label: 'CBet Turn' },
-      { stat_id: 'FOLD_TO_CBET_FLOP', label: 'Fold vs CBet F' },
-      { stat_id: 'CHECK_RAISE_FLOP', label: 'Check-Raise F' },
       { stat_id: 'WWSF', label: 'WWSF' },
       { stat_id: 'WTSD', label: 'WTSD' },
       { stat_id: 'WSD', label: 'W$SD' },
       { stat_id: 'BB_PER_100', label: 'bb/100' },
+      { stat_id: 'EV_BB_PER_100', label: 'EV bb/100' },
     ],
   },
-  preflop: {
-    label: 'Префлоп (14)',
+  rfi: {
+    label: 'RFI (9)',
     stats: [
-      { stat_id: 'VPIP', label: 'VPIP' },
-      { stat_id: 'PFR', label: 'PFR' },
-      { stat_id: 'RFI', label: 'RFI' },
-      { stat_id: 'OPEN_LIMP', label: 'Open Limp' },
-      { stat_id: 'STEAL', label: 'Steal' },
-      { stat_id: 'COLD_CALL', label: 'Cold Call' },
-      { stat_id: 'THREEBET', label: '3-Bet' },
-      { stat_id: 'SQUEEZE', label: 'Squeeze' },
-      { stat_id: 'FOLD_TO_3BET', label: 'Fold vs 3-Bet' },
-      { stat_id: 'CALL_3BET', label: 'Call 3-Bet' },
-      { stat_id: 'FOURBET', label: '4-Bet' },
-      { stat_id: 'BB_FOLD_VS_STEAL', label: 'BB Fold vs Steal' },
-      { stat_id: 'BB_3BET_VS_STEAL', label: 'BB 3-Bet vs Steal' },
-      { stat_id: 'SB_3BET_VS_STEAL', label: 'SB 3-Bet vs Steal' },
-    ],
-  },
-  postflop: {
-    label: 'Постфлоп (16)',
-    stats: [
-      { stat_id: 'CBET_FLOP_IP', label: 'CBet F IP' },
-      { stat_id: 'CBET_FLOP_OOP', label: 'CBet F OOP' },
-      { stat_id: 'CBET_TURN', label: 'CBet Turn' },
-      { stat_id: 'CBET_RIVER', label: 'CBet River' },
-      { stat_id: 'DELAYED_CBET_TURN', label: 'Delay CBet T' },
-      { stat_id: 'FOLD_TO_CBET_FLOP', label: 'Fold vs CBet F' },
-      { stat_id: 'CALL_CBET_FLOP', label: 'Call CBet F' },
-      { stat_id: 'RAISE_CBET_FLOP', label: 'Raise CBet F' },
-      { stat_id: 'FOLD_TO_CBET_TURN', label: 'Fold vs CBet T' },
-      { stat_id: 'CHECK_RAISE_FLOP', label: 'Check-Raise F' },
-      { stat_id: 'DONK_FLOP', label: 'Donk Flop' },
-      { stat_id: 'PROBE_TURN', label: 'Probe Turn' },
-      { stat_id: 'BET_VS_MISSED_CBET_FLOP', label: 'Float Flop' },
-      { stat_id: 'WWSF', label: 'WWSF' },
-      { stat_id: 'WTSD', label: 'WTSD' },
-      { stat_id: 'WSD', label: 'W$SD' },
+      { stat_id: 'RFI', label: 'RFI Total' },
+      { stat_id: 'RFI_UTG', label: 'RFI UTG' },
+      { stat_id: 'RFI_UTG+1', label: 'RFI UTG+1' },
+      { stat_id: 'RFI_UTG+2', label: 'RFI UTG+2' },
+      { stat_id: 'RFI_LJ', label: 'RFI LJ' },
+      { stat_id: 'RFI_HJ', label: 'RFI HJ' },
+      { stat_id: 'RFI_CO', label: 'RFI CO' },
+      { stat_id: 'RFI_BTN', label: 'RFI BTN' },
+      { stat_id: 'RFI_SB', label: 'RFI SB' },
     ],
   },
 };
@@ -1217,7 +1185,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         <div className="cmp-controls-row">
           <span className="cmp-bar-label">{tr('Статы:', 'Stats:')}</span>
           <div className="pd-seg" role="group" aria-label={tr('Набор статов', 'Stat set')}>
-            {(['core', 'preflop', 'postflop'] as const).map((pid) => (
+            {(['core', 'rfi'] as const).map((pid) => (
               <button
                 key={pid}
                 type="button"
@@ -1229,10 +1197,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 }}
               >
                 {pid === 'core'
-                  ? tr('Ядро (14)', 'Core (14)')
-                  : pid === 'preflop'
-                    ? tr('Префлоп (14)', 'Preflop (14)')
-                    : tr('Постфлоп (16)', 'Postflop (16)')}
+                  ? tr('База (9)', 'Core (9)')
+                  : tr('RFI (9)', 'RFI (9)')}
               </button>
             ))}
             <button

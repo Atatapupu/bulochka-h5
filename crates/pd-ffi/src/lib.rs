@@ -26,13 +26,14 @@ use pd_model::{
     Room, Street, UNIT_SCALE,
 };
 use pd_stats::{
-    build_plain_stat_from_spec, canonical_pack, compile_custom_stat_spec_into_registry_with_group,
+    build_plain_stat_from_spec, compile_custom_stat_spec_into_registry_with_group,
     compile_custom_stats_two_pass_with_groups, compute_cell_distribution_cancellable,
-    compute_cell_distribution_with_hands_cancellable, default_registry, portrait_cubes_pack,
-    query_stat_hands_cancellable, query_stat_hands_with_minus_set_cancellable,
-    CellDistributionRequest, CustomStatStoredSpec, DrilldownFilter, ExpressionBuilderSpec,
-    ExpressionStatDef, HandSet, InlineDrilldownSpec, PlainBuilderSpec, QueryFilter, SizingBasis,
-    StatDef, StatEngine, StatRegistry, StatValueMode, Subject, CANONICAL_NUMERIC_FIELDS,
+    compute_cell_distribution_with_hands_cancellable, core_builtin_pack, default_registry,
+    is_core_builtin_stat_id, portrait_cubes_pack, query_stat_hands_cancellable,
+    query_stat_hands_with_minus_set_cancellable, CellDistributionRequest, CustomStatStoredSpec,
+    DrilldownFilter, ExpressionBuilderSpec, ExpressionStatDef, HandSet, InlineDrilldownSpec,
+    PlainBuilderSpec, QueryFilter, SizingBasis, StatDef, StatEngine, StatRegistry, StatValueMode,
+    Subject, CANONICAL_NUMERIC_FIELDS, CORE_BUILTIN_STAT_IDS,
 };
 use pd_storage::{default_global_config_path, AliasRecord, CustomStatRecord, Database, GlobalConfigStore};
 use serde_json::Value;
@@ -1760,11 +1761,11 @@ fn resolve_config_path_opt(req: Option<&Value>) -> PathBuf {
     default_global_config_path()
 }
 
-fn merge_config_and_popup_into_registry(
+fn merge_config_and_popup_into_registry_with_extras(
     reg: &mut StatRegistry,
     cfg: &GlobalConfigStore,
     req: Option<&Value>,
-) -> Result<Option<CompiledPopupBundle>, String> {
+) -> Result<(Option<CompiledPopupBundle>, std::collections::HashSet<String>), String> {
     let popup_rec = req.and_then(|r| {
         if let Some(pid) = r.get("popup_id").and_then(|v| v.as_i64()) {
             cfg.get_popup(pid).ok().flatten()
@@ -1793,14 +1794,32 @@ fn merge_config_and_popup_into_registry(
         reg.merge_from(&bundle.registry);
         compiled_bundle = Some(bundle);
     }
+    let mut extra_ids = std::collections::HashSet::new();
+    if let Some(ref bundle) = compiled_bundle {
+        for bid in bundle.registry.all_ids() {
+            extra_ids.insert(bid.to_ascii_lowercase());
+        }
+    }
     if let Ok(customs) = cfg.list_custom_stats(None) {
+        for rec in &customs {
+            extra_ids.insert(rec.stat_id.to_ascii_lowercase());
+        }
         let triples: Vec<(&str, &str, &str)> = customs
             .iter()
             .map(|r| (r.stat_id.as_str(), r.category.as_str(), r.spec_json.as_str()))
             .collect();
         compile_custom_stats_two_pass_with_groups(reg, &triples);
     }
-    Ok(compiled_bundle)
+    Ok((compiled_bundle, extra_ids))
+}
+
+fn merge_config_and_popup_into_registry(
+    reg: &mut StatRegistry,
+    cfg: &GlobalConfigStore,
+    req: Option<&Value>,
+) -> Result<Option<CompiledPopupBundle>, String> {
+    let (bundle, _) = merge_config_and_popup_into_registry_with_extras(reg, cfg, req)?;
+    Ok(bundle)
 }
 
 fn build_registry_with_store(
@@ -1812,17 +1831,25 @@ fn build_registry_with_store(
     Ok(reg)
 }
 
-fn merge_custom_stats_from_config(
+fn merge_custom_stats_from_config_with_extras(
     reg: &mut StatRegistry,
     req: &Value,
-) -> Result<Option<CompiledPopupBundle>, String> {
+) -> Result<(Option<CompiledPopupBundle>, std::collections::HashSet<String>), String> {
     let cfg_path = resolve_config_path_opt(Some(req));
     let Some(cfg) = GlobalConfigStore::open_readonly_if_exists(&cfg_path)
         .map_err(|e| format!("open config failed: {e}"))?
     else {
-        return Ok(None);
+        return Ok((None, std::collections::HashSet::new()));
     };
-    merge_config_and_popup_into_registry(reg, &cfg, Some(req))
+    merge_config_and_popup_into_registry_with_extras(reg, &cfg, Some(req))
+}
+
+fn merge_custom_stats_from_config(
+    reg: &mut StatRegistry,
+    req: &Value,
+) -> Result<Option<CompiledPopupBundle>, String> {
+    let (bundle, _) = merge_custom_stats_from_config_with_extras(reg, req)?;
+    Ok(bundle)
 }
 
 fn impl_eval_stats_json(
@@ -1867,10 +1894,10 @@ fn impl_eval_stats_json(
         .map(|s| s.to_ascii_lowercase());
 
     let (mut reg, owned_ids): (pd_stats::StatRegistry, Vec<String>) = match pack.as_deref() {
-        Some("888") | Some("canonical") => {
-            let r = canonical_pack();
+        Some("core") | Some("builtin") => {
+            let r = core_builtin_pack();
             let ids = if req_stat_ids.is_empty() {
-                r.all_ids().into_iter().map(String::from).collect()
+                CORE_BUILTIN_STAT_IDS.iter().map(|s| (*s).to_string()).collect()
             } else {
                 req_stat_ids
             };
@@ -1893,8 +1920,6 @@ fn impl_eval_stats_json(
                     "VPIP".into(),
                     "PFR".into(),
                     "RFI".into(),
-                    "THREEBET".into(),
-                    "CBET_FLOP".into(),
                     "WTSD".into(),
                     "WSD".into(),
                     "WWSF".into(),
@@ -2907,13 +2932,18 @@ pub extern "C" fn pd_stats_catalog_json(req_json: *const c_char) -> *mut c_char 
             Err(e) => return err_json(e),
         };
         let mut reg = default_registry();
-        let popup_bundle = match merge_custom_stats_from_config(&mut reg, &req) {
-            Ok(b) => b,
-            Err(e) => return err_json(e),
-        };
+        let (popup_bundle, allowed_extra_ids) =
+            match merge_custom_stats_from_config_with_extras(&mut reg, &req) {
+                Ok(b) => b,
+                Err(e) => return err_json(e),
+            };
 
-        let mut stats = Vec::with_capacity(reg.len());
+        let mut stats = Vec::with_capacity(CORE_BUILTIN_STAT_IDS.len() + allowed_extra_ids.len());
         for id in reg.all_ids() {
+            if !is_core_builtin_stat_id(id) && !allowed_extra_ids.contains(&id.to_ascii_lowercase())
+            {
+                continue;
+            }
             if let Some(def) = reg.get(id) {
                 let mut entry = match def {
                     StatDef::Plain(p) => {
@@ -4326,13 +4356,21 @@ mod tests {
         let cfg_s = cfg_path.display().to_string();
 
         unsafe {
-            // 1. Catalog before any custom stat
+            // 1. Catalog before any custom stat: ONLY the 17 minimal core stats (no postflop/3bet slop)
             let cat0 = take_json(pd_stats_catalog_json(
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
             assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 82);
-            assert!(cat0["stats"].as_array().unwrap().iter().any(|s| s["id"] == "VPIP"));
+            let cat0_stats = cat0["stats"].as_array().unwrap();
+            assert_eq!(cat0_stats.len(), 17, "expected 17 minimal core stats, got {}", cat0_stats.len());
+            assert!(cat0_stats.iter().any(|s| s["id"] == "VPIP"));
+            for slop in ["CBET_FLOP", "PROBE_RIVER", "DONK_TURN", "THREEBET", "WTSD_ALL_FLOPS", "WSD_ALL"] {
+                assert!(
+                    !cat0_stats.iter().any(|s| s["id"] == slop),
+                    "{slop} must NOT appear in pd_stats_catalog_json"
+                );
+            }
 
             // 2. Preview plain stat (all-in OR-union works + sample hands)
             let prev = take_json(pd_preview_stat_json(

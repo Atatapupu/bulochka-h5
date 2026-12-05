@@ -12698,25 +12698,40 @@ Total pot $1.00 | Rake $0.00
         }
 
         let has_id = |needle: &str| stats.iter().any(|s| s["id"].as_str() == Some(needle));
-        for canonical_expected in [
-            "CUSTOM_EXPLOIT_STAT",
-            "VPIP",
-            "THREEBET",
+        assert_eq!(
+            stats.len(),
+            pd_stats::CORE_BUILTIN_STAT_IDS.len() + 1,
+            "public /api/stats/catalog must expose ONLY the 17 minimal core stats + custom stats"
+        );
+        for core_expected in pd_stats::CORE_BUILTIN_STAT_IDS {
+            assert!(
+                has_id(core_expected),
+                "expected core stat {core_expected} in GET /api/stats/catalog"
+            );
+        }
+        assert!(has_id("CUSTOM_EXPLOIT_STAT"), "expected custom stat in GET /api/stats/catalog");
+
+        for excluded in [
+            "PROBE_RIVER",
+            "PROBE_TURN",
+            "DONK_TURN",
+            "DONK_RIVER",
+            "DONK_FLOP",
+            "CBET_FLOP",
+            "CBET_RIVER",
             "FOLD_TO_CBET_FLOP",
             "FOLD_TO_CBET_TURN",
             "FOLD_TO_CBET_RIVER",
-            "CBET_RIVER",
-            "WSD",
+            "THREEBET",
+            "FOURBET",
+            "WTSD_ALL_FLOPS",
+            "WSD_ALL",
+            "VPIP_H2N",
+            "LIMP_H2N",
+            "RFI_EP",
+            "STEAL",
             "BET_FLOP",
             "FOLD_TO_RAISE_FLOP",
-            "RFI_EP",
-        ] {
-            assert!(
-                has_id(canonical_expected),
-                "expected {canonical_expected} in GET /api/stats/catalog"
-            );
-        }
-        for alias_excluded in [
             "Fold to CBet",
             "Fold to DBarrel",
             "Fold to TBarrel",
@@ -12725,8 +12740,8 @@ Total pot $1.00 | Rake $0.00
             "W$SD",
         ] {
             assert!(
-                !has_id(alias_excluded),
-                "redundant portrait-cubes alias '{alias_excluded}' must not clutter GET /api/stats/catalog"
+                !has_id(excluded),
+                "slop/legacy stat '{excluded}' must NOT clutter GET /api/stats/catalog"
             );
         }
 
@@ -13228,15 +13243,26 @@ Seat 3: VillBB (big blind) folded on the River
             assert_eq!(rw.delete_bulochka_sent_hands_for_upload("err_up_1").unwrap(), 1);
         }
 
-        // Verify legacy starter popup auto-upgrades to 8 RFI positions (`RFI_UTG+1`, `RFI_UTG+2`)
+        // Verify legacy 2-page starter popup auto-upgrades to clean 1-page Starter Demo (17 core stats, NO postflop slop)
         let pops = http_request(addr, "GET", "/api/popups", None).await;
         assert_eq!(pops.status, 200);
         let starter_id = pops.json()["popups"][0]["popup_id"].as_i64().unwrap();
         let pop_detail = http_request(addr, "GET", &format!("/api/popups/{starter_id}"), None).await;
         assert_eq!(pop_detail.status, 200);
-        let p0_cells = pop_detail.json()["pages"][0]["cells"].as_array().unwrap().clone();
+        let pop_j = pop_detail.json();
+        assert_eq!(pop_j["name"], "Starter Demo (NLH)");
+        let pages = pop_j["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0]["id"], "starter_overview");
+        let p0_cells = pages[0]["cells"].as_array().unwrap().clone();
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+1"));
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+2"));
+        for removed in ["DONK_TURN", "PROBE_RIVER", "THREEBET", "CBET_FLOP"] {
+            assert!(
+                !p0_cells.iter().any(|c| c["stat_id"] == removed),
+                "starter demo must NOT include {removed}"
+            );
+        }
 
         // Verify editing a starter popup switches its source to "custom" and preserves edits
         let mut raw_pop = http_request(addr, "GET", &format!("/api/popups/{starter_id}/raw"), None).await.json();

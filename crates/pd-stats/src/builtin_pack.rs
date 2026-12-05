@@ -1,7 +1,7 @@
 use crate::query::QueryFilter;
 use crate::vm::{
     pos_bit, ActionMask, CmpOp, ExpressionStatDef, HeroPrevMatch, LineAnchor, LinePattern,
-    NumericField, PlainStatDef, PotType, Pred, StatRegistry, StatScope, StreetLineMatch,
+    NumericField, PlainStatDef, PotType, Pred, StatDef, StatRegistry, StatScope, StreetLineMatch,
     StreetRole, BLINDS_POS_MASK, STEAL_POS_MASK,
 };
 use pd_model::{GameFormat, Position, Street};
@@ -351,8 +351,37 @@ impl BuiltinPreds {
     }
 }
 
-/// Build the full **canonical stat pack**
-/// (73+ exact hh888 stats + complete postflop/3bet branch closure, EV bb/100, Cash/MTT/PKO, IP/OOP).
+/// Minimal 17 indisputable built-in stats exposed in the public catalog and Starter Demo.
+/// Everything else (postflop/preflop trees, spot lines, formulas) is created by the user or
+/// imported from H2N3 Config / Community Catalog `.pdpack.json`.
+pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
+    "HANDS",
+    "VPIP",
+    "PFR",
+    "BB_PER_100",
+    "EV_BB_PER_100",
+    "WTSD",
+    "WSD",
+    "WWSF",
+    "RFI",
+    "RFI_UTG",
+    "RFI_UTG+1",
+    "RFI_UTG+2",
+    "RFI_LJ",
+    "RFI_HJ",
+    "RFI_CO",
+    "RFI_BTN",
+    "RFI_SB",
+];
+
+pub fn is_core_builtin_stat_id(id: &str) -> bool {
+    CORE_BUILTIN_STAT_IDS
+        .iter()
+        .any(|core| id.eq_ignore_ascii_case(core))
+}
+
+/// Internal legacy regression pack — NOT exposed as public built-in catalog.
+/// Call [`core_builtin_pack`] for the minimal 17 public built-in stats.
 pub fn canonical_pack() -> StatRegistry {
     let p = BuiltinPreds::new();
     let mut reg = StatRegistry::new();
@@ -2013,7 +2042,23 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     }
 }
 
-/// Combined default registry containing all 73+ canonical stats AND all 102 `portrait-cubes` HUD axes.
+/// Build the **minimal 17-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
+pub fn core_builtin_pack() -> StatRegistry {
+    let canon = canonical_pack();
+    let mut core = StatRegistry::new();
+    for &id in CORE_BUILTIN_STAT_IDS {
+        if let Some(def) = canon.get(id) {
+            match def {
+                StatDef::Plain(p) => core.register_plain(p.clone()),
+                StatDef::Expression(e) => core.register_expression(e.clone()),
+            }
+        }
+    }
+    core
+}
+
+/// Combined internal legacy/AntiFraud lookup registry (NOT the public UI catalog).
+/// Preserves legacy saved popups and AntiFraud axes; public catalogs filter to [`CORE_BUILTIN_STAT_IDS`].
 pub fn default_registry() -> StatRegistry {
     let mut reg = portrait_cubes_pack().registry;
     // Canonical pack takes precedence on shared names (e.g. VPIP/PFR/RFI/WTSD/WWSF/LIMP/SQUEEZE)

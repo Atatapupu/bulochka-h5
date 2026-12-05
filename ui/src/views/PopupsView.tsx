@@ -3399,8 +3399,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <h3>{tr('Попапы не подключены', 'No Popups Installed')}</h3>
                     <p>
                       {tr(
-                        'Создайте попап, установите стартовый, импортируйте .pdpack.json или подключите Hand2Note 3.',
-                        'Create a popup, install the starter, import .pdpack.json, or connect Hand2Note 3.'
+                        'Подключите готовый попап из Каталога, импортируйте Hand2Note 3 Config / .pdpack.json или создайте свой. Демо-шаблон содержит только 17 базовых статов.',
+                        'Install a community popup from Catalog, import Hand2Note 3 Config / .pdpack.json, or build your own. Basic Demo contains only 17 core stats.'
                       )}
                     </p>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
@@ -3432,7 +3432,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                         <Sparkles size={15} />
                         {creatingStarter
                           ? tr('Установка...', 'Installing...')
-                          : tr('Установить стартовый попап (NLH)', 'Install Starter Popup (NLH)')}
+                          : tr('Установить базовый демо-шаблон (17 статов)', 'Install Basic Demo (17 stats)')}
                       </button>
                       <button
                         type="button"

@@ -571,9 +571,8 @@ export function buildTemplatePopup(
 
   if (kind === 'blocks') {
     const cells: RawPopupCell[] = [
-      makeTextCell(0, 0, en ? 'General' : 'Общие', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
-      makeTextCell(0, 3, en ? 'Preflop' : 'Префлоп', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
-      makeTextCell(0, 6, en ? 'Postflop' : 'Постфлоп', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(0, 0, en ? 'Summary' : 'Общие', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
+      makeTextCell(0, 3, en ? 'RFI by Position' : 'RFI по позициям', { colSpan: 2, style: EDITOR_STYLE_PRESETS.header() }),
     ];
     const colA: Array<[string, string, string | null, PopupColorRange[]?]> = [
       ['Hands', 'HANDS', 'count'],
@@ -600,48 +599,34 @@ export function buildTemplatePopup(
       );
     });
     const colB: Array<[string, string]> = [
-      ['RFI', 'RFI'],
-      ['3-Bet', 'THREEBET'],
-      ['Fold to 3B', 'FOLD_TO_3BET'],
-      ['Call 3B', 'CALL_3BET'],
-      ['4-Bet', 'FOURBET'],
-      ['Fold to 4B', 'FOLD_TO_4BET'],
-      ['Cold Call', 'COLD_CALL'],
-      ['Squeeze', 'SQUEEZE'],
+      ['RFI Total', 'RFI'],
+      ['UTG (9m)', 'RFI_UTG'],
+      ['UTG+1 (8m)', 'RFI_UTG+1'],
+      ['UTG+2 (7m)', 'RFI_UTG+2'],
+      ['LJ (6m)', 'RFI_LJ'],
+      ['HJ', 'RFI_HJ'],
+      ['CO', 'RFI_CO'],
+      ['BTN', 'RFI_BTN'],
+      ['SB', 'RFI_SB'],
     ];
     colB.forEach(([lbl, key], idx) => {
       const r = idx + 1;
       cells.push(makeTextCell(r, 3, lbl));
       cells.push(makeBoundStatCell(r, 4, key, { label: lbl }));
     });
-    const colC: Array<[string, string]> = [
-      ['CBet F', 'CBET_FLOP'],
-      ['CBet T', 'CBET_TURN'],
-      ['CBet R', 'CBET_RIVER'],
-      ['Fold vs CB F', 'FOLD_TO_CBET_FLOP'],
-      ['Fold vs CB T', 'FOLD_TO_CBET_TURN'],
-      ['Check-Raise F', 'CHECK_RAISE_FLOP'],
-      ['Donk F', 'DONK_FLOP'],
-      ['Probe T', 'PROBE_TURN'],
-    ];
-    colC.forEach(([lbl, key], idx) => {
-      const r = idx + 1;
-      cells.push(makeTextCell(r, 6, lbl));
-      cells.push(makeBoundStatCell(r, 7, key, { label: lbl }));
-    });
-    const overviewTitle = en ? 'Overview' : 'Обзор';
+    const overviewTitle = en ? 'Basic Overview' : 'Базовый обзор';
     pages.push({
       id: 'page_1',
       title: overviewTitle,
       path: overviewTitle,
       tab_id: 1,
       rows: 10,
-      cols: 8,
+      cols: 5,
       cells,
     });
   } else if (kind === 'table') {
     const cells: RawPopupCell[] = [
-      makeTextCell(0, 0, en ? 'Postflop by Street' : 'Постфлоп по улицам', {
+      makeTextCell(0, 0, en ? 'Street Grid (Custom)' : 'Таблица по улицам (своя)', {
         colSpan: 4,
         style: EDITOR_STYLE_PRESETS.header(),
       }),
@@ -650,46 +635,31 @@ export function buildTemplatePopup(
       makeTextCell(1, 2, 'Turn', { style: EDITOR_STYLE_PRESETS.header() }),
       makeTextCell(1, 3, 'River', { style: EDITOR_STYLE_PRESETS.header() }),
     ];
-    const rows: Array<[string, string | null, string | null, string | null]> = [
-      ['C-Bet', 'CBET_FLOP', 'CBET_TURN', 'CBET_RIVER'],
-      ['C-Bet IP', 'CBET_FLOP_IP', 'CBET_TURN_IP', 'CBET_RIVER_IP'],
-      ['C-Bet OOP', 'CBET_FLOP_OOP', 'CBET_TURN_OOP', 'CBET_RIVER_OOP'],
-      ['Fold vs C-Bet', 'FOLD_TO_CBET_FLOP', 'FOLD_TO_CBET_TURN', 'FOLD_TO_CBET_RIVER'],
-      ['Call C-Bet', 'CALL_CBET_FLOP', 'CALL_CBET_TURN', 'CALL_CBET_RIVER'],
-      ['Raise C-Bet', 'RAISE_CBET_FLOP', 'RAISE_CBET_TURN', 'RAISE_CBET_RIVER'],
-      ['Check-Raise', 'CHECK_RAISE_FLOP', 'CHECK_RAISE_TURN', 'CHECK_RAISE_RIVER'],
-      ['Donk Bet', 'DONK_FLOP', 'DONK_TURN', 'DONK_RIVER'],
-    ];
-    rows.forEach(([lbl, f, t, rv], idx) => {
-      const r = idx + 2;
-      cells.push(makeTextCell(r, 0, lbl));
-      if (f) cells.push(makeBoundStatCell(r, 1, f, { label: `${lbl} Flop` }));
-      if (t) cells.push(makeBoundStatCell(r, 2, t, { label: `${lbl} Turn` }));
-      if (rv) cells.push(makeBoundStatCell(r, 3, rv, { label: `${lbl} River` }));
-    });
-    const streetsTitle = en ? 'Streets' : 'По улицам';
+    for (let i = 0; i < 6; i += 1) {
+      const r = i + 2;
+      const lbl = en ? `Spot ${i + 1}` : `Спот ${i + 1}`;
+      cells.push(makeTextCell(r, 0, lbl, { style: EDITOR_STYLE_PRESETS.label() }));
+    }
+    const streetsTitle = en ? 'Street Grid' : 'По улицам';
     pages.push({
       id: 'page_1',
       title: streetsTitle,
       path: streetsTitle,
       tab_id: 1,
-      rows: 10,
+      rows: 8,
       cols: 4,
       cells,
     });
   } else if (kind === 'matrix') {
-    const positions = ['UTG', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
-    const rfiKeys = ['RFI_UTG', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null];
+    const positions = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+    const rfiKeys = ['RFI_UTG', 'RFI_UTG+1', 'RFI_UTG+2', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null];
     const cells: RawPopupCell[] = [
       makeTextCell(0, 0, en ? 'Positions' : 'Позиции', {
-        colSpan: 8,
+        colSpan: 10,
         style: EDITOR_STYLE_PRESETS.header(),
       }),
       makeTextCell(1, 0, en ? 'Position' : 'Позиция', { style: EDITOR_STYLE_PRESETS.header() }),
       makeTextCell(2, 0, 'RFI'),
-      makeTextCell(3, 0, 'BB Fold vs Steal'),
-      makeTextCell(4, 0, 'BB Call vs Steal'),
-      makeTextCell(5, 0, 'BB 3B vs Steal'),
     ];
     positions.forEach((pos, idx) => {
       const c = idx + 1;
@@ -699,9 +669,11 @@ export function buildTemplatePopup(
         cells.push(makeBoundStatCell(2, c, key, { label: `RFI ${pos}` }));
       }
     });
-    cells.push(makeBoundStatCell(3, 7, 'BB_FOLD_VS_STEAL', { label: 'BB Fold vs Steal' }));
-    cells.push(makeBoundStatCell(4, 7, 'BB_CALL_VS_STEAL', { label: 'BB Call vs Steal' }));
-    cells.push(makeBoundStatCell(5, 7, 'BB_3BET_VS_STEAL', { label: 'BB 3B vs Steal' }));
+    for (let i = 0; i < 3; i += 1) {
+      const r = i + 3;
+      const lbl = en ? `Spot ${i + 1}` : `Спот ${i + 1}`;
+      cells.push(makeTextCell(r, 0, lbl, { style: EDITOR_STYLE_PRESETS.label() }));
+    }
     const posTitle = en ? 'Positions' : 'Позиции';
     pages.push({
       id: 'page_1',
@@ -709,7 +681,7 @@ export function buildTemplatePopup(
       path: posTitle,
       tab_id: 1,
       rows: 6,
-      cols: 8,
+      cols: 10,
       cells,
     });
   } else {

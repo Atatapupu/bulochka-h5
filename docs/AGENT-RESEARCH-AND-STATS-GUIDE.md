@@ -44,7 +44,8 @@
   - один игрок: `{ "kind": "player", "player_id": 123 }`
   - алиас / когорта: `{ "kind": "alias", "alias_id": 1 }` или `{ "kind": "cohort", "cohort_id": 1 }`
   - фильтр румов: `{ "kind": "room", "rooms": ["Poker888", "PokerStars"] }`
-- **Сначала сверяй ID статов:** встроенные и кастомные ID (например `CBET_FLOP`, `CBET_FLOP_IP`, `VPIP`, `PFR`) проверяй через `stats_catalog()` / `GET /api/stats/catalog`, а точную логику/AST любого стата — через `GET /api/stats/def/{stat_id}` (`?popup_id=`). Несуществующий ID вернёт ошибку.
+- **Минимум встроенных статов (17 штук) — всё остальное создаётся явно:** встроенный каталог (`stats_catalog()` / `GET /api/stats/catalog`) намеренно ограничен **17 базовыми статами** (`HANDS`, `VPIP`, `PFR`, `BB_PER_100`, `EV_BB_PER_100`, `WTSD`, `WSD`, `WWSF`, `RFI` и 8 позиций `RFI_UTG`..`RFI_SB`). Все постфлоп- и префлоп-линии (`3-Bet`, `4-Bet`, `C-Bet`, `Donk`, `Probe`, `XXB`, сплиты по типам банков `SRP`/`3BP` и т.д.) создаются явно под свою задачу через кастомные `plain`/`expression` спецификации, импорт H2N3 Config или попапы из Каталога сообщества.
+- **Сверяй ID статов:** список доступных базовых, кастомных и импортированных ID (например `VPIP`, `PFR`, `RFI_BTN` или ваши кастомные статы) проверяй через `stats_catalog()` / `GET /api/stats/catalog`, а точную логику/AST любого стата — через `GET /api/stats/def/{stat_id}` (`?popup_id=`). Несуществующий ID вернёт ошибку.
 - **Raw scan vs QueryFilter:**
   - `db.scan_hands_raw(..., game_type=0)` использует константы из `bindings/python/pokerdesk.py`: `POS_*` (`POS_UNK..POS_BTN`), `ROOM_*` (`ROOM_POKER888..ROOM_CLAWPOKER`), `GAME_*` (`GAME_NLH=0..GAME_SHORT_DECK=4`), `FORMAT_*`, `CURRENCY_*`, `STREET_*`, `ACTION_*`, а также битовые маски `EV_FLAG_*`, `HAND_FLAG_*`, `PF_FLAG_*`.
   - `db.eval_stats(..., query={...})`, `db.inspect_cell(..., query={...})`, `db.preview_stat(..., query={...})` принимают **`QueryFilter`** со строгими PascalCase-enum:
@@ -567,11 +568,11 @@ if __name__ == "__main__":
 # Просмотр раздачи (Plain / Raw / JSON)
 .\target\release\pokerdesk.exe hand D:\Hand2Note5\my_base.pddb 110 --plain
 
-# Посчитать 73 эталонных стата или 102 портретных куба по игроку
-.\target\release\pokerdesk.exe stats D:\Hand2Note5\my_base.pddb --player Hero --pack 888
+# Посчитать 17 базовых встроенных статов или произвольные ID (в т.ч. кастомные/попапные) по игроку
+.\target\release\pokerdesk.exe stats D:\Hand2Note5\my_base.pddb --player Hero --stat-ids HANDS,VPIP,PFR,RFI_BTN,WTSD,WSD,WWSF,BB_PER_100,EV_BB_PER_100
 
 # Разница двух статов (A minus B) для аудита формул
-.\target\release\pokerdesk.exe hands D:\Hand2Note5\my_base.pddb --player Hero --stat CBET_FLOP --minus CBET_FLOP_IP
+.\target\release\pokerdesk.exe hands D:\Hand2Note5\my_base.pddb --player Hero --stat VPIP --minus PFR
 
 # Импорт попапа из Hand2Note 3 Config в общий config.sqlite
 .\target\release\pokerdesk.exe h2n-import "C:\Program Files\Hand2Note\Config" MyPopup

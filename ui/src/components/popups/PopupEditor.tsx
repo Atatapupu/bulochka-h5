@@ -978,8 +978,8 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           <span className="pop-editor-templates-label">{tr('Шаблон старта:', 'Template:')}</span>
           {(
             [
-              ['blocks', tr('Блоки (Обзор)', 'Starter Blocks')],
-              ['table', tr('Таблица по улицам', 'Street Table')],
+              ['blocks', tr('Базовый обзор', 'Basic Overview')],
+              ['table', tr('Таблица по улицам', 'Street Grid')],
               ['matrix', tr('Позиционная матрица', 'Position Matrix')],
               ['blank', tr('Пустой макет 8×6', 'Blank 8×6')],
             ] as Array<[PopupTemplateKind, string]>
@@ -1488,7 +1488,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                     className="pd-input xs"
                     value={statSearch}
                     onChange={(e) => setStatSearch(e.target.value)}
-                    placeholder={tr('Найти стат (VPIP, CBET, свой...)', 'Find stat (VPIP, CBET, custom...)')}
+                    placeholder={tr('Найти стат (VPIP, RFI, свой...)', 'Find stat (VPIP, RFI, custom...)')}
                   />
                 </div>
                 <div className="pop-editor-stat-results">
