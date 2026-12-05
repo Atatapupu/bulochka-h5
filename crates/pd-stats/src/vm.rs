@@ -5752,7 +5752,9 @@ impl HandScratch {
                     }
                     street_finalized = true;
                 }
-                if st_u8 > opts.max_street {
+                // Showdown events (street 4) follow every betting event, so the running state
+                // is complete and the later-street back-fill below must still run.
+                if st_u8 > opts.max_street && st_u8 < 4 {
                     stopped_early = true;
                 }
                 break;
