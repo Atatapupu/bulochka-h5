@@ -3583,16 +3583,27 @@ impl Database {
             let tournament_hash = seg.tournament_hash(local_idx as u32);
             let room_hand_id_num = seg.room_hand_id_u64(local_idx as u32);
             let (cur_seg_id, _, writer) = batch.cur_writer.as_mut().unwrap();
-            let new_local_idx = seg.with_hand_events(&hand, |events| {
-                writer.push_hand_with_meta(
-                    hand,
-                    events,
-                    &hand_players_scratch,
-                    &raw_text,
-                    tournament_hash,
-                    room_hand_id_num,
-                )
-            });
+            // Fallible read: an unreadable event block must abort compaction, not drop events.
+            let events = seg.read_hand_events(&hand)?;
+            if events.len() != hand.event_count as usize {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().join("events.zst"),
+                    detail: format!(
+                        "hand {} has {} events on record, {} readable",
+                        hand.hand_uid,
+                        hand.event_count,
+                        events.len()
+                    ),
+                });
+            }
+            let new_local_idx = writer.push_hand_with_meta(
+                hand,
+                &events,
+                &hand_players_scratch,
+                &raw_text,
+                tournament_hash,
+                room_hand_id_num,
+            );
             let entry = DedupEntry {
                 dedup_key: hand.dedup_key,
                 hand_uid: hand.hand_uid,

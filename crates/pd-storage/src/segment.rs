@@ -781,6 +781,12 @@ impl SegmentWriter {
     /// Finalize, sort projections, build CSR & Bloom filter, compress event/player/raw blocks,
     /// and flush all v2 segment files.
     pub fn finish(mut self) -> Result<SegmentHeader> {
+        // Drop a stale dir left by a crash before the manifest save, so old sidecars are not reused.
+        match fs::remove_dir_all(&self.segment_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         fs::create_dir_all(&self.segment_dir)?;
 
         // 1. Sort PlayerHandRec by (player_id, hand_uid, seat_idx) in parallel for large chunks
