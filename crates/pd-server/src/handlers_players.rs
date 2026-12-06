@@ -1590,7 +1590,7 @@ pub async fn create_cohort(
     }
 
     let (_p, db_arc) = state.active_db()?;
-    let registry = state.default_registry.clone();
+    let registry = state.build_registry_with_custom_stats();
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
     let permit = if mode == "dynamic" {
@@ -1633,12 +1633,32 @@ pub async fn create_cohort(
             let stat_ids: Vec<&str> = rule.conditions.iter().map(|c| c.stat_id.as_str()).collect();
             let mut matched = Vec::new();
             if stat_ids.is_empty() {
-                let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
-                matched = quick
-                    .iter()
-                    .filter(|(_, st)| st.hands >= rule.min_hands)
-                    .map(|(&pid, _)| pid)
-                    .collect();
+                if qf.is_unfiltered_for_summary() {
+                    let quick = aggregate_all_player_quick_stats_cancellable(&db, &client_cancelled)?;
+                    matched = quick
+                        .iter()
+                        .filter(|(_, st)| st.hands >= rule.min_hands)
+                        .map(|(&pid, _)| pid)
+                        .collect();
+                } else {
+                    let per_player = StatEngine::compute_per_player_cancellable(
+                        &db,
+                        &registry,
+                        &qf,
+                        &["HANDS"],
+                        rule.min_hands,
+                        None,
+                        &is_aborted,
+                    )?;
+                    matched = per_player
+                        .into_iter()
+                        .filter_map(|(pid, res)| {
+                            res.get("HANDS")
+                                .is_some_and(|r| r.opps >= rule.min_hands)
+                                .then_some(pid)
+                        })
+                        .collect();
+                }
                 matched.sort_unstable();
             } else {
                 // Single-pass parallel per-player evaluation (eliminates O(P) full DB scans!)

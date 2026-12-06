@@ -13,7 +13,10 @@ use clap::{Parser, Subcommand, ValueEnum};
 use pd_antifraud::{
     load_or_builtin_profile, run_profile, save_research_run, AntiFraudProfile, RunProfileOptions,
 };
-use pd_h2n::{import_popup_from_config, scan_h2n3_config};
+use pd_h2n::{
+    compile_h2n_popup, import_popup_from_config, resolve_stat_id_in_registry,
+    sanitize_imported_popup, scan_h2n3_config, ImportedPopup,
+};
 use pd_model::{
     canonicalize_and_verify, ActionKind, Card, Currency, GameFormat, GameType, Position,
     QuarantineReason, Room, Street, UNIT_SCALE,
@@ -26,7 +29,8 @@ use pd_server::importer::{
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
-    default_registry, query_stat_hands, DrilldownFilter, HandSet, QueryFilter, StatEngine, Subject,
+    compile_custom_stats_two_pass_with_groups, default_registry, query_stat_hands, DrilldownFilter,
+    HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
 };
 use pd_storage::{
     default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
@@ -163,6 +167,12 @@ enum Commands {
         /// Comma-separated list of specific stat IDs (defaults to the minimal core summary).
         #[arg(long)]
         stat_ids: Option<String>,
+        /// Optional custom GlobalConfigStore path or directory (loads saved custom stats / popups read-only).
+        #[arg(long)]
+        config_path: Option<PathBuf>,
+        /// Optional popup ID from `config.sqlite` whose H2N3 stats should also be loaded.
+        #[arg(long)]
+        popup_id: Option<i64>,
         #[arg(long)]
         json: bool,
     },
@@ -181,6 +191,12 @@ enum Commands {
         /// Optional stat ID to subtract (`A minus B`).
         #[arg(long)]
         minus: Option<String>,
+        /// Optional custom GlobalConfigStore path or directory (loads saved custom stats / popups read-only).
+        #[arg(long)]
+        config_path: Option<PathBuf>,
+        /// Optional popup ID from `config.sqlite` whose H2N3 stats should also be loaded.
+        #[arg(long)]
+        popup_id: Option<i64>,
         #[arg(long, default_value_t = 50)]
         limit: usize,
         #[arg(long, default_value_t = 0)]
@@ -289,6 +305,40 @@ fn resolve_config_sqlite_path(explicit: Option<&Path>) -> PathBuf {
         return p.join("config.sqlite");
     }
     default_global_config_path()
+}
+
+fn load_cli_stat_registry(config_path: Option<&Path>, popup_id: Option<i64>) -> Result<StatRegistry> {
+    let mut reg = default_registry();
+    let cfg_sqlite = resolve_config_sqlite_path(config_path);
+    if config_path.is_some() && !cfg_sqlite.exists() {
+        bail!("config store not found: {}", cfg_sqlite.display());
+    }
+    let Some(cfg) = GlobalConfigStore::open_readonly_if_exists(&cfg_sqlite)? else {
+        if let Some(pid) = popup_id {
+            bail!(
+                "popup {pid} requested, but config store does not exist: {}",
+                cfg_sqlite.display()
+            );
+        }
+        return Ok(reg);
+    };
+    if let Some(pid) = popup_id {
+        let rec = cfg
+            .get_popup(pid)?
+            .with_context(|| format!("popup {pid} not found in {}", cfg_sqlite.display()))?;
+        let mut imported: ImportedPopup = serde_json::from_str(&rec.layout_json)
+            .with_context(|| format!("failed to parse popup {pid} layout_json"))?;
+        sanitize_imported_popup(&mut imported);
+        let bundle = compile_h2n_popup(&imported);
+        reg.merge_from(&bundle.registry);
+    }
+    let customs = cfg.list_custom_stats(None)?;
+    let triples: Vec<(&str, &str, &str)> = customs
+        .iter()
+        .map(|r| (r.stat_id.as_str(), r.category.as_str(), r.spec_json.as_str()))
+        .collect();
+    compile_custom_stats_two_pass_with_groups(&mut reg, &triples);
+    Ok(reg)
 }
 
 fn resolve_player_subject(db: &Database, player: &str, room: Option<Room>) -> Result<(u64, String)> {
@@ -594,14 +644,28 @@ fn cmd_import(
         );
     }
 
-    struct CliNoopObs;
-    impl ImportLiveObserver for CliNoopObs {
+    struct CliImportObserver {
+        as_json: bool,
+        warnings: std::sync::Mutex<Vec<String>>,
+        entry_errors: std::sync::Mutex<Vec<String>>,
+    }
+    impl ImportLiveObserver for CliImportObserver {
         fn on_phase(&self, _: &str, _: Option<&str>) {}
         fn on_discovered(&self, _: u64, _: u64) {}
         fn on_file_started(&self, _: &str) {}
         fn on_file_finished(&self, _: u64) {}
         fn on_warning(&self, msg: String) {
-            eprintln!("  [warn] {msg}");
+            if !self.as_json {
+                eprintln!("  [warn] {msg}");
+            }
+            if let Ok(mut g) = self.warnings.lock() {
+                g.push(msg);
+            }
+        }
+        fn on_entry_error(&self, source: &str, msg: &str) {
+            if let Ok(mut g) = self.entry_errors.lock() {
+                g.push(format!("{source}: {msg}"));
+            }
         }
     }
 
@@ -613,7 +677,11 @@ fn cmd_import(
     let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<ParsedChunkMsg>(0);
     let tmp_guard = DbImportTmpGuard::for_db(db_path);
     let tmp_extract_path = tmp_guard.path().to_path_buf();
-    let obs = CliNoopObs;
+    let obs = CliImportObserver {
+        as_json,
+        warnings: std::sync::Mutex::new(Vec::new()),
+        entry_errors: std::sync::Mutex::new(Vec::new()),
+    };
 
     let stream_res: Result<(bool, u64, Vec<String>)> = std::thread::scope(|s| {
         let cancel_prod = cancel.clone();
@@ -727,6 +795,8 @@ fn cmd_import(
     } else {
         None
     };
+    let warnings = obs.warnings.into_inner().unwrap_or_default();
+    let entry_errors = obs.entry_errors.into_inner().unwrap_or_default();
 
     if as_json {
         println!(
@@ -745,6 +815,8 @@ fn cmd_import(
                 "live_hands_total": summary.total_hands,
                 "bytes_per_hand": bytes_per_hand,
                 "receipt": receipt,
+                "warnings": warnings,
+                "entry_errors": entry_errors,
             }))?
         );
     } else {
@@ -765,6 +837,14 @@ fn cmd_import(
             bph_str,
             summary.total_hands
         );
+    }
+    if !entry_errors.is_empty() {
+        return Err(anyhow::anyhow!(
+            "import upload #{} completed with {} archive/file read error(s) (first: {})",
+            receipt.upload_id,
+            entry_errors.len(),
+            entry_errors[0]
+        ));
     }
     Ok(())
 }
@@ -1203,22 +1283,23 @@ async fn main() -> Result<()> {
             player,
             room,
             stat_ids,
+            config_path,
+            popup_id,
             json,
         } => {
             let db_h = Database::open_read_only(&db)?;
             let room_opt = parse_room_opt(room.as_deref())?;
             let (pid, pname) = resolve_player_subject(&db_h, &player, room_opt)?;
+            let reg = load_cli_stat_registry(config_path.as_deref(), popup_id)?;
 
-            let (reg, ids): (pd_stats::StatRegistry, Vec<String>) = if let Some(csv) = stat_ids {
-                let list: Vec<String> = csv
-                    .split(',')
+            let ids: Vec<String> = if let Some(csv) = stat_ids {
+                csv.split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-                    .collect();
-                (default_registry(), list)
+                    .map(|raw| resolve_stat_id_in_registry(&reg, &raw).unwrap_or(raw))
+                    .collect()
             } else {
-                let r = default_registry();
-                let list = vec![
+                vec![
                     "HANDS",
                     "VPIP",
                     "PFR",
@@ -1231,8 +1312,7 @@ async fn main() -> Result<()> {
                 ]
                 .into_iter()
                 .map(String::from)
-                .collect();
-                (r, list)
+                .collect()
             };
 
             let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -1287,6 +1367,8 @@ async fn main() -> Result<()> {
             stat,
             set,
             minus,
+            config_path,
+            popup_id,
             limit,
             offset,
             json,
@@ -1294,15 +1376,19 @@ async fn main() -> Result<()> {
             let db_h = Database::open_read_only(&db)?;
             let room_opt = parse_room_opt(room.as_deref())?;
             let (pid, pname) = resolve_player_subject(&db_h, &player, room_opt)?;
-            let reg = default_registry();
+            let reg = load_cli_stat_registry(config_path.as_deref(), popup_id)?;
+            let canonical_stat = resolve_stat_id_in_registry(&reg, &stat).unwrap_or(stat);
+            let canonical_minus = minus
+                .as_deref()
+                .map(|m| resolve_stat_id_in_registry(&reg, m).unwrap_or_else(|| m.to_string()));
             let dd = query_stat_hands(
                 &db_h,
                 &reg,
                 &Subject::player(pid),
                 &QueryFilter::new(),
-                &stat,
+                &canonical_stat,
                 set.into(),
-                minus.as_deref(),
+                canonical_minus.as_deref(),
                 &DrilldownFilter::none(),
                 limit,
                 offset,

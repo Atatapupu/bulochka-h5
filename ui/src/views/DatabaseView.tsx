@@ -207,14 +207,17 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     { stat_id: 'VPIP', op: '<=', value: 30, valueText: '30' },
   ]);
 
+  const loadSeqRef = useRef(0);
   const loadOperationalData = useCallback(async () => {
     if (!activeDbPath) return;
+    const seq = ++loadSeqRef.current;
     try {
       const [uRes, qRes, cRes] = await Promise.all([
         api.listUploads(),
         api.listQuarantine({ limit: 100 }),
         api.listCohorts(),
       ]);
+      if (seq !== loadSeqRef.current) return; // a newer load or a DB switch superseded this one
       setUploads(uRes.uploads);
       setQuarantine(qRes.items);
       setQuarantineTotal(qRes.total_live_quarantined);
@@ -231,6 +234,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     setImportPath('');
     setSelectedImportPaths([]);
     if (!activeDbPath) {
+      loadSeqRef.current++;
       setUploads([]);
       setQuarantine([]);
       setQuarantineTotal(0);

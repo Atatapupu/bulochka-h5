@@ -68,11 +68,7 @@ pub async fn stats_catalog(
             .unwrap_or_default();
 
         let mut stats = Vec::with_capacity(pd_stats::CORE_BUILTIN_STAT_IDS.len() + custom_ids.len());
-        for id in reg.all_ids() {
-            let lower = id.to_ascii_lowercase();
-            if !pd_stats::is_core_builtin_stat_id(id) && !custom_ids.contains(&lower) {
-                continue;
-            }
+        let mut push_stat = |id: &str| {
             if let Some(def) = reg.get(id) {
                 match def {
                     StatDef::Plain(p) => {
@@ -102,6 +98,23 @@ pub async fn stats_catalog(
                     }
                 }
             }
+        };
+
+        for &core_id in pd_stats::CORE_BUILTIN_STAT_IDS {
+            push_stat(core_id);
+        }
+        let mut custom_list: Vec<String> = reg
+            .all_ids()
+            .into_iter()
+            .filter(|id| {
+                !pd_stats::is_core_builtin_stat_id(id)
+                    && custom_ids.contains(&id.to_ascii_lowercase())
+            })
+            .map(String::from)
+            .collect();
+        custom_list.sort_by_key(|id| id.to_ascii_lowercase());
+        for cid in custom_list {
+            push_stat(&cid);
         }
 
         let numeric_fields = CANONICAL_NUMERIC_FIELDS.to_vec();
@@ -1936,6 +1949,13 @@ pub async fn upsert_custom_stat(
         expression: req.expression,
     };
     let spec_json = serde_json::to_string(&stored_spec)?;
+
+    // A custom stat must never replace one of the public built-in stats (ids are case-insensitive).
+    if pd_stats::is_core_builtin_stat_id(&stat_id) {
+        return Err(ApiError::bad_request(format!(
+            "stat_id '{stat_id}' is a built-in stat id; choose another id"
+        )));
+    }
 
     let dto = tokio::task::spawn_blocking(move || -> ApiResult<CustomStatDto> {
         // Validate compiling into registry BEFORE persisting!

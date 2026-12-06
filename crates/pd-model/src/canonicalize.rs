@@ -927,6 +927,14 @@ pub fn canonicalize_and_verify(
                     }
                 } else {
                     acted_at_bet[idx] = Some(current_bet);
+                    // An all-in that only matches the bet is a call: same limp flag as the Call arm.
+                    if ev.action == ActionKind::AllIn
+                        && current_street == Street::Preflop
+                        && preflop_raise_count == 0
+                    {
+                        preflop_limp_seen = true;
+                        pf_bits[idx] |= pf_flags::LIMP;
+                    }
                 }
             }
             ActionKind::UncalledReturn => {

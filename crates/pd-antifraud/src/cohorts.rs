@@ -4,7 +4,7 @@
 use crate::error::{AntiFraudError, Result};
 use crate::layers::{antifraud_registry, LayerOp};
 use pd_model::Room;
-use pd_stats::{QueryFilter, StatEngine, StatRegistry, StatResult, Subject};
+use pd_stats::{QueryFilter, StatEngine, StatRegistry, StatResult};
 use pd_storage::{CohortRecord, Database};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -186,34 +186,35 @@ fn tokenize_rule(s: &str) -> Result<Vec<Tok>> {
             continue;
         }
         if i + 1 < bytes.len() {
-            let two = &s[i..i + 2];
+            // Compare bytes: slicing `s` here would panic inside a multibyte char.
+            let two = &bytes[i..i + 2];
             match two {
-                "<=" => {
+                b"<=" => {
                     out.push(Tok::Op(LayerOp::Le));
                     i += 2;
                     continue;
                 }
-                ">=" => {
+                b">=" => {
                     out.push(Tok::Op(LayerOp::Ge));
                     i += 2;
                     continue;
                 }
-                "==" => {
+                b"==" => {
                     out.push(Tok::Op(LayerOp::Eq));
                     i += 2;
                     continue;
                 }
-                "!=" => {
+                b"!=" => {
                     out.push(Tok::Op(LayerOp::Ne));
                     i += 2;
                     continue;
                 }
-                "&&" => {
+                b"&&" => {
                     out.push(Tok::And);
                     i += 2;
                     continue;
                 }
-                "||" => {
+                b"||" => {
                     out.push(Tok::Or);
                     i += 2;
                     continue;
@@ -517,33 +518,56 @@ where
         })
         .collect();
 
+    let candidate_ids: HashSet<u64> = pre_candidates.iter().map(|(p, _)| p.player_id).collect();
+    let filtered_query = !query.is_unfiltered_for_summary();
+    let mut eval_ids: Vec<&str> = stat_ids.clone();
+    let use_filtered_hands = filtered_query && reg.get("HANDS").is_some();
+    if use_filtered_hands && !eval_ids.iter().any(|&s| s.eq_ignore_ascii_case("HANDS")) {
+        eval_ids.push("HANDS");
+    }
+
+    let mut stats_by_player: HashMap<u64, HashMap<String, StatResult>> =
+        if eval_ids.is_empty() || candidate_ids.is_empty() {
+            HashMap::new()
+        } else {
+            StatEngine::compute_per_player_cancellable(
+                db,
+                reg,
+                query,
+                &eval_ids,
+                0,
+                Some(&candidate_ids),
+                is_cancelled,
+            )?
+        };
+
     let mut matched: Vec<CohortMemberSummary> = Vec::new();
     for (p, hc) in pre_candidates {
         if is_cancelled() {
             return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
         }
-        let stats = if stat_ids.is_empty() {
-            HashMap::new()
+        let stats = stats_by_player.remove(&p.player_id).unwrap_or_default();
+        let eff_hc = if use_filtered_hands {
+            stats
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("HANDS"))
+                .map_or(0, |(_, r)| r.opps)
         } else {
-            StatEngine::compute_cancellable(
-                db,
-                reg,
-                &Subject::player(p.player_id),
-                query,
-                &stat_ids,
-                is_cancelled,
-            )?
+            hc
         };
+        if filtered_query && eff_hc == 0 {
+            continue;
+        }
         let room = Room::from_u8(p.room_id);
         let mark = marks_map
             .get(&(p.room_id, p.name.to_lowercase()))
             .map(String::as_str);
-        if rule.eval(hc, room, mark, &stats) {
+        if rule.eval(eff_hc, room, mark, &stats) {
             matched.push(CohortMemberSummary {
                 player_id: p.player_id,
                 player_name: p.name,
                 room: room.as_str().to_string(),
-                hands: hc,
+                hands: eff_hc,
             });
         }
     }

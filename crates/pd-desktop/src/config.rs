@@ -9,6 +9,9 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod regress_unc_prefix;
+
 #[derive(Parser, Debug, Clone)]
 #[command(
     name = "Hand2Note 5",
@@ -95,6 +98,14 @@ pub fn resolve_desktop_env(cli: &DesktopCli) -> ResolvedDesktopEnv {
         .unwrap_or_else(|| PathBuf::from("."));
 
     let data_dir = resolve_app_data_dir(&exe_dir);
+    resolve_desktop_env_in_dir(cli, &exe_dir, data_dir)
+}
+
+pub(crate) fn resolve_desktop_env_in_dir(
+    cli: &DesktopCli,
+    exe_dir: &Path,
+    data_dir: PathBuf,
+) -> ResolvedDesktopEnv {
     let _ = fs::create_dir_all(&data_dir);
 
     let webview_data_dir = if cli.port != 0 {
@@ -111,13 +122,13 @@ pub fn resolve_desktop_env(cli: &DesktopCli) -> ResolvedDesktopEnv {
         data_dir.join("runtime.json")
     };
 
-    let ui_dist_dir = discover_ui_dist(cli.ui_dir.as_deref(), &exe_dir);
+    let ui_dist_dir = discover_ui_dist(cli.ui_dir.as_deref(), exe_dir);
     let ui_dist_found = ui_dist_dir.is_some();
-    let dll_path = discover_dll(cli.dll.as_deref(), &exe_dir);
+    let dll_path = discover_dll(cli.dll.as_deref(), exe_dir);
     let default_h2n_config = resolve_h2n_config(cli.h2n_config.as_deref());
 
     let explicit_db = cli.db.clone().or_else(|| cli.positional_db.clone());
-    let initial_db = resolve_initial_db(explicit_db, &exe_dir, &data_dir, &settings_path);
+    let initial_db = resolve_initial_db(explicit_db, exe_dir, &data_dir, &settings_path);
 
     let server_config = ServerConfig {
         host: "127.0.0.1".to_string(),
@@ -432,7 +443,11 @@ pub fn remove_runtime_info(path: &Path) {
     let _ = fs::remove_file(path);
 }
 
-fn strip_win_verbatim_prefix(p: &Path) -> String {
+pub(crate) fn strip_win_verbatim_prefix(p: &Path) -> String {
     let s = p.display().to_string();
+    // `\\?\UNC\srv\share` is the verbatim form of `\\srv\share`.
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }

@@ -809,6 +809,21 @@ pub trait ImportLiveObserver: Send + Sync {
     fn on_file_started(&self, file_label: &str);
     fn on_file_finished(&self, files_done: u64);
     fn on_warning(&self, msg: String);
+    fn on_entry_error(&self, _source: &str, _msg: &str) {}
+}
+
+fn report_archive_entry_err(
+    observer: &dyn ImportLiveObserver,
+    file_path: &Path,
+    entry_name: &str,
+    msg_prefix: &str,
+    e: &io::Error,
+) -> (String, String) {
+    let source = format!("{}::{entry_name}", file_path.display());
+    let msg = format!("{msg_prefix} {entry_name}: {e}");
+    observer.on_warning(msg.clone());
+    observer.on_entry_error(&source, &msg);
+    (source, msg)
 }
 
 struct NoopObserver;
@@ -1027,8 +1042,13 @@ fn process_non_external_file_in_worker(
                 )
             },
             &mut |entry_name, e| {
-                let msg = format!("Ошибка в записи архива {entry_name}: {e}");
-                observer.on_warning(msg.clone());
+                let (_, msg) = report_archive_entry_err(
+                    observer,
+                    file_path,
+                    entry_name,
+                    "Ошибка в записи архива",
+                    e,
+                );
                 entry_errors.push((entry_name.to_string(), msg));
             },
         )
@@ -1062,8 +1082,13 @@ fn process_non_external_file_in_worker(
                 )
             },
             &mut |entry_name, e| {
-                let msg = format!("Ошибка в записи 7z-архива {entry_name}: {e}");
-                observer.on_warning(msg.clone());
+                let (_, msg) = report_archive_entry_err(
+                    observer,
+                    file_path,
+                    entry_name,
+                    "Ошибка в записи 7z-архива",
+                    e,
+                );
                 entry_errors.push((entry_name.to_string(), msg));
             },
         )
@@ -1092,8 +1117,13 @@ fn process_non_external_file_in_worker(
                     )
                 },
                 &mut |entry_name, e| {
-                    let msg = format!("Ошибка в записи архива {entry_name}: {e}");
-                    observer.on_warning(msg.clone());
+                    let (_, msg) = report_archive_entry_err(
+                        observer,
+                        file_path,
+                        entry_name,
+                        "Ошибка в записи архива",
+                        e,
+                    );
                     entry_errors.push((entry_name.to_string(), msg));
                 },
             )
@@ -1253,13 +1283,18 @@ fn process_single_large_file_parallel(
                 push_hand(h, Some(eh));
             },
             &mut |entry_name, e| {
-                let msg = format!("Ошибка в записи архива {entry_name}: {e}");
-                observer.on_warning(msg.clone());
+                let (source, msg) = report_archive_entry_err(
+                    observer,
+                    file_path,
+                    entry_name,
+                    "Ошибка в записи архива",
+                    e,
+                );
                 let _ = tx.send((
                     Vec::new(),
                     vec![(
                         "archive".to_string(),
-                        format!("{}::{entry_name}", file_path.display()),
+                        source,
                         QuarantineReason::ParseError(msg),
                     )],
                 ));
@@ -1286,13 +1321,18 @@ fn process_single_large_file_parallel(
                 push_hand(h, Some(eh));
             },
             &mut |entry_name, e| {
-                let msg = format!("Ошибка в записи 7z-архива {entry_name}: {e}");
-                observer.on_warning(msg.clone());
+                let (source, msg) = report_archive_entry_err(
+                    observer,
+                    file_path,
+                    entry_name,
+                    "Ошибка в записи 7z-архива",
+                    e,
+                );
                 let _ = tx.send((
                     Vec::new(),
                     vec![(
                         "archive".to_string(),
-                        format!("{}::{entry_name}", file_path.display()),
+                        source,
                         QuarantineReason::ParseError(msg),
                     )],
                 ));
@@ -1321,13 +1361,18 @@ fn process_single_large_file_parallel(
                     push_hand(h, Some(eh));
                 },
                 &mut |entry_name, e| {
-                    let msg = format!("Ошибка в записи архива {entry_name}: {e}");
-                    observer.on_warning(msg.clone());
+                    let (source, msg) = report_archive_entry_err(
+                        observer,
+                        file_path,
+                        entry_name,
+                        "Ошибка в записи архива",
+                        e,
+                    );
                     let _ = tx.send((
                         Vec::new(),
                         vec![(
                             "archive".to_string(),
-                            format!("{}::{entry_name}", file_path.display()),
+                            source,
                             QuarantineReason::ParseError(msg),
                         )],
                     ));
@@ -1451,6 +1496,7 @@ fn process_extracted_archive_files(
                                 }
                                 let msg = format!("Ошибка обработки вложенного архива {}: {e}", p.display());
                                 observer.on_warning(msg.clone());
+                                observer.on_entry_error(&p.display().to_string(), &msg);
                                 sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
                             }
                         }
@@ -1460,6 +1506,7 @@ fn process_extracted_archive_files(
                             }
                             let msg = format!("Ошибка обхода вложенного архива {}: {e}", p.display());
                             observer.on_warning(msg.clone());
+                            observer.on_entry_error(&p.display().to_string(), &msg);
                             sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
                         }
                     },
@@ -1472,6 +1519,7 @@ fn process_extracted_archive_files(
                             p.file_name().and_then(|n| n.to_str()).unwrap_or("")
                         );
                         observer.on_warning(msg.clone());
+                        observer.on_entry_error(&p.display().to_string(), &msg);
                         sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
                     }
                 }
@@ -1497,6 +1545,7 @@ fn process_extracted_archive_files(
                         p.file_name().and_then(|n| n.to_str()).unwrap_or("")
                     );
                     observer.on_warning(msg.clone());
+                    observer.on_entry_error(&p.display().to_string(), &msg);
                     sink.push_quarantine("archive".into(), p.display().to_string(), QuarantineReason::ParseError(msg));
                 }
             }
@@ -1578,6 +1627,7 @@ fn process_extracted_archive_files(
                                                 p.display()
                                             );
                                             observer.on_warning(msg.clone());
+                                            observer.on_entry_error(&p.display().to_string(), &msg);
                                             sink.push_quarantine(
                                                 "archive".into(),
                                                 p.display().to_string(),
@@ -1596,6 +1646,7 @@ fn process_extracted_archive_files(
                                             p.display()
                                         );
                                         observer.on_warning(msg.clone());
+                                        observer.on_entry_error(&p.display().to_string(), &msg);
                                         sink.push_quarantine(
                                             "archive".into(),
                                             p.display().to_string(),
@@ -1614,6 +1665,7 @@ fn process_extracted_archive_files(
                                         p.file_name().and_then(|n| n.to_str()).unwrap_or("")
                                     );
                                     observer.on_warning(msg.clone());
+                                    observer.on_entry_error(&p.display().to_string(), &msg);
                                     sink.push_quarantine(
                                         "archive".into(),
                                         p.display().to_string(),
@@ -1643,6 +1695,7 @@ fn process_extracted_archive_files(
                                 p.file_name().and_then(|n| n.to_str()).unwrap_or("")
                             );
                             observer.on_warning(msg.clone());
+                            observer.on_entry_error(&p.display().to_string(), &msg);
                             sink.push_quarantine(
                                 "archive".into(),
                                 p.display().to_string(),
@@ -2123,13 +2176,15 @@ where
                                             {
                                                 break;
                                             }
-                                            observer.on_warning(format!(
+                                            let msg = format!(
                                                 "Ошибка чтения распакованного архива {}: {e}",
                                                 file_path
                                                     .file_name()
                                                     .and_then(|n| n.to_str())
                                                     .unwrap_or(&clean_name)
-                                            ));
+                                            );
+                                            observer.on_warning(msg.clone());
+                                            observer.on_entry_error(&clean_name, &msg);
                                             bytes_c.fetch_add(file_size, Ordering::Relaxed);
                                         }
                                     }
@@ -2157,6 +2212,7 @@ where
                                         break;
                                     }
                                     observer.on_warning(msg.clone());
+                                    observer.on_entry_error(&clean_name, &msg);
                                     sink.push_quarantine(
                                         "archive".to_string(),
                                         clean_name.clone(),
@@ -2213,6 +2269,7 @@ where
                                     break;
                                 }
                                 observer.on_warning(msg.clone());
+                                observer.on_entry_error(&clean_name, &msg);
                                 sink.push_quarantine(
                                     "file".to_string(),
                                     clean_name.clone(),

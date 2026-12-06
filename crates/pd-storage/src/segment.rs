@@ -781,6 +781,12 @@ impl SegmentWriter {
     /// Finalize, sort projections, build CSR & Bloom filter, compress event/player/raw blocks,
     /// and flush all v2 segment files.
     pub fn finish(mut self) -> Result<SegmentHeader> {
+        // Drop a stale dir left by a crash before the manifest save, so old sidecars are not reused.
+        match fs::remove_dir_all(&self.segment_dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         fs::create_dir_all(&self.segment_dir)?;
 
         // 1. Sort PlayerHandRec by (player_id, hand_uid, seat_idx) in parallel for large chunks
@@ -2329,6 +2335,88 @@ impl SegmentReader {
                     Ok(block_arc) if rel_end <= block_arc.len() => f(&block_arc[rel_start..rel_end]),
                     _ => f(&[]),
                 }
+            }
+        }
+    }
+
+    /// Fallible zero-allocation callback access to `hand`'s events using the 16-slot LRU block cache on v2.
+    /// Aborts with `StorageError::Corrupt` if any event block/index entry is missing or count-mismatched.
+    #[inline]
+    pub fn try_with_hand_events<R, F>(&self, hand: &HandRec, f: F) -> Result<R>
+    where
+        F: FnOnce(&[EventV2Rec]) -> R,
+    {
+        if hand.event_count == 0 {
+            return Ok(f(&[]));
+        }
+        match &self.payload {
+            SegmentPayload::V1 { events_mmap, .. } => {
+                let all: &[EventV2Rec] = bytemuck::cast_slice(events_mmap.as_bytes());
+                let start = hand.event_offset as usize;
+                let end = start.checked_add(hand.event_count as usize).ok_or_else(|| {
+                    StorageError::Corrupt {
+                        path: self.dir.join("events.bin"),
+                        detail: format!("hand {} event range overflow", hand.hand_uid),
+                    }
+                })?;
+                let slice = all.get(start..end).ok_or_else(|| StorageError::Corrupt {
+                    path: self.dir.join("events.bin"),
+                    detail: format!(
+                        "hand {} expects events [{}..{}), segment has {}",
+                        hand.hand_uid,
+                        start,
+                        end,
+                        all.len()
+                    ),
+                })?;
+                Ok(f(slice))
+            }
+            SegmentPayload::V2 {
+                event_blocks_mmap,
+                event_slice_slots,
+                ..
+            } => {
+                let blocks: &[EventBlockEntry] = bytemuck::cast_slice(event_blocks_mmap.as_bytes());
+                let (block_idx, rel_start, rel_end) =
+                    locate_event_block(blocks, hand, self.event_block_hands).ok_or_else(|| {
+                        StorageError::Corrupt {
+                            path: self.dir.join("event_blocks.idx"),
+                            detail: format!(
+                                "hand {} expects {} events but is missing from event block index",
+                                hand.hand_uid, hand.event_count
+                            ),
+                        }
+                    })?;
+                let expected = hand.event_count as usize;
+                if let Some(existing) = event_slice_slots[block_idx].get() {
+                    let slice = existing
+                        .get(rel_start..rel_end)
+                        .filter(|s| s.len() == expected)
+                        .ok_or_else(|| StorageError::Corrupt {
+                            path: self.dir.join("events.zst"),
+                            detail: format!(
+                                "hand {} expects {} events, block slice truncated ({})",
+                                hand.hand_uid,
+                                expected,
+                                existing.len()
+                            ),
+                        })?;
+                    return Ok(f(slice));
+                }
+                let block_arc = self.load_event_block_cached(block_idx)?;
+                let slice = block_arc
+                    .get(rel_start..rel_end)
+                    .filter(|s| s.len() == expected)
+                    .ok_or_else(|| StorageError::Corrupt {
+                        path: self.dir.join("events.zst"),
+                        detail: format!(
+                            "hand {} expects {} events, decompressed block has {}",
+                            hand.hand_uid,
+                            expected,
+                            block_arc.len()
+                        ),
+                    })?;
+                Ok(f(slice))
             }
         }
     }

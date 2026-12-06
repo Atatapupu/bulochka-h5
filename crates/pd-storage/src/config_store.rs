@@ -1158,7 +1158,15 @@ impl GlobalConfigStore {
                  updated_at = excluded.updated_at",
             params![name, members_json, now, now],
         )?;
-        self.get_alias_by_name(name)?
+        // Exact (case-sensitive) match: the UNIQUE key is case-sensitive, so a
+        // NOCASE lookup could return an older case-variant row.
+        self.conn
+            .query_row(
+                "SELECT alias_id, name, members_json, created_at FROM aliases WHERE name = ?1",
+                params![name],
+                map_alias_row,
+            )
+            .optional()?
             .ok_or_else(|| StorageError::NotFound(format!("alias '{name}'")))
     }
 

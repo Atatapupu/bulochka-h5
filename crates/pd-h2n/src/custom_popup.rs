@@ -328,7 +328,11 @@ pub fn starter_stat(row: u32, col: u32, stat_key: &str, metric: Option<&str>) ->
             border_color: None,
             border_sides: Some("trbl".to_string()),
             border_width: Some(1.0),
-            decimals: Some(if metric == Some("count") { 0 } else { 1 }),
+            decimals: Some(match metric {
+                Some("count") => 0,
+                Some("bb_per_100") | Some("ev_bb_per_100") | Some("ev_bb_per_case") => 2,
+                _ => 1,
+            }),
             ..ResolvedCellStyle::default()
         },
         color_ranges_dependency_id: None,

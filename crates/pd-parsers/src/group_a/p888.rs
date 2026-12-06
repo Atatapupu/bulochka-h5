@@ -470,7 +470,9 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             if let Some((sb_idx, sb_amt)) = sb_post {
                 let sb_stack = seats[sb_idx].starting_stack;
                 let sb_short = sb_stack <= sb_amt.saturating_add(max_ante_posted);
-                if !sb_short && sb_amt > 0 {
+                // Cash stakes are not always 1:2: a header BB above the short post is a real stake, keep it.
+                let header_bb_is_stake = is_cash && bb_units >= sb_units && bb_units > bb_amt;
+                if !sb_short && sb_amt > 0 && !header_bb_is_stake {
                     let real_bb = sb_amt
                         .checked_mul(2)
                         .ok_or(QuarantineReason::InvalidBigBlind)?;

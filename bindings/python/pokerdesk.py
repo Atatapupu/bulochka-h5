@@ -500,6 +500,10 @@ def _bind_library(lib: ctypes.CDLL) -> ctypes.CDLL:
     lib.pd_import_h2n_popup_json.argtypes = [c_p, c_cp, c_cp]
     lib.pd_import_h2n_popup_json.restype = c_p
 
+    if hasattr(lib, "pd_import_h2n_popup_with_config_json"):
+        lib.pd_import_h2n_popup_with_config_json.argtypes = [c_p, c_cp, c_cp, c_cp]
+        lib.pd_import_h2n_popup_with_config_json.restype = c_p
+
     lib.pd_run_antifraud_json.argtypes = [c_p, c_cp]
     lib.pd_run_antifraud_json.restype = c_p
 
@@ -617,6 +621,9 @@ def _file_sha256_short(script_path: Optional[str | Path]) -> Tuple[str, str]:
     return path_str, h
 
 
+_ITER_SENTINEL = object()
+
+
 class PokerDesk:
     """High-performance Python interface to a local `.pddb` PokerDesk database."""
 
@@ -640,11 +647,56 @@ class PokerDesk:
             err = self._lib.pd_last_error()
             msg = err.decode("utf-8", errors="replace") if err else "pd_open_db returned NULL"
             raise PokerDeskError(msg)
+        self._iter_lock = threading.Lock()
+        self._closing = False
+        self._active_iters: set[
+            Tuple[threading.Event, threading.Event, "queue.Queue[Any]", threading.Thread]
+        ] = set()
         self._handle = handle
 
+    def _stop_active_iterators(self) -> None:
+        with self._iter_lock:
+            entries = list(self._active_iters)
+        for stop_ev, aborted_ev, _q, _t in entries:
+            aborted_ev.set()
+            stop_ev.set()
+        for _stop_ev, _aborted_ev, q, t in entries:
+            while t.is_alive() and t is not threading.current_thread():
+                while True:
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        break
+                t.join(timeout=0.05)
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                q.put_nowait(_ITER_SENTINEL)
+            except queue.Full:
+                pass
+        with self._iter_lock:
+            self._active_iters.clear()
+
+    def _require_no_active_iterators(self, op_name: str) -> None:
+        with self._iter_lock:
+            n = len(self._active_iters)
+        if n > 0:
+            raise PokerDeskError(
+                f"{op_name}() cannot acquire database write lock while {n} iter_player_hands() generator(s) remain active; finish or close() the iterator first"
+            )
+
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self._lib.pd_close_db(self._handle)
+        lock = getattr(self, "_iter_lock", None)
+        if lock is not None:
+            with lock:
+                self._closing = True
+            self._stop_active_iterators()
+        handle = getattr(self, "_handle", None)
+        if handle:
+            self._lib.pd_close_db(handle)
             self._handle = None
 
     def __enter__(self) -> "PokerDesk":
@@ -733,6 +785,7 @@ class PokerDesk:
         threads: int = 4,
     ) -> Dict[str, Any]:
         h = self._require_open()
+        self._require_no_active_iterators("import_path")
         res = _consume_json(
             self._lib,
             self._lib.pd_import_path_json(
@@ -746,6 +799,7 @@ class PokerDesk:
 
     def rollback_upload(self, upload_id: int) -> bool:
         h = self._require_open()
+        self._require_no_active_iterators("rollback_upload")
         rc = int(self._lib.pd_rollback_upload(h, upload_id))
         if rc < 0:
             err = self._lib.pd_last_error()
@@ -754,6 +808,7 @@ class PokerDesk:
 
     def compact(self) -> Dict[str, Any]:
         h = self._require_open()
+        self._require_no_active_iterators("compact")
         res = _consume_json(self._lib, self._lib.pd_compact_db_json(h))
         return dict(res["report"])
 
@@ -874,66 +929,104 @@ class PokerDesk:
         For maximum throughput over millions of hands, prefer [`scan_player_hands_raw`].
         """
         self._require_open()
-        q: queue.Queue[Any] = queue.Queue(maxsize=4)
-        stop_ev = threading.Event()
-        sentinel = object()
-        worker_err: List[BaseException] = []
 
-        def _on_batch(items_ptr: Any, count: int) -> bool:
-            if stop_ev.is_set():
+        def _gen() -> Iterator[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]]:
+            q: queue.Queue[Any] = queue.Queue(maxsize=4)
+            stop_ev = threading.Event()
+            aborted_by_close_ev = threading.Event()
+            worker_err: List[BaseException] = []
+
+            def _on_batch(items_ptr: Any, count: int) -> bool:
+                if stop_ev.is_set():
+                    return True
+                batch: List[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]] = []
+                for i in range(count):
+                    it = items_ptr[i]
+                    hand_copy = HandRec.from_buffer_copy(it.hand.contents)
+                    player_copy = PlayerHandRec.from_buffer_copy(it.player)
+                    ev_n = int(it.event_count)
+                    evs = [EventV2Rec.from_buffer_copy(it.events[j]) for j in range(ev_n)]
+                    batch.append((hand_copy, player_copy, evs))
+                while not stop_ev.is_set():
+                    try:
+                        q.put(batch, timeout=0.05)
+                        return False
+                    except queue.Full:
+                        continue
                 return True
-            batch: List[Tuple[HandRec, PlayerHandRec, List[EventV2Rec]]] = []
-            for i in range(count):
-                it = items_ptr[i]
-                hand_copy = HandRec.from_buffer_copy(it.hand.contents)
-                player_copy = PlayerHandRec.from_buffer_copy(it.player)
-                ev_n = int(it.event_count)
-                evs = [EventV2Rec.from_buffer_copy(it.events[j]) for j in range(ev_n)]
-                batch.append((hand_copy, player_copy, evs))
-            while not stop_ev.is_set():
-                try:
-                    q.put(batch, timeout=0.05)
-                    return False
-                except queue.Full:
-                    continue
-            return True
 
-        def _worker() -> None:
+            def _worker() -> None:
+                try:
+                    self.scan_player_hands_raw(player_id, _on_batch, batch_size=batch_size)
+                except BaseException as exc:  # pragma: no cover
+                    worker_err.append(exc)
+                finally:
+                    while True:
+                        try:
+                            q.put(_ITER_SENTINEL, timeout=0.05)
+                            break
+                        except queue.Full:
+                            if stop_ev.is_set():
+                                try:
+                                    q.get_nowait()
+                                except queue.Empty:
+                                    pass
+
+            t = threading.Thread(target=_worker, daemon=True)
+            entry = (stop_ev, aborted_by_close_ev, q, t)
+            with self._iter_lock:
+                if self._closing or not self._handle:
+                    raise PokerDeskError("PokerDesk database handle is closed")
+                self._active_iters.add(entry)
             try:
-                self.scan_player_hands_raw(player_id, _on_batch, batch_size=batch_size)
-            except BaseException as exc:  # pragma: no cover
-                worker_err.append(exc)
+                t.start()
+            except BaseException:
+                with self._iter_lock:
+                    self._active_iters.discard(entry)
+                raise
+
+            try:
+                while True:
+                    if aborted_by_close_ev.is_set():
+                        raise PokerDeskError(
+                            "PokerDesk database handle was closed during iter_player_hands()"
+                        )
+                    try:
+                        item = q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if item is _ITER_SENTINEL:
+                        break
+                    for row in item:
+                        if aborted_by_close_ev.is_set():
+                            raise PokerDeskError(
+                                "PokerDesk database handle was closed during iter_player_hands()"
+                            )
+                        yield row
+                if aborted_by_close_ev.is_set():
+                    raise PokerDeskError(
+                        "PokerDesk database handle was closed during iter_player_hands()"
+                    )
+                if worker_err:
+                    raise worker_err[0]
             finally:
+                stop_ev.set()
+                while t.is_alive() and t is not threading.current_thread():
+                    while True:
+                        try:
+                            q.get_nowait()
+                        except queue.Empty:
+                            break
+                    t.join(timeout=0.05)
                 while True:
                     try:
-                        q.put(sentinel, timeout=0.05)
+                        q.get_nowait()
+                    except queue.Empty:
                         break
-                    except queue.Full:
-                        if stop_ev.is_set():
-                            try:
-                                q.get_nowait()
-                            except queue.Empty:
-                                pass
+                with self._iter_lock:
+                    self._active_iters.discard(entry)
 
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
-        try:
-            while True:
-                item = q.get()
-                if item is sentinel:
-                    break
-                for row in item:
-                    yield row
-            if worker_err:
-                raise worker_err[0]
-        finally:
-            stop_ev.set()
-            while True:
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    break
-            t.join()
+        return _gen()
 
     def eval_stats(
         self,
@@ -1315,8 +1408,30 @@ class PokerDesk:
         lib = load_library(dll_path)
         return _consume_json(lib, lib.pd_scan_h2n_config_json(str(config_dir).encode("utf-8")))
 
-    def import_h2n_popup(self, config_dir: str | Path, popup_name_or_all: str) -> Dict[str, Any]:
+    def import_h2n_popup(
+        self,
+        config_dir: str | Path,
+        popup_name_or_all: str,
+        *,
+        config_path: Optional[str | Path] = None,
+    ) -> Dict[str, Any]:
         h = self._require_open()
+        eff_cfg = self._effective_config_path(config_path)
+        if hasattr(self._lib, "pd_import_h2n_popup_with_config_json"):
+            cfg_bytes = str(eff_cfg).encode("utf-8") if eff_cfg is not None else None
+            return _consume_json(
+                self._lib,
+                self._lib.pd_import_h2n_popup_with_config_json(
+                    h,
+                    str(config_dir).encode("utf-8"),
+                    popup_name_or_all.encode("utf-8"),
+                    cfg_bytes,
+                ),
+            )
+        if eff_cfg is not None:
+            raise PokerDeskError(
+                "Loaded pokerdesk library does not export pd_import_h2n_popup_with_config_json for isolated config_path (rebuild pd-ffi)"
+            )
         return _consume_json(
             self._lib,
             self._lib.pd_import_h2n_popup_json(
@@ -1405,8 +1520,11 @@ class PokerDesk:
         rule: Optional[Dict[str, Any]] = None,
         save: bool = False,
         query: Optional[Dict[str, Any]] = None,
+        config_path: Optional[str | Path] = None,
     ) -> Dict[str, Any]:
         h = self._require_open()
+        if save:
+            self._require_no_active_iterators("eval_dynamic_cohort(save=True)")
         req: Dict[str, Any] = {"name": name, "save": bool(save)}
         if rule_expr is not None:
             req["rule_expr"] = rule_expr
@@ -1414,6 +1532,9 @@ class PokerDesk:
             req["rule"] = rule
         if query is not None:
             req["query"] = query
+        eff_cfg = self._effective_config_path(config_path)
+        if eff_cfg is not None:
+            req["config_path"] = str(eff_cfg)
         res = _consume_json(
             self._lib,
             self._lib.pd_eval_dynamic_cohort_json(h, json.dumps(req).encode("utf-8")),

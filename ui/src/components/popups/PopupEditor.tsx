@@ -71,6 +71,7 @@ import {
   normalizeRect,
   presetTrafficColorRanges,
   presetWinrateColorRanges,
+  sectionInsertRow,
   splitCellAt,
   upsertCellAt,
   type CellCoord,
@@ -242,7 +243,9 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       return cloned;
     }
     return buildTemplatePopup(initialTemplate, undefined, lang);
-  }, [initialRaw, initialTemplate, lang, tr]);
+    // lang/tr are read when the layout is first built; a language switch must not reset the draft.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialRaw, initialTemplate]);
 
   const [savedPopupId, setSavedPopupId] = useState<number | null>(
     mode === 'edit' ? (initialRaw?.popup_id ?? popupId ?? null) : null
@@ -784,6 +787,16 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
           : await api.createPopup(payload);
       setSavedPopupId(res.popup.popup_id);
       const savedSnap = JSON.stringify(cleaned);
+      const curHist = historyRef.current;
+      const curIdx = Math.min(historyIdxRef.current, Math.max(0, curHist.length - 1));
+      const nextHist =
+        curHist.length > 0
+          ? curHist.map((item, idx) => (idx === curIdx ? cleaned : item))
+          : [cleaned];
+      historyRef.current = nextHist;
+      historyIdxRef.current = curIdx;
+      setHistory(nextHist);
+      setHistoryIdx(curIdx);
       setBaselineJson(savedSnap);
       if (res.warnings && res.warnings.length > 0) {
         onNotify('info', `${tr('Сохранено с предупреждениями', 'Saved with warnings')}: ${res.warnings[0]}`);
@@ -1177,7 +1190,9 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
               type="button"
               className="pd-btn xs"
               onClick={() => {
-                const targetRow = activeCellRow + 1;
+                const targetRow = activePage
+                  ? sectionInsertRow(activePage, effectivePanelIdx, activeCellRow + 1)
+                  : activeCellRow + 1;
                 updateActivePage((p) =>
                   insertSectionHeaderRow(p, effectivePanelIdx, targetRow, tr('Новый блок', 'Section'))
                 );

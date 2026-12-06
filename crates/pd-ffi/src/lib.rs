@@ -7,6 +7,8 @@
 //! returning a handle return `NULL`.
 
 mod ingest;
+#[cfg(test)]
+mod regress_player_id;
 
 use pd_antifraud::{
     build_spin_blast_profile, compare_players_in_db, detect_account_changes,
@@ -374,7 +376,10 @@ fn resolve_subject_from_val(db: &Database, obj: &Value) -> Result<Subject, Strin
         return serde_json::from_value(sub_val.clone())
             .map_err(|e| format!("invalid subject JSON: {e}"));
     }
-    if let Some(pid) = obj.get("player_id").and_then(|v| v.as_u64()) {
+    if let Some(pv) = obj.get("player_id").filter(|v| !v.is_null()) {
+        let pid = pv
+            .as_u64()
+            .ok_or_else(|| format!("invalid player_id: {pv} (expected a non-negative integer)"))?;
         return Ok(Subject::player(pid));
     }
     if let Some(alias) = obj
@@ -1888,10 +1893,16 @@ fn impl_eval_stats_json(
                 .collect()
         })
         .unwrap_or_default();
-    let pack = req
-        .get("pack")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_ascii_lowercase());
+    let pack_val = req.get("pack").filter(|v| !v.is_null());
+    let pack = if let Some(pv) = pack_val {
+        let Some(s) = pv.as_str() else {
+            return err_json("invalid 'pack' (expected string)");
+        };
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_ascii_lowercase())
+    } else {
+        None
+    };
 
     let (mut reg, owned_ids): (pd_stats::StatRegistry, Vec<String>) = match pack.as_deref() {
         Some("core") | Some("builtin") => {
@@ -1912,7 +1923,7 @@ fn impl_eval_stats_json(
             };
             (p.registry, ids)
         }
-        _ => {
+        None => {
             let r = default_registry();
             let ids = if req_stat_ids.is_empty() {
                 vec![
@@ -1930,6 +1941,11 @@ fn impl_eval_stats_json(
                 req_stat_ids
             };
             (r, ids)
+        }
+        Some(other) => {
+            return err_json(format!(
+                "unknown stat pack '{other}' (supported: 'core', 'builtin', 'hud102', 'portrait', 'portrait-cubes')"
+            ));
         }
     };
     if let Err(e) = merge_custom_stats_from_config(&mut reg, &req) {
@@ -2435,6 +2451,89 @@ pub extern "C" fn pd_scan_h2n_config_json(config_dir: *const c_char) -> *mut c_c
     })
 }
 
+fn impl_import_h2n_popup_json(
+    config_dir: *const c_char,
+    popup_name_or_all: *const c_char,
+    config_path: *const c_char,
+    fn_name: &str,
+) -> *mut c_char {
+    let Some(dir) = cstr_to_str(config_dir) else {
+        return err_json(format!("{fn_name}: config_dir is null"));
+    };
+    let Some(target) = cstr_to_str(popup_name_or_all) else {
+        return err_json(format!("{fn_name}: popup_name_or_all is null"));
+    };
+    let cfg_req = match cstr_to_opt_str(config_path, "config_path") {
+        Ok(Some(s)) if !s.trim().is_empty() => Some(serde_json::json!({ "config_path": s })),
+        Ok(_) => None,
+        Err(e) => return err_json(e),
+    };
+
+    let cat = match scan_h2n3_config(dir) {
+        Ok(c) => c,
+        Err(e) => return err_json(format!("scan_h2n3_config failed: {e}")),
+    };
+
+    let targets: Vec<String> = if target.eq_ignore_ascii_case("all") || target == "*" {
+        cat.popups
+            .iter()
+            .map(|e| e.profile.header.id.to_string())
+            .collect()
+    } else {
+        vec![target.to_string()]
+    };
+
+    let cfg_path = resolve_config_path_opt(cfg_req.as_ref());
+    let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => return err_json(format!("open_or_create config failed: {e}")),
+    };
+
+    let mut imported_summaries = Vec::new();
+    let mut errors = Vec::new();
+    for q in targets {
+        match import_popup_from_config(&cat, &q) {
+            Ok(mut popup) => {
+                let clean_name = strip_nul(&popup.name);
+                if !clean_name.is_empty() {
+                    popup.name = clean_name;
+                }
+                sanitize_imported_popup(&mut popup);
+                let compilation_report =
+                    (!popup.filters.is_empty() || !popup.expressions.is_empty())
+                        .then(|| compile_h2n_popup(&popup).report);
+                let layout_json = match serde_json::to_string(&popup) {
+                    Ok(j) => j,
+                    Err(e) => {
+                        errors.push(format!("{q}: serialize failed: {e}"));
+                        continue;
+                    }
+                };
+                match cfg.upsert_popup(&popup.name, "h2n3", &layout_json, "{}") {
+                    Ok(rec) => imported_summaries.push(serde_json::json!({
+                        "popup_id": rec.popup_id,
+                        "name": rec.name,
+                        "pages": popup.pages.len(),
+                        "filters": popup.filters.len(),
+                        "expressions": popup.expressions.len(),
+                        "was_encrypted": popup.was_encrypted,
+                        "compilation_report": compilation_report,
+                    })),
+                    Err(e) => errors.push(format!("{}: save failed: {e}", popup.name)),
+                }
+            }
+            Err(e) => errors.push(format!("{q}: {e}")),
+        }
+    }
+
+    ok_value(serde_json::json!({
+        "ok": errors.is_empty() || !imported_summaries.is_empty(),
+        "imported_count": imported_summaries.len(),
+        "imported": imported_summaries,
+        "errors": errors,
+    }))
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pd_import_h2n_popup_json(
     _db: *mut PdDbHandle,
@@ -2442,76 +2541,29 @@ pub extern "C" fn pd_import_h2n_popup_json(
     popup_name_or_all: *const c_char,
 ) -> *mut c_char {
     ffi_guard_json("pd_import_h2n_popup_json", || {
-        let Some(dir) = cstr_to_str(config_dir) else {
-            return err_json("pd_import_h2n_popup_json: config_dir is null");
-        };
-        let Some(target) = cstr_to_str(popup_name_or_all) else {
-            return err_json("pd_import_h2n_popup_json: popup_name_or_all is null");
-        };
+        impl_import_h2n_popup_json(
+            config_dir,
+            popup_name_or_all,
+            ptr::null(),
+            "pd_import_h2n_popup_json",
+        )
+    })
+}
 
-        let cat = match scan_h2n3_config(dir) {
-            Ok(c) => c,
-            Err(e) => return err_json(format!("scan_h2n3_config failed: {e}")),
-        };
-
-        let targets: Vec<String> = if target.eq_ignore_ascii_case("all") || target == "*" {
-            cat.popups
-                .iter()
-                .map(|e| e.profile.header.id.to_string())
-                .collect()
-        } else {
-            vec![target.to_string()]
-        };
-
-        let cfg_path = resolve_config_path_opt(None);
-        let mut cfg = match GlobalConfigStore::open_or_create(&cfg_path) {
-            Ok(c) => c,
-            Err(e) => return err_json(format!("open_or_create config failed: {e}")),
-        };
-
-        let mut imported_summaries = Vec::new();
-        let mut errors = Vec::new();
-        for q in targets {
-            match import_popup_from_config(&cat, &q) {
-                Ok(mut popup) => {
-                    let clean_name = strip_nul(&popup.name);
-                    if !clean_name.is_empty() {
-                        popup.name = clean_name;
-                    }
-                    sanitize_imported_popup(&mut popup);
-                    let compilation_report =
-                        (!popup.filters.is_empty() || !popup.expressions.is_empty())
-                            .then(|| compile_h2n_popup(&popup).report);
-                    let layout_json = match serde_json::to_string(&popup) {
-                        Ok(j) => j,
-                        Err(e) => {
-                            errors.push(format!("{q}: serialize failed: {e}"));
-                            continue;
-                        }
-                    };
-                    match cfg.upsert_popup(&popup.name, "h2n3", &layout_json, "{}") {
-                        Ok(rec) => imported_summaries.push(serde_json::json!({
-                            "popup_id": rec.popup_id,
-                            "name": rec.name,
-                            "pages": popup.pages.len(),
-                            "filters": popup.filters.len(),
-                            "expressions": popup.expressions.len(),
-                            "was_encrypted": popup.was_encrypted,
-                            "compilation_report": compilation_report,
-                        })),
-                        Err(e) => errors.push(format!("{}: save failed: {e}", popup.name)),
-                    }
-                }
-                Err(e) => errors.push(format!("{q}: {e}")),
-            }
-        }
-
-        ok_value(serde_json::json!({
-            "ok": errors.is_empty() || !imported_summaries.is_empty(),
-            "imported_count": imported_summaries.len(),
-            "imported": imported_summaries,
-            "errors": errors,
-        }))
+#[unsafe(no_mangle)]
+pub extern "C" fn pd_import_h2n_popup_with_config_json(
+    _db: *mut PdDbHandle,
+    config_dir: *const c_char,
+    popup_name_or_all: *const c_char,
+    config_path: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json("pd_import_h2n_popup_with_config_json", || {
+        impl_import_h2n_popup_json(
+            config_dir,
+            popup_name_or_all,
+            config_path,
+            "pd_import_h2n_popup_with_config_json",
+        )
     })
 }
 
@@ -2698,6 +2750,11 @@ fn impl_eval_dynamic_cohort_json(
         return err_json("cohort request requires `rule` or `rule_expr`");
     };
 
+    let mut reg = default_registry();
+    if let Err(e) = merge_custom_stats_from_config(&mut reg, &req) {
+        return err_json(e);
+    }
+
     let cancel_flag = cancel_flag_from_ptr(cancel_tok);
     let is_cancelled = || {
         cancel_flag
@@ -2715,7 +2772,7 @@ fn impl_eval_dynamic_cohort_json(
             name,
             &rule,
             &query,
-            None,
+            Some(&reg),
             &is_cancelled,
         )
     } else {
@@ -2728,7 +2785,7 @@ fn impl_eval_dynamic_cohort_json(
             name,
             &rule,
             &query,
-            None,
+            Some(&reg),
             &is_cancelled,
         )
     };
@@ -2939,11 +2996,7 @@ pub extern "C" fn pd_stats_catalog_json(req_json: *const c_char) -> *mut c_char 
             };
 
         let mut stats = Vec::with_capacity(CORE_BUILTIN_STAT_IDS.len() + allowed_extra_ids.len());
-        for id in reg.all_ids() {
-            if !is_core_builtin_stat_id(id) && !allowed_extra_ids.contains(&id.to_ascii_lowercase())
-            {
-                continue;
-            }
+        let mut push_entry = |id: &str| {
             if let Some(def) = reg.get(id) {
                 let mut entry = match def {
                     StatDef::Plain(p) => {
@@ -2984,6 +3037,21 @@ pub extern "C" fn pd_stats_catalog_json(req_json: *const c_char) -> *mut c_char 
                 }
                 stats.push(entry);
             }
+        };
+        for &core_id in CORE_BUILTIN_STAT_IDS {
+            push_entry(core_id);
+        }
+        let mut extra_list: Vec<String> = reg
+            .all_ids()
+            .into_iter()
+            .filter(|id| {
+                !is_core_builtin_stat_id(id) && allowed_extra_ids.contains(&id.to_ascii_lowercase())
+            })
+            .map(String::from)
+            .collect();
+        extra_list.sort_by_key(|id| id.to_ascii_lowercase());
+        for eid in extra_list {
+            push_entry(&eid);
         }
 
         let mut payload = serde_json::json!({
@@ -3257,6 +3325,12 @@ pub extern "C" fn pd_save_custom_stat_json(req_json: *const c_char) -> *mut c_ch
             .unwrap_or("");
         if stat_id.is_empty() {
             return err_json("pd_save_custom_stat_json: stat_id cannot be empty");
+        }
+        // A custom stat must never replace one of the public built-in stats (ids are case-insensitive).
+        if is_core_builtin_stat_id(stat_id) {
+            return err_json(format!(
+                "pd_save_custom_stat_json: stat_id '{stat_id}' is a built-in stat id; choose another id"
+            ));
         }
         let name = req
             .get("name")
@@ -3561,7 +3635,15 @@ pub extern "C" fn pd_save_popup_json(req_json: *const c_char) -> *mut c_char {
                 Ok(None) => return err_json(format!("popup {pid} not found")),
                 Err(e) => return err_json(format!("get_popup failed: {e}")),
             };
-            let source = source_override.unwrap_or(&existing.source).to_string();
+            let source = source_override
+                .unwrap_or_else(|| {
+                    if existing.source == "starter" {
+                        "custom"
+                    } else {
+                        existing.source.as_str()
+                    }
+                })
+                .to_string();
             let theme_json = match theme_val_opt {
                 Some(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".to_string()),
                 None => existing.theme_json,
@@ -3728,10 +3810,15 @@ pub extern "C" fn pd_add_stat_to_popup_json(req_json: *const c_char) -> *mut c_c
         };
 
         let saved_rec = if let Some(old_rec) = existing_rec.take() {
+            let next_source = if old_rec.source == "starter" {
+                "custom"
+            } else {
+                old_rec.source.as_str()
+            };
             match cfg.update_popup_by_id(
                 old_rec.popup_id,
                 &popup.name,
-                &old_rec.source,
+                next_source,
                 &layout_json,
                 &old_rec.theme_json,
             ) {

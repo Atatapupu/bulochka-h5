@@ -520,6 +520,7 @@ pub async fn list_popups(
                 pages: vec![],
             });
             let clean_name = strip_nul(&rec.name);
+            let cache_key = (rec.popup_id, rec.updated_at);
             let meta = CachedPopupListMeta {
                 popup_id: rec.popup_id,
                 name: clean_name.clone(),
@@ -530,7 +531,7 @@ pub async fn list_popups(
                 created_at: rec.created_at,
                 updated_at: rec.updated_at,
             };
-            state_cl.cache_popup_meta(key, meta);
+            state_cl.cache_popup_meta(cache_key, meta);
             out.push(PopupListItemDto {
                 popup_id: rec.popup_id,
                 name: clean_name,
@@ -585,10 +586,15 @@ pub async fn delete_popup(
 // ============================================================================
 
 fn is_legacy_unedited_starter_popup(popup: &ImportedPopup) -> bool {
-    popup.source_format == "starter_oss"
-        && popup.pages.len() == 2
-        && popup.pages[0].id == "starter_preflop"
-        && popup.pages[1].id == "starter_postflop"
+    if popup.source_format != "starter_oss" || popup.pages.len() != 2 {
+        return false;
+    }
+    let p0 = &popup.pages[0];
+    let p1 = &popup.pages[1];
+    p0.id == "starter_preflop"
+        && p1.id == "starter_postflop"
+        && ((p0.cells.len() == 59 && p1.cells.len() == 46)
+            || (p0.cells.len() == 63 && p1.cells.len() == 48))
 }
 
 pub(crate) fn maybe_upgrade_legacy_starter_popup_record(
@@ -629,8 +635,8 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
         ("Hands", "HANDS", Some("count")),
         ("VPIP", "VPIP", None),
         ("PFR", "PFR", None),
-        ("bb/100", "BB_PER_100", Some("raw_number")),
-        ("EV bb/100", "EV_BB_PER_100", Some("raw_number")),
+        ("bb/100", "BB_PER_100", Some("bb_per_100")),
+        ("EV bb/100", "EV_BB_PER_100", Some("ev_bb_per_100")),
         ("WWSF", "WWSF", None),
         ("WTSD", "WTSD", None),
         ("W$SD", "WSD", None),
@@ -708,6 +714,15 @@ pub async fn create_starter_popup(
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            // Keep a popup the user has edited (source no longer "starter").
+            if let Some(existing) = cfg.get_popup_by_name(&popup.name)? {
+                if existing.source != "starter" {
+                    return Err(ApiError::conflict(format!(
+                        "Попап с именем '{}' уже существует и был изменён — переименуйте или удалите его, чтобы установить стартовый попап заново.",
+                        popup.name
+                    )));
+                }
+            }
             cfg.upsert_popup(&popup.name, "starter", &layout_json, "{}")?
         };
         state_cl.invalidate_popup_caches();
@@ -930,10 +945,15 @@ pub async fn add_stat_to_popup(
         let layout_json = serde_json::to_string(&popup)?;
 
         let saved_rec = if let Some(old_rec) = existing_rec.take() {
+            let next_source = if old_rec.source == "starter" {
+                "custom"
+            } else {
+                old_rec.source.as_str()
+            };
             cfg.update_popup_by_id(
                 old_rec.popup_id,
                 &popup.name,
-                &old_rec.source,
+                next_source,
                 &layout_json,
                 &old_rec.theme_json,
             )?

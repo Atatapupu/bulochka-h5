@@ -3583,7 +3583,8 @@ impl Database {
             let tournament_hash = seg.tournament_hash(local_idx as u32);
             let room_hand_id_num = seg.room_hand_id_u64(local_idx as u32);
             let (cur_seg_id, _, writer) = batch.cur_writer.as_mut().unwrap();
-            let new_local_idx = seg.with_hand_events(&hand, |events| {
+            // Fallible zero-alloc read: an unreadable event block must abort compaction, not drop events.
+            let new_local_idx = seg.try_with_hand_events(&hand, |events| {
                 writer.push_hand_with_meta(
                     hand,
                     events,
@@ -3592,7 +3593,7 @@ impl Database {
                     tournament_hash,
                     room_hand_id_num,
                 )
-            });
+            })?;
             let entry = DedupEntry {
                 dedup_key: hand.dedup_key,
                 hand_uid: hand.hand_uid,

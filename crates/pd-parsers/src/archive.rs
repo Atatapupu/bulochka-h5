@@ -171,15 +171,25 @@ const MAX_SINGLE_HAND_BYTES: usize = 512 * 1024;
 /// Hard safety cap for an iPoker `<general>...</general>` header block (256 KiB).
 const MAX_XML_GENERAL_BYTES: usize = 256 * 1024;
 
-/// Hard safety cap for any single decompressed archive entry (4 GiB) + anti-zip-bomb expansion ratio.
-const MAX_DECOMPRESSED_ENTRY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Hard safety cap for any single decompressed archive entry (default 64 GiB, overridable via
+/// `POKERDESK_MAX_ARCHIVE_ENTRY_BYTES`) + anti-zip-bomb expansion ratio.
+pub const DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_DECOMPRESSION_RATIO: u64 = 256;
 const MAX_DECOMPRESSION_RATIO_FLOOR: u64 = 64 * 1024 * 1024;
+
+pub fn max_decompressed_entry_bytes() -> u64 {
+    std::env::var("POKERDESK_MAX_ARCHIVE_ENTRY_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_DECOMPRESSED_ENTRY_BYTES)
+}
 
 struct BoundedRead<R: Read> {
     inner: R,
     compressed_hint: u64,
     total_read: u64,
+    max_bytes: u64,
 }
 
 impl<R: Read> BoundedRead<R> {
@@ -188,6 +198,7 @@ impl<R: Read> BoundedRead<R> {
             inner,
             compressed_hint,
             total_read: 0,
+            max_bytes: max_decompressed_entry_bytes(),
         }
     }
 }
@@ -197,10 +208,13 @@ impl<R: Read> Read for BoundedRead<R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             self.total_read = self.total_read.saturating_add(n as u64);
-            if self.total_read > MAX_DECOMPRESSED_ENTRY_BYTES {
+            if self.total_read > self.max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "decompressed archive entry exceeded 4 GiB safety limit",
+                    format!(
+                        "decompressed archive entry exceeded {} byte safety limit (override via POKERDESK_MAX_ARCHIVE_ENTRY_BYTES)",
+                        self.max_bytes
+                    ),
                 ));
             }
             if self.compressed_hint > 0
@@ -2268,6 +2282,15 @@ pub fn stream_hands_from_zip_reader_with_cancel<
     )
 }
 
+fn check_archive_first_err(total: usize, first_err: Option<io::Error>) -> io::Result<usize> {
+    if let Some(err) = first_err {
+        if total == 0 || err.to_string().contains("decompressed archive entry exceeded") {
+            return Err(err);
+        }
+    }
+    Ok(total)
+}
+
 /// Stream all hands from a `.zip` archive (recursing into nested `.zip`, `.gz`, `.rar`, `.7z` entries).
 pub fn stream_hands_from_zip_reader<R: Read + Seek, F: FnMut(&SourceRef, String)>(
     reader: R,
@@ -2290,12 +2313,7 @@ pub fn stream_hands_from_zip_reader<R: Read + Seek, F: FnMut(&SourceRef, String)
             }
         },
     )?;
-    if total == 0 {
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-    }
-    Ok(total)
+    check_archive_first_err(total, first_err)
 }
 
 struct CancelReader<'a, R> {
@@ -2354,12 +2372,7 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
                 }
             },
         )?;
-        if total == 0 {
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-        }
-        return Ok(total);
+        return check_archive_first_err(total, first_err);
     }
     if lower.ends_with(".7z") {
         let file = File::open(path)?;
@@ -2378,12 +2391,7 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
                 }
             },
         )?;
-        if total == 0 {
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-        }
-        return Ok(total);
+        return check_archive_first_err(total, first_err);
     }
     if is_external_archive_name(&lower) {
         let extracted = extract_external_archive_to_temp(path, cancel)?;
@@ -2401,12 +2409,7 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
                 }
             },
         )?;
-        if total == 0 {
-            if let Some(e) = first_err {
-                return Err(e);
-            }
-        }
-        return Ok(total);
+        return check_archive_first_err(total, first_err);
     }
     if lower.ends_with(".gz") {
         let file = File::open(path)?;
@@ -2431,12 +2434,7 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
                     }
                 },
             )?;
-            if total == 0 {
-                if let Some(e) = first_err {
-                    return Err(e);
-                }
-            }
-            return Ok(total);
+            return check_archive_first_err(total, first_err);
         }
         let src_ref = SourceRef::file(path);
         return split_hands_stream(gz, |h| on_hand(&src_ref, h));

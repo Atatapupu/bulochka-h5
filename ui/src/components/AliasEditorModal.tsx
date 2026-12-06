@@ -4,6 +4,7 @@ import { api } from '../api/client';
 import type { AliasDto, AliasMemberDto, PlayerDto } from '../api/types';
 import { useI18n } from '../i18n';
 import { fmtInt, fmtPct, roomLabel } from '../utils/format';
+import { dateStrToUtcEnd, dateStrToUtcStart } from '../utils/uiPrefs';
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
 
@@ -122,10 +123,14 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       setMembers(mapped);
       const firstMin = editingAlias.members.find((m) => m.min_timestamp_utc)?.min_timestamp_utc;
       const firstMax = editingAlias.members.find((m) => m.max_timestamp_utc)?.max_timestamp_utc;
-      const toIsoDate = (ts?: number | null) =>
-        ts ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
-      const d1 = toIsoDate(firstMin);
-      const d2 = toIsoDate(firstMax);
+      const toLocalDateStr = (ts?: number | null) => {
+        if (!ts) return '';
+        const d = new Date(ts * 1000);
+        const pad = (n: number) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      };
+      const d1 = toLocalDateStr(firstMin);
+      const d2 = toLocalDateStr(firstMax);
       setMinDate(d1);
       setMaxDate(d2);
       setShowDates(Boolean(firstMin || firstMax));
@@ -285,8 +290,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     const trimmed = name.trim();
     if (!trimmed || members.length === 0 || saving) return;
     setSaving(true);
-    const minTs = minDate ? Math.floor(new Date(`${minDate}T00:00:00Z`).getTime() / 1000) : null;
-    const maxTs = maxDate ? Math.floor(new Date(`${maxDate}T23:59:59Z`).getTime() / 1000) : null;
+    const minTs = minDate ? dateStrToUtcStart(minDate) : null;
+    const maxTs = maxDate ? dateStrToUtcEnd(maxDate) : null;
     const minChanged = minDate !== initialDatesRef.current.min;
     const maxChanged = maxDate !== initialDatesRef.current.max;
 

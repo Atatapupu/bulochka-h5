@@ -967,10 +967,14 @@ impl MetaStore {
 
         match (room_id, query.filter(|q| !q.is_empty())) {
             (Some(rid), Some(q)) => {
-                let pattern = format!("%{q}%");
+                let escaped = q
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("%{escaped}%");
                 let mut stmt = conn.prepare(
                     "SELECT player_id, room_id, name FROM players
-                     WHERE room_id = ?1 AND name LIKE ?2
+                     WHERE room_id = ?1 AND name LIKE ?2 ESCAPE '\\'
                      ORDER BY name ASC LIMIT ?3 OFFSET ?4",
                 )?;
                 let rows = stmt.query_map(params![rid as i64, pattern, limit_i64, offset_i64], |r| {
@@ -1002,10 +1006,14 @@ impl MetaStore {
                 }
             }
             (None, Some(q)) => {
-                let pattern = format!("%{q}%");
+                let escaped = q
+                    .replace('\\', "\\\\")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pattern = format!("%{escaped}%");
                 let mut stmt = conn.prepare(
                     "SELECT player_id, room_id, name FROM players
-                     WHERE name LIKE ?1
+                     WHERE name LIKE ?1 ESCAPE '\\'
                      ORDER BY name ASC LIMIT ?2 OFFSET ?3",
                 )?;
                 let rows = stmt.query_map(params![pattern, limit_i64, offset_i64], |r| {
@@ -2811,13 +2819,25 @@ impl MetaStore {
         let tx = conn.transaction()?;
         let mut inserted = 0usize;
         {
+            // A row owned by another live upload keeps its owner: a later failed re-send
+            // must not take over (and then release) hands charged by an earlier upload.
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO bulochka_sent_hands (
                     hand_uid, hero_player_id, remote_upload_id, room_hand_id, created_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(hand_uid, hero_player_id) DO UPDATE SET
                     remote_upload_id = excluded.remote_upload_id,
-                    room_hand_id = excluded.room_hand_id",
+                    room_hand_id = excluded.room_hand_id
+                 WHERE bulochka_sent_hands.remote_upload_id = excluded.remote_upload_id
+                    OR NOT EXISTS (
+                        SELECT 1 FROM bulochka_uploads u
+                        WHERE u.remote_upload_id = bulochka_sent_hands.remote_upload_id
+                          AND NOT (
+                              LOWER(u.status) = 'error'
+                              AND u.charged_hands = 0
+                              AND u.hands_parsed = 0
+                          )
+                    )",
             )?;
             for (uid, hero_pid, room_hid) in entries {
                 stmt.execute(params![

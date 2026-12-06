@@ -669,8 +669,7 @@ fn forward_db_open_to_primary_instance(db_path: &Path) -> bool {
         return false;
     };
     let resolved = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
-    let disp = resolved.display().to_string();
-    let clean = disp.strip_prefix(r"\\?\").unwrap_or(&disp).to_string();
+    let clean = config::strip_win_verbatim_prefix(&resolved);
     let body = serde_json::json!({
         "path": clean,
         "create_if_missing": true,
@@ -1606,9 +1605,13 @@ mod tests {
     fn popup_mode_min_size_and_port_isolated_desktop_paths() {
         assert_eq!(mode_min_inner_size("popup"), (680.0, 480.0));
 
+        let tmp = std::env::temp_dir().join(format!("pd_desktop_env_paths_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
         let cli_isolated = DesktopCli::try_parse_from(["Hand2Note 5.exe", "--port", "49123"])
             .expect("--port should parse");
-        let env_isolated = resolve_desktop_env(&cli_isolated);
+        let env_isolated = config::resolve_desktop_env_in_dir(&cli_isolated, &tmp, tmp.clone());
         assert_eq!(
             env_isolated
                 .webview_data_dir
@@ -1623,11 +1626,10 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("runtime-49123.json")
         );
-        let _ = fs::remove_dir(&env_isolated.webview_data_dir);
 
         let cli_default =
             DesktopCli::try_parse_from(["Hand2Note 5.exe"]).expect("default CLI should parse");
-        let env_default = resolve_desktop_env(&cli_default);
+        let env_default = config::resolve_desktop_env_in_dir(&cli_default, &tmp, tmp.clone());
         assert_eq!(
             env_default
                 .webview_data_dir
@@ -1642,6 +1644,8 @@ mod tests {
                 .and_then(|s| s.to_str()),
             Some("runtime.json")
         );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

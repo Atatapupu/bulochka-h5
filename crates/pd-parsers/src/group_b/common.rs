@@ -1,4 +1,4 @@
-use crate::group_a::ps_common::StreetProgression;
+use crate::group_a::ps_common::{us_eastern_offset_secs, StreetProgression};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use pd_model::{
     parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
@@ -61,9 +61,95 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
         Currency::Brl
     } else if s.contains('$') || s.contains("USD") {
         Currency::Usd
+    } else if has_unlisted_currency_marker(s) {
+        // Explicit marker we have no variant for: do not claim USD.
+        Currency::Other
     } else {
         Currency::Usd
     }
+}
+
+/// `true` when `s` has the ruble sign or an upper-case unlisted ISO code in currency context
+/// (standalone currency string, or adjacent to a numeric/stakes token outside `'...'` table names).
+fn has_unlisted_currency_marker(s: &str) -> bool {
+    if s.contains('₽') {
+        return true;
+    }
+    let is_unlisted_iso = |tok: &str| {
+        matches!(
+            tok,
+            "RUB" | "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF" | "RON" | "BGN" | "UAH"
+                | "KZT" | "INR" | "JPY" | "KRW" | "AUD" | "NZD" | "MXN" | "HKD" | "SGD" | "ZAR"
+        )
+    };
+    let trimmed = s.trim();
+    if is_unlisted_iso(trimmed) {
+        return true;
+    }
+    let is_numeric_amount_token = |raw_tok: &str| -> bool {
+        let stripped = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':' | '-'));
+        !stripped.is_empty()
+            && stripped.chars().any(|c| c.is_ascii_digit())
+            && stripped
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '/'))
+    };
+
+    // Mask single-quoted `'...'` substrings so table names like `Table 'RON'` are skipped,
+    // without treating contractions like `Hold'em` as opening quotes.
+    let mut unquoted = String::with_capacity(s.len());
+    let mut in_single_quote = false;
+    let chars: Vec<char> = s.chars().collect();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if ch == '\'' {
+            let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
+            if in_single_quote {
+                if !next_alnum {
+                    in_single_quote = false;
+                }
+                unquoted.push(' ');
+            } else if !prev_alnum {
+                let has_closing = (i + 1..chars.len()).any(|j| {
+                    chars[j] == '\'' && (j + 1 == chars.len() || !chars[j + 1].is_alphanumeric())
+                });
+                if has_closing {
+                    in_single_quote = true;
+                }
+                unquoted.push(' ');
+            } else {
+                unquoted.push(ch);
+            }
+        } else if in_single_quote {
+            unquoted.push(' ');
+        } else {
+            unquoted.push(ch);
+        }
+    }
+
+    let words: Vec<&str> = unquoted.split_whitespace().collect();
+    for (idx, &w) in words.iter().enumerate() {
+        let clean = w.trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if clean.is_empty() || !is_unlisted_iso(clean) {
+            continue;
+        }
+        // Attached digits directly inside the same whitespace token (e.g. `100SEK`, `RUB50/100`)
+        let raw_clean = w.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ':'));
+        if raw_clean.len() > clean.len()
+            && raw_clean
+                .chars()
+                .any(|c| c.is_ascii_digit())
+        {
+            return true;
+        }
+        let prev_is_amt = idx > 0 && is_numeric_amount_token(words[idx - 1]);
+        let next_is_amt = idx + 1 < words.len() && is_numeric_amount_token(words[idx + 1]);
+        if prev_is_amt || next_is_amt {
+            return true;
+        }
+    }
+    false
 }
 
 /// Detect game type from header text.
@@ -81,13 +167,30 @@ pub fn detect_game_type(s: &str) -> GameType {
         || lo.contains("omaha 5")
     {
         GameType::Plo5
-    } else if lo.contains("omaha") || lo.contains("plo") {
+    } else if lo.contains("omaha") || crate::group_a::ps_common::contains_plo_word(&lo) {
         GameType::Plo4
-    } else if lo.contains("short deck") || lo.contains("6+") || lo.contains("six plus") {
+    } else if lo.contains("short deck") || has_six_plus_marker(&lo) || lo.contains("six plus") {
         GameType::ShortDeck
     } else {
         GameType::Nlh
     }
+}
+
+/// True when `6+` stands as a game marker ("6+ Hold'em") and not inside a buy-in
+/// such as "$16+$1.60" or "6+0.60", where a digit or a currency sign touches it.
+fn has_six_plus_marker(lo: &str) -> bool {
+    let is_money = |c: char| c.is_ascii_digit() || matches!(c, '$' | '\u{20ac}' | '\u{a3}' | '\u{a5}');
+    let mut from = 0;
+    while let Some(pos) = lo[from..].find("6+") {
+        let at = from + pos;
+        let before = lo[..at].chars().next_back();
+        let after = lo[at + 2..].chars().next();
+        if !before.is_some_and(is_money) && !after.is_some_and(is_money) {
+            return true;
+        }
+        from = at + 2;
+    }
+    false
 }
 
 /// Parse Roman numeral or signed integer tournament level.
@@ -203,23 +306,29 @@ pub fn parse_timestamp_utc(s: &str) -> i64 {
             continue;
         };
         let dt = NaiveDateTime::new(date, time);
-        let tz_offset_secs = tz_offset_seconds(tz_tok);
+        let tz_offset_secs = tz_offset_seconds(tz_tok, y, m, d, hh);
         return dt.and_utc().timestamp() - tz_offset_secs;
     }
     0
 }
 
-fn tz_offset_seconds(tz: &str) -> i64 {
+fn tz_offset_seconds(tz: &str, year: i32, month: u32, day: u32, hour: u32) -> i64 {
     let clean = tz.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '-');
     match clean.to_ascii_uppercase().as_str() {
         "UTC" | "GMT" | "Z" | "WET" => 0,
-        "ET" | "EST" => -5 * 3600,
+        // Bare US labels follow DST; the switch happens at 02:00 local in every US zone,
+        // so the Eastern rule applied to the local time gives the zone's DST flag.
+        "ET" => us_eastern_offset_secs(year, month, day, hour),
+        "CT" => us_eastern_offset_secs(year, month, day, hour) - 3600,
+        "MT" => us_eastern_offset_secs(year, month, day, hour) - 2 * 3600,
+        "PT" => us_eastern_offset_secs(year, month, day, hour) - 3 * 3600,
+        "EST" => -5 * 3600,
         "EDT" => -4 * 3600,
-        "CT" | "CST" => -6 * 3600,
+        "CST" => -6 * 3600,
         "CDT" => -5 * 3600,
-        "MT" | "MST" => -7 * 3600,
+        "MST" => -7 * 3600,
         "MDT" => -6 * 3600,
-        "PT" | "PST" => -8 * 3600,
+        "PST" => -8 * 3600,
         "PDT" => -7 * 3600,
         "CET" | "WEST" | "BST" => 3600,
         "CEST" => 2 * 3600,

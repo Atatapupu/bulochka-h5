@@ -587,6 +587,58 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 }
                 continue;
             }
+            if let Some(rest) = act_trim.strip_prefix("posts small & big blinds ") {
+                if let Some(amt) = parse_leading_units(rest) {
+                    seat_active[sidx] = true;
+                    let ai_tag = has_allin_tag(rest);
+                    let live = bb_units.min(amt);
+                    let dead = (amt - live).max(0);
+                    if dead > 0 {
+                        let add_d = dead.min(rem_stacks[sidx]);
+                        rem_stacks[sidx] -= add_d;
+                        total_put[sidx] += add_d;
+                        let ai = (live == 0 && ai_tag) || rem_stacks[sidx] == 0;
+                        if ai {
+                            had_allin = true;
+                        }
+                        let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostDead, dead);
+                        ev.is_allin_marked = ai;
+                        events.push(ev);
+                    }
+                    if live > 0 {
+                        let add_l = live.min(rem_stacks[sidx]);
+                        rem_stacks[sidx] -= add_l;
+                        street_put[sidx] += add_l;
+                        total_put[sidx] += add_l;
+                        let ai = ai_tag || rem_stacks[sidx] == 0;
+                        if ai {
+                            had_allin = true;
+                        }
+                        let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostBb, live);
+                        ev.is_allin_marked = ai;
+                        events.push(ev);
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = act_trim.strip_prefix("posts dead blind ") {
+                if let Some(amt) = parse_leading_units(rest) {
+                    seat_active[sidx] = true;
+                    if amt > 0 {
+                        let add = amt.min(rem_stacks[sidx]);
+                        rem_stacks[sidx] -= add;
+                        total_put[sidx] += add;
+                        let ai = has_allin_tag(rest) || rem_stacks[sidx] == 0;
+                        if ai {
+                            had_allin = true;
+                        }
+                        let mut ev = RawEvent::simple(seat_no, Street::Preflop, ActionKind::PostDead, amt);
+                        ev.is_allin_marked = ai;
+                        events.push(ev);
+                    }
+                }
+                continue;
+            }
             if let Some(rest) = act_trim.strip_prefix("posts straddle ") {
                 if let Some(amt) = parse_leading_units(rest) {
                     seat_active[sidx] = true;

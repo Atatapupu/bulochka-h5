@@ -2056,7 +2056,9 @@ pub fn build_export_hh(
                     cur_bet = to_amt;
                     let _ = writeln!(&mut out, "{nm}: bets {amt_s}{ai_suffix}");
                 } else {
-                    let inc = (to_amt - cur_bet).max(ev.amount.min(to_amt));
+                    // PokerStars `raises X to Y`: X is the raise size over the bet faced, not the
+                    // chips committed by this action (those include blinds / earlier bets).
+                    let inc = if to_amt > cur_bet { to_amt - cur_bet } else { ev.amount.min(to_amt) };
                     cur_bet = cur_bet.max(to_amt);
                     let _ = writeln!(
                         &mut out,

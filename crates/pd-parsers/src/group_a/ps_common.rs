@@ -98,7 +98,7 @@ fn weekday_sunday0(y: i32, m: u32, d: u32) -> u32 {
 }
 
 #[inline]
-fn us_eastern_offset_secs(year: i32, month: u32, day: u32, hour: u32) -> i64 {
+pub(crate) fn us_eastern_offset_secs(year: i32, month: u32, day: u32, hour: u32) -> i64 {
     // US Energy Policy Act of 2005 (2007+): 2nd Sunday of March 02:00 -> 1st Sunday of November 02:00.
     // Pre-2007 (1987..=2006): 1st Sunday of April 02:00 -> last Sunday of October 02:00.
     let (dst_start_month, dst_start_day, dst_end_month, dst_end_day) = if year >= 2007 {
@@ -235,8 +235,21 @@ pub fn extract_header_timestamp(line: &str) -> i64 {
             let d = toks.next().unwrap_or("");
             let t = toks.next().unwrap_or("");
             let tz = toks.next().filter(|tok| !tok.starts_with('['));
+            // PokerStars writes a literal `CET` all year and adds the DST-aware Eastern time in
+            // brackets (`... CET [... ET]`); prefer the bracketed ET over the fixed-offset label.
+            let bracket_ts = tz
+                .and_then(|_| {
+                    let (bd, bt, btz) = (toks.next()?, toks.next()?, toks.next()?);
+                    let bd = bd.strip_prefix('[')?;
+                    (btz.trim_end_matches(']') == "ET").then(|| format!("{bd} {bt}"))
+                })
+                .map_or(0, |et_time| parse_ymd_hms_tz(&et_time, Some("ET")));
             let date_time = format!("{d} {t}");
-            let ts = parse_ymd_hms_tz(&date_time, tz);
+            let ts = if bracket_ts > 0 {
+                bracket_ts
+            } else {
+                parse_ymd_hms_tz(&date_time, tz)
+            };
             if ts > 0 {
                 return ts;
             }
@@ -302,6 +315,17 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     }
 }
 
+/// True when `plo` stands as its own token (`PLO`, `PLO4`, `Sunday PLO`), not inside a longer
+/// word such as `Explosion` or `Deploy` in a tournament title. `lower` must be lowercase ASCII.
+pub(crate) fn contains_plo_word(lower: &str) -> bool {
+    let b = lower.as_bytes();
+    lower.match_indices("plo").any(|(i, _)| {
+        let before = i == 0 || !b[i - 1].is_ascii_alphabetic();
+        let after = i + 3 >= b.len() || !b[i + 3].is_ascii_alphabetic();
+        before && after
+    })
+}
+
 /// Detect `GameType` from header text.
 pub fn detect_game_type(header: &str) -> GameType {
     let lower = header.to_ascii_lowercase();
@@ -312,7 +336,7 @@ pub fn detect_game_type(header: &str) -> GameType {
         || lower.contains("5-card omaha")
     {
         GameType::Plo5
-    } else if lower.contains("omaha") || lower.contains("plo") {
+    } else if lower.contains("omaha") || contains_plo_word(&lower) {
         GameType::Plo4
     } else if lower.contains("6+ hold") || lower.contains("short deck") || lower.contains("shortdeck")
     {
@@ -377,6 +401,14 @@ pub fn parse_buyin_cents(text: &str) -> (i32, i32) {
 /// Detect tournament sub-format (PKO, Mystery Bounty, Spin&Gold, SNG, MTT) from title & bounty presence.
 pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_cents: i32) -> GameFormat {
     let lower = title.to_ascii_lowercase();
+    // "ko" as a word ("Sunday KO", "Sunday-KO", "KO: x", "KOs"), not "Kobe"/"Kong".
+    let has_ko_word = lower.match_indices("ko").any(|(i, _)| {
+        let b = lower.as_bytes();
+        let rest = &b[i + 2..];
+        let rest = rest.strip_prefix(b"s").unwrap_or(rest);
+        (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && rest.first().map_or(true, |c| !c.is_ascii_alphabetic())
+    });
     if lower.contains("mystery") {
         GameFormat::MysteryBounty
     } else if lower.contains("spin&gold")
@@ -390,9 +422,7 @@ pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_
         || lower.contains("bounty")
         || lower.contains("knockout")
         || lower.contains("pko")
-        || lower.contains(" ko")
-        || lower.contains("-ko")
-        || lower.contains("ko:")
+        || has_ko_word
     {
         GameFormat::Pko
     } else if lower.contains("sit & go") || lower.contains("sit&go") || lower.contains("sng") {

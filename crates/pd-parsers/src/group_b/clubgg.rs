@@ -102,6 +102,7 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
     let mut seat_no_to_idx: HashMap<u8, usize> = HashMap::new();
     let mut seat_active: Vec<bool> = Vec::new();
     let mut seat_sitout: Vec<bool> = Vec::new();
+    let mut dealt_seat_indices: Vec<usize> = Vec::new();
     let mut events: Vec<RawEvent> = Vec::new();
     let mut boards = BoardSet::EMPTY;
     let mut street_prog = StreetProgression::default();
@@ -368,6 +369,9 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                         if let Some(&sidx) = seat_no_to_idx.get(&sno) {
                             seat_active[sidx] = true;
                             seats[sidx].hole_cards = HoleCards::from_slice(&cards);
+                            if !dealt_seat_indices.contains(&sidx) {
+                                dealt_seat_indices.push(sidx);
+                            }
                             if cards.len() == 6 {
                                 game_type = GameType::Plo6;
                             } else if cards.len() == 5 && game_type == GameType::Nlh {
@@ -607,6 +611,11 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
                 seat_active[sidx] = true;
             }
         }
+    }
+    // PWC-3: ClubGG Backoffice exports emit `Dealt to Seat N [...]` for every dealt player;
+    // only mark `is_hero` when strictly one seat received `Dealt to Seat`.
+    if dealt_seat_indices.len() == 1 {
+        seats[dealt_seat_indices[0]].is_hero = true;
     }
     let seats: Vec<RawSeat> = seats
         .into_iter()

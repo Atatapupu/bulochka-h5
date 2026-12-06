@@ -135,8 +135,8 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
   };
 
   const selectedAliases = useMemo(
-    () => aliases.filter((a) => selectedIds.has(a.alias_id)),
-    [aliases, selectedIds]
+    () => filtered.filter((a) => selectedIds.has(a.alias_id)),
+    [filtered, selectedIds]
   );
 
   const handleConfirmDelete = async () => {

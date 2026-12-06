@@ -63,6 +63,10 @@ interface QuickStatPreset {
   potTypes?: string[];
   ipMode?: 'any' | 'ip' | 'oop';
   isPfa?: 'any' | 'yes' | 'no';
+  unopened?: 'any' | 'yes' | 'no';
+  raiseAvailable?: 'any' | 'yes' | 'no';
+  heroPrevOnStreet?: string;
+  fieldComps?: string[];
   lineAnchor?: PlainStatPreviewSpec['line_anchor'];
   crossStreet?: boolean;
   steps?: VisualLineStep[];
@@ -82,6 +86,8 @@ const QUICK_STAT_PRESETS: QuickStatPreset[] = [
     positions: ['BTN'],
     potTypes: [],
     isPfa: 'any',
+    unopened: 'yes',
+    raiseAvailable: 'yes',
     lineAnchor: 'Suffix',
     steps: [],
     actionKinds: ['raise'],
@@ -98,6 +104,7 @@ const QUICK_STAT_PRESETS: QuickStatPreset[] = [
     openerPositions: ['CO'],
     potTypes: [],
     isPfa: 'no',
+    fieldComps: ['n_bets == 1'],
     lineAnchor: 'Suffix',
     steps: [{ actor: 'O1', action: 'r', street: 'pre' }],
     actionKinds: ['raise'],
@@ -114,6 +121,7 @@ const QUICK_STAT_PRESETS: QuickStatPreset[] = [
     potTypes: ['Srp'],
     ipMode: 'ip',
     isPfa: 'yes',
+    unopened: 'yes',
     lineAnchor: 'Suffix',
     steps: [{ actor: 'O1', action: 'x', street: 'flop' }],
     actionKinds: ['bet'],
@@ -1502,11 +1510,15 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     setPotTypes(preset.potTypes ?? []);
     setIpMode(preset.ipMode ?? 'any');
     setIsPfa(preset.isPfa ?? 'any');
+    setUnopened(preset.unopened ?? 'any');
+    setRaiseAvailable(preset.raiseAvailable ?? 'any');
+    setHeroPrevOnStreet(preset.heroPrevOnStreet ?? 'any');
+    setFieldComps(preset.fieldComps ?? []);
     setLineAnchor(preset.lineAnchor ?? 'Suffix');
     setCrossStreet(Boolean(preset.crossStreet));
     setVisualSteps(preset.steps ?? []);
     setActionKinds(preset.actionKinds ?? ['bet']);
-    if ((preset.openerPositions ?? []).length > 0) {
+    if ((preset.openerPositions ?? []).length > 0 || (preset.fieldComps ?? []).length > 0) {
       setAdvancedOpen(true);
     }
   };

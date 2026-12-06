@@ -2700,7 +2700,9 @@ where
                     cur_bet = to_amt;
                     let _ = writeln!(&mut out, "{nm}: bets {}{ai_suffix}", fmt_chips_ps(ev.amount));
                 } else {
-                    let inc = (to_amt - cur_bet).max(ev.amount.min(to_amt));
+                    // PokerStars `raises X to Y`: X is the raise size over the bet faced, not the
+                    // chips committed by this action (those include blinds / earlier bets).
+                    let inc = if to_amt > cur_bet { to_amt - cur_bet } else { ev.amount.min(to_amt) };
                     cur_bet = cur_bet.max(to_amt);
                     let _ = writeln!(
                         &mut out,
@@ -5242,14 +5244,19 @@ async fn execute_vychitka_upload(
                 let last_day = last_day_raw.or_else(|| days.keys().next_back().cloned());
 
                 let db_u = db_arc.clone();
+                let state_u = state.clone();
                 let k4 = cur_key_last4.clone();
                 let ps = cur_player_scope.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     if let Ok(db) = db_u.read() {
                         if !db.is_read_only() {
-                            let mut st =
-                                load_cabinet_state_for_scope(&db, k4.as_deref(), ps.as_deref())
-                                    .unwrap_or_default();
+                            // Start from the state the candidate scan reads (global first).
+                            let mut st = load_cabinet_state_global(&state_u, ps.as_deref())
+                                .filter(|c| cabinet_matches_scope(c, k4.as_deref(), ps.as_deref()))
+                                .or_else(|| {
+                                    load_cabinet_state_for_scope(&db, k4.as_deref(), ps.as_deref())
+                                })
+                                .unwrap_or_default();
                             if !st.target.is_empty() && st.target != target {
                                 st = BulochkaCabinetState::default();
                             }
@@ -5266,6 +5273,8 @@ async fn execute_vychitka_upload(
                             st.key_last4 = k4;
                             st.player_scope = ps;
                             // Intentionally keep `st.last_synced_at` unchanged so un-synced DBs still enforce full sync!
+                            // The scan prefers the global state, so refresh it too.
+                            let _ = save_cabinet_state_global(&state_u, st.player_scope.as_deref(), &st);
                             let _ = save_cabinet_state(&db, &st);
                         }
                     }

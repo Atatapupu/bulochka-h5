@@ -91,7 +91,7 @@ from pokerdesk import PokerDesk, save_custom_stat, add_stat_to_popup
 with PokerDesk(r"D:\Hand2Note5\my_base.pddb", read_only=True) as db:
     prev = db.preview_stat(
         mode="plain",
-        plain={"scope": "Flop", "is_pfa": True, "action_kinds": ["bet", "allin"]},
+        plain={"scope": "Flop", "is_pfa": True, "unopened": True, "action_kinds": ["bet"]},
     )
     print("Preview:", prev["stat"]["actions"], "/", prev["stat"]["opps"])
 
@@ -99,7 +99,7 @@ save_custom_stat(
     "OFFLINE_CBET_F",
     name="Offline Flop CBet",
     kind="plain",
-    plain={"scope": "Flop", "is_pfa": True, "action_kinds": ["bet", "allin"]},
+    plain={"scope": "Flop", "is_pfa": True, "unopened": True, "action_kinds": ["bet"]},
 )
 add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page_title="Flop")
 ```
@@ -167,7 +167,7 @@ POST /api/stats/custom
 - `board_textures` + `board_textures_mode` (`"all"` по умолчанию / `"any"`) + `exclude_board_textures`: текстуры доски (`"monotone"`, `"two_tone"`, `"rainbow"`, `"paired"`, `"trips"`, `"ace_high"`, `"king_high"`, `"queen_high"`, `"jt_high"`, `"low"`, `"broadway_2plus"`, `"connected"`, `"scattered"`, `"turn_overcard"`, `"turn_flush_complete"`, `"river_flush_complete"`, а также позитивные виртуальные теги без отрицаний: `"unpaired"`, `"not_monotone"`, `"no_flush_draw"`, `"no_straight_draw"`, `"turn_blank"`, `"river_blank"`). При режиме `"all"` (по умолчанию) теги из одной взаимоисключающей оси (`ace_high`/`king_high`/`queen_high`/`jt_high`/`low` или `monotone`/`two_tone`/`rainbow`) автоматически объединяются через `OR`, а разные оси — через `AND`.
 - `hand_classes` + `hand_classes_mode` (`"any"` по умолчанию / `"all"`) + `exclude_hand_classes`: классы рук и дро на постфлопе (`"air"`, `"weak_pair"`, `"top_pair"`, `"overpair"`, `"two_pair"`, `"set"`, `"straight"`, `"flush"`, `"full_house"`, `"flush_draw"`, `"oesd"`, `"gutshot"`, категории `"draw"`, `"weak"`, `"medium"`, `"strong"`, `"monster"`).
 - `combo_ranges` / `exclude_combo_ranges`: массивы 169-комбо диапазонов (`["AA", "KK", "ATs+", "77-JJ", "A2s-A5s", "T9s-65s"]`).
-- `field_comparisons`: массив выражений `"<field> <op> <value>"` (или арифметика по двум полям, `>=`, `<=`, `>`, `<`, `==`, `!=`) над любым из **79** канонических полей из `GET /api/stats/catalog` (`eff_stack`, `own_stack`, `pairwise_stack`, `spr`, `facing_effective_bet_bb`, `size_to_pot_bp`, `hand_class`, `combo_169`, `bounty_units`, `time_ms`, `ev_from_node_bb`, `net_bb` и др.).
+- `field_comparisons`: массив выражений `"<field> <op> <value>"` (или арифметика по двум полям, `>=`, `<=`, `>`, `<`, `==`, `!=`) над любым из **82** канонических полей из `GET /api/stats/catalog` (`eff_stack`, `own_stack`, `pairwise_stack`, `spr`, `facing_effective_bet_bb`, `size_to_pot_bp`, `hand_class`, `combo_169`, `bounty_units`, `time_ms`, `ev_from_node_bb`, `net_bb` и др.).
 - `action_kinds`: `"fold"`, `"check"`, `"call"`, `"bet"`, `"raise"`, `"bet_or_raise"`, `"allin"`.
 - `sizing_basis`: `"amount_to_pot"` (10 000 bp = 100% пота), `"amount_to_initial_pot"`, `"amount_to_prev_action"`, `"pl_pot_pct"`, `"in_bb"`.
 - `min_size_bp` / `max_size_bp` и `size_ranges_bp` (`[{"min_bp": 0, "max_bp": 4000, "basis": "amount_to_pot"}, {"min_bp": 10000}]`): полуоткрытые интервалы `[min, max)` в базисных пунктах без float-погрешности.
@@ -260,7 +260,7 @@ def main() -> None:
         # db.scan_player_hands_raw(0, on_batch, batch_size=1024)
 
         # 2) Также доступны встроенные вызовы без ручного скана (unknown-ключи query вызовут ошибку):
-        # stats = db.eval_stats(["VPIP", "PFR", "CBET_FLOP"], player_name="Hero", query={"game_types": ["Nlh"]})
+        # stats = db.eval_stats(["VPIP", "PFR", "RFI_BTN"], player_name="Hero", query={"game_types": ["Nlh"]})
         # portrait = db.player_portrait(player_id)
         # sim = db.compare_players(pid_a, pid_b)
         # cohort = db.eval_dynamic_cohort("Regs", rule_expr="hands >= 500 AND VPIP >= 20 AND VPIP <= 30", save=True)
