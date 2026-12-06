@@ -33,12 +33,12 @@ fn ipoker_xml(cur: &str) -> String {
     )
 }
 
-// PWC-4: a cash hand in rubles must not be labelled USD.
+// PWC-4: a cash hand in rubles maps cleanly to Currency::Rub (never USD).
 #[test]
 fn ruble_sign_cash_hand_is_not_labelled_usd() {
     let raw = pd_parsers::parse_hand_auto(&ruble_hand("₽")).expect("ruble hand parses");
     assert_eq!(raw.bb_units, 100 * pd_model::UNIT_SCALE);
-    assert_eq!(raw.currency, Currency::Other);
+    assert_eq!(raw.currency, Currency::Rub);
 }
 
 // PWC-4: control, a dollar hand of the same shape stays USD.
@@ -62,17 +62,21 @@ fn ipoker_eur_session_stays_eur() {
     assert_eq!(raw.currency, Currency::Eur);
 }
 
-// PWC-4 / PIW-3: explicit unlisted markers map to Other; no marker keeps the USD fallback.
+// PWC-4 / PIW-3: RUB maps to Currency::Rub; other unlisted markers map to Other; no marker keeps USD fallback.
 #[test]
 fn detect_currency_unknown_marker_is_other_and_no_marker_falls_back() {
     for s in [
         "₽50/₽100",
         "RUB 50/100",
+        "Pokerdom Hand #123: Hold'em No Limit (50/100 RUB) - 2026/06/01 10:00:00 UTC",
+    ] {
+        assert_eq!(detect_currency(s, false), Currency::Rub, "{s}");
+    }
+    for s in [
         "SEK",
         "PLN 2",
         "CHF 5.00",
         "(1/2 NOK)",
-        "Pokerdom Hand #123: Hold'em No Limit (50/100 RUB) - 2026/06/01 10:00:00 UTC",
     ] {
         assert_eq!(detect_currency(s, false), Currency::Other, "{s}");
     }

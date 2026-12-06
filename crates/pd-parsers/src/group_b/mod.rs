@@ -1168,6 +1168,20 @@ Seat 2: Villain (big blind) folded on the pre-flop
 ";
         let raw_wmx = crate::parse_hand_auto(wmx_mtt).expect("parse winamax Kokoro MTT");
         assert_eq!(raw_wmx.format, GameFormat::Mtt);
+
+        // 3) iPoker XML with <currency>Chips</currency> + <tournamentcurrency>EUR</tournamentcurrency> resolves EUR buy-in
+        let ipoker_tcur = ipoker_no_win
+            .replace("<gametype>Holdem NL €0.50/€1</gametype>", "<tournamentcode>7788</tournamentcode>\n  <tournamentname>Daily Deepstack</tournamentname>\n  <buyin>10+1</buyin>\n  <currency>Chips</currency>\n  <tournamentcurrency>EUR</tournamentcurrency>\n  <gametype>Holdem NL</gametype>")
+            .replace("win=\"€0\" bet=\"€10\"", "win=\"0\" bet=\"10\"")
+            .replace("sum=\"€0.50\"", "sum=\"50\"")
+            .replace("sum=\"€1\"", "sum=\"100\"")
+            .replace("sum=\"€10\"", "sum=\"1000\"");
+        let parsed_tcur = ipoker::parse_xml_session(&ipoker_tcur);
+        assert_eq!(parsed_tcur.len(), 1);
+        let raw_tcur = parsed_tcur.into_iter().next().unwrap().expect("parse ipoker tournamentcurrency");
+        assert!(raw_tcur.buyin_known);
+        assert_eq!(raw_tcur.buyin_currency, Currency::Eur);
+        assert_eq!(raw_tcur.buyin_cents, 1100);
     }
 
     #[test]

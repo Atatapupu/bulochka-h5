@@ -5,17 +5,18 @@
 //! to their dedicated room parsers in `group_a` and `group_b`.
 
 use pd_model::{
-    parse_units, ActionKind, BoardSet, GameFormat, GameType, HoleCards, QuarantineReason,
+    parse_units, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards, QuarantineReason,
     RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
 };
 
 use crate::group_a::ps_common::{
-    contains_ascii_ci, detect_currency, detect_game_type, detect_tournament_format,
-    extract_header_timestamp, extract_table_name_fast, find_seat_by_name,
-    is_foreign_ps_table_prefix, merge_hole_cards, parse_bracket_cards, parse_buyin_cents,
-    parse_leading_units, parse_level, parse_ps_seat_line, parse_ps_table_line, parse_stakes_parens,
-    parse_summary_pot_line, split_actor_colon, split_actor_space, StreetProgression,
+    contains_ascii_ci, detect_currency, detect_game_type, extract_header_timestamp,
+    extract_table_name_fast, find_seat_by_name, is_foreign_ps_table_prefix, merge_hole_cards,
+    parse_bracket_cards, parse_leading_units, parse_level, parse_ps_seat_line,
+    parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
+    split_actor_space, StreetProgression,
 };
+use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
 use crate::RoomParser;
 
 pub struct PokerStarsParser;
@@ -94,6 +95,8 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut tournament_id: Option<String> = None;
     let mut buyin_cents: i32 = 0;
     let mut bounty_pool_cents: i32 = 0;
+    let mut buyin_currency = Currency::Chips;
+    let mut buyin_known = false;
     let mut tournament_level: i16 = 0;
     let mut title = rest.to_owned();
 
@@ -104,9 +107,11 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
             .find(|c: char| c == ',' || c.is_whitespace())
             .unwrap_or(after_t.len());
         tournament_id = Some(after_t[..tid_end].to_owned());
-        let (bi, bp) = parse_buyin_cents(after_t);
-        buyin_cents = bi;
-        bounty_pool_cents = bp;
+        let pb = parse_tournament_buyin(after_t);
+        buyin_cents = pb.buyin_cents;
+        bounty_pool_cents = pb.bounty_pool_cents;
+        buyin_currency = pb.currency;
+        buyin_known = pb.known;
         title = after_t.to_owned();
     }
 
@@ -739,7 +744,7 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
 
     let has_bounty = active_seats.iter().any(|s| s.bounty > 0);
     let format = if is_tournament {
-        detect_tournament_format(&title, has_bounty, bounty_pool_cents)
+        detect_tournament_format_canonical(room, &title, "", has_bounty, bounty_pool_cents)
     } else if is_zoom_header {
         GameFormat::SnapZoom
     } else {
@@ -763,6 +768,8 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         straddle_units,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level,
         rake_units,
         splash_fee_units,

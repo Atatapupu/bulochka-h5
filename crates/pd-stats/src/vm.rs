@@ -2958,7 +2958,7 @@ impl CompiledPred {
                         (ctx.hand.flags & hand_flags::HAS_PKO) != 0
                             || matches!(
                                 GameFormat::from_u8(ctx.hand.format),
-                                GameFormat::Pko | GameFormat::MysteryBounty
+                                GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
                             ),
                     );
                 }
@@ -6999,7 +6999,13 @@ impl<'a> EvalView<'a> {
                     -1.0
                 }
             }
-            NumericField::BuyinCents => self.hand.buyin_cents as f64,
+            NumericField::BuyinCents => {
+                if self.hand.buyin_is_known() {
+                    self.hand.buyin_usd_cents() as f64
+                } else {
+                    -1.0
+                }
+            }
             NumericField::BountyUnits => self.player.bounty_units as f64 / UNIT_SCALE as f64,
             NumericField::FacingSizeToPotBp => self
                 .dec
@@ -7775,7 +7781,10 @@ fn compute_dec_tags(
         t |= DTAG_IS_TOURN;
     }
     if (hand.flags & hand_flags::HAS_PKO) != 0
-        || matches!(fmt, GameFormat::Pko | GameFormat::MysteryBounty)
+        || matches!(
+            fmt,
+            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
+        )
     {
         t |= DTAG_IS_PKO;
     }

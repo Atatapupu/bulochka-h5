@@ -87,6 +87,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -213,6 +215,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -317,6 +321,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -409,6 +415,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -512,6 +520,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -594,6 +604,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -838,7 +850,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
                         seat_no: 1,
@@ -923,7 +937,9 @@ mod tests {
                     is_rit: false,
                     is_two_boards: false,
                     is_bomb_pot: false,
-                    fixed_short_bb: false,
+                    buyin_currency: Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                     seats: (0..6)
                         .map(|i| RawSeat {
                             seat_no: (i + 1) as u8,
@@ -1125,7 +1141,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
                         seat_no: 1,
@@ -1217,7 +1235,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
                         seat_no: 1,
@@ -1282,5 +1302,108 @@ mod tests {
         assert_ne!(three_way_sidepot_fold.players[0].rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
         assert_eq!(three_way_sidepot_fold.players[1].rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
         assert_ne!(three_way_sidepot_fold.players[2].rec.preflop_flags & pf_flags::WENT_TO_SD, 0);
+    }
+
+    #[test]
+    fn v5065_pd_model_formats_currencies_buyin_flags_and_has_pko() {
+        assert_eq!(std::mem::size_of::<HandRec>(), 136);
+        assert_eq!(parse_units("R$55.50"), Some(555_000));
+        assert_eq!(parse_units("C$22"), Some(220_000));
+        assert_eq!(parse_units("Â¥209.00"), Some(2_090_000));
+        assert_eq!(parse_units("â‚¬142.50"), Some(1_425_000));
+        assert_eq!(parse_units("12abc"), None);
+
+        assert!(GameFormat::Satellite.is_tournament());
+        assert!(GameFormat::Flipout.is_tournament());
+        assert!(GameFormat::BattleRoyale.is_tournament());
+        assert!(GameFormat::Mtt.is_mtt_family());
+        assert!(GameFormat::Pko.is_mtt_family());
+        assert!(GameFormat::MysteryBounty.is_mtt_family());
+        assert!(!GameFormat::Satellite.is_mtt_family());
+        assert!(!GameFormat::Flipout.is_mtt_family());
+
+        assert_eq!(Currency::Cny.buyin_to_usd_cents(72_000), 10_000);
+        assert_eq!(Currency::Eur.buyin_to_usd_cents(10_000), 10_800);
+        assert_eq!(Currency::Rub.buyin_to_usd_cents(95_000), 1_000);
+
+        // Native GG PKO without bounty_pool_cents still receives HAS_PKO; explicit 0 freeroll sets BUYIN_KNOWN
+        let pko_raw = RawParsedHand {
+            room: Room::GGPoker,
+            room_hand_id: "TM999".into(),
+            tournament_id: Some("302128723".into()),
+            table_name: "16".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Pko,
+            currency: Currency::Chips,
+            table_max: 8,
+            button_seat: 1,
+            timestamp_utc: 1_750_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 10_800,
+            bounty_pool_cents: 0,
+            tournament_level: 8,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: Currency::Usd,
+            buyin_known: true,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "Hero".into(),
+                    starting_stack: 200_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ks"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "Villain".into(),
+                    starting_stack: 200_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 10_000),
+            ],
+            boards: BoardSet::default(),
+            raw_text: "Poker Hand #TM999".into(),
+        };
+        let mut freeroll_raw = pko_raw.clone();
+        freeroll_raw.format = GameFormat::Mtt;
+        freeroll_raw.buyin_cents = 0;
+        freeroll_raw.buyin_known = true;
+
+        let pko_c = canonicalize_and_verify(pko_raw, 1, 1).unwrap();
+        assert_ne!(pko_c.hand_rec.flags & hand_flags::HAS_PKO, 0);
+        assert_eq!(pko_c.hand_rec.buyin_currency, Currency::Usd as u8);
+        assert!(pko_c.hand_rec.buyin_is_known());
+
+        let free_c = canonicalize_and_verify(freeroll_raw, 2, 1).unwrap();
+        assert_eq!(free_c.hand_rec.flags & hand_flags::HAS_PKO, 0);
+        assert!(free_c.hand_rec.buyin_is_known());
+        assert_eq!(free_c.hand_rec.buyin_usd_cents(), 0);
     }
 }

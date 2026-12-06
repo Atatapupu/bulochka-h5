@@ -308,6 +308,8 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
         Currency::Cad
     } else if s.contains("BRL") || s.contains("R$") {
         Currency::Brl
+    } else if s.contains('₽') || s.contains("RUB") {
+        Currency::Rub
     } else if s.contains('$') || s.contains("USD") {
         Currency::Usd
     } else {
@@ -346,90 +348,23 @@ pub fn detect_game_type(header: &str) -> GameType {
     }
 }
 
-/// Parse buy-in and optional PKO bounty component (in cents) from a tournament header slice like
-/// `"$4.90+$4.90+$1.20 USD"` or `"$500+$500+$50"` or `"$11.11 + $1.11"` or `"Bounty Hunters Special $1.08"`.
+/// Parse buy-in and optional PKO bounty component (in cents) from a tournament header slice.
+/// Delegates to canonical [`crate::tournament_meta::parse_tournament_buyin`].
 pub fn parse_buyin_cents(text: &str) -> (i32, i32) {
-    // Look for currency-prefixed `+`-separated amounts first: "$A+$B[+$C]"
-    for tok in text.split_whitespace() {
-        let clean = tok.trim_matches(|c: char| c == ',' || c == ')' || c == '(');
-        if clean.contains('+')
-            && clean
-                .chars()
-                .any(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮'))
-        {
-            let parts: Vec<Units> = clean.split('+').filter_map(parse_units).collect();
-            if parts.len() >= 3 {
-                let total_u = parts[0] + parts[1] + parts[2];
-                return ((total_u / 100) as i32, (parts[1] / 100) as i32);
-            } else if parts.len() == 2 {
-                let total_u = parts[0] + parts[1];
-                return ((total_u / 100) as i32, 0);
-            }
-        }
-    }
-    // Check spaced "$11.11 + $1.11"
-    if let Some(plus_idx) = text.find(" + ") {
-        let left = text[..plus_idx].split_whitespace().last().unwrap_or("");
-        let right = text[plus_idx + 3..]
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if let (Some(a), Some(b)) = (parse_units(left), parse_units(right)) {
-            return (((a + b) / 100) as i32, 0);
-        }
-    }
-    // Single currency token like "$1.08" or "$54" (ignoring "to $55" satellite targets)
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    for (idx, tok) in toks.iter().enumerate() {
-        if idx > 0 && toks[idx - 1].eq_ignore_ascii_case("to") {
-            continue;
-        }
-        let clean = tok.trim_matches(|c: char| c == ',' || c == ')' || c == '(');
-        if clean
-            .chars()
-            .next()
-            .is_some_and(|c| matches!(c, '$' | '€' | '£' | '¥' | '₮'))
-        {
-            if let Some(u) = parse_units(clean) {
-                return ((u / 100) as i32, 0);
-            }
-        }
-    }
-    (0, 0)
+    let pb = crate::tournament_meta::parse_tournament_buyin(text);
+    (pb.buyin_cents, pb.bounty_pool_cents)
 }
 
-/// Detect tournament sub-format (PKO, Mystery Bounty, Spin&Gold, SNG, MTT) from title & bounty presence.
+/// Detect tournament sub-format (PKO, Mystery Bounty, Satellite, Flipout, Battle Royale, Spin&Gold, SNG, MTT).
+/// Delegates to canonical [`crate::tournament_meta::detect_tournament_format_canonical`].
 pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_cents: i32) -> GameFormat {
-    let lower = title.to_ascii_lowercase();
-    // "ko" as a word ("Sunday KO", "Sunday-KO", "KO: x", "KOs"), not "Kobe"/"Kong".
-    let has_ko_word = lower.match_indices("ko").any(|(i, _)| {
-        let b = lower.as_bytes();
-        let rest = &b[i + 2..];
-        let rest = rest.strip_prefix(b"s").unwrap_or(rest);
-        (i == 0 || !b[i - 1].is_ascii_alphanumeric())
-            && rest.first().map_or(true, |c| !c.is_ascii_alphabetic())
-    });
-    if lower.contains("mystery") {
-        GameFormat::MysteryBounty
-    } else if lower.contains("spin&gold")
-        || lower.contains("spin & go")
-        || lower.contains("spin&go")
-        || lower.contains("blast")
-    {
-        GameFormat::BlastSpin
-    } else if has_seat_bounty
-        || bounty_pool_cents > 0
-        || lower.contains("bounty")
-        || lower.contains("knockout")
-        || lower.contains("pko")
-        || has_ko_word
-    {
-        GameFormat::Pko
-    } else if lower.contains("sit & go") || lower.contains("sit&go") || lower.contains("sng") {
-        GameFormat::Sng
-    } else {
-        GameFormat::Mtt
-    }
+    crate::tournament_meta::detect_tournament_format_canonical(
+        pd_model::Room::PokerStars,
+        title,
+        "",
+        has_seat_bounty,
+        bounty_pool_cents,
+    )
 }
 
 /// Parse a PokerStars/GG/CoinPoker table line:

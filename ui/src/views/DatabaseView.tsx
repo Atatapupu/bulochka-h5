@@ -144,6 +144,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   const [deleteTargetDb, setDeleteTargetDb] = useState<DatabaseInfo | null>(null);
   const [deletingDb, setDeletingDb] = useState(false);
   const [rebuildingSummary, setRebuildingSummary] = useState(false);
+  const [backfillingFormats, setBackfillingFormats] = useState(false);
 
   useEffect(() => {
     if (!newDbParentDir && activeDbPath) {
@@ -520,6 +521,32 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось обновить счётчики', 'Failed to refresh counters'));
     } finally {
       setRebuildingSummary(false);
+    }
+  };
+
+  const handleBackfillFormatsBuyins = async () => {
+    if (backfillingFormats || activeImportJob?.status === 'running' || activeCompactJob?.status === 'running') return;
+    setBackfillingFormats(true);
+    try {
+      const res = await api.backfillFormatsBuyins();
+      onNotify(
+        'good',
+        tr(
+          `Обновлены форматы/бай-ины: ${fmtInt(res.hands_updated)} рук (${fmtInt(res.segments_written)} сегм.), турнирные ID: ${fmtInt(res.tourney_hands_tagged)} рук`,
+          `Updated formats & buy-ins: ${fmtInt(res.hands_updated)} hands (${fmtInt(res.segments_written)} segs), tournament IDs: ${fmtInt(res.tourney_hands_tagged)} hands`
+        )
+      );
+      await onDatabasesChanged();
+      await onSubjectsChanged();
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось обновить форматы и бай-ины', 'Failed to refresh tournament formats & buy-ins')
+      );
+    } finally {
+      setBackfillingFormats(false);
     }
   };
 
@@ -1427,8 +1454,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       </button>
                     </div>
                   ) : null}
-                  {!db.is_active || needsCompaction ? (
-                    <div style={{ display: 'flex', gap: 6, marginTop: 2, justifyContent: 'space-between', alignItems: 'center' }}>
+                  {!db.is_active || needsCompaction || (db.is_active && db.total_hands > 0) ? (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2, justifyContent: 'space-between', alignItems: 'center' }}>
                       {!db.is_active ? (
                         <>
                           <button
@@ -1452,28 +1479,49 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                             {tr('Удалить', 'Delete')}
                           </button>
                         </>
-                      ) : needsCompaction ? (
-                        <button
-                          type="button"
-                          className="pd-btn sm"
-                          disabled={startingCompact || isJobRunning}
-                          onClick={() => setCompactTargetDb(db)}
-                          title={tr(
-                            'Склеить мелкие сегменты в крупные и физически очистить откаченные руки (с прогрессом и отменой)',
-                            'Merge small segments into large chunks and reclaim rolled-back space (with live progress & cancel)'
-                          )}
-                        >
-                          <Layers size={13} />
-                          {isCompactRunning
-                            ? tr(
-                                `Компакция ${compactProgressPct != null ? `${compactProgressPct}%` : '…'}`,
-                                `Compacting ${compactProgressPct != null ? `${compactProgressPct}%` : '…'}`
-                              )
-                            : startingCompact
-                              ? tr('Запуск…', 'Starting…')
-                              : compactBtnLabel}
-                        </button>
-                      ) : null}
+                      ) : (
+                        <>
+                          {needsCompaction ? (
+                            <button
+                              type="button"
+                              className="pd-btn sm"
+                              disabled={startingCompact || isJobRunning}
+                              onClick={() => setCompactTargetDb(db)}
+                              title={tr(
+                                'Склеить мелкие сегменты в крупные и физически очистить откаченные руки (с прогрессом и отменой)',
+                                'Merge small segments into large chunks and reclaim rolled-back space (with live progress & cancel)'
+                              )}
+                            >
+                              <Layers size={13} />
+                              {isCompactRunning
+                                ? tr(
+                                    `Компакция ${compactProgressPct != null ? `${compactProgressPct}%` : '…'}`,
+                                    `Compacting ${compactProgressPct != null ? `${compactProgressPct}%` : '…'}`
+                                  )
+                                : startingCompact
+                                  ? tr('Запуск…', 'Starting…')
+                                  : compactBtnLabel}
+                            </button>
+                          ) : null}
+                          {db.total_hands > 0 ? (
+                            <button
+                              type="button"
+                              className="pd-btn sm"
+                              data-testid="btn-backfill-formats-buyins"
+                              disabled={backfillingFormats || isJobRunning}
+                              onClick={() => void handleBackfillFormatsBuyins()}
+                              title={tr(
+                                'Переклассифицировать форматы GG/PKO/Mystery/Сателлитов и бай-ины по сохранённым раздачам без переимпорта',
+                                'Reclassify tournament formats and USD buy-ins/currencies in place from stored raw headers without re-import'
+                              )}
+                            >
+                              {backfillingFormats
+                                ? tr('Обновляю форматы…', 'Updating formats…')
+                                : tr('Обновить форматы и бай-ины', 'Update formats & buy-ins')}
+                            </button>
+                          ) : null}
+                        </>
+                      )}
                     </div>
                   ) : null}
                 </div>

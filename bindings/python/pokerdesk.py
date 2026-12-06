@@ -60,7 +60,7 @@ class HandRec(ctypes.Structure):
         ("button_seat", ctypes.c_uint8),
         ("num_boards", ctypes.c_uint8),
         ("board_lens", ctypes.c_uint8 * 3),
-        ("_pad0", ctypes.c_uint8),
+        ("buyin_currency", ctypes.c_uint8),
         ("boards", ctypes.c_uint8 * 15),
         ("_pad1", ctypes.c_uint8),
         ("board_texture_bits", ctypes.c_uint32),
@@ -220,6 +220,9 @@ FORMAT_BLAST_SPIN = 4
 FORMAT_SNG = 5
 FORMAT_SNAP_ZOOM = 6
 FORMAT_ALL_IN_OR_FOLD = 7
+FORMAT_SATELLITE = 8
+FORMAT_FLIPOUT = 9
+FORMAT_BATTLE_ROYALE = 10
 
 # Currency constants matching `pd_model::Currency`
 CURRENCY_CHIPS = 0
@@ -230,6 +233,7 @@ CURRENCY_USDT = 4
 CURRENCY_CNY = 5
 CURRENCY_CAD = 6
 CURRENCY_BRL = 7
+CURRENCY_RUB = 8
 CURRENCY_OTHER = 255
 
 # EventV2Rec.flags bitflags matching `pd_model::ev_flags`
@@ -258,6 +262,7 @@ HAND_FLAG_HAS_RIT = 1 << 0
 HAND_FLAG_HAS_TWO_BOARDS = 1 << 1
 HAND_FLAG_HAS_STRADDLE = 1 << 2
 HAND_FLAG_HAS_BOMB_POT = 1 << 3
+HAND_FLAG_BUYIN_KNOWN = 1 << 13
 HAND_FLAG_HAS_PKO = 1 << 4
 HAND_FLAG_HAS_EXPOSED_CARDS = 1 << 5
 HAND_FLAG_HAS_DEAD_SB = 1 << 6

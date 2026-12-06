@@ -26,7 +26,7 @@ pub use state::{
 
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -415,6 +415,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_db::backfill_tournaments),
         )
         .route(
+            "/databases/backfill-formats-buyins",
+            post(handlers_db::backfill_formats_buyins),
+        )
+        .route(
             "/databases/rebuild-summary",
             post(handlers_db::rebuild_database_summary),
         )
@@ -555,6 +559,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/stats/by-player", post(handlers_stats::stats_by_player))
         // Hand Viewer (H2N Plain + Visual Replayer + Optional Raw HH) & Batch Rail Previews
         .route("/hands/summaries", post(handlers_hands::batch_hand_summaries))
+        .route(
+            "/hands/starred/ids",
+            get(handlers_hands::list_starred_hand_ids),
+        )
+        .route(
+            "/hands/starred",
+            get(handlers_hands::list_starred_hands)
+                .delete(handlers_hands::clear_starred_hands),
+        )
+        .route(
+            "/hands/starred/raw",
+            post(handlers_hands::export_starred_hands_raw),
+        )
+        .route(
+            "/hands/{uid}/star",
+            put(handlers_hands::upsert_starred_hand)
+                .delete(handlers_hands::delete_starred_hand),
+        )
         .route("/hands/{uid}", get(handlers_hands::get_hand))
         .route(
             "/clipboard/image",
@@ -704,6 +726,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/research/pots-report/hand-uids",
             post(handlers_research::query_pots_report_hand_uids),
+        )
+        .route(
+            "/research/pots-report/tournament-hands",
+            post(handlers_research::query_pots_report_tournament_hands),
         )
         .route(
             "/research/folders",
@@ -13609,7 +13635,9 @@ Total pot 200 | Rake 0
                     is_rit: false,
                     is_two_boards: false,
                     is_bomb_pot: false,
-                    fixed_short_bb: false,
+                    buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                     seats: vec![
                         pd_model::RawSeat {
                             seat_no: 1,
@@ -14561,5 +14589,504 @@ Seat 6: Hero (cutoff) collected ($11.50)
         // H4 (BB check) vs H11 (BB donk bet!) -> opps=2 (H4+H11), actions=1 (H11)!
         let r_donk = &res[&c_donk.stat_id];
         assert_eq!((r_donk.actions, r_donk.opps), (1, 2), "No-hero flop donk filter must see H4+H11 opps and H11 action: {r_donk:?}");
+    }
+
+    #[tokio::test]
+    async fn e2e_v5065_backfill_formats_buyins_usd_filter_and_tournament_hands() {
+        let tmp = TempDir::new("v5065_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("tourneys.pddb");
+
+        let hh_sat = "\
+Poker Hand #TM9911001: Tournament #55001, MEGA to $525 Bounty Hunters Hold'em No Limit - Level1(50/100) - 2026/06/01 10:00:00
+Table '55001 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: folds
+Uncalled bet (50) returned to Villain
+Villain collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let hh_cny = "\
+Poker Hand #TM9911002: Tournament #55002, Zodiac Bounty \u{00A5}108 Hold'em No Limit - Level1(50/100) - 2026/06/01 11:00:00
+Table '55002 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [Ah Qh]
+Hero: folds
+Uncalled bet (50) returned to Villain
+Villain collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let hh_flip = "\
+Poker Hand #TM9911003: Tournament #55003, Daily $100,000 #ThanksGG Flipout Hold'em No Limit - Level1(50/100) - 2026/06/01 12:00:00
+Table '55003 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [Ks Qs]
+Hero: folds
+Uncalled bet (50) returned to Villain
+Villain collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+
+        let mut ch_sat = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(hh_sat).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        // Simulate pre-v5.0.65 bogus Pko + $525 classification
+        ch_sat.hand_rec.format = pd_model::GameFormat::Pko as u8;
+        ch_sat.hand_rec.buyin_cents = 52500;
+        ch_sat.hand_rec.buyin_currency = pd_model::Currency::Usd as u8;
+        ch_sat.hand_rec.flags |= pd_model::hand_flags::HAS_PKO | pd_model::hand_flags::BUYIN_KNOWN;
+
+        let ch_cny1 = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(hh_cny).unwrap(),
+            2,
+            1,
+        )
+        .unwrap();
+        let mut ch_cny2 = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(&hh_cny.replace("TM9911002", "TM9911004").replace("11:00:00", "11:05:00")).unwrap(),
+            3,
+            1,
+        )
+        .unwrap();
+        ch_cny2.hand_rec.bb_units = 200 * pd_model::UNIT_SCALE;
+
+        let ch_flip = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(hh_flip).unwrap(),
+            4,
+            1,
+        )
+        .unwrap();
+
+        {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("v5065.txt", vec![ch_sat, ch_cny1, ch_cny2, ch_flip], vec![])
+                .unwrap();
+        }
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path,
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        // 1. Backfill formats & buy-ins clears bogus $525 PKO on MEGA satellite
+        let bf = http_request(addr, "POST", "/api/databases/backfill-formats-buyins", None).await;
+        assert_eq!(bf.status, 200);
+        let bf_j = bf.json();
+        assert_eq!(bf_j["ok"], true);
+        assert!(bf_j["hands_updated"].as_u64().unwrap() >= 1);
+
+        let players_resp = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        assert_eq!(players_resp.status, 200);
+        let hero_pid = players_resp.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 2. USD buy-in filter $11-$33 matches ONLY CNY ¥108 ($15 USD) = 2 hands
+        let rep_mid = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "min_buyin_cents": 1100, "max_buyin_cents": 3300 }
+            })),
+        )
+        .await;
+        assert_eq!(rep_mid.status, 200);
+        let mid_j = rep_mid.json();
+        assert_eq!(mid_j["report"]["matched_hands"], 2);
+        let tourneys = mid_j["report"]["mtt_entries"]["tournaments"].as_array().unwrap();
+        assert_eq!(tourneys.len(), 1);
+        let t_row = &tourneys[0];
+        assert_eq!(t_row["buyin_currency"], "CNY");
+        assert_eq!(t_row["buyin_cents"], 10800);
+        assert_eq!(t_row["buyin_usd_cents"], 1500);
+        assert_eq!(t_row["title"], "Zodiac Bounty \u{00A5}108");
+        let th_str = t_row["tournament_hash"].as_str().unwrap().to_string();
+
+        // 3. Unknown buy-in filter matches ONLY the reclassified Satellite
+        let rep_unk = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "only_unknown_buyin": true }
+            })),
+        )
+        .await;
+        assert_eq!(rep_unk.status, 200);
+        let unk_j = rep_unk.json();
+        assert_eq!(unk_j["report"]["matched_hands"], 1);
+
+        // 4. Freeroll filter ($0..$0) matches ONLY Flipout ($0), NOT unknown satellite
+        let rep_free = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "min_buyin_cents": 0, "max_buyin_cents": 0 }
+            })),
+        )
+        .await;
+        assert_eq!(rep_free.status, 200);
+        assert_eq!(rep_free.json()["report"]["matched_hands"], 1);
+
+        // 5. Tournament chronological hands endpoint + HandDetail buy-in metadata
+        let th_resp = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/tournament-hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "room_id": t_row["room_id"],
+                "tournament_hash": th_str,
+                "limit": 100
+            })),
+        )
+        .await;
+        assert_eq!(th_resp.status, 200);
+        let th_j = th_resp.json();
+        assert_eq!(th_j["total"], 2);
+        let cny_uid = th_j["hands"][0]["hand_uid"].as_u64().unwrap();
+        assert_eq!(th_j["hands"][0]["buyin_currency"], "CNY");
+
+        let hd = http_request(addr, "GET", &format!("/api/hands/{cny_uid}"), None).await;
+        assert_eq!(hd.status, 200);
+        let hd_j = hd.json();
+        assert_eq!(hd_j["buyin_currency"], "cny");
+        assert_eq!(hd_j["buyin_currency_symbol"], "¥");
+        assert_eq!(hd_j["buyin_cents"], 10800);
+        assert_eq!(hd_j["buyin_usd_cents"], 1500);
+        assert_eq!(hd_j["buyin_known"], true);
+    }
+
+    #[tokio::test]
+    async fn e2e_v5065_starred_hands_persistence_notes_and_export() {
+        let tmp = TempDir::new("v5065_starred_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("starred.pddb");
+
+        let hh1 = "\
+Poker Hand #TM770001: Tournament #7701, Bounty Hunters $10.80 Hold'em No Limit - Level1(50/100) - 2026/06/02 12:00:00
+Table '7701 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises 150 to 250
+Villain: folds
+Uncalled bet (150) returned to Hero
+Hero collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+";
+        let hh2 = "\
+Poker Hand #TM770002: Tournament #7701, Bounty Hunters $10.80 Hold'em No Limit - Level1(50/100) - 2026/06/02 12:05:00
+Table '7701 1' 6-max Seat #2 is the button
+Seat 1: Hero (10100 in chips)
+Seat 2: Villain (9900 in chips)
+Villain: posts small blind 50
+Hero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [7c 2d]
+Villain: folds
+Uncalled bet (50) returned to Hero
+Hero collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let ch1 =
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(hh1).unwrap(), 1, 1)
+                .unwrap();
+        let ch2 =
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(hh2).unwrap(), 2, 1)
+                .unwrap();
+
+        let (uid1, uid2, hero_pid) = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            let rep = db
+                .ingest_hands("starred.txt", vec![ch1, ch2], vec![])
+                .unwrap();
+            assert_eq!(rep.hands_inserted, 2);
+            let h1 = rep.first_hand_uid.unwrap();
+            let h2 = rep.last_hand_uid.unwrap();
+            let pid = db
+                .list_players(None, Some("Hero"), 10, 0)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == "Hero")
+                .unwrap()
+                .player_id;
+            (h1, h2, pid)
+        };
+
+        {
+            let (addr, _srv) = spawn_test_server(None, cfg_path.clone()).await;
+            let open_db = http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": false,
+                    "activate": true
+                })),
+            )
+            .await;
+            assert_eq!(open_db.status, 200);
+
+            // Empty initially
+            let ids0 = http_request(addr, "GET", "/api/hands/starred/ids", None).await;
+            assert_eq!(ids0.status, 200);
+            assert_eq!(ids0.json()["count"], 0);
+
+            // 404 on unknown hand_uid
+            let missing = http_request(
+                addr,
+                "PUT",
+                "/api/hands/999999/star",
+                Some(&serde_json::json!({ "note": "nope" })),
+            )
+            .await;
+            assert_eq!(missing.status, 404);
+
+            // Star uid1 with target_player_id + note
+            let s1 = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({
+                    "target_player_id": hero_pid,
+                    "note": "Check 3bet sizing"
+                })),
+            )
+            .await;
+            assert_eq!(s1.status, 200);
+            assert_eq!(s1.json()["total_starred"], 1);
+            assert_eq!(s1.json()["bookmark"]["note"], "Check 3bet sizing");
+
+            // Re-upsert without `note` preserves note
+            let s1_pres = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({ "target_player_id": hero_pid })),
+            )
+            .await;
+            assert_eq!(s1_pres.status, 200);
+            assert_eq!(s1_pres.json()["bookmark"]["note"], "Check 3bet sizing");
+
+            // Update note + star uid2
+            let s1_upd = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({ "note": "Updated 3bet spot" })),
+            )
+            .await;
+            assert_eq!(s1_upd.status, 200);
+            assert_eq!(s1_upd.json()["bookmark"]["note"], "Updated 3bet spot");
+
+            let s2 = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid2}/star"),
+                Some(&serde_json::json!({ "target_player_id": hero_pid })),
+            )
+            .await;
+            assert_eq!(s2.status, 200);
+            assert_eq!(s2.json()["total_starred"], 2);
+
+            // List full starred items
+            let list = http_request(addr, "GET", "/api/hands/starred?limit=100&offset=0", None).await;
+            assert_eq!(list.status, 200);
+            let lj = list.json();
+            assert_eq!(lj["total"], 2);
+            assert_eq!(lj["stale_count"], 0);
+            let items = lj["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            let it1 = items.iter().find(|x| x["hand_uid"] == uid1).unwrap();
+            assert_eq!(it1["note"], "Updated 3bet spot");
+            assert_eq!(it1["format"], "pko");
+            assert_eq!(it1["buyin_known"], true);
+            assert_eq!(it1["buyin_cents"], 1080);
+
+            // Export raw HH for starred hands
+            let raw_exp = http_request(
+                addr,
+                "POST",
+                "/api/hands/starred/raw",
+                Some(&serde_json::json!({ "hand_uids": [uid1] })),
+            )
+            .await;
+            assert_eq!(raw_exp.status, 200);
+            let rj = raw_exp.json();
+            assert_eq!(rj["count"], 1);
+            assert_eq!(rj["missing"], 0);
+            assert!(rj["text"].as_str().unwrap().contains("TM770001"));
+        }
+
+        // Reopen fresh server against the exact same .pddb -> verify persistence across restart
+        {
+            let (addr2, _srv2) = spawn_test_server(None, cfg_path).await;
+            let open_db2 = http_request(
+                addr2,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": false,
+                    "activate": true
+                })),
+            )
+            .await;
+            assert_eq!(open_db2.status, 200);
+
+            let ids2 = http_request(addr2, "GET", "/api/hands/starred/ids", None).await;
+            assert_eq!(ids2.status, 200);
+            assert_eq!(ids2.json()["count"], 2);
+
+            let list2 = http_request(addr2, "GET", "/api/hands/starred", None).await;
+            assert_eq!(list2.status, 200);
+            let items2 = list2.json()["items"].as_array().unwrap().clone();
+            let it1_reopened = items2.iter().find(|x| x["hand_uid"] == uid1).unwrap();
+            assert_eq!(it1_reopened["note"], "Updated 3bet spot");
+
+            // Delete one, then clear remaining
+            let d1 = http_request(addr2, "DELETE", &format!("/api/hands/{uid1}/star"), None).await;
+            assert_eq!(d1.status, 200);
+            assert_eq!(d1.json()["removed"], true);
+            assert_eq!(d1.json()["total_starred"], 1);
+
+            let clr = http_request(addr2, "DELETE", "/api/hands/starred", None).await;
+            assert_eq!(clr.status, 200);
+            assert_eq!(clr.json()["removed"], 1);
+            assert_eq!(clr.json()["total_starred"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_v5065_pool_graph_only_unknown_buyin_unthinned() {
+        let tmp = TempDir::new("v5065_pool_unk_graph");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("pool_unk.pddb");
+
+        let mk_hh = |hid: u32, min_offset: u32, title: &str| -> String {
+            let hh = min_offset / 60;
+            let mm = min_offset % 60;
+            format!(
+                "Poker Hand #TM{hid}: Tournament #66001, {title} Hold'em No Limit - Level1(50/100) - 2026/06/03 {hh:02}:{mm:02}:00\n\
+                 Table '66001 1' 6-max Seat #1 is the button\n\
+                 Seat 1: Hero (10000 in chips)\n\
+                 Seat 2: Villain (10000 in chips)\n\
+                 Hero: posts small blind 50\n\
+                 Villain: posts big blind 100\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to Hero [As Kd]\n\
+                 Hero: raises 150 to 250\n\
+                 Villain: folds\n\
+                 Uncalled bet (150) returned to Hero\n\
+                 Hero collected 200 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot 200 | Rake 0\n"
+            )
+        };
+
+        let mut hands = Vec::with_capacity(510);
+        for i in 0..500u32 {
+            let raw = pd_parsers::parse_hand_auto(&mk_hh(10000 + i, i % 600, "$10+$1")).unwrap();
+            hands.push(pd_model::canonicalize_and_verify(raw, 1, i + 1).unwrap());
+        }
+        for i in 0..5u32 {
+            let raw = pd_parsers::parse_hand_auto(&mk_hh(20000 + i, 700 + i, "Private Event"))
+                .unwrap();
+            hands.push(pd_model::canonicalize_and_verify(raw, 1, 501 + i).unwrap());
+        }
+
+        {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("mixed_pool.txt", hands, vec![]).unwrap();
+        }
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path,
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        let hero_pid = http_request(addr, "GET", "/api/players?q=Hero", None).await.json()["players"][0]["player_id"]
+            .as_u64()
+            .unwrap();
+
+        let gr_player = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "only_unknown_buyin": true },
+                "max_points": 100
+            })),
+        )
+        .await;
+        assert_eq!(gr_player.status, 200);
+        assert_eq!(gr_player.json()["total_hands"], 5);
+        assert_eq!(gr_player.json()["points"].as_array().unwrap().len(), 6);
+
+        // Pool graph with `only_unknown_buyin: true` sees 5 unique hands (10 player-seats) -> 6 points (`0..=5`, must NOT thin using all 505 hands!)
+        let gr_pool = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "filter": { "only_unknown_buyin": true },
+                "max_points": 40
+            })),
+        )
+        .await;
+        assert_eq!(gr_pool.status, 200);
+        let pj = gr_pool.json();
+        assert_eq!(pj["total_hands"], 5);
+        assert_eq!(pj["seat_hands"], 10);
+        assert_eq!(pj["points"].as_array().unwrap().len(), 6);
     }
 }

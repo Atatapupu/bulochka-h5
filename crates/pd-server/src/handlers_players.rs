@@ -1819,6 +1819,7 @@ fn graph_currency_symbol(c: Currency) -> &'static str {
         Currency::Cny => "¥",
         Currency::Cad => "C$",
         Currency::Brl => "R$",
+        Currency::Rub => "₽",
         Currency::Chips | Currency::Other => "",
     }
 }
@@ -1896,6 +1897,7 @@ pub async fn player_graph(
                 || compiled_qf.has_any_stack_filter
                 || compiled_qf.min_buyin_cents.is_some()
                 || compiled_qf.max_buyin_cents.is_some()
+                || compiled_qf.only_unknown_buyin
                 || compiled_qf.min_table_max.is_some()
                 || compiled_qf.max_table_max.is_some()
                 || compiled_qf.min_players.is_some()

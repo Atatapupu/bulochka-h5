@@ -2,7 +2,7 @@ use crate::binary::{EventV2Rec, HandRec, PlayerHandRec};
 use crate::card::{Card, NO_CARD};
 use crate::event::{ev_flags, ActionKind, Street};
 use crate::hand::{hand_flags, pf_flags, HandAccounting, Position, QuarantineReason, RawParsedHand};
-use crate::room::{compute_hand_dedup_key, Units};
+use crate::room::{compute_hand_dedup_key, GameFormat, Units};
 
 /// Fully verified and enriched canonical hand ready for storage and EV calculation.
 #[derive(Clone, Debug)]
@@ -1139,8 +1139,16 @@ pub fn canonicalize_and_verify(
     if raw.is_bomb_pot {
         hflags |= hand_flags::HAS_BOMB_POT;
     }
-    if raw.bounty_pool_cents > 0 || raw.seats.iter().any(|s| s.bounty > 0) {
+    if matches!(
+        raw.format,
+        GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
+    ) || raw.bounty_pool_cents > 0
+        || raw.seats.iter().any(|s| s.bounty > 0)
+    {
         hflags |= hand_flags::HAS_PKO;
+    }
+    if raw.buyin_known || raw.buyin_cents > 0 {
+        hflags |= hand_flags::BUYIN_KNOWN;
     }
     if raw.seats.iter().filter(|s| !s.hole_cards.is_empty()).count() >= 2 {
         hflags |= hand_flags::HAS_EXPOSED_CARDS;
@@ -1197,7 +1205,7 @@ pub fn canonicalize_and_verify(
         button_seat: raw.button_seat,
         num_boards: raw.boards.num_boards,
         board_lens: raw.boards.lens,
-        _pad0: 0,
+        buyin_currency: raw.buyin_currency as u8,
         boards: flat_boards,
         _pad1: 0,
         board_texture_bits: 0,

@@ -4,11 +4,12 @@ import { api } from '../../api/client';
 import type {
   BulochkaHandStateResponse,
   BulochkaStatusDto,
+  HandBookmarkDto,
   HandDetailResponse,
   HandPreviewItemDto,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { actionColor, actionLabelRu, fmtInt, fmtSignedBb } from '../../utils/format';
+import { actionColor, actionLabelRu, fmtBuyin, fmtInt, fmtSignedBb } from '../../utils/format';
 import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
@@ -16,6 +17,7 @@ import {
 } from '../bulochka/BulochkaHandPanel';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
+import { registerEscapeHandler } from '../../utils/escapeStack';
 import { detachHandToWindow } from './DetachedHandWindow';
 import { PlainHandCard } from './PlainHandCard';
 import { getReplayStartStepIdx, stepReplayNav } from './replayerSteps';
@@ -41,6 +43,11 @@ interface HandViewerModalProps {
   bulochkaStatus?: BulochkaStatusDto | null;
   onBulochkaChanged?: () => void;
   onOpenVychitka?: () => void;
+  starredMap?: Map<number, HandBookmarkDto>;
+  starredCount?: number;
+  onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
+  onUpdateStarNote?: (handUid: number, note: string) => Promise<void> | void;
+  onOpenStarredModal?: () => void;
   onNavigateHand?: (uid: number) => void;
   onClose: () => void;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -63,6 +70,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   bulochkaStatus,
   onBulochkaChanged,
   onOpenVychitka,
+  starredMap,
+  starredCount = 0,
+  onToggleStar,
+  onUpdateStarNote,
+  onOpenStarredModal,
   onNavigateHand,
   onClose,
   onNotify,
@@ -132,7 +144,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const [stepIdx, setStepIdx] = useState(0);
   const [rightTab, setRightTab] = useState<'hand' | 'bulochka'>('hand');
   const [bulHandState, setBulHandState] = useState<BulochkaHandStateResponse | null>(null);
-  const [starred, setStarred] = useState<Set<number>>(() => new Set());
+  const [starNoteDraft, setStarNoteDraft] = useState('');
   const [fetchedPreviews, setFetchedPreviews] = useState<Map<number, HandPreviewItemDto>>(() => new Map());
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
 
@@ -340,25 +352,46 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     loadingMoreHands,
   ]);
 
+  const savedBookmark = handUid != null ? starredMap?.get(handUid) : undefined;
+  const isStarred = Boolean(savedBookmark);
+  const lastSavedNoteRef = useRef('');
+  const escapeRevertRef = useRef(false);
+  const noteInputRef = useRef<HTMLInputElement | null>(null);
+  const noteEscapeUnregRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (!isStarred || handUid == null) {
+      noteEscapeUnregRef.current?.();
+      noteEscapeUnregRef.current = null;
+    }
+    return () => {
+      noteEscapeUnregRef.current?.();
+      noteEscapeUnregRef.current = null;
+    };
+  }, [handUid, isStarred]);
+
+  useEffect(() => {
+    const serverNote = (savedBookmark?.note ?? '').trim();
+    lastSavedNoteRef.current = serverNote;
+    setStarNoteDraft(savedBookmark?.note ?? '');
+  }, [handUid, savedBookmark?.note]);
+
   const toggleStar = useCallback(() => {
     if (handUid == null) return;
-    const wasStarred = starred.has(handUid);
-    setStarred((prev) => {
-      const next = new Set(prev);
-      if (wasStarred) {
-        next.delete(handUid);
-      } else {
-        next.add(handUid);
-      }
-      return next;
-    });
-    onNotify?.(
-      wasStarred ? 'info' : 'good',
-      wasStarred
-        ? tr(`Раздача #${handUid} снята с избранного`, `Removed hand #${handUid} from favorites`)
-        : tr(`Раздача #${handUid} отмечена ★`, `Starred hand #${handUid} ★`)
-    );
-  }, [handUid, starred, onNotify, tr]);
+    void onToggleStar?.(handUid, targetPlayerId ?? null);
+  }, [handUid, targetPlayerId, onToggleStar]);
+
+  const commitStarNote = useCallback(
+    (rawVal?: string) => {
+      if (handUid == null || !isStarred || !onUpdateStarNote) return;
+      const nextTrimmed = (rawVal ?? starNoteDraft).trim();
+      const prevTrimmed = lastSavedNoteRef.current;
+      if (nextTrimmed === prevTrimmed) return;
+      lastSavedNoteRef.current = nextTrimmed;
+      void onUpdateStarNote(handUid, nextTrimmed);
+    },
+    [handUid, isStarred, onUpdateStarNote, starNoteDraft]
+  );
 
   // Keyboard shortcuts: ←/→ steps, ↑/↓ hands, P switch mode, M star
   useEffect(() => {
@@ -391,7 +424,6 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [handUid, hand, goPrevHand, goNextHand, toggleStar]);
 
-  const isStarred = handUid != null && starred.has(handUid);
   const showRail = hasList && railOpen;
 
   return (
@@ -414,6 +446,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           ) : null}
           <span>{tr('Просмотр раздачи', 'Hand Viewer')}</span>
           {handUid != null ? <span className="pd-badge gold">#{handUid}</span> : null}
+          {hand?.buyin_known ? (
+            <span className="pd-badge" data-testid="hand-viewer-buyin-badge">
+              {fmtBuyin(hand.buyin_cents, hand.buyin_currency, hand.buyin_known, hand.buyin_usd_cents, lang)}
+            </span>
+          ) : null}
           {loading && hand != null ? <span className="pop-eval-dot" aria-label={tr('Загрузка…', 'Loading…')} /> : null}
           {hasList && currentListIndex >= 0 ? (
             <span className="dim num" style={{ fontSize: 12.5, fontWeight: 500 }}>
@@ -451,6 +488,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           <button
             type="button"
             className={`pd-btn sm ${isStarred ? 'active' : ''}`}
+            data-testid="hv-star-btn"
             aria-pressed={isStarred}
             onClick={toggleStar}
             title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
@@ -533,6 +571,77 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         </>
       }
     >
+      {isStarred ? (
+        <div className="hv-starred-bar" data-testid="hv-starred-bar">
+          <span className="hv-starred-badge">
+            <Star size={12} fill="currentColor" />
+            {tr('В избранном', 'Starred')}
+          </span>
+          <input
+            ref={noteInputRef}
+            type="text"
+            className="pd-input xs hv-star-note-input"
+            data-testid="hv-star-note-input"
+            value={starNoteDraft}
+            maxLength={500}
+            placeholder={tr('Добавить заметку…', 'Add a note…')}
+            aria-label={tr('Заметка к отмеченной раздаче', 'Note for starred hand')}
+            onFocus={() => {
+              escapeRevertRef.current = false;
+              noteEscapeUnregRef.current?.();
+              const savedNote = savedBookmark?.note ?? '';
+              noteEscapeUnregRef.current = registerEscapeHandler(() => {
+                escapeRevertRef.current = true;
+                setStarNoteDraft(savedNote);
+                noteInputRef.current?.blur();
+              });
+            }}
+            onChange={(e) => setStarNoteDraft(e.target.value)}
+            onBlur={(e) => {
+              noteEscapeUnregRef.current?.();
+              noteEscapeUnregRef.current = null;
+              if (escapeRevertRef.current) {
+                escapeRevertRef.current = false;
+                return;
+              }
+              commitStarNote(e.currentTarget.value);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                escapeRevertRef.current = false;
+                noteEscapeUnregRef.current?.();
+                noteEscapeUnregRef.current = null;
+                commitStarNote(e.currentTarget.value);
+                e.currentTarget.blur();
+              } else if (e.key === 'Escape') {
+                e.stopPropagation();
+                escapeRevertRef.current = true;
+                noteEscapeUnregRef.current?.();
+                noteEscapeUnregRef.current = null;
+                setStarNoteDraft(savedBookmark?.note ?? '');
+                e.currentTarget.blur();
+              }
+            }}
+          />
+          {onOpenStarredModal ? (
+            <button
+              type="button"
+              className="pd-btn xs"
+              data-testid="hv-open-starred-btn"
+              onClick={() => {
+                onClose();
+                onOpenStarredModal();
+              }}
+            >
+              {tr(
+                `Все ★ (${fmtInt(Math.max(starredCount, 1))})`,
+                `All ★ (${fmtInt(Math.max(starredCount, 1))})`
+              )}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
       <div className={`hv-shell ${showRail ? 'with-rail' : ''}`}>
         {/* Visible Clickable Hand Browser Rail (see exact cards, board & EV before clicking!) */}
         {showRail ? (
@@ -551,7 +660,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               {uniqueHandList.map((uid) => {
                 const p = previewMap.get(uid);
                 const active = uid === handUid;
-                const star = starred.has(uid);
+                const star = Boolean(starredMap?.has(uid));
                 return (
                   <div key={uid} className={`hv-rail-row ${active ? 'active' : ''}`}>
                     <button

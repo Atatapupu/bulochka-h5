@@ -20,13 +20,13 @@ use pd_model::{
 };
 
 use crate::group_a::ps_common::{
-    contains_ascii_ci, detect_currency, detect_game_type, detect_tournament_format,
-    extract_button_seat, extract_header_timestamp, extract_max_seats, extract_table_name_fast,
-    find_seat_by_name, merge_hole_cards, parse_bracket_cards, parse_buyin_cents,
-    parse_leading_units, parse_level, parse_ps_seat_line, parse_ps_table_line,
-    parse_stakes_parens, parse_summary_pot_line, split_actor_colon, split_actor_space,
-    StreetProgression,
+    contains_ascii_ci, detect_currency, detect_game_type, extract_button_seat,
+    extract_header_timestamp, extract_max_seats, extract_table_name_fast, find_seat_by_name,
+    merge_hole_cards, parse_bracket_cards, parse_leading_units, parse_level, parse_ps_seat_line,
+    parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
+    split_actor_space, StreetProgression,
 };
+use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
 use crate::RoomParser;
 
 pub struct CoinPokerParser;
@@ -73,6 +73,8 @@ struct HeaderInfo {
     ante_units: Units,
     buyin_cents: i32,
     bounty_pool_cents: i32,
+    buyin_currency: Currency,
+    buyin_known: bool,
     tournament_level: i16,
     timestamp_utc: i64,
     title: String,
@@ -98,6 +100,8 @@ fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
     let mut is_tournament = false;
     let mut buyin_cents = 0;
     let mut bounty_pool_cents = 0;
+    let mut buyin_currency = Currency::Chips;
+    let mut buyin_known = false;
     let mut tournament_level = 0;
     let mut title = rest.to_owned();
 
@@ -108,9 +112,11 @@ fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
             .find(|c: char| c == ',' || c.is_whitespace())
             .unwrap_or(after_t.len());
         tournament_id = Some(after_t[..tid_end].to_owned());
-        let (bi, bp) = parse_buyin_cents(after_t);
-        buyin_cents = bi;
-        bounty_pool_cents = bp;
+        let pb = parse_tournament_buyin(after_t);
+        buyin_cents = pb.buyin_cents;
+        bounty_pool_cents = pb.bounty_pool_cents;
+        buyin_currency = pb.currency;
+        buyin_known = pb.known;
         title = after_t.to_owned();
     }
 
@@ -147,6 +153,8 @@ fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
         ante_units,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level,
         timestamp_utc,
         title,
@@ -214,10 +222,12 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                 let after2 = &after1[end2 + 1..];
                 hdr.tournament_id = Some(tid.to_owned());
                 hdr.title = tname.to_owned();
-                let (bi, bp) = parse_buyin_cents(tname);
-                if bi > 0 {
-                    hdr.buyin_cents = bi;
-                    hdr.bounty_pool_cents = bp;
+                let pb = parse_tournament_buyin(tname);
+                if pb.known {
+                    hdr.buyin_cents = pb.buyin_cents;
+                    hdr.bounty_pool_cents = pb.bounty_pool_cents;
+                    hdr.buyin_currency = pb.currency;
+                    hdr.buyin_known = true;
                 }
                 table_name = tname.to_owned();
                 table_max = extract_max_seats(after2).unwrap_or(8);
@@ -975,8 +985,10 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
     }
 
     let format = if hdr.is_tournament {
-        detect_tournament_format(
+        detect_tournament_format_canonical(
+            Room::CoinPoker,
             &hdr.title,
+            "",
             active_seats.iter().any(|s| s.bounty > 0),
             hdr.bounty_pool_cents,
         )
@@ -1001,6 +1013,8 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
         straddle_units,
         buyin_cents: hdr.buyin_cents,
         bounty_pool_cents: hdr.bounty_pool_cents,
+        buyin_currency: hdr.buyin_currency,
+        buyin_known: hdr.buyin_known,
         tournament_level: hdr.tournament_level,
         rake_units,
         splash_fee_units,

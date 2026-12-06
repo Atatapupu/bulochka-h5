@@ -1,6 +1,7 @@
 pub mod archive;
 pub mod group_a;
 pub mod group_b;
+pub mod tournament_meta;
 
 pub use group_b::common::{parse_blinds_paren_with_slice, slice_has_currency_marker};
 
@@ -60,15 +61,226 @@ pub fn has_blast_source_hint(src: &archive::SourceRef) -> bool {
         || src.inner_path.as_deref().is_some_and(has_blast_path_hint)
 }
 
-/// Promote datamined 888poker `Mtt` hands imported from explicit BLAST files/folders to `GameFormat::BlastSpin`.
+/// Lightweight 1-byte source filename / path classification hint (zero per-hand heap alloc).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub enum SourceFormatHint {
+    #[default]
+    None = 0,
+    Blast888 = 1,
+    FlipoutFree = 2,
+    FlipAndGo = 3,
+    BattleRoyale = 4,
+    Satellite = 5,
+    MysteryBounty = 6,
+    Pko = 7,
+}
+
+impl SourceFormatHint {
+    #[inline]
+    pub fn or(self, fallback: Self) -> Self {
+        if self != Self::None {
+            self
+        } else {
+            fallback
+        }
+    }
+}
+
+/// Detect canonical format hint from an archive entry filename or file path.
+/// Uses strictly the basename for tournament-brand matching so parent folder names
+/// never leak across sibling files, plus explicit 888 BLAST and `__mystery`/`__knockout` markers.
+pub fn detect_source_format_hint(source_path: &str) -> SourceFormatHint {
+    if source_path.is_empty() {
+        return SourceFormatHint::None;
+    }
+    let trimmed_path = source_path.trim_end_matches(['/', '\\']);
+    if trimmed_path.is_empty() {
+        return SourceFormatHint::None;
+    }
+    let fname_raw = trimmed_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed_path);
+    let fname = fname_raw.to_ascii_lowercase();
+    let parent_lo = trimmed_path
+        .len()
+        .checked_sub(fname_raw.len())
+        .map(|cut| {
+            trimmed_path[..cut]
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+
+    if fname.contains("flipout") || fname.contains("cash drop") || fname.contains("cash_drop") {
+        return SourceFormatHint::FlipoutFree;
+    }
+    if fname.contains("flip & go") || fname.contains("flip&go") || fname.contains("flip_and_go") {
+        return SourceFormatHint::FlipAndGo;
+    }
+    if fname.contains("battle royale") || fname.contains("battle_royale") {
+        return SourceFormatHint::BattleRoyale;
+    }
+    if fname.contains("satellite")
+        || fname.contains("mega to ")
+        || fname.contains("mega_to")
+        || fname.contains("sat to ")
+        || fname.contains("sat_to")
+        || tournament_meta::has_step_digit(&fname)
+        || fname_raw.contains("Сателлит")
+        || fname_raw.contains("сателлит")
+    {
+        return SourceFormatHint::Satellite;
+    }
+    if fname.contains("mystery")
+        || fname.contains("wonderbox")
+        || fname.contains("golden vault")
+        || fname.contains("golden_vault")
+        || fname.contains("secret ko")
+        || fname.contains("secret_ko")
+        || ((fname.contains("sunday showdown")
+            || fname.contains("mini showdown")
+            || fname.contains("saturday showdown")
+            || fname.contains("sunday snowdown"))
+            && !fname.contains("-nlh")
+            && !fname.contains("nlh "))
+        || fname.contains("__mystery")
+        || parent_lo.ends_with("__mystery")
+    {
+        return SourceFormatHint::MysteryBounty;
+    }
+    if fname.contains("bounty")
+        || fname.contains("bounties")
+        || fname.contains("knockout")
+        || fname.contains("pko")
+        || fname.contains("thursday snowdown")
+        || fname.contains("sunday heater")
+        || fname.contains("daily heater")
+        || fname.contains("mini heater")
+        || fname.contains("deepstack heater")
+        || fname.contains("friday night fight")
+        || fname.contains("thursday throwdown")
+        || fname.contains("friday fisticuffs")
+        || fname.contains("tuesday takedown")
+        || tournament_meta::has_ko_word(&fname)
+        || fname_raw.contains("Баунти")
+        || fname_raw.contains("баунти")
+        || fname.contains("__knockout")
+        || parent_lo.ends_with("__knockout")
+    {
+        return SourceFormatHint::Pko;
+    }
+    if has_blast_path_hint(source_path) {
+        return SourceFormatHint::Blast888;
+    }
+    SourceFormatHint::None
+}
+
+/// Detect canonical source hint for an archived or direct [`archive::SourceRef`],
+/// prioritizing inner archive entry filenames over container paths.
+#[inline]
+pub fn detect_source_ref_format_hint(src: &archive::SourceRef) -> SourceFormatHint {
+    let inner = src
+        .inner_path
+        .as_deref()
+        .map(detect_source_format_hint)
+        .unwrap_or(SourceFormatHint::None);
+    if inner != SourceFormatHint::None {
+        return inner;
+    }
+    detect_source_format_hint(&src.container_path.to_string_lossy())
+}
+
+/// Apply a pre-computed [`SourceFormatHint`] to raw tournament format & buy-in fields.
+#[inline]
+pub(crate) fn apply_source_hint_fields(
+    hint: SourceFormatHint,
+    room: Room,
+    format: &mut GameFormat,
+    buyin_cents: &mut i32,
+    bounty_pool_cents: &mut i32,
+    buyin_currency: &mut pd_model::Currency,
+    buyin_known: &mut bool,
+) {
+    if hint == SourceFormatHint::None || !format.is_tournament() {
+        return;
+    }
+    match hint {
+        SourceFormatHint::None => {}
+        SourceFormatHint::Blast888 => {
+            if room == Room::Poker888 && *format == GameFormat::Mtt {
+                *format = GameFormat::BlastSpin;
+            }
+        }
+        SourceFormatHint::FlipoutFree => {
+            *format = GameFormat::Flipout;
+            *buyin_cents = 0;
+            *bounty_pool_cents = 0;
+            *buyin_known = true;
+            if *buyin_currency == pd_model::Currency::Chips {
+                *buyin_currency = pd_model::Currency::Usd;
+            }
+        }
+        SourceFormatHint::FlipAndGo => {
+            if *format == GameFormat::Mtt {
+                *format = GameFormat::Flipout;
+            }
+        }
+        SourceFormatHint::BattleRoyale => {
+            if matches!(
+                *format,
+                GameFormat::Mtt
+                    | GameFormat::Sng
+                    | GameFormat::Pko
+                    | GameFormat::MysteryBounty
+            ) {
+                *format = GameFormat::BattleRoyale;
+            }
+        }
+        SourceFormatHint::Satellite => {
+            if matches!(
+                *format,
+                GameFormat::Mtt | GameFormat::Pko | GameFormat::MysteryBounty
+            ) {
+                *format = GameFormat::Satellite;
+            }
+        }
+        SourceFormatHint::MysteryBounty => {
+            if matches!(*format, GameFormat::Mtt | GameFormat::Pko) {
+                *format = GameFormat::MysteryBounty;
+            }
+        }
+        SourceFormatHint::Pko => {
+            if *format == GameFormat::Mtt {
+                *format = GameFormat::Pko;
+            }
+        }
+    }
+}
+
+/// Apply a pre-computed [`SourceFormatHint`] to a parsed tournament hand without touching Cash/Zoom/AoF.
+#[inline]
+pub fn apply_source_hint_kind(hint: SourceFormatHint, hand: &mut RawParsedHand) {
+    apply_source_hint_fields(
+        hint,
+        hand.room,
+        &mut hand.format,
+        &mut hand.buyin_cents,
+        &mut hand.bounty_pool_cents,
+        &mut hand.buyin_currency,
+        &mut hand.buyin_known,
+    );
+}
+
+/// Promote datamined 888poker BLAST files/folders and GGPoker Mystery/Knockout/Flipout files
+/// when header lacks an explicit tag or had title stripped by H2N3 converters.
 #[inline]
 pub fn apply_source_format_hint(source_path: &str, hand: &mut RawParsedHand) {
-    if hand.room == Room::Poker888
-        && hand.format == GameFormat::Mtt
-        && has_blast_path_hint(source_path)
-    {
-        hand.format = GameFormat::BlastSpin;
-    }
+    apply_source_hint_kind(detect_source_format_hint(source_path), hand);
 }
 
 /// Auto-detect room and parse a single raw hand text block into `RawParsedHand`.
@@ -86,4 +298,33 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
     Err(QuarantineReason::ParseError(format!(
         "unrecognized hand format: {head}"
     )))
+}
+
+#[cfg(test)]
+mod hint_tests {
+    use super::*;
+
+    #[test]
+    fn detect_source_format_hint_ignores_ancestor_folders() {
+        assert_eq!(
+            detect_source_format_hint(r"C:\Temp\Баунти_тест\GGMasters_150.txt"),
+            SourceFormatHint::None
+        );
+        assert_eq!(
+            detect_source_format_hint(r"C:\Temp\Сателлиты\Main_Event.txt"),
+            SourceFormatHint::None
+        );
+        assert_eq!(
+            detect_source_format_hint(r"C:\Temp\gg_field\$1050__Mystery\Subdir\Inner_Event.txt"),
+            SourceFormatHint::None
+        );
+        assert_eq!(
+            detect_source_format_hint(r"C:\Temp\gg_field\$1050__Mystery\20250101_tour.txt"),
+            SourceFormatHint::MysteryBounty
+        );
+        assert_eq!(
+            detect_source_format_hint(r"C:\Temp\gg_field\Баунти_Турнир_15.txt"),
+            SourceFormatHint::Pko
+        );
+    }
 }

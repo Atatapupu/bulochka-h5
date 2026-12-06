@@ -41,13 +41,14 @@ pub use drilldown::{
 };
 pub use error::{Result, StatsError};
 pub use pot_report::{
-    compute_pot_report, compute_pot_report_with_index, compute_pot_report_with_index_cancellable,
-    pot_report_to_dashboard_json, query_cached_pot_hand_uids, query_cached_pot_hands,
-    query_pot_report_hand_uids_cancellable, query_pot_report_hands,
-    query_pot_report_hands_cancellable, CachedPotHand, CachedPotHandIndex, FlopPlayersFilter,
-    HandStrengthStreet, NetThresholdScope, PotBucketDrill, PotBucketRow, PotHandsPageResult,
-    PotHandsSort, PotReportResult, PotReportSections, PotReportSpec, PotReportStackBasis,
-    PotTopHand, PotTypeFilter, StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
+    collect_tournament_hands, compute_pot_report, compute_pot_report_with_index,
+    compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json,
+    query_cached_pot_hand_uids, query_cached_pot_hands, query_pot_report_hand_uids_cancellable,
+    query_pot_report_hands, query_pot_report_hands_cancellable, CachedPotHand,
+    CachedPotHandIndex, FlopPlayersFilter, HandStrengthStreet, MttTournamentRow, NetThresholdScope,
+    PotBucketDrill, PotBucketRow, PotHandsPageResult, PotHandsSort, PotReportResult,
+    PotReportSections, PotReportSpec, PotReportStackBasis, PotTopHand, PotTypeFilter,
+    StasFilterTag, TriFilter, MAX_CACHED_POT_HANDS,
 };
 pub use query::{
     canonical_hero_position, canonical_table_position, AliasMember, AllInMode, CompiledFilter,
@@ -144,6 +145,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats,
             events,
@@ -2434,7 +2437,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     seat(1, "Hero", 100 * bb, "Ah Ad"),
                     seat(2, "SbV", 100 * bb, ""),
@@ -2699,7 +2704,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     seat(1, "Hero", 100 * bb, hero_cards),
                     seat(2, "Villain", 100 * bb, ""),
@@ -4158,7 +4165,9 @@ mod tests {
                     is_rit: false,
                     is_two_boards: false,
                     is_bomb_pot: false,
-                    fixed_short_bb: false,
+                    buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                     seats: vec![
                         seat(1, "HeroMtt", hero_stack, hero_cards),
                         seat(2, "VillainMtt", opp_stack, opp_cards),

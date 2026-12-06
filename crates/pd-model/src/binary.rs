@@ -30,7 +30,8 @@ pub struct HandRec {
     pub button_seat: u8,
     pub num_boards: u8,
     pub board_lens: [u8; 3],
-    pub _pad0: u8,
+    /// Buy-in currency (`Currency as u8`, occupies legacy zero `_pad0` byte without shifting 136-byte layout).
+    pub buyin_currency: u8,
     /// Up to 3 boards x 5 cards (R4S `0..51`, `0xFF` = absent).
     pub boards: [u8; 15],
     pub _pad1: u8,
@@ -41,6 +42,20 @@ pub struct HandRec {
 }
 
 const _: () = assert!(std::mem::size_of::<HandRec>() == 136);
+
+impl HandRec {
+    /// True when the tournament buy-in is genuinely known (either `buyin_cents > 0` or flagged `BUYIN_KNOWN`, e.g. true freeroll `$0`).
+    #[inline]
+    pub fn buyin_is_known(&self) -> bool {
+        self.buyin_cents > 0 || (self.flags & crate::hand_flags::BUYIN_KNOWN) != 0
+    }
+
+    /// Tournament buy-in converted to approximate USD cents (`Currency::buyin_to_usd_cents`).
+    #[inline]
+    pub fn buyin_usd_cents(&self) -> i32 {
+        crate::Currency::from_u8(self.buyin_currency).buyin_to_usd_cents(self.buyin_cents)
+    }
+}
 
 /// Fixed-size `#[repr(C)]` EventV2 binary record stored in `segments/seg_XXXXXX/events.bin`.
 /// Size: 96 bytes, naturally aligned to 8 bytes.

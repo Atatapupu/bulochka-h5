@@ -663,6 +663,8 @@ fn parse_clubgg_hand_detail(raw_hand: &str) -> Result<RawParsedHand, QuarantineR
         straddle_units,
         buyin_cents: 0,
         bounty_pool_cents: 0,
+        buyin_currency: pd_model::Currency::Chips,
+        buyin_known: false,
         tournament_level: 0,
         rake_units,
         splash_fee_units: 0,

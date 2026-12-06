@@ -3,7 +3,7 @@ use crate::query::{canonical_hero_position, AllInMode, QueryFilter, Subject};
 use crate::vm::{db_has_live_overlays, load_tombstoned_set, stats_pool};
 use pd_model::{
     ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, HandRec,
-    PlayerHandRec, Position, Units,
+    PlayerHandRec, Position, Room, Units,
 };
 use pd_storage::Database;
 use rayon::prelude::*;
@@ -416,6 +416,14 @@ pub struct PotTopHand {
     pub pot_units: i64,
     #[serde(default)]
     pub currency: String,
+    #[serde(default)]
+    pub buyin_cents: i32,
+    #[serde(default)]
+    pub buyin_usd_cents: i32,
+    #[serde(default)]
+    pub buyin_currency: String,
+    #[serde(default)]
+    pub buyin_known: bool,
     pub room_id: u8,
     pub game_format: u8,
 }
@@ -460,6 +468,34 @@ impl MttEntrySlice {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MttTournamentRow {
+    pub tournament_hash: String,
+    pub room_id: u8,
+    pub room: String,
+    pub game_format: u8,
+    #[serde(default)]
+    pub title: Option<String>,
+    pub buyin_cents: i32,
+    pub buyin_usd_cents: i32,
+    pub buyin_currency: String,
+    pub buyin_known: bool,
+    pub first_ts: i64,
+    pub last_ts: i64,
+    pub hands: u64,
+    pub entries: u32,
+    pub reentries: u32,
+    pub start_stack_bb: Option<f64>,
+    pub max_stack_bb: Option<f64>,
+    pub min_bb_units: i64,
+    pub max_bb_units: i64,
+    pub net_bb: f64,
+    pub ev_bb: f64,
+    pub first_hand_uid: u64,
+    pub last_hand_uid: u64,
+    pub late_hand_uid: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MttEntriesSummary {
     pub late_reg_threshold_bb: f64,
     pub unique_tournaments: u64,
@@ -475,6 +511,10 @@ pub struct MttEntriesSummary {
     pub initial_entries: MttEntrySlice,
     pub reentries: MttEntrySlice,
     pub all_entries: MttEntrySlice,
+    #[serde(default)]
+    pub tournaments: Vec<MttTournamentRow>,
+    #[serde(default)]
+    pub total_tournaments_count: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1311,6 +1351,7 @@ fn currency_code_str(raw: u8) -> &'static str {
         Currency::Cny => "CNY",
         Currency::Cad => "CAD",
         Currency::Brl => "BRL",
+        Currency::Rub => "RUB",
         Currency::Other => "USD",
     }
 }
@@ -1318,6 +1359,8 @@ fn currency_code_str(raw: u8) -> &'static str {
 fn make_top_hand(hand: &HandRec, player: &PlayerHandRec, a: &AnalyzedHand) -> PotTopHand {
     let hole_len = (player.hole_len as usize).min(player.hole_cards.len());
     let board_len = (hand.board_lens[0] as usize).min(5);
+    let is_tourn = GameFormat::from_u8(hand.format).is_tournament();
+    let bi_known = is_tourn && hand.buyin_is_known();
     PotTopHand {
         hand_uid: hand.hand_uid,
         player_id: player.player_id,
@@ -1346,11 +1389,19 @@ fn make_top_hand(hand: &HandRec, player: &PlayerHandRec, a: &AnalyzedHand) -> Po
         ante_units: hand.ante_units,
         net_units: a.net_units,
         pot_units: a.pot_units,
-        currency: if GameFormat::from_u8(hand.format).is_tournament() {
+        currency: if is_tourn {
             "chips".to_string()
         } else {
             currency_code_str(hand.currency).to_string()
         },
+        buyin_cents: if bi_known { hand.buyin_cents } else { 0 },
+        buyin_usd_cents: if bi_known { hand.buyin_usd_cents() } else { 0 },
+        buyin_currency: if bi_known {
+            currency_code_str(hand.buyin_currency).to_string()
+        } else {
+            String::new()
+        },
+        buyin_known: bi_known,
         room_id: hand.room_id,
         game_format: hand.format,
     }
@@ -2109,6 +2160,10 @@ const MTT_SAMPLE_HANDS_CAP: usize = 20;
 const MTT_ALLOWED_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u8))
     | (1u32 << (GameFormat::Pko as u8))
     | (1u32 << (GameFormat::MysteryBounty as u8));
+const MTT_SELECTABLE_FORMAT_MASK: u32 = MTT_ALLOWED_FORMAT_MASK
+    | (1u32 << (GameFormat::Satellite as u8))
+    | (1u32 << (GameFormat::BattleRoyale as u8))
+    | (1u32 << (GameFormat::Sng as u8));
 
 #[inline]
 fn pot_poll_cancel(flag: &AtomicBool, cancel: Option<&(dyn Fn() -> bool + Sync)>) -> bool {
@@ -2257,7 +2312,7 @@ fn compute_pot_report_inner(
     let mtt_format_mask = if spec.filter.game_formats.is_empty() {
         MTT_ALLOWED_FORMAT_MASK
     } else {
-        MTT_ALLOWED_FORMAT_MASK & compiled_filter.format_mask
+        MTT_SELECTABLE_FORMAT_MASK & compiled_filter.format_mask
     };
     let collect_mtt_inline = precomputed_mtt_entries.is_none()
         && mtt_format_mask != 0
@@ -2410,6 +2465,11 @@ fn compute_pot_report_inner(
                                     total.mtt_stubs.push(MttHandStub {
                                         player_id: rec.player_id,
                                         room_id: hand.room_id,
+                                        game_format: hand.format,
+                                        buyin_cents: hand.buyin_cents,
+                                        buyin_usd_cents: hand.buyin_usd_cents(),
+                                        buyin_currency: hand.buyin_currency,
+                                        buyin_known: hand.buyin_is_known(),
                                         tournament_hash: th,
                                         timestamp_utc: hand.timestamp_utc,
                                         hand_uid: hand.hand_uid,
@@ -2697,6 +2757,11 @@ fn compute_pot_report_inner(
                                                 st.mtt_stubs.push(MttHandStub {
                                                     player_id: rec.player_id,
                                                     room_id: hand.room_id,
+                                                    game_format: hand.format,
+                                                    buyin_cents: hand.buyin_cents,
+                                                    buyin_usd_cents: hand.buyin_usd_cents(),
+                                                    buyin_currency: hand.buyin_currency,
+                                                    buyin_known: hand.buyin_is_known(),
                                                     tournament_hash: th,
                                                     timestamp_utc: hand.timestamp_utc,
                                                     hand_uid: hand.hand_uid,
@@ -3074,6 +3139,11 @@ fn compute_pot_report_inner(
 struct MttHandStub {
     player_id: u64,
     room_id: u8,
+    game_format: u8,
+    buyin_cents: i32,
+    buyin_usd_cents: i32,
+    buyin_currency: u8,
+    buyin_known: bool,
     tournament_hash: u64,
     timestamp_utc: i64,
     hand_uid: u64,
@@ -3299,6 +3369,8 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
             initial_entries: MttEntrySlice::empty(),
             reentries: MttEntrySlice::empty(),
             all_entries: MttEntrySlice::empty(),
+            tournaments: Vec::new(),
+            total_tournaments_count: 0,
         });
     }
 
@@ -3325,6 +3397,55 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
     let mut total_transitions = 0u64;
     let mut good_transitions = 0u64;
 
+    struct TourneyAcc {
+        room_id: u8,
+        tournament_hash: u64,
+        game_format: u8,
+        buyin_cents: i32,
+        buyin_usd_cents: i32,
+        buyin_currency: u8,
+        buyin_known: bool,
+        hands: u64,
+        entries: u32,
+        reentries: u32,
+        start_stack_bb: Option<f64>,
+        max_stack_bb: Option<f64>,
+        min_bb_units: i64,
+        max_bb_units: i64,
+        net_bb: f64,
+        ev_bb: f64,
+        hands_seq: Vec<(i64, Units, u64)>,
+        player_groups: u32,
+    }
+    impl TourneyAcc {
+        fn add_hand(&mut self, h: &MttHandStub) {
+            self.hands += 1;
+            if h.buyin_known && !self.buyin_known {
+                self.buyin_cents = h.buyin_cents;
+                self.buyin_usd_cents = h.buyin_usd_cents;
+                self.buyin_currency = h.buyin_currency;
+                self.buyin_known = true;
+            }
+            let bb_f = h.bb_units.max(1) as f64;
+            let sb = h.starting_stack as f64 / bb_f;
+            if self.start_stack_bb.is_none() {
+                self.start_stack_bb = Some(round1(sb));
+            }
+            self.max_stack_bb = Some(self.max_stack_bb.map_or(sb, |m| m.max(sb)));
+            self.min_bb_units = if self.min_bb_units == 0 {
+                h.bb_units
+            } else {
+                self.min_bb_units.min(h.bb_units)
+            };
+            self.max_bb_units = self.max_bb_units.max(h.bb_units);
+            self.net_bb += h.net_units as f64 / bb_f;
+            self.ev_bb += h.ev_net_units as f64 / bb_f;
+            self.hands_seq.push((h.timestamp_utc, h.bb_units, h.hand_uid));
+        }
+    }
+    let mut tourney_map: std::collections::HashMap<(u8, u64), TourneyAcc> =
+        std::collections::HashMap::new();
+
     let mut g_start = 0usize;
     while g_start < stubs.len() {
         let key = (
@@ -3349,6 +3470,29 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         let mut had_reentry_in_window = false;
         let mut cur_bullet_is_reentry = false;
         let first = group[0];
+        let t_key = (first.room_id, first.tournament_hash);
+        let tacc = tourney_map.entry(t_key).or_insert_with(|| TourneyAcc {
+            room_id: first.room_id,
+            tournament_hash: first.tournament_hash,
+            game_format: first.game_format,
+            buyin_cents: first.buyin_cents,
+            buyin_usd_cents: first.buyin_usd_cents,
+            buyin_currency: first.buyin_currency,
+            buyin_known: first.buyin_known,
+            hands: 0,
+            entries: 0,
+            reentries: 0,
+            start_stack_bb: None,
+            max_stack_bb: None,
+            min_bb_units: 0,
+            max_bb_units: 0,
+            net_bb: 0.0,
+            ev_bb: 0.0,
+            hands_seq: Vec::new(),
+            player_groups: 0,
+        });
+        tacc.player_groups += 1;
+
         if first.in_exact_window {
             tourney_in_window = true;
             let start_bb = first.starting_stack as f64 / first.bb_units as f64;
@@ -3356,6 +3500,8 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
             all_entries.push((start_bb, first.timestamp_utc, first.hand_uid));
             initial_stats.add(&first);
             all_stats.add(&first);
+            tacc.entries += 1;
+            tacc.add_hand(&first);
         }
 
         for i in 1..group.len() {
@@ -3377,6 +3523,8 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
                     reentries.push((start_bb, cur.timestamp_utc, cur.hand_uid));
                     all_entries.push((start_bb, cur.timestamp_utc, cur.hand_uid));
                     had_reentry_in_window = true;
+                    tacc.reentries += 1;
+                    tacc.entries += 1;
                 }
                 if cur_bullet_is_reentry {
                     reentry_stats.add(&cur);
@@ -3384,6 +3532,7 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
                     initial_stats.add(&cur);
                 }
                 all_stats.add(&cur);
+                tacc.add_hand(&cur);
             }
         }
         if tourney_in_window && had_reentry_in_window {
@@ -3391,6 +3540,81 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         }
 
         g_start = g_end;
+    }
+
+    let mut tournaments: Vec<MttTournamentRow> = tourney_map
+        .into_values()
+        .filter(|acc| acc.hands > 0)
+        .map(|mut acc| {
+            if acc.player_groups > 1 {
+                acc.hands_seq.sort_unstable_by_key(|x| (x.0, x.2));
+            }
+            let first_ts = acc.hands_seq.first().map_or(0, |x| x.0);
+            let last_ts = acc.hands_seq.last().map_or(0, |x| x.0);
+            let first_hand_uid = acc.hands_seq.first().map_or(0, |x| x.2);
+            let last_hand_uid = acc.hands_seq.last().map_or(0, |x| x.2);
+            let n_seq = acc.hands_seq.len();
+            let idx_pct = (n_seq * 3) / 4;
+            let first_bb = acc.hands_seq.first().map_or(0, |x| x.1);
+            let max_bb = acc.max_bb_units;
+            let idx_blinds = if max_bb > 0 && first_bb.saturating_mul(2) < max_bb {
+                acc.hands_seq
+                    .iter()
+                    .position(|x| x.1.saturating_mul(2) >= max_bb)
+                    .unwrap_or(idx_pct)
+            } else {
+                idx_pct
+            };
+            let late_idx = if n_seq <= 1 {
+                0
+            } else {
+                idx_blinds.min(idx_pct).clamp(1, n_seq - 1)
+            };
+            let late_hand_uid = acc.hands_seq.get(late_idx).map_or(last_hand_uid, |x| x.2);
+
+            MttTournamentRow {
+                tournament_hash: acc.tournament_hash.to_string(),
+                room_id: acc.room_id,
+                room: Room::from_u8(acc.room_id).as_str().to_string(),
+                game_format: acc.game_format,
+                title: None,
+                buyin_cents: if acc.buyin_known { acc.buyin_cents } else { 0 },
+                buyin_usd_cents: if acc.buyin_known {
+                    acc.buyin_usd_cents
+                } else {
+                    0
+                },
+                buyin_currency: if acc.buyin_known {
+                    currency_code_str(acc.buyin_currency).to_string()
+                } else {
+                    String::new()
+                },
+                buyin_known: acc.buyin_known,
+                first_ts,
+                last_ts,
+                hands: acc.hands,
+                entries: acc.entries.max(1),
+                reentries: acc.reentries,
+                start_stack_bb: acc.start_stack_bb,
+                max_stack_bb: acc.max_stack_bb.map(round1),
+                min_bb_units: acc.min_bb_units,
+                max_bb_units: acc.max_bb_units,
+                net_bb: round2(acc.net_bb),
+                ev_bb: round2(acc.ev_bb),
+                first_hand_uid,
+                last_hand_uid,
+                late_hand_uid,
+            }
+        })
+        .collect();
+    tournaments.sort_by(|a, b| {
+        b.last_ts
+            .cmp(&a.last_ts)
+            .then_with(|| b.first_hand_uid.cmp(&a.first_hand_uid))
+    });
+    let total_tournaments_count = tournaments.len() as u64;
+    if tournaments.len() > 500 {
+        tournaments.truncate(500);
     }
 
     let unique_tournaments = initial_entries.len() as u64;
@@ -3433,6 +3657,8 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         ),
         reentries: build_mtt_entry_slice(&mut reentries, MTT_LATE_REG_THRESHOLD_BB, reentry_stats),
         all_entries: build_mtt_entry_slice(&mut all_entries, MTT_LATE_REG_THRESHOLD_BB, all_stats),
+        tournaments,
+        total_tournaments_count,
     })
 }
 
@@ -3471,7 +3697,7 @@ fn compute_mtt_entries_with_tombstones(
                 req_fmt |= 1u32 << bit;
             }
         }
-        format_mask &= req_fmt;
+        format_mask = MTT_SELECTABLE_FORMAT_MASK & req_fmt;
         if format_mask == 0 {
             return Ok(None);
         }
@@ -3493,6 +3719,8 @@ fn compute_mtt_entries_with_tombstones(
     }
     let min_buyin = filter.min_buyin_cents;
     let max_buyin = filter.max_buyin_cents;
+    let only_unknown_buyin = filter.only_unknown_buyin;
+    let has_buyin_filter = only_unknown_buyin || min_buyin.is_some() || max_buyin.is_some();
     let global_min_ts = filter.min_timestamp_utc;
     let global_max_ts = filter.max_timestamp_utc;
 
@@ -3595,14 +3823,26 @@ fn compute_mtt_entries_with_tombstones(
                 if game_mask != 0 && (game_mask & (1u32 << (hand.game_type & 31))) == 0 {
                     return false;
                 }
-                if let Some(min_bi) = min_buyin {
-                    if hand.buyin_cents < min_bi {
-                        return false;
-                    }
-                }
-                if let Some(max_bi) = max_buyin {
-                    if hand.buyin_cents > max_bi {
-                        return false;
+                if has_buyin_filter {
+                    if only_unknown_buyin {
+                        if hand.buyin_is_known() {
+                            return false;
+                        }
+                    } else {
+                        if !hand.buyin_is_known() {
+                            return false;
+                        }
+                        let usd = hand.buyin_usd_cents();
+                        if let Some(min_bi) = min_buyin {
+                            if usd < min_bi {
+                                return false;
+                            }
+                        }
+                        if let Some(max_bi) = max_buyin {
+                            if usd > max_bi {
+                                return false;
+                            }
+                        }
                     }
                 }
                 if let Some(lo) = min_ts {
@@ -3636,6 +3876,11 @@ fn compute_mtt_entries_with_tombstones(
             out.push(MttHandStub {
                 player_id: rec.player_id,
                 room_id: hand.room_id,
+                game_format: hand.format,
+                buyin_cents: hand.buyin_cents,
+                buyin_usd_cents: hand.buyin_usd_cents(),
+                buyin_currency: hand.buyin_currency,
+                buyin_known: hand.buyin_is_known(),
                 tournament_hash: th,
                 timestamp_utc: hand.timestamp_utc,
                 hand_uid: hand.hand_uid,
@@ -4273,6 +4518,8 @@ fn hydrate_cached_top_hand(c: &CachedPotHand, hand: &HandRec) -> PotTopHand {
     let board_len = (hand.board_lens[0] as usize).min(5);
     let pt = pot_type_from_u8(c.pot_type_u8);
     let is_bvb = (c.flags & CACHE_FLAG_IS_BVB) != 0;
+    let is_tourn = GameFormat::from_u8(hand.format).is_tournament();
+    let bi_known = is_tourn && hand.buyin_is_known();
     PotTopHand {
         hand_uid: hand.hand_uid,
         player_id: c.player_id,
@@ -4301,11 +4548,19 @@ fn hydrate_cached_top_hand(c: &CachedPotHand, hand: &HandRec) -> PotTopHand {
         ante_units: hand.ante_units,
         net_units: c.net_units,
         pot_units: c.pot_units,
-        currency: if GameFormat::from_u8(hand.format).is_tournament() {
+        currency: if is_tourn {
             "chips".to_string()
         } else {
             currency_code_str(hand.currency).to_string()
         },
+        buyin_cents: if bi_known { hand.buyin_cents } else { 0 },
+        buyin_usd_cents: if bi_known { hand.buyin_usd_cents() } else { 0 },
+        buyin_currency: if bi_known {
+            currency_code_str(hand.buyin_currency).to_string()
+        } else {
+            String::new()
+        },
+        buyin_known: bi_known,
         room_id: hand.room_id,
         game_format: hand.format,
     }
@@ -5119,6 +5374,231 @@ where
     Ok((uids, total_count))
 }
 
+/// Load all hands played by `subject` in a single `(room_id, tournament_hash)` tournament
+/// in chronological ascending order (with same-timestamp continuous-stack tie breaking)
+/// so the UI can play an entire tournament or jump straight to late stage inside the Replayer.
+pub fn collect_tournament_hands(
+    db: &Database,
+    subject: &Subject,
+    room_id: u8,
+    tournament_hash: u64,
+    limit: usize,
+) -> Result<Vec<PotTopHand>> {
+    if tournament_hash == 0 {
+        return Ok(Vec::new());
+    }
+    let Some(members) = subject.explicit_members() else {
+        return Ok(Vec::new());
+    };
+    if members.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let limit = limit.clamp(1, 5_000);
+    let tombstoned = load_tombstoned_set(db)?;
+    let has_tombstones = !tombstoned.is_empty();
+    let room_bit = if room_id < 32 { 1u32 << room_id } else { 0 };
+    let has_overlays = db_has_live_overlays(db);
+    let overlay_view = if has_overlays {
+        Some(db.card_overlay_view())
+    } else {
+        None
+    };
+
+    struct CollectedItem {
+        hand_uid: u64,
+        player_id: u64,
+        seat_idx: u8,
+        timestamp_utc: i64,
+        starting_stack: Units,
+        final_stack: Units,
+        row: PotTopHand,
+    }
+
+    let mut seg_groups = Vec::new();
+    for seg in db.segments() {
+        let hdr = seg.header();
+        if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+            continue;
+        }
+        if hdr.n_hands == 0 || !seg.has_tournament_hashes() {
+            continue;
+        }
+        if room_bit != 0 && hdr.room_mask != 0 && (hdr.room_mask & room_bit) == 0 {
+            continue;
+        }
+        let mut seg_members = Vec::new();
+        for m in &members {
+            if let Some(lo) = m.min_timestamp_utc {
+                if hdr.max_timestamp_utc < lo {
+                    continue;
+                }
+            }
+            if let Some(hi) = m.max_timestamp_utc {
+                if hdr.min_timestamp_utc > hi {
+                    continue;
+                }
+            }
+            if seg.player_csr_entry(m.player_id).is_some() {
+                seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
+            }
+        }
+        if !seg_members.is_empty() {
+            seg_groups.push((seg, seg_members));
+        }
+    }
+    if seg_groups.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut items: Vec<CollectedItem> = Vec::new();
+    let mut ev_buf = Vec::<EventV2Rec>::new();
+    for (seg, seg_members) in seg_groups {
+        let hands = seg.hands();
+        let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+            &seg_members,
+            0,
+            false,
+            None,
+            |raw_rec, min_ts, max_ts| {
+                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                    return false;
+                }
+                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                    return false;
+                };
+                if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                    return false;
+                }
+                if hand.room_id != room_id || seg.tournament_hash(raw_rec.hand_local_idx) != tournament_hash {
+                    return false;
+                }
+                if let Some(lo) = min_ts {
+                    if hand.timestamp_utc < lo {
+                        return false;
+                    }
+                }
+                if let Some(hi) = max_ts {
+                    if hand.timestamp_utc > hi {
+                        return false;
+                    }
+                }
+                true
+            },
+        )?;
+        if recs.is_empty() {
+            continue;
+        }
+        recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+        recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+
+        let is_v2 = seg.is_v2();
+        let mut cur_blk: Option<(usize, u64, usize)> = None;
+        for mut rec in recs {
+            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                continue;
+            };
+            if let Some(ref ov) = overlay_view {
+                ov.apply(&mut rec);
+            }
+            let events = resolve_hand_events(
+                seg,
+                hand,
+                rec.hand_local_idx,
+                is_v2,
+                &mut cur_blk,
+                &mut ev_buf,
+            )?;
+            let a = analyze_hand(
+                hand,
+                &rec,
+                events,
+                PotReportStackBasis::Effective,
+                AllInMode::Strict,
+                None,
+            );
+            items.push(CollectedItem {
+                hand_uid: hand.hand_uid,
+                player_id: rec.player_id,
+                seat_idx: rec.seat_idx,
+                timestamp_utc: hand.timestamp_utc,
+                starting_stack: rec.starting_stack,
+                final_stack: rec.starting_stack.saturating_add(rec.net_units),
+                row: make_top_hand(hand, &rec, &a),
+            });
+        }
+    }
+
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    items.sort_unstable_by_key(|x| (x.timestamp_utc, x.hand_uid, x.player_id, x.seat_idx));
+    items.dedup_by_key(|x| (x.hand_uid, x.player_id, x.seat_idx));
+
+    // Break same-timestamp ties via stack continuity (`cur.starting_stack == prev.final_stack`).
+    let mut r_start = 0usize;
+    while r_start < items.len() {
+        let ts = items[r_start].timestamp_utc;
+        let mut r_end = r_start + 1;
+        while r_end < items.len() && items[r_end].timestamp_utc == ts {
+            r_end += 1;
+        }
+        if r_end - r_start > 1 {
+            let mut anchor = if r_start > 0 {
+                Some(items[r_start - 1].final_stack)
+            } else {
+                None
+            };
+            let mut pos = r_start;
+            if anchor.is_none() {
+                let mut best_head = None;
+                for i in r_start..r_end {
+                    let has_pred = (r_start..r_end).any(|j| {
+                        j != i
+                            && items[j].final_stack > MTT_BUST_TOL_UNITS
+                            && (items[i].starting_stack - items[j].final_stack).abs()
+                                <= MTT_BUST_TOL_UNITS
+                    });
+                    let has_succ = (r_start..r_end).any(|j| {
+                        j != i
+                            && items[i].final_stack > MTT_BUST_TOL_UNITS
+                            && (items[j].starting_stack - items[i].final_stack).abs()
+                                <= MTT_BUST_TOL_UNITS
+                    });
+                    if !has_pred && has_succ {
+                        best_head = Some(i);
+                        break;
+                    }
+                }
+                if let Some(h_idx) = best_head {
+                    items.swap(r_start, h_idx);
+                    anchor = Some(items[r_start].final_stack);
+                    pos = r_start + 1;
+                }
+            }
+            while pos < r_end {
+                if let Some(prev_fin) = anchor {
+                    if prev_fin > MTT_BUST_TOL_UNITS {
+                        if let Some(found) = (pos..r_end).find(|&j| {
+                            (items[j].starting_stack - prev_fin).abs() <= MTT_BUST_TOL_UNITS
+                        }) {
+                            items.swap(pos, found);
+                        }
+                    }
+                }
+                anchor = Some(items[pos].final_stack);
+                pos += 1;
+            }
+        }
+        r_start = r_end;
+    }
+
+    if items.len() > limit {
+        items.truncate(limit);
+    }
+    Ok(items.into_iter().map(|x| x.row).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5155,7 +5635,7 @@ mod tests {
             button_seat: 0,
             num_boards: 0,
             board_lens: [0; 3],
-            _pad0: 0,
+            buyin_currency: 0,
             boards: [0xFF; 15],
             _pad1: 0,
             board_texture_bits: 0,
@@ -5441,6 +5921,11 @@ mod tests {
             MttHandStub {
                 player_id: 1,
                 room_id: Room::PokerStars as u8,
+                game_format: GameFormat::Mtt as u8,
+                buyin_cents: 10900,
+                buyin_usd_cents: 10900,
+                buyin_currency: Currency::Usd as u8,
+                buyin_known: true,
                 tournament_hash: 101,
                 timestamp_utc: 10_000,
                 hand_uid: 1,
@@ -5455,6 +5940,11 @@ mod tests {
             MttHandStub {
                 player_id: 1,
                 room_id: Room::PokerStars as u8,
+                game_format: GameFormat::Mtt as u8,
+                buyin_cents: 10900,
+                buyin_usd_cents: 10900,
+                buyin_currency: Currency::Usd as u8,
+                buyin_known: true,
                 tournament_hash: 101,
                 timestamp_utc: 10_100,
                 hand_uid: 2,
@@ -5469,6 +5959,11 @@ mod tests {
             MttHandStub {
                 player_id: 1,
                 room_id: Room::PokerStars as u8,
+                game_format: GameFormat::Mtt as u8,
+                buyin_cents: 10900,
+                buyin_usd_cents: 10900,
+                buyin_currency: Currency::Usd as u8,
+                buyin_known: true,
                 tournament_hash: 102,
                 timestamp_utc: 10_200,
                 hand_uid: 3,
@@ -5483,6 +5978,11 @@ mod tests {
             MttHandStub {
                 player_id: 1,
                 room_id: Room::PokerStars as u8,
+                game_format: GameFormat::Mtt as u8,
+                buyin_cents: 10900,
+                buyin_usd_cents: 10900,
+                buyin_currency: Currency::Usd as u8,
+                buyin_known: true,
                 tournament_hash: 103,
                 timestamp_utc: 5_000, // before exact window (lookback)
                 hand_uid: 4,
@@ -5497,6 +5997,11 @@ mod tests {
             MttHandStub {
                 player_id: 1,
                 room_id: Room::PokerStars as u8,
+                game_format: GameFormat::Mtt as u8,
+                buyin_cents: 10900,
+                buyin_usd_cents: 10900,
+                buyin_currency: Currency::Usd as u8,
+                buyin_known: true,
                 tournament_hash: 103,
                 timestamp_utc: 10_300, // continuation inside exact window
                 hand_uid: 5,
@@ -5632,6 +6137,8 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
+                buyin_currency: pd_model::Currency::Chips,
+                buyin_known: false,
                 fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
@@ -5817,6 +6324,8 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
+                buyin_currency: pd_model::Currency::Chips,
+                buyin_known: false,
                 fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
@@ -6084,6 +6593,8 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
+                buyin_currency: pd_model::Currency::Chips,
+                buyin_known: false,
                 fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
@@ -6224,6 +6735,8 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
+                buyin_currency: pd_model::Currency::Chips,
+                buyin_known: false,
                 fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
@@ -6302,6 +6815,8 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
+                buyin_currency: pd_model::Currency::Chips,
+                buyin_known: false,
                 fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
@@ -6391,6 +6906,8 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
+                buyin_currency: pd_model::Currency::Chips,
+                buyin_known: false,
                 fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
@@ -6555,6 +7072,202 @@ mod tests {
             None,
         );
         assert!(bad_res.is_err(), "invalid spot_stat_spec must fail loudly");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5065_usd_buyin_filter_unknown_separation_and_tournament_drill() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd_v5065_buyin_{}_{nanos}", std::process::id()));
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb: Units = 10_000;
+        let sb: Units = 5_000;
+        let mk = |hid: &str,
+                  tid: Option<&str>,
+                  ts: i64,
+                  fmt: GameFormat,
+                  bi: i32,
+                  cur: Currency,
+                  known: bool,
+                  bb_u: Units| {
+            let raw = RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: tid.map(|s| s.to_string()),
+                table_name: "T1".to_string(),
+                game_type: GameType::Nlh,
+                format: fmt,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb_u / 2,
+                bb_units: bb_u,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: bi,
+                bounty_pool_cents: 0,
+                buyin_currency: cur,
+                buyin_known: known,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb_u + bb_u / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 50 * bb_u,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Kd"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: 50 * bb_u,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb_u / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb_u),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb_u / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb_u),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Poker Hand #{hid}"),
+            };
+            canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        // 1) €20 EUR (~$21.60 USD) in same tournament with 4 hands to test late_hand_uid + chronological sort
+        // 2) ¥108 CNY (~$15.00 USD)
+        // 3) $0 Freeroll (known=true)
+        // 4) Unknown buy-in (known=false)
+        let hands = vec![
+            mk("h1", Some("1001"), 1_700_000_100, GameFormat::Pko, 2000, Currency::Eur, true, bb),
+            mk("h2", Some("1001"), 1_700_000_200, GameFormat::Pko, 2000, Currency::Eur, true, bb),
+            mk("h3", Some("1001"), 1_700_000_300, GameFormat::Pko, 2000, Currency::Eur, true, bb * 2),
+            mk("h4", Some("1001"), 1_700_000_400, GameFormat::Pko, 2000, Currency::Eur, true, bb * 2),
+            mk("h5", Some("1002"), 1_700_000_500, GameFormat::Mtt, 10800, Currency::Cny, true, sb * 2),
+            mk("h6", Some("1003"), 1_700_000_600, GameFormat::Flipout, 0, Currency::Usd, true, bb),
+            mk("h7", Some("1004"), 1_700_000_700, GameFormat::Satellite, 0, Currency::Chips, false, bb),
+        ];
+        db.ingest_hands("v5065_buyin.txt", hands, vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::GGPoker, "Hero").unwrap().unwrap();
+        let subj = Subject::player(hero_id);
+
+        // Filter $11-$33 USD -> matches ONLY €20 ($21.60) and ¥108 ($15.00) = 5 hands (NOT freeroll $0, NOT unknown!)
+        let (rep_mid, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_buyin_range(Some(1100), Some(3300)),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_mid.matched_hands, 5);
+        let mtt = rep_mid.mtt_entries.as_ref().expect("mtt summary present");
+        assert_eq!(mtt.tournaments.len(), 2);
+        let t1001 = mtt.tournaments.iter().find(|t| t.hands == 4).expect("t1001 row");
+        assert_eq!(t1001.buyin_currency, "EUR");
+        assert_eq!(t1001.buyin_cents, 2000);
+        assert_eq!(t1001.buyin_usd_cents, 2160);
+        assert!(t1001.late_hand_uid >= t1001.first_hand_uid && t1001.late_hand_uid <= t1001.last_hand_uid);
+
+        // Filter Freerolls ($0..$0) -> matches ONLY Flipout #1003 (1 hand, NOT unknown Satellite!)
+        let (rep_free, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_buyin_range(Some(0), Some(0)),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_free.matched_hands, 1);
+        assert_eq!(rep_free.top_lost.first().unwrap().game_format, GameFormat::Flipout as u8);
+
+        // Filter Unknown -> matches ONLY Satellite #1004 (1 hand, NOT freeroll!)
+        let (rep_unk, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_only_unknown_buyin(true),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep_unk.matched_hands, 1);
+
+        // collect_tournament_hands -> returns chronological ascending hands for t1001
+        let th_u64: u64 = t1001.tournament_hash.parse().unwrap();
+        let seq = collect_tournament_hands(&db, &subj, t1001.room_id, th_u64, 500).unwrap();
+        assert_eq!(seq.len(), 4);
+        assert!(seq.windows(2).all(|w| w[0].timestamp_utc <= w[1].timestamp_utc));
+        assert_eq!(seq[0].hand_uid, t1001.first_hand_uid);
+        assert_eq!(seq[3].hand_uid, t1001.last_hand_uid);
+        assert!(seq.iter().any(|h| h.hand_uid == t1001.late_hand_uid));
+
+        // Regression: 6-hand tournament with blinds growing < 2x (bb -> 1.5*bb) must NOT collapse late_hand_uid to first_hand_uid
+        let bb_slow = 100 * bb;
+        let slow_hands = vec![
+            mk("s1", Some("1005"), 1_700_001_000, GameFormat::Mtt, 1100, Currency::Usd, true, bb_slow),
+            mk("s2", Some("1005"), 1_700_001_100, GameFormat::Mtt, 1100, Currency::Usd, true, bb_slow),
+            mk("s3", Some("1005"), 1_700_001_200, GameFormat::Mtt, 1100, Currency::Usd, true, bb_slow),
+            mk("s4", Some("1005"), 1_700_001_300, GameFormat::Mtt, 1100, Currency::Usd, true, (bb_slow * 3) / 2),
+            mk("s5", Some("1005"), 1_700_001_400, GameFormat::Mtt, 1100, Currency::Usd, true, (bb_slow * 3) / 2),
+            mk("s6", Some("1005"), 1_700_001_500, GameFormat::Mtt, 1100, Currency::Usd, true, (bb_slow * 3) / 2),
+        ];
+        db.ingest_hands("slow_blinds.txt", slow_hands, vec![]).unwrap();
+        let (rep_slow, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_buyin_range(Some(1000), Some(1200)),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        let t1005 = rep_slow
+            .mtt_entries
+            .as_ref()
+            .expect("mtt summary for slow blinds")
+            .tournaments
+            .iter()
+            .find(|t| t.hands == 6)
+            .expect("t1005 slow blinds row");
+        assert_ne!(t1005.late_hand_uid, t1005.first_hand_uid, "late_hand_uid must advance past hand 0 when blinds grow <2x");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,7 +1,11 @@
 use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
-    detect_currency, detect_game_type, parse_buyin_cents, parse_ps_like_hand, parse_timestamp_utc,
-    table_has_prefix, PsLikeOptions,
+    detect_currency, detect_game_type, parse_ps_like_hand, parse_timestamp_utc, table_has_prefix,
+    PsLikeOptions,
+};
+use crate::tournament_meta::{
+    currency_from_code, detect_tournament_format_canonical, parse_tournament_buyin_with_context,
+    ParsedBuyin,
 };
 use crate::RoomParser;
 use pd_model::{
@@ -93,6 +97,7 @@ struct SessionMeta {
     table_size: u8,
     buyin: String,
     currency: String,
+    tournament_currency: String,
     game_type: String,
 }
 
@@ -271,11 +276,8 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         "tablename" => session.table_name = txt,
                         "tablesize" => session.table_size = txt.trim().parse::<u8>().unwrap_or(0),
                         "buyin" => session.buyin = txt,
-                        "currency" | "tournamentcurrency" => {
-                            if session.currency.is_empty() || cur_tag == "currency" {
-                                session.currency = txt;
-                            }
-                        }
+                        "currency" => session.currency = txt,
+                        "tournamentcurrency" => session.tournament_currency = txt,
                         "gametype" => session.game_type = txt,
                         _ => {}
                     }
@@ -417,28 +419,20 @@ fn build_ipoker_hand(
     game.rounds.sort_by_key(|r| r.no);
 
     let is_tournament = !session.tournament_code.is_empty() && session.tournament_code != "0";
-    let (buyin_cents, bounty_pool_cents) = parse_buyin_cents(&session.buyin);
-    let tname_lo = session.tournament_name.to_ascii_lowercase();
-    let format = if is_tournament {
-        if tname_lo.contains("mystery") {
-            GameFormat::MysteryBounty
-        } else if bounty_pool_cents > 0
-            || tname_lo.contains("knockout")
-            || tname_lo.contains("bounty")
-            || tname_lo.contains("pko")
-            || tname_lo.contains(" ko")
-        {
-            GameFormat::Pko
-        } else if tname_lo.contains("twister") || tname_lo.contains("spin") {
-            GameFormat::BlastSpin
-        } else if tname_lo.contains("sit & go") || tname_lo.contains("sng") {
-            GameFormat::Sng
-        } else {
-            GameFormat::Mtt
-        }
+    let sess_cur = currency_from_code(&session.currency);
+    let xml_cur = if sess_cur != Currency::Chips {
+        sess_cur
     } else {
-        GameFormat::Cash
+        currency_from_code(&session.tournament_currency)
     };
+    let pb = if is_tournament {
+        parse_tournament_buyin_with_context(&session.buyin, xml_cur, !session.buyin.is_empty())
+    } else {
+        ParsedBuyin::UNKNOWN
+    };
+    let (buyin_cents, bounty_pool_cents) = (pb.buyin_cents, pb.bounty_pool_cents);
+    let buyin_currency = pb.currency;
+    let buyin_known = pb.known;
 
     let game_type = if session.game_type.is_empty() {
         GameType::Nlh
@@ -893,6 +887,18 @@ fn build_ipoker_hand(
         session.tournament_name.clone()
     };
 
+    let format = if is_tournament {
+        detect_tournament_format_canonical(
+            Room::IPoker,
+            &session.tournament_name,
+            "",
+            seats.iter().any(|s| s.bounty > 0),
+            bounty_pool_cents,
+        )
+    } else {
+        GameFormat::Cash
+    };
+
     Ok(RawParsedHand {
         room: Room::IPoker,
         room_hand_id: game.gamecode,
@@ -914,6 +920,8 @@ fn build_ipoker_hand(
         straddle_units: 0,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level: 0,
         rake_units,
         splash_fee_units: 0,
@@ -963,6 +971,8 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut tournament_id: Option<String> = None;
     let mut buyin_cents: i32 = 0;
     let mut bounty_pool_cents: i32 = 0;
+    let mut buyin_currency = Currency::Chips;
+    let mut buyin_known = false;
     let mut title_for_format = header.to_owned();
     let mut currency = detect_currency(header, is_tournament);
 
@@ -989,9 +999,11 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
             title_for_format = rest.to_owned();
             if let Some(bi_pos) = rest.find("Buy-In:") {
                 let bi_part = rest[bi_pos + 7..].trim().trim_end_matches(')');
-                let (bi, bp) = parse_buyin_cents(bi_part);
-                buyin_cents = bi;
-                bounty_pool_cents = bp;
+                let pb = parse_tournament_buyin_with_context(bi_part, Currency::Chips, false);
+                buyin_cents = pb.buyin_cents;
+                bounty_pool_cents = pb.bounty_pool_cents;
+                buyin_currency = pb.currency;
+                buyin_known = pb.known;
                 if currency == Currency::Chips || currency == Currency::Usd {
                     currency = detect_currency(bi_part, is_tournament);
                 }
@@ -1427,23 +1439,14 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         return Err(QuarantineReason::TooFewSeats);
     }
 
-    let tname_lo = title_for_format.to_ascii_lowercase();
     let format = if is_tournament {
-        if tname_lo.contains("mystery") {
-            GameFormat::MysteryBounty
-        } else if bounty_pool_cents > 0
-            || tname_lo.contains("bounty")
-            || tname_lo.contains("knockout")
-            || tname_lo.contains("pko")
-        {
-            GameFormat::Pko
-        } else if tname_lo.contains("twister") || tname_lo.contains("spin") {
-            GameFormat::BlastSpin
-        } else if tname_lo.contains("sit & go") || tname_lo.contains("sng") {
-            GameFormat::Sng
-        } else {
-            GameFormat::Mtt
-        }
+        detect_tournament_format_canonical(
+            Room::IPoker,
+            &title_for_format,
+            "",
+            seats.iter().any(|s| s.bounty > 0),
+            bounty_pool_cents,
+        )
     } else {
         GameFormat::Cash
     };
@@ -1465,6 +1468,8 @@ fn parse_hm3_ipoker_text(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         straddle_units: 0,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level: 0,
         rake_units,
         splash_fee_units: 0,

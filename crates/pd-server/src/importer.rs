@@ -543,17 +543,12 @@ fn process_one_raw_hand_with_dedup(
     raw_text: &str,
     store_raw_text: bool,
     dedup: Option<&DedupReadHandle>,
-    blast_source_hint: bool,
+    source_hint: pd_parsers::SourceFormatHint,
 ) -> WorkerHandOutcome {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match pd_parsers::parse_hand_auto(raw_text) {
             Ok(mut raw_hand) => {
-                if blast_source_hint
-                    && raw_hand.room == pd_model::Room::Poker888
-                    && raw_hand.format == pd_model::GameFormat::Mtt
-                {
-                    raw_hand.format = pd_model::GameFormat::BlastSpin;
-                }
+                pd_parsers::apply_source_hint_kind(source_hint, &mut raw_hand);
                 if let Some(prefilter) = dedup {
                     if !raw_hand.room_hand_id.is_empty() {
                         let dkey = compute_hand_dedup_key(raw_hand.room, &raw_hand.room_hand_id);
@@ -633,7 +628,7 @@ pub fn process_hand_chunk_with_progress(
         None,
         None,
         None,
-        false,
+        pd_parsers::SourceFormatHint::None,
     );
     (ok, q)
 }
@@ -647,8 +642,8 @@ fn process_hand_chunk_full(
     fast_deduped: Option<Arc<AtomicU64>>,
     dedup: Option<Arc<DedupReadHandle>>,
     cancel: Option<Arc<AtomicBool>>,
-    blast_hints: Option<&[bool]>,
-    default_blast_hint: bool,
+    source_hints: Option<&[pd_parsers::SourceFormatHint]>,
+    default_hint: pd_parsers::SourceFormatHint,
 ) -> (
     Vec<CanonicalHand>,
     Vec<(String, String, QuarantineReason)>,
@@ -662,7 +657,7 @@ fn process_hand_chunk_full(
     let worker_count = threads.clamp(1, max_import_threads());
 
     let process_slice = |slice: &[String],
-                         slice_hints: Option<&[bool]>,
+                         slice_hints: Option<&[pd_parsers::SourceFormatHint]>,
                          counter: Option<Arc<AtomicU64>>,
                          fd_counter: Option<Arc<AtomicU64>>,
                          dedup_ref: Option<Arc<DedupReadHandle>>,
@@ -681,10 +676,10 @@ fn process_hand_chunk_full(
             {
                 break;
             }
-            let blast_hint = slice_hints
+            let source_hint = slice_hints
                 .and_then(|h| h.get(i).copied())
-                .unwrap_or(default_blast_hint);
-            match process_one_raw_hand_with_dedup(raw_text, store_raw_text, prefilter, blast_hint) {
+                .unwrap_or(default_hint);
+            match process_one_raw_hand_with_dedup(raw_text, store_raw_text, prefilter, source_hint) {
                 WorkerHandOutcome::Canonical(ch) => canonical.push(ch),
                 WorkerHandOutcome::FastDeduped(r) => {
                     local_fd += 1;
@@ -723,7 +718,7 @@ fn process_hand_chunk_full(
     if n < 128 || worker_count == 1 {
         let (c, q, fd, rooms) = process_slice(
             &raw_chunk,
-            blast_hints,
+            source_hints,
             live_hands,
             fast_deduped,
             dedup,
@@ -740,7 +735,7 @@ fn process_hand_chunk_full(
             .enumerate()
             .map(|(wi, sub)| {
                 let start = wi * chunk_len;
-                let sub_hints = blast_hints.and_then(|h| h.get(start..start + sub.len()));
+                let sub_hints = source_hints.and_then(|h| h.get(start..start + sub.len()));
                 let c = live_hands.clone();
                 let fc = fast_deduped.clone();
                 let dd = dedup.clone();
@@ -896,7 +891,7 @@ impl<'a> WorkerBatchSink<'a> {
     }
 
     #[inline]
-    fn push_raw_hand_with_hint(&mut self, raw: &str, blast_source_hint: bool) {
+    fn push_raw_hand_with_hint(&mut self, raw: &str, source_hint: pd_parsers::SourceFormatHint) {
         if self.stopped || self.cancel.load(Ordering::Relaxed) {
             self.stopped = true;
             return;
@@ -905,7 +900,7 @@ impl<'a> WorkerBatchSink<'a> {
             raw,
             self.store_raw_text,
             self.dedup,
-            blast_source_hint,
+            source_hint,
         ) {
             WorkerHandOutcome::Canonical(ch) => self.local_ok.push(ch),
             WorkerHandOutcome::FastDeduped(room) => {
@@ -1016,7 +1011,7 @@ fn process_non_external_file_in_worker(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let file_blast_hint = pd_parsers::has_blast_path_hint(&file_path.to_string_lossy());
+    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut entry_errors: Vec<(String, String)> = Vec::new();
     let res: io::Result<usize> = if lower.ends_with(".zip") {
@@ -1038,7 +1033,7 @@ fn process_non_external_file_in_worker(
             &mut |src, h| {
                 sink.push_raw_hand_with_hint(
                     &h,
-                    file_blast_hint || pd_parsers::has_blast_source_hint(&src),
+                    pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
             &mut |entry_name, e| {
@@ -1078,7 +1073,7 @@ fn process_non_external_file_in_worker(
             &mut |src, h| {
                 sink.push_raw_hand_with_hint(
                     &h,
-                    file_blast_hint || pd_parsers::has_blast_source_hint(&src),
+                    pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
             &mut |entry_name, e| {
@@ -1113,7 +1108,7 @@ fn process_non_external_file_in_worker(
                 &mut |src, h| {
                     sink.push_raw_hand_with_hint(
                         &h,
-                        file_blast_hint || pd_parsers::has_blast_source_hint(&src),
+                        pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                     )
                 },
                 &mut |entry_name, e| {
@@ -1128,7 +1123,7 @@ fn process_non_external_file_in_worker(
                 },
             )
         } else {
-            split_hands_stream(gz, |h| sink.push_raw_hand_with_hint(&h, file_blast_hint))
+            split_hands_stream(gz, |h| sink.push_raw_hand_with_hint(&h, file_hint))
         }
     } else if file_size <= SMALL_TEXT_FILE_BYTES {
         let mut f = open_sequential_fast(file_path)?;
@@ -1139,7 +1134,7 @@ fn process_non_external_file_in_worker(
             file_counted.store(credit_bytes, Ordering::Relaxed);
         }
         let r = split_hands_stream(Cursor::new(read_buf.as_slice()), |h| {
-            sink.push_raw_hand_with_hint(&h, file_blast_hint)
+            sink.push_raw_hand_with_hint(&h, file_hint)
         });
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
             read_buf.clear();
@@ -1156,7 +1151,7 @@ fn process_non_external_file_in_worker(
             credit_bytes,
         );
         split_hands_stream(BufReader::with_capacity(1024 * 1024, reader), |h| {
-            sink.push_raw_hand_with_hint(&h, file_blast_hint)
+            sink.push_raw_hand_with_hint(&h, file_hint)
         })
     };
 
@@ -1204,13 +1199,13 @@ fn process_single_large_file_parallel(
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let file_blast_hint = pd_parsers::has_blast_path_hint(&file_path.to_string_lossy());
+    let file_hint = pd_parsers::detect_source_format_hint(&file_path.to_string_lossy());
     let file_counted = Arc::new(AtomicU64::new(0));
     let mut raw_buf: Vec<String> = Vec::with_capacity(STREAM_PAR_BATCH);
-    let mut raw_hints: Vec<bool> = Vec::new();
+    let mut raw_hints: Vec<pd_parsers::SourceFormatHint> = Vec::new();
     let mut send_stopped = false;
 
-    let flush_raw = |buf: &mut Vec<String>, hints: &mut Vec<bool>, stopped: &mut bool| {
+    let flush_raw = |buf: &mut Vec<String>, hints: &mut Vec<pd_parsers::SourceFormatHint>, stopped: &mut bool| {
         if buf.is_empty() || *stopped || cancel.load(Ordering::Relaxed) {
             buf.clear();
             hints.clear();
@@ -1228,7 +1223,7 @@ fn process_single_large_file_parallel(
             dedup.cloned(),
             Some(cancel.clone()),
             hints_slice,
-            file_blast_hint,
+            file_hint,
         );
         if !rooms.is_empty() {
             if let Ok(mut g) = fast_deduped_rooms.lock() {
@@ -1242,19 +1237,19 @@ fn process_single_large_file_parallel(
         }
     };
 
-    let mut push_hand = |h: String, entry_hint: Option<bool>| {
+    let mut push_hand = |h: String, entry_hint: Option<pd_parsers::SourceFormatHint>| {
         if send_stopped || cancel.load(Ordering::Relaxed) {
             return;
         }
         if let Some(eh) = entry_hint {
             if raw_hints.is_empty() && !raw_buf.is_empty() {
-                raw_hints.resize(raw_buf.len(), file_blast_hint);
+                raw_hints.resize(raw_buf.len(), file_hint);
             }
-            if !raw_hints.is_empty() || eh != file_blast_hint {
+            if !raw_hints.is_empty() || eh != file_hint {
                 raw_hints.push(eh);
             }
         } else if !raw_hints.is_empty() {
-            raw_hints.push(file_blast_hint);
+            raw_hints.push(file_hint);
         }
         raw_buf.push(h);
         if raw_buf.len() >= STREAM_PAR_BATCH {
@@ -1279,7 +1274,7 @@ fn process_single_large_file_parallel(
             extract_base_dir,
             Some(cancel.as_ref()),
             &mut |src, h| {
-                let eh = file_blast_hint || pd_parsers::has_blast_source_hint(&src);
+                let eh = pd_parsers::detect_source_ref_format_hint(&src).or(file_hint);
                 push_hand(h, Some(eh));
             },
             &mut |entry_name, e| {
@@ -1317,7 +1312,7 @@ fn process_single_large_file_parallel(
             extract_base_dir,
             Some(cancel.as_ref()),
             &mut |src, h| {
-                let eh = file_blast_hint || pd_parsers::has_blast_source_hint(&src);
+                let eh = pd_parsers::detect_source_ref_format_hint(&src).or(file_hint);
                 push_hand(h, Some(eh));
             },
             &mut |entry_name, e| {
@@ -1357,7 +1352,7 @@ fn process_single_large_file_parallel(
                 extract_base_dir,
                 Some(cancel.as_ref()),
                 &mut |src, h| {
-                    let eh = file_blast_hint || pd_parsers::has_blast_source_hint(&src);
+                    let eh = pd_parsers::detect_source_ref_format_hint(&src).or(file_hint);
                     push_hand(h, Some(eh));
                 },
                 &mut |entry_name, e| {

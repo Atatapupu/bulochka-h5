@@ -13,17 +13,18 @@
 //!   and EV Cashout (`cashed out` / `Receives Cashout` / `Pays`).
 
 use pd_model::{
-    parse_units, ActionKind, BoardSet, Card, GameFormat, GameType, HoleCards, QuarantineReason,
-    RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
+    parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
+    QuarantineReason, RawEvent, RawParsedHand, RawSeat, Room, Street, Units,
 };
 
 use crate::group_a::ps_common::{
-    contains_ascii_ci, detect_currency, detect_game_type, detect_tournament_format,
-    extract_header_timestamp, extract_table_name_fast, find_seat_by_name, merge_hole_cards,
-    parse_bracket_cards, parse_buyin_cents, parse_leading_units, parse_level, parse_ps_seat_line,
-    parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
-    split_actor_space, StreetProgression,
+    contains_ascii_ci, detect_currency, detect_game_type, extract_header_timestamp,
+    extract_table_name_fast, find_seat_by_name, merge_hole_cards, parse_bracket_cards,
+    parse_leading_units, parse_level, parse_ps_seat_line, parse_ps_table_line,
+    parse_stakes_parens, parse_summary_pot_line, split_actor_colon, split_actor_space,
+    StreetProgression,
 };
+use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
 use crate::RoomParser;
 
 /// GGPoker parser with optional hero-name remapping (`None` preserves `"Hero"` verbatim).
@@ -149,10 +150,13 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         .take_while(|c| c.is_ascii_alphabetic())
         .collect();
 
-    let mut is_tournament = false;
+    let is_tourn_prefix = matches!(id_prefix.as_str(), "TM" | "SG" | "BR" | "MB");
+    let mut is_tournament = is_tourn_prefix;
     let mut tournament_id: Option<String> = None;
     let mut buyin_cents: i32 = 0;
     let mut bounty_pool_cents: i32 = 0;
+    let mut buyin_currency = Currency::Chips;
+    let mut buyin_known = false;
     let mut tournament_level: i16 = 0;
     let mut title = rest.to_owned();
 
@@ -163,10 +167,18 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             .find(|c: char| c == ',' || c.is_whitespace())
             .unwrap_or(after_t.len());
         tournament_id = Some(after_t[..tid_end].to_owned());
-        let (bi, bp) = parse_buyin_cents(after_t);
-        buyin_cents = bi;
-        bounty_pool_cents = bp;
+        let pb = parse_tournament_buyin(after_t);
+        buyin_cents = pb.buyin_cents;
+        bounty_pool_cents = pb.bounty_pool_cents;
+        buyin_currency = pb.currency;
+        buyin_known = pb.known;
         title = after_t.to_owned();
+    } else if is_tourn_prefix {
+        let pb = parse_tournament_buyin(rest);
+        buyin_cents = pb.buyin_cents;
+        bounty_pool_cents = pb.bounty_pool_cents;
+        buyin_currency = pb.currency;
+        buyin_known = pb.known;
     }
 
     if let Some(lpos) = rest.find("Level") {
@@ -939,13 +951,31 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let format = match id_prefix.as_str() {
         "RC" => GameFormat::SnapZoom,
         "SG" => GameFormat::BlastSpin,
-        "AF" => GameFormat::AllInOrFold,
-        "BR" => GameFormat::Sng,
+        "AF" => {
+            if is_tournament {
+                detect_tournament_format_canonical(
+                    Room::GGPoker,
+                    &title,
+                    "AF",
+                    has_bounty,
+                    bounty_pool_cents,
+                )
+            } else {
+                GameFormat::AllInOrFold
+            }
+        }
+        "BR" => GameFormat::BattleRoyale,
         "MB" => GameFormat::MysteryBounty,
         "HD" | "OM" | "SD" => GameFormat::Cash,
         _ => {
             if is_tournament {
-                detect_tournament_format(&title, has_bounty, bounty_pool_cents)
+                detect_tournament_format_canonical(
+                    Room::GGPoker,
+                    &title,
+                    &id_prefix,
+                    has_bounty,
+                    bounty_pool_cents,
+                )
             } else if table_name.starts_with("AF") {
                 GameFormat::AllInOrFold
             } else if table_name.starts_with("RC") {
@@ -973,6 +1003,8 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         straddle_units,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level,
         rake_units,
         splash_fee_units,

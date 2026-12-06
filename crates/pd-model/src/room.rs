@@ -19,14 +19,43 @@ pub fn units_to_f64(u: Units) -> f64 {
     (u as f64) / (UNIT_SCALE as f64)
 }
 
-/// Exact integer parsing of decimal string like `"1,234.50"`, `"$0.25"`, `"₮12.5"`.
-/// Strips thousands commas, currency symbols (`$`, `€`, `£`, `¥`, `₮`, `₽`), and whitespace.
+/// Exact integer parsing of decimal string like `"1,234.50"`, `"$0.25"`, `"₮12.5"`, `"R$55"`, `"C$22"`.
+/// Strips thousands commas, currency prefixes/symbols (`$`, `€`, `£`, `¥`, `₮`, `₽`, `R$`, `C$`),
+/// UTF-8 mojibake (`Â¥`, `â‚¬`, `Â£`), and whitespace.
 pub fn parse_units(raw: &str) -> Option<Units> {
-    let s = raw.trim();
-    if s.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
+    let normalized: std::borrow::Cow<'_, str> =
+        if trimmed.contains('Â') || trimmed.contains('â') {
+            std::borrow::Cow::Owned(
+                trimmed
+                    .replace("â‚¬", "€")
+                    .replace("Â¥", "¥")
+                    .replace("Â£", "£"),
+            )
+        } else {
+            std::borrow::Cow::Borrowed(trimmed)
+        };
+    let mut s = normalized.as_ref();
     let mut neg = false;
+    if let Some(rest) = s.strip_prefix('-') {
+        neg = true;
+        s = rest.trim_start();
+    } else if let Some(rest) = s.strip_prefix('+') {
+        s = rest.trim_start();
+    }
+    for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
+        if s.len() > prefix.len()
+            && s.get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            s = &s[prefix.len()..];
+            break;
+        }
+    }
+
     let mut int_part: i64 = 0;
     let mut frac_part: i64 = 0;
     let mut frac_digits: u32 = 0;
@@ -174,14 +203,28 @@ pub enum GameFormat {
     Sng = 5,
     SnapZoom = 6,
     AllInOrFold = 7,
+    Satellite = 8,
+    Flipout = 9,
+    BattleRoyale = 10,
 }
 
 impl GameFormat {
     pub const fn is_tournament(self) -> bool {
         matches!(
             self,
-            Self::Mtt | Self::Pko | Self::MysteryBounty | Self::BlastSpin | Self::Sng
+            Self::Mtt
+                | Self::Pko
+                | Self::MysteryBounty
+                | Self::BlastSpin
+                | Self::Sng
+                | Self::Satellite
+                | Self::Flipout
+                | Self::BattleRoyale
         )
+    }
+
+    pub const fn is_mtt_family(self) -> bool {
+        matches!(self, Self::Mtt | Self::Pko | Self::MysteryBounty)
     }
 
     pub const fn from_u8(v: u8) -> Self {
@@ -193,6 +236,9 @@ impl GameFormat {
             5 => Self::Sng,
             6 => Self::SnapZoom,
             7 => Self::AllInOrFold,
+            8 => Self::Satellite,
+            9 => Self::Flipout,
+            10 => Self::BattleRoyale,
             _ => Self::Cash,
         }
     }
@@ -209,7 +255,14 @@ pub enum Currency {
     Cny = 5,
     Cad = 6,
     Brl = 7,
+    Rub = 8,
     Other = 255,
+}
+
+impl Default for Currency {
+    fn default() -> Self {
+        Self::Chips
+    }
 }
 
 impl Currency {
@@ -222,8 +275,25 @@ impl Currency {
             5 => Self::Cny,
             6 => Self::Cad,
             7 => Self::Brl,
+            8 => Self::Rub,
             255 => Self::Other,
             _ => Self::Chips,
+        }
+    }
+
+    /// Approximate USD-equivalent conversion in cents used by the default USD buy-in filter
+    /// so CNY (`¥800 ≈ $111`), EUR (`€100 ≈ $108`), GBP, RUB, etc. never compare 1:1 by raw nominal.
+    #[inline]
+    pub const fn buyin_to_usd_cents(self, amount_cents: i32) -> i32 {
+        let v = amount_cents as i64;
+        match self {
+            Self::Usd | Self::Usdt | Self::Chips | Self::Other => amount_cents,
+            Self::Eur => ((v * 108 + 50) / 100) as i32,
+            Self::Gbp => ((v * 127 + 50) / 100) as i32,
+            Self::Cny => ((v * 100 + 360) / 720) as i32,
+            Self::Cad => ((v * 73 + 50) / 100) as i32,
+            Self::Brl => ((v * 18 + 50) / 100) as i32,
+            Self::Rub => ((v * 100 + 4750) / 9500) as i32,
         }
     }
 }

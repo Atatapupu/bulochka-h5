@@ -16,10 +16,11 @@ use pd_model::{
 };
 
 use crate::group_a::ps_common::{
-    detect_currency, detect_game_type, detect_tournament_format, extract_max_seats,
-    merge_hole_cards, parse_buyin_cents, parse_dmy_hms_utc, StreetProgression,
+    detect_currency, detect_game_type, extract_max_seats, merge_hole_cards, parse_dmy_hms_utc,
+    StreetProgression,
 };
 use crate::group_b::common::slice_has_currency_marker;
+use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
 use crate::RoomParser;
 
 pub struct P888Parser;
@@ -71,6 +72,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut ante_units: Units = 0;
     let mut buyin_cents: i32 = 0;
     let mut bounty_pool_cents: i32 = 0;
+    let mut buyin_currency = Currency::Chips;
+    let mut buyin_known = false;
     let mut title_for_format = String::new();
 
     let mut seats: Vec<RawSeat> = Vec::new();
@@ -221,9 +224,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                         tournament_id = Some(clean_tid.to_owned());
                     }
                 }
-                let (bi, bp) = parse_buyin_cents(rest);
-                buyin_cents = bi;
-                bounty_pool_cents = bp;
+                let pb = parse_tournament_buyin(rest);
+                buyin_cents = pb.buyin_cents;
+                bounty_pool_cents = pb.bounty_pool_cents;
+                buyin_currency = pb.currency;
+                buyin_known = pb.known;
                 if let Some(m) = extract_max_seats(line) {
                     table_max = m;
                 }
@@ -511,7 +516,13 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             GameFormat::Cash
         }
     } else {
-        detect_tournament_format(&title_for_format, false, bounty_pool_cents)
+        detect_tournament_format_canonical(
+            Room::Poker888,
+            &title_for_format,
+            "",
+            false,
+            bounty_pool_cents,
+        )
     };
 
     // Determine real showdown & emit `Show` events only for non-folded players who showed (and didn't have `did not show`).
@@ -657,6 +668,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         straddle_units: 0,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level: 0,
         rake_units,
         splash_fee_units: 0,

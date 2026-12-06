@@ -25,10 +25,12 @@ import type {
   CustomStatDto,
   FilterSpec,
   FlopPlayersFilter,
+  GameFormat,
   HandListPager,
   HandPreviewItemDto,
   HandStrengthStreet,
   MttEntrySlice,
+  MttTournamentRow,
   NetThresholdScope,
   OpenHandFn,
   Position,
@@ -55,7 +57,16 @@ import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
 import { ResearchFolderTree, type FolderTreeItem } from './ResearchFolderTree';
 import { useI18n } from '../../i18n';
-import { fmtDateCompact, fmtInt, fmtMoney } from '../../utils/format';
+import {
+  BUYIN_QUICK_PRESETS,
+  fmtBuyin,
+  fmtDateCompact,
+  fmtInt,
+  fmtMoney,
+  formatLabel,
+  isCashFormatKey,
+  parseBuyinUsdRange,
+} from '../../utils/format';
 import {
   type DateRangeSpec,
   EMPTY_DATE_RANGE,
@@ -74,6 +85,7 @@ type HandColId =
   | 'cards'
   | 'board'
   | 'blinds'
+  | 'buyin'
   | 'pot'
   | 'net_bb'
   | 'net_chips'
@@ -99,6 +111,7 @@ const HAND_COL_DEFS: HandColDef[] = [
   { id: 'cards', ru: 'Карты', en: 'Cards', defaultWidth: 64, minWidth: 52 },
   { id: 'board', ru: 'Борд', en: 'Board', defaultWidth: 132, minWidth: 108 },
   { id: 'blinds', ru: 'Блайнды', en: 'Blinds', defaultWidth: 96, minWidth: 72 },
+  { id: 'buyin', ru: 'Бай-ин', en: 'Buy-in', defaultWidth: 102, minWidth: 74 },
   { id: 'pot', ru: 'Банк', en: 'Pot', defaultWidth: 64, minWidth: 52, align: 'right', sortPair: ['pot_desc', 'pot_asc'] },
   { id: 'net_bb', ru: 'Net bb', en: 'Net bb', defaultWidth: 76, minWidth: 60, align: 'right', sortPair: ['won_desc', 'lost_asc'] },
   { id: 'net_chips', ru: 'Фишки / $', en: 'Chips / $', defaultWidth: 88, minWidth: 70, align: 'right', sortPair: ['chips_desc', 'chips_asc'] },
@@ -110,6 +123,18 @@ const HAND_COL_DEFS: HandColDef[] = [
 ];
 
 const DEFAULT_HAND_COLS: HandColId[] = HAND_COL_DEFS.filter((c) => c.id !== 'ev_diff').map((c) => c.id);
+
+function withMigratedBuyinCol(valid: HandColId[]): HandColId[] {
+  if (valid.includes('buyin') || getUiPref<boolean>('pots_hands_cols_v2_buyin', false)) {
+    return valid;
+  }
+  const idx = valid.indexOf('date');
+  const next = [...valid];
+  next.splice(idx >= 0 ? idx + 1 : 0, 0, 'buyin');
+  setUiPref('pots_hands_cols_v2_buyin', true);
+  setUiPref('pots_hands_cols', next);
+  return next;
+}
 
 const VALID_POT_SORTS = new Set<PotHandsSort>([
   'won_desc',
@@ -132,6 +157,19 @@ const VALID_POT_SORTS = new Set<PotHandsSort>([
 
 const UNIT_SCALE = 10_000;
 const isCashFormat = (f: number) => f === 0 || f === 6 || f === 7;
+const FORMAT_CODE_TO_KEY: Record<number, GameFormat> = {
+  0: 'cash',
+  1: 'mtt',
+  2: 'pko',
+  3: 'mystery_bounty',
+  4: 'blast_spin',
+  5: 'sng',
+  6: 'snap_zoom',
+  7: 'allin_or_fold',
+  8: 'satellite',
+  9: 'flipout',
+  10: 'battle_royale',
+};
 const potHandKey = (h: PotTopHand) =>
   `${h.hand_uid}:${h.player_id ?? h.position}:${h.seat_idx ?? h.hole_cards.join('')}`;
 
@@ -382,6 +420,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [minStack, setMinStack] = useState('');
   const [maxStack, setMaxStack] = useState('');
   const [stackEdgesText, setStackEdgesText] = useState(DEFAULT_STACK_EDGES);
+  const [localBuyinMin, setLocalBuyinMin] = useState('');
+  const [localBuyinMax, setLocalBuyinMax] = useState('');
+  const [localUnknownBuyin, setLocalUnknownBuyin] = useState(false);
   const [minPot, setMinPot] = useState('');
   const [maxPot, setMaxPot] = useState('');
   const [potEdgesText, setPotEdgesText] = useState(DEFAULT_POT_EDGES);
@@ -456,6 +497,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<PotReportResult | null>(null);
+  const [resultScopeKey, setResultScopeKey] = useState<string>('');
   const lastAppliedReqRef = useRef<PotsReportRequest | null>(null);
   const handsCardRef = useRef<HTMLDivElement | null>(null);
   const reportAbortRef = useRef<AbortController | null>(null);
@@ -483,7 +525,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       const valid = saved.filter((c): c is HandColId =>
         HAND_COL_DEFS.some((d) => d.id === c)
       );
-      if (valid.length > 0) return valid;
+      if (valid.length > 0) return withMigratedBuyinCol(valid);
     }
     return DEFAULT_HAND_COLS;
   });
@@ -503,6 +545,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setVisibleColsState((prev) => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
       const safe = next.length > 0 ? next : ['date' as HandColId];
+      setUiPref('pots_hands_cols_v2_buyin', true);
       setUiPref('pots_hands_cols', safe);
       return safe;
     });
@@ -524,7 +567,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         const valid = srvCols.filter((c): c is HandColId =>
           HAND_COL_DEFS.some((d) => d.id === c)
         );
-        if (valid.length > 0) setVisibleColsState(valid);
+        if (valid.length > 0) setVisibleColsState(withMigratedBuyinCol(valid));
       }
       const srvW = getUiPref<unknown>('pots_hands_widths', null);
       if (srvW && typeof srvW === 'object' && !Array.isArray(srvW)) {
@@ -579,6 +622,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [handsLoading, setHandsLoading] = useState<boolean>(false);
   const [handsLoadingMore, setHandsLoadingMore] = useState<boolean>(false);
   const [backfillingTournaments, setBackfillingTournaments] = useState<boolean>(false);
+  const [loadingTourneyKey, setLoadingTourneyKey] = useState<string | null>(null);
   const handsAbortRef = useRef<AbortController | null>(null);
   const appendAbortRef = useRef<AbortController | null>(null);
 
@@ -592,6 +636,20 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const targetPlayerId = subject.kind === 'player' ? subject.player_id : null;
   const targetAliasId = subject.kind === 'alias' ? subject.alias_id : null;
   const isHugeAllPlayers = subject.kind === 'all' && totalHands > 5_000_000;
+  const currentScopeKey = `${dbKey}|${JSON.stringify(subject)}`;
+  const hasExplicitNonCashFilter =
+    filter?.game_formats != null &&
+    filter.game_formats.length > 0 &&
+    filter.game_formats.some((gf) => !isCashFormatKey(gf));
+  const scopeMatchesResult = result != null && resultScopeKey === currentScopeKey;
+  const isCashOnlyScope = useMemo(
+    () =>
+      (scopeMatchesResult && Boolean(result?.summary.is_cash) && !hasExplicitNonCashFilter) ||
+      (filter?.game_formats != null &&
+        filter.game_formats.length > 0 &&
+        filter.game_formats.every((gf) => isCashFormatKey(gf))),
+    [scopeMatchesResult, result?.summary.is_cash, hasExplicitNonCashFilter, filter?.game_formats]
+  );
 
   const buildRequestPayload = useCallback(
     (overrides?: Partial<PotsReportRequest>, dateOverride?: DateRangeSpec): PotsReportRequest => {
@@ -601,6 +659,22 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       if (maxTs != null) mergedFilter.max_timestamp_utc = maxTs;
       if (positions.length > 0) mergedFilter.positions = positions;
       if (onlyHoleCards) mergedFilter.only_with_hole_cards = true;
+      if (!isCashOnlyScope) {
+        if (localUnknownBuyin) {
+          mergedFilter.only_unknown_buyin = true;
+          delete mergedFilter.min_buyin_cents;
+          delete mergedFilter.max_buyin_cents;
+        } else if (localBuyinMin.trim() !== '' || localBuyinMax.trim() !== '') {
+          const { minCents, maxCents } = parseBuyinUsdRange(localBuyinMin, localBuyinMax);
+          if (minCents != null || maxCents != null) {
+            delete mergedFilter.only_unknown_buyin;
+            if (minCents != null) mergedFilter.min_buyin_cents = minCents;
+            else delete mergedFilter.min_buyin_cents;
+            if (maxCents != null) mergedFilter.max_buyin_cents = maxCents;
+            else delete mergedFilter.max_buyin_cents;
+          }
+        }
+      }
 
       return {
         subject,
@@ -641,6 +715,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       localDateRange,
       positions,
       onlyHoleCards,
+      isCashOnlyScope,
+      localBuyinMin,
+      localBuyinMax,
+      localUnknownBuyin,
       stackBasis,
       minStack,
       maxStack,
@@ -847,6 +925,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         );
         if (ac.signal.aborted || seq !== reportSeqRef.current) return;
         setResult(res.report);
+        setResultScopeKey(`${dbKey}|${JSON.stringify(req.subject)}`);
         if (res.initial_hands) {
           setHandsItems(res.initial_hands.items);
           setHandsTotal(res.initial_hands.total_count);
@@ -889,6 +968,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setHandsLoading(false);
       setHandsLoadingMore(false);
       setResult(null);
+      setResultScopeKey('');
       setHandsItems([]);
       setHandsRawOffset(0);
       setHandsTotal(0);
@@ -932,6 +1012,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setUiPref('pots_date_range', nextRange.mode === 'all' ? null : nextRange);
       setPositions(Array.isArray(f?.positions) ? (f.positions as Position[]) : []);
       setOnlyHoleCards(Boolean(f?.only_with_hole_cards));
+      const savedUnknownBuyin = Boolean(f?.only_unknown_buyin);
+      const fmtCentsUsd = (cents?: number | null) =>
+        cents != null && Number.isFinite(cents) ? String(Number((cents / 100).toFixed(2))) : '';
+      setLocalUnknownBuyin(savedUnknownBuyin);
+      setLocalBuyinMin(savedUnknownBuyin ? '' : fmtCentsUsd(f?.min_buyin_cents));
+      setLocalBuyinMax(savedUnknownBuyin ? '' : fmtCentsUsd(f?.max_buyin_cents));
       setStackBasis((p.stack_basis as PotReportStackBasis) || 'effective');
       setMinStack(p.min_stack_bb != null ? String(p.min_stack_bb) : '');
       setMaxStack(p.max_stack_bb != null ? String(p.max_stack_bb) : '');
@@ -979,9 +1065,20 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setActiveSpotId(opts?.spotId ?? null);
       setActiveQuick('custom');
 
+      const nextMergedFilter: FilterSpec | null | undefined = f ? { ...(filter ?? {}), ...f } : filter;
+      if (nextMergedFilter && f) {
+        if (f.only_unknown_buyin) {
+          delete nextMergedFilter.min_buyin_cents;
+          delete nextMergedFilter.max_buyin_cents;
+        } else if (f.min_buyin_cents != null || f.max_buyin_cents != null) {
+          delete nextMergedFilter.only_unknown_buyin;
+          if (f.min_buyin_cents == null) delete nextMergedFilter.min_buyin_cents;
+          if (f.max_buyin_cents == null) delete nextMergedFilter.max_buyin_cents;
+        }
+      }
       return {
         subject,
-        filter: f ? { ...(filter ?? {}), ...f } : filter,
+        filter: nextMergedFilter,
         stack_basis: (p.stack_basis as PotReportStackBasis) || 'effective',
         min_stack_bb: (p.min_stack_bb as number | null) ?? null,
         max_stack_bb: (p.max_stack_bb as number | null) ?? null,
@@ -1055,6 +1152,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setStackBasis('effective');
     setMinStack('');
     setMaxStack('');
+    setLocalBuyinMin('');
+    setLocalBuyinMax('');
+    setLocalUnknownBuyin(false);
     setStackEdgesText(DEFAULT_STACK_EDGES);
     setMinPot('');
     setMaxPot('');
@@ -1220,6 +1320,43 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       null,
       targetAliasId
     );
+  };
+
+  const handleOpenTournament = async (row: MttTournamentRow, mode: 'start' | 'late') => {
+    const reqKey = `${row.room_id}:${row.tournament_hash}:${mode}`;
+    if (loadingTourneyKey) return;
+    setLoadingTourneyKey(reqKey);
+    try {
+      const res = await api.queryPotsReportTournamentHands({
+        subject,
+        room_id: row.room_id,
+        tournament_hash: row.tournament_hash,
+        limit: 2000,
+      });
+      if (!res.hands.length) {
+        onNotify('info', tr('В турнире не найдено раздач', 'No hands found in tournament'));
+        return;
+      }
+      const subjLbl = result?.subject_label ?? subjectLabel;
+      const allUids = res.hands.map((h) => h.hand_uid);
+      const previews = res.hands.map((h) => topHandToPreview(h, subjLbl));
+      const startUid =
+        mode === 'late'
+          ? allUids.includes(row.late_hand_uid)
+            ? row.late_hand_uid
+            : allUids[Math.floor(allUids.length * 0.75)]
+          : allUids[0];
+      onOpenHand(startUid, allUids, previews, targetPlayerId, null, targetAliasId);
+    } catch (err: unknown) {
+      onNotify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : tr('Не удалось загрузить раздачи турнира', 'Failed to load tournament hands')
+      );
+    } finally {
+      setLoadingTourneyKey((cur) => (cur === reqKey ? null : cur));
+    }
   };
 
   const handleSelectBucketRow = (tab: BreakdownTab, row: PotBucketRow, idx: number) => {
@@ -1402,6 +1539,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     if (isDateRangeActive(localDateRange)) n++;
     if (positions.length > 0) n++;
     if (minStack || maxStack) n++;
+    if (localBuyinMin || localBuyinMax || localUnknownBuyin) n++;
     if (minPot || maxPot) n++;
     if (minWon || minLost || minAbsNet) n++;
     if (minInv || maxInv) n++;
@@ -1421,6 +1559,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     positions,
     minStack,
     maxStack,
+    localBuyinMin,
+    localBuyinMax,
+    localUnknownBuyin,
     minPot,
     maxPot,
     minWon,
@@ -2147,6 +2288,74 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     </button>
                   ))}
                 </div>
+                {!isCashOnlyScope ? (
+                  <div style={{ marginTop: 8, paddingTop: 7, borderTop: '1px solid var(--line)', display: 'grid', gap: 5 }} data-testid="pots-buyin-filter">
+                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
+                      <span className="faint" style={{ fontSize: 11 }}>{tr('Бай-ин ($ USD):', 'Buy-in ($ USD):')}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="pd-input xs"
+                        data-testid="pots-buyin-min"
+                        style={{ width: 64 }}
+                        placeholder={tr('от $', 'min $')}
+                        value={localBuyinMin}
+                        onChange={(e) => {
+                          setLocalBuyinMin(e.target.value);
+                          setLocalUnknownBuyin(false);
+                          setActiveQuick('custom');
+                        }}
+                      />
+                      <span className="faint">–</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="pd-input xs"
+                        data-testid="pots-buyin-max"
+                        style={{ width: 64 }}
+                        placeholder={tr('до $', 'max $')}
+                        value={localBuyinMax}
+                        onChange={(e) => {
+                          setLocalBuyinMax(e.target.value);
+                          setLocalUnknownBuyin(false);
+                          setActiveQuick('custom');
+                        }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                      {BUYIN_QUICK_PRESETS.map((p) => {
+                        const isActive = p.unknown
+                          ? localUnknownBuyin
+                          : !localUnknownBuyin && localBuyinMin === p.minUsd && localBuyinMax === p.maxUsd;
+                        return (
+                          <button
+                            key={p.key}
+                            type="button"
+                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                            data-testid={`pots-buyin-chip-${p.key}`}
+                            aria-pressed={isActive}
+                            onClick={() => {
+                              if (isActive) {
+                                setLocalBuyinMin('');
+                                setLocalBuyinMax('');
+                                setLocalUnknownBuyin(false);
+                              } else {
+                                setLocalBuyinMin(p.minUsd);
+                                setLocalBuyinMax(p.maxUsd);
+                                setLocalUnknownBuyin(p.unknown);
+                              }
+                              setActiveQuick('custom');
+                            }}
+                          >
+                            {tr(p.ru, p.en)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
               </div>
 
               <div className="pots-cfg-card">
@@ -2493,7 +2702,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     ['spot', tr('Типы банков', 'Pot Types')],
                     ['hand_strength', tr('Сила руки', 'Hand Strength')],
                     ...(result.mtt_entries
-                      ? ([['mtt_entries', tr('MTT входы', 'MTT Entries')]] as const)
+                      ? ([['mtt_entries', tr('Турниры и входы', 'Tournaments & Entries')]] as const)
                       : []),
                   ] as ReadonlyArray<readonly [BreakdownTab, string]>
                 ).map(([id, lbl]) => (
@@ -2731,6 +2940,134 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         </tfoot>
                       </table>
                     </div>
+
+                    {mtt.tournaments && mtt.tournaments.length > 0 ? (
+                      <>
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            flexWrap: 'wrap',
+                            gap: 8,
+                            padding: '10px 12px 6px',
+                            borderTop: '1px solid var(--line)',
+                            fontSize: 12,
+                          }}
+                        >
+                          <b style={{ fontSize: 12.5 }}>
+                            {tr('Сыгранные турниры', 'Played Tournaments')}
+                          </b>
+                          <span className="faint" style={{ fontSize: 11.5 }}>
+                            {mtt.total_tournaments_count != null && mtt.total_tournaments_count > mtt.tournaments.length
+                              ? tr(
+                                  `Показано ${fmtInt(mtt.tournaments.length)} из ${fmtInt(mtt.total_tournaments_count)}`,
+                                  `Showing ${fmtInt(mtt.tournaments.length)} of ${fmtInt(mtt.total_tournaments_count)}`
+                                )
+                              : tr(
+                                  `${fmtInt(mtt.tournaments.length)} турниров`,
+                                  `${fmtInt(mtt.tournaments.length)} tournaments`
+                                )}
+                          </span>
+                        </div>
+                        <div className="pots-table-wrap">
+                          <table className={`pots-table ${loading ? 'pots-table-loading' : ''}`} data-testid="mtt-tournaments-table">
+                            <thead>
+                              <tr>
+                                <th>{tr('Турнир', 'Tournament')}</th>
+                                <th>{tr('Формат', 'Format')}</th>
+                                <th>{tr('Бай-ин', 'Buy-in')}</th>
+                                <th className="num">{tr('Рук', 'Hands')}</th>
+                                <th className="num">{tr('Входы', 'Entries')}</th>
+                                <th className="num">{tr('Старт BB', 'Start BB')}</th>
+                                <th className="num">Net BB</th>
+                                <th className="num">EV BB</th>
+                                <th className="num">{tr('Реплеер', 'Replayer')}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {mtt.tournaments.map((t) => {
+                                const fmtKey = FORMAT_CODE_TO_KEY[t.game_format] ?? 'mtt';
+                                const buyinStr = fmtBuyin(
+                                  t.buyin_cents,
+                                  t.buyin_currency,
+                                  t.buyin_known,
+                                  t.buyin_usd_cents,
+                                  lang
+                                );
+                                const titleStr = t.title?.trim() || `#${t.tournament_hash.slice(0, 8)}`;
+                                const rowKey = `${t.room_id}:${t.tournament_hash}`;
+                                const loadingStart = loadingTourneyKey === `${rowKey}:start`;
+                                const loadingLate = loadingTourneyKey === `${rowKey}:late`;
+                                return (
+                                  <tr key={rowKey} data-testid="mtt-tournament-row">
+                                    <td style={{ maxWidth: 260 }}>
+                                      <div
+                                        style={{
+                                          fontWeight: 600,
+                                          whiteSpace: 'nowrap',
+                                          overflow: 'hidden',
+                                          textOverflow: 'ellipsis',
+                                        }}
+                                        title={titleStr}
+                                      >
+                                        {titleStr}
+                                      </div>
+                                      <div className="faint" style={{ fontSize: 10.8 }}>
+                                        {fmtDateCompact(t.first_ts)}
+                                      </div>
+                                    </td>
+                                    <td style={{ whiteSpace: 'nowrap' }}>
+                                      <span className="pd-badge" style={{ fontSize: 10.5 }}>
+                                        {formatLabel(fmtKey, lang)}
+                                      </span>
+                                    </td>
+                                    <td className="num" style={{ textAlign: 'left', whiteSpace: 'nowrap' }}>
+                                      {buyinStr}
+                                    </td>
+                                    <td className="num">{fmtInt(t.hands)}</td>
+                                    <td className="num">
+                                      {t.reentries > 0 ? `${fmtInt(t.entries)} (+${fmtInt(t.reentries)})` : fmtInt(t.entries)}
+                                    </td>
+                                    <td className="num">{fmtNum(t.start_stack_bb, 1)}</td>
+                                    <td className="num" style={{ color: toneColor(t.net_bb), fontWeight: 600 }}>
+                                      {fmtSigned(t.net_bb, 1)}
+                                    </td>
+                                    <td className="num" style={{ color: toneColor(t.ev_bb) }}>
+                                      {fmtSigned(t.ev_bb, 1)}
+                                    </td>
+                                    <td className="num" style={{ whiteSpace: 'nowrap' }}>
+                                      <div style={{ display: 'inline-flex', gap: 4 }}>
+                                        <button
+                                          type="button"
+                                          className="pd-btn xs"
+                                          data-testid="btn-tourney-watch"
+                                          disabled={loadingTourneyKey != null}
+                                          onClick={() => void handleOpenTournament(t, 'start')}
+                                        >
+                                          {loadingStart ? '…' : tr('Смотреть', 'Watch')}
+                                        </button>
+                                        {t.hands >= 2 ? (
+                                          <button
+                                            type="button"
+                                            className="pd-btn xs gold"
+                                            data-testid="btn-tourney-late"
+                                            disabled={loadingTourneyKey != null}
+                                            onClick={() => void handleOpenTournament(t, 'late')}
+                                          >
+                                            {loadingLate ? '…' : tr('С лейты', 'From Late')}
+                                          </button>
+                                        ) : null}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </>
+                    ) : null}
                   </>
                 );
               })()
@@ -3124,7 +3461,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               </div>
             ) : (
               (() => {
-                const activeCols = HAND_COL_DEFS.filter((c) => visibleCols.includes(c.id));
+                const activeCols = HAND_COL_DEFS.filter(
+                  (c) => visibleCols.includes(c.id) && !(c.id === 'buyin' && Boolean(result?.summary.is_cash))
+                );
                 const isPloList = handsItems.some((h) => h.hole_cards.length >= 4);
                 return (
                   <>
@@ -3227,6 +3566,20 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                         {fmtHandBlinds(h)}
                                       </td>
                                     );
+                                  case 'buyin': {
+                                    const buyinLbl = fmtBuyin(
+                                      h.buyin_cents,
+                                      h.buyin_currency,
+                                      h.buyin_known,
+                                      h.buyin_usd_cents,
+                                      lang
+                                    );
+                                    return (
+                                      <td key={col.id} className="dim num pots-cell-clip" style={{ fontSize: 11.5, textAlign: 'left' }} title={buyinLbl}>
+                                        {buyinLbl}
+                                      </td>
+                                    );
+                                  }
                                   case 'pot':
                                     return (
                                       <td key={col.id} className="num">

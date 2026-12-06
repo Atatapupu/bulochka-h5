@@ -5,6 +5,9 @@ use crate::group_b::common::{
     parse_cards_in_brackets, parse_level, parse_ps_like_hand,
     parse_table_max, parse_timestamp_utc, table_has_prefix, PsLikeOptions,
 };
+use crate::tournament_meta::{
+    detect_tournament_format_canonical, parse_tournament_buyin, ParsedBuyin,
+};
 use crate::RoomParser;
 use pd_model::{
     parse_units, ActionKind, BoardSet, GameFormat, HoleCards, QuarantineReason, RawEvent,
@@ -97,15 +100,10 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     let tournament_id = extract_wpn_hash_id(header, "Tournament #");
     let is_tournament = tournament_id.is_some();
-    let format = if is_tournament {
-        let lo = header.to_ascii_lowercase();
-        if lo.contains("pko") || lo.contains("bounty") || lo.contains("knockout") {
-            GameFormat::Pko
-        } else {
-            GameFormat::Mtt
-        }
+    let pb = if is_tournament {
+        parse_tournament_buyin(header)
     } else {
-        GameFormat::Cash
+        ParsedBuyin::UNKNOWN
     };
 
     let game_type = detect_game_type(header);
@@ -519,6 +517,18 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         is_tournament,
     );
 
+    let format = if is_tournament {
+        detect_tournament_format_canonical(
+            Room::Wpn,
+            header,
+            "",
+            seats.iter().any(|s| s.bounty > 0),
+            pb.bounty_pool_cents,
+        )
+    } else {
+        GameFormat::Cash
+    };
+
     Ok(RawParsedHand {
         room: Room::Wpn,
         room_hand_id: hand_id,
@@ -534,8 +544,10 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         bb_units,
         ante_units,
         straddle_units: 0,
-        buyin_cents: 0,
-        bounty_pool_cents: 0,
+        buyin_cents: pb.buyin_cents,
+        bounty_pool_cents: pb.bounty_pool_cents,
+        buyin_currency: pb.currency,
+        buyin_known: pb.known,
         tournament_level,
         rake_units,
         splash_fee_units: 0,

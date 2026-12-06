@@ -62,6 +62,8 @@ pub struct FilterSpec {
     #[serde(default)]
     pub max_buyin_cents: Option<i32>,
     #[serde(default)]
+    pub only_unknown_buyin: bool,
+    #[serde(default)]
     pub min_timestamp_utc: Option<i64>,
     #[serde(default)]
     pub max_timestamp_utc: Option<i64>,
@@ -166,6 +168,9 @@ pub fn game_format_str(f: GameFormat) -> &'static str {
         GameFormat::Sng => "sng",
         GameFormat::SnapZoom => "snap_zoom",
         GameFormat::AllInOrFold => "allin_or_fold",
+        GameFormat::Satellite => "satellite",
+        GameFormat::Flipout => "flipout",
+        GameFormat::BattleRoyale => "battle_royale",
     }
 }
 
@@ -179,6 +184,9 @@ pub fn parse_game_format(s: &str) -> ApiResult<GameFormat> {
         "sng" => Ok(GameFormat::Sng),
         "snap_zoom" | "snap" | "zoom" => Ok(GameFormat::SnapZoom),
         "allin_or_fold" | "aof" => Ok(GameFormat::AllInOrFold),
+        "satellite" | "sat" => Ok(GameFormat::Satellite),
+        "flipout" => Ok(GameFormat::Flipout),
+        "battle_royale" | "battleroyale" | "br" => Ok(GameFormat::BattleRoyale),
         other => Err(ApiError::bad_request(format!("unknown game_format '{other}'"))),
     }
 }
@@ -193,6 +201,7 @@ pub fn currency_str(c: Currency) -> &'static str {
         Currency::Cny => "cny",
         Currency::Cad => "cad",
         Currency::Brl => "brl",
+        Currency::Rub => "rub",
         Currency::Other => "other",
     }
 }
@@ -206,6 +215,7 @@ pub fn currency_symbol(c: Currency) -> &'static str {
         Currency::Usdt => "₮",
         Currency::Cny => "¥",
         Currency::Brl => "R$",
+        Currency::Rub => "₽",
         Currency::Other => "",
     }
 }
@@ -415,6 +425,7 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     q.max_bb_units = f.max_bb.map(units_from_f64);
     q.min_buyin_cents = f.min_buyin_cents;
     q.max_buyin_cents = f.max_buyin_cents;
+    q.only_unknown_buyin = f.only_unknown_buyin;
     q.min_timestamp_utc = f.min_timestamp_utc;
     q.max_timestamp_utc = f.max_timestamp_utc;
     q.min_table_max = f.min_table_max;

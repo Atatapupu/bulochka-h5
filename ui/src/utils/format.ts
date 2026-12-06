@@ -82,6 +82,8 @@ export function currencySymbol(currency?: string | null): string {
       return 'C$';
     case 'brl':
       return 'R$';
+    case 'rub':
+      return '₽';
     case 'chips':
       return '';
     default:
@@ -99,6 +101,36 @@ export function fmtMoney(v: number | null | undefined, currency = 'usd', lang: U
   }
   const formatted = abs >= 1000 ? abs.toFixed(0) : abs >= 100 ? abs.toFixed(1) : abs.toFixed(2);
   return `${sign}${sym}${formatted}`;
+}
+
+export function fmtBuyin(
+  buyinCents: number | null | undefined,
+  buyinCurrency?: string | null,
+  buyinKnown?: boolean | null,
+  buyinUsdCents?: number | null,
+  lang: UiLang = getActiveUiLang()
+): string {
+  if (!buyinKnown) return '--';
+  if ((buyinCents ?? 0) === 0) {
+    return lang === 'en' ? 'Freeroll ($0)' : 'Фриролл ($0)';
+  }
+  const amt = (buyinCents ?? 0) / 100;
+  const cur = (buyinCurrency || 'usd').toLowerCase();
+  const sym = currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
+  const fmtAmt = (v: number) =>
+    v >= 1000 ? v.toFixed(0) : Number.isInteger(v) ? String(v) : v.toFixed(2);
+  const nativeStr = `${sym}${fmtAmt(amt)}`;
+  if (
+    buyinUsdCents != null &&
+    buyinUsdCents > 0 &&
+    cur !== 'usd' &&
+    cur !== 'usdt' &&
+    cur !== 'chips' &&
+    cur !== ''
+  ) {
+    return `${nativeStr} (≈$${fmtAmt(buyinUsdCents / 100)})`;
+  }
+  return nativeStr;
 }
 
 export function fmtBytes(bytes: number | null | undefined, lang: UiLang = getActiveUiLang()): string {
@@ -193,6 +225,9 @@ export function formatLabel(fmt: string, lang: UiLang = getActiveUiLang()): stri
     sng: 'SNG',
     snap_zoom: 'Snap/Zoom',
     allin_or_fold: 'AoF',
+    satellite: en ? 'Satellite' : 'Сателлит',
+    flipout: 'Flipout / Flip&Go',
+    battle_royale: 'Battle Royale',
   };
   return map[fmt] ?? fmt;
 }
@@ -250,9 +285,68 @@ export function streetLabelRu(street: string, lang: UiLang = getActiveUiLang()):
   }
 }
 
+export function isCashFormatKey(fmt?: string | null): boolean {
+  const f = (fmt || '').toLowerCase();
+  return f === 'cash' || f === 'snap_zoom' || f === 'allin_or_fold';
+}
+
+export interface BuyinQuickPreset {
+  key: 'freeroll' | 'micro' | 'low' | 'mid' | 'high' | 'unknown';
+  ru: string;
+  en: string;
+  minUsd: string;
+  maxUsd: string;
+  unknown: boolean;
+}
+
+export const BUYIN_QUICK_PRESETS: BuyinQuickPreset[] = [
+  { key: 'freeroll', ru: 'Фрироллы', en: 'Freerolls', minUsd: '0', maxUsd: '0', unknown: false },
+  { key: 'micro', ru: '<$11', en: '<$11', minUsd: '0.01', maxUsd: '10.99', unknown: false },
+  { key: 'low', ru: '$11–$33', en: '$11–$33', minUsd: '11', maxUsd: '33', unknown: false },
+  { key: 'mid', ru: '$33–$109', en: '$33–$109', minUsd: '33', maxUsd: '109', unknown: false },
+  { key: 'high', ru: '$109+', en: '$109+', minUsd: '109', maxUsd: '', unknown: false },
+  { key: 'unknown', ru: 'Неизвестен', en: 'Unknown', minUsd: '', maxUsd: '', unknown: true },
+];
+
+export function parseBuyinUsdRange(
+  minStr: string,
+  maxStr: string
+): { minUsd: number | null; maxUsd: number | null; minCents: number | null; maxCents: number | null } {
+  const parseOne = (raw: string): number | null => {
+    const t = raw.trim().replace(',', '.');
+    if (!t) return null;
+    const n = Number(t);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
+  const lo = parseOne(minStr);
+  const hi = parseOne(maxStr);
+  const minUsd = lo != null && hi != null ? Math.min(lo, hi) : lo;
+  const maxUsd = lo != null && hi != null ? Math.max(lo, hi) : hi;
+  return {
+    minUsd,
+    maxUsd,
+    minCents: minUsd != null ? Math.round(minUsd * 100) : null,
+    maxCents: maxUsd != null ? Math.round(maxUsd * 100) : null,
+  };
+}
+
+export function isTournamentFormatKey(fmt?: string | null): boolean {
+  const f = (fmt || '').toLowerCase();
+  return (
+    f === 'mtt' ||
+    f === 'pko' ||
+    f === 'mystery_bounty' ||
+    f === 'blast_spin' ||
+    f === 'sng' ||
+    f === 'satellite' ||
+    f === 'flipout' ||
+    f === 'battle_royale'
+  );
+}
+
 export function feltVariantForFormat(format?: string | null): 'standard' | 'pko' | 'mystery' {
   const f = (format || '').toLowerCase();
-  if (f === 'pko') return 'pko';
+  if (f === 'pko' || f === 'battle_royale') return 'pko';
   if (f === 'mystery_bounty' || f === 'mystery') return 'mystery';
   return 'standard';
 }

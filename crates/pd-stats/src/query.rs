@@ -270,6 +270,15 @@ pub enum AllInMode {
     H2n15Bb,
 }
 
+const ALL_TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
+    | (1u32 << (GameFormat::Pko as u32))
+    | (1u32 << (GameFormat::MysteryBounty as u32))
+    | (1u32 << (GameFormat::BlastSpin as u32))
+    | (1u32 << (GameFormat::Sng as u32))
+    | (1u32 << (GameFormat::Satellite as u32))
+    | (1u32 << (GameFormat::Flipout as u32))
+    | (1u32 << (GameFormat::BattleRoyale as u32));
+
 /// Stack window filter in big blinds using any of the canonical stack definitions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -338,11 +347,14 @@ pub struct QueryFilter {
     pub min_bb_units: Option<Units>,
     #[serde(default)]
     pub max_bb_units: Option<Units>,
-    /// Tournament buy-in range in cents (`HandRec::buyin_cents`).
+    /// Tournament buy-in range in USD-equivalent cents (`HandRec::buyin_usd_cents()`).
     #[serde(default)]
     pub min_buyin_cents: Option<i32>,
     #[serde(default)]
     pub max_buyin_cents: Option<i32>,
+    /// Match ONLY tournament hands whose buy-in is unknown (`!hand.buyin_is_known()`).
+    #[serde(default)]
+    pub only_unknown_buyin: bool,
     /// UTC epoch seconds inclusive `[min, max]`.
     #[serde(default)]
     pub min_timestamp_utc: Option<i64>,
@@ -429,6 +441,11 @@ impl QueryFilter {
         self
     }
 
+    pub fn with_only_unknown_buyin(mut self, only_unknown: bool) -> Self {
+        self.only_unknown_buyin = only_unknown;
+        self
+    }
+
     pub fn with_timestamp_range(mut self, min_ts: Option<i64>, max_ts: Option<i64>) -> Self {
         self.min_timestamp_utc = min_ts;
         self.max_timestamp_utc = max_ts;
@@ -475,6 +492,7 @@ impl QueryFilter {
             && self.max_bb_units.is_none()
             && self.min_buyin_cents.is_none()
             && self.max_buyin_cents.is_none()
+            && !self.only_unknown_buyin
             && self.min_timestamp_utc.is_none()
             && self.max_timestamp_utc.is_none()
             && self.min_table_max.is_none()
@@ -563,6 +581,10 @@ impl QueryFilter {
             max_bb_units: self.max_bb_units,
             min_buyin_cents: self.min_buyin_cents,
             max_buyin_cents: self.max_buyin_cents,
+            only_unknown_buyin: self.only_unknown_buyin,
+            has_buyin_filter: self.only_unknown_buyin
+                || self.min_buyin_cents.is_some()
+                || self.max_buyin_cents.is_some(),
             min_timestamp_utc: self.min_timestamp_utc,
             max_timestamp_utc: self.max_timestamp_utc,
             min_table_max: self.min_table_max,
@@ -610,6 +632,8 @@ pub struct CompiledFilter {
     pub max_bb_units: Option<Units>,
     pub min_buyin_cents: Option<i32>,
     pub max_buyin_cents: Option<i32>,
+    pub only_unknown_buyin: bool,
+    pub has_buyin_filter: bool,
     pub min_timestamp_utc: Option<i64>,
     pub max_timestamp_utc: Option<i64>,
     pub min_table_max: Option<u8>,
@@ -643,6 +667,12 @@ impl CompiledFilter {
             return false;
         }
         if self.format_mask != 0 && (hdr.format_mask & self.format_mask) == 0 {
+            return false;
+        }
+        if self.has_buyin_filter
+            && hdr.format_mask != 0
+            && (hdr.format_mask & ALL_TOURNEY_FORMAT_MASK) == 0
+        {
             return false;
         }
         if let Some(min_ts) = self.min_timestamp_utc {
@@ -681,6 +711,28 @@ impl CompiledFilter {
         !self.decision_stack_filters.is_empty()
     }
 
+    #[inline]
+    fn matches_buyin_filter(&self, hand: &HandRec) -> bool {
+        if self.only_unknown_buyin {
+            return GameFormat::from_u8(hand.format).is_tournament() && !hand.buyin_is_known();
+        }
+        if !GameFormat::from_u8(hand.format).is_tournament() || !hand.buyin_is_known() {
+            return false;
+        }
+        let usd = hand.buyin_usd_cents();
+        if let Some(min_bi) = self.min_buyin_cents {
+            if usd < min_bi {
+                return false;
+            }
+        }
+        if let Some(max_bi) = self.max_buyin_cents {
+            if usd > max_bi {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Hand-header-only predicate check (room, game, format, stakes, time, table/player counts, board & hand flags).
     #[inline]
     pub fn matches_hand_header(&self, hand: &HandRec) -> bool {
@@ -706,15 +758,8 @@ impl CompiledFilter {
                 return false;
             }
         }
-        if let Some(min_bi) = self.min_buyin_cents {
-            if hand.buyin_cents < min_bi {
-                return false;
-            }
-        }
-        if let Some(max_bi) = self.max_buyin_cents {
-            if hand.buyin_cents > max_bi {
-                return false;
-            }
+        if self.has_buyin_filter && !self.matches_buyin_filter(hand) {
+            return false;
         }
         if let Some(min_ts) = self.min_timestamp_utc {
             if hand.timestamp_utc < min_ts {
@@ -804,15 +849,8 @@ impl CompiledFilter {
                 return false;
             }
         }
-        if let Some(min_bi) = self.min_buyin_cents {
-            if hand.buyin_cents < min_bi {
-                return false;
-            }
-        }
-        if let Some(max_bi) = self.max_buyin_cents {
-            if hand.buyin_cents > max_bi {
-                return false;
-            }
+        if self.has_buyin_filter && !self.matches_buyin_filter(hand) {
+            return false;
         }
         if let Some(min_ts) = self.min_timestamp_utc {
             if hand.timestamp_utc < min_ts {

@@ -27,9 +27,12 @@ export type GameFormat =
   | 'blast_spin'
   | 'sng'
   | 'snap_zoom'
-  | 'allin_or_fold';
+  | 'allin_or_fold'
+  | 'satellite'
+  | 'flipout'
+  | 'battle_royale';
 
-export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'other';
+export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'rub' | 'other';
 
 export type Position =
   | 'UTG'
@@ -88,6 +91,7 @@ export interface FilterSpec {
   max_bb?: number | null;
   min_buyin_cents?: number | null;
   max_buyin_cents?: number | null;
+  only_unknown_buyin?: boolean;
   min_timestamp_utc?: number | null;
   max_timestamp_utc?: number | null;
   min_table_max?: number | null;
@@ -123,6 +127,15 @@ export interface BackfillTournamentsResponse {
   segments_scanned: number;
   segments_written: number;
   hands_tagged: number;
+}
+
+export interface BackfillFormatsBuyinsResponse {
+  ok: boolean;
+  segments_scanned: number;
+  segments_written: number;
+  hands_updated: number;
+  tourney_segments_written: number;
+  tourney_hands_tagged: number;
 }
 
 export interface GameTypeCountDto {
@@ -1106,6 +1119,58 @@ export interface HandPreviewItemDto {
   timestamp_utc?: number;
 }
 
+export interface HandBookmarkDto {
+  hand_uid: number;
+  target_player_id: number | null;
+  note: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface StarredHandIdsResponse {
+  count: number;
+  items: HandBookmarkDto[];
+}
+
+export interface StarredHandItemDto {
+  hand_uid: number;
+  target_player_id: number | null;
+  note: string;
+  created_at: number;
+  updated_at: number;
+  room: string;
+  game_type: string;
+  format: string;
+  buyin_cents: number;
+  buyin_currency: string;
+  buyin_known: boolean;
+  buyin_usd_cents: number | null;
+  position: string;
+  player_name: string;
+  hole_cards: string[];
+  board_cards: string[];
+  pot_bb: number;
+  net_bb: number;
+  timestamp_utc: number;
+}
+
+export interface StarredHandsListResponse {
+  total: number;
+  stale_count: number;
+  items: StarredHandItemDto[];
+}
+
+export interface StarredHandUpsertResponse {
+  bookmark: HandBookmarkDto;
+  total_starred: number;
+}
+
+export interface StarredHandsRawResponse {
+  count: number;
+  missing: number;
+  text: string;
+}
+
 export interface HandListPager {
   /** 0-based server offset corresponding to the first loaded hand in the viewer list. */
   baseOffset: number;
@@ -1369,6 +1434,10 @@ export interface HandDetailResponse {
   straddle: number;
   buyin_cents: number;
   bounty_pool_cents: number;
+  buyin_currency?: Currency;
+  buyin_currency_symbol?: string;
+  buyin_usd_cents?: number;
+  buyin_known?: boolean;
   rake: number;
   splash: number;
   total_pot: number;
@@ -1731,6 +1800,10 @@ export interface PotTopHand {
   net_units?: number;
   pot_units?: number;
   currency?: string;
+  buyin_cents?: number;
+  buyin_usd_cents?: number;
+  buyin_currency?: string;
+  buyin_known?: boolean;
   room_id: number;
   game_format: number;
 }
@@ -1750,6 +1823,32 @@ export interface MttEntrySlice {
   sample_hand_uids: number[];
 }
 
+export interface MttTournamentRow {
+  tournament_hash: string;
+  room_id: number;
+  room: string;
+  game_format: number;
+  title?: string | null;
+  buyin_cents: number;
+  buyin_usd_cents: number;
+  buyin_currency: string;
+  buyin_known: boolean;
+  first_ts: number;
+  last_ts: number;
+  hands: number;
+  entries: number;
+  reentries: number;
+  start_stack_bb: number | null;
+  max_stack_bb: number | null;
+  min_bb_units: number;
+  max_bb_units: number;
+  net_bb: number;
+  ev_bb: number;
+  first_hand_uid: number;
+  last_hand_uid: number;
+  late_hand_uid: number;
+}
+
 export interface MttEntriesSummary {
   late_reg_threshold_bb: number;
   unique_tournaments: number;
@@ -1765,6 +1864,8 @@ export interface MttEntriesSummary {
   initial_entries: MttEntrySlice;
   reentries: MttEntrySlice;
   all_entries: MttEntrySlice;
+  tournaments?: MttTournamentRow[];
+  total_tournaments_count?: number;
 }
 
 export interface PotReportResult {

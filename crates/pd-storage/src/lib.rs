@@ -30,8 +30,8 @@ pub use meta::{
     quarantine_fingerprint, read_legacy_study_data_from_inactive_db,
     read_player_names_from_inactive_db, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
     BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
-    BulochkaUploadRecord, CohortRecord, LegacyStudyDbPayload, MetaStore, PlayerInfo,
-    PlayerMarkRecord, PlayerSummaryDelta, PlayerSummaryPage, PlayerSummaryQuery,
+    BulochkaUploadRecord, CohortRecord, HandBookmarkRecord, LegacyStudyDbPayload, MetaStore,
+    PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta, PlayerSummaryPage, PlayerSummaryQuery,
     PlayerSummaryRecord, PlayerSummaryRow, PopupRecord, QuarantineRecord, ResearchRunRecord,
     UploadRecord,
 };
@@ -138,7 +138,10 @@ const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
     | (1u32 << (GameFormat::Pko as u32))
     | (1u32 << (GameFormat::MysteryBounty as u32))
     | (1u32 << (GameFormat::BlastSpin as u32))
-    | (1u32 << (GameFormat::Sng as u32));
+    | (1u32 << (GameFormat::Sng as u32))
+    | (1u32 << (GameFormat::Satellite as u32))
+    | (1u32 << (GameFormat::Flipout as u32))
+    | (1u32 << (GameFormat::BattleRoyale as u32));
 
 /// Live atomic progress counter updated while opening a large multi-segment `.pddb` database.
 #[derive(Default, Debug)]
@@ -154,6 +157,14 @@ pub struct TournamentBackfillReport {
     pub segments_scanned: usize,
     pub segments_written: usize,
     pub hands_tagged: u64,
+}
+
+/// Summary returned by [`Database::backfill_hand_headers`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct HeaderBackfillReport {
+    pub segments_scanned: usize,
+    pub segments_written: usize,
+    pub hands_updated: u64,
 }
 
 pub const DB_FORMAT_VERSION: u32 = 2;
@@ -248,6 +259,13 @@ pub struct DbManifest {
     /// Companion flag for `compaction_dedup_pending`: remove stale `dedup_masks.bin` when no compacted masks file was staged.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compaction_remove_masks: bool,
+    /// Incremented whenever [`Database::backfill_hand_headers`] updates `.pddb` headers in place.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub header_migration_epoch: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl DbManifest {
@@ -265,6 +283,7 @@ impl DbManifest {
             dedup_committed_count: Some(0),
             compaction_dedup_pending: false,
             compaction_remove_masks: false,
+            header_migration_epoch: 0,
         }
     }
 }
@@ -711,12 +730,15 @@ impl Database {
         let mut min_ts: Option<i64> = None;
         let mut max_ts: Option<i64> = None;
         let mut gt_counts = [0u64; 5];
-        let mut fmt_counts = [0u64; 8];
+        let mut fmt_counts = [0u64; 11];
 
-        let mut sig_buf = Vec::with_capacity(72 + manifest.active_segments.len() * 32);
+        let mut sig_buf = Vec::with_capacity(80 + manifest.active_segments.len() * 32);
         sig_buf.extend_from_slice(&manifest.format_version.to_le_bytes());
         sig_buf.extend_from_slice(&manifest.created_at.to_le_bytes());
         sig_buf.extend_from_slice(&(manifest.active_segments.len() as u64).to_le_bytes());
+        if manifest.header_migration_epoch != 0 {
+            sig_buf.extend_from_slice(&manifest.header_migration_epoch.to_le_bytes());
+        }
 
         for &seg_id in &manifest.active_segments {
             let dir = segments_dir.join(segment_dir_name(seg_id));
@@ -1363,6 +1385,9 @@ impl Database {
         buf.extend_from_slice(&self.manifest.format_version.to_le_bytes());
         buf.extend_from_slice(&self.manifest.created_at.to_le_bytes());
         buf.extend_from_slice(&(self.segments.len() as u64).to_le_bytes());
+        if self.manifest.header_migration_epoch != 0 {
+            buf.extend_from_slice(&self.manifest.header_migration_epoch.to_le_bytes());
+        }
         for seg in &self.segments {
             let h = seg.header();
             buf.extend_from_slice(&h.segment_id.to_le_bytes());
@@ -3912,6 +3937,214 @@ impl Database {
         Ok(report)
     }
 
+    /// Reclassify tournament `format`, `buyin_cents`, `bounty_pool_cents`, `buyin_currency`, and
+    /// `flags` in place from compressed `raw_blocks.zst` without re-importing or touching `events.zst`.
+    /// Safe on Windows: drops each modified `SegmentReader`'s `mmap` handles before renaming `hands.bin`
+    /// and `header.bin` and re-opens the segment atomically.
+    pub fn backfill_hand_headers<F>(&mut self, reclassify: F) -> Result<HeaderBackfillReport>
+    where
+        F: Fn(Room, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
+    {
+        self.backfill_hand_headers_with_source(|room, _src, raw, existing| {
+            reclassify(room, raw, existing)
+        })
+    }
+
+    pub fn backfill_hand_headers_with_source<F>(
+        &mut self,
+        reclassify: F,
+    ) -> Result<HeaderBackfillReport>
+    where
+        F: Fn(Room, Option<&str>, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
+    {
+        self.require_writable()?;
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let is_file_like_upload_path = |p: &str| -> bool {
+            let trimmed = p.trim();
+            if trimmed.is_empty() || std::path::Path::new(trimmed).is_dir() {
+                return false;
+            }
+            let base = trimmed
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            [
+                ".txt", ".xml", ".hh", ".log", ".zip", ".7z", ".rar", ".gz", ".tar",
+            ]
+            .iter()
+            .any(|ext| base.ends_with(ext))
+        };
+        let upload_paths: std::collections::HashMap<u32, String> = self
+            .meta
+            .list_uploads()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| is_file_like_upload_path(&u.source_path))
+            .map(|u| (u.upload_id, u.source_path))
+            .collect();
+        let candidates: Vec<usize> = self
+            .segments
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, seg)| {
+                let hdr = seg.header();
+                if hdr.n_hands == 0 {
+                    return None;
+                }
+                if has_tombstones
+                    && hdr.upload_id != 0
+                    && self.tombstoned_uploads.contains(&hdr.upload_id)
+                {
+                    return None;
+                }
+                if !seg.has_raw_text() {
+                    return None;
+                }
+                let has_aof_gg = (hdr.format_mask & (1u32 << (GameFormat::AllInOrFold as u32)))
+                    != 0
+                    && (hdr.room_mask == 0
+                        || (hdr.room_mask & (1u32 << (Room::GGPoker as u32))) != 0);
+                if hdr.format_mask != 0
+                    && (hdr.format_mask & TOURNEY_FORMAT_MASK) == 0
+                    && !has_aof_gg
+                {
+                    return None;
+                }
+                Some(idx)
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Ok(HeaderBackfillReport::default());
+        }
+
+        type SegDelta = Vec<(u32, u8, i32, i32, u8, u32)>;
+        let scan_one = |seg_idx: usize| -> Result<(usize, SegDelta)> {
+            let seg = &self.segments[seg_idx];
+            let upload_id = seg.header().upload_id;
+            let src_path = (upload_id != 0)
+                .then(|| upload_paths.get(&upload_id).map(String::as_str))
+                .flatten();
+            let hands = seg.hands();
+            let mut deltas: SegDelta = Vec::new();
+            seg.scan_raw_texts_ephemeral(
+                |local_idx| {
+                    hands.get(local_idx as usize).is_some_and(|h| {
+                        GameFormat::from_u8(h.format).is_tournament()
+                            || (h.room_id == Room::GGPoker as u8
+                                && (h.buyin_cents > 0 || h.format == GameFormat::AllInOrFold as u8))
+                    })
+                },
+                |local_idx, raw_text| {
+                    if let Some(h) = hands.get(local_idx as usize) {
+                        if let Some((fmt, bi, bp, cur, flg)) =
+                            reclassify(Room::from_u8(h.room_id), src_path, raw_text, h)
+                        {
+                            deltas.push((local_idx, fmt, bi, bp, cur, flg));
+                        }
+                    }
+                },
+            )?;
+            Ok((seg_idx, deltas))
+        };
+
+        let outcomes: Vec<(usize, SegDelta)> = if candidates.len() >= 4 {
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| (n.get() / 4).clamp(2, 4))
+                .unwrap_or(4);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(n_threads)
+                .build()
+                .ok();
+            let res: Result<Vec<(usize, SegDelta)>> = if let Some(pool) = pool {
+                pool.install(|| candidates.par_iter().map(|&idx| scan_one(idx)).collect())
+            } else {
+                candidates.iter().map(|&idx| scan_one(idx)).collect()
+            };
+            res?
+        } else {
+            let mut out = Vec::with_capacity(candidates.len());
+            for idx in candidates {
+                out.push(scan_one(idx)?);
+            }
+            out
+        };
+
+        let mut report = HeaderBackfillReport::default();
+        for (seg_idx, deltas) in outcomes {
+            report.segments_scanned += 1;
+            if deltas.is_empty() {
+                continue;
+            }
+
+            let seg_dir = self.segments[seg_idx].dir().to_path_buf();
+            let mut new_hands: Vec<HandRec> = self.segments[seg_idx].hands().to_vec();
+            let updated_len = deltas.len() as u64;
+            for (local_idx, fmt, bi, bp, cur, flg) in deltas {
+                if let Some(slot) = new_hands.get_mut(local_idx as usize) {
+                    slot.format = fmt;
+                    slot.buyin_cents = bi;
+                    slot.bounty_pool_cents = bp;
+                    slot.buyin_currency = cur;
+                    slot.flags = flg;
+                }
+            }
+
+            let mut new_hdr = *self.segments[seg_idx].header();
+            let mut fmask = 0u32;
+            for h in &new_hands {
+                if h.format < 32 {
+                    fmask |= 1u32 << (h.format as u32);
+                }
+            }
+            new_hdr.format_mask = fmask;
+
+            let hands_tmp = seg_dir.join("hands.bin.tmp");
+            let hdr_tmp = seg_dir.join("header.bin.tmp");
+            {
+                use std::io::Write as _;
+                let mut f = fs::File::create(&hands_tmp)?;
+                f.write_all(bytemuck::cast_slice(&new_hands))?;
+                f.sync_all()?;
+            }
+            {
+                use std::io::Write as _;
+                let mut f = fs::File::create(&hdr_tmp)?;
+                f.write_all(bytemuck::cast_slice(std::slice::from_ref(&new_hdr)))?;
+                f.sync_all()?;
+            }
+
+            // Drop mmap handles on Windows BEFORE overwriting hands.bin / header.bin.
+            let removed = self.segments.remove(seg_idx);
+            drop(removed);
+
+            let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
+                .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
+            if let Err(err) = rename_res {
+                // Best-effort recovery of original segment reader before returning error.
+                if let Ok(orig) = SegmentReader::open(&seg_dir) {
+                    self.segments.insert(seg_idx, orig);
+                }
+                return Err(err.into());
+            }
+
+            let reopened = SegmentReader::open(&seg_dir)?;
+            self.segments.insert(seg_idx, reopened);
+            report.segments_written += 1;
+            report.hands_updated = report.hands_updated.saturating_add(updated_len);
+        }
+
+        if report.segments_written > 0 {
+            self.manifest.header_migration_epoch =
+                self.manifest.header_migration_epoch.saturating_add(1);
+            self.manifest.updated_at = now_unix_secs();
+            self.save_manifest()?;
+            self.invalidate_disk_bytes_cache();
+        }
+        Ok(report)
+    }
+
     #[inline]
     /// Fast cached/estimated on-disk database byte size (O(1) for huge 100M+ hand DBs,
     /// avoiding 60,000+ `stat` syscalls before starting an import).
@@ -4241,6 +4474,39 @@ impl Database {
     pub fn delete_player_mark(&mut self, room: Room, player_name: &str) -> Result<bool> {
         self.require_writable()?;
         self.meta.delete_player_mark(room as u8, player_name)
+    }
+
+    // -------------------------------------------------------------------------
+    // Hand Bookmarks (Starred Hands) CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_hand_bookmark(
+        &mut self,
+        hand_uid: u64,
+        target_player_id: Option<u64>,
+        note: Option<&str>,
+    ) -> Result<HandBookmarkRecord> {
+        self.require_writable()?;
+        self.meta
+            .upsert_hand_bookmark(hand_uid, target_player_id, note)
+    }
+
+    pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
+        self.meta.get_hand_bookmark(hand_uid)
+    }
+
+    pub fn list_hand_bookmarks(&self) -> Result<Vec<HandBookmarkRecord>> {
+        self.meta.list_hand_bookmarks()
+    }
+
+    pub fn delete_hand_bookmark(&mut self, hand_uid: u64) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_hand_bookmark(hand_uid)
+    }
+
+    pub fn clear_hand_bookmarks(&mut self) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.clear_hand_bookmarks()
     }
 
     // -------------------------------------------------------------------------
@@ -5003,6 +5269,8 @@ mod tests {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
+            buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
             fixed_short_bb: false,
             seats: vec![
                 RawSeat {
@@ -5942,7 +6210,9 @@ mod tests {
                         is_rit: false,
                         is_two_boards: false,
                         is_bomb_pot: false,
-                        fixed_short_bb: false,
+                        buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                         seats: vec![
                             RawSeat {
                                 seat_no: 1,
@@ -6908,6 +7178,53 @@ mod tests {
             db.segments()[2].tournament_hash(0),
             compute_tournament_hash(Room::Winamax, "512034707")
         );
+
+        // 3b. In-place Windows mmap-safe header backfill (`backfill_hand_headers`)
+        let mut legacy_gg = make_sample_hand(
+            Room::GGPoker,
+            "TM777666",
+            1_700_000_500,
+            "Alice",
+            "As Kd",
+            "Bob",
+            "",
+            "Charlie",
+            "",
+            "Poker Hand #TM777666: Tournament #777, MEGA to $525 Bounty Hunters Hold'em No Limit - Level1(50/100)\nTable '777 1' 6-max Seat #1 is the button\n".into(),
+        );
+        legacy_gg.hand_rec.format = GameFormat::Pko as u8;
+        legacy_gg.hand_rec.buyin_cents = 52500;
+        legacy_gg.hand_rec.buyin_currency = Currency::Usd as u8;
+        legacy_gg.hand_rec.flags |= hand_flags::HAS_PKO | hand_flags::BUYIN_KNOWN;
+        db.ingest_hands("gg_sat_legacy.txt", vec![legacy_gg], vec![]).unwrap();
+        let sig_before = db.db_snapshot_sig();
+        let hbf = db
+            .backfill_hand_headers(|room, raw, existing| {
+                if room == Room::GGPoker && raw.contains("MEGA to $525") {
+                    Some((
+                        GameFormat::Satellite as u8,
+                        0,
+                        0,
+                        Currency::Chips as u8,
+                        existing.flags & !(hand_flags::HAS_PKO | hand_flags::BUYIN_KNOWN),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        assert_eq!(hbf.segments_written, 1);
+        assert_eq!(hbf.hands_updated, 1);
+        assert_ne!(db.db_snapshot_sig(), sig_before);
+        let seg3 = &db.segments()[3];
+        assert_eq!(seg3.hands()[0].format, GameFormat::Satellite as u8);
+        assert_eq!(seg3.hands()[0].buyin_cents, 0);
+        assert_eq!(seg3.hands()[0].flags & hand_flags::HAS_PKO, 0);
+        assert_eq!(seg3.hands()[0].flags & hand_flags::BUYIN_KNOWN, 0);
+        assert_eq!(seg3.header().format_mask, 1u32 << (GameFormat::Satellite as u32));
+        // Second call is idempotent (0 writes)
+        let hbf2 = db.backfill_hand_headers(|_, _, _| None).unwrap();
+        assert_eq!(hbf2.segments_written, 0);
 
         // 4. Compaction preserves tournament hashes
         db.compact_segments().unwrap();

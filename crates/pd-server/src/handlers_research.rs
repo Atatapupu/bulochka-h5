@@ -1906,7 +1906,7 @@ pub async fn compute_pots_report(
                 .and_then(|mut c| c.get(&mtt_key));
             let had_cached_mtt = cached_mtt.is_some();
 
-            let (report, opt_index) = compute_pot_report_with_index_cancellable(
+            let (mut report, opt_index) = compute_pot_report_with_index_cancellable(
                 &db,
                 &subject,
                 &subject_label,
@@ -1918,6 +1918,19 @@ pub async fn compute_pots_report(
             if !had_cached_mtt {
                 if let Ok(mut mc) = state_cl.mtt_entries_cache.lock() {
                     mc.insert(mtt_key, report.mtt_entries.clone());
+                }
+            }
+
+            if let Some(ref mut mtt) = report.mtt_entries {
+                for row in mtt.tournaments.iter_mut().take(200) {
+                    if row.title.is_none() && row.first_hand_uid != 0 {
+                        if let Ok(Some(raw)) = db.get_raw_hand_by_uid(row.first_hand_uid) {
+                            row.title = pd_parsers::tournament_meta::extract_tournament_title_from_raw(
+                                pd_model::Room::from_u8(row.room_id),
+                                &raw,
+                            );
+                        }
+                    }
                 }
             }
 
@@ -2292,4 +2305,60 @@ pub async fn query_pots_report_hand_uids(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(resp))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PotsReportTournamentHandsRequest {
+    #[serde(default)]
+    pub subject: SubjectSpec,
+    pub room_id: u8,
+    pub tournament_hash: String,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct PotsReportTournamentHandsResponse {
+    pub eval_ms: f64,
+    pub total: usize,
+    pub hands: Vec<pd_stats::PotTopHand>,
+}
+
+pub async fn query_pots_report_tournament_hands(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<PotsReportTournamentHandsRequest>,
+) -> ApiResult<Json<PotsReportTournamentHandsResponse>> {
+    let t0 = Instant::now();
+    let th_u64: u64 = req
+        .tournament_hash
+        .trim()
+        .parse()
+        .map_err(|_| ApiError::bad_request("invalid tournament_hash"))?;
+    let limit = req.limit.unwrap_or(2_000).clamp(1, 5_000);
+    let (_db_path, db_arc) = state.active_db()?;
+    let state_cl = state.clone();
+
+    let hands = tokio::task::spawn_blocking(move || -> ApiResult<Vec<pd_stats::PotTopHand>> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let (subject, _label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+        Ok(pd_stats::collect_tournament_hands(
+            &db,
+            &subject,
+            req.room_id,
+            th_u64,
+            limit,
+        )?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let total = hands.len();
+    let eval_ms = (t0.elapsed().as_secs_f64() * 10000.0).round() / 10.0;
+    Ok(Json(PotsReportTournamentHandsResponse {
+        eval_ms,
+        total,
+        hands,
+    }))
 }

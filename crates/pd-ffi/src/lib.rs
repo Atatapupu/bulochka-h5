@@ -432,7 +432,7 @@ fn parse_optional_query(obj: &Value) -> Result<QueryFilter, String> {
     match obj.get("query").or_else(|| obj.get("filter")).filter(|v| !v.is_null()) {
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
             format!(
-                "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
+                "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, only_unknown_buyin, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
             )
         }),
         None => Ok(QueryFilter::new()),
@@ -4080,7 +4080,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
                         seat_no: 1,

@@ -165,7 +165,7 @@ fn count_db_game_types_and_formats(
     // inside `GET /api/databases` — attribute mixed-mask segments in O(S) (< 2 ms) from headers!
     let allow_hand_scan = total_fast <= 2_000_000;
     let mut gt_counts = [0u64; 5];
-    let mut fmt_counts = [0u64; 8];
+    let mut fmt_counts = [0u64; 11];
     for seg in db.segments() {
         let hdr = seg.header();
         if hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
@@ -777,6 +777,62 @@ pub async fn backfill_tournaments(
         segments_scanned: report.segments_scanned,
         segments_written: report.segments_written,
         hands_tagged: report.hands_tagged,
+    }))
+}
+
+#[derive(Serialize)]
+pub struct BackfillFormatsBuyinsResponse {
+    pub ok: bool,
+    pub segments_scanned: usize,
+    pub segments_written: usize,
+    pub hands_updated: u64,
+    pub tourney_segments_written: usize,
+    pub tourney_hands_tagged: u64,
+}
+
+/// Reclassifies existing `.pddb` tournament formats and buy-ins/currencies in place from
+/// compressed raw headers (and runs tournament hash backfill) without full re-import.
+pub async fn backfill_formats_buyins(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<BackfillFormatsBuyinsResponse>> {
+    let (db_path, db_arc) = state.active_db()?;
+    let _import_guard = state.try_acquire_import_lock(&db_path)?;
+    let state_cl = state.clone();
+    let db_path_cl = db_path.clone();
+
+    let (h_rep, t_rep) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(pd_storage::HeaderBackfillReport, pd_storage::TournamentBackfillReport)> {
+            let mut db = db_arc
+                .write()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let h_rep = db.backfill_hand_headers_with_source(
+                pd_parsers::tournament_meta::reclassify_raw_header_with_source,
+            )?;
+            let t_rep = db.backfill_tournament_hashes()?;
+            state_cl.update_cached_db_meta(
+                &db_path_cl,
+                db.fast_live_hand_count(),
+                Some(db.db_snapshot_sig()),
+            );
+            Ok((h_rep, t_rep))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    let db_str = db_path.display().to_string();
+    state.invalidate_db_caches(&db_str);
+    if let Ok(mut ic) = state.inactive_db_cache.lock() {
+        ic.remove(&db_path);
+    }
+
+    Ok(Json(BackfillFormatsBuyinsResponse {
+        ok: true,
+        segments_scanned: h_rep.segments_scanned,
+        segments_written: h_rep.segments_written,
+        hands_updated: h_rep.hands_updated,
+        tourney_segments_written: t_rep.segments_written,
+        tourney_hands_tagged: t_rep.hands_tagged,
     }))
 }
 

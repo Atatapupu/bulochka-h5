@@ -13,6 +13,7 @@ import {
   fmtPct,
   fmtSignedBb,
   gameTypeLabel,
+  isTournamentFormatKey,
   preflopPositionRank,
   roomLabel,
   ruPlural,
@@ -82,12 +83,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
 
   const dispName = (raw: string) => nameMap.get(raw) ?? raw;
 
-  const isTournament =
-    hand.format === 'mtt' ||
-    hand.format === 'pko' ||
-    hand.format === 'mystery_bounty' ||
-    hand.format === 'blast_spin' ||
-    hand.format === 'sng';
+  const isTournament = isTournamentFormatKey(hand.format);
   const chipCurrency = isTournament ? 'chips' : hand.currency;
   const bountySym =
     hand.currency && hand.currency !== 'chips'

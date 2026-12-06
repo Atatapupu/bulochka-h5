@@ -93,6 +93,7 @@ pub mod hand_flags {
     pub const HAS_ALLIN_EQUITY: u32 = 1 << 10;
     pub const FIXED_SHORT_BB: u32 = 1 << 11;
     pub const HAS_TIMINGS: u32 = 1 << 12;
+    pub const BUYIN_KNOWN: u32 = 1 << 13;
 }
 
 /// Seat/PlayerHand position & quick-filter bitflags (`u64`).
@@ -173,6 +174,10 @@ pub struct RawParsedHand {
     /// Tournament buy-in + fee in currency cents (e.g. `$109` = `10900`).
     pub buyin_cents: i32,
     pub bounty_pool_cents: i32,
+    #[serde(default)]
+    pub buyin_currency: Currency,
+    #[serde(default)]
+    pub buyin_known: bool,
     pub tournament_level: i16,
     pub rake_units: Units,
     pub splash_fee_units: Units,

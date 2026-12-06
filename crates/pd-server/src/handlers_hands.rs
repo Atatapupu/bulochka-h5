@@ -16,7 +16,7 @@ use pd_model::{
     Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room, Street,
 };
 use pd_stats::canonical_table_position;
-use pd_storage::{Database, StoredHand};
+use pd_storage::{Database, HandBookmarkRecord, StoredHand};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -215,6 +215,10 @@ pub struct HandDetailResponse {
     pub straddle: f64,
     pub buyin_cents: i32,
     pub bounty_pool_cents: i32,
+    pub buyin_currency: &'static str,
+    pub buyin_currency_symbol: &'static str,
+    pub buyin_usd_cents: i32,
+    pub buyin_known: bool,
     pub rake: f64,
     pub splash: f64,
     pub total_pot: f64,
@@ -1174,6 +1178,8 @@ fn build_hand_detail_core(
     let plain_text = plain_lines.join("\n");
     let has_raw_text = !raw_text.is_empty();
     let raw_text_opt = if has_raw_text { Some(raw_text) } else { None };
+    let bi_cur = Currency::from_u8(h.buyin_currency);
+    let bi_known = format.is_tournament() && h.buyin_is_known();
 
     Ok(HandDetailResponse {
         hand_uid: h.hand_uid,
@@ -1190,8 +1196,20 @@ fn build_hand_detail_core(
         bb,
         ante,
         straddle,
-        buyin_cents: h.buyin_cents,
+        buyin_cents: if bi_known { h.buyin_cents } else { 0 },
         bounty_pool_cents: h.bounty_pool_cents,
+        buyin_currency: if bi_known {
+            currency_str(bi_cur)
+        } else {
+            "chips"
+        },
+        buyin_currency_symbol: if bi_known {
+            currency_symbol(bi_cur)
+        } else {
+            ""
+        },
+        buyin_usd_cents: if bi_known { h.buyin_usd_cents() } else { 0 },
+        buyin_known: bi_known,
         rake,
         splash,
         total_pot,
@@ -1259,6 +1277,98 @@ pub struct HandSummariesResponse {
     pub items: Vec<HandPreviewItemDto>,
 }
 
+fn build_hand_preview_item(
+    db: &Database,
+    stored: &StoredHand,
+    target_pid: Option<u64>,
+) -> HandPreviewItemDto {
+    let h = stored.hand;
+    let uid = h.hand_uid;
+    let bb_f = h.bb_units.max(1) as f64;
+    let room = Room::from_u8(h.room_id).as_str().to_string();
+    let game_type = game_type_str(GameType::from_u8(h.game_type));
+
+    let mut board_cards = Vec::new();
+    let blen = (h.board_lens[0] as usize).min(5);
+    for i in 0..blen {
+        let c = Card(h.boards[i]);
+        if c.is_valid() {
+            board_cards.push(c.to_string());
+        }
+    }
+
+    // Pick target player -> hero -> winner -> first player with known cards -> first player
+    let focus = target_pid
+        .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
+        .or_else(|| {
+            stored
+                .players
+                .iter()
+                .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+        })
+        .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2))
+        .or_else(|| stored.players.first());
+
+    let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
+        let name = db
+            .player_name_owned(p.player_id)
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| format!("Seat {}", p.seat_no));
+        let mut hc = Vec::with_capacity(p.hole_len as usize);
+        for i in 0..(p.hole_len as usize).min(6) {
+            let c = Card(p.hole_cards[i]);
+            if c.is_valid() {
+                hc.push(c.to_string());
+            }
+        }
+        (
+            Position::from_u8(canonical_table_position(&h, p))
+                .as_str()
+                .to_string(),
+            name,
+            hc,
+            (p.net_units as f64) / bb_f,
+        )
+    } else {
+        ("UNK".to_string(), String::new(), Vec::new(), 0.0)
+    };
+
+    let mut running_pot: i64 = h.splash_units.max(0);
+    let mut first_collect_pot: i64 = 0;
+    for ev in &stored.events {
+        let act = ActionKind::from_u8(ev.action);
+        if act.is_post()
+            || matches!(
+                act,
+                ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
+            )
+        {
+            running_pot += ev.amount;
+        } else if act == ActionKind::UncalledReturn {
+            running_pot = (running_pot - ev.amount).max(0);
+        } else if matches!(act, ActionKind::Collect | ActionKind::CashOut)
+            && first_collect_pot == 0
+            && ev.pot_before > 0
+        {
+            first_collect_pot = ev.pot_before;
+        }
+    }
+    let final_pot = running_pot.max(first_collect_pot).max(0);
+
+    HandPreviewItemDto {
+        hand_uid: uid,
+        room,
+        game_type,
+        position,
+        player_name,
+        hole_cards,
+        board_cards,
+        pot_bb: (final_pot as f64) / bb_f,
+        net_bb,
+        timestamp_utc: h.timestamp_utc,
+    }
+}
+
 pub async fn batch_hand_summaries(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HandSummariesRequest>,
@@ -1276,90 +1386,7 @@ pub async fn batch_hand_summaries(
             let Some(stored) = db.get_hand_by_uid(uid)? else {
                 continue;
             };
-            let h = stored.hand;
-            let bb_f = h.bb_units.max(1) as f64;
-            let room = Room::from_u8(h.room_id).as_str().to_string();
-            let game_type = game_type_str(GameType::from_u8(h.game_type));
-
-            let mut board_cards = Vec::new();
-            let blen = (h.board_lens[0] as usize).min(5);
-            for i in 0..blen {
-                let c = Card(h.boards[i]);
-                if c.is_valid() {
-                    board_cards.push(c.to_string());
-                }
-            }
-
-            // Pick target player -> hero -> winner -> first player with known cards -> first player
-            let focus = target_pid
-                .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
-                .or_else(|| {
-                    stored
-                        .players
-                        .iter()
-                        .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
-                })
-                .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2))
-                .or_else(|| stored.players.first());
-
-            let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
-                let name = db
-                    .player_name_owned(p.player_id)
-                    .map(|(_, n)| n)
-                    .unwrap_or_else(|| format!("Seat {}", p.seat_no));
-                let mut hc = Vec::with_capacity(p.hole_len as usize);
-                for i in 0..(p.hole_len as usize).min(6) {
-                    let c = Card(p.hole_cards[i]);
-                    if c.is_valid() {
-                        hc.push(c.to_string());
-                    }
-                }
-                (
-                    Position::from_u8(canonical_table_position(&h, p))
-                        .as_str()
-                        .to_string(),
-                    name,
-                    hc,
-                    (p.net_units as f64) / bb_f,
-                )
-            } else {
-                ("UNK".to_string(), String::new(), Vec::new(), 0.0)
-            };
-
-            let mut running_pot: i64 = h.splash_units.max(0);
-            let mut first_collect_pot: i64 = 0;
-            for ev in &stored.events {
-                let act = ActionKind::from_u8(ev.action);
-                if act.is_post()
-                    || matches!(
-                        act,
-                        ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
-                    )
-                {
-                    running_pot += ev.amount;
-                } else if act == ActionKind::UncalledReturn {
-                    running_pot = (running_pot - ev.amount).max(0);
-                } else if matches!(act, ActionKind::Collect | ActionKind::CashOut)
-                    && first_collect_pot == 0
-                    && ev.pot_before > 0
-                {
-                    first_collect_pot = ev.pot_before;
-                }
-            }
-            let final_pot = running_pot.max(first_collect_pot).max(0);
-
-            out.push(HandPreviewItemDto {
-                hand_uid: uid,
-                room,
-                game_type,
-                position,
-                player_name,
-                hole_cards,
-                board_cards,
-                pot_bb: (final_pot as f64) / bb_f,
-                net_bb,
-                timestamp_utc: h.timestamp_utc,
-            });
+            out.push(build_hand_preview_item(&db, &stored, target_pid));
         }
         Ok(out)
     })
@@ -1367,6 +1394,340 @@ pub async fn batch_hand_summaries(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(HandSummariesResponse { items }))
+}
+
+// ============================================================================
+// Persistent Starred Hands (`hand_bookmarks` in active `.pddb/meta.sqlite`)
+// ============================================================================
+
+const MAX_STAR_NOTE_CHARS: usize = 500;
+const MAX_STAR_FETCH_LIMIT: usize = 2000;
+
+fn normalize_star_note(raw: &str) -> String {
+    raw.trim().chars().take(MAX_STAR_NOTE_CHARS).collect()
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HandBookmarkDto {
+    pub hand_uid: u64,
+    pub target_player_id: Option<u64>,
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl From<HandBookmarkRecord> for HandBookmarkDto {
+    fn from(r: HandBookmarkRecord) -> Self {
+        Self {
+            hand_uid: r.hand_uid,
+            target_player_id: r.target_player_id,
+            note: r.note,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub struct StarredHandIdsResponse {
+    pub count: usize,
+    pub items: Vec<HandBookmarkDto>,
+}
+
+#[derive(Deserialize)]
+pub struct StarredHandsQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+}
+
+#[derive(Serialize)]
+pub struct StarredHandItemDto {
+    pub hand_uid: u64,
+    pub target_player_id: Option<u64>,
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub room: String,
+    pub game_type: &'static str,
+    pub format: &'static str,
+    pub buyin_cents: i32,
+    pub buyin_currency: &'static str,
+    pub buyin_known: bool,
+    pub buyin_usd_cents: Option<i32>,
+    pub position: String,
+    pub player_name: String,
+    pub hole_cards: Vec<String>,
+    pub board_cards: Vec<String>,
+    pub pot_bb: f64,
+    pub net_bb: f64,
+    pub timestamp_utc: i64,
+}
+
+#[derive(Serialize)]
+pub struct StarredHandsListResponse {
+    pub total: usize,
+    pub stale_count: usize,
+    pub items: Vec<StarredHandItemDto>,
+}
+
+#[derive(Deserialize)]
+pub struct UpsertStarredHandRequest {
+    #[serde(default)]
+    pub target_player_id: Option<u64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct StarredHandUpsertResponse {
+    pub bookmark: HandBookmarkDto,
+    pub total_starred: usize,
+}
+
+#[derive(Serialize)]
+pub struct DeleteStarredHandResponse {
+    pub removed: bool,
+    pub total_starred: usize,
+}
+
+#[derive(Serialize)]
+pub struct ClearStarredHandsResponse {
+    pub removed: usize,
+    pub total_starred: usize,
+}
+
+#[derive(Deserialize)]
+pub struct ExportStarredHandsRawRequest {
+    #[serde(default)]
+    pub hand_uids: Option<Vec<u64>>,
+}
+
+#[derive(Serialize)]
+pub struct StarredHandsRawResponse {
+    pub count: usize,
+    pub missing: usize,
+    pub text: String,
+}
+
+pub async fn list_starred_hand_ids(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<StarredHandIdsResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let items = tokio::task::spawn_blocking(move || -> ApiResult<Vec<HandBookmarkDto>> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        Ok(db
+            .list_hand_bookmarks()?
+            .into_iter()
+            .map(HandBookmarkDto::from)
+            .collect())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(StarredHandIdsResponse {
+        count: items.len(),
+        items,
+    }))
+}
+
+pub async fn list_starred_hands(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<StarredHandsQuery>,
+) -> ApiResult<Json<StarredHandsListResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let limit = q.limit.unwrap_or(500).clamp(1, MAX_STAR_FETCH_LIMIT);
+    let offset = q.offset.unwrap_or(0);
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandsListResponse> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let all = db.list_hand_bookmarks()?;
+        let total = all.len();
+        let start = offset.min(total);
+        let mut stale_count = 0usize;
+        let mut items = Vec::with_capacity(limit.min(total.saturating_sub(start)));
+
+        for b in all.into_iter().skip(start).take(limit) {
+            let Some(stored) = db.get_hand_by_uid(b.hand_uid)? else {
+                stale_count += 1;
+                continue;
+            };
+            let preview = build_hand_preview_item(&db, &stored, b.target_player_id);
+            let h = &stored.hand;
+            let format = GameFormat::from_u8(h.format);
+            let bi_known = format.is_tournament() && h.buyin_is_known();
+            let bi_cur = Currency::from_u8(h.buyin_currency);
+
+            items.push(StarredHandItemDto {
+                hand_uid: b.hand_uid,
+                target_player_id: b.target_player_id,
+                note: b.note,
+                created_at: b.created_at,
+                updated_at: b.updated_at,
+                room: preview.room,
+                game_type: preview.game_type,
+                format: game_format_str(format),
+                buyin_cents: if bi_known { h.buyin_cents } else { 0 },
+                buyin_currency: if bi_known {
+                    currency_str(bi_cur)
+                } else {
+                    "chips"
+                },
+                buyin_known: bi_known,
+                buyin_usd_cents: bi_known.then(|| h.buyin_usd_cents()),
+                position: preview.position,
+                player_name: preview.player_name,
+                hole_cards: preview.hole_cards,
+                board_cards: preview.board_cards,
+                pot_bb: preview.pot_bb,
+                net_bb: preview.net_bb,
+                timestamp_utc: preview.timestamp_utc,
+            });
+        }
+
+        Ok(StarredHandsListResponse {
+            total,
+            stale_count,
+            items,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn upsert_starred_hand(
+    State(state): State<Arc<AppState>>,
+    AxumPath(uid): AxumPath<u64>,
+    Json(req): Json<UpsertStarredHandRequest>,
+) -> ApiResult<Json<StarredHandUpsertResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let note_norm = req.note.as_deref().map(normalize_star_note);
+    let target_pid = req.target_player_id;
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandUpsertResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        if db.get_hand_by_uid(uid)?.is_none() {
+            return Err(ApiError::not_found(format!("hand #{uid} not found")));
+        }
+        let rec = db.upsert_hand_bookmark(uid, target_pid, note_norm.as_deref())?;
+        let total_starred = db.list_hand_bookmarks()?.len();
+        Ok(StarredHandUpsertResponse {
+            bookmark: HandBookmarkDto::from(rec),
+            total_starred,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn delete_starred_hand(
+    State(state): State<Arc<AppState>>,
+    AxumPath(uid): AxumPath<u64>,
+) -> ApiResult<Json<DeleteStarredHandResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<DeleteStarredHandResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let removed = db.delete_hand_bookmark(uid)?;
+        let total_starred = db.list_hand_bookmarks()?.len();
+        Ok(DeleteStarredHandResponse {
+            removed,
+            total_starred,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn clear_starred_hands(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<ClearStarredHandsResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<ClearStarredHandsResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let removed = db.clear_hand_bookmarks()?;
+        Ok(ClearStarredHandsResponse {
+            removed,
+            total_starred: 0,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn export_starred_hands_raw(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ExportStarredHandsRawRequest>,
+) -> ApiResult<Json<StarredHandsRawResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandsRawResponse> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let bookmarks = db.list_hand_bookmarks()?;
+        let selected: Vec<HandBookmarkRecord> = match req.hand_uids {
+            Some(req_uids) => {
+                let by_uid: HashMap<u64, HandBookmarkRecord> =
+                    bookmarks.into_iter().map(|b| (b.hand_uid, b)).collect();
+                let mut seen = HashSet::new();
+                let mut picked = Vec::new();
+                for uid in req_uids {
+                    if seen.insert(uid) {
+                        if let Some(b) = by_uid.get(&uid) {
+                            picked.push(b.clone());
+                            if picked.len() >= MAX_STAR_FETCH_LIMIT {
+                                break;
+                            }
+                        }
+                    }
+                }
+                picked
+            }
+            None => bookmarks.into_iter().take(MAX_STAR_FETCH_LIMIT).collect(),
+        };
+
+        let mut blocks = Vec::with_capacity(selected.len());
+        let mut missing = 0usize;
+        for b in selected {
+            let Some(stored) = db.get_hand_by_uid(b.hand_uid)? else {
+                missing += 1;
+                continue;
+            };
+            let hh = build_export_hh(&db, &stored, b.target_player_id);
+            let trimmed = hh.trim();
+            if !trimmed.is_empty() {
+                blocks.push(trimmed.to_string());
+            }
+        }
+        let count = blocks.len();
+        Ok(StarredHandsRawResponse {
+            count,
+            missing,
+            text: blocks.join("\n\n\n"),
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
 }
 
 // ============================================================================
@@ -1760,6 +2121,7 @@ fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
         Currency::Cny => ("¥", "CNY"),
         Currency::Cad => ("$", "CAD"),
         Currency::Brl => ("R$", "BRL"),
+        Currency::Rub => ("₽", "RUB"),
         // Avoid `₮` in `PokerStars Hand #` headers so PokerStars/GTO Wizard parsers accept it cleanly.
         Currency::Usd | Currency::Usdt | Currency::Other | Currency::Chips => ("$", "USD"),
     }
@@ -1880,22 +2242,33 @@ pub fn build_export_hh(
     if is_tournament {
         let tour_id = 900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997);
         let lvl = roman_level_ps(h.tournament_level.max(1));
-        let total = (h.buyin_cents.max(100) as f64) / 100.0;
-        let is_pko = matches!(format, GameFormat::Pko | GameFormat::MysteryBounty)
+        let is_pko = matches!(
+            format,
+            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
+        )
             || (h.flags & hand_flags::HAS_PKO) != 0
             || h.bounty_pool_cents > 0;
-        let buyin_str = if is_pko {
-            let half = total * 0.45;
-            let rake = total * 0.10;
-            format!("${half:.2}+${half:.2}+${rake:.2} USD")
+        let bi_cur = Currency::from_u8(h.buyin_currency);
+        let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
+        let buyin_clause = if h.buyin_cents > 0 {
+            let total = (h.buyin_cents as f64) / 100.0;
+            if is_pko {
+                let half = total * 0.45;
+                let rake = total * 0.10;
+                format!("{bi_sym}{half:.2}+{bi_sym}{half:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+            } else {
+                let prize = total * 0.90;
+                let rake = total * 0.10;
+                format!("{bi_sym}{prize:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+            }
+        } else if h.buyin_is_known() {
+            format!("Freeroll {bi_iso} ")
         } else {
-            let prize = total * 0.90;
-            let rake = total * 0.10;
-            format!("${prize:.2}+${rake:.2} USD")
+            String::new()
         };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}: Tournament #{tour_id}, {buyin_str} {game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
+            "PokerStars Hand #{}: Tournament #{tour_id}, {buyin_clause}{game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
             h.hand_uid,
             fmt_chips_export(sb_units),
             fmt_chips_export(bb_units),
@@ -2451,6 +2824,40 @@ Board [Kh Qd 4s 2c 9h]\n";
             assert_eq!(parsed.seats.len(), stored.players.len());
             assert_eq!(parsed.game_type, GameType::from_u8(stored.hand.game_type));
         }
+
+        // Regression: --no-raw $0 known freeroll & unknown-buyin tournaments must NOT emit fake $0.90+$0.10
+        let mut free_raw = pd_parsers::parse_hand_auto(mtt_src).unwrap();
+        free_raw.raw_text.clear();
+        free_raw.room_hand_id = "1004".to_string();
+        free_raw.format = GameFormat::Flipout;
+        free_raw.buyin_cents = 0;
+        free_raw.bounty_pool_cents = 0;
+        free_raw.buyin_currency = Currency::Usd;
+        free_raw.buyin_known = true;
+        let ch_free = pd_model::canonicalize_and_verify(free_raw, 1, 4).unwrap();
+
+        let mut unk_raw = pd_parsers::parse_hand_auto(mtt_src).unwrap();
+        unk_raw.raw_text.clear();
+        unk_raw.room_hand_id = "1005".to_string();
+        unk_raw.format = GameFormat::Satellite;
+        unk_raw.buyin_cents = 0;
+        unk_raw.bounty_pool_cents = 0;
+        unk_raw.buyin_currency = Currency::Chips;
+        unk_raw.buyin_known = false;
+        let ch_unk = pd_model::canonicalize_and_verify(unk_raw, 1, 5).unwrap();
+
+        db.ingest_hands("no_raw_free_unk.txt", vec![ch_free, ch_unk], vec![])
+            .unwrap();
+        let hh_free = build_export_hh(&db, &db.get_hand_by_uid(4).unwrap().unwrap(), None);
+        assert!(!hh_free.contains("$0.90+$0.10"), "freeroll emitted fake $0.90+$0.10: {hh_free}");
+        assert!(hh_free.contains("Freeroll USD"), "missing Freeroll label: {hh_free}");
+        let parsed_free = pd_parsers::parse_hand_auto(&hh_free).unwrap();
+        assert!(parsed_free.buyin_known && parsed_free.buyin_cents == 0);
+
+        let hh_unk = build_export_hh(&db, &db.get_hand_by_uid(5).unwrap().unwrap(), None);
+        assert!(!hh_unk.contains("$0.90+$0.10"), "unknown emitted fake $0.90+$0.10: {hh_unk}");
+        let parsed_unk = pd_parsers::parse_hand_auto(&hh_unk).unwrap();
+        assert!(!parsed_unk.buyin_known && parsed_unk.buyin_cents == 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -59,6 +59,8 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
         Currency::Cad
     } else if s.contains("BRL") || s.contains("R$") {
         Currency::Brl
+    } else if s.contains('₽') || s.contains("RUB") {
+        Currency::Rub
     } else if s.contains('$') || s.contains("USD") {
         Currency::Usd
     } else if has_unlisted_currency_marker(s) {
@@ -69,16 +71,13 @@ pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     }
 }
 
-/// `true` when `s` has the ruble sign or an upper-case unlisted ISO code in currency context
+/// `true` when `s` has an upper-case unlisted ISO code in currency context
 /// (standalone currency string, or adjacent to a numeric/stakes token outside `'...'` table names).
 fn has_unlisted_currency_marker(s: &str) -> bool {
-    if s.contains('₽') {
-        return true;
-    }
     let is_unlisted_iso = |tok: &str| {
         matches!(
             tok,
-            "RUB" | "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF" | "RON" | "BGN" | "UAH"
+            "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF" | "RON" | "BGN" | "UAH"
                 | "KZT" | "INR" | "JPY" | "KRW" | "AUD" | "NZD" | "MXN" | "HKD" | "SGD" | "ZAR"
         )
     };
@@ -388,96 +387,11 @@ pub fn parse_cards_in_brackets(s: &str) -> Vec<Card> {
     out
 }
 
-/// Parse buy-in and bounty pool in currency cents from a fragment like:
-/// `$109+$9`, `18€ + 2€`, `€13.65 + €13.65 + €2.70`, `$20+$2 USD`, `$1,060 WPT ... - $220`.
-/// Returns `(total_buyin_cents, bounty_pool_cents)`.
+/// Parse buy-in and bounty pool in currency cents from a fragment.
+/// Delegates to canonical [`crate::tournament_meta::parse_tournament_buyin`].
 pub fn parse_buyin_cents(s: &str) -> (i32, i32) {
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("freeroll") {
-        return (0, 0);
-    }
-    // Look for explicit additive expression `A + B [+ C]` with currency symbols
-    // First scan tokens separated by '+' if the whole segment looks like a buy-in expression
-    let mut vals: Vec<i64> = Vec::new();
-    // Extract first run of currency-tagged or '+'-joined amounts (ignoring "GTD" / "to $X")
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("gtd") {
-        // Look for final `- $X` buyin like `$6,000 GTD - $109` or `$1,060 WPT ... - $220`
-        if let Some(dash_pos) = trimmed.rfind(" - ") {
-            let tail = trimmed[dash_pos + 3..].trim();
-            if let Some(u) = extract_first_currency_units(tail) {
-                return ((u / 100) as i32, 0);
-            }
-        }
-        return (0, 0);
-    }
-
-    // Standard `A+B` or `A + B + C`
-    if trimmed.contains('+') {
-        let mut cur_vals = Vec::new();
-        for part in trimmed.split('+') {
-            let tok = part
-                .trim()
-                .split_whitespace()
-                .next()
-                .unwrap_or("");
-            if let Some(u) = parse_units(tok) {
-                if u >= 0 {
-                    cur_vals.push(u / 100);
-                }
-            }
-        }
-        if cur_vals.len() >= 2 {
-            vals = cur_vals;
-        }
-    }
-    if vals.len() == 3 {
-        // Usually prize + bounty + fee (or prize + fee + bounty): middle or matching-first is bounty
-        let sum: i64 = vals.iter().sum();
-        let bounty = if vals[0] == vals[1] {
-            vals[1]
-        } else if vals[0] == vals[2] {
-            vals[2]
-        } else {
-            vals[1].min(vals[2])
-        };
-        return (sum as i32, bounty as i32);
-    }
-    if vals.len() == 2 {
-        return ((vals[0] + vals[1]) as i32, 0);
-    }
-    if let Some(u) = extract_first_currency_units(trimmed) {
-        return ((u / 100) as i32, 0);
-    }
-    (0, 0)
-}
-
-fn extract_first_currency_units(s: &str) -> Option<Units> {
-    for tok in s.split_whitespace() {
-        let has_cur = tok.contains('$')
-            || tok.contains('€')
-            || tok.contains('£')
-            || tok.contains('¥')
-            || tok.contains('₮');
-        if has_cur {
-            let cleaned = tok.trim_matches(|c: char| {
-                !c.is_ascii_digit()
-                    && c != '.'
-                    && c != ','
-                    && c != '$'
-                    && c != '€'
-                    && c != '£'
-                    && c != '¥'
-                    && c != '₮'
-            });
-            if let Some(u) = parse_units(cleaned) {
-                if u >= 0 {
-                    return Some(u);
-                }
-            }
-        }
-    }
-    None
+    let pb = crate::tournament_meta::parse_tournament_buyin(s);
+    (pb.buyin_cents, pb.bounty_pool_cents)
 }
 
 /// Returns `true` when `s` carries an explicit currency symbol or ISO currency code.
@@ -662,28 +576,8 @@ pub fn parse_ps_like_hand(
     let tournament_id = extract_after_hash(header, "Tournament #");
     let is_tournament = tournament_id.is_some();
     let header_lo = header.to_ascii_lowercase();
-    let format = if is_tournament {
-        if header_lo.contains("mystery") {
-            GameFormat::MysteryBounty
-        } else if header_lo.contains("pko")
-            || header_lo.contains("knockout")
-            || header_lo.contains("bounty")
-            || header_lo.contains(" ko ")
-            || header_lo.ends_with(" ko")
-        {
-            GameFormat::Pko
-        } else if header_lo.contains("spin") || header_lo.contains("blast") {
-            GameFormat::BlastSpin
-        } else if header_lo.contains("sit & go") || header_lo.contains("sit&go") || header_lo.contains("sng") {
-            GameFormat::Sng
-        } else {
-            GameFormat::Mtt
-        }
-    } else if header_lo.contains("zoom") || header_lo.contains("snap") || header_lo.contains("fast") {
-        GameFormat::SnapZoom
-    } else {
-        GameFormat::Cash
-    };
+    let is_fast_fold =
+        !is_tournament && (header_lo.contains("zoom") || header_lo.contains("snap") || header_lo.contains("fast"));
 
     let game_type = detect_game_type(header);
     let currency = detect_currency(header, is_tournament);
@@ -702,20 +596,24 @@ pub fn parse_ps_like_hand(
         0
     };
 
-    let (mut buyin_cents, mut bounty_pool_cents) = (0i32, 0i32);
+    let mut buyin_cents: i32 = 0;
+    let mut bounty_pool_cents: i32 = 0;
+    let mut buyin_currency = Currency::Chips;
+    let mut buyin_known = false;
+    let mut format_title = header;
     if let Some(tpos) = header.find("Tournament #") {
-        if let Some(comma) = header[tpos..].find(',') {
-            let after_comma = &header[tpos + comma + 1..];
-            let end_idx = after_comma
-                .find("Hold'em")
-                .or_else(|| after_comma.find("Holdem"))
-                .or_else(|| after_comma.find("Omaha"))
-                .or_else(|| after_comma.find(" - Level"))
-                .unwrap_or(after_comma.len());
-            let (bi, bp) = parse_buyin_cents(&after_comma[..end_idx]);
-            buyin_cents = bi;
-            bounty_pool_cents = bp;
-        }
+        let after_t = &header[tpos + "Tournament #".len()..];
+        let slice = after_t
+            .split_once(',')
+            .map(|(_, r)| r)
+            .or_else(|| after_t.split_once(' ').map(|(_, r)| r))
+            .unwrap_or(after_t);
+        format_title = slice;
+        let pb = crate::tournament_meta::parse_tournament_buyin(slice);
+        buyin_cents = pb.buyin_cents;
+        bounty_pool_cents = pb.bounty_pool_cents;
+        buyin_currency = pb.currency;
+        buyin_known = pb.known;
     }
 
     let timestamp_utc = parse_timestamp_utc(header);
@@ -1071,11 +969,18 @@ pub fn parse_ps_like_hand(
         infer_uncalled_if_needed(&seats, &mut events, rake_units + jackpot_units + cashout_fee_units, bb_units);
     }
 
-    // Upgrade format to PKO if seats carry bounties
-    let final_format = if format == GameFormat::Mtt && seats.iter().any(|s| s.bounty > 0) {
-        GameFormat::Pko
+    let final_format = if is_tournament {
+        crate::tournament_meta::detect_tournament_format_canonical(
+            room,
+            format_title,
+            "",
+            seats.iter().any(|s| s.bounty > 0),
+            bounty_pool_cents,
+        )
+    } else if is_fast_fold {
+        GameFormat::SnapZoom
     } else {
-        format
+        GameFormat::Cash
     };
 
     Ok(RawParsedHand {
@@ -1095,6 +1000,8 @@ pub fn parse_ps_like_hand(
         straddle_units,
         buyin_cents,
         bounty_pool_cents,
+        buyin_currency,
+        buyin_known,
         tournament_level,
         rake_units,
         splash_fee_units: 0,

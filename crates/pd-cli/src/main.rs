@@ -145,6 +145,13 @@ enum Commands {
         json: bool,
     },
 
+    /// Reclassify tournament formats and buy-ins in place from stored raw hand headers (and backfill tournament hashes).
+    BackfillFormats {
+        db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Parse & verify chip/rake/splash conservation to the cent on raw hand paths (zero silent drops).
     VerifyMoney {
         #[arg(required = true)]
@@ -164,6 +171,18 @@ enum Commands {
         player: String,
         #[arg(long)]
         room: Option<String>,
+        /// Optional game format filter (e.g. mtt, pko, mystery_bounty, satellite, flipout, battle_royale).
+        #[arg(long)]
+        format: Option<String>,
+        /// Minimum tournament buy-in in USD (e.g. 11.0).
+        #[arg(long)]
+        min_buyin: Option<f64>,
+        /// Maximum tournament buy-in in USD (e.g. 33.0).
+        #[arg(long)]
+        max_buyin: Option<f64>,
+        /// Match only tournament hands whose buy-in is unknown.
+        #[arg(long)]
+        unknown_buyin: bool,
         /// Comma-separated list of specific stat IDs (defaults to the minimal core summary).
         #[arg(long)]
         stat_ids: Option<String>,
@@ -184,6 +203,18 @@ enum Commands {
         player: String,
         #[arg(long)]
         room: Option<String>,
+        /// Optional game format filter.
+        #[arg(long)]
+        format: Option<String>,
+        /// Minimum tournament buy-in in USD.
+        #[arg(long)]
+        min_buyin: Option<f64>,
+        /// Maximum tournament buy-in in USD.
+        #[arg(long)]
+        max_buyin: Option<f64>,
+        /// Match only tournament hands whose buy-in is unknown.
+        #[arg(long)]
+        unknown_buyin: bool,
         #[arg(long)]
         stat: String,
         #[arg(long, value_enum, default_value_t = HandSetArg::Act)]
@@ -292,6 +323,48 @@ fn parse_room_opt(raw: Option<&str>) -> Result<Option<Room>> {
         other => bail!("unknown room '{other}'"),
     };
     Ok(Some(r))
+}
+
+fn parse_cli_format_opt(raw: Option<&str>) -> Result<Option<GameFormat>> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let f = match s.trim().to_ascii_lowercase().as_str() {
+        "cash" => GameFormat::Cash,
+        "mtt" => GameFormat::Mtt,
+        "pko" => GameFormat::Pko,
+        "mystery" | "mystery_bounty" => GameFormat::MysteryBounty,
+        "blast" | "spin" | "blast_spin" => GameFormat::BlastSpin,
+        "sng" => GameFormat::Sng,
+        "snap" | "zoom" | "snap_zoom" => GameFormat::SnapZoom,
+        "aof" | "allin_or_fold" => GameFormat::AllInOrFold,
+        "satellite" | "sat" => GameFormat::Satellite,
+        "flipout" => GameFormat::Flipout,
+        "battle_royale" | "battleroyale" | "br" => GameFormat::BattleRoyale,
+        other => bail!("unknown format '{other}'"),
+    };
+    Ok(Some(f))
+}
+
+fn build_cli_query_filter(
+    format: Option<&str>,
+    min_buyin: Option<f64>,
+    max_buyin: Option<f64>,
+    unknown_buyin: bool,
+) -> Result<QueryFilter> {
+    let mut q = QueryFilter::new();
+    if let Some(fmt) = parse_cli_format_opt(format)? {
+        q = q.with_game_format(fmt);
+    }
+    let min_c = min_buyin.map(|v| (v * 100.0).round() as i32);
+    let max_c = max_buyin.map(|v| (v * 100.0).round() as i32);
+    if min_c.is_some() || max_c.is_some() {
+        q = q.with_buyin_range(min_c, max_c);
+    }
+    if unknown_buyin {
+        q = q.with_only_unknown_buyin(true);
+    }
+    Ok(q)
 }
 
 fn resolve_config_sqlite_path(explicit: Option<&Path>) -> PathBuf {
@@ -857,13 +930,13 @@ fn cmd_verify_money(
 ) -> Result<()> {
     let t0 = Instant::now();
     let mut raw_blocks = Vec::new();
-    let mut blast_hints = Vec::new();
+    let mut source_hints = Vec::new();
     for p in paths {
         if !p.exists() {
             bail!("verify-money path not found: {}", p.display());
         }
         stream_hands_from_path(p, |src, raw| {
-            blast_hints.push(pd_parsers::has_blast_source_hint(&src));
+            source_hints.push(pd_parsers::detect_source_ref_format_hint(&src));
             raw_blocks.push(raw);
         })
         .with_context(|| format!("streaming {}", p.display()))?;
@@ -878,20 +951,15 @@ fn cmd_verify_money(
     let mut by_room: BTreeMap<String, u64> = BTreeMap::new();
     let mut sample_issues: Vec<serde_json::Value> = Vec::new();
 
-    for (idx, ((raw_text, res), is_blast_src)) in raw_blocks
+    for (idx, ((raw_text, res), src_hint)) in raw_blocks
         .into_iter()
         .zip(parsed.into_iter())
-        .zip(blast_hints.into_iter().chain(std::iter::repeat(false)))
+        .zip(source_hints.into_iter().chain(std::iter::repeat(pd_parsers::SourceFormatHint::None)))
         .enumerate()
     {
         match res {
             Ok(mut raw_hand) => {
-                if is_blast_src
-                    && raw_hand.room == pd_model::Room::Poker888
-                    && raw_hand.format == pd_model::GameFormat::Mtt
-                {
-                    raw_hand.format = pd_model::GameFormat::BlastSpin;
-                }
+                pd_parsers::apply_source_hint_kind(src_hint, &mut raw_hand);
                 let room = raw_hand.room.as_str().to_string();
                 let hid = raw_hand.room_hand_id.clone();
                 match canonicalize_and_verify(raw_hand, 0, 0) {
@@ -1271,6 +1339,38 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
+        Commands::BackfillFormats { db, json } => {
+            ensure_existing_pddb(&db)?;
+            let mut db_h = Database::open_or_create(&db)?;
+            let h_rep = db_h.backfill_hand_headers_with_source(
+                pd_parsers::tournament_meta::reclassify_raw_header_with_source,
+            )?;
+            let t_rep = db_h.backfill_tournament_hashes()?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ok": true,
+                        "segments_scanned": h_rep.segments_scanned,
+                        "segments_written": h_rep.segments_written,
+                        "hands_updated": h_rep.hands_updated,
+                        "tourney_segments_written": t_rep.segments_written,
+                        "tourney_hands_tagged": t_rep.hands_tagged,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Backfilled formats/buy-ins: segments={}/{} hands_updated={} | tourney_segments={} hands_tagged={}",
+                    h_rep.segments_written,
+                    h_rep.segments_scanned,
+                    h_rep.hands_updated,
+                    t_rep.segments_written,
+                    t_rep.hands_tagged
+                );
+            }
+            Ok(())
+        }
+
         Commands::VerifyMoney {
             paths,
             threads,
@@ -1282,6 +1382,10 @@ async fn main() -> Result<()> {
             db,
             player,
             room,
+            format,
+            min_buyin,
+            max_buyin,
+            unknown_buyin,
             stat_ids,
             config_path,
             popup_id,
@@ -1291,6 +1395,12 @@ async fn main() -> Result<()> {
             let room_opt = parse_room_opt(room.as_deref())?;
             let (pid, pname) = resolve_player_subject(&db_h, &player, room_opt)?;
             let reg = load_cli_stat_registry(config_path.as_deref(), popup_id)?;
+            let filter = build_cli_query_filter(
+                format.as_deref(),
+                min_buyin,
+                max_buyin,
+                unknown_buyin,
+            )?;
 
             let ids: Vec<String> = if let Some(csv) = stat_ids {
                 csv.split(',')
@@ -1321,7 +1431,7 @@ async fn main() -> Result<()> {
                 &db_h,
                 &reg,
                 &Subject::player(pid),
-                &QueryFilter::new(),
+                &filter,
                 &id_refs,
             )?;
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1364,6 +1474,10 @@ async fn main() -> Result<()> {
             db,
             player,
             room,
+            format,
+            min_buyin,
+            max_buyin,
+            unknown_buyin,
             stat,
             set,
             minus,
@@ -1377,6 +1491,12 @@ async fn main() -> Result<()> {
             let room_opt = parse_room_opt(room.as_deref())?;
             let (pid, pname) = resolve_player_subject(&db_h, &player, room_opt)?;
             let reg = load_cli_stat_registry(config_path.as_deref(), popup_id)?;
+            let filter = build_cli_query_filter(
+                format.as_deref(),
+                min_buyin,
+                max_buyin,
+                unknown_buyin,
+            )?;
             let canonical_stat = resolve_stat_id_in_registry(&reg, &stat).unwrap_or(stat);
             let canonical_minus = minus
                 .as_deref()
@@ -1385,7 +1505,7 @@ async fn main() -> Result<()> {
                 &db_h,
                 &reg,
                 &Subject::player(pid),
-                &QueryFilter::new(),
+                &filter,
                 &canonical_stat,
                 set.into(),
                 canonical_minus.as_deref(),
@@ -1741,6 +1861,7 @@ mod tests {
             &["pokerdesk", "hand", "db.pddb", "42", "--json"],
             &["pokerdesk", "rollback", "db.pddb", "3"],
             &["pokerdesk", "compact", "db.pddb"],
+            &["pokerdesk", "backfill-formats", "db.pddb", "--json"],
             &["pokerdesk", "verify-money", "hands.txt"],
             &["pokerdesk", "stats", "db.pddb", "--player", "Hero"],
             &[

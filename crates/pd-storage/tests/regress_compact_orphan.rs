@@ -67,6 +67,8 @@ fn sample_hand(hand_id: &str, ts: i64) -> CanonicalHand {
         is_rit: false,
         is_two_boards: false,
         is_bomb_pot: false,
+        buyin_currency: pd_model::Currency::Chips,
+        buyin_known: false,
         fixed_short_bb: false,
         seats: vec![
             seat(1, "Alice", 1_000_000, "Ah Kh"),

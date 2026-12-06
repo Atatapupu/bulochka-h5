@@ -47,7 +47,9 @@ fn hand(limp: RawEvent) -> CanonicalHand {
             is_rit: false,
             is_two_boards: false,
             is_bomb_pot: false,
-            fixed_short_bb: false,
+            buyin_currency: Currency::Chips,
+        buyin_known: false,
+        fixed_short_bb: false,
             seats: seats
                 .iter()
                 .map(|&(no, st)| RawSeat {

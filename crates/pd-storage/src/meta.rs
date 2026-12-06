@@ -199,6 +199,15 @@ pub struct PlayerMarkRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HandBookmarkRecord {
+    pub hand_uid: u64,
+    pub target_player_id: Option<u64>,
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PopupRecord {
     pub popup_id: i64,
     pub name: String,
@@ -282,6 +291,15 @@ CREATE TABLE IF NOT EXISTS player_marks (
     updated_at  INTEGER NOT NULL,
     PRIMARY KEY (room_id, player_name)
 );
+
+CREATE TABLE IF NOT EXISTS hand_bookmarks (
+    hand_uid         INTEGER PRIMARY KEY,
+    target_player_id INTEGER,
+    note             TEXT NOT NULL DEFAULT '',
+    created_at       INTEGER NOT NULL,
+    updated_at       INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_created ON hand_bookmarks(created_at DESC);
 
 CREATE TABLE IF NOT EXISTS popups (
     popup_id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -449,6 +467,7 @@ pub struct MetaStore {
     has_db_settings_table: bool,
     has_player_summary_table: bool,
     has_bulochka_study_tables: bool,
+    has_hand_bookmarks_table: bool,
     has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
 }
@@ -532,6 +551,14 @@ impl MetaStore {
             )
             .optional()?
             .is_some();
+        let has_hand_bookmarks_table = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='hand_bookmarks'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
         let has_name_nocase_idx = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_players_name_nocase' LIMIT 1",
@@ -547,6 +574,7 @@ impl MetaStore {
             has_db_settings_table,
             has_player_summary_table,
             has_bulochka_study_tables,
+            has_hand_bookmarks_table,
             has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
         })
@@ -1489,6 +1517,95 @@ impl MetaStore {
             params![room_id as i64, player_name],
         )?;
         Ok(changed > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Hand Bookmarks (Starred Hands) CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_hand_bookmark(
+        &mut self,
+        hand_uid: u64,
+        target_player_id: Option<u64>,
+        note: Option<&str>,
+    ) -> Result<HandBookmarkRecord> {
+        let now = now_unix_secs();
+        let has_note = note.is_some();
+        let note_val = note.unwrap_or("");
+        {
+            let conn = self.conn();
+            conn.execute(
+                "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(hand_uid) DO UPDATE SET
+                     target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
+                     note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
+                     updated_at = excluded.updated_at",
+                params![
+                    hand_uid as i64,
+                    target_player_id.map(|p| p as i64),
+                    note_val,
+                    now,
+                    has_note,
+                ],
+            )?;
+        }
+        self.get_hand_bookmark(hand_uid)?
+            .ok_or_else(|| StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
+        if !self.has_hand_bookmarks_table {
+            return Ok(None);
+        }
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT hand_uid, target_player_id, note, created_at, updated_at
+             FROM hand_bookmarks WHERE hand_uid = ?1",
+            params![hand_uid as i64],
+            map_hand_bookmark_row,
+        )
+        .optional()
+        .map_err(StorageError::Sqlite)
+    }
+
+    pub fn list_hand_bookmarks(&self) -> Result<Vec<HandBookmarkRecord>> {
+        if !self.has_hand_bookmarks_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT hand_uid, target_player_id, note, created_at, updated_at
+             FROM hand_bookmarks
+             ORDER BY created_at DESC, hand_uid DESC",
+        )?;
+        let rows = stmt.query_map([], map_hand_bookmark_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_hand_bookmark(&mut self, hand_uid: u64) -> Result<bool> {
+        if !self.has_hand_bookmarks_table {
+            return Ok(false);
+        }
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM hand_bookmarks WHERE hand_uid = ?1",
+            params![hand_uid as i64],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn clear_hand_bookmarks(&mut self) -> Result<usize> {
+        if !self.has_hand_bookmarks_table {
+            return Ok(0);
+        }
+        let conn = self.conn();
+        let changed = conn.execute("DELETE FROM hand_bookmarks", [])?;
+        Ok(changed)
     }
 
     // -------------------------------------------------------------------------
@@ -2586,6 +2703,16 @@ fn map_mark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerMarkRecord> {
         player_name: r.get(1)?,
         mark: r.get(2)?,
         note: r.get(3)?,
+        updated_at: r.get(4)?,
+    })
+}
+
+fn map_hand_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandBookmarkRecord> {
+    Ok(HandBookmarkRecord {
+        hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
+        target_player_id: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
+        note: r.get(2)?,
+        created_at: r.get(3)?,
         updated_at: r.get(4)?,
     })
 }
@@ -4022,4 +4149,67 @@ pub fn read_player_names_from_inactive_db(
     let conn = Connection::open_with_flags(&meta_path, flags)?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
     read_player_names_for_pids_conn(&conn, player_ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hand_bookmarks_crud_preserves_notes_and_orders_desc() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_bookmarks_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("meta.sqlite");
+
+        {
+            let mut store = MetaStore::open_or_create(&db_path, false).unwrap();
+            assert!(store.list_hand_bookmarks().unwrap().is_empty());
+
+            // 1. Insert with note
+            let b1 = store.upsert_hand_bookmark(101, Some(7), Some("Check river bluff")).unwrap();
+            assert_eq!(b1.hand_uid, 101);
+            assert_eq!(b1.target_player_id, Some(7));
+            assert_eq!(b1.note, "Check river bluff");
+
+            // 2. Re-upsert with note=None preserves existing note and existing target_player_id
+            let b1_pres = store.upsert_hand_bookmark(101, None, None).unwrap();
+            assert_eq!(b1_pres.target_player_id, Some(7));
+            assert_eq!(b1_pres.note, "Check river bluff");
+
+            // 3. Explicit Some("") clears note; Some("updated") sets it
+            let b1_upd = store.upsert_hand_bookmark(101, Some(9), Some("Updated note")).unwrap();
+            assert_eq!(b1_upd.target_player_id, Some(9));
+            assert_eq!(b1_upd.note, "Updated note");
+            let b1_clr = store.upsert_hand_bookmark(101, None, Some("")).unwrap();
+            assert_eq!(b1_clr.note, "");
+
+            // 4. Insert second bookmark (higher hand_uid -> sorts first on equal timestamp)
+            store.upsert_hand_bookmark(205, None, Some("Second spot")).unwrap();
+            let listed = store.list_hand_bookmarks().unwrap();
+            assert_eq!(listed.len(), 2);
+            assert_eq!(listed[0].hand_uid, 205);
+            assert_eq!(listed[1].hand_uid, 101);
+            assert_eq!(store.get_hand_bookmark(101).unwrap().unwrap().target_player_id, Some(9));
+        }
+
+        // 5. Reopen read-only and read-write: bookmarks persist across restarts
+        {
+            let ro = MetaStore::open_or_create(&db_path, true).unwrap();
+            assert_eq!(ro.list_hand_bookmarks().unwrap().len(), 2);
+        }
+        {
+            let mut rw = MetaStore::open_or_create(&db_path, false).unwrap();
+            assert!(rw.delete_hand_bookmark(101).unwrap());
+            assert!(!rw.delete_hand_bookmark(101).unwrap());
+            assert_eq!(rw.list_hand_bookmarks().unwrap().len(), 1);
+            assert_eq!(rw.clear_hand_bookmarks().unwrap(), 1);
+            assert!(rw.list_hand_bookmarks().unwrap().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

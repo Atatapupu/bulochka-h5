@@ -1,9 +1,12 @@
 use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
     detect_currency, detect_game_type, extract_summary_won_amount, extract_table_name,
-    match_player_prefix, parse_blinds_paren_with_slice, parse_button_seat, parse_buyin_cents,
+    match_player_prefix, parse_blinds_paren_with_slice, parse_button_seat,
     parse_cards_in_brackets, parse_level, parse_table_max, parse_timestamp_utc,
     slice_has_currency_marker,
+};
+use crate::tournament_meta::{
+    detect_tournament_format_canonical, parse_tournament_buyin_with_context, ParsedBuyin,
 };
 use crate::RoomParser;
 use pd_model::{
@@ -110,18 +113,28 @@ impl RoomParser for WinamaxParser {
             0
         };
 
-        // BuyIn (`buyIn: 18€ + 2€` or `buyIn: 9€ + 9€ + 2€`)
-        let (buyin_cents, bounty_pool_cents) = if let Some(bpos) = header_lo.find("buyin:") {
+        let pb = if let Some(bpos) = header_lo.find("buyin:") {
             let after = &header[bpos + 6..];
             let end = after
                 .to_ascii_lowercase()
                 .find("level:")
                 .or_else(|| after.find(" - "))
                 .unwrap_or(after.len());
-            parse_buyin_cents(&after[..end])
+            let frag = &after[..end];
+            let def_c = if frag.contains('€') {
+                Currency::Eur
+            } else if frag.contains('$') {
+                Currency::Usd
+            } else {
+                Currency::Chips
+            };
+            parse_tournament_buyin_with_context(frag, def_c, false)
         } else {
-            (0, 0)
+            ParsedBuyin::UNKNOWN
         };
+        let (buyin_cents, bounty_pool_cents) = (pb.buyin_cents, pb.bounty_pool_cents);
+        let buyin_currency = pb.currency;
+        let buyin_known = pb.known;
 
         let timestamp_utc = parse_timestamp_utc(header);
 
@@ -793,13 +806,19 @@ impl RoomParser for WinamaxParser {
             }
         };
 
-        let final_format = if is_tournament
-            && format == GameFormat::Mtt
-            && (has_bounty_in_seats || bounty_pool_cents > 0)
-        {
-            GameFormat::Pko
+        let final_format = if is_fast_fold_mode {
+            GameFormat::SnapZoom
+        } else if is_tournament {
+            detect_tournament_format_canonical(
+                Room::Winamax,
+                header,
+                "",
+                has_bounty_in_seats,
+                bounty_pool_cents,
+            )
         } else {
-            format
+            let _ = format;
+            GameFormat::Cash
         };
 
         Ok(RawParsedHand {
@@ -819,6 +838,8 @@ impl RoomParser for WinamaxParser {
             straddle_units: 0,
             buyin_cents,
             bounty_pool_cents,
+            buyin_currency,
+            buyin_known,
             tournament_level,
             rake_units,
             splash_fee_units: 0,

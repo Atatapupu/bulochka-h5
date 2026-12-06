@@ -23,6 +23,7 @@ import {
   fmtMoney,
   fmtPct,
   fmtSignedBb,
+  isTournamentFormatKey,
   roomLabel,
   ruPlural,
   streetLabelRu,
@@ -486,12 +487,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     };
   }, [hand, stepIdx, minStepIdx, maxStepIdx]);
 
-  const isTournament =
-    hand.format === 'mtt' ||
-    hand.format === 'pko' ||
-    hand.format === 'mystery_bounty' ||
-    hand.format === 'blast_spin' ||
-    hand.format === 'sng';
+  const isTournament = isTournamentFormatKey(hand.format);
   const chipCurrency = isTournament ? 'chips' : hand.currency;
   const bountySym =
     hand.currency && hand.currency !== 'chips'

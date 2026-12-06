@@ -174,11 +174,18 @@ fn merge_filters(base: &QueryFilter, overlay: Option<&QueryFilter>) -> QueryFilt
     if ov.max_bb_units.is_some() {
         out.max_bb_units = ov.max_bb_units;
     }
-    if ov.min_buyin_cents.is_some() {
-        out.min_buyin_cents = ov.min_buyin_cents;
-    }
-    if ov.max_buyin_cents.is_some() {
-        out.max_buyin_cents = ov.max_buyin_cents;
+    if ov.only_unknown_buyin {
+        out.only_unknown_buyin = true;
+        out.min_buyin_cents = None;
+        out.max_buyin_cents = None;
+    } else if ov.min_buyin_cents.is_some() || ov.max_buyin_cents.is_some() {
+        out.only_unknown_buyin = false;
+        if ov.min_buyin_cents.is_some() {
+            out.min_buyin_cents = ov.min_buyin_cents;
+        }
+        if ov.max_buyin_cents.is_some() {
+            out.max_buyin_cents = ov.max_buyin_cents;
+        }
     }
     if ov.min_timestamp_utc.is_some() {
         out.min_timestamp_utc = ov.min_timestamp_utc;

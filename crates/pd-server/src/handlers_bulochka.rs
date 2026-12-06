@@ -2277,6 +2277,8 @@ pub fn is_supported_mtt_nlh_format(hand: &HandRec) -> bool {
             | GameFormat::MysteryBounty
             | GameFormat::Sng
             | GameFormat::BlastSpin
+            | GameFormat::Satellite
+            | GameFormat::BattleRoyale
     ) {
         return false;
     }
@@ -2529,7 +2531,7 @@ where
         let total = (h.buyin_cents.max(100) as f64) / 100.0;
         let is_pko = matches!(
             GameFormat::from_u8(h.format),
-            GameFormat::Pko | GameFormat::MysteryBounty
+            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
         ) || (h.flags & hand_flags::HAS_PKO) != 0
             || h.bounty_pool_cents > 0;
         if is_pko {
@@ -12278,7 +12280,7 @@ Seat 3: Hero 123 (big blind) folded on the Flop";
             button_seat: 1,
             num_boards: 1,
             board_lens: [0; 3],
-            _pad0: 0,
+            buyin_currency: 0,
             boards: [0xFF; 15],
             _pad1: 0,
             board_texture_bits: 0,

@@ -84,6 +84,8 @@ fn make_hu_test_hand(hand_num: u64, alpha_opens_from_sb: bool) -> pd_model::Cano
         is_rit: false,
         is_two_boards: false,
         is_bomb_pot: false,
+        buyin_currency: pd_model::Currency::Chips,
+        buyin_known: false,
         fixed_short_bb: false,
         seats: vec![make_raw_seat(1, "Alpha"), make_raw_seat(2, "Bravo")],
         events,
