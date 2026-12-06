@@ -6,8 +6,9 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use pd_antifraud::{
-    build_subjects_compare_cancellable, CompareStatRowSpec, CompareSubjectSpec,
-    SubjectsComparePayload, SubjectsCompareSpec,
+    build_spin_analytics_report_cancellable, build_subjects_compare_cancellable,
+    CompareStatRowSpec, CompareSubjectSpec, SpinAnalyticsReport, SubjectsComparePayload,
+    SubjectsCompareSpec,
 };
 use pd_stats::{
     compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json,
@@ -215,6 +216,8 @@ pub struct ResearchPresetCodeResponse {
     pub preset_id: i64,
     pub name: String,
     pub script_path: String,
+    #[serde(default)]
+    pub default_args: Vec<String>,
     pub sha256: String,
     pub trusted: bool,
     pub script_code: String,
@@ -226,6 +229,36 @@ const MAX_TRUSTED_SCRIPT_HASHES: usize = 512;
 fn script_code_sha256(code: &str) -> String {
     let mut h = Sha256::new();
     h.update(code.as_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn extract_preset_args(params: &serde_json::Value) -> Vec<String> {
+    params
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn script_execution_sha256(code: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        return script_code_sha256(code);
+    }
+    let mut h = Sha256::new();
+    h.update(code.as_bytes());
+    h.update(b"\0ARGS\0");
+    let args_json = serde_json::to_string(args).unwrap_or_else(|_| "[]".to_string());
+    h.update(args_json.as_bytes());
     let digest = h.finalize();
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -273,27 +306,36 @@ fn preset_record_to_dto(
 ) -> ResearchPresetDto {
     let mut params: serde_json::Value =
         serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
+    let default_args = extract_preset_args(&params);
+    let imported_from_pack = params
+        .get("imported_from_pack")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let embedded_code_sha256 = params
         .get("script_code")
         .and_then(|v| v.as_str())
         .filter(|s| !s.trim().is_empty())
-        .map(script_code_sha256);
+        .map(|code| script_execution_sha256(code, &default_args));
     let has_embedded_code = embedded_code_sha256.is_some();
     // Strip raw script_code from lightweight listing payload so preset lists stay tiny & instant
     if let Some(obj) = params.as_object_mut() {
         obj.remove("script_code");
     }
-    let trimmed_path = rec.script_path.trim();
+    let trimmed_path = if imported_from_pack {
+        ""
+    } else {
+        rec.script_path.trim()
+    };
     let script_exists = !trimmed_path.is_empty() && Path::new(trimmed_path).is_file();
     let embedded_code_trusted = match embedded_code_sha256.as_deref() {
-        None => true,
-        Some(h) => script_exists || trusted_hashes.contains(h),
+        Some(h) => trusted_hashes.contains(h),
+        None => !imported_from_pack && rec.kind != "script" || (!imported_from_pack && script_exists),
     };
     ResearchPresetDto {
         preset_id: rec.preset_id,
         name: rec.name,
         kind: rec.kind,
-        script_path: rec.script_path,
+        script_path: if imported_from_pack { String::new() } else { rec.script_path },
         params,
         description: rec.description,
         folder: rec.folder,
@@ -307,8 +349,18 @@ fn preset_record_to_dto(
 }
 
 fn read_script_code_if_small(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() as usize > MAX_EMBEDDED_SCRIPT_BYTES {
+    let is_py = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+    if !is_py {
+        return None;
+    }
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.len() as usize > MAX_EMBEDDED_SCRIPT_BYTES
+    {
         return None;
     }
     std::fs::read_to_string(path).ok()
@@ -419,10 +471,14 @@ pub async fn upsert_research_preset(
         } else {
             serde_json::json!({})
         };
+        if let Some(obj) = params_val.as_object_mut() {
+            obj.remove("imported_from_pack");
+        }
+        let default_args = extract_preset_args(&params_val);
         let mut trusted_disk_hash: Option<String> = None;
         if kind == "script" && req.embed_script_code && !script_path.is_empty() {
             if let Some(code) = read_script_code_if_small(Path::new(&script_path)) {
-                trusted_disk_hash = Some(script_code_sha256(&code));
+                trusted_disk_hash = Some(script_execution_sha256(&code, &default_args));
                 if let Some(obj) = params_val.as_object_mut() {
                     obj.insert("script_code".to_string(), serde_json::Value::String(code));
                 }
@@ -744,15 +800,19 @@ pub async fn get_research_preset_code(
                 "research preset {preset_id} has no embedded Python script code"
             )));
         };
-        let sha256 = script_code_sha256(&code);
+        let default_args = extract_preset_args(&params);
+        let imported_from_pack = params
+            .get("imported_from_pack")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let sha256 = script_execution_sha256(&code, &default_args);
         let trusted_hashes = load_trusted_script_hashes(&cfg);
-        let script_exists =
-            !rec.script_path.trim().is_empty() && Path::new(rec.script_path.trim()).is_file();
-        let trusted = script_exists || trusted_hashes.contains(&sha256);
+        let trusted = trusted_hashes.contains(&sha256);
         Ok(ResearchPresetCodeResponse {
             preset_id: rec.preset_id,
             name: rec.name,
-            script_path: rec.script_path,
+            script_path: if imported_from_pack { String::new() } else { rec.script_path },
+            default_args,
             sha256,
             trusted,
             script_code: code,
@@ -770,8 +830,9 @@ pub async fn run_research_preset(
 ) -> ApiResult<Json<RunScriptResponse>> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let approve_hash = req.approve_script_sha256.clone();
+    let req_args = req.args.clone();
     let state_cl = state.clone();
-    let (script_path, default_args, preset_folder) = tokio::task::spawn_blocking(
+    let (script_path, args, preset_folder) = tokio::task::spawn_blocking(
         move || -> ApiResult<(PathBuf, Vec<String>, String)> {
             let mut cfg = state_cl
                 .global_config
@@ -787,36 +848,33 @@ pub async fn run_research_preset(
             }
             let params: serde_json::Value =
                 serde_json::from_str(&rec.params_json).unwrap_or_else(|_| serde_json::json!({}));
-            let default_args: Vec<String> = params
-                .get("args")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let default_args = extract_preset_args(&params);
+            let imported_from_pack = params
+                .get("imported_from_pack")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let effective_args = req_args.unwrap_or(default_args);
 
             let direct = PathBuf::from(rec.script_path.trim());
-            if !rec.script_path.trim().is_empty() && direct.is_file() {
-                return Ok((direct, default_args, rec.folder));
+            if !imported_from_pack && !rec.script_path.trim().is_empty() && direct.is_file() {
+                return Ok((direct, effective_args, rec.folder));
             }
             if let Some(code) = params.get("script_code").and_then(|v| v.as_str()) {
                 if !code.trim().is_empty() {
-                    let code_hash = script_code_sha256(code);
+                    let exec_hash = script_execution_sha256(code, &effective_args);
                     let trusted_hashes = load_trusted_script_hashes(&cfg);
-                    if !trusted_hashes.contains(&code_hash) {
+                    if !trusted_hashes.contains(&exec_hash) {
                         let approved = approve_hash
                             .as_deref()
-                            .is_some_and(|h| h.trim().eq_ignore_ascii_case(&code_hash));
+                            .is_some_and(|h| h.trim().eq_ignore_ascii_case(&exec_hash));
                         if approved {
-                            trust_script_hash(&mut cfg, &code_hash)?;
+                            trust_script_hash(&mut cfg, &exec_hash)?;
                         } else {
                             return Err(ApiError::with_status(
                                 StatusCode::CONFLICT,
                                 "SCRIPT_APPROVAL_REQUIRED",
                                 format!(
-                                    "Требуется подтверждение запуска встроенного Python-скрипта (sha256: {code_hash})"
+                                    "Требуется подтверждение запуска встроенного Python-скрипта (sha256: {exec_hash})"
                                 ),
                             ));
                         }
@@ -829,8 +887,13 @@ pub async fn run_research_preset(
                     std::fs::write(&mat_path, code).map_err(|e| {
                         ApiError::internal(format!("cannot write embedded script: {e}"))
                     })?;
-                    return Ok((mat_path, default_args, rec.folder));
+                    return Ok((mat_path, effective_args, rec.folder));
                 }
+            }
+            if imported_from_pack {
+                return Err(ApiError::bad_request(
+                    "imported script preset has no embedded Python script code",
+                ));
             }
             Err(ApiError::not_found(format!(
                 "script file '{}' not found and preset has no embedded copy",
@@ -841,7 +904,6 @@ pub async fn run_research_preset(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    let args = req.args.unwrap_or(default_args);
     let target_folder = req
         .folder
         .filter(|s| !s.trim().is_empty())
@@ -899,7 +961,7 @@ pub async fn run_research_script(
             let mut params_val = serde_json::json!({ "args": args_cl });
             let mut trusted_disk_hash: Option<String> = None;
             if let Some(code) = read_script_code_if_small(&script_path) {
-                trusted_disk_hash = Some(script_code_sha256(&code));
+                trusted_disk_hash = Some(script_execution_sha256(&code, &args_cl));
                 if let Some(obj) = params_val.as_object_mut() {
                     obj.insert("script_code".to_string(), serde_json::Value::String(code));
                 }
@@ -1211,6 +1273,66 @@ pub async fn compare_subjects(
             saved_run_id,
             payload,
         })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// Spin & Go / Twister / BLAST Analytics (`POST /api/research/spin-report`)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct SpinReportRequest {
+    #[serde(default)]
+    pub subject: SubjectSpec,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub max_games_listed: Option<usize>,
+}
+
+pub async fn spin_report(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SpinReportRequest>,
+) -> ApiResult<Json<SpinAnalyticsReport>> {
+    let (_p, db_arc) = state.active_db()?;
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    if client_cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::cancelled("spin report cancelled by client"));
+    }
+
+    let state_cl = state.clone();
+    let max_games = req.max_games_listed.unwrap_or(200).min(1000);
+
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<SpinAnalyticsReport> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        if is_aborted() {
+            return Err(ApiError::cancelled("spin report cancelled by client"));
+        }
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+        let qf = build_query_filter(req.filter.as_ref())?;
+        Ok(build_spin_analytics_report_cancellable(
+            &db,
+            &subject,
+            subject_label,
+            &qf,
+            max_games,
+            &is_aborted,
+        )?)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;

@@ -809,6 +809,10 @@ pub async fn backfill_formats_buyins(
                 pd_parsers::tournament_meta::reclassify_raw_header_with_source,
             )?;
             let t_rep = db.backfill_tournament_hashes()?;
+            let stored_sums = db.list_tournament_summaries()?;
+            if !stored_sums.is_empty() {
+                let _ = db.apply_tournament_summaries_to_segments(&stored_sums)?;
+            }
             state_cl.update_cached_db_meta(
                 &db_path_cl,
                 db.fast_live_hand_count(),
@@ -1465,6 +1469,8 @@ pub struct ImportResponse {
     pub duration_ms: f64,
     pub hands_per_sec: f64,
     pub db_size_bytes: u64,
+    #[serde(default)]
+    pub summaries_imported: usize,
 }
 
 /// Synchronous streaming import using the exact same 50,000-hand chunked streaming engine
@@ -1495,7 +1501,7 @@ pub async fn import_hands(
             }
         }
         let t0 = Instant::now();
-        let (upload_id, dedup_handle) = {
+        let (upload_id, dedup_handle, known_summaries) = {
             let mut db = db_arc
                 .write()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -1507,7 +1513,8 @@ pub async fn import_hands(
                     return Err(e.into());
                 }
             };
-            (id, Arc::new(prefilter))
+            let known = Arc::new(db.get_tournament_summaries_map().unwrap_or_default());
+            (id, Arc::new(prefilter), known)
         };
 
         struct NoopObs;
@@ -1519,6 +1526,8 @@ pub async fn import_hands(
             fn on_warning(&self, _: String) {}
         }
 
+        let noop_obs = NoopObs;
+        let obs = crate::importer::SummaryCollector::new(&noop_obs);
         let cancel = Arc::new(AtomicBool::new(false));
         let bytes_counter = Arc::new(AtomicU64::new(0));
         let tmp_guard = DbImportTmpGuard::for_db(&db_path);
@@ -1532,10 +1541,16 @@ pub async fn import_hands(
             None,
             None,
             Some(dedup_handle),
-            &NoopObs,
+            &obs,
             |_| {},
             |mut canonical_hands, quarantined, _prog| {
                 apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero_to.as_deref());
+                if !known_summaries.is_empty() {
+                    crate::importer::enrich_chunk_from_summaries(
+                        &mut canonical_hands,
+                        &known_summaries,
+                    );
+                }
                 let prepared = {
                     let mut db = db_arc
                         .write()
@@ -1556,7 +1571,8 @@ pub async fn import_hands(
             },
         );
 
-        let receipt = match stream_res {
+        let collected_sums = obs.take_summaries();
+        let (receipt, summaries_imported) = match stream_res {
             Ok((_, fast_deduped, fast_rooms)) => {
                 let mut db = db_arc
                     .write()
@@ -1564,13 +1580,15 @@ pub async fn import_hands(
                 if fast_deduped > 0 {
                     db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)?;
                 }
+                let (sums_saved, _) =
+                    crate::importer::finalize_import_summaries(&mut db, collected_sums)?;
                 let r = db.finish_streaming_upload(upload_id)?;
                 state_bg.update_cached_db_meta(
                     &db_path,
                     db.fast_live_hand_count(),
                     Some(db.db_snapshot_sig()),
                 );
-                r
+                (r, sums_saved)
             }
             Err(err) => {
                 if let Ok(mut db) = db_arc.write() {
@@ -1610,6 +1628,7 @@ pub async fn import_hands(
             duration_ms,
             hands_per_sec,
             db_size_bytes,
+            summaries_imported,
         })
     })
     .await
@@ -1676,11 +1695,15 @@ pub async fn start_import_job(
     tokio::task::spawn_blocking(move || {
         let _guard = import_guard;
         job_bg.on_phase("indexing", None);
-        let (upload_id, dedup_handle) = match db_arc.write() {
+        let (upload_id, dedup_handle, known_summaries) = match db_arc.write() {
             Ok(mut db) => match db
                 .begin_streaming_upload(&clean_source, IngestOptions { store_raw_text })
                 .and_then(|id| match db.prepare_dedup_prefilter() {
-                    Ok(pf) => Ok((id, Arc::new(pf))),
+                    Ok(pf) => Ok((
+                        id,
+                        Arc::new(pf),
+                        Arc::new(db.get_tournament_summaries_map().unwrap_or_default()),
+                    )),
                     Err(e) => {
                         let _ = db.cancel_streaming_upload(id, false);
                         Err(e)
@@ -1729,6 +1752,9 @@ pub async fn start_import_job(
         let tmp_guard = DbImportTmpGuard::for_db(&db_path);
         let tmp_extract_path = tmp_guard.path().to_path_buf();
 
+        let collector = crate::importer::SummaryCollector::new(job_bg.as_ref());
+        let collector_ref = &collector;
+
         let stream_res: anyhow::Result<(bool, u64, Vec<String>)> = std::thread::scope(|s| {
             let prod = std::thread::Builder::new()
                 .name("pd-import-prod".to_string())
@@ -1744,7 +1770,7 @@ pub async fn start_import_job(
                         Some(live_hands_counter),
                         Some(fast_deduped_counter),
                         Some(dedup_handle),
-                        job_file.as_ref(),
+                        collector_ref,
                         |prog| job_file.update_file_progress(prog),
                         |canonical_hands, quarantined, _prog| {
                             tx.send((canonical_hands, quarantined))
@@ -1765,6 +1791,12 @@ pub async fn start_import_job(
                 }
                 let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> anyhow::Result<()> {
                     apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero_to.as_deref());
+                    if !known_summaries.is_empty() {
+                        crate::importer::enrich_chunk_from_summaries(
+                            &mut canonical_hands,
+                            &known_summaries,
+                        );
+                    }
                     let prepared = {
                         let mut db = db_arc
                             .write()
@@ -1826,6 +1858,7 @@ pub async fn start_import_job(
             prod_res
         });
 
+        let collected_sums = collector.take_summaries();
         match stream_res {
             Ok((false, fast_deduped, fast_rooms)) => {
                 job_bg.on_phase("finishing", None);
@@ -1837,6 +1870,10 @@ pub async fn start_import_job(
                             db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)
                                 .map_err(|e| anyhow::anyhow!(e))?;
                         }
+                        let (sums_saved, _) =
+                            crate::importer::finalize_import_summaries(&mut db, collected_sums)
+                                .map_err(|e| anyhow::anyhow!(e))?;
+                        job_bg.set_summaries_imported(sums_saved);
                         let r = db
                             .finish_streaming_upload(upload_id)
                             .map_err(|e| anyhow::anyhow!(e))?;
@@ -2907,18 +2944,32 @@ pub(crate) fn build_portable_pack(
                     .into_iter()
                     .filter(|p| filter_set.as_ref().is_none_or(|set| set.contains(&p.preset_id)))
                     .map(|p| {
-                        // Ensure portable script presets carry embedded Python source when the file exists on disk
+                        // Ensure portable `.py` script presets created locally carry embedded Python source,
+                        // NEVER reading arbitrary non-.py files or presets flagged as imported from another pack,
+                        // and never exporting raw host filesystem paths.
                         let mut params_json = p.params_json;
+                        let mut export_script_path = String::new();
                         if p.kind == "script" && !p.script_path.trim().is_empty() {
                             if let Ok(mut pv) = serde_json::from_str::<serde_json::Value>(&params_json) {
+                                let imported = pv
+                                    .get("imported_from_pack")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
                                 let already_has = pv
                                     .get("script_code")
                                     .and_then(|v| v.as_str())
                                     .is_some_and(|s| !s.trim().is_empty());
-                                if !already_has {
-                                    let sp = Path::new(p.script_path.trim());
-                                    if let Ok(meta) = std::fs::metadata(sp) {
-                                        if meta.is_file() && meta.len() <= 512 * 1024 {
+                                let sp = Path::new(p.script_path.trim());
+                                let is_py = sp
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("py"));
+                                if !imported && !already_has && is_py {
+                                    if let Ok(meta) = std::fs::symlink_metadata(sp) {
+                                        if meta.is_file()
+                                            && !meta.file_type().is_symlink()
+                                            && meta.len() <= 512 * 1024
+                                        {
                                             if let Ok(code) = std::fs::read_to_string(sp) {
                                                 if let Some(obj) = pv.as_object_mut() {
                                                     obj.insert(
@@ -2933,12 +2984,19 @@ pub(crate) fn build_portable_pack(
                                         }
                                     }
                                 }
+                                if let Some(fname) = sp.file_name().and_then(|n| n.to_str()) {
+                                    if is_py && !imported {
+                                        export_script_path = fname.to_string();
+                                    }
+                                }
                             }
+                        } else if p.kind != "script" {
+                            export_script_path = p.script_path;
                         }
                         PortableResearchPresetEntry {
                             name: p.name,
                             kind: p.kind,
-                            script_path: p.script_path,
+                            script_path: export_script_path,
                             params_json,
                             description: p.description,
                             folder: p.folder,
@@ -3300,7 +3358,9 @@ pub async fn import_config_pack(
             serde_json::from_value(raw_val)
                 .map_err(|e| ApiError::bad_request(format!("invalid Bulochka-h5 pack: {e}")))?
         } else if raw_val.get("schemaVersion").is_some() {
-            let ps_proj: pd_h2n::PopupStudioProject = serde_json::from_value(raw_val)
+            let mut ps_proj: pd_h2n::PopupStudioProject = serde_json::from_value(raw_val)
+                .map_err(|e| ApiError::bad_request(format!("invalid PopupStudio project: {e}")))?;
+            pd_h2n::validate_popupstudio_project(&mut ps_proj)
                 .map_err(|e| ApiError::bad_request(format!("invalid PopupStudio project: {e}")))?;
             let p = pd_h2n::import_popupstudio_project(&ps_proj);
             PortableConfigPack {
@@ -3340,9 +3400,11 @@ pub async fn import_config_pack(
                 aliases: Vec::new(),
                 sizing_buckets: None,
             }
-        } else if let Ok(ps_proj) =
+        } else if let Ok(mut ps_proj) =
             serde_json::from_value::<pd_h2n::PopupStudioProject>(raw_val)
         {
+            pd_h2n::validate_popupstudio_project(&mut ps_proj)
+                .map_err(|e| ApiError::bad_request(format!("invalid PopupStudio project: {e}")))?;
             let p = pd_h2n::import_popupstudio_project(&ps_proj);
             PortableConfigPack {
                 format: PORTABLE_PACK_FORMAT.to_string(),
@@ -4002,7 +4064,23 @@ pub(crate) fn apply_portable_pack(
                         }
                     }
                 }
-                let clean_sp = pr.script_path.trim();
+                if kind == "script" {
+                    // Never persist pack-supplied filesystem `script_path` on import:
+                    // prevents local file disclosure on subsequent export and prevents arbitrary local script execution.
+                    let mut pv = serde_json::from_str::<serde_json::Value>(&params_json)
+                        .unwrap_or_else(|_| serde_json::json!({}));
+                    if let Some(obj) = pv.as_object_mut() {
+                        obj.insert("imported_from_pack".to_string(), serde_json::Value::Bool(true));
+                        if let Ok(ser) = serde_json::to_string(&pv) {
+                            params_json = ser;
+                        }
+                    }
+                }
+                let clean_sp: &str = if kind == "script" {
+                    ""
+                } else {
+                    pr.script_path.trim()
+                };
                 let clean_desc = pr.description.trim();
                 let clean_folder = pr.folder.trim();
 

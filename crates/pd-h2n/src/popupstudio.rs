@@ -195,9 +195,14 @@ where
             for b in binds {
                 vals.push(component_value(b)?);
             }
-            let mut selected = tie_order[0];
+            let mut selected = *tie_order.first()?;
+            if selected >= vals.len() {
+                return None;
+            }
             for &idx in &tie_order[1..] {
-                if vals[idx] < vals[selected] {
+                let val_idx = *vals.get(idx)?;
+                let val_sel = *vals.get(selected)?;
+                if val_idx < val_sel {
                     selected = idx;
                 }
             }
@@ -620,6 +625,8 @@ pub fn load_popupstudio_project(path: impl AsRef<Path>) -> Result<PopupStudioPro
     parse_popupstudio_project(&text)
 }
 
+pub const MAX_POPUPSTUDIO_GRID_DIM: u32 = 200;
+
 pub fn validate_popupstudio_project(project: &mut PopupStudioProject) -> Result<(), PopupStudioError> {
     if project.schema_version != "1.0" {
         return Err(PopupStudioError::Validation(format!(
@@ -641,9 +648,14 @@ pub fn validate_popupstudio_project(project: &mut PopupStudioProject) -> Result<
                 page.page_id
             )));
         }
-        if page.grid.rows == 0 || page.grid.cols == 0 {
+        if page.grid.rows == 0
+            || page.grid.cols == 0
+            || page.grid.rows > MAX_POPUPSTUDIO_GRID_DIM
+            || page.grid.cols > MAX_POPUPSTUDIO_GRID_DIM
+        {
             return Err(PopupStudioError::Validation(format!(
-                "pages[{pi}].grid must have positive rows & cols"
+                "pages[{pi}].grid must be 1..={MAX_POPUPSTUDIO_GRID_DIM} x 1..={MAX_POPUPSTUDIO_GRID_DIM}, got {}x{}",
+                page.grid.rows, page.grid.cols
             )));
         }
 
@@ -652,19 +664,33 @@ pub fn validate_popupstudio_project(project: &mut PopupStudioProject) -> Result<
             let label = format!("pages[{pi}].cells[{ci}]");
             let r_span = cell.row_span.unwrap_or(1);
             let c_span = cell.col_span.unwrap_or(1);
-            if r_span == 0 || c_span == 0 {
+            if r_span == 0
+                || c_span == 0
+                || r_span > MAX_POPUPSTUDIO_GRID_DIM
+                || c_span > MAX_POPUPSTUDIO_GRID_DIM
+            {
                 return Err(PopupStudioError::Validation(format!(
-                    "{label} span must be >= 1"
+                    "{label} span must be within 1..={MAX_POPUPSTUDIO_GRID_DIM}, got {r_span}x{c_span}"
                 )));
             }
-            if cell.row + r_span > page.grid.rows || cell.col + c_span > page.grid.cols {
+            let Some(row_end) = cell.row.checked_add(r_span) else {
+                return Err(PopupStudioError::Validation(format!(
+                    "{label} row + rowSpan overflows u32"
+                )));
+            };
+            let Some(col_end) = cell.col.checked_add(c_span) else {
+                return Err(PopupStudioError::Validation(format!(
+                    "{label} col + colSpan overflows u32"
+                )));
+            };
+            if row_end > page.grid.rows || col_end > page.grid.cols {
                 return Err(PopupStudioError::Validation(format!(
                     "{label} ({}:{} span {}x{}) exceeds grid {}x{}",
                     cell.row, cell.col, r_span, c_span, page.grid.rows, page.grid.cols
                 )));
             }
-            for r in cell.row..cell.row + r_span {
-                for c in cell.col..cell.col + c_span {
+            for r in cell.row..row_end {
+                for c in cell.col..col_end {
                     if !occupied.insert((r, c)) {
                         return Err(PopupStudioError::Validation(format!(
                             "{label} overlaps cell at {r}:{c}"
@@ -676,6 +702,29 @@ pub fn validate_popupstudio_project(project: &mut PopupStudioProject) -> Result<
                 return Err(PopupStudioError::Validation(format!(
                     "{label} cannot have both bind and derive"
                 )));
+            }
+            if let Some(DerivedCellSpec::Argmin { binds, tie_order }) = &cell.derive {
+                if binds.is_empty() {
+                    return Err(PopupStudioError::Validation(format!(
+                        "{label}.derive.binds must be non-empty"
+                    )));
+                }
+                if tie_order.len() != binds.len() {
+                    return Err(PopupStudioError::Validation(format!(
+                        "{label}.derive.tieOrder length ({}) must equal binds length ({})",
+                        tie_order.len(),
+                        binds.len()
+                    )));
+                }
+                let mut seen_tie = HashSet::with_capacity(tie_order.len());
+                for &idx in tie_order {
+                    if idx >= binds.len() || !seen_tie.insert(idx) {
+                        return Err(PopupStudioError::Validation(format!(
+                            "{label}.derive.tieOrder index {idx} is out of range or duplicated (binds len {})",
+                            binds.len()
+                        )));
+                    }
+                }
             }
             if let Some(style) = &mut cell.style {
                 validate_cell_style(style, &format!("{label}.style"))?;

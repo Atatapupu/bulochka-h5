@@ -24,8 +24,9 @@ use pd_model::{
 use pd_parsers::archive::{parse_hands_parallel, stream_hands_from_path};
 use pd_server::handlers_antifraud::discover_real_antifraud_profiles;
 use pd_server::importer::{
-    clamp_import_threads, dir_size_bytes, stream_process_paths_with_dedup_in_dir, DbImportTmpGuard,
-    ImportLiveObserver, StreamProgress, IMPORT_CHUNK_HANDS,
+    clamp_import_threads, dir_size_bytes, enrich_chunk_from_summaries, finalize_import_summaries,
+    stream_process_paths_with_dedup_in_dir, DbImportTmpGuard, ImportLiveObserver, StreamProgress,
+    SummaryCollector, IMPORT_CHUNK_HANDS,
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
@@ -698,6 +699,7 @@ fn cmd_import(
             return Err(e.into());
         }
     };
+    let known_summaries = Arc::new(db.get_tournament_summaries_map().unwrap_or_default());
 
     let cancel = Arc::new(AtomicBool::new(false));
     let bytes_read_counter = Arc::new(AtomicU64::new(0));
@@ -755,13 +757,14 @@ fn cmd_import(
         warnings: std::sync::Mutex::new(Vec::new()),
         entry_errors: std::sync::Mutex::new(Vec::new()),
     };
+    let collector = SummaryCollector::new(&obs);
 
     let stream_res: Result<(bool, u64, Vec<String>)> = std::thread::scope(|s| {
         let cancel_prod = cancel.clone();
         let bytes_prod = bytes_read_counter.clone();
         let fd_prod = fast_deduped_counter.clone();
         let dedup_prod = dedup_handle.clone();
-        let obs_ref = &obs;
+        let obs_ref = &collector;
 
         let prod = std::thread::Builder::new()
             .name("pd-cli-import-prod".to_string())
@@ -792,8 +795,11 @@ fn cmd_import(
             .context("spawn pd-cli import producer thread")?;
 
         let mut write_err: Option<anyhow::Error> = None;
-        while let Ok((canonical, quarantined, prog)) = chunk_rx.recv() {
+        while let Ok((mut canonical, quarantined, prog)) = chunk_rx.recv() {
             chunk_idx += 1;
+            if !known_summaries.is_empty() {
+                enrich_chunk_from_summaries(&mut canonical, &known_summaries);
+            }
             match db.append_upload_chunk(upload_id, canonical, quarantined) {
                 Ok(rec) => {
                     cum_parsed += rec.hands_parsed;
@@ -842,12 +848,14 @@ fn cmd_import(
         prod_res
     });
 
-    let receipt = match stream_res {
+    let collected_sums = collector.take_summaries();
+    let (receipt, summaries_imported) = match stream_res {
         Ok((_, fast_deduped, fast_rooms)) => {
             if fast_deduped > 0 {
                 db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms)?;
             }
-            db.finish_streaming_upload(upload_id)?
+            let (sums_saved, _) = finalize_import_summaries(&mut db, collected_sums)?;
+            (db.finish_streaming_upload(upload_id)?, sums_saved)
         }
         Err(err) => {
             let _ = db.cancel_streaming_upload(upload_id, false);
@@ -887,6 +895,7 @@ fn cmd_import(
                 "db_size_mb": db_size_mb,
                 "live_hands_total": summary.total_hands,
                 "bytes_per_hand": bytes_per_hand,
+                "summaries_imported": summaries_imported,
                 "receipt": receipt,
                 "warnings": warnings,
                 "entry_errors": entry_errors,

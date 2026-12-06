@@ -5,6 +5,7 @@ import type {
   BulochkaHandStateResponse,
   BulochkaStatusDto,
   HandBookmarkDto,
+  HandBookmarkFolderDto,
   HandDetailResponse,
   HandPreviewItemDto,
 } from '../../api/types';
@@ -20,6 +21,7 @@ import { Modal } from '../Modal';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { detachHandToWindow } from './DetachedHandWindow';
 import { PlainHandCard } from './PlainHandCard';
+import { PdSelect } from '../PdSelect';
 import { getReplayStartStepIdx, stepReplayNav } from './replayerSteps';
 import { VisualTableReplayer } from './VisualTableReplayer';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
@@ -44,9 +46,15 @@ interface HandViewerModalProps {
   onBulochkaChanged?: () => void;
   onOpenVychitka?: () => void;
   starredMap?: Map<number, HandBookmarkDto>;
+  starredFolders?: HandBookmarkFolderDto[];
   starredCount?: number;
   onToggleStar?: (handUid: number, targetPlayerId?: number | null) => Promise<void> | void;
   onUpdateStarNote?: (handUid: number, note: string) => Promise<void> | void;
+  onAssignStarFolder?: (handUid: number, folderId: number | null) => Promise<void> | void;
+  onCreateStarFolder?: (
+    name: string,
+    assignHandUid?: number | null
+  ) => Promise<HandBookmarkFolderDto | null>;
   onOpenStarredModal?: () => void;
   onNavigateHand?: (uid: number) => void;
   onClose: () => void;
@@ -71,9 +79,12 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   onBulochkaChanged,
   onOpenVychitka,
   starredMap,
+  starredFolders = [],
   starredCount = 0,
   onToggleStar,
   onUpdateStarNote,
+  onAssignStarFolder,
+  onCreateStarFolder,
   onOpenStarredModal,
   onNavigateHand,
   onClose,
@@ -358,8 +369,17 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const escapeRevertRef = useRef(false);
   const noteInputRef = useRef<HTMLInputElement | null>(null);
   const noteEscapeUnregRef = useRef<(() => void) | null>(null);
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [creatingFolderBusy, setCreatingFolderBusy] = useState(false);
+  const newFolderInputRef = useRef<HTMLInputElement | null>(null);
+  const newFolderEscapeUnregRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
+    setCreatingFolder(false);
+    setNewFolderName('');
+    newFolderEscapeUnregRef.current?.();
+    newFolderEscapeUnregRef.current = null;
     if (!isStarred || handUid == null) {
       noteEscapeUnregRef.current?.();
       noteEscapeUnregRef.current = null;
@@ -367,8 +387,32 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return () => {
       noteEscapeUnregRef.current?.();
       noteEscapeUnregRef.current = null;
+      newFolderEscapeUnregRef.current?.();
+      newFolderEscapeUnregRef.current = null;
     };
   }, [handUid, isStarred]);
+
+  useEffect(() => {
+    if (creatingFolder) {
+      window.setTimeout(() => newFolderInputRef.current?.focus(), 0);
+    }
+  }, [creatingFolder]);
+
+  const submitNewFolder = useCallback(async () => {
+    if (handUid == null || !onCreateStarFolder || creatingFolderBusy) return;
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
+    setCreatingFolderBusy(true);
+    try {
+      const created = await onCreateStarFolder(trimmed, handUid);
+      if (created) {
+        setCreatingFolder(false);
+        setNewFolderName('');
+      }
+    } finally {
+      setCreatingFolderBusy(false);
+    }
+  }, [creatingFolderBusy, handUid, newFolderName, onCreateStarFolder]);
 
   useEffect(() => {
     const serverNote = (savedBookmark?.note ?? '').trim();
@@ -624,6 +668,95 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
               }
             }}
           />
+          {handUid != null ? (
+            creatingFolder ? (
+              <div className="hv-star-new-folder" data-testid="hv-star-new-folder-box">
+                <input
+                  ref={newFolderInputRef}
+                  type="text"
+                  className="pd-input xs hv-star-new-folder-input"
+                  data-testid="hv-star-new-folder-input"
+                  value={newFolderName}
+                  maxLength={120}
+                  disabled={creatingFolderBusy}
+                  placeholder={tr('Имя папки…', 'Folder name…')}
+                  aria-label={tr('Имя новой папки', 'New folder name')}
+                  onFocus={() => {
+                    newFolderEscapeUnregRef.current?.();
+                    newFolderEscapeUnregRef.current = registerEscapeHandler(() => {
+                      setCreatingFolder(false);
+                      setNewFolderName('');
+                    });
+                  }}
+                  onBlur={() => {
+                    newFolderEscapeUnregRef.current?.();
+                    newFolderEscapeUnregRef.current = null;
+                  }}
+                  onChange={(e) => setNewFolderName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void submitNewFolder();
+                    } else if (e.key === 'Escape') {
+                      e.stopPropagation();
+                      newFolderEscapeUnregRef.current?.();
+                      newFolderEscapeUnregRef.current = null;
+                      setCreatingFolder(false);
+                      setNewFolderName('');
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="pd-btn xs primary"
+                  data-testid="hv-star-new-folder-save"
+                  disabled={!newFolderName.trim() || creatingFolderBusy}
+                  onClick={() => void submitNewFolder()}
+                >
+                  {tr('Ок', 'Ok')}
+                </button>
+                <button
+                  type="button"
+                  className="pd-btn xs ghost"
+                  onClick={() => {
+                    setCreatingFolder(false);
+                    setNewFolderName('');
+                  }}
+                >
+                  ✕
+                </button>
+              </div>
+            ) : (
+              <div className="hv-star-folder-wrap">
+                <PdSelect<string>
+                  size="xs"
+                  testId="hv-star-folder-select"
+                  ariaLabel={tr('Папка избранной раздачи', 'Starred hand folder')}
+                  value={savedBookmark?.folder_id != null ? String(savedBookmark.folder_id) : '__unfiled__'}
+                  onChange={(val) => {
+                    if (val === '__new__') {
+                      setNewFolderName('');
+                      setCreatingFolder(true);
+                    } else if (val === '__unfiled__') {
+                      void onAssignStarFolder?.(handUid, null);
+                    } else {
+                      const fid = Number(val);
+                      if (Number.isFinite(fid)) void onAssignStarFolder?.(handUid, fid);
+                    }
+                  }}
+                  options={[
+                    { value: '__unfiled__', label: tr('Без папки', 'Unfiled') },
+                    ...starredFolders.map((f) => ({
+                      value: String(f.folder_id),
+                      label: `${f.name} (${fmtInt(f.count)})`,
+                      selectedLabel: f.name,
+                    })),
+                    { value: '__new__', label: tr('+ Новая папка…', '+ New folder…') },
+                  ]}
+                />
+              </div>
+            )
+          ) : null}
           {onOpenStarredModal ? (
             <button
               type="button"

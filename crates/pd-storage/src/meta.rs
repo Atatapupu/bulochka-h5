@@ -199,11 +199,43 @@ pub struct PlayerMarkRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HandBookmarkFolderRecord {
+    pub folder_id: i64,
+    pub name: String,
+    pub color: String,
+    pub sort_order: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HandBookmarkRecord {
     pub hand_uid: u64,
     pub target_player_id: Option<u64>,
     pub note: String,
+    #[serde(default)]
+    pub folder_id: Option<i64>,
     pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TournamentSummaryRecord {
+    pub room_id: u8,
+    pub tournament_hash: u64,
+    pub tournament_id: String,
+    pub title: String,
+    pub format_code: Option<u8>,
+    pub buyin_cents: Option<u32>,
+    pub rake_cents: Option<u32>,
+    pub buyin_currency: u8,
+    pub players_count: Option<u32>,
+    pub total_prize_pool_cents: Option<u64>,
+    pub multiplier_x100: Option<u32>,
+    pub hero_name: String,
+    pub hero_place: Option<u32>,
+    pub hero_prize_cents: Option<u64>,
+    pub started_at_ts: Option<i64>,
     pub updated_at: i64,
 }
 
@@ -292,14 +324,44 @@ CREATE TABLE IF NOT EXISTS player_marks (
     PRIMARY KEY (room_id, player_name)
 );
 
+CREATE TABLE IF NOT EXISTS hand_bookmark_folders (
+    folder_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    color      TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS hand_bookmarks (
     hand_uid         INTEGER PRIMARY KEY,
     target_player_id INTEGER,
     note             TEXT NOT NULL DEFAULT '',
+    folder_id        INTEGER,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_created ON hand_bookmarks(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS tournament_summaries (
+    room_id                INTEGER NOT NULL,
+    tournament_hash        INTEGER NOT NULL,
+    tournament_id          TEXT NOT NULL DEFAULT '',
+    title                  TEXT NOT NULL DEFAULT '',
+    format_code            INTEGER,
+    buyin_cents            INTEGER,
+    rake_cents             INTEGER,
+    buyin_currency         INTEGER NOT NULL DEFAULT 0,
+    players_count          INTEGER,
+    total_prize_pool_cents INTEGER,
+    multiplier_x100        INTEGER,
+    hero_name              TEXT NOT NULL DEFAULT '',
+    hero_place             INTEGER,
+    hero_prize_cents       INTEGER,
+    started_at_ts          INTEGER,
+    updated_at             INTEGER NOT NULL,
+    PRIMARY KEY (room_id, tournament_hash)
+);
 
 CREATE TABLE IF NOT EXISTS popups (
     popup_id    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -468,6 +530,9 @@ pub struct MetaStore {
     has_player_summary_table: bool,
     has_bulochka_study_tables: bool,
     has_hand_bookmarks_table: bool,
+    has_hand_bookmark_folders_table: bool,
+    has_hand_bookmarks_folder_col: bool,
+    has_tournament_summaries_table: bool,
     has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
 }
@@ -559,6 +624,45 @@ impl MetaStore {
             )
             .optional()?
             .is_some();
+        let has_hand_bookmark_folders_table = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='hand_bookmark_folders'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
+        let mut has_hand_bookmarks_folder_col = if has_hand_bookmarks_table {
+            let mut stmt = conn.prepare("PRAGMA table_info(hand_bookmarks)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            cols.iter().any(|c| c == "folder_id")
+        } else {
+            false
+        };
+        if has_hand_bookmarks_table && !has_hand_bookmarks_folder_col && !read_only {
+            conn.execute(
+                "ALTER TABLE hand_bookmarks ADD COLUMN folder_id INTEGER",
+                [],
+            )?;
+            has_hand_bookmarks_folder_col = true;
+        }
+        if has_hand_bookmarks_table && has_hand_bookmarks_folder_col && !read_only {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_folder ON hand_bookmarks(folder_id)",
+                [],
+            )?;
+        }
+        let has_tournament_summaries_table = conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='tournament_summaries'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some();
         let has_name_nocase_idx = conn
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_players_name_nocase' LIMIT 1",
@@ -575,6 +679,9 @@ impl MetaStore {
             has_player_summary_table,
             has_bulochka_study_tables,
             has_hand_bookmarks_table,
+            has_hand_bookmark_folders_table,
+            has_hand_bookmarks_folder_col,
+            has_tournament_summaries_table,
             has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
         })
@@ -1523,23 +1630,218 @@ impl MetaStore {
     // Hand Bookmarks (Starred Hands) CRUD
     // -------------------------------------------------------------------------
 
+    pub fn list_hand_bookmark_folders(&self) -> Result<Vec<(HandBookmarkFolderRecord, usize)>> {
+        if !self.has_hand_bookmark_folders_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let sql = if self.has_hand_bookmarks_table && self.has_hand_bookmarks_folder_col {
+            "SELECT f.folder_id, f.name, f.color, f.sort_order, f.created_at, f.updated_at,
+                    COALESCE((SELECT COUNT(*) FROM hand_bookmarks b WHERE b.folder_id = f.folder_id), 0) AS cnt
+             FROM hand_bookmark_folders f
+             ORDER BY f.sort_order ASC, LOWER(f.name) ASC, f.folder_id ASC"
+        } else {
+            "SELECT f.folder_id, f.name, f.color, f.sort_order, f.created_at, f.updated_at, 0 AS cnt
+             FROM hand_bookmark_folders f
+             ORDER BY f.sort_order ASC, LOWER(f.name) ASC, f.folder_id ASC"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |r| {
+            let rec = map_hand_bookmark_folder_row(r)?;
+            let count = r.get::<_, i64>(6)?.max(0) as usize;
+            Ok((rec, count))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_hand_bookmark_folder(&self, folder_id: i64) -> Result<Option<HandBookmarkFolderRecord>> {
+        if !self.has_hand_bookmark_folders_table {
+            return Ok(None);
+        }
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT folder_id, name, color, sort_order, created_at, updated_at
+             FROM hand_bookmark_folders WHERE folder_id = ?1",
+            params![folder_id],
+            map_hand_bookmark_folder_row,
+        )
+        .optional()
+        .map_err(StorageError::Sqlite)
+    }
+
+    pub fn create_hand_bookmark_folder(
+        &mut self,
+        name: &str,
+        color: &str,
+    ) -> Result<HandBookmarkFolderRecord> {
+        let trimmed: String = name.trim().chars().take(120).collect();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidIndex(
+                "starred hand folder name cannot be empty".into(),
+            ));
+        }
+        let target_lc = trimmed.to_lowercase();
+        let existing_dup = self
+            .list_hand_bookmark_folders()?
+            .into_iter()
+            .any(|(f, _)| f.name.trim().to_lowercase() == target_lc);
+        if existing_dup {
+            return Err(StorageError::InvalidIndex(
+                "starred hand folder already exists".into(),
+            ));
+        }
+        let color_trimmed: String = color.trim().chars().take(32).collect();
+        let now = now_unix_secs();
+        let folder_id = {
+            let conn = self.conn();
+            let next_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM hand_bookmark_folders",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            conn.execute(
+                "INSERT INTO hand_bookmark_folders (name, color, sort_order, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                params![trimmed, color_trimmed, next_order, now],
+            )?;
+            conn.last_insert_rowid()
+        };
+        self.get_hand_bookmark_folder(folder_id)?
+            .ok_or_else(|| StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    pub fn rename_hand_bookmark_folder(
+        &mut self,
+        folder_id: i64,
+        name: &str,
+        color: Option<&str>,
+    ) -> Result<Option<HandBookmarkFolderRecord>> {
+        if !self.has_hand_bookmark_folders_table {
+            return Ok(None);
+        }
+        let trimmed: String = name.trim().chars().take(120).collect();
+        if trimmed.is_empty() {
+            return Err(StorageError::InvalidIndex(
+                "starred hand folder name cannot be empty".into(),
+            ));
+        }
+        let target_lc = trimmed.to_lowercase();
+        let existing_dup = self
+            .list_hand_bookmark_folders()?
+            .into_iter()
+            .any(|(f, _)| f.folder_id != folder_id && f.name.trim().to_lowercase() == target_lc);
+        if existing_dup {
+            return Err(StorageError::InvalidIndex(
+                "starred hand folder already exists".into(),
+            ));
+        }
+        let now = now_unix_secs();
+        let update_color = color.is_some();
+        let color_val: String = color.unwrap_or("").trim().chars().take(32).collect();
+        let changed = {
+            let conn = self.conn();
+            conn.execute(
+                "UPDATE hand_bookmark_folders
+                 SET name = ?2,
+                     color = CASE WHEN ?3 THEN ?4 ELSE color END,
+                     updated_at = ?5
+                 WHERE folder_id = ?1",
+                params![folder_id, trimmed, update_color, color_val, now],
+            )?
+        };
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_hand_bookmark_folder(folder_id)
+    }
+
+    pub fn delete_hand_bookmark_folder(&mut self, folder_id: i64) -> Result<bool> {
+        if !self.has_hand_bookmark_folders_table {
+            return Ok(false);
+        }
+        let now = now_unix_secs();
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        // CRITICAL: Never delete starred hands when deleting a folder; move them to Unfiled (NULL) first.
+        if self.has_hand_bookmarks_table && self.has_hand_bookmarks_folder_col {
+            tx.execute(
+                "UPDATE hand_bookmarks SET folder_id = NULL, updated_at = ?2 WHERE folder_id = ?1",
+                params![folder_id, now],
+            )?;
+        }
+        let deleted = tx.execute(
+            "DELETE FROM hand_bookmark_folders WHERE folder_id = ?1",
+            params![folder_id],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn move_hand_bookmarks_to_folder(
+        &mut self,
+        hand_uids: &[u64],
+        folder_id: Option<i64>,
+    ) -> Result<usize> {
+        if hand_uids.is_empty() || !self.has_hand_bookmarks_table {
+            return Ok(0);
+        }
+        if let Some(fid) = folder_id {
+            if self.get_hand_bookmark_folder(fid)?.is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "starred folder {fid} not found"
+                )));
+            }
+        }
+        let now = now_unix_secs();
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut total = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE hand_bookmarks SET folder_id = ?1, updated_at = ?2 WHERE hand_uid = ?3",
+            )?;
+            for &uid in hand_uids {
+                total += stmt.execute(params![folder_id, now, uid as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(total)
+    }
+
     pub fn upsert_hand_bookmark(
         &mut self,
         hand_uid: u64,
         target_player_id: Option<u64>,
         note: Option<&str>,
+        folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
+        if let Some(Some(fid)) = folder_id {
+            if self.get_hand_bookmark_folder(fid)?.is_none() {
+                return Err(StorageError::NotFound(format!(
+                    "starred folder {fid} not found"
+                )));
+            }
+        }
         let now = now_unix_secs();
         let has_note = note.is_some();
         let note_val = note.unwrap_or("");
+        let update_folder = folder_id.is_some();
+        let folder_val = folder_id.flatten();
         {
             let conn = self.conn();
             conn.execute(
-                "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)
+                "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?6, ?4, ?4)
                  ON CONFLICT(hand_uid) DO UPDATE SET
                      target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
                      note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
+                     folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
                      updated_at = excluded.updated_at",
                 params![
                     hand_uid as i64,
@@ -1547,6 +1849,8 @@ impl MetaStore {
                     note_val,
                     now,
                     has_note,
+                    folder_val,
+                    update_folder,
                 ],
             )?;
         }
@@ -1559,14 +1863,16 @@ impl MetaStore {
             return Ok(None);
         }
         let conn = self.conn();
-        conn.query_row(
-            "SELECT hand_uid, target_player_id, note, created_at, updated_at
-             FROM hand_bookmarks WHERE hand_uid = ?1",
-            params![hand_uid as i64],
-            map_hand_bookmark_row,
-        )
-        .optional()
-        .map_err(StorageError::Sqlite)
+        let sql = if self.has_hand_bookmarks_folder_col {
+            "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at
+             FROM hand_bookmarks WHERE hand_uid = ?1"
+        } else {
+            "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at
+             FROM hand_bookmarks WHERE hand_uid = ?1"
+        };
+        conn.query_row(sql, params![hand_uid as i64], map_hand_bookmark_row)
+            .optional()
+            .map_err(StorageError::Sqlite)
     }
 
     pub fn list_hand_bookmarks(&self) -> Result<Vec<HandBookmarkRecord>> {
@@ -1574,11 +1880,16 @@ impl MetaStore {
             return Ok(Vec::new());
         }
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT hand_uid, target_player_id, note, created_at, updated_at
+        let sql = if self.has_hand_bookmarks_folder_col {
+            "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at
              FROM hand_bookmarks
-             ORDER BY created_at DESC, hand_uid DESC",
-        )?;
+             ORDER BY created_at DESC, hand_uid DESC"
+        } else {
+            "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at
+             FROM hand_bookmarks
+             ORDER BY created_at DESC, hand_uid DESC"
+        };
+        let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], map_hand_bookmark_row)?;
         let mut out = Vec::new();
         for r in rows {
@@ -1606,6 +1917,116 @@ impl MetaStore {
         let conn = self.conn();
         let changed = conn.execute("DELETE FROM hand_bookmarks", [])?;
         Ok(changed)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tournament Summaries CRUD (GG Spin&Gold .txt / iPoker XML / PS winner)
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_tournament_summaries(
+        &mut self,
+        rows: &[TournamentSummaryRecord],
+    ) -> Result<usize> {
+        if rows.is_empty() || !self.has_tournament_summaries_table {
+            return Ok(0);
+        }
+        let now = now_unix_secs();
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO tournament_summaries (
+                     room_id, tournament_hash, tournament_id, title, format_code,
+                     buyin_cents, rake_cents, buyin_currency, players_count,
+                     total_prize_pool_cents, multiplier_x100, hero_name, hero_place,
+                     hero_prize_cents, started_at_ts, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(room_id, tournament_hash) DO UPDATE SET
+                     tournament_id = CASE WHEN excluded.tournament_id != '' THEN excluded.tournament_id ELSE tournament_summaries.tournament_id END,
+                     title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tournament_summaries.title END,
+                     format_code = COALESCE(excluded.format_code, tournament_summaries.format_code),
+                     buyin_cents = COALESCE(excluded.buyin_cents, tournament_summaries.buyin_cents),
+                     rake_cents = COALESCE(excluded.rake_cents, tournament_summaries.rake_cents),
+                     buyin_currency = CASE WHEN excluded.buyin_currency != 0 THEN excluded.buyin_currency ELSE tournament_summaries.buyin_currency END,
+                     players_count = COALESCE(excluded.players_count, tournament_summaries.players_count),
+                     total_prize_pool_cents = CASE
+                         WHEN excluded.total_prize_pool_cents IS NOT NULL
+                          AND (tournament_summaries.total_prize_pool_cents IS NULL OR excluded.total_prize_pool_cents > tournament_summaries.total_prize_pool_cents)
+                         THEN excluded.total_prize_pool_cents
+                         ELSE tournament_summaries.total_prize_pool_cents
+                     END,
+                     multiplier_x100 = CASE
+                         WHEN excluded.multiplier_x100 IS NOT NULL
+                          AND (tournament_summaries.multiplier_x100 IS NULL OR excluded.multiplier_x100 > tournament_summaries.multiplier_x100)
+                         THEN excluded.multiplier_x100
+                         ELSE tournament_summaries.multiplier_x100
+                     END,
+                     hero_name = CASE WHEN excluded.hero_name != '' THEN excluded.hero_name ELSE tournament_summaries.hero_name END,
+                     hero_place = COALESCE(excluded.hero_place, tournament_summaries.hero_place),
+                     hero_prize_cents = COALESCE(excluded.hero_prize_cents, tournament_summaries.hero_prize_cents),
+                     started_at_ts = COALESCE(excluded.started_at_ts, tournament_summaries.started_at_ts),
+                     updated_at = excluded.updated_at",
+            )?;
+            for r in rows {
+                if r.tournament_hash == 0 {
+                    continue;
+                }
+                count += stmt.execute(params![
+                    r.room_id as i64,
+                    r.tournament_hash as i64,
+                    r.tournament_id,
+                    r.title,
+                    r.format_code.map(|v| v as i64),
+                    r.buyin_cents.map(|v| v as i64),
+                    r.rake_cents.map(|v| v as i64),
+                    r.buyin_currency as i64,
+                    r.players_count.map(|v| v as i64),
+                    r.total_prize_pool_cents.map(|v| v as i64),
+                    r.multiplier_x100.map(|v| v as i64),
+                    r.hero_name,
+                    r.hero_place.map(|v| v as i64),
+                    r.hero_prize_cents.map(|v| v as i64),
+                    r.started_at_ts,
+                    if r.updated_at > 0 { r.updated_at } else { now },
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn list_tournament_summaries(&self) -> Result<Vec<TournamentSummaryRecord>> {
+        if !self.has_tournament_summaries_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT room_id, tournament_hash, tournament_id, title, format_code,
+                    buyin_cents, rake_cents, buyin_currency, players_count,
+                    total_prize_pool_cents, multiplier_x100, hero_name, hero_place,
+                    hero_prize_cents, started_at_ts, updated_at
+             FROM tournament_summaries
+             ORDER BY COALESCE(started_at_ts, 0) DESC, tournament_hash DESC",
+        )?;
+        let rows = stmt.query_map([], map_tournament_summary_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_tournament_summaries_map(
+        &self,
+    ) -> Result<HashMap<(u8, u64), TournamentSummaryRecord>> {
+        let rows = self.list_tournament_summaries()?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for r in rows {
+            out.insert((r.room_id, r.tournament_hash), r);
+        }
+        Ok(out)
     }
 
     // -------------------------------------------------------------------------
@@ -2707,13 +3128,48 @@ fn map_mark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlayerMarkRecord> {
     })
 }
 
+fn map_hand_bookmark_folder_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<HandBookmarkFolderRecord> {
+    Ok(HandBookmarkFolderRecord {
+        folder_id: r.get(0)?,
+        name: r.get(1)?,
+        color: r.get(2)?,
+        sort_order: r.get(3)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
+}
+
 fn map_hand_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandBookmarkRecord> {
     Ok(HandBookmarkRecord {
         hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
         target_player_id: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
         note: r.get(2)?,
-        created_at: r.get(3)?,
-        updated_at: r.get(4)?,
+        folder_id: r.get(3)?,
+        created_at: r.get(4)?,
+        updated_at: r.get(5)?,
+    })
+}
+
+fn map_tournament_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TournamentSummaryRecord> {
+    Ok(TournamentSummaryRecord {
+        room_id: r.get::<_, i64>(0)? as u8,
+        tournament_hash: r.get::<_, i64>(1)? as u64,
+        tournament_id: r.get(2)?,
+        title: r.get(3)?,
+        format_code: r.get::<_, Option<i64>>(4)?.map(|v| v as u8),
+        buyin_cents: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u32),
+        rake_cents: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u32),
+        buyin_currency: r.get::<_, i64>(7)? as u8,
+        players_count: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u32),
+        total_prize_pool_cents: r.get::<_, Option<i64>>(9)?.map(|v| v.max(0) as u64),
+        multiplier_x100: r.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u32),
+        hero_name: r.get(11)?,
+        hero_place: r.get::<_, Option<i64>>(12)?.map(|v| v.max(0) as u32),
+        hero_prize_cents: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+        started_at_ts: r.get(14)?,
+        updated_at: r.get(15)?,
     })
 }
 
@@ -4169,34 +4625,57 @@ mod tests {
             let mut store = MetaStore::open_or_create(&db_path, false).unwrap();
             assert!(store.list_hand_bookmarks().unwrap().is_empty());
 
-            // 1. Insert with note
-            let b1 = store.upsert_hand_bookmark(101, Some(7), Some("Check river bluff")).unwrap();
+            // 1. Insert with note (no folder yet -> None)
+            let b1 = store.upsert_hand_bookmark(101, Some(7), Some("Check river bluff"), None).unwrap();
             assert_eq!(b1.hand_uid, 101);
             assert_eq!(b1.target_player_id, Some(7));
             assert_eq!(b1.note, "Check river bluff");
+            assert_eq!(b1.folder_id, None);
 
             // 2. Re-upsert with note=None preserves existing note and existing target_player_id
-            let b1_pres = store.upsert_hand_bookmark(101, None, None).unwrap();
+            let b1_pres = store.upsert_hand_bookmark(101, None, None, None).unwrap();
             assert_eq!(b1_pres.target_player_id, Some(7));
             assert_eq!(b1_pres.note, "Check river bluff");
 
             // 3. Explicit Some("") clears note; Some("updated") sets it
-            let b1_upd = store.upsert_hand_bookmark(101, Some(9), Some("Updated note")).unwrap();
+            let b1_upd = store.upsert_hand_bookmark(101, Some(9), Some("Updated note"), None).unwrap();
             assert_eq!(b1_upd.target_player_id, Some(9));
             assert_eq!(b1_upd.note, "Updated note");
-            let b1_clr = store.upsert_hand_bookmark(101, None, Some("")).unwrap();
+            let b1_clr = store.upsert_hand_bookmark(101, None, Some(""), None).unwrap();
             assert_eq!(b1_clr.note, "");
 
             // 4. Insert second bookmark (higher hand_uid -> sorts first on equal timestamp)
-            store.upsert_hand_bookmark(205, None, Some("Second spot")).unwrap();
+            store.upsert_hand_bookmark(205, None, Some("Second spot"), None).unwrap();
             let listed = store.list_hand_bookmarks().unwrap();
             assert_eq!(listed.len(), 2);
             assert_eq!(listed[0].hand_uid, 205);
             assert_eq!(listed[1].hand_uid, 101);
             assert_eq!(store.get_hand_bookmark(101).unwrap().unwrap().target_player_id, Some(9));
+
+            // 5. Folder CRUD: create, duplicate error, rename, assign/move, and delete-preserves-bookmarks
+            let f1 = store.create_hand_bookmark_folder("Лишний второй баррель", "#e8b873").unwrap();
+            assert!(store.create_hand_bookmark_folder("лишний второй баррель", "").is_err());
+            let f1_ren = store.rename_hand_bookmark_folder(f1.folder_id, "Второй баррель на ривере", None).unwrap().unwrap();
+            assert_eq!(f1_ren.name, "Второй баррель на ривере");
+
+            let b1_f = store.upsert_hand_bookmark(101, None, None, Some(Some(f1.folder_id))).unwrap();
+            assert_eq!(b1_f.folder_id, Some(f1.folder_id));
+            // Re-upserting with folder_id=None MUST preserve existing folder assignment
+            let b1_keep = store.upsert_hand_bookmark(101, None, Some("Updated again"), None).unwrap();
+            assert_eq!(b1_keep.folder_id, Some(f1.folder_id));
+            assert_eq!(store.move_hand_bookmarks_to_folder(&[205], Some(f1.folder_id)).unwrap(), 1);
+            let folders = store.list_hand_bookmark_folders().unwrap();
+            assert_eq!(folders.len(), 1);
+            assert_eq!(folders[0].1, 2);
+
+            // Deleting the folder MUST keep both bookmarks as Unfiled (`None`)
+            assert!(store.delete_hand_bookmark_folder(f1.folder_id).unwrap());
+            assert!(store.list_hand_bookmark_folders().unwrap().is_empty());
+            assert_eq!(store.get_hand_bookmark(101).unwrap().unwrap().folder_id, None);
+            assert_eq!(store.get_hand_bookmark(205).unwrap().unwrap().folder_id, None);
         }
 
-        // 5. Reopen read-only and read-write: bookmarks persist across restarts
+        // 6. Reopen read-only and read-write: bookmarks persist across restarts
         {
             let ro = MetaStore::open_or_create(&db_path, true).unwrap();
             assert_eq!(ro.list_hand_bookmarks().unwrap().len(), 2);
@@ -4208,6 +4687,74 @@ mod tests {
             assert_eq!(rw.list_hand_bookmarks().unwrap().len(), 1);
             assert_eq!(rw.clear_hand_bookmarks().unwrap(), 1);
             assert!(rw.list_hand_bookmarks().unwrap().is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_pre_v5066_hand_bookmarks_db_upgrades_safely() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_legacy_bookmarks_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("meta.sqlite");
+
+        // Simulate a v5.0.65 database where `hand_bookmarks` lacks `folder_id` and `hand_bookmark_folders` does not exist.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE hand_bookmarks (
+                    hand_uid         INTEGER PRIMARY KEY,
+                    target_player_id INTEGER,
+                    note             TEXT NOT NULL DEFAULT '',
+                    created_at       INTEGER NOT NULL,
+                    updated_at       INTEGER NOT NULL
+                );
+                CREATE INDEX idx_hand_bookmarks_created ON hand_bookmarks(created_at DESC);
+                INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, created_at, updated_at)
+                VALUES (42, 7, 'Legacy note', 1700000000, 1700000000);",
+            )
+            .unwrap();
+        }
+
+        // 1. Opening read-only on the legacy schema must succeed and expose legacy bookmark cleanly
+        {
+            let ro = MetaStore::open_or_create(&db_path, true).unwrap();
+            assert!(ro.list_hand_bookmark_folders().unwrap().is_empty());
+            let items = ro.list_hand_bookmarks().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].hand_uid, 42);
+            assert_eq!(items[0].target_player_id, Some(7));
+            assert_eq!(items[0].note, "Legacy note");
+            assert_eq!(items[0].folder_id, None);
+        }
+
+        // 2. Opening read-write must migrate `folder_id` + `idx_hand_bookmarks_folder` without crashing on SCHEMA_SQL
+        {
+            let mut rw = MetaStore::open_or_create(&db_path, false).unwrap();
+            let items = rw.list_hand_bookmarks().unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].hand_uid, 42);
+            assert_eq!(items[0].folder_id, None);
+
+            let f = rw.create_hand_bookmark_folder("Migrated Folder", "#e8b873").unwrap();
+            assert_eq!(rw.move_hand_bookmarks_to_folder(&[42], Some(f.folder_id)).unwrap(), 1);
+            assert_eq!(rw.get_hand_bookmark(42).unwrap().unwrap().folder_id, Some(f.folder_id));
+
+            let has_idx: bool = rw
+                .conn()
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_hand_bookmarks_folder' LIMIT 1",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .unwrap()
+                .unwrap_or(false);
+            assert!(has_idx, "idx_hand_bookmarks_folder must exist after migration");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

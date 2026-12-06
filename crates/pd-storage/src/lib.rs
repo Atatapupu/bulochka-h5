@@ -30,10 +30,10 @@ pub use meta::{
     quarantine_fingerprint, read_legacy_study_data_from_inactive_db,
     read_player_names_from_inactive_db, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
     BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
-    BulochkaUploadRecord, CohortRecord, HandBookmarkRecord, LegacyStudyDbPayload, MetaStore,
-    PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta, PlayerSummaryPage, PlayerSummaryQuery,
-    PlayerSummaryRecord, PlayerSummaryRow, PopupRecord, QuarantineRecord, ResearchRunRecord,
-    UploadRecord,
+    BulochkaUploadRecord, CohortRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
+    LegacyStudyDbPayload, MetaStore, PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta,
+    PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord, PlayerSummaryRow, PopupRecord,
+    QuarantineRecord, ResearchRunRecord, TournamentSummaryRecord, UploadRecord,
 };
 pub use segment::{
     read_segment_header, segment_dir_name, EventBlockEntry, PlayerBlockEntry, SegmentReader,
@@ -4145,6 +4145,173 @@ impl Database {
         Ok(report)
     }
 
+    /// Enrich existing `.pddb` segment `HandRec` headers in place from stored `tournament_summaries`
+    /// (`buyin_cents`, `buyin_currency`, `HAND_FLAG_BUYIN_KNOWN`, and `Mtt -> BlastSpin` promotion).
+    /// Safe on Windows: drops each modified segment's mmap handles before atomic rename.
+    pub fn apply_tournament_summaries_to_segments(
+        &mut self,
+        summaries: &[TournamentSummaryRecord],
+    ) -> Result<usize> {
+        self.require_writable()?;
+        if summaries.is_empty() {
+            return Ok(0);
+        }
+        let mut by_key: HashMap<(u8, u64), &TournamentSummaryRecord> =
+            HashMap::with_capacity(summaries.len());
+        let mut room_mask_target: u32 = 0;
+        for s in summaries {
+            if s.tournament_hash != 0 {
+                by_key.insert((s.room_id, s.tournament_hash), s);
+                if s.room_id < 32 {
+                    room_mask_target |= 1u32 << (s.room_id as u32);
+                }
+            }
+        }
+        if by_key.is_empty() {
+            return Ok(0);
+        }
+
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        let mut total_hands_updated = 0usize;
+        let mut any_seg_written = false;
+
+        for seg_idx in 0..self.segments.len() {
+            let (upload_id, n_hands, format_mask, room_mask, has_thashes) = {
+                let seg = &self.segments[seg_idx];
+                let hdr = seg.header();
+                (
+                    hdr.upload_id,
+                    hdr.n_hands,
+                    hdr.format_mask,
+                    hdr.room_mask,
+                    seg.has_tournament_hashes(),
+                )
+            };
+            if n_hands == 0 || !has_thashes {
+                continue;
+            }
+            if has_tombstones
+                && upload_id != 0
+                && self.tombstoned_uploads.contains(&upload_id)
+            {
+                continue;
+            }
+            if format_mask != 0 && (format_mask & TOURNEY_FORMAT_MASK) == 0 {
+                continue;
+            }
+            if room_mask != 0 && (room_mask & room_mask_target) == 0 {
+                continue;
+            }
+
+            let mut deltas: Vec<(u32, u8, i32, u8, u32)> = Vec::new();
+            {
+                let seg = &self.segments[seg_idx];
+                let hands = seg.hands();
+                for (li, h) in hands.iter().enumerate() {
+                    let th = seg.tournament_hash(li as u32);
+                    if th == 0 {
+                        continue;
+                    }
+                    let Some(sum) = by_key.get(&(h.room_id, th)) else {
+                        continue;
+                    };
+                    let mut new_fmt = h.format;
+                    if sum.format_code == Some(GameFormat::BlastSpin as u8)
+                        && h.format == GameFormat::Mtt as u8
+                    {
+                        new_fmt = GameFormat::BlastSpin as u8;
+                    }
+                    let mut new_bi = h.buyin_cents;
+                    let mut new_cur = h.buyin_currency;
+                    let mut new_flags = h.flags;
+                    if let Some(sbi) = sum.buyin_cents {
+                        if sbi > 0
+                            && (!h.buyin_is_known()
+                                || h.buyin_cents != sbi as i32
+                                || (sum.buyin_currency != 0 && h.buyin_currency != sum.buyin_currency))
+                        {
+                            new_bi = sbi as i32;
+                            if sum.buyin_currency != 0 {
+                                new_cur = sum.buyin_currency;
+                            }
+                            new_flags |= hand_flags::BUYIN_KNOWN;
+                        }
+                    }
+                    if new_fmt != h.format
+                        || new_bi != h.buyin_cents
+                        || new_cur != h.buyin_currency
+                        || new_flags != h.flags
+                    {
+                        deltas.push((li as u32, new_fmt, new_bi, new_cur, new_flags));
+                    }
+                }
+            }
+
+            if deltas.is_empty() {
+                continue;
+            }
+
+            let seg_dir = self.segments[seg_idx].dir().to_path_buf();
+            let mut new_hands: Vec<HandRec> = self.segments[seg_idx].hands().to_vec();
+            let updated_len = deltas.len();
+            for (li, fmt, bi, cur, flg) in deltas {
+                if let Some(slot) = new_hands.get_mut(li as usize) {
+                    slot.format = fmt;
+                    slot.buyin_cents = bi;
+                    slot.buyin_currency = cur;
+                    slot.flags = flg;
+                }
+            }
+            let mut new_hdr = *self.segments[seg_idx].header();
+            let mut fmask = 0u32;
+            for h in &new_hands {
+                if h.format < 32 {
+                    fmask |= 1u32 << (h.format as u32);
+                }
+            }
+            new_hdr.format_mask = fmask;
+
+            let hands_tmp = seg_dir.join("hands.bin.tmp");
+            let hdr_tmp = seg_dir.join("header.bin.tmp");
+            {
+                let mut f = fs::File::create(&hands_tmp)?;
+                f.write_all(bytemuck::cast_slice(&new_hands))?;
+                f.sync_all()?;
+            }
+            {
+                let mut f = fs::File::create(&hdr_tmp)?;
+                f.write_all(bytemuck::cast_slice(std::slice::from_ref(&new_hdr)))?;
+                f.sync_all()?;
+            }
+
+            // Drop mmap handles on Windows BEFORE overwriting hands.bin / header.bin.
+            let removed = self.segments.remove(seg_idx);
+            drop(removed);
+
+            let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
+                .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
+            if let Err(err) = rename_res {
+                if let Ok(orig) = SegmentReader::open(&seg_dir) {
+                    self.segments.insert(seg_idx, orig);
+                }
+                return Err(err.into());
+            }
+            let reopened = SegmentReader::open(&seg_dir)?;
+            self.segments.insert(seg_idx, reopened);
+            any_seg_written = true;
+            total_hands_updated += updated_len;
+        }
+
+        if any_seg_written {
+            self.manifest.header_migration_epoch =
+                self.manifest.header_migration_epoch.saturating_add(1);
+            self.manifest.updated_at = now_unix_secs();
+            self.save_manifest()?;
+            self.invalidate_disk_bytes_cache();
+        }
+        Ok(total_hands_updated)
+    }
+
     #[inline]
     /// Fast cached/estimated on-disk database byte size (O(1) for huge 100M+ hand DBs,
     /// avoiding 60,000+ `stat` syscalls before starting an import).
@@ -4477,18 +4644,56 @@ impl Database {
     }
 
     // -------------------------------------------------------------------------
-    // Hand Bookmarks (Starred Hands) CRUD
+    // Hand Bookmarks (Starred Hands) & Folders CRUD
     // -------------------------------------------------------------------------
+
+    pub fn list_hand_bookmark_folders(&self) -> Result<Vec<(HandBookmarkFolderRecord, usize)>> {
+        self.meta.list_hand_bookmark_folders()
+    }
+
+    pub fn create_hand_bookmark_folder(
+        &mut self,
+        name: &str,
+        color: &str,
+    ) -> Result<HandBookmarkFolderRecord> {
+        self.require_writable()?;
+        self.meta.create_hand_bookmark_folder(name, color)
+    }
+
+    pub fn rename_hand_bookmark_folder(
+        &mut self,
+        folder_id: i64,
+        name: &str,
+        color: Option<&str>,
+    ) -> Result<Option<HandBookmarkFolderRecord>> {
+        self.require_writable()?;
+        self.meta.rename_hand_bookmark_folder(folder_id, name, color)
+    }
+
+    pub fn delete_hand_bookmark_folder(&mut self, folder_id: i64) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.delete_hand_bookmark_folder(folder_id)
+    }
+
+    pub fn move_hand_bookmarks_to_folder(
+        &mut self,
+        hand_uids: &[u64],
+        folder_id: Option<i64>,
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.move_hand_bookmarks_to_folder(hand_uids, folder_id)
+    }
 
     pub fn upsert_hand_bookmark(
         &mut self,
         hand_uid: u64,
         target_player_id: Option<u64>,
         note: Option<&str>,
+        folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
         self.require_writable()?;
         self.meta
-            .upsert_hand_bookmark(hand_uid, target_player_id, note)
+            .upsert_hand_bookmark(hand_uid, target_player_id, note, folder_id)
     }
 
     pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
@@ -4507,6 +4712,28 @@ impl Database {
     pub fn clear_hand_bookmarks(&mut self) -> Result<usize> {
         self.require_writable()?;
         self.meta.clear_hand_bookmarks()
+    }
+
+    // -------------------------------------------------------------------------
+    // Tournament Summaries CRUD
+    // -------------------------------------------------------------------------
+
+    pub fn upsert_tournament_summaries(
+        &mut self,
+        rows: &[TournamentSummaryRecord],
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.upsert_tournament_summaries(rows)
+    }
+
+    pub fn list_tournament_summaries(&self) -> Result<Vec<TournamentSummaryRecord>> {
+        self.meta.list_tournament_summaries()
+    }
+
+    pub fn get_tournament_summaries_map(
+        &self,
+    ) -> Result<HashMap<(u8, u64), TournamentSummaryRecord>> {
+        self.meta.get_tournament_summaries_map()
     }
 
     // -------------------------------------------------------------------------
@@ -8424,6 +8651,68 @@ mod tests {
         assert!(
             plan.contains("idx_players_name_nocase"),
             "expected idx_players_name_nocase in plan, got: {plan}"
+        );
+    }
+
+    #[test]
+    fn v5066_tournament_summaries_upsert_and_apply_to_segments() {
+        let dir = TempDbDir::new("pd_storage_v5066_summaries");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+
+        let mut hand = make_sample_hand(
+            Room::GGPoker,
+            "SG100001",
+            1_796_560_100,
+            "Hero",
+            "As Ks",
+            "Villain1",
+            "Jd Ts",
+            "Villain2",
+            "",
+            "Poker Hand #SG100001: Spin&Gold #4 Hold'em No Limit (10/20)\n".to_string(),
+        );
+        hand.tournament_id = Some("326025542".to_string());
+        hand.hand_rec.format = GameFormat::BlastSpin as u8;
+        hand.hand_rec.buyin_cents = 0;
+        hand.hand_rec.buyin_currency = Currency::Chips as u8;
+        hand.hand_rec.flags &= !hand_flags::BUYIN_KNOWN;
+
+        let rep = db.ingest_hands("gg_spin.txt", vec![hand], vec![]).unwrap();
+        let uid = rep.first_hand_uid.unwrap();
+        let before = db.get_hand_by_uid(uid).unwrap().unwrap().hand;
+        assert!(!before.buyin_is_known());
+        assert_eq!(before.buyin_cents, 0);
+
+        let th = compute_tournament_hash(Room::GGPoker, "326025542");
+        let sum = TournamentSummaryRecord {
+            room_id: Room::GGPoker as u8,
+            tournament_hash: th,
+            tournament_id: "326025542".to_string(),
+            title: "Spin&Gold #4".to_string(),
+            format_code: Some(GameFormat::BlastSpin as u8),
+            buyin_cents: Some(5000),
+            rake_cents: None,
+            buyin_currency: Currency::Usd as u8,
+            players_count: Some(3),
+            total_prize_pool_cents: Some(50000),
+            multiplier_x100: Some(1000),
+            hero_name: "Hero".to_string(),
+            hero_place: Some(1),
+            hero_prize_cents: Some(40000),
+            started_at_ts: Some(1_796_560_000),
+            updated_at: 1_796_560_500,
+        };
+        assert_eq!(db.upsert_tournament_summaries(&[sum.clone()]).unwrap(), 1);
+        let applied = db.apply_tournament_summaries_to_segments(&[sum]).unwrap();
+        assert_eq!(applied, 1);
+
+        let after = db.get_hand_by_uid(uid).unwrap().unwrap().hand;
+        assert!(after.buyin_is_known());
+        assert_eq!(after.buyin_cents, 5000);
+        assert_eq!(after.buyin_currency, Currency::Usd as u8);
+        assert_eq!(
+            db.get_tournament_summaries_map().unwrap().get(&(Room::GGPoker as u8, th)).unwrap().hero_prize_cents,
+            Some(40000)
         );
     }
 }

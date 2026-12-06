@@ -1866,7 +1866,26 @@
 .hv-star-note-input {
   flex: 1 1 200px;
   min-width: 0;
-  max-width: 520px;
+  max-width: 440px;
+}
+
+.hv-star-folder-wrap {
+  flex: 0 1 180px;
+  min-width: 120px;
+  max-width: 220px;
+}
+
+.hv-star-new-folder {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 260px;
+  min-width: 0;
+}
+
+.hv-star-new-folder-input {
+  width: 150px;
+  min-width: 90px;
 }
 
 .pd-star-modal-shell {
@@ -1931,9 +1950,181 @@
   min-width: 0;
 }
 
+.pd-star-layout {
+  display: flex;
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+}
+
+.pd-star-folders {
+  width: 228px;
+  flex: none;
+  border-right: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 10px 8px;
+}
+
+.pd-star-folders-pills {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pd-star-folder-item {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: var(--r-sm, 6px);
+}
+
+.pd-star-folder-btn {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 6px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--r-sm, 6px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.pd-star-folder-btn:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.pd-star-folder-btn.active {
+  background: rgba(232, 184, 115, 0.14);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.pd-star-folder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pd-star-folder-cnt {
+  font-size: 11px;
+  color: var(--text-3);
+  flex: none;
+}
+
+.pd-star-folder-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  flex: none;
+}
+
+.pd-star-folder-item:hover .pd-star-folder-tools,
+.pd-star-folder-item:focus-within .pd-star-folder-tools,
+.pd-star-folder-item.active .pd-star-folder-tools {
+  opacity: 1;
+}
+
+.pd-star-folder-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.pd-star-folder-tool:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.pd-star-folder-tool.danger:hover {
+  color: var(--a-allin);
+}
+
+.pd-star-folder-edit {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  min-width: 0;
+}
+
+.pd-star-folder-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.pd-star-folder-del-confirm {
+  padding: 7px 8px;
+  border-radius: var(--r-sm, 6px);
+  border: 1px solid rgba(224, 96, 96, 0.38);
+  background: rgba(224, 96, 96, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pd-star-folder-del-text {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.pd-star-folder-del-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.pd-star-folder-add-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 6px 9px;
+  border: 1px dashed var(--line-2);
+  border-radius: var(--r-sm, 6px);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  cursor: pointer;
+  flex: none;
+}
+
+.pd-star-folder-add-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
 .pd-star-list-wrap {
   flex: 1 1 0;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 10px 14px;
@@ -2047,12 +2238,58 @@
 }
 
 .pd-star-note-input {
-  width: 210px;
+  width: 190px;
   max-width: 100%;
   min-width: 0;
 }
 
-@media (max-width: 720px) {
+.pd-star-row-folder-pick {
+  width: 138px;
+  max-width: 100%;
+  flex: none;
+}
+
+@media (max-width: 759px) {
+  .pd-star-layout {
+    flex-direction: column;
+  }
+  .pd-star-folders {
+    width: 100%;
+    max-width: 100%;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    overflow-y: hidden;
+    overflow-x: auto;
+    padding: 7px 10px;
+    flex: none;
+  }
+  .pd-star-folders-pills {
+    flex-direction: row;
+    align-items: center;
+    gap: 6px;
+    width: max-content;
+    max-width: none;
+  }
+  .pd-star-folder-item {
+    flex: none;
+  }
+  .pd-star-folder-btn {
+    flex: none;
+    padding: 5px 9px;
+    border-color: var(--line);
+    background: var(--bg);
+    white-space: nowrap;
+  }
+  .pd-star-folder-name {
+    max-width: 140px;
+  }
+  .pd-star-folder-tools {
+    opacity: 1;
+  }
+  .pd-star-folder-add-btn {
+    margin-top: 0;
+    white-space: nowrap;
+  }
   .pd-star-toolbar {
     padding: 8px 10px;
   }
@@ -2078,6 +2315,10 @@
     align-items: center;
     gap: 10px;
     min-width: 0;
+  }
+  .pd-star-row-folder-pick {
+    flex: 0 1 150px;
+    min-width: 110px;
   }
   .pd-star-note-input {
     flex: 1 1 140px;

@@ -647,7 +647,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             .map(sanitize_hero_rename_nick)
             .filter(|s| !s.is_empty());
 
-        let prep: Result<(u32, Arc<pd_storage::DedupReadHandle>), String> = (|| {
+        let prep: Result<(u32, Arc<pd_storage::DedupReadHandle>, Arc<HashMap<(u8, u64), pd_storage::TournamentSummaryRecord>>), String> = (|| {
             let mut db = db_arc
                 .write()
                 .map_err(|_| "db lock poisoned".to_string())?;
@@ -666,10 +666,11 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                     return Err(e.to_string());
                 }
             };
-            Ok((uid, Arc::new(prefilter)))
+            let known_sums = Arc::new(db.get_tournament_summaries_map().unwrap_or_default());
+            Ok((uid, Arc::new(prefilter), known_sums))
         })();
 
-        let (upload_id, dedup_handle) = match prep {
+        let (upload_id, dedup_handle, known_summaries) = match prep {
             Ok(v) => v,
             Err(err_msg) => {
                 if let Ok(mut st) = state.auto_import.status.lock() {
@@ -690,6 +691,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
         let db_path_cl = active_db_path.clone();
         let db_arc_cl = db_arc.clone();
         let obs = AutoImportObs::default();
+        let collector = crate::importer::SummaryCollector::new(&obs);
 
         let stream_res = stream_process_paths_with_dedup_in_dir(
             &src_paths,
@@ -701,10 +703,16 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             None,
             None,
             Some(dedup_handle),
-            &obs,
+            &collector,
             |_| {},
             |mut canonical_hands, quarantined, _prog| {
                 apply_hero_rename_to_chunk(&mut canonical_hands, rename_hero.as_deref());
+                if !known_summaries.is_empty() {
+                    crate::importer::enrich_chunk_from_summaries(
+                        &mut canonical_hands,
+                        &known_summaries,
+                    );
+                }
                 let prepared = {
                     let mut db = db_arc_cl
                         .write()
@@ -724,6 +732,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
             },
         );
 
+        let collected_sums = collector.take_summaries();
         match stream_res {
             Ok((_, fast_deduped, fast_rooms)) => {
                 let finish_res = {
@@ -734,6 +743,7 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                     if fast_deduped > 0 {
                         let _ = db.record_fast_deduped(upload_id, fast_deduped, &fast_rooms);
                     }
+                    let _ = crate::importer::finalize_import_summaries(&mut db, collected_sums);
                     let r = db.finish_streaming_upload(upload_id);
                     state.update_cached_db_meta(
                         &active_db_path,

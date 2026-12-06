@@ -417,8 +417,9 @@ impl BuiltinPreds {
     }
 }
 
-/// Clean 48 built-in core stats exposed in the public catalog, Starter Demo, and Research Compare.
-/// Uses the non-overlapping 8-seat scale (`MP` instead of `UTG+2`) with 2-max (`HU`) isolated into `RFI_HU`.
+/// Clean 52 built-in core stats exposed in the public catalog, Starter Demo/Spin, and Research Compare.
+/// Uses the non-overlapping 8-seat scale (`MP` instead of `UTG+2`) with 2-max (`HU`) isolated into `RFI_HU`,
+/// plus 4 canonical Spin/short-stack preflop stats (`OPEN_SHOVE`, `LIMP_FOLD`, `LIMP_CALL`, `LIMP_RAISE`).
 pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
     // Overview, Winrate, Showdown & Aggression (9)
     "HANDS",
@@ -456,6 +457,11 @@ pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
     "SB_FOLD_VS_OPEN",
     "SB_CALL_VS_OPEN",
     "SB_3BET_VS_OPEN",
+    // Spin & Short-Stack Preflop (4)
+    "OPEN_SHOVE",
+    "LIMP_FOLD",
+    "LIMP_CALL",
+    "LIMP_RAISE",
     // Postflop Lines (15)
     "CBET_FLOP",
     "CBET_TURN",
@@ -673,18 +679,29 @@ pub fn canonical_pack() -> StatRegistry {
     let act_fold = &p.act_fold;
     let act_bet = &p.act_bet;
 
+    let rfi_opp = Pred::and(vec![
+        Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb))),
+        Pred::Unopened,
+        cmp_gt(NumericField::ToCallBb, 0.0),
+        Pred::RaiseAvail,
+    ]);
     reg.register_plain(
         PlainStatDef::freq(
             "RFI",
             StatScope::Preflop,
-            Pred::and(vec![
-                Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb))),
-                Pred::Unopened,
-                cmp_gt(NumericField::ToCallBb, 0.0),
-                Pred::RaiseAvail,
-            ]),
+            rfi_opp.clone(),
             act_raise.clone(),
             "Raise first in: everyone before folded, Hero (non-BB) faces >=0.5bb to call and has chips for a raise (partitions into 3..9m RFI + RFI_HU).",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "OPEN_SHOVE",
+            StatScope::Preflop,
+            rfi_opp,
+            Pred::and(vec![act_raise.clone(), Pred::IsModeAllIn]),
+            "Unopened pot (first to enter), shoves all-in (works in 3-max, HU and full-ring; respects All-In mode).",
         )
         .with_group("Preflop"),
     );
@@ -803,6 +820,43 @@ pub fn canonical_pack() -> StatRegistry {
             p.limp_opp.clone(),
             act_call.clone(),
             "Any limp as first action: first in or behind other limpers (excludes blind/straddle check and all-in calls).",
+        )
+        .with_group("Preflop"),
+    );
+    let limp_vs_raise_opp = Pred::and(vec![
+        cmp_eq(NumericField::ActionNumOnStreet, 1.0),
+        cmp_ge(NumericField::NBets, 1.0),
+        cmp_gt(NumericField::ToCallBb, 0.0),
+        Pred::HeroPrevOnStreet(HeroPrevMatch::HasCall),
+        line_subseq("H.c[fL] O.r"),
+    ]);
+    reg.register_plain(
+        PlainStatDef::freq(
+            "LIMP_FOLD",
+            StatScope::Preflop,
+            limp_vs_raise_opp.clone(),
+            act_fold.clone(),
+            "Limped preflop as first action, faces an iso-raise/3-bet, folds.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "LIMP_CALL",
+            StatScope::Preflop,
+            limp_vs_raise_opp.clone(),
+            act_call.clone(),
+            "Limped preflop as first action, faces an iso-raise/3-bet, calls.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "LIMP_RAISE",
+            StatScope::Preflop,
+            Pred::and(vec![limp_vs_raise_opp, Pred::RaiseAvail]),
+            act_raise.clone(),
+            "Limped preflop as first action, faces an iso-raise, re-raises (own raise_avail denominator).",
         )
         .with_group("Preflop"),
     );
@@ -2312,7 +2366,7 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     }
 }
 
-/// Build the **48-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
+/// Build the **52-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
 pub fn core_builtin_pack() -> StatRegistry {
     let canon = canonical_pack();
     let mut core = StatRegistry::new();

@@ -3626,3 +3626,73 @@
     justify-self: end;
   }
 }
+
+/* Spins Analytics layout (KPI strip + 3-max/HU phase cards, responsive at 390px) */
+.spin-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.spin-phase-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  min-width: 0;
+}
+
+.spin-phase-card {
+  padding: 10px 12px;
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.spin-phase-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.spin-phase-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.spin-phase-metrics > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.spin-phase-metrics small {
+  font-size: 11px;
+}
+
+.spin-phase-metrics b {
+  font-size: 14px;
+  font-weight: 720;
+}
+
+@media (max-width: 1120px) {
+  .spin-kpi-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .spin-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .spin-phase-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .spin-phase-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

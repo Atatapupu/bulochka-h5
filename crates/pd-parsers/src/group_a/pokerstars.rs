@@ -16,7 +16,9 @@ use crate::group_a::ps_common::{
     parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
     split_actor_space, StreetProgression,
 };
-use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
+use crate::tournament_meta::{
+    detect_tournament_format_canonical, is_pokerstars_spin_and_go, parse_tournament_buyin,
+};
 use crate::RoomParser;
 
 pub struct PokerStarsParser;
@@ -728,6 +730,8 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         }
     }
 
+    let total_seated_chips: i128 = seats.iter().map(|s| s.starting_stack as i128).sum();
+
     // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
     let active_seats: Vec<RawSeat> = seats
         .into_iter()
@@ -743,13 +747,25 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     }
 
     let has_bounty = active_seats.iter().any(|s| s.bounty > 0);
-    let format = if is_tournament {
+    let mut format = if is_tournament {
         detect_tournament_format_canonical(room, &title, "", has_bounty, bounty_pool_cents)
     } else if is_zoom_header {
         GameFormat::SnapZoom
     } else {
         GameFormat::Cash
     };
+    if format == GameFormat::Mtt
+        && is_pokerstars_spin_and_go(
+            room,
+            rest,
+            &table_name,
+            table_max,
+            tournament_id.as_deref(),
+            total_seated_chips,
+        )
+    {
+        format = GameFormat::BlastSpin;
+    }
 
     Ok(RawParsedHand {
         room,

@@ -4445,15 +4445,33 @@ mod tests {
         let cfg_s = cfg_path.display().to_string();
 
         unsafe {
-            // 1. Catalog before any custom stat: ONLY the 48 canonical built-in stats (zero legacy overlaps/slop)
+            // 1. Catalog before any custom stat: ONLY the canonical built-in stats (`CORE_BUILTIN_STAT_IDS`, zero legacy overlaps/slop)
             let cat0 = take_json(pd_stats_catalog_json(
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
             assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 82);
             let cat0_stats = cat0["stats"].as_array().unwrap();
-            assert_eq!(cat0_stats.len(), 48, "expected 48 canonical core stats, got {}", cat0_stats.len());
-            for expected in ["VPIP", "RFI_MP", "RFI_HU", "PROBE_RIVER", "FLOAT_RIVER", "COLD_CALL", "AFQ"] {
+            assert_eq!(
+                cat0_stats.len(),
+                CORE_BUILTIN_STAT_IDS.len(),
+                "expected {} canonical core stats, got {}",
+                CORE_BUILTIN_STAT_IDS.len(),
+                cat0_stats.len()
+            );
+            for expected in [
+                "VPIP",
+                "RFI_MP",
+                "RFI_HU",
+                "PROBE_RIVER",
+                "FLOAT_RIVER",
+                "COLD_CALL",
+                "AFQ",
+                "OPEN_SHOVE",
+                "LIMP_FOLD",
+                "LIMP_CALL",
+                "LIMP_RAISE",
+            ] {
                 assert!(
                     cat0_stats.iter().any(|s| s["id"] == expected),
                     "{expected} expected in pd_stats_catalog_json"

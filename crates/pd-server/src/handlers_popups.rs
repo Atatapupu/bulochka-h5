@@ -802,16 +802,183 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
     }
 }
 
-pub async fn create_starter_popup(
-    State(state): State<Arc<AppState>>,
+pub(crate) fn build_starter_spin_popup() -> ImportedPopup {
+    let mut p1_cells = vec![
+        starter_text(0, 0, 2, "Summary", true),
+        starter_text(0, 3, 2, "Spin Open / Limp", true),
+        starter_text(0, 6, 2, "3-Bet / Iso", true),
+        starter_text(0, 9, 2, "Blind Defense (3m)", true),
+    ];
+
+    let summary_rows = [
+        ("Hands", "HANDS", Some("count")),
+        ("VPIP", "VPIP", None),
+        ("PFR", "PFR", None),
+        ("bb/100", "BB_PER_100", Some("bb_per_100")),
+        ("EV bb/100", "EV_BB_PER_100", Some("ev_bb_per_100")),
+        ("WWSF", "WWSF", None),
+        ("WTSD", "WTSD", None),
+        ("W$SD", "WSD", None),
+        ("AFq", "AFQ", None),
+    ];
+    for (idx, (lbl, sid, metric)) in summary_rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p1_cells.push(starter_text(r, 0, 1, lbl, false));
+        p1_cells.push(starter_stat(r, 1, sid, *metric));
+    }
+
+    let spin_preflop_rows = [
+        ("RFI Total", "RFI"),
+        ("RFI BTN (3m)", "RFI_BTN"),
+        ("RFI SB (3m)", "RFI_SB"),
+        ("RFI HU (2m)", "RFI_HU"),
+        ("Open Shove", "OPEN_SHOVE"),
+        ("Limp", "LIMP"),
+        ("Limp-Fold", "LIMP_FOLD"),
+        ("Limp-Call", "LIMP_CALL"),
+        ("Limp-Raise", "LIMP_RAISE"),
+    ];
+    for (idx, (lbl, sid)) in spin_preflop_rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p1_cells.push(starter_text(r, 3, 1, lbl, false));
+        p1_cells.push(starter_stat(r, 4, sid, None));
+    }
+
+    let spots_rows = [
+        ("Iso Raise", "ISO_RAISE"),
+        ("Cold Call", "COLD_CALL"),
+        ("3-Bet", "THREEBET"),
+        ("Squeeze", "SQUEEZE"),
+        ("Fold to 3B", "FOLD_TO_3BET"),
+        ("Call 3-Bet", "CALL_3BET"),
+        ("4-Bet", "FOURBET"),
+    ];
+    for (idx, (lbl, sid)) in spots_rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p1_cells.push(starter_text(r, 6, 1, lbl, false));
+        p1_cells.push(starter_stat(r, 7, sid, None));
+    }
+
+    let blind_defense = [
+        ("BB Fold vs Open", "BB_FOLD_VS_OPEN"),
+        ("BB Call vs Open", "BB_CALL_VS_OPEN"),
+        ("BB 3B vs Open", "BB_3BET_VS_OPEN"),
+        ("SB Fold vs Open", "SB_FOLD_VS_OPEN"),
+        ("SB Call vs Open", "SB_CALL_VS_OPEN"),
+        ("SB 3B vs Open", "SB_3BET_VS_OPEN"),
+    ];
+    for (idx, (lbl, sid)) in blind_defense.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p1_cells.push(starter_text(r, 9, 1, lbl, false));
+        p1_cells.push(starter_stat(r, 10, sid, None));
+    }
+
+    let mut p2_cells = vec![
+        starter_text(0, 0, 2, "Aggressor", true),
+        starter_text(0, 3, 2, "vs C-Bet", true),
+        starter_text(0, 6, 2, "Lead / Probe / Float / XR", true),
+    ];
+
+    let aggr_rows = [
+        ("CBet Flop", "CBET_FLOP"),
+        ("CBet Turn", "CBET_TURN"),
+        ("CBet River", "CBET_RIVER"),
+        ("Delayed CBet Turn", "DELAYED_CBET_TURN"),
+    ];
+    for (idx, (lbl, sid)) in aggr_rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p2_cells.push(starter_text(r, 0, 1, lbl, false));
+        p2_cells.push(starter_stat(r, 1, sid, None));
+    }
+
+    let vs_cbet_rows = [
+        ("Fold vs CBet F", "FOLD_TO_CBET_FLOP"),
+        ("Call vs CBet F", "CALL_CBET_FLOP"),
+        ("Raise vs CBet F", "RAISE_CBET_FLOP"),
+        ("Fold vs CBet T", "FOLD_TO_CBET_TURN"),
+        ("Fold vs CBet R", "FOLD_TO_CBET_RIVER"),
+    ];
+    for (idx, (lbl, sid)) in vs_cbet_rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p2_cells.push(starter_text(r, 3, 1, lbl, false));
+        p2_cells.push(starter_stat(r, 4, sid, None));
+    }
+
+    let line_rows = [
+        ("Donk Flop", "DONK_FLOP"),
+        ("Probe Turn", "PROBE_TURN"),
+        ("Probe River", "PROBE_RIVER"),
+        ("Float Turn", "FLOAT_TURN"),
+        ("Float River", "FLOAT_RIVER"),
+        ("Check-Raise Flop", "CHECK_RAISE_FLOP"),
+    ];
+    for (idx, (lbl, sid)) in line_rows.iter().enumerate() {
+        let r = (idx + 1) as u32;
+        p2_cells.push(starter_text(r, 6, 1, lbl, false));
+        p2_cells.push(starter_stat(r, 7, sid, None));
+    }
+
+    ImportedPopup {
+        source_format: "starter_oss".to_string(),
+        id: "starter-spin".to_string(),
+        source_id: None,
+        name: "Starter Spin (3-max & HU)".to_string(),
+        description: Some(
+            "Clean 2-page starter popup tailored for 3-max & HU Spin/BLAST (Open Shove, Limp-Fold/Call/Raise, 3-max vs HU RFI, Postflop Lines)."
+                .to_string(),
+        ),
+        is_hud: false,
+        was_encrypted: false,
+        layout_version: pd_h2n::CURRENT_POPUP_LAYOUT_VERSION,
+        tabs_placement: pd_h2n::PopupTabsPlacement::TopLeft,
+        group_tabs_placement: BTreeMap::new(),
+        tab_dividers_before: Vec::new(),
+        pages: vec![
+            ImportedPage {
+                id: "starter_spin_preflop".to_string(),
+                title: "Preflop (3-max & HU)".to_string(),
+                path: "Preflop (3-max & HU)".to_string(),
+                tab_id: 1,
+                rows: 10,
+                cols: 11,
+                background: None,
+                theme: None,
+                layout: None,
+                panels: Vec::new(),
+                cells: p1_cells,
+            },
+            ImportedPage {
+                id: "starter_spin_postflop".to_string(),
+                title: "Postflop".to_string(),
+                path: "Postflop".to_string(),
+                tab_id: 2,
+                rows: 7,
+                cols: 8,
+                background: None,
+                theme: None,
+                layout: None,
+                panels: Vec::new(),
+                cells: p2_cells,
+            },
+        ],
+        filters: BTreeMap::new(),
+        expressions: BTreeMap::new(),
+        sub_popups: BTreeMap::new(),
+        missing_filter_ids: Vec::new(),
+        missing_expression_ids: Vec::new(),
+        missing_template_ids: Vec::new(),
+    }
+}
+
+async fn install_starter_popup(
+    state: Arc<AppState>,
+    popup: ImportedPopup,
 ) -> ApiResult<Json<PopupListItemDto>> {
-    let state_cl = state.clone();
     let dto = tokio::task::spawn_blocking(move || -> ApiResult<PopupListItemDto> {
-        let popup = build_open_source_starter_popup();
         let page_count = popup.pages.len();
         let layout_json = serde_json::to_string(&popup)?;
         let rec = {
-            let mut cfg = state_cl
+            let mut cfg = state
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
@@ -826,7 +993,7 @@ pub async fn create_starter_popup(
             }
             cfg.upsert_popup(&popup.name, "starter", &layout_json, "{}")?
         };
-        state_cl.invalidate_popup_caches();
+        state.invalidate_popup_caches();
         Ok(PopupListItemDto {
             popup_id: rec.popup_id,
             name: rec.name,
@@ -842,6 +1009,18 @@ pub async fn create_starter_popup(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(dto))
+}
+
+pub async fn create_starter_popup(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<PopupListItemDto>> {
+    install_starter_popup(state, build_open_source_starter_popup()).await
+}
+
+pub async fn create_starter_spin_popup(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<PopupListItemDto>> {
+    install_starter_popup(state, build_starter_spin_popup()).await
 }
 
 // ============================================================================

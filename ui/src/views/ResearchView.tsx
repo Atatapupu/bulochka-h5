@@ -47,12 +47,13 @@ import { ErrorBoundary } from '../components/ErrorBoundary';
 import { BulochkaVychitkaPanel } from '../components/bulochka/BulochkaVychitkaPanel';
 import { ResearchCompareMatrix } from '../components/research/ResearchCompareMatrix';
 import { PotsReportPanel } from '../components/research/PotsReportPanel';
+import { SpinReportPanel } from '../components/research/SpinReportPanel';
 import { ResearchFolderTree } from '../components/research/ResearchFolderTree';
 import { ReportCanvas, ReportDisplayToggles } from '../components/research/ReportCanvas';
 import { useI18n } from '../i18n';
 import { FieldScreeningPanel, PlayerSimilarityPanel } from './AntiFraudView';
 
-type ResearchInnerTab = 'scripts' | 'pots' | 'compare' | 'antifraud' | 'vychitka';
+type ResearchInnerTab = 'scripts' | 'pots' | 'spins' | 'compare' | 'antifraud' | 'vychitka';
 type AntiFraudSubTab = 'screening' | 'similarity';
 
 const AGENT_GUIDE_REL_PATH = 'docs/AGENT-RESEARCH-AND-STATS-GUIDE.md';
@@ -71,6 +72,7 @@ interface ResearchViewProps {
   subject: SubjectSpec;
   subjectLabel: string;
   filter: FilterSpec | null;
+  isSpinScope?: boolean;
   bulochkaStatus?: BulochkaStatusDto | null;
   pendingInnerTab?: ResearchInnerTab | null;
   onConsumedPendingInnerTab?: () => void;
@@ -84,6 +86,8 @@ interface ResearchViewProps {
   onOpenStudySet?: (setId: string, mode: 'study_all' | 'mistakes') => void;
   onBulochkaChanged?: () => void;
   onOpenSettings?: () => void;
+  onOpenGraph?: () => void;
+  onOpenStarterSpinPopup?: () => Promise<void> | void;
   onOpenHand: OpenHandFn;
   onPresetsChanged?: () => void;
   onSubjectsChanged?: () => Promise<void>;
@@ -128,6 +132,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   subject,
   subjectLabel,
   filter,
+  isSpinScope = false,
   bulochkaStatus = null,
   pendingInnerTab = null,
   onConsumedPendingInnerTab,
@@ -141,6 +146,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   onOpenStudySet,
   onBulochkaChanged,
   onOpenSettings,
+  onOpenGraph,
+  onOpenStarterSpinPopup,
   onOpenHand,
   onPresetsChanged,
   onSubjectsChanged,
@@ -150,8 +157,10 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const trRef = useRef(tr);
   trRef.current = tr;
   const loadRunsSeqRef = useRef(0);
-  const [innerTab, setInnerTab] = useState<ResearchInnerTab>('scripts');
+  const [innerTab, setInnerTab] = useState<ResearchInnerTab>(isSpinScope ? 'spins' : 'scripts');
   const [potsMounted, setPotsMounted] = useState(false);
+  const [spinsMounted, setSpinsMounted] = useState(isSpinScope);
+  const prevSpinScopeRef = useRef(isSpinScope);
   const [loadedPotsPreset, setLoadedPotsPreset] = useState<{
     id: number;
     name: string;
@@ -167,7 +176,18 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     if (innerTab === 'pots' && !potsMounted) {
       setPotsMounted(true);
     }
-  }, [innerTab, vychitkaMounted, potsMounted]);
+    if (innerTab === 'spins' && !spinsMounted) {
+      setSpinsMounted(true);
+    }
+  }, [innerTab, vychitkaMounted, potsMounted, spinsMounted]);
+
+  useEffect(() => {
+    if (!prevSpinScopeRef.current && isSpinScope && !pendingInnerTab) {
+      setSpinsMounted(true);
+      setInnerTab('spins');
+    }
+    prevSpinScopeRef.current = isSpinScope;
+  }, [isSpinScope, pendingInnerTab]);
 
   useEffect(() => {
     if (pendingInnerTab) {
@@ -177,6 +197,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       }
       if (pendingInnerTab === 'pots') {
         setPotsMounted(true);
+      }
+      if (pendingInnerTab === 'spins') {
+        setSpinsMounted(true);
       }
       onConsumedPendingInnerTab?.();
     }
@@ -558,7 +581,6 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     if (
       !approveSha256 &&
       preset.kind === 'script' &&
-      !preset.script_exists &&
       preset.has_embedded_code &&
       preset.embedded_code_trusted === false
     ) {
@@ -927,6 +949,18 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           <button
             type="button"
             role="tab"
+            aria-selected={innerTab === 'spins'}
+            aria-pressed={innerTab === 'spins'}
+            onClick={() => {
+              setSpinsMounted(true);
+              setInnerTab('spins');
+            }}
+          >
+            {tr('Спины (cEV)', 'Spins (cEV)')}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={innerTab === 'compare'}
             aria-pressed={innerTab === 'compare'}
             onClick={() => setInnerTab('compare')}
@@ -1005,6 +1039,29 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               void loadScriptPresets();
               onPresetsChanged?.();
             }}
+            onNotify={onNotify}
+          />
+        </div>
+      ) : null}
+
+      {/* INNER TAB: Dedicated Spins Analytics (`cEV/game`, 3-way vs HU, Multipliers, $ ROI, Stack Brackets) */}
+      {spinsMounted ? (
+        <div
+          className="pots-tab-slot"
+          style={{
+            display: innerTab === 'spins' ? 'flex' : 'none',
+          }}
+        >
+          <SpinReportPanel
+            dbKey={dbKey}
+            subjectReady={subjectReady}
+            totalHands={totalHands}
+            subject={subject}
+            subjectLabel={subjectLabel}
+            filter={filter}
+            onOpenHand={onOpenHand}
+            onOpenGraph={onOpenGraph}
+            onOpenStarterSpinPopup={onOpenStarterSpinPopup}
             onNotify={onNotify}
           />
         </div>
@@ -2051,6 +2108,12 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               }}
             >
               SHA-256: {scriptApprovalModal.codeInfo.sha256}
+              {scriptApprovalModal.codeInfo.default_args?.length ? (
+                <div style={{ marginTop: 4 }}>
+                  {tr('Аргументы: ', 'Args: ')}
+                  {JSON.stringify(scriptApprovalModal.codeInfo.default_args)}
+                </div>
+              ) : null}
             </div>
             <pre
               className="mono"

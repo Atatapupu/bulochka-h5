@@ -6994,8 +6994,8 @@ mod tests {
     #[test]
     fn v5064_core_builtin_pack_is_clean_48_stats_with_mp_and_hu_isolation() {
         let core = core_builtin_pack();
-        assert_eq!(core.len(), 48);
-        assert_eq!(CORE_BUILTIN_STAT_IDS.len(), 48);
+        assert_eq!(core.len(), 52);
+        assert_eq!(CORE_BUILTIN_STAT_IDS.len(), 52);
         for &id in CORE_BUILTIN_STAT_IDS {
             assert!(is_core_builtin_stat_id(id), "expected {id} in CORE_BUILTIN_STAT_IDS");
             assert!(core.get(id).is_some(), "missing {id} in core_builtin_pack()");
@@ -7004,6 +7004,10 @@ mod tests {
         for required in [
             "RFI_MP",
             "RFI_HU",
+            "OPEN_SHOVE",
+            "LIMP_FOLD",
+            "LIMP_CALL",
+            "LIMP_RAISE",
             "AFQ",
             "COLD_CALL",
             "ISO_RAISE",
@@ -7599,6 +7603,195 @@ mod tests {
         })
         .unwrap();
         assert_eq!(mp_spec_def.opp, Pred::HeroPosIn(pos_bit(Position::Utg2)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5066_spin_builtin_stats_open_shove_and_limp_responses() {
+        let dir = temp_db_dir("pd_stats_v5066_spin_stats");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        // 1) 3-max BTN open-shoves 10bb -> OPEN_SHOVE=1/1, RFI=1/1; SB/BB fold
+        let h_open_shove = mk_hand(
+            "spin_open_shove",
+            1_747_000_001,
+            Room::PokerStars,
+            GameFormat::BlastSpin,
+            bb,
+            vec![
+                seat(1, "SpinHero", 100_000, "As Ah"),
+                seat(2, "OppSb", 100_000, ""),
+                seat(3, "OppBb", 100_000, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    is_allin_marked: true,
+                    ..RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 100_000)
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 90_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 25_000),
+            ],
+            "",
+            0,
+        );
+
+        // 2) HU SB limps 25bb -> BB iso-raises to 3.5bb -> SB folds (LIMP_FOLD=1/1, LIMP_CALL=0/1, LIMP_RAISE=0/1)
+        let h_limp_fold = mk_hand(
+            "spin_limp_fold",
+            1_747_000_002,
+            Room::PokerStars,
+            GameFormat::BlastSpin,
+            bb,
+            vec![
+                seat(1, "SpinHero", 250_000, "Kc 8d"),
+                seat(2, "OppBb2", 250_000, ""),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 5_000),
+                raise_ev(2, Street::Preflop, 35_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, 20_000),
+            ],
+            "",
+            0,
+        );
+
+        // 3) 3-max BTN limps -> BB iso-shoves ALL-IN covering BTN (Hero cannot raise!) -> BTN calls.
+        //    Must count LIMP_CALL (+opp & +act), NOT dilute LIMP_RAISE opp (RaiseAvail == false)!
+        let h_limp_call_vs_jam = mk_hand(
+            "spin_limp_call_jam",
+            1_747_000_003,
+            Room::PokerStars,
+            GameFormat::BlastSpin,
+            bb,
+            vec![
+                seat(1, "SpinHero", 120_000, "Ad Qh"),
+                seat(2, "OppSb3", 120_000, ""),
+                seat(3, "OppBb3", 200_000, "9s 9c"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 10_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent {
+                    is_allin_marked: true,
+                    ..RawEvent::simple(3, Street::Preflop, ActionKind::Raise, 190_000)
+                },
+                RawEvent {
+                    is_allin_marked: true,
+                    ..RawEvent::simple(1, Street::Preflop, ActionKind::Call, 110_000)
+                },
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, 80_000),
+                RawEvent::simple(1, Street::River, ActionKind::Collect, 245_000),
+            ],
+            "Ah Kd 7c 4s 2d",
+            0,
+        );
+
+        // 4) Cold-call open raise then fold to squeeze/3-bet MUST NOT count as LIMP_FOLD!
+        let h_cc_fold = mk_hand(
+            "spin_cc_fold",
+            1_747_000_004,
+            Room::PokerStars,
+            GameFormat::BlastSpin,
+            bb,
+            vec![
+                seat(1, "BtnOpen", 250_000, ""),
+                seat(2, "SpinHero", 250_000, "Jd Ts"),
+                seat(3, "BbSqueeze", 250_000, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                raise_ev(1, Street::Preflop, 25_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, 20_000),
+                raise_ev(3, Street::Preflop, 90_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, 65_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, 75_000),
+            ],
+            "",
+            0,
+        );
+
+        // 5) 3-max BTN limps -> BB raises non-allin -> BTN limp-raises!
+        let h_limp_raise = mk_hand(
+            "spin_limp_raise",
+            1_747_000_005,
+            Room::PokerStars,
+            GameFormat::BlastSpin,
+            bb,
+            vec![
+                seat(1, "SpinHero", 250_000, "Ac As"),
+                seat(2, "OppSb5", 250_000, ""),
+                seat(3, "OppBb5", 250_000, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 10_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(3, Street::Preflop, 35_000),
+                RawEvent {
+                    is_allin_marked: true,
+                    ..RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 240_000)
+                },
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 215_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 75_000),
+            ],
+            "",
+            0,
+        );
+
+        db.ingest_hands(
+            "spin_stats.txt",
+            vec![h_open_shove, h_limp_fold, h_limp_call_vs_jam, h_cc_fold, h_limp_raise],
+            vec![],
+        )
+        .unwrap();
+        let pid = db
+            .list_players(None, Some("SpinHero"), 10, 0)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.name == "SpinHero")
+            .unwrap()
+            .player_id;
+
+        let reg = core_builtin_pack();
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(pid),
+            &QueryFilter::new(),
+            &["RFI", "OPEN_SHOVE", "LIMP", "LIMP_FOLD", "LIMP_CALL", "LIMP_RAISE"],
+        )
+        .unwrap();
+        // Hero had 4 unopened/limp decision spots:
+        // h_open_shove: BTN unopened -> RFI(1/1), OPEN_SHOVE(1/1)
+        // h_limp_fold: HU SB unopened -> RFI(0/1), OPEN_SHOVE(0/1), LIMP(1/1)
+        // h_limp_call_vs_jam: BTN unopened -> RFI(0/1), OPEN_SHOVE(0/1), LIMP(1/1)
+        // h_limp_raise: BTN unopened -> RFI(0/1), OPEN_SHOVE(0/1), LIMP(1/1)
+        // h_cc_fold: NOT unopened (faced open), NOT limp!
+        assert_eq!((res["RFI"].opps, res["RFI"].actions), (4, 1));
+        assert_eq!((res["OPEN_SHOVE"].opps, res["OPEN_SHOVE"].actions), (4, 1));
+        assert_eq!((res["LIMP"].opps, res["LIMP"].actions), (4, 3));
+        assert_eq!((res["LIMP_FOLD"].opps, res["LIMP_FOLD"].actions), (3, 1));
+        assert_eq!((res["LIMP_CALL"].opps, res["LIMP_CALL"].actions), (3, 1));
+        // Iso-shove hand excluded from LIMP_RAISE denominator -> only 2 opps (h_limp_fold, h_limp_raise)
+        assert_eq!((res["LIMP_RAISE"].opps, res["LIMP_RAISE"].actions), (2, 1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

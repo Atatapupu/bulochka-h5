@@ -37,6 +37,7 @@ import type {
   CustomStatDto,
   DatabaseInfo,
   DatabasesResponse,
+  DeleteStarredFolderResponse,
   DetectedRoomFolderDto,
   ExportConfigResponse,
   FilterSpec,
@@ -52,6 +53,7 @@ import type {
   ImportReceipt,
   ListStudySetsResponse,
   ListVychitkaMistakesResponse,
+  MoveStarredHandsResponse,
   PlayerGraphResponse,
   PlayerMarkDto,
   PlayerMarkKind,
@@ -93,10 +95,14 @@ import type {
   ScanH2nAliasesResponse,
   ScriptRunResponse,
   SizingBucketsConfig,
+  SpinAnalyticsReport,
+  SpinReportRequest,
   StartBrowserAuthResponse,
   StartStudySetRequest,
   StartStudySetResponse,
   StartVychitkaResponse,
+  StarredFolderMutationResponse,
+  StarredFoldersListResponse,
   StarredHandIdsResponse,
   StarredHandUpsertResponse,
   StarredHandsListResponse,
@@ -313,6 +319,11 @@ export const api = {
       method: 'POST',
     }),
 
+  createStarterSpinPopup: () =>
+    requestJson<PopupSummaryDto>('/api/popups/starter-spin', {
+      method: 'POST',
+    }),
+
   /* 2. Import, Uploads, Rollback, Compaction & Quarantine */
   importHands: (path: string, storeRawText = true, paths?: string[], renameHeroTo?: string | null) =>
     requestJson<ImportReceipt>('/api/import', {
@@ -438,6 +449,13 @@ export const api = {
     signal?: AbortSignal
   ) =>
     requestJson<PlayerGraphResponse>('/api/players/graph', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  getSpinReport: (payload: SpinReportRequest, signal?: AbortSignal) =>
+    requestJson<SpinAnalyticsReport>('/api/research/spin-report', {
       method: 'POST',
       body: JSON.stringify(payload),
       signal,
@@ -666,19 +684,55 @@ export const api = {
   listStarredHandIds: (signal?: AbortSignal) =>
     requestJson<StarredHandIdsResponse>('/api/hands/starred/ids', { signal }),
 
-  listStarredHands: (limit = 500, offset = 0, signal?: AbortSignal) =>
+  listStarredHands: (
+    limit = 500,
+    offset = 0,
+    opts?: { folderId?: number | null; unfiled?: boolean },
+    signal?: AbortSignal
+  ) =>
     requestJson<StarredHandsListResponse>(
-      `/api/hands/starred${buildQuery({ limit, offset })}`,
+      `/api/hands/starred${buildQuery({
+        limit,
+        offset,
+        folder_id: opts?.unfiled ? undefined : opts?.folderId,
+        unfiled: opts?.unfiled ? true : undefined,
+      })}`,
       { signal }
     ),
 
   upsertStarredHand: (
     handUid: number,
-    payload: { target_player_id?: number | null; note?: string | null }
+    payload: { target_player_id?: number | null; note?: string | null; folder_id?: number | null }
   ) =>
     requestJson<StarredHandUpsertResponse>(`/api/hands/${handUid}/star`, {
       method: 'PUT',
       body: JSON.stringify(payload),
+    }),
+
+  listStarredFolders: (signal?: AbortSignal) =>
+    requestJson<StarredFoldersListResponse>('/api/hands/starred/folders', { signal }),
+
+  createStarredFolder: (name: string, color?: string) =>
+    requestJson<StarredFolderMutationResponse>('/api/hands/starred/folders', {
+      method: 'POST',
+      body: JSON.stringify({ name, color: color ?? '' }),
+    }),
+
+  renameStarredFolder: (folderId: number, name: string, color?: string) =>
+    requestJson<StarredFolderMutationResponse>(`/api/hands/starred/folders/${folderId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(color === undefined ? { name } : { name, color }),
+    }),
+
+  deleteStarredFolder: (folderId: number) =>
+    requestJson<DeleteStarredFolderResponse>(`/api/hands/starred/folders/${folderId}`, {
+      method: 'DELETE',
+    }),
+
+  moveStarredHands: (handUids: number[], folderId: number | null) =>
+    requestJson<MoveStarredHandsResponse>('/api/hands/starred/move', {
+      method: 'POST',
+      body: JSON.stringify({ hand_uids: handUids, folder_id: folderId }),
     }),
 
   deleteStarredHand: (handUid: number) =>

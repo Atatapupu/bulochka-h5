@@ -16,7 +16,7 @@ use pd_model::{
     Currency, EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room, Street,
 };
 use pd_stats::canonical_table_position;
-use pd_storage::{Database, HandBookmarkRecord, StoredHand};
+use pd_storage::{Database, HandBookmarkFolderRecord, HandBookmarkRecord, StoredHand};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1407,13 +1407,101 @@ fn normalize_star_note(raw: &str) -> String {
     raw.trim().chars().take(MAX_STAR_NOTE_CHARS).collect()
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+fn map_folder_storage_err(err: pd_storage::StorageError) -> ApiError {
+    match &err {
+        pd_storage::StorageError::InvalidIndex(msg) => {
+            if msg.contains("already exists") {
+                ApiError::conflict("Папка с таким именем уже существует")
+            } else {
+                ApiError::bad_request(msg.clone())
+            }
+        }
+        pd_storage::StorageError::Sqlite(sql_err) => {
+            let msg = sql_err.to_string();
+            if msg.contains("UNIQUE constraint") {
+                ApiError::conflict("Папка с таким именем уже существует")
+            } else {
+                ApiError::from(err)
+            }
+        }
+        _ => ApiError::from(err),
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HandBookmarkFolderDto {
+    pub folder_id: i64,
+    pub name: String,
+    pub color: String,
+    pub count: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl HandBookmarkFolderDto {
+    fn from_record(r: HandBookmarkFolderRecord, count: usize) -> Self {
+        Self {
+            folder_id: r.folder_id,
+            name: r.name,
+            color: r.color,
+            count,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
+}
+
+fn build_folders_snapshot(
+    db: &Database,
+    all_bookmarks: &[HandBookmarkRecord],
+) -> ApiResult<(Vec<HandBookmarkFolderDto>, HashMap<i64, String>, usize, usize)> {
+    let raw_folders = db.list_hand_bookmark_folders()?;
+    let mut folders = Vec::with_capacity(raw_folders.len());
+    let mut names = HashMap::with_capacity(raw_folders.len());
+    for (rec, count) in raw_folders {
+        names.insert(rec.folder_id, rec.name.clone());
+        folders.push(HandBookmarkFolderDto::from_record(rec, count));
+    }
+    let total_all = all_bookmarks.len();
+    let unfiled_count = all_bookmarks
+        .iter()
+        .filter(|b| b.folder_id.is_none_or(|fid| !names.contains_key(&fid)))
+        .count();
+    Ok((folders, names, unfiled_count, total_all))
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct HandBookmarkDto {
     pub hand_uid: u64,
     pub target_player_id: Option<u64>,
     pub note: String,
+    pub folder_id: Option<i64>,
+    pub folder_name: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl HandBookmarkDto {
+    fn from_record(r: HandBookmarkRecord, folder_names: &HashMap<i64, String>) -> Self {
+        let folder_name = r.folder_id.and_then(|fid| folder_names.get(&fid).cloned());
+        Self {
+            hand_uid: r.hand_uid,
+            target_player_id: r.target_player_id,
+            note: r.note,
+            folder_id: r.folder_id,
+            folder_name,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+        }
+    }
 }
 
 impl From<HandBookmarkRecord> for HandBookmarkDto {
@@ -1422,6 +1510,8 @@ impl From<HandBookmarkRecord> for HandBookmarkDto {
             hand_uid: r.hand_uid,
             target_player_id: r.target_player_id,
             note: r.note,
+            folder_id: r.folder_id,
+            folder_name: None,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -1431,6 +1521,9 @@ impl From<HandBookmarkRecord> for HandBookmarkDto {
 #[derive(Serialize)]
 pub struct StarredHandIdsResponse {
     pub count: usize,
+    pub total_all: usize,
+    pub unfiled_count: usize,
+    pub folders: Vec<HandBookmarkFolderDto>,
     pub items: Vec<HandBookmarkDto>,
 }
 
@@ -1440,6 +1533,10 @@ pub struct StarredHandsQuery {
     pub limit: Option<usize>,
     #[serde(default)]
     pub offset: Option<usize>,
+    #[serde(default)]
+    pub folder_id: Option<i64>,
+    #[serde(default)]
+    pub unfiled: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -1447,6 +1544,8 @@ pub struct StarredHandItemDto {
     pub hand_uid: u64,
     pub target_player_id: Option<u64>,
     pub note: String,
+    pub folder_id: Option<i64>,
+    pub folder_name: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub room: String,
@@ -1468,6 +1567,9 @@ pub struct StarredHandItemDto {
 #[derive(Serialize)]
 pub struct StarredHandsListResponse {
     pub total: usize,
+    pub total_all: usize,
+    pub unfiled_count: usize,
+    pub folders: Vec<HandBookmarkFolderDto>,
     pub stale_count: usize,
     pub items: Vec<StarredHandItemDto>,
 }
@@ -1478,12 +1580,66 @@ pub struct UpsertStarredHandRequest {
     pub target_player_id: Option<u64>,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub folder_id: Option<Option<i64>>,
 }
 
 #[derive(Serialize)]
 pub struct StarredHandUpsertResponse {
     pub bookmark: HandBookmarkDto,
     pub total_starred: usize,
+}
+
+#[derive(Serialize)]
+pub struct StarredFoldersListResponse {
+    pub total_all: usize,
+    pub unfiled_count: usize,
+    pub folders: Vec<HandBookmarkFolderDto>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateStarredFolderRequest {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct StarredFolderMutationResponse {
+    pub folder: HandBookmarkFolderDto,
+    pub total_all: usize,
+    pub unfiled_count: usize,
+    pub folders: Vec<HandBookmarkFolderDto>,
+}
+
+#[derive(Deserialize)]
+pub struct RenameStarredFolderRequest {
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DeleteStarredFolderResponse {
+    pub deleted: bool,
+    pub total_all: usize,
+    pub unfiled_count: usize,
+    pub folders: Vec<HandBookmarkFolderDto>,
+}
+
+#[derive(Deserialize)]
+pub struct MoveStarredHandsRequest {
+    pub hand_uids: Vec<u64>,
+    #[serde(default)]
+    pub folder_id: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub struct MoveStarredHandsResponse {
+    pub moved: usize,
+    pub total_all: usize,
+    pub unfiled_count: usize,
+    pub folders: Vec<HandBookmarkFolderDto>,
 }
 
 #[derive(Serialize)]
@@ -1515,23 +1671,28 @@ pub async fn list_starred_hand_ids(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<StarredHandIdsResponse>> {
     let (_p, db_arc) = state.active_db()?;
-    let items = tokio::task::spawn_blocking(move || -> ApiResult<Vec<HandBookmarkDto>> {
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandIdsResponse> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        Ok(db
-            .list_hand_bookmarks()?
+        let all = db.list_hand_bookmarks()?;
+        let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        let items: Vec<HandBookmarkDto> = all
             .into_iter()
-            .map(HandBookmarkDto::from)
-            .collect())
+            .map(|r| HandBookmarkDto::from_record(r, &names))
+            .collect();
+        Ok(StarredHandIdsResponse {
+            count: items.len(),
+            total_all,
+            unfiled_count,
+            folders,
+            items,
+        })
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(StarredHandIdsResponse {
-        count: items.len(),
-        items,
-    }))
+    Ok(Json(resp))
 }
 
 pub async fn list_starred_hands(
@@ -1541,18 +1702,33 @@ pub async fn list_starred_hands(
     let (_p, db_arc) = state.active_db()?;
     let limit = q.limit.unwrap_or(500).clamp(1, MAX_STAR_FETCH_LIMIT);
     let offset = q.offset.unwrap_or(0);
+    let filter_unfiled = q.unfiled.unwrap_or(false);
+    let filter_folder_id = if filter_unfiled { None } else { q.folder_id };
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandsListResponse> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let all = db.list_hand_bookmarks()?;
-        let total = all.len();
+        let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        let filtered: Vec<HandBookmarkRecord> = all
+            .into_iter()
+            .filter(|b| {
+                if filter_unfiled {
+                    b.folder_id.is_none_or(|fid| !names.contains_key(&fid))
+                } else if let Some(fid) = filter_folder_id {
+                    b.folder_id == Some(fid)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        let total = filtered.len();
         let start = offset.min(total);
         let mut stale_count = 0usize;
         let mut items = Vec::with_capacity(limit.min(total.saturating_sub(start)));
 
-        for b in all.into_iter().skip(start).take(limit) {
+        for b in filtered.into_iter().skip(start).take(limit) {
             let Some(stored) = db.get_hand_by_uid(b.hand_uid)? else {
                 stale_count += 1;
                 continue;
@@ -1562,11 +1738,14 @@ pub async fn list_starred_hands(
             let format = GameFormat::from_u8(h.format);
             let bi_known = format.is_tournament() && h.buyin_is_known();
             let bi_cur = Currency::from_u8(h.buyin_currency);
+            let folder_name = b.folder_id.and_then(|fid| names.get(&fid).cloned());
 
             items.push(StarredHandItemDto {
                 hand_uid: b.hand_uid,
                 target_player_id: b.target_player_id,
                 note: b.note,
+                folder_id: b.folder_id,
+                folder_name,
                 created_at: b.created_at,
                 updated_at: b.updated_at,
                 room: preview.room,
@@ -1592,6 +1771,9 @@ pub async fn list_starred_hands(
 
         Ok(StarredHandsListResponse {
             total,
+            total_all,
+            unfiled_count,
+            folders,
             stale_count,
             items,
         })
@@ -1610,6 +1792,7 @@ pub async fn upsert_starred_hand(
     let (_p, db_arc) = state.active_db()?;
     let note_norm = req.note.as_deref().map(normalize_star_note);
     let target_pid = req.target_player_id;
+    let folder_id = req.folder_id;
 
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredHandUpsertResponse> {
         let mut db = db_arc
@@ -1618,11 +1801,161 @@ pub async fn upsert_starred_hand(
         if db.get_hand_by_uid(uid)?.is_none() {
             return Err(ApiError::not_found(format!("hand #{uid} not found")));
         }
-        let rec = db.upsert_hand_bookmark(uid, target_pid, note_norm.as_deref())?;
-        let total_starred = db.list_hand_bookmarks()?.len();
+        let rec = db
+            .upsert_hand_bookmark(uid, target_pid, note_norm.as_deref(), folder_id)
+            .map_err(map_folder_storage_err)?;
+        let all = db.list_hand_bookmarks()?;
+        let (_folders, names, _unfiled, total_starred) = build_folders_snapshot(&db, &all)?;
         Ok(StarredHandUpsertResponse {
-            bookmark: HandBookmarkDto::from(rec),
+            bookmark: HandBookmarkDto::from_record(rec, &names),
             total_starred,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn list_starred_folders(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<StarredFoldersListResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredFoldersListResponse> {
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let all = db.list_hand_bookmarks()?;
+        let (folders, _names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        Ok(StarredFoldersListResponse {
+            total_all,
+            unfiled_count,
+            folders,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn create_starred_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateStarredFolderRequest>,
+) -> ApiResult<Json<StarredFolderMutationResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let name = req.name.trim().to_string();
+    let color = req.color.unwrap_or_default();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("Имя папки не может быть пустым"));
+    }
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredFolderMutationResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let created = db
+            .create_hand_bookmark_folder(&name, &color)
+            .map_err(map_folder_storage_err)?;
+        let all = db.list_hand_bookmarks()?;
+        let (folders, _names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        Ok(StarredFolderMutationResponse {
+            folder: HandBookmarkFolderDto::from_record(created, 0),
+            total_all,
+            unfiled_count,
+            folders,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn rename_starred_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(folder_id): AxumPath<i64>,
+    Json(req): Json<RenameStarredFolderRequest>,
+) -> ApiResult<Json<StarredFolderMutationResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let name = req.name.trim().to_string();
+    let color = req.color;
+    if name.is_empty() {
+        return Err(ApiError::bad_request("Имя папки не может быть пустым"));
+    }
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<StarredFolderMutationResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let updated = db
+            .rename_hand_bookmark_folder(folder_id, &name, color.as_deref())
+            .map_err(map_folder_storage_err)?
+            .ok_or_else(|| ApiError::not_found(format!("starred folder {folder_id} not found")))?;
+        let all = db.list_hand_bookmarks()?;
+        let (folders, _names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        let count = folders
+            .iter()
+            .find(|f| f.folder_id == updated.folder_id)
+            .map(|f| f.count)
+            .unwrap_or(0);
+        Ok(StarredFolderMutationResponse {
+            folder: HandBookmarkFolderDto::from_record(updated, count),
+            total_all,
+            unfiled_count,
+            folders,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn delete_starred_folder(
+    State(state): State<Arc<AppState>>,
+    AxumPath(folder_id): AxumPath<i64>,
+) -> ApiResult<Json<DeleteStarredFolderResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<DeleteStarredFolderResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let deleted = db.delete_hand_bookmark_folder(folder_id)?;
+        let all = db.list_hand_bookmarks()?;
+        let (folders, _names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        Ok(DeleteStarredFolderResponse {
+            deleted,
+            total_all,
+            unfiled_count,
+            folders,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+pub async fn move_starred_hands(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MoveStarredHandsRequest>,
+) -> ApiResult<Json<MoveStarredHandsResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let hand_uids = req.hand_uids;
+    let folder_id = req.folder_id;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<MoveStarredHandsResponse> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let moved = db
+            .move_hand_bookmarks_to_folder(&hand_uids, folder_id)
+            .map_err(map_folder_storage_err)?;
+        let all = db.list_hand_bookmarks()?;
+        let (folders, _names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        Ok(MoveStarredHandsResponse {
+            moved,
+            total_all,
+            unfiled_count,
+            folders,
         })
     })
     .await

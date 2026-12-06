@@ -3,7 +3,10 @@
 
 use std::borrow::Cow;
 
-use pd_model::{hand_flags, parse_units, Currency, GameFormat, HandRec, Room};
+use crate::group_a::ps_common::{parse_ps_seat_line, parse_ps_table_line};
+use crate::group_b::common::parse_timestamp_utc;
+use pd_model::{compute_tournament_hash, hand_flags, parse_units, Currency, GameFormat, HandRec, Room};
+use serde::{Deserialize, Serialize};
 
 /// Parsed tournament buy-in metadata.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -553,7 +556,8 @@ pub fn detect_tournament_format_canonical(
         return GameFormat::Satellite;
     }
 
-    // 4. Spin & Gold / BLAST / Expresso / Twister (NOTE: `Bounty BLASTOFF` is PKO, NOT BlastSpin!)
+    // 4. Spin & Gold / BLAST / Expresso / Twister / Windfall / Jackpot / Party SPINS
+    // (NOTE: `Bounty BLASTOFF` is PKO, NOT BlastSpin!)
     let is_blastoff = lo.contains("blast-off") || lo.contains("blastoff");
     if id_prefix == "SG"
         || lo.contains("spin&gold")
@@ -565,6 +569,16 @@ pub fn detect_tournament_format_canonical(
         || lo.contains("expresso")
         || lo.contains("twister")
         || lo.contains("jackpot sng")
+        || lo.contains("jackpot poker")
+        || lo.contains("blitz jackpot")
+        || lo.contains("partypoker spins")
+        || lo.contains("spins ultra")
+        || lo.contains("spins over")
+        || has_word_ci(&lo, "windfall")
+        || (has_word_ci(&lo, "spins")
+            && !lo.contains("bounty")
+            && !lo.contains("mystery")
+            && !has_ko_word(&lo))
         || (!is_blastoff && has_word_ci(&lo, "blast"))
     {
         return GameFormat::BlastSpin;
@@ -573,12 +587,13 @@ pub fn detect_tournament_format_canonical(
     let is_explicit_nlh_code = lo.contains("-nlh:")
         || (has_word_ci(&lo, "nlh") && !lo.contains("bounty") && !lo.contains("mystery"));
 
-    // 5. Mystery Bounty (including GG brands stripped by H2N3 converters + SharkScope-verified Snowdown/Showdown rules)
+    // 5. Mystery Bounty (including GG brands stripped by H2N3 converters, SharkScope rules, and iPoker Mysterium)
     let is_showdown_pko_exception = lo.contains("thursday snowdown")
         || lo.contains("mini sunday showdown")
         || (lo.contains("saturday showdown") && !lo.contains("mini saturday showdown"));
     if id_prefix == "MB"
         || lo.contains("mystery")
+        || lo.contains("mysterium")
         || title.contains("Мистери")
         || title.contains("мистери")
         || lo.contains("wonderbox")
@@ -591,11 +606,12 @@ pub fn detect_tournament_format_canonical(
         return GameFormat::MysteryBounty;
     }
 
-    // 6. PKO / Knockout / Bounty + proven GG PKO brands verified against 854 SharkScope records
+    // 6. PKO / Knockout / Bounty + proven GG PKO brands + iPoker Eliminator
     if has_seat_bounty
         || bounty_pool_cents > 0
         || lo.contains("bounty")
         || lo.contains("bounties")
+        || lo.contains("eliminator")
         || title.contains("Баунти")
         || title.contains("баунти")
         || lo.contains("knockout")
@@ -627,6 +643,41 @@ pub fn detect_tournament_format_canonical(
     }
 
     GameFormat::Mtt
+}
+
+/// Detect PokerStars Spin & Go from header/table/starting-chip invariants (`3-max`, table `<tid> 1`,
+/// total starting chip pool across seated players in `{900, 1200, 1500} * UNIT_SCALE`).
+#[inline]
+pub fn is_pokerstars_spin_and_go(
+    room: Room,
+    title_or_header: &str,
+    table_name: &str,
+    table_max: u8,
+    tournament_id: Option<&str>,
+    total_start_chips: i128,
+) -> bool {
+    if room != Room::PokerStars || table_max != 3 {
+        return false;
+    }
+    let Some(tid) = tournament_id.map(str::trim).filter(|t| !t.is_empty()) else {
+        return false;
+    };
+    if table_name.trim() != format!("{tid} 1") {
+        return false;
+    }
+    let lo = title_or_header.to_ascii_lowercase();
+    if lo.contains("satellite")
+        || lo.contains("bounty")
+        || lo.contains("knockout")
+        || lo.contains("knock-out")
+        || lo.contains("pko")
+        || lo.contains("mystery")
+        || has_ko_word(&lo)
+    {
+        return false;
+    }
+    let u = pd_model::UNIT_SCALE as i128;
+    total_start_chips == 900 * u || total_start_chips == 1200 * u || total_start_chips == 1500 * u
 }
 
 /// Extract the clean tournament title from raw hand text for per-tournament display.
@@ -837,9 +888,10 @@ pub fn reclassify_raw_header_with_source(
         if tcode.is_empty() || tcode == "0" {
             return None;
         }
+        let tcur_explicit = currency_from_code(&extract_tag("tournamentcurrency"));
         let xml_cur = currency_from_code(&extract_tag("currency"));
-        let tcur = if xml_cur == Currency::Chips {
-            currency_from_code(&extract_tag("tournamentcurrency"))
+        let tcur = if tcur_explicit != Currency::Chips {
+            tcur_explicit
         } else {
             xml_cur
         };
@@ -1030,15 +1082,41 @@ pub fn reclassify_raw_header_with_source(
             _ => {
                 let tpos = line0.find("Tournament #")?;
                 let after_t = &line0[tpos + "Tournament #".len()..];
+                let tid_end = after_t
+                    .find(|c: char| c == ',' || c.is_whitespace())
+                    .unwrap_or(after_t.len());
+                let tid_str = &after_t[..tid_end];
                 let slice = after_t.split_once(',').map(|(_, r)| r).unwrap_or(after_t);
                 let pb = parse_tournament_buyin(slice);
-                let fmt = detect_tournament_format_canonical(
+                let mut fmt = detect_tournament_format_canonical(
                     room,
                     slice,
                     "",
                     has_seat_bounty,
                     pb.bounty_pool_cents,
                 );
+                if fmt == GameFormat::Mtt && room == Room::PokerStars {
+                    if let Some((tbl_name, tmax, _)) = parse_ps_table_line(line1) {
+                        if tmax == 3 {
+                            let chip_sum: i128 = trimmed
+                                .lines()
+                                .take(14)
+                                .filter(|l| l.starts_with("Seat "))
+                                .filter_map(|l| parse_ps_seat_line(l).map(|s| s.starting_stack as i128))
+                                .sum();
+                            if is_pokerstars_spin_and_go(
+                                room,
+                                line0,
+                                &tbl_name,
+                                tmax,
+                                Some(tid_str),
+                                chip_sum,
+                            ) {
+                                fmt = GameFormat::BlastSpin;
+                            }
+                        }
+                    }
+                }
                 (fmt, pb)
             }
         }
@@ -1558,5 +1636,478 @@ Total pot 100 | Rake 0
         assert!(!pb_charity_1.known);
         let pb_charity_2 = parse_tournament_buyin("0 Поможем детям вместе с ПОКЕРОК");
         assert!(!pb_charity_2.known);
+
+        // 8. Spin markers across rooms + iPoker Mysterium / Eliminator + GG / iPoker / PS summary parsers
+        assert_eq!(
+            detect_tournament_format_canonical(Room::Wpn, "Jackpot Poker $15", "", false, 0),
+            GameFormat::BlastSpin
+        );
+        assert_eq!(
+            detect_tournament_format_canonical(Room::Chico, "Windfall $10", "", false, 0),
+            GameFormat::BlastSpin
+        );
+        assert_eq!(
+            detect_tournament_format_canonical(Room::Unknown, "PartyPoker SPINS Ultra $5", "", false, 0),
+            GameFormat::BlastSpin
+        );
+        assert_eq!(
+            detect_tournament_format_canonical(Room::IPoker, "€30 MIDWEEK MYSTERIUM", "", false, 0),
+            GameFormat::MysteryBounty
+        );
+        assert_eq!(
+            detect_tournament_format_canonical(Room::IPoker, "€10 ELIMINATOR", "", false, 0),
+            GameFormat::Pko
+        );
+
+        let gg_sum_txt = "\
+Tournament #326025542, Spin&Gold #4, Hold'em No Limit
+Buy-in: $50
+3 Players
+Total Prize Pool: $500
+Tournament started 2026/11/09 05:11:51
+1st : Hero, $400
+2nd : Villain1, $100
+You finished in 1st place.
+";
+        let gg_sum = parse_gg_tournament_summary(gg_sum_txt).expect("GG Spin&Gold summary");
+        assert_eq!(gg_sum.room, Room::GGPoker);
+        assert_eq!(gg_sum.tournament_id, "326025542");
+        assert_eq!(gg_sum.tournament_hash, compute_tournament_hash(Room::GGPoker, "326025542"));
+        assert_eq!(gg_sum.format, Some(GameFormat::BlastSpin));
+        assert_eq!(gg_sum.buyin_cents, Some(5000));
+        assert_eq!(gg_sum.buyin_currency, Currency::Usd as u8);
+        assert_eq!(gg_sum.players_count, Some(3));
+        assert_eq!(gg_sum.total_prize_pool_cents, Some(50000));
+        assert_eq!(gg_sum.multiplier_x100, Some(1000));
+        assert_eq!(gg_sum.hero_place, Some(1));
+        assert_eq!(gg_sum.hero_prize_cents, Some(40000));
+        assert!(gg_sum.started_at_ts.unwrap_or(0) > 0);
+
+        let gg_3rd_sum = parse_gg_tournament_summary(
+            "Tournament #326025543, Spin&Gold #4, Hold'em No Limit\nBuy-in: $50\n3 Players\nTotal Prize Pool: $100\nTournament started 2026/11/09 05:11:51\n1st : Villain, $100\nYou finished in 3rd place.\n"
+        ).expect("GG 3rd place");
+        assert_eq!(gg_3rd_sum.hero_place, Some(3));
+        assert_eq!(gg_3rd_sum.hero_prize_cents, Some(0));
+        assert_eq!(gg_3rd_sum.multiplier_x100, Some(200));
+
+        let ip_gen_xml = "\
+<general>
+  <nickname>HeroIP</nickname>
+  <tournamentcode>812345678</tournamentcode>
+  <tournamentname>Twister €10 SNG</tournamentname>
+  <buyin>€9.30+€0.70</buyin>
+  <currency>USD</currency>
+  <tournamentcurrency>EUR</tournamentcurrency>
+  <rewarddrawn>€200</rewarddrawn>
+  <place>1</place>
+  <win>€200</win>
+  <startdate>2026-11-10 14:22:00</startdate>
+</general>";
+        let ip_sum = parse_ipoker_xml_tournament_summary(ip_gen_xml).expect("iPoker Twister XML summary");
+        assert_eq!(ip_sum.room, Room::IPoker);
+        assert_eq!(ip_sum.tournament_id, "812345678");
+        assert_eq!(ip_sum.format, Some(GameFormat::BlastSpin));
+        assert_eq!(ip_sum.buyin_cents, Some(1000));
+        assert_eq!(ip_sum.buyin_currency, Currency::Eur as u8);
+        assert_eq!(ip_sum.total_prize_pool_cents, Some(20000));
+        assert_eq!(ip_sum.multiplier_x100, Some(2000));
+        assert_eq!(ip_sum.hero_place, Some(1));
+        assert_eq!(ip_sum.hero_prize_cents, Some(20000));
+
+        let ps_won = parse_ps_winner_summary(
+            "Hero wins the tournament and receives $2.00 - congratulations!\n",
+            Room::PokerStars,
+            "390011223",
+            "$0.92+$0.08 USD",
+            100,
+            Currency::Usd as u8,
+            GameFormat::BlastSpin,
+            Some("Hero"),
+            1_793_546_000,
+        )
+        .expect("PS winner summary");
+        assert_eq!(ps_won.multiplier_x100, Some(200));
+        assert_eq!(ps_won.hero_place, None, "winner-only HH line must never set hero_place (would skew ROI to 100%)");
+        assert_eq!(ps_won.hero_prize_cents, None, "winner-only HH line must never set hero_prize_cents");
+
+        let ps_lost = parse_ps_winner_summary(
+            "Villain wins the tournament and receives $3.00 - congratulations!\n",
+            Room::PokerStars,
+            "390011224",
+            "$0.92+$0.08 USD",
+            100,
+            Currency::Usd as u8,
+            GameFormat::BlastSpin,
+            Some("Hero"),
+            1_793_546_100,
+        )
+        .expect("PS non-hero winner summary");
+        assert_eq!(ps_lost.multiplier_x100, Some(300));
+        assert_eq!(ps_lost.hero_place, None);
+        assert_eq!(ps_lost.hero_prize_cents, None);
     }
+}
+
+// ============================================================================
+// Parsed Tournament Summaries (GGPoker .txt, iPoker XML <general>, PS winner line)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedTournamentSummary {
+    pub room: Room,
+    pub tournament_id: String,
+    pub tournament_hash: u64,
+    pub title: String,
+    pub format: Option<GameFormat>,
+    pub buyin_cents: Option<u32>,
+    pub rake_cents: Option<u32>,
+    pub buyin_currency: u8,
+    pub players_count: Option<u32>,
+    pub total_prize_pool_cents: Option<u64>,
+    pub multiplier_x100: Option<u32>,
+    pub hero_name: String,
+    pub hero_place: Option<u32>,
+    pub hero_prize_cents: Option<u64>,
+    pub started_at_ts: Option<i64>,
+}
+
+#[inline]
+fn compute_spin_multiplier_x100(
+    format: Option<GameFormat>,
+    total_prize_pool_cents: Option<u64>,
+    buyin_cents: Option<u32>,
+) -> Option<u32> {
+    if format != Some(GameFormat::BlastSpin) {
+        return None;
+    }
+    let pp = total_prize_pool_cents?;
+    let bi = buyin_cents? as u64;
+    if pp == 0 || bi == 0 {
+        return None;
+    }
+    let m = (pp.saturating_mul(100) + bi / 2) / bi;
+    u32::try_from(m.max(1)).ok()
+}
+
+fn parse_money_cents(raw: &str) -> Option<u64> {
+    let u = parse_units(raw.trim())?;
+    if u < 0 {
+        return None;
+    }
+    Some((u / 100) as u64)
+}
+
+fn parse_leading_place(tok: &str) -> Option<u32> {
+    let digits: String = tok.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&p| p > 0)
+}
+
+/// Parse a GGPoker / Spin&Gold tournament summary text block:
+/// `Tournament #326025542, Spin&Gold #4, Hold'em No Limit`
+pub fn parse_gg_tournament_summary(text: &str) -> Option<ParsedTournamentSummary> {
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next()?;
+    let after_t = first.strip_prefix("Tournament #")?;
+    if first.contains("Hand #") {
+        return None;
+    }
+    let tid_end = after_t
+        .find(|c: char| c == ',' || c.is_whitespace())
+        .unwrap_or(after_t.len());
+    let tournament_id = after_t[..tid_end].trim().to_string();
+    if tournament_id.is_empty() {
+        return None;
+    }
+    let raw_after_tid = after_t[tid_end..].trim_start_matches(',').trim();
+    let title = normalize_currency_mojibake(trim_title_at_game_or_level(raw_after_tid))
+        .trim_end_matches(',')
+        .trim()
+        .to_string();
+    let format = Some(detect_tournament_format_canonical(
+        Room::GGPoker,
+        if title.is_empty() { raw_after_tid } else { &title },
+        "",
+        false,
+        0,
+    ));
+
+    let mut buyin_cents: Option<u32> = None;
+    let mut rake_cents: Option<u32> = None;
+    let mut buyin_currency: u8 = Currency::Usd as u8;
+    let mut saw_buyin_cur = false;
+    let mut players_count: Option<u32> = None;
+    let mut total_prize_pool_cents: Option<u64> = None;
+    let mut started_at_ts: Option<i64> = None;
+    let mut hero_place: Option<u32> = None;
+    let mut hero_name = String::new();
+    let mut placements: Vec<(Option<u32>, String, u64)> = Vec::new();
+
+    for l in lines {
+        let lo = l.to_ascii_lowercase();
+        if let Some(rest) = l.strip_prefix("Buy-in:").or_else(|| l.strip_prefix("Buy-In:")) {
+            let clean = normalize_currency_mojibake(rest.trim());
+            let pb = parse_tournament_buyin(clean.as_ref());
+            if pb.known || pb.buyin_cents > 0 {
+                buyin_cents = Some(pb.buyin_cents.max(0) as u32);
+                buyin_currency = pb.currency as u8;
+                saw_buyin_cur = true;
+                if pb.bounty_pool_cents > 0 {
+                    rake_cents = Some(pb.bounty_pool_cents as u32);
+                }
+            }
+            continue;
+        }
+        if lo.ends_with("players") || lo.ends_with("player") {
+            if let Some(n) = l
+                .split_whitespace()
+                .next()
+                .and_then(|t| t.replace(',', "").parse::<u32>().ok())
+            {
+                players_count = Some(n);
+                continue;
+            }
+        }
+        if let Some(rest) = l.strip_prefix("Total Prize Pool:") {
+            let clean = normalize_currency_mojibake(rest.trim());
+            if !saw_buyin_cur {
+                if let Some(cur) = detect_symbol_currency(clean.as_ref())
+                    .or_else(|| detect_iso_currency(clean.as_ref()))
+                {
+                    buyin_currency = cur as u8;
+                }
+            }
+            if let Some(cents) = parse_money_cents(clean.as_ref()) {
+                total_prize_pool_cents = Some(cents);
+            }
+            continue;
+        }
+        if lo.starts_with("tournament started ") {
+            let ts = parse_timestamp_utc(l);
+            if ts > 0 {
+                started_at_ts = Some(ts);
+            }
+            continue;
+        }
+        if let Some(rest) = l.strip_prefix("You finished in ") {
+            let place_tok = rest.split_whitespace().next().unwrap_or("");
+            if let Some(p) = parse_leading_place(place_tok) {
+                hero_place = Some(p);
+            }
+            continue;
+        }
+        if let Some((rank_tok, rhs)) = l.split_once(':') {
+            if let Some(place) = parse_leading_place(rank_tok) {
+                if let Some((who_raw, prize_raw)) = rhs.rsplit_once(',') {
+                    let who = who_raw.trim().to_string();
+                    let prize_clean = normalize_currency_mojibake(prize_raw.trim());
+                    if let Some(cents) = parse_money_cents(prize_clean.as_ref()) {
+                        placements.push((Some(place), who, cents));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut hero_prize_cents: Option<u64> = None;
+    if let Some((_, who, cents)) = placements
+        .iter()
+        .find(|(_, w, _)| w.eq_ignore_ascii_case("Hero"))
+    {
+        hero_name = who.clone();
+        hero_prize_cents = Some(*cents);
+    } else if let Some(hp) = hero_place {
+        if let Some((_, who, cents)) = placements.iter().find(|(p, _, _)| *p == Some(hp)) {
+            hero_name = who.clone();
+            hero_prize_cents = Some(*cents);
+        } else {
+            // Unpaid finish place (e.g., 2nd/3rd in winner-take-all 2x/3x Spin&Gold) -> exact $0 won.
+            hero_prize_cents = Some(0);
+        }
+    }
+
+    let multiplier_x100 = compute_spin_multiplier_x100(format, total_prize_pool_cents, buyin_cents);
+    Some(ParsedTournamentSummary {
+        room: Room::GGPoker,
+        tournament_hash: compute_tournament_hash(Room::GGPoker, &tournament_id),
+        tournament_id,
+        title,
+        format,
+        buyin_cents,
+        rake_cents,
+        buyin_currency,
+        players_count,
+        total_prize_pool_cents,
+        multiplier_x100,
+        hero_name,
+        hero_place,
+        hero_prize_cents,
+        started_at_ts,
+    })
+}
+
+fn extract_xml_tag_text(xml: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    if let Some(s) = xml.find(&open) {
+        let after = &xml[s + open.len()..];
+        if let Some(e) = after.find(&close) {
+            return after[..e].trim().to_string();
+        }
+    }
+    String::new()
+}
+
+/// Parse an iPoker XML `<general>...</general>` tournament summary header (extracting Twister
+/// `<rewarddrawn>`, `<place>`, `<win>`, and `<tournamentcurrency>` with EUR priority).
+pub fn parse_ipoker_xml_tournament_summary(general_xml: &str) -> Option<ParsedTournamentSummary> {
+    let tid = extract_xml_tag_text(general_xml, "tournamentcode");
+    if tid.is_empty() || tid == "0" {
+        return None;
+    }
+    let title_raw = extract_xml_tag_text(general_xml, "tournamentname");
+    let title = normalize_currency_mojibake(&title_raw).into_owned();
+    let hero_name = extract_xml_tag_text(general_xml, "nickname");
+    let tcur_tag = currency_from_code(&extract_xml_tag_text(general_xml, "tournamentcurrency"));
+    let sess_cur = currency_from_code(&extract_xml_tag_text(general_xml, "currency"));
+    let cur = if tcur_tag != Currency::Chips {
+        tcur_tag
+    } else if sess_cur != Currency::Chips {
+        sess_cur
+    } else {
+        Currency::Eur
+    };
+
+    let buyin_raw = {
+        let b = extract_xml_tag_text(general_xml, "buyin");
+        if b.is_empty() {
+            extract_xml_tag_text(general_xml, "totalbuyin")
+        } else {
+            b
+        }
+    };
+    let pb = parse_tournament_buyin_with_context(&buyin_raw, cur, !buyin_raw.is_empty());
+    let buyin_cents = (pb.known || pb.buyin_cents > 0).then(|| pb.buyin_cents.max(0) as u32);
+    let buyin_currency = if pb.currency != Currency::Chips {
+        pb.currency as u8
+    } else {
+        cur as u8
+    };
+
+    let format = Some(detect_tournament_format_canonical(
+        Room::IPoker,
+        &title,
+        "",
+        false,
+        pb.bounty_pool_cents,
+    ));
+
+    let reward_raw = extract_xml_tag_text(general_xml, "rewarddrawn");
+    let total_prize_pool_cents = parse_money_cents(&reward_raw).filter(|&v| v > 0);
+    let place_raw = extract_xml_tag_text(general_xml, "place");
+    let hero_place = place_raw.trim().parse::<u32>().ok().filter(|&p| p > 0);
+    let win_raw = extract_xml_tag_text(general_xml, "win");
+    let hero_prize_cents = if !win_raw.is_empty() {
+        parse_money_cents(&win_raw)
+    } else {
+        None
+    };
+    let start_raw = extract_xml_tag_text(general_xml, "startdate");
+    let started_at_ts = {
+        let ts = parse_timestamp_utc(&start_raw);
+        (ts > 0).then_some(ts)
+    };
+    let multiplier_x100 = compute_spin_multiplier_x100(format, total_prize_pool_cents, buyin_cents);
+
+    Some(ParsedTournamentSummary {
+        room: Room::IPoker,
+        tournament_hash: compute_tournament_hash(Room::IPoker, &tid),
+        tournament_id: tid,
+        title,
+        format,
+        buyin_cents,
+        rake_cents: None,
+        buyin_currency,
+        players_count: None,
+        total_prize_pool_cents,
+        multiplier_x100,
+        hero_name,
+        hero_place,
+        hero_prize_cents,
+        started_at_ts,
+    })
+}
+
+/// Extract winner prize summary from the final hand of a PokerStars Spin & Go (`<player> wins the tournament and receives $2.00 - congratulations!`).
+pub fn parse_ps_winner_summary(
+    raw_hand_text: &str,
+    room: Room,
+    tournament_id: &str,
+    title: &str,
+    buyin_cents: i32,
+    buyin_currency: u8,
+    format: GameFormat,
+    hero_name: Option<&str>,
+    timestamp_utc: i64,
+) -> Option<ParsedTournamentSummary> {
+    if !matches!(room, Room::PokerStars) || tournament_id.trim().is_empty() {
+        return None;
+    }
+    const MARKER: &str = " wins the tournament and receives ";
+    let mut prize_cents: Option<u64> = None;
+    for l in raw_hand_text.lines().rev().take(28) {
+        let line = l.trim();
+        if let Some(pos) = line.find(MARKER) {
+            let who = line[..pos].trim();
+            let rest = &line[pos + MARKER.len()..];
+            let amt_str = rest
+                .split(" - congratulations")
+                .next()
+                .unwrap_or(rest)
+                .trim()
+                .trim_end_matches('!');
+            if !who.is_empty() {
+                if let Some(cents) = parse_money_cents(amt_str) {
+                    prize_cents = Some(cents);
+                    break;
+                }
+            }
+        }
+    }
+    let prize = prize_cents?;
+    let bi_u32 = (buyin_cents > 0).then_some(buyin_cents as u32);
+    let total_prize_pool_cents = if format == GameFormat::BlastSpin {
+        Some(prize)
+    } else {
+        None
+    };
+    let multiplier_x100 =
+        compute_spin_multiplier_x100(Some(format), total_prize_pool_cents, bi_u32);
+    // Never set `hero_place` or `hero_prize_cents` from a single final-hand winner line:
+    // PokerStars Spin & Go HH files omit 3rd-place bust final hands and 2nd/3rd consolation
+    // prizes, so partial final-hand records would skew ROI/ITM toward 100%. Full PokerStars
+    // financials require external Tournament Summary files.
+    Some(ParsedTournamentSummary {
+        room,
+        tournament_id: tournament_id.trim().to_string(),
+        tournament_hash: compute_tournament_hash(room, tournament_id),
+        title: title.to_string(),
+        format: Some(format),
+        buyin_cents: bi_u32,
+        rake_cents: None,
+        buyin_currency,
+        players_count: (format == GameFormat::BlastSpin).then_some(3),
+        total_prize_pool_cents,
+        multiplier_x100,
+        hero_name: hero_name.unwrap_or_default().to_string(),
+        hero_place: None,
+        hero_prize_cents: None,
+        started_at_ts: (timestamp_utc > 0).then_some(timestamp_utc),
+    })
 }

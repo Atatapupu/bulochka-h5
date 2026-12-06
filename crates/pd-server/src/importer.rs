@@ -17,13 +17,20 @@
 use crate::dto::strip_windows_unc_prefix_str;
 use flate2::read::MultiGzDecoder;
 use pd_equity::{classify::enrich_hand, compute_allin_ev_in_place};
-use pd_model::{canonicalize_and_verify, compute_hand_dedup_key, CanonicalHand, QuarantineReason};
+use pd_model::{
+    canonicalize_and_verify, compute_hand_dedup_key, compute_tournament_hash, hand_flags,
+    CanonicalHand, GameFormat, QuarantineReason, Room,
+};
 use pd_parsers::archive::{
     extract_external_archive_to_dir, is_7z_archive_name, is_external_archive_name,
-    split_hands_stream, stream_hands_from_7z_reader_with_cancel,
-    stream_hands_from_zip_gz_reader_in_dir, stream_hands_from_zip_reader_in_dir,
+    split_hands_and_summaries_stream, stream_hands_and_summaries_from_7z_reader_with_cancel,
+    stream_hands_and_summaries_from_zip_gz_reader_in_dir,
+    stream_hands_and_summaries_from_zip_reader_in_dir,
 };
-use pd_storage::{seat_exposed_bit, DedupReadHandle};
+use pd_parsers::tournament_meta::{
+    extract_tournament_title_from_raw, parse_ps_winner_summary, ParsedTournamentSummary,
+};
+use pd_storage::{seat_exposed_bit, DedupReadHandle, TournamentSummaryRecord};
 use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
@@ -539,16 +546,45 @@ enum WorkerHandOutcome {
 /// otherwise canonicalize, compute All-in EV (ALWAYS ON), and enrich one raw hand text.
 /// Wrapped in `catch_unwind` so a single malformed hand can NEVER crash a multi-million-hand import.
 #[inline]
-fn process_one_raw_hand_with_dedup(
+fn process_one_raw_hand_with_dedup_and_obs(
     raw_text: &str,
     store_raw_text: bool,
     dedup: Option<&DedupReadHandle>,
     source_hint: pd_parsers::SourceFormatHint,
+    observer: Option<&dyn ImportLiveObserver>,
 ) -> WorkerHandOutcome {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         match pd_parsers::parse_hand_auto(raw_text) {
             Ok(mut raw_hand) => {
                 pd_parsers::apply_source_hint_kind(source_hint, &mut raw_hand);
+                if let Some(obs) = observer {
+                    if raw_hand.room == Room::PokerStars
+                        && raw_text.contains(" wins the tournament and receives ")
+                    {
+                        if let Some(ref tid) = raw_hand.tournament_id {
+                            let hero_name = raw_hand
+                                .seats
+                                .iter()
+                                .find(|s| s.is_hero)
+                                .map(|s| s.player_name.clone());
+                            let title = extract_tournament_title_from_raw(raw_hand.room, raw_text)
+                                .unwrap_or_default();
+                            if let Some(sum) = parse_ps_winner_summary(
+                                raw_text,
+                                raw_hand.room,
+                                tid,
+                                &title,
+                                raw_hand.buyin_cents,
+                                raw_hand.buyin_currency as u8,
+                                raw_hand.format,
+                                hero_name.as_deref(),
+                                raw_hand.timestamp_utc,
+                            ) {
+                                obs.on_tournament_summary(sum);
+                            }
+                        }
+                    }
+                }
                 if let Some(prefilter) = dedup {
                     if !raw_hand.room_hand_id.is_empty() {
                         let dkey = compute_hand_dedup_key(raw_hand.room, &raw_hand.room_hand_id);
@@ -629,6 +665,7 @@ pub fn process_hand_chunk_with_progress(
         None,
         None,
         pd_parsers::SourceFormatHint::None,
+        None,
     );
     (ok, q)
 }
@@ -644,6 +681,7 @@ fn process_hand_chunk_full(
     cancel: Option<Arc<AtomicBool>>,
     source_hints: Option<&[pd_parsers::SourceFormatHint]>,
     default_hint: pd_parsers::SourceFormatHint,
+    observer: Option<&dyn ImportLiveObserver>,
 ) -> (
     Vec<CanonicalHand>,
     Vec<(String, String, QuarantineReason)>,
@@ -661,7 +699,8 @@ fn process_hand_chunk_full(
                          counter: Option<Arc<AtomicU64>>,
                          fd_counter: Option<Arc<AtomicU64>>,
                          dedup_ref: Option<Arc<DedupReadHandle>>,
-                         cancel_ref: Option<Arc<AtomicBool>>| {
+                         cancel_ref: Option<Arc<AtomicBool>>,
+                         obs_ref: Option<&dyn ImportLiveObserver>| {
         let mut canonical: Vec<CanonicalHand> = Vec::new();
         let mut quarantined: Vec<(String, String, QuarantineReason)> = Vec::new();
         let mut local_done: u64 = 0;
@@ -679,7 +718,13 @@ fn process_hand_chunk_full(
             let source_hint = slice_hints
                 .and_then(|h| h.get(i).copied())
                 .unwrap_or(default_hint);
-            match process_one_raw_hand_with_dedup(raw_text, store_raw_text, prefilter, source_hint) {
+            match process_one_raw_hand_with_dedup_and_obs(
+                raw_text,
+                store_raw_text,
+                prefilter,
+                source_hint,
+                obs_ref,
+            ) {
                 WorkerHandOutcome::Canonical(ch) => canonical.push(ch),
                 WorkerHandOutcome::FastDeduped(r) => {
                     local_fd += 1;
@@ -723,6 +768,7 @@ fn process_hand_chunk_full(
             fast_deduped,
             dedup,
             cancel,
+            observer,
         );
         drop(raw_chunk);
         return (c, q, fd, rooms.into_iter().map(str::to_string).collect());
@@ -741,7 +787,7 @@ fn process_hand_chunk_full(
                 let dd = dedup.clone();
                 let ca = cancel.clone();
                 spawn_worker_scoped(s, &format!("pd-imp-c{wi}"), move || {
-                    process_slice(sub, sub_hints, c, fc, dd, ca)
+                    process_slice(sub, sub_hints, c, fc, dd, ca, observer)
                 })
             })
             .collect();
@@ -805,6 +851,161 @@ pub trait ImportLiveObserver: Send + Sync {
     fn on_file_finished(&self, files_done: u64);
     fn on_warning(&self, msg: String);
     fn on_entry_error(&self, _source: &str, _msg: &str) {}
+    fn on_tournament_summary(&self, _summary: ParsedTournamentSummary) {}
+}
+
+/// Convert a parsed tournament summary into a persistent SQLite record.
+pub fn summary_to_storage_record(s: &ParsedTournamentSummary) -> TournamentSummaryRecord {
+    TournamentSummaryRecord {
+        room_id: s.room as u8,
+        tournament_hash: s.tournament_hash,
+        tournament_id: s.tournament_id.clone(),
+        title: s.title.clone(),
+        format_code: s.format.map(|f| f as u8),
+        buyin_cents: s.buyin_cents,
+        rake_cents: s.rake_cents,
+        buyin_currency: s.buyin_currency,
+        players_count: s.players_count,
+        total_prize_pool_cents: s.total_prize_pool_cents,
+        multiplier_x100: s.multiplier_x100,
+        hero_name: s.hero_name.clone(),
+        hero_place: s.hero_place,
+        hero_prize_cents: s.hero_prize_cents,
+        started_at_ts: s.started_at_ts,
+        updated_at: 0,
+    }
+}
+
+/// Order-independent chunk enrichment: apply previously stored `tournament_summaries`
+/// to incoming hands BEFORE segment creation.
+pub fn enrich_chunk_from_summaries(
+    hands: &mut [CanonicalHand],
+    known: &HashMap<(u8, u64), TournamentSummaryRecord>,
+) {
+    if known.is_empty() {
+        return;
+    }
+    for ch in hands {
+        let Some(tid) = ch.tournament_id.as_deref() else {
+            continue;
+        };
+        let room = Room::from_u8(ch.hand_rec.room_id);
+        let th = compute_tournament_hash(room, tid);
+        if th == 0 {
+            continue;
+        }
+        let Some(sum) = known.get(&(ch.hand_rec.room_id, th)) else {
+            continue;
+        };
+        if sum.format_code == Some(GameFormat::BlastSpin as u8)
+            && ch.hand_rec.format == GameFormat::Mtt as u8
+        {
+            ch.hand_rec.format = GameFormat::BlastSpin as u8;
+        }
+        if let Some(sbi) = sum.buyin_cents {
+            if sbi > 0 {
+                ch.hand_rec.buyin_cents = sbi as i32;
+                if sum.buyin_currency != 0 {
+                    ch.hand_rec.buyin_currency = sum.buyin_currency;
+                }
+                ch.hand_rec.flags |= hand_flags::BUYIN_KNOWN;
+            }
+        }
+    }
+}
+
+/// Persist collected tournament summaries into `meta.sqlite` and patch any matching
+/// segments (handling HH-before-summary or mixed nested archives in one pass).
+pub fn finalize_import_summaries(
+    db: &mut pd_storage::Database,
+    collected: Vec<ParsedTournamentSummary>,
+) -> pd_storage::Result<(usize, usize)> {
+    if collected.is_empty() {
+        return Ok((0, 0));
+    }
+    let mut records: Vec<TournamentSummaryRecord> = Vec::with_capacity(collected.len());
+    for s in &collected {
+        if s.tournament_hash != 0 {
+            records.push(summary_to_storage_record(s));
+        }
+    }
+    if records.is_empty() {
+        return Ok((0, 0));
+    }
+    let saved = db.upsert_tournament_summaries(&records)?;
+    let stored = db.list_tournament_summaries()?;
+    let updated_hands = if stored.is_empty() {
+        db.apply_tournament_summaries_to_segments(&records)?
+    } else {
+        db.apply_tournament_summaries_to_segments(&stored)?
+    };
+    Ok((saved, updated_hands))
+}
+
+/// Thread-safe [`ImportLiveObserver`] adapter that collects [`ParsedTournamentSummary`] items
+/// emitted across parallel worker threads while delegating all lifecycle callbacks to `inner`.
+pub struct SummaryCollector<'a> {
+    pub inner: &'a dyn ImportLiveObserver,
+    summaries: Mutex<Vec<ParsedTournamentSummary>>,
+}
+
+impl<'a> SummaryCollector<'a> {
+    pub fn new(inner: &'a dyn ImportLiveObserver) -> Self {
+        Self {
+            inner,
+            summaries: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn take_summaries(&self) -> Vec<ParsedTournamentSummary> {
+        self.summaries
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
+impl ImportLiveObserver for SummaryCollector<'_> {
+    fn on_phase(&self, phase: &str, current_file: Option<&str>) {
+        self.inner.on_phase(phase, current_file);
+    }
+    fn on_discovered(&self, files_total: u64, bytes_total: u64) {
+        self.inner.on_discovered(files_total, bytes_total);
+    }
+    fn on_file_started(&self, file_label: &str) {
+        self.inner.on_file_started(file_label);
+    }
+    fn on_file_finished(&self, files_done: u64) {
+        self.inner.on_file_finished(files_done);
+    }
+    fn on_warning(&self, msg: String) {
+        self.inner.on_warning(msg);
+    }
+    fn on_entry_error(&self, source: &str, msg: &str) {
+        self.inner.on_entry_error(source, msg);
+    }
+    fn on_tournament_summary(&self, summary: ParsedTournamentSummary) {
+        if let Ok(mut g) = self.summaries.lock() {
+            g.push(summary);
+        }
+        self.inner.on_tournament_summary(ParsedTournamentSummary {
+            room: Room::Unknown,
+            tournament_id: String::new(),
+            tournament_hash: 0,
+            title: String::new(),
+            format: None,
+            buyin_cents: None,
+            rake_cents: None,
+            buyin_currency: 0,
+            players_count: None,
+            total_prize_pool_cents: None,
+            multiplier_x100: None,
+            hero_name: String::new(),
+            hero_place: None,
+            hero_prize_cents: None,
+            started_at_ts: None,
+        });
+    }
 }
 
 fn report_archive_entry_err(
@@ -848,6 +1049,7 @@ type WorkerBatch = (
 
 struct WorkerBatchSink<'a> {
     tx: &'a std::sync::mpsc::SyncSender<WorkerBatch>,
+    observer: &'a dyn ImportLiveObserver,
     store_raw_text: bool,
     live_hands: Option<&'a Arc<AtomicU64>>,
     fast_deduped: Option<&'a Arc<AtomicU64>>,
@@ -866,6 +1068,7 @@ impl<'a> WorkerBatchSink<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(
         tx: &'a std::sync::mpsc::SyncSender<WorkerBatch>,
+        observer: &'a dyn ImportLiveObserver,
         store_raw_text: bool,
         live_hands: Option<&'a Arc<AtomicU64>>,
         fast_deduped: Option<&'a Arc<AtomicU64>>,
@@ -875,6 +1078,7 @@ impl<'a> WorkerBatchSink<'a> {
     ) -> Self {
         Self {
             tx,
+            observer,
             store_raw_text,
             live_hands,
             fast_deduped,
@@ -896,11 +1100,12 @@ impl<'a> WorkerBatchSink<'a> {
             self.stopped = true;
             return;
         }
-        match process_one_raw_hand_with_dedup(
+        match process_one_raw_hand_with_dedup_and_obs(
             raw,
             self.store_raw_text,
             self.dedup,
             source_hint,
+            Some(self.observer),
         ) {
             WorkerHandOutcome::Canonical(ch) => self.local_ok.push(ch),
             WorkerHandOutcome::FastDeduped(room) => {
@@ -1023,7 +1228,7 @@ fn process_non_external_file_in_worker(
             file_counted.clone(),
             credit_bytes,
         );
-        stream_hands_from_zip_reader_in_dir(
+        stream_hands_and_summaries_from_zip_reader_in_dir(
             BufReader::with_capacity(256 * 1024, reader),
             file_path,
             None,
@@ -1036,6 +1241,7 @@ fn process_non_external_file_in_worker(
                     pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
+            &mut |s| observer.on_tournament_summary(s),
             &mut |entry_name, e| {
                 let (_, msg) = report_archive_entry_err(
                     observer,
@@ -1063,7 +1269,7 @@ fn process_non_external_file_in_worker(
             file_counted.clone(),
             credit_bytes,
         );
-        stream_hands_from_7z_reader_with_cancel(
+        stream_hands_and_summaries_from_7z_reader_with_cancel(
             BufReader::with_capacity(256 * 1024, reader),
             file_path,
             None,
@@ -1076,6 +1282,7 @@ fn process_non_external_file_in_worker(
                     pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                 )
             },
+            &mut |s| observer.on_tournament_summary(s),
             &mut |entry_name, e| {
                 let (_, msg) = report_archive_entry_err(
                     observer,
@@ -1098,7 +1305,7 @@ fn process_non_external_file_in_worker(
         );
         let gz = MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, reader));
         if lower.ends_with(".zip.gz") {
-            stream_hands_from_zip_gz_reader_in_dir(
+            stream_hands_and_summaries_from_zip_gz_reader_in_dir(
                 gz,
                 file_path,
                 None,
@@ -1111,6 +1318,7 @@ fn process_non_external_file_in_worker(
                         pd_parsers::detect_source_ref_format_hint(&src).or(file_hint),
                     )
                 },
+                &mut |s| observer.on_tournament_summary(s),
                 &mut |entry_name, e| {
                     let (_, msg) = report_archive_entry_err(
                         observer,
@@ -1123,7 +1331,11 @@ fn process_non_external_file_in_worker(
                 },
             )
         } else {
-            split_hands_stream(gz, |h| sink.push_raw_hand_with_hint(&h, file_hint))
+            split_hands_and_summaries_stream(
+                gz,
+                |h| sink.push_raw_hand_with_hint(&h, file_hint),
+                |s| observer.on_tournament_summary(s),
+            )
         }
     } else if file_size <= SMALL_TEXT_FILE_BYTES {
         let mut f = open_sequential_fast(file_path)?;
@@ -1133,9 +1345,11 @@ fn process_non_external_file_in_worker(
             bytes_read_counter.fetch_add(credit_bytes, Ordering::Relaxed);
             file_counted.store(credit_bytes, Ordering::Relaxed);
         }
-        let r = split_hands_stream(Cursor::new(read_buf.as_slice()), |h| {
-            sink.push_raw_hand_with_hint(&h, file_hint)
-        });
+        let r = split_hands_and_summaries_stream(
+            Cursor::new(read_buf.as_slice()),
+            |h| sink.push_raw_hand_with_hint(&h, file_hint),
+            |s| observer.on_tournament_summary(s),
+        );
         if read_buf.capacity() > MAX_RETAINED_READ_BUF_BYTES {
             read_buf.clear();
             read_buf.shrink_to(MAX_RETAINED_READ_BUF_BYTES);
@@ -1150,9 +1364,11 @@ fn process_non_external_file_in_worker(
             file_counted.clone(),
             credit_bytes,
         );
-        split_hands_stream(BufReader::with_capacity(1024 * 1024, reader), |h| {
-            sink.push_raw_hand_with_hint(&h, file_hint)
-        })
+        split_hands_and_summaries_stream(
+            BufReader::with_capacity(1024 * 1024, reader),
+            |h| sink.push_raw_hand_with_hint(&h, file_hint),
+            |s| observer.on_tournament_summary(s),
+        )
     };
 
     for (entry_name, msg) in entry_errors {
@@ -1224,6 +1440,7 @@ fn process_single_large_file_parallel(
             Some(cancel.clone()),
             hints_slice,
             file_hint,
+            Some(observer),
         );
         if !rooms.is_empty() {
             if let Ok(mut g) = fast_deduped_rooms.lock() {
@@ -1266,7 +1483,7 @@ fn process_single_large_file_parallel(
             file_counted.clone(),
             file_size,
         );
-        stream_hands_from_zip_reader_in_dir(
+        stream_hands_and_summaries_from_zip_reader_in_dir(
             BufReader::with_capacity(512 * 1024, reader),
             file_path,
             None,
@@ -1277,6 +1494,7 @@ fn process_single_large_file_parallel(
                 let eh = pd_parsers::detect_source_ref_format_hint(&src).or(file_hint);
                 push_hand(h, Some(eh));
             },
+            &mut |s| observer.on_tournament_summary(s),
             &mut |entry_name, e| {
                 let (source, msg) = report_archive_entry_err(
                     observer,
@@ -1304,7 +1522,7 @@ fn process_single_large_file_parallel(
             file_counted.clone(),
             file_size,
         );
-        stream_hands_from_7z_reader_with_cancel(
+        stream_hands_and_summaries_from_7z_reader_with_cancel(
             BufReader::with_capacity(512 * 1024, reader),
             file_path,
             None,
@@ -1315,6 +1533,7 @@ fn process_single_large_file_parallel(
                 let eh = pd_parsers::detect_source_ref_format_hint(&src).or(file_hint);
                 push_hand(h, Some(eh));
             },
+            &mut |s| observer.on_tournament_summary(s),
             &mut |entry_name, e| {
                 let (source, msg) = report_archive_entry_err(
                     observer,
@@ -1344,7 +1563,7 @@ fn process_single_large_file_parallel(
         );
         let gz = MultiGzDecoder::new(BufReader::with_capacity(512 * 1024, reader));
         if lower.ends_with(".zip.gz") {
-            stream_hands_from_zip_gz_reader_in_dir(
+            stream_hands_and_summaries_from_zip_gz_reader_in_dir(
                 gz,
                 file_path,
                 None,
@@ -1355,6 +1574,7 @@ fn process_single_large_file_parallel(
                     let eh = pd_parsers::detect_source_ref_format_hint(&src).or(file_hint);
                     push_hand(h, Some(eh));
                 },
+                &mut |s| observer.on_tournament_summary(s),
                 &mut |entry_name, e| {
                     let (source, msg) = report_archive_entry_err(
                         observer,
@@ -1374,7 +1594,11 @@ fn process_single_large_file_parallel(
                 },
             )
         } else {
-            split_hands_stream(gz, |h| push_hand(h, None))
+            split_hands_and_summaries_stream(
+                gz,
+                |h| push_hand(h, None),
+                |s| observer.on_tournament_summary(s),
+            )
         }
     } else {
         let f = open_sequential_fast(file_path)?;
@@ -1385,9 +1609,11 @@ fn process_single_large_file_parallel(
             file_counted.clone(),
             file_size,
         );
-        split_hands_stream(BufReader::with_capacity(1024 * 1024, reader), |h| {
-            push_hand(h, None)
-        })
+        split_hands_and_summaries_stream(
+            BufReader::with_capacity(1024 * 1024, reader),
+            |h| push_hand(h, None),
+            |s| observer.on_tournament_summary(s),
+        )
     };
 
     flush_raw(&mut raw_buf, &mut raw_hints, &mut send_stopped);
@@ -1444,6 +1670,7 @@ fn process_extracted_archive_files(
         let mut read_buf = Vec::with_capacity(2 * 1024 * 1024);
         let mut sink = WorkerBatchSink::new(
             tx,
+            observer,
             store_raw_text,
             live_hands_counter,
             fast_deduped_counter,
@@ -1558,6 +1785,7 @@ fn process_extracted_archive_files(
                     let mut read_buf = Vec::with_capacity(256 * 1024);
                     let mut sink = WorkerBatchSink::new(
                         tx,
+                        observer,
                         store_raw_text,
                         live_hands_counter,
                         fast_deduped_counter,
@@ -2041,6 +2269,7 @@ where
                     let mut read_buf = Vec::with_capacity(256 * 1024);
                     let mut sink = WorkerBatchSink::new(
                         &tx_w,
+                        observer,
                         store_raw_text,
                         live_c.as_ref(),
                         Some(&fd_c),
@@ -2395,6 +2624,8 @@ pub struct ImportJobStatusDto {
     pub hands_deduped: u64,
     pub cards_merged: u64,
     pub hands_quarantined: u64,
+    #[serde(default)]
+    pub summaries_imported: usize,
     /// Overall average speed (`total_hands / elapsed_sec`).
     pub hands_per_sec: f64,
     /// Live rolling speed over the recent ~3s window (honest `0.0` on stall).
@@ -2536,6 +2767,7 @@ impl ImportJobHandle {
                 hands_deduped: 0,
                 cards_merged: 0,
                 hands_quarantined: 0,
+                summaries_imported: 0,
                 hands_per_sec: 0.0,
                 instant_hands_per_sec: 0.0,
                 elapsed_sec: 0.0,
@@ -2635,6 +2867,12 @@ impl ImportJobHandle {
     pub fn set_upload_id(&self, upload_id: u32) {
         if let Ok(mut dto) = self.inner.lock() {
             dto.upload_id = Some(upload_id);
+        }
+    }
+
+    pub fn set_summaries_imported(&self, count: usize) {
+        if let Ok(mut dto) = self.inner.lock() {
+            dto.summaries_imported = count;
         }
     }
 
@@ -2773,6 +3011,7 @@ impl ImportJobManager {
                 hands_deduped: 0,
                 cards_merged: 0,
                 hands_quarantined: 0,
+                summaries_imported: 0,
                 hands_per_sec: 0.0,
                 instant_hands_per_sec: 0.0,
                 elapsed_sec: 0.0,
@@ -3010,5 +3249,145 @@ Total pot $4 | Rake $0
             "warnings: {:?}",
             snap.warnings
         );
+    }
+
+    #[test]
+    fn v5066_order_independent_gg_summaries_and_ps_spin_import() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_importer_v5066_spin_sum_{}",
+            std::process::id()
+        ));
+        let db_a = dir.join("hh_first.pddb");
+        let db_b = dir.join("summary_first.pddb");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("hh")).unwrap();
+        fs::create_dir_all(dir.join("sum")).unwrap();
+
+        let gg_hh = "\
+Poker Hand #SG900001: Tournament #326025542, Spin&Gold #4 Hold'em No Limit - Level1(10/20) - 2026/11/09 05:11:51
+Table '1' 3-max Seat #1 is the button
+Seat 1: Hero (500 in chips)
+Seat 2: Villain1 (500 in chips)
+Seat 3: Villain2 (500 in chips)
+Villain1: posts small blind 10
+Villain2: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises 20 to 40
+Villain1: folds
+Villain2: calls 20
+*** FLOP *** [2c 7d Jh]
+Villain2: checks
+Hero: bets 30
+Villain2: folds
+Uncalled bet (30) returned to Hero
+Hero collected 90 from pot
+*** SUMMARY ***
+Total pot 90 | Rake 0
+";
+        let gg_sum = "\
+Tournament #326025542, Spin&Gold #4, Hold'em No Limit
+Buy-in: $50
+3 Players
+Total Prize Pool: $500
+Tournament started 2026/11/09 05:11:51
+1st : Hero, $400
+2nd : Villain1, $100
+You finished in 1st place.
+";
+        let ps_spin_final = "\
+PokerStars Hand #259990001: Tournament #390011223, $0.92+$0.08 USD Hold'em No Limit - Level I (10/20) - 2026/11/10 12:00:00 ET
+Table '390011223 1' 3-max Seat #1 is the button
+Seat 1: Hero (700 in chips)
+Seat 2: opp1 (200 in chips)
+Hero: posts small blind 10
+opp1: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [Ah Ad]
+Hero: raises 680 to 700 and is all-in
+opp1: calls 180 and is all-in
+Uncalled bet (500) returned to Hero
+*** FLOP *** [2s 7c Jd]
+*** TURN *** [2s 7c Jd] [4h]
+*** RIVER *** [2s 7c Jd 4h] [9c]
+*** SHOW DOWN ***
+Hero: shows [Ah Ad] (a pair of Aces)
+opp1: shows [Kc Qs] (high card King)
+Hero collected 400 from pot
+opp1 finished the tournament in 2nd place
+Hero wins the tournament and receives $2.00 - congratulations!
+*** SUMMARY ***
+Total pot 400 | Rake 0
+Board [2s 7c Jd 4h 9c]
+";
+        fs::write(dir.join("hh").join("gg_and_ps.txt"), format!("{gg_hh}\n{ps_spin_final}")).unwrap();
+        fs::write(dir.join("sum").join("GG20261109 - Tournament #326025542.txt"), gg_sum).unwrap();
+
+        let run_import = |db: &mut pd_storage::Database, path: &Path| -> usize {
+            let obs = NoopObserver;
+            let collector = SummaryCollector::new(&obs);
+            let known = db.get_tournament_summaries_map().unwrap_or_default();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let bytes = Arc::new(AtomicU64::new(0));
+            let upload_id = db
+                .begin_streaming_upload(&path.display().to_string(), pd_storage::IngestOptions { store_raw_text: true })
+                .unwrap();
+            let (cancelled, _, _) = stream_process_paths_with_dedup_in_dir(
+                &[path.to_path_buf()],
+                true,
+                2,
+                None,
+                cancel,
+                bytes,
+                None,
+                None,
+                None,
+                &collector,
+                |_| {},
+                |mut hands, q, _| {
+                    enrich_chunk_from_summaries(&mut hands, &known);
+                    let prep = db.prepare_upload_chunk(upload_id, hands, q)?;
+                    let built = prep.build_segment()?;
+                    db.commit_prepared_chunk(built)?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert!(!cancelled);
+            let sums = collector.take_summaries();
+            let (saved, _) = finalize_import_summaries(db, sums).unwrap();
+            db.finish_streaming_upload(upload_id).unwrap();
+            saved
+        };
+
+        // 1. HH first, then summaries later -> segments updated in place!
+        let mut d1 = pd_storage::Database::open_or_create(&db_a).unwrap();
+        let s1_a = run_import(&mut d1, &dir.join("hh"));
+        assert_eq!(s1_a, 1, "PS winner line summary captured on HH import");
+        let s1_b = run_import(&mut d1, &dir.join("sum"));
+        assert_eq!(s1_b, 1, "GG summary .txt imported with 0 quarantine");
+        let q = d1.list_quarantine(None, 10, 0).unwrap();
+        assert!(q.is_empty(), "unexpected quarantine: {q:?}");
+        let h_gg_a = d1.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert_eq!(h_gg_a.format, GameFormat::BlastSpin as u8);
+        assert!(h_gg_a.buyin_is_known());
+        assert_eq!(h_gg_a.buyin_cents, 5000);
+        let h_ps_a = d1.get_hand_by_uid(2).unwrap().unwrap().hand;
+        assert_eq!(h_ps_a.format, GameFormat::BlastSpin as u8);
+        assert_eq!(h_ps_a.buyin_cents, 100);
+
+        // 2. Summaries first, then HH later -> incoming hands enriched immediately!
+        let mut d2 = pd_storage::Database::open_or_create(&db_b).unwrap();
+        let s2_a = run_import(&mut d2, &dir.join("sum"));
+        assert_eq!(s2_a, 1);
+        let s2_b = run_import(&mut d2, &dir.join("hh"));
+        assert_eq!(s2_b, 1);
+        let h_gg_b = d2.get_hand_by_uid(1).unwrap().unwrap().hand;
+        assert!(h_gg_b.buyin_is_known());
+        assert_eq!(h_gg_b.buyin_cents, 5000);
+        let h_ps_b = d2.get_hand_by_uid(2).unwrap().unwrap().hand;
+        assert_eq!(h_ps_b.format, GameFormat::BlastSpin as u8);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

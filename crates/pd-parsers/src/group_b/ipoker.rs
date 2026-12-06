@@ -396,7 +396,9 @@ fn build_ipoker_hand(
     mut game: XmlGame,
 ) -> Result<RawParsedHand, QuarantineReason> {
     if game.bb <= 0 {
-        // Sometimes cash XML omits <bigblind> and only has blinds inside actions: recover from type=2
+        // Sometimes cash/Twister XML omits <bigblind> and only has blinds inside actions:
+        // recover from type=2 (BB), type=1 (SB -> BB = 2*SB), or type=15 (ante -> HU short-stack fallback).
+        let mut max_ante: i64 = 0;
         for r in &game.rounds {
             for a in &r.actions {
                 if a.action_type == 2 && a.sum > game.bb {
@@ -405,7 +407,17 @@ fn build_ipoker_hand(
                 if a.action_type == 1 && a.sum > game.sb {
                     game.sb = a.sum;
                 }
+                if a.action_type == 15 && a.sum > max_ante {
+                    max_ante = a.sum;
+                }
             }
+        }
+        if game.bb <= 0 && game.sb > 0 {
+            game.bb = game.sb.saturating_mul(2);
+        }
+        if game.bb <= 0 && max_ante > 0 {
+            game.sb = max_ante.saturating_mul(2);
+            game.bb = max_ante.saturating_mul(4);
         }
     }
     if game.bb <= 0 {
@@ -419,11 +431,14 @@ fn build_ipoker_hand(
     game.rounds.sort_by_key(|r| r.no);
 
     let is_tournament = !session.tournament_code.is_empty() && session.tournament_code != "0";
+    let tcur = currency_from_code(&session.tournament_currency);
     let sess_cur = currency_from_code(&session.currency);
-    let xml_cur = if sess_cur != Currency::Chips {
+    let xml_cur = if is_tournament && tcur != Currency::Chips {
+        tcur
+    } else if sess_cur != Currency::Chips {
         sess_cur
     } else {
-        currency_from_code(&session.tournament_currency)
+        tcur
     };
     let pb = if is_tournament {
         parse_tournament_buyin_with_context(&session.buyin, xml_cur, !session.buyin.is_empty())
@@ -481,6 +496,7 @@ fn build_ipoker_hand(
     let mut street_put: Vec<Units> = vec![0; n];
     let mut folded: Vec<bool> = vec![false; n];
     let mut uncalled_by_seat: Vec<Units> = vec![0; n];
+    let mut ante_by_seat: Vec<Units> = vec![0; n];
     let mut uncalled_amt: Units = 0;
     let mut seat_active: Vec<bool> = vec![false; n];
     let mut max_bet: Units = 0;
@@ -618,12 +634,13 @@ fn build_ipoker_hand(
                 15 => {
                     // Ante
                     seat_active[idx] = true;
-                    if a.sum > 0 && ante_units == 0 {
+                    if a.sum > ante_units {
                         ante_units = a.sum;
                     }
                     let add = a.sum.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
+                    ante_by_seat[idx] += add;
                     events.push(RawEvent {
                         actor_seat: sno,
                         street: Street::Preflop,
@@ -814,6 +831,44 @@ fn build_ipoker_hand(
     let total_put: Units = put.iter().sum();
     let mut wins: Vec<Units> = game.players.iter().map(|p| p.win.max(0)).collect();
     let mut total_win: Units = wins.iter().sum();
+    if total_win > 0 {
+        let mut max1: Units = 0;
+        let mut max2: Units = 0;
+        let mut leader: Option<usize> = None;
+        for i in 0..n {
+            let net_i = put[i] - uncalled_by_seat[i];
+            if net_i > max1 {
+                max2 = max1;
+                max1 = net_i;
+                leader = Some(i);
+            } else if net_i > max2 {
+                max2 = net_i;
+            }
+        }
+        let excess = max1 - max2;
+        let expected_pot = total_put - uncalled_amt - game.rake.max(0);
+        if excess > 0 && expected_pot > total_win && (expected_pot - total_win) == excess {
+            if let Some(i) = leader {
+                if !folded[i] && ante_by_seat[i] >= excess {
+                    stacks[i] += excess;
+                    uncalled_by_seat[i] += excess;
+                    uncalled_amt += excess;
+                    let ret_street = events.last().map(|e| e.street).unwrap_or(Street::Preflop);
+                    events.push(RawEvent {
+                        actor_seat: seats[i].seat_no,
+                        street: ret_street,
+                        action: ActionKind::UncalledReturn,
+                        amount: excess,
+                        is_raise_to: false,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: true,
+                    });
+                }
+            }
+        }
+    }
     if uncalled_amt > 0 {
         // Explicit rake is already deducted from `win`, so it lowers the expected total.
         let pot_after_uncalled = total_put - uncalled_amt - game.rake.max(0);
@@ -1497,4 +1552,103 @@ fn split_hm3_actor<'a>(line: &'a str, names_desc: &[(String, usize)]) -> Option<
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twister_recovers_bb_when_bb_shortstack_is_allin_on_ante() {
+        let xml = r#"<session sessioncode="9001">
+<general><nickname>Hero</nickname><tournamentcode>T1</tournamentcode><tournamentname>Twister 5</tournamentname><gametype>Holdem NL</gametype><buyin>5</buyin><currency>EUR</currency><tablesize>3</tablesize></general>
+<game gamecode="99001"><general><startdate>2026-01-01 12:00:00</startdate><players>
+<player seat="1" name="Hero" chips="500" dealer="1" win="70" bet="45"/>
+<player seat="2" name="SBPlayer" chips="400" dealer="0" win="0" bet="20"/>
+<player seat="3" name="BBShort" chips="5" dealer="0" win="0" bet="5"/>
+</players></general>
+<round no="0"><action no="1" player="SBPlayer" type="15" sum="5"/><action no="2" player="BBShort" type="15" sum="5"/><action no="3" player="Hero" type="15" sum="5"/><action no="4" player="SBPlayer" type="1" sum="15"/></round>
+<round no="1"><cards type="Pocket" player="Hero">SA HK</cards><cards type="Pocket" player="SBPlayer">C2 D7</cards><cards type="Pocket" player="BBShort">SQ CJ</cards><action no="5" player="Hero" type="23" sum="40"/><action no="6" player="SBPlayer" type="0" sum="0"/></round>
+<round no="2"><cards type="Flop">D2 H7 S9</cards></round>
+<round no="3"><cards type="Turn">C4</cards></round>
+<round no="4"><cards type="River">HT</cards></round>
+</game></session>"#;
+        let hand = IPokerParser.parse_hand(xml).expect("must recover bb=2*sb for 3-way BB ante-all-in");
+        // sb=15 (150_000 internal units), bb=30 (300_000 internal units)
+        assert_eq!(hand.sb_units, 150_000);
+        assert_eq!(hand.bb_units, 300_000);
+        assert_eq!(hand.ante_units, 50_000);
+    }
+
+    #[test]
+    fn twister_recovers_blinds_from_ante_when_isolated_hu_omits_all_blind_actions() {
+        let xml = r#"<session sessioncode="9002">
+<general><nickname>Hero</nickname><tournamentcode>T2</tournamentcode><tournamentname>Twister 5</tournamentname><gametype>Holdem NL</gametype><buyin>5</buyin><currency>EUR</currency><tablesize>3</tablesize></general>
+<game gamecode="99002"><general><startdate>2026-01-01 12:01:00</startdate><players>
+<player seat="1" name="Hero" chips="1495" dealer="1" win="10" bet="5"/>
+<player seat="2" name="Shorty" chips="5" dealer="0" win="0" bet="5"/>
+</players></general>
+<round no="0"><action no="1" player="Hero" type="15" sum="5"/><action no="2" player="Shorty" type="15" sum="5"/></round>
+<round no="1"><cards type="Pocket" player="Hero">SA HK</cards><cards type="Pocket" player="Shorty">C2 D7</cards></round>
+<round no="2"><cards type="Flop">D2 H7 S9</cards></round>
+<round no="3"><cards type="Turn">C4</cards></round>
+<round no="4"><cards type="River">HT</cards></round>
+</game></session>"#;
+        let hand = IPokerParser.parse_hand(xml).expect("must recover fallback blinds from ante");
+        assert_eq!(hand.ante_units, 50_000);
+        assert_eq!(hand.sb_units, 100_000);
+        assert_eq!(hand.bb_units, 200_000);
+    }
+
+    #[test]
+    fn twister_reconciles_uncalled_ante_on_single_winner_hu_allin() {
+        let xml = r#"<session sessioncode="8731716756">
+<general><nickname>HTNTN</nickname><tournamentcode>1181712005</tournamentcode><tournamentname>Twister €10 SNG</tournamentname><gametype>Holdem NL</gametype><buyin>€0 + €0.70 + €9.30</buyin><totalbuyin>€10</totalbuyin><tournamentcurrency>EUR</tournamentcurrency><currency>USD</currency><tablesize>3</tablesize></general>
+<game gamecode="12584660214"><general><startdate>10-18-2026 17:39:06</startdate>
+<players>
+<player seat="10" name="Vigilantpoker86" chips="1,492" dealer="0" win="16" bet="10"/>
+<player seat="6" name="HTNTN" chips="8" dealer="1" win="0" bet="8"/>
+</players><smallblind>50</smallblind><bigblind>100</bigblind></general>
+<round no="0"><action no="1" player="HTNTN" type="15" sum="8"/><action no="2" player="Vigilantpoker86" type="15" sum="10"/></round>
+<round no="1"><cards type="Pocket" player="Vigilantpoker86">H6 CA</cards><cards type="Pocket" player="HTNTN">H9 C7</cards></round>
+<round no="2"><cards type="Flop">S6 C8 H8</cards></round>
+<round no="3"><cards type="Turn">D6</cards></round>
+<round no="4"><cards type="River">S4</cards></round>
+</game></session>"#;
+        let raw = IPokerParser.parse_hand(xml).expect("parse HU single-winner ante all-in");
+        assert_eq!(raw.ante_units, 100_000);
+        let ch = pd_model::canonicalize_and_verify(raw, 1, 1).expect("zero chip imbalance");
+        assert_eq!(ch.accounting.imbalance_units, 0);
+        let winner = ch.players.iter().find(|p| p.player_name == "Vigilantpoker86").unwrap();
+        let loser = ch.players.iter().find(|p| p.player_name == "HTNTN").unwrap();
+        assert_eq!(winner.total_returned, 20_000);
+        assert_eq!(winner.rec.net_units, 80_000);
+        assert_eq!(loser.rec.net_units, -80_000);
+    }
+
+    #[test]
+    fn twister_reconciles_uncalled_ante_on_chopped_hu_allin() {
+        let xml = r#"<session sessioncode="8730404818">
+<general><nickname>HTNTN</nickname><tournamentcode>1181478106</tournamentcode><tournamentname>Twister €10 SNG</tournamentname><gametype>Holdem NL</gametype><buyin>€0 + €0.70 + €9.30</buyin><totalbuyin>€10</totalbuyin><tournamentcurrency>EUR</tournamentcurrency><currency>USD</currency><tablesize>3</tablesize></general>
+<game gamecode="12579982522"><general><startdate>10-16-2026 17:16:21</startdate>
+<players>
+<player seat="6" name="HTNTN" chips="1,499" dealer="0" win="1" bet="5"/>
+<player seat="3" name="whoXwho" chips="1" dealer="1" win="1" bet="1"/>
+</players><smallblind>30</smallblind><bigblind>60</bigblind></general>
+<round no="0"><action no="1" player="whoXwho" type="15" sum="1"/><action no="2" player="HTNTN" type="15" sum="5"/></round>
+<round no="1"><cards type="Pocket" player="HTNTN">C7 C5</cards><cards type="Pocket" player="whoXwho">H6 D7</cards></round>
+<round no="2"><cards type="Flop">DQ D2 S9</cards></round>
+<round no="3"><cards type="Turn">H7</cards></round>
+<round no="4"><cards type="River">SJ</cards></round>
+</game></session>"#;
+        let raw = IPokerParser.parse_hand(xml).expect("parse HU chopped ante all-in");
+        assert_eq!(raw.ante_units, 50_000);
+        let ch = pd_model::canonicalize_and_verify(raw, 2, 1).expect("zero chip imbalance");
+        assert_eq!(ch.accounting.imbalance_units, 0);
+        let p_big = ch.players.iter().find(|p| p.player_name == "HTNTN").unwrap();
+        let p_short = ch.players.iter().find(|p| p.player_name == "whoXwho").unwrap();
+        assert_eq!(p_big.total_returned, 40_000);
+        assert_eq!(p_big.rec.net_units, 0);
+        assert_eq!(p_short.rec.net_units, 0);
+    }
 }

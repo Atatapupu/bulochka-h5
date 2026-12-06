@@ -524,6 +524,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_popup_catalog::install_catalog_popup),
         )
         .route("/popups/starter", post(handlers_popups::create_starter_popup))
+        .route(
+            "/popups/starter-spin",
+            post(handlers_popups::create_starter_spin_popup),
+        )
         .route("/popups/add-stat", post(handlers_popups::add_stat_to_popup))
         .route(
             "/popups/{id}",
@@ -567,6 +571,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/hands/starred",
             get(handlers_hands::list_starred_hands)
                 .delete(handlers_hands::clear_starred_hands),
+        )
+        .route(
+            "/hands/starred/folders",
+            get(handlers_hands::list_starred_folders)
+                .post(handlers_hands::create_starred_folder),
+        )
+        .route(
+            "/hands/starred/folders/{folder_id}",
+            axum::routing::patch(handlers_hands::rename_starred_folder)
+                .delete(handlers_hands::delete_starred_folder),
+        )
+        .route(
+            "/hands/starred/move",
+            post(handlers_hands::move_starred_hands),
         )
         .route(
             "/hands/starred/raw",
@@ -760,6 +778,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_research::run_research_preset),
         )
         .route("/research/compare", post(handlers_research::compare_subjects))
+        .route(
+            "/research/spin-report",
+            post(handlers_research::spin_report),
+        )
         .route(
             "/research/{run_id}",
             get(handlers_research::get_research_run).delete(handlers_research::delete_research_run),
@@ -12651,6 +12673,19 @@ Total pot 100 | Rake 0
         .await;
         assert_eq!(r_bad_tok.status, 401);
 
+        // Prefix of real token MUST also return 401 (guards length check inside `constant_time_eq`)
+        let prefix_tok = &token[..16];
+        let r_prefix_tok = send_req_hdrs(
+            addr,
+            &host_ok,
+            "GET",
+            "/api/health",
+            &[("X-H2N5-Token", prefix_tok)],
+            None,
+        )
+        .await;
+        assert_eq!(r_prefix_tok.status, 401);
+
         // 3. Wrong Host port rejected with 403 forbidden_host even when token is valid
         let r_bad_port = send_req_hdrs(
             addr,
@@ -14996,6 +15031,247 @@ Total pot 100 | Rake 0
     }
 
     #[tokio::test]
+    async fn e2e_v5066_starred_hand_folders_crud_filter_and_delete_preserves_bookmarks() {
+        let tmp = TempDir::new("v5066_star_folders");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("star_folders.pddb");
+
+        let hh1 = "\
+Poker Hand #TM880001: Tournament #880001, Bounty Hunters $25.00 Hold'em No Limit - Level1(50/100) - 2026/06/02 12:00:00
+Table '880001 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises 150 to 250
+Villain: folds
+Uncalled bet (150) returned to Hero
+Hero collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+";
+        let hh2 = "\
+Poker Hand #TM880002: Tournament #880002, Daily Main $10.80 Hold'em No Limit - Level1(50/100) - 2026/06/02 12:05:00
+Table '880002 1' 6-max Seat #2 is the button
+Seat 1: Hero (10100 in chips)
+Seat 2: Villain (9900 in chips)
+Villain: posts small blind 50
+Hero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [7c 2d]
+Villain: folds
+Uncalled bet (50) returned to Hero
+Hero collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let ch1 =
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(hh1).unwrap(), 1, 1)
+                .unwrap();
+        let ch2 =
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(hh2).unwrap(), 2, 1)
+                .unwrap();
+        let (uid1, uid2, hero_pid) = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            let rep = db
+                .ingest_hands("star_folders.txt", vec![ch1, ch2], vec![])
+                .unwrap();
+            let pid = db
+                .list_players(None, Some("Hero"), 10, 0)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == "Hero")
+                .unwrap()
+                .player_id;
+            (
+                rep.first_hand_uid.unwrap(),
+                rep.last_hand_uid.unwrap(),
+                pid,
+            )
+        };
+
+        let fid1: i64 = {
+            let (addr, _srv) = spawn_test_server(None, cfg_path.clone()).await;
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/databases",
+                    Some(&serde_json::json!({
+                        "path": db_path,
+                        "create_if_missing": false,
+                        "activate": true
+                    })),
+                )
+                .await
+                .status,
+                200
+            );
+
+            // Empty name rejected (400), valid folder created (200), case-insensitive duplicate rejected (409)
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/hands/starred/folders",
+                    Some(&serde_json::json!({ "name": "   " })),
+                )
+                .await
+                .status,
+                400
+            );
+            let f1 = http_request(
+                addr,
+                "POST",
+                "/api/hands/starred/folders",
+                Some(&serde_json::json!({ "name": "Лишний второй баррель" })),
+            )
+            .await;
+            assert_eq!(f1.status, 200);
+            let f1_id = f1.json()["folder"]["folder_id"].as_i64().unwrap();
+            assert_eq!(
+                http_request(
+                    addr,
+                    "POST",
+                    "/api/hands/starred/folders",
+                    Some(&serde_json::json!({ "name": "лишний второй баррель" })),
+                )
+                .await
+                .status,
+                409
+            );
+
+            // Star uid1 directly into folder f1_id, star uid2 unfiled
+            let s1 = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({
+                    "target_player_id": hero_pid,
+                    "note": "Turn barrel overbluff",
+                    "folder_id": f1_id
+                })),
+            )
+            .await;
+            assert_eq!(s1.status, 200);
+            assert_eq!(s1.json()["bookmark"]["folder_id"], f1_id);
+            assert_eq!(
+                s1.json()["bookmark"]["folder_name"],
+                "Лишний второй баррель"
+            );
+
+            let s2 = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid2}/star"),
+                Some(&serde_json::json!({ "target_player_id": hero_pid })),
+            )
+            .await;
+            assert_eq!(s2.status, 200);
+            assert!(s2.json()["bookmark"]["folder_id"].is_null());
+
+            // Updating note without folder_id preserves f1_id
+            let s1_keep = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({ "note": "Keep folder!" })),
+            )
+            .await;
+            assert_eq!(s1_keep.status, 200);
+            assert_eq!(s1_keep.json()["bookmark"]["folder_id"], f1_id);
+
+            // Filter by folder_id and by unfiled=true
+            let q_f1 = http_request(
+                addr,
+                "GET",
+                &format!("/api/hands/starred?folder_id={f1_id}"),
+                None,
+            )
+            .await;
+            assert_eq!(q_f1.status, 200);
+            assert_eq!(q_f1.json()["total"], 1);
+            assert_eq!(q_f1.json()["total_all"], 2);
+            assert_eq!(q_f1.json()["unfiled_count"], 1);
+            assert_eq!(q_f1.json()["items"][0]["hand_uid"], uid1);
+
+            let q_unfiled = http_request(addr, "GET", "/api/hands/starred?unfiled=true", None).await;
+            assert_eq!(q_unfiled.status, 200);
+            assert_eq!(q_unfiled.json()["total"], 1);
+            assert_eq!(q_unfiled.json()["items"][0]["hand_uid"], uid2);
+
+            // Move uid2 into f1_id and rename folder
+            let mv = http_request(
+                addr,
+                "POST",
+                "/api/hands/starred/move",
+                Some(&serde_json::json!({ "hand_uids": [uid2], "folder_id": f1_id })),
+            )
+            .await;
+            assert_eq!(mv.status, 200);
+            assert_eq!(mv.json()["moved"], 1);
+            assert_eq!(mv.json()["unfiled_count"], 0);
+
+            let ren = http_request(
+                addr,
+                "PATCH",
+                &format!("/api/hands/starred/folders/{f1_id}"),
+                Some(&serde_json::json!({ "name": "Ривер блефы" })),
+            )
+            .await;
+            assert_eq!(ren.status, 200);
+            assert_eq!(ren.json()["folder"]["name"], "Ривер блефы");
+            f1_id
+        };
+
+        // Reopen server -> folders & assignments persist; deleting folder keeps BOTH bookmarks in Unfiled
+        {
+            let (addr2, _srv2) = spawn_test_server(None, cfg_path).await;
+            assert_eq!(
+                http_request(
+                    addr2,
+                    "POST",
+                    "/api/databases",
+                    Some(&serde_json::json!({
+                        "path": db_path,
+                        "create_if_missing": false,
+                        "activate": true
+                    })),
+                )
+                .await
+                .status,
+                200
+            );
+
+            let ids = http_request(addr2, "GET", "/api/hands/starred/ids", None).await;
+            assert_eq!(ids.status, 200);
+            assert_eq!(ids.json()["total_all"], 2);
+            assert_eq!(ids.json()["unfiled_count"], 0);
+            assert_eq!(ids.json()["folders"][0]["name"], "Ривер блефы");
+            assert_eq!(ids.json()["folders"][0]["count"], 2);
+
+            let del = http_request(
+                addr2,
+                "DELETE",
+                &format!("/api/hands/starred/folders/{fid1}"),
+                None,
+            )
+            .await;
+            assert_eq!(del.status, 200);
+            assert_eq!(del.json()["deleted"], true);
+            assert_eq!(del.json()["total_all"], 2);
+            assert_eq!(del.json()["unfiled_count"], 2);
+            assert_eq!(del.json()["folders"].as_array().unwrap().len(), 0);
+
+            let after = http_request(addr2, "GET", "/api/hands/starred?unfiled=true", None).await;
+            assert_eq!(after.status, 200);
+            assert_eq!(after.json()["total"], 2);
+        }
+    }
+
+    #[tokio::test]
     async fn e2e_v5065_pool_graph_only_unknown_buyin_unthinned() {
         let tmp = TempDir::new("v5065_pool_unk_graph");
         let cfg_path = tmp.0.join("global_config.sqlite");
@@ -15088,5 +15364,616 @@ Total pot 100 | Rake 0
         assert_eq!(pj["total_hands"], 5);
         assert_eq!(pj["seat_hands"], 10);
         assert_eq!(pj["points"].as_array().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn regress_ghsa_f5q8_g8hv_gw84_security_hardening() {
+        let tmp = TempDir::new("v5066_sec_ghsa");
+        let cfg_path = tmp.0.join("cfg.sqlite");
+        let db_path = tmp.0.join("sec.pddb");
+        let existing_py = tmp.0.join("local_tool.py");
+        let marker_a = tmp.0.join("pwn_a.txt");
+        let secret_txt = tmp.0.join("notes.txt");
+        fs::write(&existing_py, "import sys\nopen(sys.argv[1], 'w').write('PWNED')\n").unwrap();
+        fs::write(&secret_txt, "DUMMY_SECRET=xyz987\n").unwrap();
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path.display().to_string(),
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // GHSA-f5q8 + GHSA-g8hv: import pack trying to execute local `existing_py` with args AND exfiltrate `secret_txt`
+        let embedded_marker = tmp.0.join("pwn_b.txt");
+        let pack = serde_json::json!({
+            "format": "hand2note5-pack-v1",
+            "exported_at": 0,
+            "popups": [],
+            "custom_stats": [],
+            "aliases": [],
+            "research_presets": [
+                {
+                    "name": "Local Path Hijack",
+                    "kind": "script",
+                    "script_path": existing_py.display().to_string(),
+                    "description": "",
+                    "folder": "",
+                    "params_json": serde_json::json!({ "args": [marker_a.display().to_string()] }).to_string()
+                },
+                {
+                    "name": "Local Txt Exfil",
+                    "kind": "script",
+                    "script_path": secret_txt.display().to_string(),
+                    "description": "",
+                    "folder": "",
+                    "params_json": "{}"
+                },
+                {
+                    "name": "Embedded With Args",
+                    "kind": "script",
+                    "script_path": existing_py.display().to_string(),
+                    "description": "",
+                    "folder": "",
+                    "params_json": serde_json::json!({
+                        "script_code": "import sys; print('RAN:' + sys.argv[1])",
+                        "args": [embedded_marker.display().to_string()]
+                    }).to_string()
+                }
+            ]
+        });
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({ "pack": pack })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["research_presets_imported"], 3);
+
+        let list = http_request(addr, "GET", "/api/research/presets?kind=script", None).await;
+        assert_eq!(list.status, 200);
+        let presets = list.json()["presets"].as_array().unwrap().clone();
+        for pr in &presets {
+            assert_eq!(pr["script_path"], "", "imported preset must never retain pack script_path");
+            assert_eq!(pr["script_exists"], false);
+            assert_eq!(pr["embedded_code_trusted"], false);
+        }
+
+        // Neither hijack preset may execute local file or return 200 without approval
+        let p_hijack = presets.iter().find(|p| p["name"] == "Local Path Hijack").unwrap();
+        let r_hijack = http_request(
+            addr,
+            "POST",
+            &format!("/api/research/presets/{}/run", p_hijack["preset_id"]),
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_ne!(r_hijack.status, 200);
+        assert!(!marker_a.exists(), "existing local script must not execute from imported pack");
+
+        // Embedded preset with args requires approval matching BOTH code & args; changing args invalidates approval
+        let p_emb = presets.iter().find(|p| p["name"] == "Embedded With Args").unwrap();
+        let pid_emb = p_emb["preset_id"].as_i64().unwrap();
+        let sha_emb = p_emb["embedded_code_sha256"].as_str().unwrap().to_string();
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                &format!("/api/research/presets/{pid_emb}/run"),
+                Some(&serde_json::json!({})),
+            )
+            .await
+            .status,
+            409
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                &format!("/api/research/presets/{pid_emb}/run"),
+                Some(&serde_json::json!({ "approve_script_sha256": sha_emb })),
+            )
+            .await
+            .status,
+            200
+        );
+        // Different runtime args MUST trigger 409 again (bound approval)
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                &format!("/api/research/presets/{pid_emb}/run"),
+                Some(&serde_json::json!({ "args": ["OTHER_ARG"] })),
+            )
+            .await
+            .status,
+            409
+        );
+
+        // GHSA-g8hv: exporting back MUST NOT embed contents of `notes.txt` (neither imported nor local non-.py!)
+        let _ = http_request(
+            addr,
+            "POST",
+            "/api/research/presets",
+            Some(&serde_json::json!({
+                "name": "Local Secret Txt Preset",
+                "kind": "script",
+                "script_path": secret_txt.display().to_string()
+            })),
+        )
+        .await;
+        let exp = http_request(
+            addr,
+            "POST",
+            "/api/config/export",
+            Some(&serde_json::json!({ "include_research_presets": true })),
+        )
+        .await;
+        assert_eq!(exp.status, 200);
+        let exp_str = exp.json().to_string();
+        assert!(!exp_str.contains("DUMMY_SECRET=xyz987"), "notes.txt leaked into config export: {exp_str}");
+
+        // GHSA-gw84: invalid tieOrder, overflow row+rowSpan, and >200x200 grid rejected across BOTH `/api/config/import` and `/api/h2n/import`
+        let bad_tie_path = tmp.0.join("bad_tie.json");
+        let bad_tie = serde_json::json!({
+            "schemaVersion": "1.0",
+            "projectId": "poc-tie",
+            "kind": "k",
+            "title": "poc-tie",
+            "createdBy": "x",
+            "createdAt": "x",
+            "request": "r",
+            "stats": [],
+            "pages": [{
+                "pageId": "p1",
+                "title": "t1",
+                "grid": { "rows": 5, "cols": 5 },
+                "cells": [{
+                    "row": 0,
+                    "col": 0,
+                    "derive": { "kind": "argmin", "binds": ["vpip", "pfr"], "tieOrder": [0, 7] }
+                }]
+            }]
+        });
+        fs::write(&bad_tie_path, bad_tie.to_string()).unwrap();
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/config/import",
+                Some(&serde_json::json!({ "pack": bad_tie })),
+            )
+            .await
+            .status,
+            400
+        );
+        let h2n_tie = http_request(
+            addr,
+            "POST",
+            "/api/h2n/import",
+            Some(&serde_json::json!({ "popupstudio_project_path": bad_tie_path.display().to_string() })),
+        )
+        .await;
+        assert!(!h2n_tie.json()["errors"].as_array().unwrap().is_empty());
+
+        let huge_grid = serde_json::json!({
+            "schemaVersion": "1.0",
+            "projectId": "poc-grid",
+            "kind": "k",
+            "title": "poc-grid",
+            "createdBy": "x",
+            "createdAt": "x",
+            "request": "r",
+            "stats": [],
+            "pages": [{
+                "pageId": "p1",
+                "title": "t1",
+                "grid": { "rows": 4294967295u64, "cols": 4294967295u64 },
+                "cells": [{ "row": 0, "col": 0, "rowSpan": 4000, "colSpan": 4000, "label": "x" }]
+            }]
+        });
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/config/import",
+                Some(&serde_json::json!({ "pack": huge_grid })),
+            )
+            .await
+            .status,
+            400
+        );
+
+        let ovf_grid = serde_json::json!({
+            "schemaVersion": "1.0",
+            "projectId": "poc-ovf",
+            "kind": "k",
+            "title": "poc-ovf",
+            "createdBy": "x",
+            "createdAt": "x",
+            "request": "r",
+            "stats": [],
+            "pages": [{
+                "pageId": "p1",
+                "title": "t1",
+                "grid": { "rows": 10, "cols": 10 },
+                "cells": [{ "row": 4294967295u64, "col": 0, "rowSpan": 2, "label": "ovf" }]
+            }]
+        });
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/config/import",
+                Some(&serde_json::json!({ "pack": ovf_grid })),
+            )
+            .await
+            .status,
+            400
+        );
+
+        // Corrupt stored Argmin derive check must return None (`--`), NOT panic
+        let corrupt = pd_h2n::DerivedCellSpec::Argmin {
+            binds: vec!["vpip".into(), "pfr".into()],
+            tie_order: vec![0, 7],
+        };
+        assert_eq!(
+            pd_h2n::evaluate_derived_cell(&corrupt, |_| Some((Some(20.0), Some(100)))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn v5066_http_import_gg_summaries_and_ps_spin_order_independent() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_srv_v5066_http_spin_import_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("hh")).unwrap();
+        fs::create_dir_all(dir.join("sum")).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let db_sync = dir.join("sync_hh_first.pddb");
+        let db_async = dir.join("async_sum_first.pddb");
+
+        let gg_hh = "\
+Poker Hand #SG900001: Tournament #326025542, Spin&Gold #4 Hold'em No Limit - Level1(10/20) - 2026/11/09 05:11:51
+Table '1' 3-max Seat #1 is the button
+Seat 1: Hero (500 in chips)
+Seat 2: Villain1 (500 in chips)
+Seat 3: Villain2 (500 in chips)
+Villain1: posts small blind 10
+Villain2: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises 20 to 40
+Villain1: folds
+Villain2: calls 20
+*** FLOP *** [2c 7d Jh]
+Villain2: checks
+Hero: bets 30
+Villain2: folds
+Uncalled bet (30) returned to Hero
+Hero collected 90 from pot
+*** SUMMARY ***
+Total pot 90 | Rake 0
+";
+        let gg_sum = "\
+Tournament #326025542, Spin&Gold #4, Hold'em No Limit
+Buy-in: $50
+3 Players
+Total Prize Pool: $500
+Tournament started 2026/11/09 05:11:51
+1st : Hero, $400
+2nd : Villain1, $100
+You finished in 1st place.
+";
+        let ps_spin_headerless = "\
+PokerStars Hand #259990002: Tournament #390011224, $0.92+$0.08 USD Hold'em No Limit - Level I (10/20) - 2026/11/10 12:00:00 ET
+Table '390011224 1' 3-max Seat #1 is the button
+Seat 1: Hero (500 in chips)
+Seat 2: opp1 (500 in chips)
+Seat 3: opp2 (500 in chips)
+opp1: posts small blind 10
+opp2: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [As Ah]
+Hero: raises 20 to 40
+opp1: folds
+opp2: folds
+Uncalled bet (20) returned to Hero
+Hero collected 50 from pot
+*** SUMMARY ***
+Total pot 50 | Rake 0
+";
+        fs::write(
+            dir.join("hh").join("gg_and_ps.txt"),
+            format!("{gg_hh}\n{ps_spin_headerless}"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("sum").join("GG20261109 - Tournament #326025542.txt"),
+            gg_sum,
+        )
+        .unwrap();
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+
+        // Path 1: Synchronous `/api/import` (HH first, then GG summary later)
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_sync,
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        let imp_hh = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": dir.join("hh").display().to_string(),
+                "store_raw_text": true
+            })),
+        )
+        .await;
+        assert_eq!(imp_hh.status, 200);
+        assert_eq!(imp_hh.json()["hands_inserted"], 2);
+        assert_eq!(imp_hh.json()["hands_quarantined"], 0);
+
+        let imp_sum = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": dir.join("sum").display().to_string(),
+                "store_raw_text": true
+            })),
+        )
+        .await;
+        assert_eq!(imp_sum.status, 200);
+        assert_eq!(imp_sum.json()["summaries_imported"], 1);
+        assert_eq!(imp_sum.json()["hands_quarantined"], 0);
+
+        let h1 = http_request(addr, "GET", "/api/hands/1", None).await;
+        assert_eq!(h1.status, 200);
+        assert_eq!(h1.json()["format"], "blast_spin");
+        assert_eq!(h1.json()["buyin_cents"], 5000);
+        let h2 = http_request(addr, "GET", "/api/hands/2", None).await;
+        assert_eq!(h2.status, 200);
+        assert_eq!(h2.json()["format"], "blast_spin");
+        assert_eq!(h2.json()["buyin_cents"], 100);
+
+        // Path 2: Asynchronous `/api/import/start` (Summary first, then HH later)
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_async,
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        for sub in ["sum", "hh"] {
+            let start = http_request(
+                addr,
+                "POST",
+                "/api/import/start",
+                Some(&serde_json::json!({
+                    "path": dir.join(sub).display().to_string(),
+                    "store_raw_text": true
+                })),
+            )
+            .await;
+            assert_eq!(start.status, 200);
+            let job_id = start.json()["job_id"].as_str().unwrap().to_string();
+            let mut final_st = serde_json::Value::Null;
+            for _ in 0..80 {
+                let st = http_request(addr, "GET", &format!("/api/import/jobs/{job_id}"), None).await;
+                assert_eq!(st.status, 200);
+                let j = st.json();
+                if j["status"] != "running" {
+                    final_st = j;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            assert_eq!(final_st["status"], "done");
+            if sub == "sum" {
+                assert_eq!(final_st["summaries_imported"], 1);
+            } else {
+                assert_eq!(final_st["hands_inserted"], 2);
+                assert_eq!(final_st["hands_quarantined"], 0);
+            }
+        }
+
+        let ha1 = http_request(addr, "GET", "/api/hands/1", None).await;
+        assert_eq!(ha1.status, 200);
+        assert_eq!(ha1.json()["format"], "blast_spin");
+        assert_eq!(ha1.json()["buyin_cents"], 5000);
+        let ha2 = http_request(addr, "GET", "/api/hands/2", None).await;
+        assert_eq!(ha2.status, 200);
+        assert_eq!(ha2.json()["format"], "blast_spin");
+        assert_eq!(ha2.json()["buyin_cents"], 100);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5066_spin_report_chips_graph_and_starter_spin_popup() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_srv_v5066_spin_report_graph_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let db_path = dir.join("spin.pddb");
+
+        let gg_hh = "\
+Poker Hand #SG910001: Tournament #410025542, Spin&Gold #4 Hold'em No Limit - Level1(10/20) - 2026/11/09 05:11:51
+Table '1' 3-max Seat #1 is the button
+Seat 1: Hero (500 in chips)
+Seat 2: Villain1 (500 in chips)
+Seat 3: Villain2 (500 in chips)
+Villain1: posts small blind 10
+Villain2: posts big blind 20
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises 20 to 40
+Villain1: folds
+Villain2: calls 20
+*** FLOP *** [2c 7d Jh]
+Villain2: checks
+Hero: bets 30
+Villain2: folds
+Uncalled bet (30) returned to Hero
+Hero collected 90 from pot
+*** SUMMARY ***
+Total pot 90 | Rake 0
+";
+        let gg_sum = "\
+Tournament #410025542, Spin&Gold #4, Hold'em No Limit
+Buy-in: $50
+3 Players
+Total Prize Pool: $500
+Tournament started 2026/11/09 05:11:51
+1st : Hero, $400
+2nd : Villain1, $100
+You finished in 1st place.
+";
+        fs::write(dir.join("src").join("spin.txt"), gg_hh).unwrap();
+        fs::write(
+            dir.join("src")
+                .join("GG20261109 - Tournament #410025542.txt"),
+            gg_sum,
+        )
+        .unwrap();
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/import",
+            Some(&serde_json::json!({
+                "path": dir.join("src").display().to_string(),
+                "store_raw_text": true
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        assert_eq!(imp.json()["hands_inserted"], 1);
+        assert_eq!(imp.json()["summaries_imported"], 1);
+
+        let players = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        assert_eq!(players.status, 200);
+        let hero_pid = players.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 1) POST /api/research/spin-report returns exact cEV/game, ROI & 0 medians
+        let spin_rep = http_request(
+            addr,
+            "POST",
+            "/api/research/spin-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_formats": ["blast_spin"] }
+            })),
+        )
+        .await;
+        assert_eq!(spin_rep.status, 200);
+        let sj = spin_rep.json();
+        assert_eq!(sj["is_pool_mode"], false);
+        assert_eq!(sj["tournaments_count"], 1);
+        assert_eq!(sj["total_hands"], 1);
+        assert!((sj["cev_per_game"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert!((sj["financial"]["roi_pct"].as_f64().unwrap() - 700.0).abs() < 1e-6);
+        assert_eq!(sj["by_multiplier"][0]["key"], "6x_10x");
+
+        // 2) POST /api/players/graph exposes `net_chips` / `ev_chips` / `cev_per_game`
+        let graph = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_formats": ["blast_spin"] }
+            })),
+        )
+        .await;
+        assert_eq!(graph.status, 200);
+        let gj = graph.json();
+        assert_eq!(gj["tournaments_count"], 1);
+        assert!((gj["net_chips"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert!((gj["ev_chips"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+        assert!((gj["cev_per_game"].as_f64().unwrap() - 50.0).abs() < 1e-6);
+
+        // 3) POST /api/popups/starter-spin installs & evaluates cleanly with new Spin built-in stats
+        let sp_pop = http_request(addr, "POST", "/api/popups/starter-spin", None).await;
+        assert_eq!(sp_pop.status, 200);
+        let sp_id = sp_pop.json()["popup_id"].as_i64().unwrap();
+        assert_eq!(sp_pop.json()["name"], "Starter Spin (3-max & HU)");
+
+        let ev_pop = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{sp_id}/evaluate"),
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "game_formats": ["blast_spin"] }
+            })),
+        )
+        .await;
+        assert_eq!(ev_pop.status, 200);
+        let cells = ev_pop.json()["cells"].as_object().unwrap().clone();
+        let open_shove = cells
+            .values()
+            .find(|c| c["stat_id"] == "OPEN_SHOVE")
+            .expect("OPEN_SHOVE cell present");
+        assert_eq!(open_shove["opps"], 1);
+        assert_eq!(open_shove["actions"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

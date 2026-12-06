@@ -553,16 +553,25 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         return Err(QuarantineReason::TooFewSeats);
     }
 
-    // Auto-detect datamined 888poker BLAST exports (3-max hyper-turbo SNG exported with placeholder
-    // `Tournament #123456789` header and starting pools of 3x300 = 900 or 3x500 = 1500 chips).
+    // Auto-detect datamined 888poker BLAST exports (3-max & 4-max hyper-turbo SNG exported with placeholder
+    // `Tournament #123456789` header and starting pools of 900/1200/1500/2000/2400/6000 chips).
     let mut format = format;
-    if format == GameFormat::Mtt && active_seats.len() <= 3 {
+    if format == GameFormat::Mtt && active_seats.len() <= 4 {
         let total_start_chips: i128 = active_seats
             .iter()
             .map(|s| s.starting_stack as i128)
             .sum();
-        if (total_start_chips == 900 * pd_model::UNIT_SCALE as i128
-            || total_start_chips == 1500 * pd_model::UNIT_SCALE as i128)
+        let u = pd_model::UNIT_SCALE as i128;
+        let is_blast_pool = matches!(
+            total_start_chips,
+            x if x == 900 * u
+                || x == 1200 * u
+                || x == 1500 * u
+                || x == 2000 * u
+                || x == 2400 * u
+                || x == 6000 * u
+        );
+        if is_blast_pool
             && (title_for_format.contains("Tournament #123456789")
                 || (ante_units > 0 && bb_units <= 300 * pd_model::UNIT_SCALE))
         {

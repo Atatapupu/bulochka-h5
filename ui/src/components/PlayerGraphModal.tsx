@@ -20,6 +20,7 @@ interface PlayerGraphModalProps {
   subject: SubjectSpec;
   subjectLabel: string;
   filter: FilterSpec | null;
+  isSpinScope?: boolean;
   onPickSubject: () => void;
 }
 
@@ -96,6 +97,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   subject,
   subjectLabel,
   filter,
+  isSpinScope = false,
   onPickSubject,
 }) => {
   const { tr } = useI18n();
@@ -103,7 +105,28 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   const LINE_COLORS = GRAPH_PALETTE[theme];
   const trRef = useRef(tr);
   trRef.current = tr;
-  const [unit, setUnit] = useState<'bb' | 'cash'>('bb');
+  const isSpinFilter = Boolean(isSpinScope || filter?.game_formats?.includes('blast_spin'));
+  const [unit, setUnit] = useState<'bb' | 'chips' | 'cash'>(isSpinFilter ? 'chips' : 'bb');
+  const wasOpenRef = useRef(false);
+  const prevSpinRef = useRef(isSpinFilter);
+  useEffect(() => {
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    const justOpened = !wasOpenRef.current;
+    const switchedToSpin = !prevSpinRef.current && isSpinFilter;
+    const switchedFromSpin = prevSpinRef.current && !isSpinFilter;
+    wasOpenRef.current = true;
+    prevSpinRef.current = isSpinFilter;
+    if (justOpened) {
+      setUnit(isSpinFilter ? 'chips' : 'bb');
+    } else if (switchedToSpin) {
+      setUnit('chips');
+    } else if (switchedFromSpin) {
+      setUnit('bb');
+    }
+  }, [open, isSpinFilter]);
   const [showNet, setShowNet] = useState(true);
   const [showEv, setShowEv] = useState(true);
   const [showSd, setShowSd] = useState(true);
@@ -171,6 +194,15 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   const valOf = (pt: PlayerGraphPointDto, k: 'net' | 'ev' | 'sd' | 'nsd') => {
     if (unit === 'bb') {
       return k === 'net' ? pt.net_bb : k === 'ev' ? pt.ev_bb : k === 'sd' ? pt.sd_bb : pt.nsd_bb;
+    }
+    if (unit === 'chips') {
+      return k === 'net'
+        ? (pt.net_chips ?? pt.net_cash)
+        : k === 'ev'
+          ? (pt.ev_chips ?? pt.ev_cash)
+          : k === 'sd'
+            ? (pt.sd_chips ?? pt.sd_cash)
+            : (pt.nsd_chips ?? pt.nsd_cash);
     }
     return k === 'net' ? pt.net_cash : k === 'ev' ? pt.ev_cash : k === 'sd' ? pt.sd_cash : pt.nsd_cash;
   };
@@ -254,13 +286,16 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   }, [data, unit, showNet, showEv, showSd, showNsd, W, H]);
 
   const sym = data ? data.currency_symbol : '$';
-  const cashUnitLabel = data && data.currency_symbol === '' ? tr('Фишки', 'Chips') : sym || '$';
   const fmtVal = (v: number) => {
     const sign = v > 0 ? '+' : v < 0 ? '−' : '';
     const abs = Math.abs(v);
     if (unit === 'bb') {
       if (abs >= 1000) return `${sign}${fmtInt(abs)} bb`;
       return `${fmtSigned(v, abs >= 100 ? 0 : 1)} bb`;
+    }
+    if (unit === 'chips') {
+      if (abs >= 10) return `${sign}${fmtInt(Math.round(abs))}`;
+      return `${sign}${abs.toFixed(1)}`;
     }
     const num = abs >= 1000 ? fmtInt(abs) : abs.toFixed(abs >= 100 ? 0 : 2);
     return `${sign}${sym}${num}`;
@@ -345,9 +380,14 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
             <button type="button" aria-pressed={unit === 'bb'} onClick={() => setUnit('bb')}>
               bb
             </button>
-            <button type="button" aria-pressed={unit === 'cash'} onClick={() => setUnit('cash')}>
-              {cashUnitLabel}
+            <button type="button" aria-pressed={unit === 'chips'} onClick={() => setUnit('chips')}>
+              {tr('Фишки (cEV)', 'Chips (cEV)')}
             </button>
+            {sym !== '' ? (
+              <button type="button" aria-pressed={unit === 'cash'} onClick={() => setUnit('cash')}>
+                {sym}
+              </button>
+            ) : null}
           </div>
         </div>
       }
@@ -401,13 +441,19 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
                 const fmtAmt = (v: number) =>
                   unit === 'bb'
                     ? `${v >= 100 ? fmtInt(v) : v.toFixed(1)} bb`
-                    : `${sym}${v >= 1000 ? fmtInt(v) : v.toFixed(v >= 100 ? 0 : 2)}`;
+                    : unit === 'chips'
+                      ? fmtInt(Math.round(v))
+                      : `${sym}${v >= 1000 ? fmtInt(v) : v.toFixed(v >= 100 ? 0 : 2)}`;
+                const tourSuffix =
+                  unit === 'chips' && (data.tournaments_count ?? 0) > 0
+                    ? `${fmtInt(data.tournaments_count)} ${tr('турн.', 'games')} · `
+                    : '';
                 const feesText =
                   splash >= 0.05
-                    ? `${tr('Сборы:', 'Fees:')} ${fmtAmt(fees)} (${tr('рейк', 'rake')} ${fmtAmt(rake)} + splash ${fmtAmt(splash)}) · ${Math.round(data.eval_ms)} ${tr('мс', 'ms')}`
+                    ? `${tourSuffix}${tr('Сборы:', 'Fees:')} ${fmtAmt(fees)} (${tr('рейк', 'rake')} ${fmtAmt(rake)} + splash ${fmtAmt(splash)}) · ${Math.round(data.eval_ms)} ${tr('мс', 'ms')}`
                     : splash <= -0.05
-                      ? `${tr('Сборы:', 'Fees:')} ${fmtAmt(fees)} (${tr('рейк', 'rake')} ${fmtAmt(rake)} − ${tr('дроп/кэшаут', 'drop/cashout')} ${fmtAmt(Math.abs(splash))}) · ${Math.round(data.eval_ms)} ${tr('мс', 'ms')}`
-                      : `${tr('Рейк:', 'Rake:')} ${fmtAmt(rake)} · ${Math.round(data.eval_ms)} ${tr('мс', 'ms')}`;
+                      ? `${tourSuffix}${tr('Сборы:', 'Fees:')} ${fmtAmt(fees)} (${tr('рейк', 'rake')} ${fmtAmt(rake)} − ${tr('дроп/кэшаут', 'drop/cashout')} ${fmtAmt(Math.abs(splash))}) · ${Math.round(data.eval_ms)} ${tr('мс', 'ms')}`
+                      : `${tourSuffix}${tr('Рейк:', 'Rake:')} ${fmtAmt(rake)} · ${Math.round(data.eval_ms)} ${tr('мс', 'ms')}`;
                 return (
                   <span className="res-kpi-sub-wrap" title={feesText}>
                     {feesText}
@@ -417,27 +463,47 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
             </div>
             <div className="res-kpi-card" style={{ borderColor: showNet ? 'var(--hero-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.net }}>{tr('Net Won (зелёная)', 'Net Won (Green)')}</small>
-              <b style={{ color: (unit === 'bb' ? data.net_bb : data.net_cash) >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
-                {fmtVal(unit === 'bb' ? data.net_bb : data.net_cash)}
+              <b style={{ color: (unit === 'bb' ? data.net_bb : unit === 'chips' ? (data.net_chips ?? data.net_cash) : data.net_cash) >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
+                {fmtVal(unit === 'bb' ? data.net_bb : unit === 'chips' ? (data.net_chips ?? data.net_cash) : data.net_cash)}
               </b>
-              <span>{data.bb_per_100 != null ? `${fmtSigned(data.bb_per_100, 1)} bb/100` : '--'}</span>
+              <span>
+                {unit === 'chips'
+                  ? `${(data.chips_per_100 ?? null) != null ? `${fmtSigned(data.chips_per_100, 1)} / 100` : '--'}${data.net_chips_per_game != null ? ` · ${fmtSigned(data.net_chips_per_game, 1)} / ${tr('игру', 'game')}` : ''}`
+                  : data.bb_per_100 != null
+                    ? `${fmtSigned(data.bb_per_100, 1)} bb/100`
+                    : '--'}
+              </span>
             </div>
             <div className="res-kpi-card" style={{ borderColor: showEv ? 'var(--accent-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.ev }}>All-in EV</small>
-              <b style={{ color: (unit === 'bb' ? data.ev_bb : data.ev_cash) >= 0 ? 'var(--accent)' : 'var(--a-allin)' }}>
-                {fmtVal(unit === 'bb' ? data.ev_bb : data.ev_cash)}
+              <b style={{ color: (unit === 'bb' ? data.ev_bb : unit === 'chips' ? (data.ev_chips ?? data.ev_cash) : data.ev_cash) >= 0 ? 'var(--accent)' : 'var(--a-allin)' }}>
+                {fmtVal(unit === 'bb' ? data.ev_bb : unit === 'chips' ? (data.ev_chips ?? data.ev_cash) : data.ev_cash)}
               </b>
-              <span>{data.ev_bb_per_100 != null ? `${fmtSigned(data.ev_bb_per_100, 1)} bb/100` : '--'}</span>
+              <span>
+                {unit === 'chips'
+                  ? `${(data.ev_chips_per_100 ?? null) != null ? `${fmtSigned(data.ev_chips_per_100, 1)} / 100` : '--'}${data.cev_per_game != null ? ` · ${fmtSigned(data.cev_per_game, 1)} ${tr('cEV/игру', 'cEV/game')}` : ''}`
+                  : data.ev_bb_per_100 != null
+                    ? `${fmtSigned(data.ev_bb_per_100, 1)} bb/100`
+                    : '--'}
+              </span>
             </div>
             <div className="res-kpi-card" style={{ borderColor: showSd ? 'var(--info-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.sd }}>{tr('Шоудаун', 'Showdown')}</small>
-              <b>{fmtVal(unit === 'bb' ? data.sd_bb : data.sd_cash)}</b>
-              <span>{data.sd_bb_per_100 != null ? `${fmtSigned(data.sd_bb_per_100, 1)} bb/100` : '--'}</span>
+              <b>{fmtVal(unit === 'bb' ? data.sd_bb : unit === 'chips' ? (data.sd_chips ?? data.sd_cash) : data.sd_cash)}</b>
+              <span>
+                {unit === 'chips'
+                  ? (data.sd_chips_per_100 != null ? `${fmtSigned(data.sd_chips_per_100, 1)} / 100` : '--')
+                  : (data.sd_bb_per_100 != null ? `${fmtSigned(data.sd_bb_per_100, 1)} bb/100` : '--')}
+              </span>
             </div>
             <div className="res-kpi-card" style={{ borderColor: showNsd ? 'var(--danger-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.nsd }}>{tr('Без шоудауна', 'Non-SD')}</small>
-              <b>{fmtVal(unit === 'bb' ? data.nsd_bb : data.nsd_cash)}</b>
-              <span>{data.nsd_bb_per_100 != null ? `${fmtSigned(data.nsd_bb_per_100, 1)} bb/100` : '--'}</span>
+              <b>{fmtVal(unit === 'bb' ? data.nsd_bb : unit === 'chips' ? (data.nsd_chips ?? data.nsd_cash) : data.nsd_cash)}</b>
+              <span>
+                {unit === 'chips'
+                  ? (data.nsd_chips_per_100 != null ? `${fmtSigned(data.nsd_chips_per_100, 1)} / 100` : '--')
+                  : (data.nsd_bb_per_100 != null ? `${fmtSigned(data.nsd_bb_per_100, 1)} bb/100` : '--')}
+              </span>
             </div>
           </div>
         ) : null}
@@ -558,7 +624,11 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
                       fontSize="11"
                       fontFamily="var(--font-mono)"
                     >
-                      {unit === 'bb' ? fmtSigned(tv, Math.abs(tv) >= 100 ? 0 : 1) : `${tv < 0 ? '−' : ''}${sym}${Math.abs(tv).toFixed(Math.abs(tv) >= 100 ? 0 : 1)}`}
+                      {unit === 'bb'
+                        ? fmtSigned(tv, Math.abs(tv) >= 100 ? 0 : 1)
+                        : unit === 'chips'
+                          ? `${tv > 0 ? '+' : tv < 0 ? '−' : ''}${fmtInt(Math.round(Math.abs(tv)))}`
+                          : `${tv < 0 ? '−' : ''}${sym}${Math.abs(tv).toFixed(Math.abs(tv) >= 100 ? 0 : 1)}`}
                     </text>
                   </g>
                 );

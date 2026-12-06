@@ -1778,6 +1778,10 @@ pub struct PlayerGraphPointDto {
     pub ev_cash: f64,
     pub sd_cash: f64,
     pub nsd_cash: f64,
+    pub net_chips: f64,
+    pub ev_chips: f64,
+    pub sd_chips: f64,
+    pub nsd_chips: f64,
 }
 
 #[derive(Serialize)]
@@ -1787,6 +1791,7 @@ pub struct PlayerGraphResponse {
     pub total_hands: u64,
     /// Total seat participations (`== total_hands` for single player, `~5-6x total_hands` for pool).
     pub seat_hands: u64,
+    pub tournaments_count: u64,
     pub currency_symbol: String,
     pub eval_ms: f64,
     pub net_bb: f64,
@@ -1803,10 +1808,20 @@ pub struct PlayerGraphResponse {
     pub rake_cash: f64,
     pub splash_cash: f64,
     pub fees_cash: f64,
+    pub net_chips: f64,
+    pub ev_chips: f64,
+    pub sd_chips: f64,
+    pub nsd_chips: f64,
     pub bb_per_100: Option<f64>,
     pub ev_bb_per_100: Option<f64>,
     pub sd_bb_per_100: Option<f64>,
     pub nsd_bb_per_100: Option<f64>,
+    pub chips_per_100: Option<f64>,
+    pub ev_chips_per_100: Option<f64>,
+    pub sd_chips_per_100: Option<f64>,
+    pub nsd_chips_per_100: Option<f64>,
+    pub cev_per_game: Option<f64>,
+    pub net_chips_per_game: Option<f64>,
     pub points: Vec<PlayerGraphPointDto>,
 }
 
@@ -1965,6 +1980,7 @@ pub async fn player_graph(
             let mut currency_counts: [u64; 16] = [0; 16];
             let mut total_hands: u64 = 0;
             let mut seat_hands: u64 = 0;
+            let mut distinct_tournaments: HashSet<(u8, u64)> = HashSet::new();
             let mut cum_net_bb = 0.0f64;
             let mut cum_ev_bb = 0.0f64;
             let mut cum_sd_bb = 0.0f64;
@@ -2004,6 +2020,8 @@ pub async fn player_graph(
             struct OrderedHandDelta {
                 ts: i64,
                 uid: u64,
+                room_id: u8,
+                tournament_hash: u64,
                 currency: u8,
                 seats: u32,
                 net_bb: f64,
@@ -2121,9 +2139,16 @@ pub async fn player_graph(
                         ev_cash: 0.0,
                         sd_cash: 0.0,
                         nsd_cash: 0.0,
+                        net_chips: 0.0,
+                        ev_chips: 0.0,
+                        sd_chips: 0.0,
+                        nsd_chips: 0.0,
                     });
                 }
                 last_ts = d.ts;
+                if d.tournament_hash != 0 {
+                    distinct_tournaments.insert((d.room_id, d.tournament_hash));
+                }
                 currency_counts[(d.currency as usize).min(15)] += 1;
                 total_hands += 1;
                 seat_hands += d.seats as u64;
@@ -2151,6 +2176,10 @@ pub async fn player_graph(
                     ev_cash: cum_ev_cash,
                     sd_cash: cum_sd_cash,
                     nsd_cash: cum_nsd_cash,
+                    net_chips: cum_net_cash,
+                    ev_chips: cum_ev_cash,
+                    sd_chips: cum_sd_cash,
+                    nsd_chips: cum_nsd_cash,
                 };
 
                 if emit_every == 1 {
@@ -2272,6 +2301,8 @@ pub async fn player_graph(
                     deltas.push(OrderedHandDelta {
                         ts: h.timestamp_utc,
                         uid: h.hand_uid,
+                        room_id: h.room_id,
+                        tournament_hash: seg.tournament_hash(hidx as u32),
                         currency: h.currency,
                         seats: a.seats,
                         net_bb: a.net_bb,
@@ -2354,6 +2385,10 @@ pub async fn player_graph(
                     ev_cash: cum_ev_cash,
                     sd_cash: cum_sd_cash,
                     nsd_cash: cum_nsd_cash,
+                    net_chips: cum_net_cash,
+                    ev_chips: cum_ev_cash,
+                    sd_chips: cum_sd_cash,
+                    nsd_chips: cum_nsd_cash,
                 };
                 if points.last().is_none_or(|p| p.hand_index != final_pt.hand_index) {
                     points.push(final_pt);
@@ -2382,6 +2417,7 @@ pub async fn player_graph(
                 subject_kind,
                 total_hands,
                 seat_hands,
+                tournaments_count: distinct_tournaments.len() as u64,
                 currency_symbol,
                 eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 net_bb: cum_net_bb,
@@ -2398,10 +2434,20 @@ pub async fn player_graph(
                 rake_cash: cum_rake_cash,
                 splash_cash: cum_splash_cash,
                 fees_cash,
+                net_chips: cum_net_cash,
+                ev_chips: cum_ev_cash,
+                sd_chips: cum_sd_cash,
+                nsd_chips: cum_nsd_cash,
                 bb_per_100: rate(cum_net_bb),
                 ev_bb_per_100: rate(cum_ev_bb),
                 sd_bb_per_100: rate(cum_sd_bb),
                 nsd_bb_per_100: rate(cum_nsd_bb),
+                chips_per_100: rate(cum_net_cash),
+                ev_chips_per_100: rate(cum_ev_cash),
+                sd_chips_per_100: rate(cum_sd_cash),
+                nsd_chips_per_100: rate(cum_nsd_cash),
+                cev_per_game: None,
+                net_chips_per_game: None,
                 points,
             });
         }
@@ -2440,6 +2486,7 @@ pub async fn player_graph(
 
         let mut rows: Vec<RawPt> = Vec::new();
         let mut currency_counts: [u64; 16] = [0; 16];
+        let mut distinct_tournaments: HashSet<(u8, u64)> = HashSet::new();
 
         for seg in db.segments() {
             if client_cancelled.load(Ordering::Relaxed) {
@@ -2522,6 +2569,10 @@ pub async fn player_graph(
 
                 let ci = (hand.currency as usize).min(15);
                 currency_counts[ci] += 1;
+                let thash = seg.tournament_hash(rec.hand_local_idx);
+                if thash != 0 {
+                    distinct_tournaments.insert((hand.room_id, thash));
+                }
 
                 rows.push(RawPt {
                     ts: hand.timestamp_utc,
@@ -2639,6 +2690,10 @@ pub async fn player_graph(
             ev_cash: 0.0,
             sd_cash: 0.0,
             nsd_cash: 0.0,
+            net_chips: 0.0,
+            ev_chips: 0.0,
+            sd_chips: 0.0,
+            nsd_chips: 0.0,
         });
 
         let mut bucket_min: Option<PlayerGraphPointDto> = None;
@@ -2672,6 +2727,10 @@ pub async fn player_graph(
                 ev_cash: cum_ev_cash,
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
+                net_chips: cum_net_cash,
+                ev_chips: cum_ev_cash,
+                sd_chips: cum_sd_cash,
+                nsd_chips: cum_nsd_cash,
             };
             if !use_buckets {
                 points.push(pt);
@@ -2723,6 +2782,10 @@ pub async fn player_graph(
                 ev_cash: cum_ev_cash,
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
+                net_chips: cum_net_cash,
+                ev_chips: cum_ev_cash,
+                sd_chips: cum_sd_cash,
+                nsd_chips: cum_nsd_cash,
             };
             if points.last().is_none_or(|p| p.hand_index != final_pt.hand_index) {
                 points.push(final_pt);
@@ -2738,12 +2801,17 @@ pub async fn player_graph(
                 None
             }
         };
+        let tournaments_count = distinct_tournaments.len() as u64;
+        let cev_per_game = (tournaments_count > 0).then(|| cum_ev_cash / (tournaments_count as f64));
+        let net_chips_per_game =
+            (tournaments_count > 0).then(|| cum_net_cash / (tournaments_count as f64));
 
         Ok(PlayerGraphResponse {
             subject_label,
             subject_kind,
             total_hands,
             seat_hands: total_hands,
+            tournaments_count,
             currency_symbol,
             eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
             net_bb: cum_net_bb,
@@ -2760,10 +2828,20 @@ pub async fn player_graph(
             rake_cash: cum_rake_cash,
             splash_cash: cum_splash_cash,
             fees_cash,
+            net_chips: cum_net_cash,
+            ev_chips: cum_ev_cash,
+            sd_chips: cum_sd_cash,
+            nsd_chips: cum_nsd_cash,
             bb_per_100: rate(cum_net_bb),
             ev_bb_per_100: rate(cum_ev_bb),
             sd_bb_per_100: rate(cum_sd_bb),
             nsd_bb_per_100: rate(cum_nsd_bb),
+            chips_per_100: rate(cum_net_cash),
+            ev_chips_per_100: rate(cum_ev_cash),
+            sd_chips_per_100: rate(cum_sd_cash),
+            nsd_chips_per_100: rate(cum_nsd_cash),
+            cev_per_game,
+            net_chips_per_game,
             points,
         })
     })

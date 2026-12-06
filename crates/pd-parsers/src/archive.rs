@@ -19,6 +19,9 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+use crate::tournament_meta::{
+    parse_gg_tournament_summary, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
+};
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
 use memchr::memchr2;
@@ -901,18 +904,221 @@ fn find_embedded_hand_boundary_with_hash(
 }
 
 /// Stream-split an iPoker XML session/root stream into self-contained single-game XML blocks,
-/// preserving the enclosing `<session ...>` and `<general>...</general>` metadata for every `<game>`.
-fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
+/// preserving the enclosing `<session ...>` and `<general>...</general>` metadata for every `<game>`,
+/// and emitting one [`ParsedTournamentSummary`] per tournament `<general>` header.
+fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournamentSummary)>(
     first_line: &str,
     lines: &mut StreamingLineReader<R>,
     on_hand: &mut F,
+    on_summary: &mut FS,
 ) -> io::Result<usize> {
+    fn parse_pos_blind_str(s: &str) -> Option<f64> {
+        let cleaned = s.trim().replace(',', "");
+        let v: f64 = cleaned.parse().ok()?;
+        if v.is_finite() && v > 0.0 {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    fn format_scaled_blind(raw: &str, mul: f64) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(iv) = trimmed.parse::<i64>() {
+            if mul == 2.0 {
+                return Some(iv.saturating_mul(2).to_string());
+            }
+            if mul == 0.5 && iv % 2 == 0 {
+                return Some((iv / 2).to_string());
+            }
+        }
+        let val = parse_pos_blind_str(trimmed)?;
+        let out = val * mul;
+        if !out.is_finite() || out <= 0.0 {
+            return None;
+        }
+        let s = format!("{out:.4}");
+        let trimmed_out = s.trim_end_matches('0').trim_end_matches('.');
+        Some(trimmed_out.to_owned())
+    }
+
+    fn extract_blind_tag<'a>(raw: &'a str, lower: &str, tag: &str) -> Option<(f64, String)> {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let start = lower.find(&open)? + open.len();
+        let end_rel = lower[start..].find(&close)?;
+        let val_str = raw.get(start..start + end_rel)?.trim();
+        let val = parse_pos_blind_str(val_str)?;
+        Some((val, val_str.to_owned()))
+    }
+
+    fn parse_action_type_and_sum(tag: &str) -> Option<(u8, &str)> {
+        let bytes = tag.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut act_type: Option<u8> = None;
+        let mut act_sum: Option<&str> = None;
+        while i < bytes.len() {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/' || bytes[i] == b'>')
+            {
+                i += 1;
+            }
+            let key_start = i;
+            while i < bytes.len()
+                && bytes[i] != b'='
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'>'
+            {
+                i += 1;
+            }
+            let key = &tag[key_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &tag[v_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let v_start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'>'
+                    && bytes[i] != b'/'
+                {
+                    i += 1;
+                }
+                &tag[v_start..i]
+            };
+            if key.eq_ignore_ascii_case("type") {
+                act_type = val.trim().parse::<u8>().ok();
+            } else if key.eq_ignore_ascii_case("sum") {
+                act_sum = Some(val.trim());
+            }
+        }
+        match (act_type, act_sum) {
+            (Some(t), Some(s)) if !s.is_empty() => Some((t, s)),
+            _ => None,
+        }
+    }
+
+    fn inject_blinds_into_game(game_buf: &mut String, lower: &str, sb: &str, bb: &str) {
+        let tags = format!("<smallblind>{sb}</smallblind><bigblind>{bb}</bigblind>");
+        if let Some(close_idx) = lower.find("</general>") {
+            game_buf.insert_str(close_idx, &tags);
+        } else if let Some(game_open_end) = game_buf.find('>') {
+            let wrapped = format!("<general>{tags}</general>");
+            game_buf.insert_str(game_open_end + 1, &wrapped);
+        }
+    }
+
+    fn reconcile_ipoker_game_blinds(
+        game_buf: &mut String,
+        last_blinds: &mut Option<(String, String)>,
+    ) {
+        let lower = game_buf.to_ascii_lowercase();
+        let tag_sb = extract_blind_tag(game_buf, &lower, "smallblind");
+        let tag_bb = extract_blind_tag(game_buf, &lower, "bigblind");
+
+        let mut act_sb: Option<(f64, String)> = None;
+        let mut act_bb: Option<(f64, String)> = None;
+        let mut pos = 0usize;
+        while let Some(rel) = lower[pos..].find("<action") {
+            let abs = pos + rel;
+            let after_kw = abs + "<action".len();
+            let is_tag_boundary = lower
+                .as_bytes()
+                .get(after_kw)
+                .is_some_and(|b| b.is_ascii_whitespace());
+            if !is_tag_boundary {
+                pos = after_kw;
+                continue;
+            }
+            let Some(gt_rel) = lower[abs..].find('>') else {
+                break;
+            };
+            let end = abs + gt_rel + 1;
+            if let Some(tag_slice) = game_buf.get(abs..end) {
+                if let Some((t, sum_s)) = parse_action_type_and_sum(tag_slice) {
+                    if let Some(v) = parse_pos_blind_str(sum_s) {
+                        if t == 1 && act_sb.as_ref().is_none_or(|(prev, _)| v > *prev) {
+                            act_sb = Some((v, sum_s.to_owned()));
+                        } else if t == 2 && act_bb.as_ref().is_none_or(|(prev, _)| v > *prev) {
+                            act_bb = Some((v, sum_s.to_owned()));
+                        }
+                    }
+                }
+            }
+            pos = end;
+        }
+
+        let resolved_bb = tag_bb.clone().or_else(|| act_bb.clone());
+        if let Some((_, bb_str)) = resolved_bb {
+            let sb_str = tag_sb
+                .map(|(_, s)| s)
+                .or_else(|| act_sb.map(|(_, s)| s))
+                .or_else(|| format_scaled_blind(&bb_str, 0.5))
+                .unwrap_or_else(|| bb_str.clone());
+            *last_blinds = Some((sb_str, bb_str));
+            return;
+        }
+
+        if let Some((sb_val, sb_str)) = tag_sb.or(act_sb) {
+            let matched_prev_bb = last_blinds.as_ref().and_then(|(prev_sb, prev_bb)| {
+                let psb = parse_pos_blind_str(prev_sb)?;
+                if (psb - sb_val).abs() < 1e-6 {
+                    Some(prev_bb.clone())
+                } else {
+                    None
+                }
+            });
+            let bb_str = matched_prev_bb
+                .or_else(|| format_scaled_blind(&sb_str, 2.0))
+                .unwrap_or_else(|| sb_str.clone());
+            // Only inject if prev_bb is non-2x (e.g. 12/25); exact 2x is handled by build_ipoker_hand.
+            if (parse_pos_blind_str(&bb_str).unwrap_or(0.0) - sb_val * 2.0).abs() > 1e-6 {
+                inject_blinds_into_game(game_buf, &lower, &sb_str, &bb_str);
+            }
+            *last_blinds = Some((sb_str, bb_str));
+            return;
+        }
+
+        if let Some((sb_str, bb_str)) = last_blinds.as_ref() {
+            inject_blinds_into_game(game_buf, &lower, sb_str, bb_str);
+        }
+    }
+
     let mut emitted = 0usize;
     let mut session_open = String::from("<session>");
     let mut general_buf = String::new();
     let mut in_general = false;
     let mut in_game = false;
     let mut game_buf = String::new();
+    let last_blinds: std::cell::RefCell<Option<(String, String)>> = std::cell::RefCell::new(None);
 
     let emit_xml_game = |session_open: &str,
                          general_buf: &str,
@@ -921,6 +1127,10 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
                          on_hand: &mut F,
                          emitted: &mut usize| {
         if !game_buf.trim().is_empty() {
+            {
+                let mut lb = last_blinds.borrow_mut();
+                reconcile_ipoker_game_blinds(game_buf, &mut lb);
+            }
             let mut doc = String::with_capacity(
                 session_open.len() + general_buf.len() + game_buf.len() + 24,
             );
@@ -986,6 +1196,9 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
                         general_buf.clear();
                     }
                     in_general = false;
+                    if let Some(summary) = parse_ipoker_xml_tournament_summary(&general_buf) {
+                        on_summary(summary);
+                    }
                     rest = &rest[close_end..];
                 } else {
                     if general_buf.len() + rest.len() + 1 <= MAX_XML_GENERAL_BYTES {
@@ -1028,6 +1241,7 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
                         session_open.clear();
                         session_open.push_str(&after[..=gt]);
                         general_buf.clear();
+                        *last_blinds.borrow_mut() = None;
                         rest = &after[gt + 1..];
                     } else {
                         break;
@@ -1037,6 +1251,7 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
                     session_open.clear();
                     session_open.push_str("<session>");
                     general_buf.clear();
+                    *last_blinds.borrow_mut() = None;
                     rest = &rest[pos + "<root>".len()..];
                 }
                 Some((pos, 2)) => {
@@ -1072,11 +1287,12 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String)>(
     Ok(emitted)
 }
 
-/// Stream hands from any `Read` source (`.txt`, `.xml`, decompressed `.gz`, or `.zip` entry).
-/// Calls `on_hand` once per hand with normalized `\n` line endings and returns the count emitted.
-pub fn split_hands_stream<R: Read, F: FnMut(String)>(
+/// Stream hands and tournament summaries from any `Read` source (`.txt`, `.xml`, `.gz`, `.zip` entry).
+/// Calls `on_hand` per hand and `on_summary` per GG/iPoker summary block with zero false quarantine.
+pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournamentSummary)>(
     reader: R,
     mut on_hand: F,
+    mut on_summary: FS,
 ) -> io::Result<usize> {
     let mut lines = StreamingLineReader::new(reader);
     let mut line = String::with_capacity(256);
@@ -1101,14 +1317,27 @@ pub fn split_hands_stream<R: Read, F: FnMut(String)>(
         || trimmed_first.starts_with("<game ")
         || trimmed_first.starts_with("<game>")
     {
-        return split_ipoker_xml_stream(&first, &mut lines, &mut on_hand);
+        return split_ipoker_xml_stream(&first, &mut lines, &mut on_hand, &mut on_summary);
     }
 
+    const MAX_GG_SUMMARY_BYTES: usize = 64 * 1024;
     let mut emitted = 0usize;
     let mut cur = String::with_capacity(4096);
     let mut cur_kind: Option<BoundaryKind> = None;
     let mut cur_p888_id: Option<String> = None;
     let mut cur_non_empty_lines = 0usize;
+    let mut in_gg_summary = false;
+    let mut gg_summary_buf = String::new();
+
+    let mut flush_gg_summary = |in_gg: &mut bool, buf: &mut String| {
+        if *in_gg {
+            if let Some(summary) = parse_gg_tournament_summary(buf) {
+                on_summary(summary);
+            }
+            buf.clear();
+            *in_gg = false;
+        }
+    };
 
     let mut flush = |cur: &mut String, cur_kind: &mut Option<BoundaryKind>, cur_p888_id: &mut Option<String>, cur_non_empty: &mut usize| {
         if cur_kind.is_some() {
@@ -1130,10 +1359,23 @@ pub fn split_hands_stream<R: Read, F: FnMut(String)>(
     let mut feed_segment = |clean_seg: &str, has_mid_hash: Option<bool>| {
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
         if clean_seg.starts_with("Winamax Poker - Tournament summary") {
+            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
             flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
             return;
         }
+
+        // GG Tournament Summary (`Tournament #<id>, ...` without `Hand #`): parse cleanly with zero quarantine.
+        let tr_seg = clean_seg.trim_start_matches('\u{FEFF}').trim_start();
+        if cur_kind.is_none() && tr_seg.starts_with("Tournament #") && !tr_seg.contains("Hand #") {
+            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+            in_gg_summary = true;
+            gg_summary_buf.push_str(tr_seg);
+            gg_summary_buf.push('\n');
+            return;
+        }
+
         if let Some((kind, id_opt)) = detect_text_boundary_hint(clean_seg, has_mid_hash) {
+            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
             // Special merge 1: 888 "***** ... Game <ID> *****" immediately following "#Game No : <ID>"
             let merge_888 = kind == BoundaryKind::P888Banner
                 && cur_kind == Some(BoundaryKind::P888GameNo)
@@ -1152,6 +1394,12 @@ pub fn split_hands_stream<R: Read, F: FnMut(String)>(
                 cur_kind = Some(kind);
                 cur_p888_id = id_opt.map(str::to_owned);
             }
+        } else if in_gg_summary && cur_kind.is_none() {
+            if gg_summary_buf.len().saturating_add(clean_seg.len() + 1) <= MAX_GG_SUMMARY_BYTES {
+                gg_summary_buf.push_str(clean_seg);
+                gg_summary_buf.push('\n');
+            }
+            return;
         }
 
         if cur_kind.is_some() {
@@ -1191,8 +1439,18 @@ pub fn split_hands_stream<R: Read, F: FnMut(String)>(
     while lines.read_line(&mut line)? {
         feed_line(&line);
     }
+    flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
     flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
     Ok(emitted)
+}
+
+/// Stream hands from any `Read` source (`.txt`, `.xml`, decompressed `.gz`, or `.zip` entry).
+/// Calls `on_hand` once per hand with normalized `\n` line endings and returns the count emitted.
+pub fn split_hands_stream<R: Read, F: FnMut(String)>(
+    reader: R,
+    on_hand: F,
+) -> io::Result<usize> {
+    split_hands_and_summaries_stream(reader, on_hand, |_| {})
 }
 
 /// Convenience helper: split an in-memory string into individual hand text blocks.
@@ -1701,6 +1959,36 @@ pub fn stream_hands_from_7z_reader_with_cancel<
     on_hand: &mut F,
     on_entry_err: &mut FE,
 ) -> io::Result<usize> {
+    stream_hands_and_summaries_from_7z_reader_with_cancel(
+        reader,
+        container_path,
+        inner_prefix,
+        depth,
+        extract_base_dir,
+        cancel,
+        on_hand,
+        &mut |_| {},
+        on_entry_err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
+    R: Read + Seek,
+    F: FnMut(&SourceRef, String),
+    FS: FnMut(ParsedTournamentSummary),
+    FE: FnMut(&str, &io::Error),
+>(
+    reader: R,
+    container_path: &Path,
+    inner_prefix: Option<&str>,
+    depth: u8,
+    extract_base_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+    on_hand: &mut F,
+    on_summary: &mut FS,
+    on_entry_err: &mut FE,
+) -> io::Result<usize> {
     if depth > MAX_ZIP_NEST_DEPTH {
         return Ok(0);
     }
@@ -1748,7 +2036,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                 cancel,
             )
             .and_then(|seekable| {
-                stream_hands_from_zip_reader_in_dir(
+                stream_hands_and_summaries_from_zip_reader_in_dir(
                     seekable,
                     container_path,
                     Some(&full_inner),
@@ -1756,6 +2044,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                     extract_base_dir,
                     cancel,
                     on_hand,
+                    on_summary,
                     on_entry_err,
                 )
             })
@@ -1769,7 +2058,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                 cancel,
             )
             .and_then(|seekable| {
-                stream_hands_from_7z_reader_with_cancel(
+                stream_hands_and_summaries_from_7z_reader_with_cancel(
                     seekable,
                     container_path,
                     Some(&full_inner),
@@ -1777,6 +2066,7 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                     extract_base_dir,
                     cancel,
                     on_hand,
+                    on_summary,
                     on_entry_err,
                 )
             })
@@ -1792,23 +2082,32 @@ pub fn stream_hands_from_7z_reader_with_cancel<
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
-                stream_hands_from_extracted_dir(
+                stream_hands_and_summaries_from_extracted_dir(
                     extracted.path(),
                     container_path,
                     depth + 1,
                     extract_base_dir,
                     cancel,
                     on_hand,
+                    on_summary,
                     on_entry_err,
                 )
             })()
         } else if lower.ends_with(".gz") {
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
             let gz = BoundedRead::new(MultiGzDecoder::new(entry_reader), 0);
-            split_hands_stream(gz, |h| on_hand(&src_ref, h))
+            split_hands_and_summaries_stream(
+                gz,
+                |h| on_hand(&src_ref, h),
+                |s| on_summary(s),
+            )
         } else {
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            split_hands_stream(BoundedRead::new(entry_reader, 0), |h| on_hand(&src_ref, h))
+            split_hands_and_summaries_stream(
+                BoundedRead::new(entry_reader, 0),
+                |h| on_hand(&src_ref, h),
+                |s| on_summary(s),
+            )
         };
 
         match entry_res {
@@ -1964,7 +2263,7 @@ pub fn stream_hands_from_zip_gz_reader_in_dir<
     F: FnMut(&SourceRef, String),
     FE: FnMut(&str, &io::Error),
 >(
-    mut gz_reader: R,
+    gz_reader: R,
     container_path: &Path,
     inner_prefix: Option<&str>,
     depth: u8,
@@ -1973,9 +2272,39 @@ pub fn stream_hands_from_zip_gz_reader_in_dir<
     on_hand: &mut F,
     on_entry_err: &mut FE,
 ) -> io::Result<usize> {
+    stream_hands_and_summaries_from_zip_gz_reader_in_dir(
+        gz_reader,
+        container_path,
+        inner_prefix,
+        depth,
+        extract_base_dir,
+        cancel,
+        on_hand,
+        &mut |_| {},
+        on_entry_err,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn stream_hands_and_summaries_from_zip_gz_reader_in_dir<
+    R: Read,
+    F: FnMut(&SourceRef, String),
+    FS: FnMut(ParsedTournamentSummary),
+    FE: FnMut(&str, &io::Error),
+>(
+    mut gz_reader: R,
+    container_path: &Path,
+    inner_prefix: Option<&str>,
+    depth: u8,
+    extract_base_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+    on_hand: &mut F,
+    on_summary: &mut FS,
+    on_entry_err: &mut FE,
+) -> io::Result<usize> {
     let seekable =
         materialize_seekable_nested(&mut gz_reader, 0, 0, "zip", extract_base_dir, cancel)?;
-    stream_hands_from_zip_reader_in_dir(
+    stream_hands_and_summaries_from_zip_reader_in_dir(
         seekable,
         container_path,
         inner_prefix,
@@ -1983,17 +2312,24 @@ pub fn stream_hands_from_zip_gz_reader_in_dir<
         extract_base_dir,
         cancel,
         on_hand,
+        on_summary,
         on_entry_err,
     )
 }
 
-fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str, &io::Error)>(
+#[allow(clippy::too_many_arguments)]
+fn stream_hands_and_summaries_from_extracted_dir<
+    F: FnMut(&SourceRef, String),
+    FS: FnMut(ParsedTournamentSummary),
+    FE: FnMut(&str, &io::Error),
+>(
     extracted_root: &Path,
     container_path: &Path,
     depth: u8,
     extract_base_dir: Option<&Path>,
     cancel: Option<&AtomicBool>,
     on_hand: &mut F,
+    on_summary: &mut FS,
     on_entry_err: &mut FE,
 ) -> io::Result<usize> {
     if depth > MAX_ZIP_NEST_DEPTH {
@@ -2055,7 +2391,7 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
                 let lower = name.to_ascii_lowercase();
                 let res = if lower.ends_with(".zip") {
                     File::open(&p).and_then(|file| {
-                        stream_hands_from_zip_reader_in_dir(
+                        stream_hands_and_summaries_from_zip_reader_in_dir(
                             BufReader::new(file),
                             container_path,
                             Some(&rel),
@@ -2063,12 +2399,13 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
                             extract_base_dir,
                             cancel,
                             on_hand,
+                            on_summary,
                             on_entry_err,
                         )
                     })
                 } else if lower.ends_with(".7z") {
                     File::open(&p).and_then(|file| {
-                        stream_hands_from_7z_reader_with_cancel(
+                        stream_hands_and_summaries_from_7z_reader_with_cancel(
                             BufReader::new(file),
                             container_path,
                             Some(&rel),
@@ -2076,19 +2413,21 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
                             extract_base_dir,
                             cancel,
                             on_hand,
+                            on_summary,
                             on_entry_err,
                         )
                     })
                 } else if is_external_archive_name(&lower) {
                     extract_external_archive_to_dir(&p, extract_base_dir, cancel).and_then(
                         |nested| {
-                            stream_hands_from_extracted_dir(
+                            stream_hands_and_summaries_from_extracted_dir(
                                 nested.path(),
                                 container_path,
                                 depth + 1,
                                 extract_base_dir,
                                 cancel,
                                 on_hand,
+                                on_summary,
                                 on_entry_err,
                             )
                         },
@@ -2097,14 +2436,20 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
                     File::open(&p).and_then(|file| {
                         let gz = MultiGzDecoder::new(BufReader::new(file));
                         let src_ref = SourceRef::archive_entry(container_path, rel.clone());
-                        split_hands_stream(gz, |h| on_hand(&src_ref, h))
+                        split_hands_and_summaries_stream(
+                            gz,
+                            |h| on_hand(&src_ref, h),
+                            |s| on_summary(s),
+                        )
                     })
                 } else {
                     File::open(&p).and_then(|file| {
                         let src_ref = SourceRef::archive_entry(container_path, rel.clone());
-                        split_hands_stream(BufReader::with_capacity(256 * 1024, file), |h| {
-                            on_hand(&src_ref, h)
-                        })
+                        split_hands_and_summaries_stream(
+                            BufReader::with_capacity(256 * 1024, file),
+                            |h| on_hand(&src_ref, h),
+                            |s| on_summary(s),
+                        )
                     })
                 };
                 match res {
@@ -2123,8 +2468,6 @@ fn stream_hands_from_extracted_dir<F: FnMut(&SourceRef, String), FE: FnMut(&str,
     Ok(total)
 }
 
-/// Stream all hands from a `.zip` archive (recursing into nested `.zip`, `.7z`, `.gz`, `.rar` entries),
-/// extracting any nested `.rar` strictly inside `extract_base_dir` (never polluting `C:\Temp`).
 #[allow(clippy::too_many_arguments)]
 pub fn stream_hands_from_zip_reader_in_dir<
     R: Read + Seek,
@@ -2138,6 +2481,37 @@ pub fn stream_hands_from_zip_reader_in_dir<
     extract_base_dir: Option<&Path>,
     cancel: Option<&AtomicBool>,
     on_hand: &mut F,
+    on_entry_err: &mut FE,
+) -> io::Result<usize> {
+    stream_hands_and_summaries_from_zip_reader_in_dir(
+        reader,
+        container_path,
+        inner_prefix,
+        depth,
+        extract_base_dir,
+        cancel,
+        on_hand,
+        &mut |_| {},
+        on_entry_err,
+    )
+}
+
+/// Stream all hands and tournament summaries from a `.zip` archive (recursing into nested `.zip`, `.7z`, `.gz`, `.rar` entries).
+#[allow(clippy::too_many_arguments)]
+pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
+    R: Read + Seek,
+    F: FnMut(&SourceRef, String),
+    FS: FnMut(ParsedTournamentSummary),
+    FE: FnMut(&str, &io::Error),
+>(
+    reader: R,
+    container_path: &Path,
+    inner_prefix: Option<&str>,
+    depth: u8,
+    extract_base_dir: Option<&Path>,
+    cancel: Option<&AtomicBool>,
+    on_hand: &mut F,
+    on_summary: &mut FS,
     on_entry_err: &mut FE,
 ) -> io::Result<usize> {
     if depth > MAX_ZIP_NEST_DEPTH {
@@ -2180,7 +2554,7 @@ pub fn stream_hands_from_zip_reader_in_dir<
             let csz = entry.compressed_size();
             materialize_seekable_nested(&mut entry, sz, csz, "zip", extract_base_dir, cancel).and_then(
                 |seekable| {
-                    stream_hands_from_zip_reader_in_dir(
+                    stream_hands_and_summaries_from_zip_reader_in_dir(
                         seekable,
                         container_path,
                         Some(&full_inner),
@@ -2188,6 +2562,7 @@ pub fn stream_hands_from_zip_reader_in_dir<
                         extract_base_dir,
                         cancel,
                         on_hand,
+                        on_summary,
                         on_entry_err,
                     )
                 },
@@ -2197,7 +2572,7 @@ pub fn stream_hands_from_zip_reader_in_dir<
             let csz = entry.compressed_size();
             materialize_seekable_nested(&mut entry, sz, csz, "7z", extract_base_dir, cancel).and_then(
                 |seekable| {
-                    stream_hands_from_7z_reader_with_cancel(
+                    stream_hands_and_summaries_from_7z_reader_with_cancel(
                         seekable,
                         container_path,
                         Some(&full_inner),
@@ -2205,6 +2580,7 @@ pub fn stream_hands_from_zip_reader_in_dir<
                         extract_base_dir,
                         cancel,
                         on_hand,
+                        on_summary,
                         on_entry_err,
                     )
                 },
@@ -2222,13 +2598,14 @@ pub fn stream_hands_from_zip_reader_in_dir<
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
-                stream_hands_from_extracted_dir(
+                stream_hands_and_summaries_from_extracted_dir(
                     extracted.path(),
                     container_path,
                     depth + 1,
                     extract_base_dir,
                     cancel,
                     on_hand,
+                    on_summary,
                     on_entry_err,
                 )
             })()
@@ -2236,11 +2613,19 @@ pub fn stream_hands_from_zip_reader_in_dir<
             let csz = entry.compressed_size();
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
             let gz = BoundedRead::new(MultiGzDecoder::new(entry), csz);
-            split_hands_stream(gz, |h| on_hand(&src_ref, h))
+            split_hands_and_summaries_stream(
+                gz,
+                |h| on_hand(&src_ref, h),
+                |s| on_summary(s),
+            )
         } else {
             let csz = entry.compressed_size();
             let src_ref = SourceRef::archive_entry(container_path, full_inner.clone());
-            split_hands_stream(BoundedRead::new(entry, csz), |h| on_hand(&src_ref, h))
+            split_hands_and_summaries_stream(
+                BoundedRead::new(entry, csz),
+                |h| on_hand(&src_ref, h),
+                |s| on_summary(s),
+            )
         };
 
         match entry_res {
@@ -2396,13 +2781,14 @@ fn stream_hands_from_file_ref_with_cancel<F: FnMut(&SourceRef, String)>(
     if is_external_archive_name(&lower) {
         let extracted = extract_external_archive_to_temp(path, cancel)?;
         let mut first_err: Option<io::Error> = None;
-        let total = stream_hands_from_extracted_dir(
+        let total = stream_hands_and_summaries_from_extracted_dir(
             extracted.path(),
             path,
             0,
             None,
             cancel,
             on_hand,
+            &mut |_| {},
             &mut |name, e| {
                 if first_err.is_none() {
                     first_err = Some(io::Error::new(e.kind(), format!("{name}: {e}")));
@@ -2949,5 +3335,65 @@ body6
         assert!(mixed_hands[4].starts_with("Winamax Poker - Tournament"));
         assert!(mixed_hands[5].starts_with("========== 1894398830 =========="));
         assert!(mixed_hands[5].contains("\nHand Detail\n"));
+
+        // GG Tournament Summary text stream produces 0 hands and exact ParsedTournamentSummary
+        let gg_sum_txt = "\
+Tournament #326024665, Spin&Gold #4, Hold'em No Limit
+Buy-in: $50
+3 Players
+Total Prize Pool: $150
+Tournament started 2026/11/09 05:00:00
+1st : Hero, $150
+You finished in 1st place.
+";
+        let mut got_hands = Vec::new();
+        let mut got_summaries = Vec::new();
+        let n_h = split_hands_and_summaries_stream(
+            Cursor::new(gg_sum_txt.as_bytes()),
+            |h| got_hands.push(h),
+            |s| got_summaries.push(s),
+        )
+        .unwrap();
+        assert_eq!(n_h, 0);
+        assert!(got_hands.is_empty());
+        assert_eq!(got_summaries.len(), 1);
+        assert_eq!(got_summaries[0].tournament_id, "326024665");
+        assert_eq!(got_summaries[0].total_prize_pool_cents, Some(15000));
+        assert_eq!(got_summaries[0].multiplier_x100, Some(300));
+    }
+
+    #[test]
+    fn splits_ipoker_session_propagates_previous_blinds_when_ante_allin_omits_sb_and_bb() {
+        let xml = r#"<session sessioncode="777">
+<general><nickname>Hero</nickname><tournamentcode>T7</tournamentcode><tournamentname>Twister 5</tournamentname><gametype>Holdem NL</gametype><buyin>5</buyin><currency>EUR</currency><tablesize>3</tablesize></general>
+<game gamecode="1001"><general><startdate>2026-01-01 12:00:00</startdate><players>
+<player seat="1" name="Hero" chips="1490" dealer="1" win="90" bet="40"/>
+<player seat="2" name="V1" chips="10" dealer="0" win="0" bet="50"/>
+</players></general>
+<round no="0"><action no="1" player="Hero" type="15" sum="10"/><action no="2" player="V1" type="15" sum="10"/><action no="3" player="Hero" type="1" sum="25"/><action no="4" player="V1" type="2" sum="50"/></round>
+<round no="1"><cards type="Pocket" player="Hero">SA HK</cards><cards type="Pocket" player="V1">C2 D7</cards></round>
+<round no="2"><cards type="Flop">D2 H7 S9</cards></round>
+<round no="3"><cards type="Turn">C4</cards></round>
+<round no="4"><cards type="River">HT</cards></round>
+</game>
+<game gamecode="1002"><general><startdate>2026-01-01 12:01:00</startdate><players>
+<player seat="1" name="Hero" chips="1495" dealer="1" win="10" bet="5"/>
+<player seat="2" name="V1" chips="5" dealer="0" win="0" bet="5"/>
+</players></general>
+<round no="0"><action no="1" player="Hero" type="15" sum="5"/><action no="2" player="V1" type="15" sum="5"/></round>
+<round no="1"><cards type="Pocket" player="Hero">SQ DK</cards><cards type="Pocket" player="V1">C3 D8</cards></round>
+<round no="2"><cards type="Flop">D3 H8 S2</cards></round>
+<round no="3"><cards type="Turn">C5</cards></round>
+<round no="4"><cards type="River">HJ</cards></round>
+</game>
+</session>"#;
+        let hands = split_hands_str(xml);
+        assert_eq!(hands.len(), 2);
+        let h1 = crate::parse_hand_auto(&hands[0]).expect("parse hand 1");
+        let h2 = crate::parse_hand_auto(&hands[1]).expect("parse hand 2 with propagated 25/50 blinds");
+        assert_eq!(h1.sb_units, 250_000);
+        assert_eq!(h1.bb_units, 500_000);
+        assert_eq!(h2.sb_units, 250_000);
+        assert_eq!(h2.bb_units, 500_000);
     }
 }

@@ -53,9 +53,11 @@ pub use similarity::{
     PRE_STAT_KEYS,
 };
 pub use spin_blast::{
-    build_spin_blast_profile, build_spin_blast_profile_cancellable, matrix_169_label,
+    build_spin_analytics_report_cancellable, build_spin_blast_profile,
+    build_spin_blast_profile_cancellable, matrix_169_label, SpinAnalyticsReport,
     SpinBlastComboEntropy, SpinBlastConfig, SpinBlastGameChain, SpinBlastProfileReport,
-    SpinBlastSpotBucket,
+    SpinBlastSpotBucket, SpinBuyinRow, SpinFinancialSummary, SpinGameRow, SpinMultiplierRow,
+    SpinPhaseSplit, SpinStackBracketRow,
 };
 pub use stats_math::{
     chi2_sf, ln_gamma, normal_p_two_sided, round_opt, sample_hypergeometric,
@@ -1248,5 +1250,290 @@ mod tests {
             None,
             "zero-action bins must NOT fall back to opps in lookup_count"
         );
+    }
+
+    #[test]
+    fn v5066_spin_analytics_report_cev_roi_ps_vs_gg_and_pool_mode() {
+        let dir = TempDb::new("pd_af_v5066_spin_report");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+        let unit = pd_model::UNIT_SCALE;
+        let bb = 20 * unit;
+
+        // Tournament 1 (GG): 3-max hand + HU hand -> 1st place ($50 buy-in, $500 10x prize pool, Hero wins $400)
+        // Tournament 2 (GG): 3-max hand -> 3rd place unpaid ($50 buy-in, $100 2x prize pool, Hero wins $0)
+        // Tournament 3 (PS): 3-max hand -> PS winner-only summary (no hero_place -> excluded from ITM/ROI!)
+        let mk_spin = |hid: &str, tid: &str, room: Room, ts: i64, seats: Vec<RawSeat>, events: Vec<RawEvent>, buyin_c: i32, cur: Currency| -> CanonicalHand {
+            let raw = RawParsedHand {
+                room,
+                room_hand_id: hid.into(),
+                tournament_id: Some(tid.into()),
+                table_name: "Spin".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::BlastSpin,
+                currency: Currency::Chips,
+                table_max: 3,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: buyin_c,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: cur,
+                buyin_known: buyin_c > 0,
+                fixed_short_bb: false,
+                seats,
+                events,
+                boards: BoardSet::EMPTY,
+                raw_text: hid.into(),
+            };
+            canonicalize_and_verify(raw, 0, 0).unwrap()
+        };
+
+        let seat_p = |s: u8, name: &str, stack_chips: i64, hero: bool, cards: &str| RawSeat {
+            seat_no: s,
+            player_name: name.into(),
+            starting_stack: stack_chips * unit,
+            bounty: 0,
+            hole_cards: if cards.is_empty() {
+                HoleCards::EMPTY
+            } else {
+                HoleCards::parse_tokens(cards)
+            },
+            is_hero: hero,
+            is_sitting_out: false,
+            showed_hand: false,
+            mucked_hand: false,
+        };
+
+        let h_gg1_3m = mk_spin(
+            "SG1001",
+            "GG100",
+            Room::GGPoker,
+            1_750_000_001,
+            vec![
+                seat_p(1, "HeroSpin", 500, true, "As Kh"),
+                seat_p(2, "VillA", 500, false, ""),
+                seat_p(3, "VillB", 500, false, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(1, Street::Preflop, bb * 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, (bb * 5) / 2),
+            ],
+            5000,
+            Currency::Usd,
+        );
+        let h_gg1_hu = mk_spin(
+            "SG1002",
+            "GG100",
+            Room::GGPoker,
+            1_750_000_020,
+            vec![
+                seat_p(1, "HeroSpin", 515, true, "Ac Ad"),
+                seat_p(2, "VillA", 495, false, ""),
+            ],
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent {
+                    is_allin_marked: true,
+                    ..RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 505 * unit)
+                },
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 495 * unit),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 40 * unit),
+            ],
+            5000,
+            Currency::Usd,
+        );
+        let h_gg2_3m = mk_spin(
+            "SG2001",
+            "GG200",
+            Room::GGPoker,
+            1_750_000_100,
+            vec![
+                seat_p(1, "HeroSpin", 500, true, "7c 2d"),
+                seat_p(2, "VillA", 500, false, ""),
+                seat_p(3, "VillB", 500, false, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, bb + bb / 2),
+            ],
+            5000,
+            Currency::Usd,
+        );
+        let h_ps3 = mk_spin(
+            "259990001",
+            "PS300",
+            Room::PokerStars,
+            1_750_000_200,
+            vec![
+                seat_p(1, "HeroSpin", 500, true, "Kd Qs"),
+                seat_p(2, "VillC", 500, false, ""),
+                seat_p(3, "VillD", 500, false, ""),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, bb),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(3, Street::Preflop, bb * 3),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, bb * 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, (bb * 5) / 2),
+            ],
+            100,
+            Currency::Usd,
+        );
+
+        db.ingest_hands("v5066_spin_rep", vec![h_gg1_3m, h_gg1_hu, h_gg2_3m, h_ps3], vec![])
+            .unwrap();
+
+        let th1 = pd_model::compute_tournament_hash(Room::GGPoker, "GG100");
+        let th2 = pd_model::compute_tournament_hash(Room::GGPoker, "GG200");
+        let th3 = pd_model::compute_tournament_hash(Room::PokerStars, "PS300");
+        db.upsert_tournament_summaries(&[
+            pd_storage::TournamentSummaryRecord {
+                room_id: Room::GGPoker as u8,
+                tournament_hash: th1,
+                tournament_id: "GG100".into(),
+                title: "Spin&Gold $50".into(),
+                format_code: Some(GameFormat::BlastSpin as u8),
+                buyin_cents: Some(5000),
+                rake_cents: None,
+                buyin_currency: Currency::Usd as u8,
+                players_count: Some(3),
+                total_prize_pool_cents: Some(50000),
+                multiplier_x100: Some(1000),
+                hero_name: "HeroSpin".into(),
+                hero_place: Some(1),
+                hero_prize_cents: Some(40000),
+                started_at_ts: Some(1_750_000_001),
+                updated_at: 0,
+            },
+            pd_storage::TournamentSummaryRecord {
+                room_id: Room::GGPoker as u8,
+                tournament_hash: th2,
+                tournament_id: "GG200".into(),
+                title: "Spin&Gold $50".into(),
+                format_code: Some(GameFormat::BlastSpin as u8),
+                buyin_cents: Some(5000),
+                rake_cents: None,
+                buyin_currency: Currency::Usd as u8,
+                players_count: Some(3),
+                total_prize_pool_cents: Some(10000),
+                multiplier_x100: Some(200),
+                hero_name: "HeroSpin".into(),
+                hero_place: Some(3),
+                // GG omits prize line for 3rd unpaid place -> must count as $0 won!
+                hero_prize_cents: None,
+                started_at_ts: Some(1_750_000_100),
+                updated_at: 0,
+            },
+            pd_storage::TournamentSummaryRecord {
+                room_id: Room::PokerStars as u8,
+                tournament_hash: th3,
+                tournament_id: "PS300".into(),
+                title: "PS".into(),
+                format_code: Some(GameFormat::BlastSpin as u8),
+                buyin_cents: Some(100),
+                rake_cents: None,
+                buyin_currency: Currency::Usd as u8,
+                players_count: Some(3),
+                total_prize_pool_cents: Some(200),
+                multiplier_x100: Some(200),
+                hero_name: "HeroSpin".into(),
+                // PS winner-only summary lacks hero_place when losing -> must NOT skew ROI
+                hero_place: None,
+                hero_prize_cents: Some(200),
+                started_at_ts: Some(1_750_000_200),
+                updated_at: 0,
+            },
+        ])
+        .unwrap();
+
+        let hero_id = db.resolve_player_id(Room::GGPoker, "HeroSpin").unwrap().unwrap();
+        let vill_id = db.resolve_player_id(Room::GGPoker, "VillA").unwrap().unwrap();
+        let rep = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::Alias {
+                name: "HeroAlias".into(),
+                members: vec![
+                    pd_stats::AliasMember::unbounded(hero_id),
+                    pd_stats::AliasMember::unbounded(
+                        db.resolve_player_id(Room::PokerStars, "HeroSpin").unwrap().unwrap(),
+                    ),
+                ],
+            },
+            "HeroAlias".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+
+        assert!(!rep.is_pool_mode);
+        assert_eq!(rep.tournaments_count, 3);
+        assert_eq!(rep.total_hands, 4);
+        assert_eq!(rep.three_way.hands, 3);
+        assert_eq!(rep.hu.hands, 1);
+        // Net chips: GG1 (+30 + 20 = +50), GG2 (0), PS3 (-20) => total +30 chips across 3 games = +10 cEV/game
+        assert!((rep.total_net_chips - 30.0).abs() < 1e-6);
+        assert!((rep.cev_per_game.unwrap() - 10.0).abs() < 1e-6);
+        // GG1 (+$400 on $50) + GG2 ($0 on $50) => total_buyin=$100, total_won=$400, net=+$300, ROI=300%, ITM=50%, Win=50%
+        assert_eq!(rep.financial.summaries_matched, 3);
+        assert_eq!(rep.financial.full_results_matched, 2);
+        assert_eq!(rep.financial.itm_count, 1);
+        assert_eq!(rep.financial.win_count, 1);
+        assert!((rep.financial.roi_pct.unwrap() - 300.0).abs() < 1e-6);
+        assert!((rep.financial.itm_pct.unwrap() - 50.0).abs() < 1e-6);
+
+        // Opponent VillA MUST NOT inherit Hero's GG finish/ROI even if summary matches!
+        let vill_rep = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(vill_id),
+            "VillA".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(vill_rep.financial.full_results_matched, 0);
+        assert_eq!(vill_rep.financial.roi_pct, None);
+
+        // Pool mode must expose tournaments/brackets cleanly without bogus cEV/game
+        let pool_rep = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::AllPlayers,
+            "All Players".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert!(pool_rep.is_pool_mode);
+        assert_eq!(pool_rep.tournaments_count, 3);
+        assert_eq!(pool_rep.cev_per_game, None);
+        assert!(!pool_rep.stack_brackets.is_empty());
     }
 }

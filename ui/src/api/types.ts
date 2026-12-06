@@ -280,6 +280,7 @@ export interface ImportJobStatus {
   elapsed_sec: number;
   eta_sec: number | null;
   db_size_bytes: number;
+  summaries_imported?: number;
   warnings?: string[];
   error: string | null;
 }
@@ -293,6 +294,7 @@ export interface ImportReceipt {
   hands_deduped: number;
   cards_merged: number;
   hands_quarantined: number;
+  summaries_imported?: number;
   first_hand_uid: number | null;
   last_hand_uid: number | null;
   rooms: string[];
@@ -405,6 +407,10 @@ export interface PlayerGraphPointDto {
   ev_cash: number;
   sd_cash: number;
   nsd_cash: number;
+  net_chips?: number;
+  ev_chips?: number;
+  sd_chips?: number;
+  nsd_chips?: number;
 }
 
 export interface PlayerGraphResponse {
@@ -412,6 +418,7 @@ export interface PlayerGraphResponse {
   subject_kind: string;
   total_hands: number;
   seat_hands?: number;
+  tournaments_count?: number;
   currency_symbol: string;
   eval_ms: number;
   net_bb: number;
@@ -428,10 +435,20 @@ export interface PlayerGraphResponse {
   rake_cash: number;
   splash_cash?: number;
   fees_cash?: number;
+  net_chips?: number;
+  ev_chips?: number;
+  sd_chips?: number;
+  nsd_chips?: number;
   bb_per_100: number | null;
   ev_bb_per_100: number | null;
   sd_bb_per_100: number | null;
   nsd_bb_per_100: number | null;
+  chips_per_100?: number | null;
+  ev_chips_per_100?: number | null;
+  sd_chips_per_100?: number | null;
+  nsd_chips_per_100?: number | null;
+  cev_per_game?: number | null;
+  net_chips_per_game?: number | null;
   points: PlayerGraphPointDto[];
 }
 
@@ -1119,16 +1136,30 @@ export interface HandPreviewItemDto {
   timestamp_utc?: number;
 }
 
+export interface HandBookmarkFolderDto {
+  folder_id: number;
+  name: string;
+  color: string;
+  count: number;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface HandBookmarkDto {
   hand_uid: number;
   target_player_id: number | null;
   note: string;
+  folder_id: number | null;
+  folder_name: string | null;
   created_at: number;
   updated_at: number;
 }
 
 export interface StarredHandIdsResponse {
   count: number;
+  total_all: number;
+  unfiled_count: number;
+  folders: HandBookmarkFolderDto[];
   items: HandBookmarkDto[];
 }
 
@@ -1136,6 +1167,8 @@ export interface StarredHandItemDto {
   hand_uid: number;
   target_player_id: number | null;
   note: string;
+  folder_id: number | null;
+  folder_name: string | null;
   created_at: number;
   updated_at: number;
   room: string;
@@ -1156,6 +1189,9 @@ export interface StarredHandItemDto {
 
 export interface StarredHandsListResponse {
   total: number;
+  total_all: number;
+  unfiled_count: number;
+  folders: HandBookmarkFolderDto[];
   stale_count: number;
   items: StarredHandItemDto[];
 }
@@ -1163,6 +1199,33 @@ export interface StarredHandsListResponse {
 export interface StarredHandUpsertResponse {
   bookmark: HandBookmarkDto;
   total_starred: number;
+}
+
+export interface StarredFoldersListResponse {
+  total_all: number;
+  unfiled_count: number;
+  folders: HandBookmarkFolderDto[];
+}
+
+export interface StarredFolderMutationResponse {
+  folder: HandBookmarkFolderDto;
+  total_all: number;
+  unfiled_count: number;
+  folders: HandBookmarkFolderDto[];
+}
+
+export interface DeleteStarredFolderResponse {
+  deleted: boolean;
+  total_all: number;
+  unfiled_count: number;
+  folders: HandBookmarkFolderDto[];
+}
+
+export interface MoveStarredHandsResponse {
+  moved: number;
+  total_all: number;
+  unfiled_count: number;
+  folders: HandBookmarkFolderDto[];
 }
 
 export interface StarredHandsRawResponse {
@@ -1609,6 +1672,7 @@ export interface ResearchPresetCodeResponse {
   preset_id: number;
   name: string;
   script_path: string;
+  default_args?: string[];
   sha256: string;
   trusted: boolean;
   script_code: string;
@@ -2672,4 +2736,123 @@ export interface PopupCatalogUpdateRequest {
   table_size: PopupCatalogTableSize;
   tags: string[];
   author_name: string;
+}
+
+export interface SpinPhaseSplit {
+  hands: number;
+  net_chips: number;
+  ev_chips: number;
+  chips_per_100: number | null;
+  ev_chips_per_100: number | null;
+  net_bb_per_100: number | null;
+  ev_bb_per_100: number | null;
+  cev_per_game: number | null;
+}
+
+export interface SpinFinancialSummary {
+  summaries_matched: number;
+  full_results_matched: number;
+  itm_count: number;
+  win_count: number;
+  itm_pct: number | null;
+  win_pct: number | null;
+  total_buyin_usd: number;
+  total_won_usd: number;
+  net_profit_usd: number;
+  roi_pct: number | null;
+}
+
+export interface SpinBuyinRow {
+  label: string;
+  buyin_cents: number;
+  buyin_currency: string;
+  currency_symbol: string;
+  tournaments: number;
+  hands: number;
+  cev_per_game: number | null;
+  net_chips_per_game: number | null;
+  full_results_matched: number;
+  roi_pct: number | null;
+}
+
+export interface SpinMultiplierRow {
+  key: string;
+  label: string;
+  tournaments: number;
+  share_pct: number | null;
+  hands: number;
+  cev_per_game: number | null;
+  net_chips_per_game: number | null;
+  full_results_matched: number;
+  win_pct: number | null;
+  roi_pct: number | null;
+}
+
+export interface SpinStackBracketRow {
+  table_state: string;
+  position: string;
+  bracket: string;
+  opps: number;
+  fold_pct: number | null;
+  limp_pct: number | null;
+  min_raise_pct: number | null;
+  jam_pct: number | null;
+  sample_hand_uids: number[];
+}
+
+export interface SpinGameRow {
+  room: string;
+  tournament_id: string;
+  tournament_hash: string;
+  title: string;
+  hands: number;
+  first_timestamp_utc: number;
+  last_timestamp_utc: number;
+  buyin_cents: number;
+  currency_symbol: string;
+  buyin_usd: number | null;
+  multiplier_x100: number | null;
+  total_prize_pool_cents: number | null;
+  hero_place: number | null;
+  hero_prize_cents: number | null;
+  hero_prize_usd: number | null;
+  net_chips: number;
+  ev_chips: number;
+  net_bb: number;
+  ev_bb: number;
+  sample_hand_uids: number[];
+}
+
+export interface SpinAnalyticsReport {
+  subject_label: string;
+  is_pool_mode: boolean;
+  eval_ms: number;
+  tournaments_count: number;
+  total_hands: number;
+  hands_per_game_mean: number | null;
+  total_net_chips: number;
+  total_ev_chips: number;
+  total_net_bb: number;
+  total_ev_bb: number;
+  cev_per_game: number | null;
+  net_chips_per_game: number | null;
+  ev_diff_per_game: number | null;
+  chips_per_100: number | null;
+  ev_chips_per_100: number | null;
+  cev_std_dev: number | null;
+  cev_min: number | null;
+  cev_max: number | null;
+  three_way: SpinPhaseSplit;
+  hu: SpinPhaseSplit;
+  financial: SpinFinancialSummary;
+  by_buyin: SpinBuyinRow[];
+  by_multiplier: SpinMultiplierRow[];
+  stack_brackets: SpinStackBracketRow[];
+  games: SpinGameRow[];
+}
+
+export interface SpinReportRequest {
+  subject: SubjectSpec;
+  filter?: FilterSpec | null;
+  max_games_listed?: number;
 }
