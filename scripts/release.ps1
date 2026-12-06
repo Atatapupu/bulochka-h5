@@ -35,7 +35,7 @@ if ($ver -notmatch '^(\d+)\.(\d+)\.(\d+)$') {
     throw "Invalid VERSION format '$ver' (expected X.Y.Z)"
 }
 if ($BumpPatch -and $SkipCoreBuild) {
-    throw "Cannot combine -BumpPatch with -SkipCoreBuild (would pack stale Hand2Note 5.exe version into Setup!)"
+    throw "Cannot combine -BumpPatch with -SkipCoreBuild (would pack stale Bulochka-h5.exe version into Setup!)"
 }
 if ($BumpPatch) {
     $ver = "{0}.{1}.{2}" -f $Matches[1], $Matches[2], ([int]$Matches[3] + 1)
@@ -84,7 +84,7 @@ if (-not $SkipCoreBuild) {
     New-Item -ItemType Directory -Path "dist" -Force | Out-Null
     Copy-Item "target\release\pokerdesk.dll" "dist\pokerdesk.dll" -Force
     Copy-Item "target\release\pokerdesk.exe" "dist\pokerdesk.exe" -Force
-    Copy-Item "crates\pd-desktop\target\release\Hand2Note5.exe" "dist\Hand2Note 5.exe" -Force
+    Copy-Item "crates\pd-desktop\target\release\Bulochka-h5.exe" "dist\Bulochka-h5.exe" -Force
     $wv2Dll = Get-ChildItem -Path "crates\pd-desktop\target\release\build" -Recurse -Filter "WebView2Loader.dll" -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
         Sort-Object LastWriteTime -Descending |
@@ -97,13 +97,13 @@ if (-not $SkipCoreBuild) {
     }
 }
 
-# Sync root Hand2Note 5.exe (warn loudly if locked by an open window, never silently skip!)
+# Sync root Bulochka-h5.exe (warn loudly if locked by an open window, never silently skip!)
 $rootUpdated = $false
 try {
-    Copy-Item "dist\Hand2Note 5.exe" (Join-Path $root "Hand2Note 5.exe") -Force -ErrorAction Stop
+    Copy-Item "dist\Bulochka-h5.exe" (Join-Path $root "Bulochka-h5.exe") -Force -ErrorAction Stop
     $rootUpdated = $true
 } catch {
-    Write-Warning "Root Hand2Note 5.exe is locked by a running instance (close it to update): $_"
+    Write-Warning "Root Bulochka-h5.exe is locked by a running instance (close it to update): $_"
 }
 Write-Host "ROOT_EXE_UPDATED=$rootUpdated"
 
@@ -119,15 +119,15 @@ if ($LegacyExe) {
     & $packBin $root $uninstBin $payloadOut 19
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "=== 5. Build Hand2Note5-Setup-$ver.exe ==="
+    Write-Host "=== 5. Build Bulochka-h5-Setup-$ver.exe ==="
     cargo build --release -j 4 --manifest-path crates/pd-installer/Cargo.toml --bin Hand2Note5Setup
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    $setupOut = Join-Path $root "dist\Hand2Note5-Setup-$ver.exe"
+    $setupOut = Join-Path $root "dist\Bulochka-h5-Setup-$ver.exe"
     Copy-Item "crates\pd-installer\target\release\Hand2Note5Setup.exe" $setupOut -Force
     $sizeMb = [Math]::Round((Get-Item $setupOut).Length / 1MB, 2)
     $sha = (Get-FileHash $setupOut -Algorithm SHA256).Hash
-    $appVi = (Get-Item "dist\Hand2Note 5.exe").VersionInfo
+    $appVi = (Get-Item "dist\Bulochka-h5.exe").VersionInfo
     $setupVi = (Get-Item $setupOut).VersionInfo
     Write-Host "INSTALLER_PATH=$setupOut"
     Write-Host "INSTALLER_SIZE_MB=$sizeMb"
@@ -135,7 +135,7 @@ if ($LegacyExe) {
     Write-Host "APP_FILE_VERSION=$($appVi.FileVersion) PRODUCT_VERSION=$($appVi.ProductVersion)"
     Write-Host "SETUP_FILE_VERSION=$($setupVi.FileVersion) PRODUCT_VERSION=$($setupVi.ProductVersion)"
     if ($appVi.ProductVersion -ne $ver) {
-        throw "Version mismatch: dist\Hand2Note 5.exe ProductVersion='$($appVi.ProductVersion)' != expected '$ver'"
+        throw "Version mismatch: dist\Bulochka-h5.exe ProductVersion='$($appVi.ProductVersion)' != expected '$ver'"
     }
     if ($setupVi.ProductVersion -ne $ver) {
         throw "Version mismatch: $setupOut ProductVersion='$($setupVi.ProductVersion)' != expected '$ver'"
@@ -147,8 +147,8 @@ if ($LegacyExe) {
     $pInst = Start-Process -FilePath $setupOut -ArgumentList "--silent","--dir",$qaDir,"--no-shortcuts","--no-registry","--no-launch" -Wait -PassThru
     Write-Host "CLEAN_INSTALL_EXIT=$($pInst.ExitCode)"
     if ($pInst.ExitCode -ne 0) { exit $pInst.ExitCode }
-    $appExists = Test-Path (Join-Path $qaDir "Hand2Note 5.exe")
-    $uninstPath = Join-Path $qaDir "Uninstall Hand2Note 5.exe"
+    $appExists = Test-Path (Join-Path $qaDir "Bulochka-h5.exe")
+    $uninstPath = Join-Path $qaDir "Uninstall Bulochka-h5.exe"
     $uninstExists = Test-Path $uninstPath
     Write-Host "INSTALLED_APP_EXISTS=$appExists UNINST_EXISTS=$uninstExists"
     if ($uninstExists) {
@@ -161,7 +161,7 @@ if ($LegacyExe) {
             Start-Sleep -Milliseconds 250
         }
     }
-    $afterExists = Test-Path (Join-Path $qaDir "Hand2Note 5.exe")
+    $afterExists = Test-Path (Join-Path $qaDir "Bulochka-h5.exe")
     $afterUninstExists = Test-Path $uninstPath
     $afterDirExists = Test-Path $qaDir
     Write-Host "AFTER_UNINSTALL_APP_EXISTS=$afterExists UNINST_EXISTS=$afterUninstExists DIR_EXISTS=$afterDirExists"
@@ -186,7 +186,7 @@ $mainWxs = Join-Path $root "crates\pd-installer\msi\Hand2Note5.wxs"
 & $packBin --msi-stage $root $stageDir $icoOut $appFilesWxs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Write-Host "=== 5. Build Hand2Note5-Setup-$ver.msi (WiX v5) ==="
+Write-Host "=== 5. Build Bulochka-h5-Setup-$ver.msi (WiX v5) ==="
 $wixItem = Get-ChildItem -Path (Join-Path $root ".tools\wix-5.0.2") -Recurse -Filter "wix.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
 if ($wixItem) {
     $wixExe = $wixItem.FullName
@@ -198,7 +198,7 @@ if ($wixItem) {
     $wixExe = $wixCmd.Source
 }
 $env:DOTNET_ROLL_FORWARD = "Major"
-$msiOut = Join-Path $root "dist\Hand2Note5-Setup-$ver.msi"
+$msiOut = Join-Path $root "dist\Bulochka-h5-Setup-$ver.msi"
 & $wixExe build -arch x64 -pdbtype none `
     -d "AppVersion=$ver" `
     -d "StageDir=$stageDir" `
@@ -208,13 +208,13 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 $sizeMb = [Math]::Round((Get-Item $msiOut).Length / 1MB, 2)
 $sha = (Get-FileHash $msiOut -Algorithm SHA256).Hash
-$appVi = (Get-Item (Join-Path $root "dist\Hand2Note 5.exe")).VersionInfo
+$appVi = (Get-Item (Join-Path $root "dist\Bulochka-h5.exe")).VersionInfo
 Write-Host "INSTALLER_PATH=$msiOut"
 Write-Host "INSTALLER_SIZE_MB=$sizeMb"
 Write-Host "INSTALLER_SHA256=$sha"
 Write-Host "APP_FILE_VERSION=$($appVi.FileVersion) PRODUCT_VERSION=$($appVi.ProductVersion)"
 if ($appVi.ProductVersion -ne $ver) {
-    throw "Version mismatch: dist\Hand2Note 5.exe ProductVersion='$($appVi.ProductVersion)' != expected '$ver'"
+    throw "Version mismatch: dist\Bulochka-h5.exe ProductVersion='$($appVi.ProductVersion)' != expected '$ver'"
 }
 
 Write-Host "=== 6. Validate ICEs & Audit MSI Tables ==="
@@ -222,6 +222,11 @@ $valOut = & $wixExe msi validate -sice ICE91 $msiOut 2>&1
 if ($valOut) { $valOut | ForEach-Object { Write-Host $_ } }
 if ($LASTEXITCODE -ne 0) {
     throw "wix msi validate failed with exit code $LASTEXITCODE"
+}
+if ($ver -eq "5.0.64") {
+    $bridgeMsi = Join-Path $root "dist\Hand2Note5-Setup-$ver.msi"
+    Copy-Item $msiOut $bridgeMsi -Force
+    Write-Host "BRIDGE_MSI_PATH=$bridgeMsi"
 }
 
 function Invoke-MsiQuery($db, [string]$sql) {
@@ -255,8 +260,8 @@ try {
     if ($props["ProductVersion"] -ne $ver) {
         throw "MSI ProductVersion='$($props['ProductVersion'])' != expected '$ver'"
     }
-    if ($props["ProductName"] -ne "Hand2Note 5") {
-        throw "MSI ProductName='$($props['ProductName'])' != 'Hand2Note 5'"
+    if ($props["ProductName"] -ne "Bulochka-h5") {
+        throw "MSI ProductName='$($props['ProductName'])' != 'Bulochka-h5'"
     }
     if ($props.ContainsKey("ALLUSERS")) {
         throw "MSI ALLUSERS is set ('$($props['ALLUSERS'])'); expected pure per-user MSI"
@@ -298,14 +303,14 @@ try {
         $longName = if ($rawName.Contains("|")) { $rawName.Split("|", 2)[1] } else { $rawName }
         $fileNames += $longName
     }
-    foreach ($req in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "index.html", "pokerdesk.py", "__init__.py", "AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
+    foreach ($req in @("Bulochka-h5.exe", "pokerdesk.dll", "WebView2Loader.dll", "index.html", "pokerdesk.py", "__init__.py", "AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
         if ($fileNames -notcontains $req) {
             throw "Required file '$req' missing from MSI File table"
         }
     }
     foreach ($fn in $fileNames) {
         $low = $fn.ToLowerInvariant()
-        if ($low -eq "uninstall hand2note 5.exe" -or $low.EndsWith(".pddb") -or $low.EndsWith(".sqlite") -or $low.EndsWith(".pdb")) {
+        if ($low -eq "uninstall hand2note 5.exe" -or $low -eq "uninstall bulochka-h5.exe" -or $low.EndsWith(".pddb") -or $low.EndsWith(".sqlite") -or $low.EndsWith(".pdb")) {
             throw "Forbidden file '$fn' found inside MSI File table"
         }
     }
@@ -321,14 +326,24 @@ try {
 Write-Host "MSI_AUDIT_OK=True"
 
 Write-Host "=== 7. Clean Silent MSI QA ==="
-$existingInstallDir = Join-Path $env:LOCALAPPDATA "Programs\Hand2Note 5"
-$existingExe = Join-Path $existingInstallDir "Hand2Note 5.exe"
+$existingInstallDir = Join-Path $env:LOCALAPPDATA "Programs\Bulochka-h5"
+$existingExe = Join-Path $existingInstallDir "Bulochka-h5.exe"
+if (-not (Test-Path $existingExe)) {
+    $legacyInstallDir = Join-Path $env:LOCALAPPDATA "Programs\Hand2Note 5"
+    $legacyExePath = Join-Path $legacyInstallDir "Hand2Note 5.exe"
+    if (Test-Path $legacyExePath) {
+        $existingInstallDir = $legacyInstallDir
+        $existingExe = $legacyExePath
+    }
+}
 $existingDirBefore = Test-Path $existingInstallDir
 $existingExeInfoBefore = if (Test-Path $existingExe) { Get-Item $existingExe } else { $null }
-$deskLnk = Join-Path $env:USERPROFILE "Desktop\Hand2Note 5.lnk"
-$smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Hand2Note 5"
-$deskExistedBefore = Test-Path $deskLnk
-$smExistedBefore = Test-Path $smDir
+$deskLnk = Join-Path $env:USERPROFILE "Desktop\Bulochka-h5.lnk"
+$legacyDeskLnk = Join-Path $env:USERPROFILE "Desktop\Hand2Note 5.lnk"
+$smDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Bulochka-h5"
+$legacySmDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Hand2Note 5"
+$deskExistedBefore = (Test-Path $deskLnk) -or (Test-Path $legacyDeskLnk)
+$smExistedBefore = (Test-Path $smDir) -or (Test-Path $legacySmDir)
 
 $upgradeCode = "{C7E6A3D2-4F9B-48C1-9D3A-7E2B51F08A45}"
 $installedRelated = @()
@@ -355,12 +370,12 @@ if ($installedRelated.Count -gt 0) {
     Write-Host "MSI_ADMIN_EXTRACT_EXIT=$($pAdmin.ExitCode)"
     if ($pAdmin.ExitCode -ne 0) { throw "msiexec admin extract failed ($($pAdmin.ExitCode)); see $qaInstallLog" }
 
-    $extractedExe = Get-ChildItem $qaDir -Recurse -Filter "Hand2Note 5.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $extractedExe = Get-ChildItem $qaDir -Recurse -Filter "Bulochka-h5.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
     if (-not $extractedExe) {
-        throw "MSI admin extract verification failed: Hand2Note 5.exe missing under $qaDir"
+        throw "MSI admin extract verification failed: Bulochka-h5.exe missing under $qaDir"
     }
     $extractedRoot = $extractedExe.DirectoryName
-    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py", "docs\AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
+    foreach ($rel in @("Bulochka-h5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py", "docs\AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
         $fp = Join-Path $extractedRoot $rel
         if (-not (Test-Path $fp)) {
             throw "MSI admin extract verification failed: missing $fp"
@@ -368,7 +383,7 @@ if ($installedRelated.Count -gt 0) {
     }
     $qaExeVer = $extractedExe.VersionInfo.ProductVersion
     if ($qaExeVer -ne $ver) {
-        throw "Extracted QA Hand2Note 5.exe ProductVersion='$qaExeVer' != '$ver'"
+        throw "Extracted QA Bulochka-h5.exe ProductVersion='$qaExeVer' != '$ver'"
     }
     Remove-Item $qaDir -Recurse -Force
     if (Test-Path $qaDir) {
@@ -380,15 +395,15 @@ if ($installedRelated.Count -gt 0) {
     Write-Host "MSI_INSTALL_EXIT=$($pInst.ExitCode)"
     if ($pInst.ExitCode -ne 0) { throw "msiexec install failed ($($pInst.ExitCode)); see $qaInstallLog" }
 
-    foreach ($rel in @("Hand2Note 5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py", "docs\AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
+    foreach ($rel in @("Bulochka-h5.exe", "pokerdesk.dll", "WebView2Loader.dll", "ui\dist\index.html", "bindings\python\pokerdesk.py", "docs\AGENT-RESEARCH-AND-STATS-GUIDE.md")) {
         $fp = Join-Path $qaDir $rel
         if (-not (Test-Path $fp)) {
             throw "MSI install verification failed: missing $fp"
         }
     }
-    $qaExeVer = (Get-Item (Join-Path $qaDir "Hand2Note 5.exe")).VersionInfo.ProductVersion
+    $qaExeVer = (Get-Item (Join-Path $qaDir "Bulochka-h5.exe")).VersionInfo.ProductVersion
     if ($qaExeVer -ne $ver) {
-        throw "Installed QA Hand2Note 5.exe ProductVersion='$qaExeVer' != '$ver'"
+        throw "Installed QA Bulochka-h5.exe ProductVersion='$qaExeVer' != '$ver'"
     }
     if ((-not $deskExistedBefore) -and (Test-Path $deskLnk)) {
         throw "Desktop shortcut was created despite CREATE_DESKTOP_SHORTCUT=0"
@@ -400,8 +415,8 @@ if ($installedRelated.Count -gt 0) {
     $pRep = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msiOut`"", "REINSTALL=ALL", "REINSTALLMODE=vomus", "INSTALLFOLDER=`"$qaDir`"", "CREATE_DESKTOP_SHORTCUT=0", "CREATE_STARTMENU_SHORTCUT=0", "/qn", "/l*v", "`"$qaRepairLog`"" -Wait -PassThru
     Write-Host "MSI_REPAIR_EXIT=$($pRep.ExitCode)"
     if ($pRep.ExitCode -ne 0) { throw "msiexec repair failed ($($pRep.ExitCode)); see $qaRepairLog" }
-    if (-not (Test-Path (Join-Path $qaDir "Hand2Note 5.exe"))) {
-        throw "Hand2Note 5.exe missing after MSI repair"
+    if (-not (Test-Path (Join-Path $qaDir "Bulochka-h5.exe"))) {
+        throw "Bulochka-h5.exe missing after MSI repair"
     }
 
     $pUn = Start-Process -FilePath "msiexec.exe" -ArgumentList "/x", "`"$msiOut`"", "/qn", "/l*v", "`"$qaUninstallLog`"" -Wait -PassThru

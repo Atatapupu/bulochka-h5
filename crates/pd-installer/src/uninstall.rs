@@ -22,9 +22,12 @@ const MANIFEST_NAME: &str = "install_manifest.txt";
 
 fn remove_shortcuts() {
     if let Some(desk) = win_util::desktop_shortcut_path() {
+        let _ = fs::remove_file(desk.with_file_name("Hand2Note 5.lnk"));
         let _ = fs::remove_file(desk);
     }
     if let Some(sm_dir) = win_util::start_menu_dir() {
+        let _ = fs::remove_file(sm_dir.join("Bulochka-h5.lnk"));
+        let _ = fs::remove_file(sm_dir.join("Uninstall Bulochka-h5.lnk"));
         let _ = fs::remove_file(sm_dir.join("Hand2Note 5.lnk"));
         let _ = fs::remove_file(sm_dir.join("Uninstall Hand2Note 5.lnk"));
         let _ = fs::remove_dir(&sm_dir);
@@ -77,7 +80,7 @@ fn main() {
         if !silent {
             win_util::msg_error(
                 ptr::null_mut(),
-                if ru { "Hand2Note 5 — Удаление" } else { "Hand2Note 5 — Uninstall" },
+                if ru { "Bulochka-h5 — Удаление" } else { "Bulochka-h5 — Uninstall" },
                 if ru {
                     "Файл install_manifest.txt не найден. Удаление остановлено ради безопасности файлов."
                 } else {
@@ -91,15 +94,15 @@ fn main() {
     if !silent {
         let confirm = win_util::msg_yes_no(
             ptr::null_mut(),
-            if ru { "Удаление Hand2Note 5" } else { "Uninstall Hand2Note 5" },
+            if ru { "Удаление Bulochka-h5" } else { "Uninstall Bulochka-h5" },
             &if ru {
                 format!(
-                    "Удалить Hand2Note 5 из папки:\n{}\n\nВаши базы рук и настройки не будут удалены без отдельного подтверждения.",
+                    "Удалить Bulochka-h5 из папки:\n{}\n\nВаши базы рук и настройки не будут удалены без отдельного подтверждения.",
                     install_dir.display()
                 )
             } else {
                 format!(
-                    "Remove Hand2Note 5 from:\n{}\n\nYour hand databases and settings will be kept unless you choose to remove them.",
+                    "Remove Bulochka-h5 from:\n{}\n\nYour hand databases and settings will be kept unless you choose to remove them.",
                     install_dir.display()
                 )
             },
@@ -112,6 +115,7 @@ fn main() {
     // Pre-check that ALL installed executables/DLLs (excluding this uninstaller) are unlocked
     // BEFORE removing any files so we never leave a broken half-uninstalled folder.
     let locked_targets = [
+        "Bulochka-h5.exe",
         "Hand2Note 5.exe",
         "WebView2Loader.dll",
         "pokerdesk.exe",
@@ -123,14 +127,14 @@ fn main() {
             if !silent {
                 win_util::msg_error(
                     ptr::null_mut(),
-                    if ru { "Hand2Note 5 запущен" } else { "Hand2Note 5 is running" },
+                    if ru { "Bulochka-h5 запущен" } else { "Bulochka-h5 is running" },
                     &if ru {
                         format!(
-                            "Файл {fname} сейчас занят другим процессом (Hand2Note 5 или Python-скрипт).\nЗакройте приложение и повторите удаление."
+                            "Файл {fname} сейчас занят другим процессом (Bulochka-h5 или Python-скрипт).\nЗакройте приложение и повторите удаление."
                         )
                     } else {
                         format!(
-                            "{fname} is currently in use by another process (Hand2Note 5 or a Python script).\nClose the app and try uninstalling again."
+                            "{fname} is currently in use by another process (Bulochka-h5 or a Python script).\nClose the app and try uninstalling again."
                         )
                     },
                 );
@@ -143,7 +147,7 @@ fn main() {
     let self_name = self_exe
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("Uninstall Hand2Note 5.exe")
+        .unwrap_or("Uninstall Bulochka-h5.exe")
         .to_ascii_lowercase();
 
     let mut failed_removals: Vec<String> = Vec::new();
@@ -227,11 +231,11 @@ fn main() {
     if !silent {
         win_util::msg_info(
             ptr::null_mut(),
-            if ru { "Hand2Note 5 удалён" } else { "Hand2Note 5 Uninstalled" },
+            if ru { "Bulochka-h5 удалён" } else { "Bulochka-h5 Uninstalled" },
             if ru {
-                "Hand2Note 5 успешно удалён с компьютера."
+                "Bulochka-h5 успешно удалён с компьютера."
             } else {
-                "Hand2Note 5 has been cleanly removed from your computer."
+                "Bulochka-h5 has been cleanly removed from your computer."
             },
         );
     }

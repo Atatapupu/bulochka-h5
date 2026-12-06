@@ -201,11 +201,23 @@ export interface ImportConfigResponse {
   popups_renamed?: number;
   popups_skipped?: number;
   custom_stats_imported: number;
+  custom_stats_renamed?: number;
+  custom_stats_skipped?: number;
   research_presets_imported: number;
+  research_presets_renamed?: number;
+  research_presets_skipped?: number;
   aliases_imported?: number;
+  aliases_renamed?: number;
+  aliases_skipped?: number;
   sizing_buckets_updated: boolean;
   popup_names: string[];
   conflicting_popup_names?: string[];
+  conflicting_custom_stat_ids?: string[];
+  conflicting_preset_names?: string[];
+  conflicting_alias_names?: string[];
+  sizing_buckets_conflict?: boolean;
+  total_conflicts?: number;
+  custom_stats_remapped?: Record<string, string>;
   first_popup_id: number | null;
 }
 
@@ -1937,6 +1949,7 @@ export interface AntiFraudPortraitResponse {
   player_name: string;
   hands: number;
   groups: Array<{
+    group_id?: string;
     group: string;
     cubes: PortraitCube[];
   }>;

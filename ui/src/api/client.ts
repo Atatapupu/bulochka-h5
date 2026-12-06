@@ -914,8 +914,12 @@ export const api = {
       signal,
     }),
 
-  getAntifraudPortrait: (playerId: number, signal?: AbortSignal) =>
-    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`, { signal }),
+  getAntifraudPortrait: (playerId: number, filter?: FilterSpec | null, signal?: AbortSignal) =>
+    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`, {
+      method: 'POST',
+      body: JSON.stringify({ filter: filter ?? {} }),
+      signal,
+    }),
 
   runSimilarity: (
     payload: {

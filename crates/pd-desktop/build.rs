@@ -40,7 +40,7 @@ fn main() {
     }
 
     // Reserve an 8 MiB main-thread stack on Windows (MinGW defaults to 2 MiB) for deep archive/UI work.
-    println!("cargo:rustc-link-arg-bin=Hand2Note5=-Wl,--stack,8388608");
+    println!("cargo:rustc-link-arg-bin=Bulochka-h5=-Wl,--stack,8388608");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR set by cargo"));
     let ico_path = out_dir.join("hand2note5.ico");
@@ -67,12 +67,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName",      "Hand2Note 5"
-            VALUE "FileDescription",  "Hand2Note 5 - Local Offline Poker Analytics"
+            VALUE "CompanyName",      "Bulochka-h5"
+            VALUE "FileDescription",  "Bulochka-h5 - Local Offline Poker Analytics"
             VALUE "FileVersion",      "{app_ver}.0"
-            VALUE "InternalName",     "Hand2Note5"
-            VALUE "OriginalFilename", "Hand2Note 5.exe"
-            VALUE "ProductName",      "Hand2Note 5"
+            VALUE "InternalName",     "Bulochka-h5"
+            VALUE "OriginalFilename", "Bulochka-h5.exe"
+            VALUE "ProductName",      "Bulochka-h5"
             VALUE "ProductVersion",   "{app_ver}"
         END
     END
@@ -93,10 +93,10 @@ END
     let is_release = env::var("PROFILE").as_deref() == Ok("release");
     match status {
         Ok(s) if s.success() => {
-            println!("cargo:rustc-link-arg-bin=Hand2Note5={}", res_path.display());
+            println!("cargo:rustc-link-arg-bin=Bulochka-h5={}", res_path.display());
         }
         Ok(s) if is_release => {
-            panic!("windres failed with {s} in release build — cannot ship icon-less/versionless Hand2Note 5.exe");
+            panic!("windres failed with {s} in release build — cannot ship icon-less/versionless Bulochka-h5.exe");
         }
         Err(e) if is_release => {
             panic!("windres unavailable ({e}) in release build — ensure MinGW windres is in PATH");

@@ -1,15 +1,15 @@
-# Hand2Note 5 (`bulochka-h5`)
+# Bulochka-h5 (`bulochka-h5`)
 
 Independent open-source, strictly local, offline poker analytics engine, stat compiler, popup & HUD workbench, sizing distribution explorer, 13x13 range matrix viewer, hand replayer, and Python research SDK.
 
-> **Disclaimer:** This is an independent open-source project licensed under **AGPL-3.0**. It is **not** affiliated with, endorsed by, or developed by `hand2note.com` (the commercial Hand2Note 3/4 vendor). "Hand2Note 5" here is the desktop application name of this open-source workspace, featuring optional read-only compatibility with legacy Hand2Note 3 config directories (`Config/`) and PopupStudio `.json` / `.pdpack.json` formats.
+> **Disclaimer:** This is an independent open-source project licensed under **AGPL-3.0**. It is **not** affiliated with, endorsed by, or developed by `hand2note.com` (the commercial Hand2Note 3/4 vendor). Bulochka-h5 features optional read-only compatibility with legacy Hand2Note 3 config directories (`Config/`) and PopupStudio `.json` / `.pdpack.json` formats.
 
 ---
 
 ## Quick Start for Analysts & AI Agents
 
 - Read **[`docs/AGENT-RESEARCH-AND-STATS-GUIDE.md`](docs/AGENT-RESEARCH-AND-STATS-GUIDE.md)** first — it covers creating custom stats/popups via UI (`Popup Editor` & `Stat Builder`), Python SDK, and HTTP API, plus exact `query` / `filter` schemas, research report payloads, and custom Anti-Fraud profiles.
-- **Installed MSI bundle (`%LOCALAPPDATA%\Programs\Hand2Note 5\`):** ships `Hand2Note 5.exe`, `pokerdesk.dll`, `bindings/python/pokerdesk.py`, and `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` ready for offline Python SDK scripts and local HTTP automation (install **Python 3.10+** if running custom `.py` research scripts; no separate CLI binary required).
+- **Installed MSI bundle (`%LOCALAPPDATA%\Programs\Bulochka-h5\`):** ships `Bulochka-h5.exe`, `pokerdesk.dll`, `bindings/python/pokerdesk.py`, and `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` ready for offline Python SDK scripts and local HTTP automation (install **Python 3.10+** if running custom `.py` research scripts; no separate CLI binary required).
 - **Source builds (`cargo build --release -p pd-cli`):** also produce `target/release/pokerdesk.exe` for headless batch import/stats CLI commands.
 
 ---
@@ -25,7 +25,7 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
   - `pd-ffi` & `bindings/python`: C ABI shared library (`pokerdesk.dll`) and `ctypes` Python SDK.
   - `pd-server` & `pd-desktop`: Local HTTP/WebSocket API + native Windows WebView2 shell.
 - **Frontend (`ui/`):** React + TypeScript UI (offline bundled Archivo fonts, zero external CDN requests) shipped alongside the native desktop binary in `ui/dist/`.
-- **Native Windows Installer (`crates/pd-installer/`):** Declarative per-user WiX Toolset v5 `.msi` package (`Hand2Note5-Setup-<version>.msi`) installing to `%LOCALAPPDATA%\Programs\Hand2Note 5` without admin elevation.
+- **Native Windows Installer (`crates/pd-installer/`):** Declarative per-user WiX Toolset v5 `.msi` package (`Bulochka-h5-Setup-<version>.msi`) installing to `%LOCALAPPDATA%\Programs\Bulochka-h5` without admin elevation.
 
 ---
 
@@ -72,17 +72,17 @@ Official Windows installers are built publicly on GitHub Actions ([`.github/work
 1. **Verify GitHub SLSA Build Provenance (requires [GitHub CLI `gh`](https://cli.github.com/)):**
 
 ```powershell
-gh attestation verify Hand2Note5-Setup-<version>.msi --owner Atatapupu
+gh attestation verify Bulochka-h5-Setup-<version>.msi --owner Atatapupu
 ```
 
 2. **Verify the Offline Ed25519 Manifest Signature & Installer SHA-256:**
 
 ```powershell
-# Download latest.json and Hand2Note5-Setup-<version>.msi from GitHub Releases
+# Download latest.json and Bulochka-h5-Setup-<version>.msi from GitHub Releases
 cargo run --manifest-path crates/pd-installer/Cargo.toml --bin pd-sign -- verify `
   --pubkey s2JsC4gXSJ+0pIe0qwA5XxlDZwJvwXFbUEtZ/ILAs/8= `
   --manifest latest.json `
-  --msi Hand2Note5-Setup-<version>.msi
+  --msi Bulochka-h5-Setup-<version>.msi
 ```
 
 ---

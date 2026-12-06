@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
-      Name="Hand2Note 5"
-      Manufacturer="Hand2Note 5"
+      Name="Bulochka-h5"
+      Manufacturer="Bulochka-h5"
       Version="$(var.AppVersion)"
       UpgradeCode="C7E6A3D2-4F9B-48C1-9D3A-7E2B51F08A45"
       Scope="perUser"
@@ -10,8 +10,8 @@
       Compressed="yes">
 
     <SummaryInformation
-        Description="Hand2Note 5 — Local Offline Poker Analytics Installer"
-        Keywords="Hand2Note,Poker,Analytics,Installer" />
+        Description="Bulochka-h5 — Local Offline Poker Analytics Installer"
+        Keywords="Bulochka-h5,Poker,Analytics,Installer" />
 
     <MajorUpgrade
         DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
@@ -40,19 +40,19 @@
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsLocalFolder" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="Hand2Note 5" />
+        <Directory Id="INSTALLFOLDER" Name="Bulochka-h5" />
       </Directory>
     </StandardDirectory>
 
     <StandardDirectory Id="DesktopFolder" />
 
     <StandardDirectory Id="ProgramMenuFolder">
-      <Directory Id="AppProgramMenuDir" Name="Hand2Note 5" />
+      <Directory Id="AppProgramMenuDir" Name="Bulochka-h5" />
     </StandardDirectory>
 
-    <Feature Id="MainFeature" Title="Hand2Note 5" Level="1">
+    <Feature Id="MainFeature" Title="Bulochka-h5" Level="1">
       <Component Id="MainExecutable" Directory="INSTALLFOLDER" Guid="B8A9C4D1-7E32-4F18-9A55-1C2D3E4F5A6B">
-        <File Id="Hand2Note5Exe" Source="$(var.StageDir)\Hand2Note 5.exe" KeyPath="no" />
+        <File Id="Hand2Note5Exe" Source="$(var.StageDir)\Bulochka-h5.exe" KeyPath="no" />
         <RegistryValue
             Root="HKCU"
             Key="Software\Hand2Note5\Files"
@@ -79,9 +79,9 @@
           Condition="CREATE_DESKTOP_SHORTCUT = 1">
         <Shortcut
             Id="DesktopShortcut"
-            Name="Hand2Note 5"
-            Description="Hand2Note 5 — Local Offline Poker Analytics"
-            Target="[INSTALLFOLDER]Hand2Note 5.exe"
+            Name="Bulochka-h5"
+            Description="Bulochka-h5 — Local Offline Poker Analytics"
+            Target="[INSTALLFOLDER]Bulochka-h5.exe"
             WorkingDirectory="INSTALLFOLDER"
             Icon="AppIcon.ico" />
         <RegistryValue
@@ -100,9 +100,9 @@
           Condition="CREATE_STARTMENU_SHORTCUT = 1">
         <Shortcut
             Id="StartMenuShortcut"
-            Name="Hand2Note 5"
-            Description="Hand2Note 5 — Local Offline Poker Analytics"
-            Target="[INSTALLFOLDER]Hand2Note 5.exe"
+            Name="Bulochka-h5"
+            Description="Bulochka-h5 — Local Offline Poker Analytics"
+            Target="[INSTALLFOLDER]Bulochka-h5.exe"
             WorkingDirectory="INSTALLFOLDER"
             Icon="AppIcon.ico" />
         <RemoveFolder Id="CleanUpStartMenuDir" Directory="AppProgramMenuDir" On="uninstall" />

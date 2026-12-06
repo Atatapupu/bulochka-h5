@@ -1135,7 +1135,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           <div className="bul-reward-box">
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, color: 'var(--accent)' }}>
               <Gift size={13} />
-              {tr('Бесплатный триал для Hand2Note 5', 'Free Trial for Hand2Note 5')}
+              {tr('Бесплатный триал для Bulochka-h5', 'Free Trial for Bulochka-h5')}
             </div>
             <div className="dim">
               {tr(

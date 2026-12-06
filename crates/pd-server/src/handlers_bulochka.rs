@@ -2122,7 +2122,7 @@ pub async fn start_browser_connect(
             if got_state != expected_state || got_code.is_empty() {
                 let body = render_callback_html(
                     false,
-                    "Неверный или устаревший запрос подключения. Повторите попытку из Hand2Note 5.",
+                    "Неверный или устаревший запрос подключения. Повторите попытку из Bulochka-h5.",
                 );
                 let _ = write_http_html(&mut sock, 400, &body).await;
                 continue;
@@ -2158,7 +2158,7 @@ pub async fn start_browser_connect(
                                     }
                                 }
                                 ok = true;
-                                msg = "Bulochka.gg подключена к Hand2Note 5! Эту вкладку можно закрыть."
+                                msg = "Bulochka.gg подключена к Bulochka-h5! Эту вкладку можно закрыть."
                                     .to_string();
                             }
                         }
@@ -2217,7 +2217,7 @@ fn hex_val(b: u8) -> Option<u8> {
 fn render_callback_html(ok: bool, msg: &str) -> String {
     let accent = if ok { "#3ddc84" } else { "#f2777a" };
     let title = if ok {
-        "Подключено к Hand2Note 5"
+        "Подключено к Bulochka-h5"
     } else {
         "Ошибка подключения"
     };

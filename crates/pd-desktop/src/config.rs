@@ -14,16 +14,16 @@ mod regress_unc_prefix;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
-    name = "Hand2Note 5",
+    name = "Bulochka-h5",
     version = env!("H2N5_APP_VERSION"),
-    about = "Hand2Note 5 — Native Local Offline Poker Analytics Desktop App"
+    about = "Bulochka-h5 — Native Local Offline Poker Analytics Desktop App"
 )]
 pub struct DesktopCli {
     /// Optional `.pddb` database path to open (or create) on startup.
     #[arg(long = "db", value_name = "PATH")]
     pub db: Option<PathBuf>,
 
-    /// Optional positional `.pddb` path (supports dragging a `.pddb` folder onto Hand2Note 5.exe).
+    /// Optional positional `.pddb` path (supports dragging a `.pddb` folder onto Bulochka-h5.exe).
     #[arg(value_name = "DB_PATH")]
     pub positional_db: Option<PathBuf>,
 

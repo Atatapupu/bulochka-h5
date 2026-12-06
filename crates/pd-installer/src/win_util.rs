@@ -35,9 +35,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const UNINSTALL_REG_SUBKEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Hand2Note5";
-pub const APP_DISPLAY_NAME: &str = "Hand2Note 5";
+pub const APP_DISPLAY_NAME: &str = "Bulochka-h5";
 pub const APP_VERSION: &str = env!("H2N5_APP_VERSION");
-pub const APP_PUBLISHER: &str = "Hand2Note 5";
+pub const APP_PUBLISHER: &str = "Bulochka-h5";
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -107,7 +107,10 @@ pub fn read_existing_install_dir() -> Option<PathBuf> {
         let s = from_wide_ptr(buf.as_ptr()).trim().to_string();
         if !s.is_empty() {
             let p = PathBuf::from(s);
-            if p.join("Hand2Note 5.exe").is_file() || p.join("install_manifest.txt").is_file() {
+            if p.join("Bulochka-h5.exe").is_file()
+        || p.join("Hand2Note 5.exe").is_file()
+        || p.join("install_manifest.txt").is_file()
+    {
                 return Some(p);
             }
         }
@@ -173,20 +176,20 @@ pub fn try_acquire_setup_mutex() -> Option<SingleInstanceGuard> {
 
 pub fn default_install_dir() -> PathBuf {
     if let Some(local) = known_folder(&FOLDERID_LocalAppData) {
-        return local.join("Programs").join("Hand2Note 5");
+        return local.join("Programs").join("Bulochka-h5");
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Programs").join("Hand2Note 5");
+        return PathBuf::from(local).join("Programs").join("Bulochka-h5");
     }
-    PathBuf::from(r"C:\Hand2Note 5")
+    PathBuf::from(r"C:\Bulochka-h5")
 }
 
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
-    known_folder(&FOLDERID_Desktop).map(|d| d.join("Hand2Note 5.lnk"))
+    known_folder(&FOLDERID_Desktop).map(|d| d.join("Bulochka-h5.lnk"))
 }
 
 pub fn start_menu_dir() -> Option<PathBuf> {
-    known_folder(&FOLDERID_Programs).map(|d| d.join("Hand2Note 5"))
+    known_folder(&FOLDERID_Programs).map(|d| d.join("Bulochka-h5"))
 }
 
 pub fn user_data_dir() -> Option<PathBuf> {
@@ -479,8 +482,8 @@ pub fn register_uninstall_entry(install_dir: &Path, total_bytes: u64) -> Result<
         return Err(format!("RegCreateKeyW failed with code {rc}"));
     }
 
-    let app_exe = install_dir.join("Hand2Note 5.exe");
-    let uninst_exe = install_dir.join("Uninstall Hand2Note 5.exe");
+    let app_exe = install_dir.join("Bulochka-h5.exe");
+    let uninst_exe = install_dir.join("Uninstall Bulochka-h5.exe");
     let est_kb = ((total_bytes + 1023) / 1024).max(1) as u32;
 
     reg_set_sz(hkey, "DisplayName", APP_DISPLAY_NAME);

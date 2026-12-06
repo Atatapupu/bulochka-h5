@@ -32,8 +32,9 @@ pub use cohorts::{
 pub use error::{AntiFraudError, Result};
 pub use layers::{
     antifraud_registry, builtin_profiles, compile_profile, evaluate_layers,
-    evaluate_player_portrait, evaluate_player_portrait_cancellable, extract_profile_values,
-    extract_value, load_or_builtin_profile, run_profile, run_profile_cancellable, validate_profile,
+    evaluate_player_portrait, evaluate_player_portrait_cancellable,
+    evaluate_player_portrait_with_pack_cancellable, extract_profile_values, extract_value,
+    load_or_builtin_profile, run_profile, run_profile_cancellable, validate_profile,
     AntiFraudProfile, AntiFraudRunReport, CompiledProfile, LayerOp, LayerRule, LayerVerdict,
     LegacyMttThresholds, LegacyProveB, PlayerLayerVerdict, PlayerPortrait, PortraitAxisValue,
     ProfileAxisMeta, ProfileLayers, RunProfileOptions, ShareSpec, ValueSpec, ValueSpecObj,
@@ -321,9 +322,9 @@ mod tests {
             b.pre_ranges.insert(k.clone(), vec![19, 11, 20]);
             reg.pre_ranges.insert(k, vec![150, 30, 20]);
         }
-        a.open_sizes.insert("ALL".into(), vec![0, 5, 45, 50, 0, 0, 0, 0]);
-        b.open_sizes.insert("ALL".into(), vec![0, 6, 44, 50, 0, 0, 0, 0]);
-        reg.open_sizes.insert("ALL".into(), vec![0, 80, 10, 10, 0, 0, 0, 0]);
+        a.open_sizes.insert("POS_BTN".into(), vec![0, 5, 45, 50, 0, 0, 0, 0]);
+        b.open_sizes.insert("POS_BTN".into(), vec![0, 6, 44, 50, 0, 0, 0, 0]);
+        reg.open_sizes.insert("POS_BTN".into(), vec![0, 80, 10, 10, 0, 0, 0, 0]);
 
         let cfg = SimilarityConfig::default();
         let rep_ab = compare_players(&a, &b, &cfg);
@@ -630,9 +631,10 @@ mod tests {
         assert!(rec.run_id > 0);
         assert_eq!(db.list_research_runs(Some("spot_map"), 10, 0).unwrap().len(), 1);
 
-        // Portrait cubes 102 axes test
+        // Portrait cubes 94 clean axes test
         let portrait = evaluate_player_portrait(&db, old_id, &QueryFilter::new()).unwrap();
-        assert_eq!(portrait.axes.len(), 102);
+        assert_eq!(portrait.axes.len(), 94);
+        assert_eq!(portrait.groups.len(), 6);
 
         // Full profile run test (pd-core-screen)
         let prof = load_or_builtin_profile("pd-core-screen").unwrap();
@@ -1030,5 +1032,215 @@ mod tests {
             .find(|c| c.component == "spin_blast_1bb")
             .expect("spin_blast_1bb component missing");
         assert_eq!(comp_sb.similarity, Some(1.0));
+    }
+
+    #[test]
+    fn v5064_similarity_canon_portrait_filter_and_lookup_count_fixes() {
+        let tmp = TempDb::new("v5064_sim_portrait");
+        let mut db = Database::open_or_create(&tmp.0).unwrap();
+        let bb = 10_000i64;
+
+        // 1) 2-max HU hand -> pre_ranges uses "HU" (never "SB"/"BTN") & open_sizes has POS_HU and zero "ALL"
+        let h_hu = mk_hu_hand(
+            "af_hu_1",
+            1_747_000_001,
+            "SimHero",
+            "Ah Kh",
+            "SimVill",
+            "Qh Qd",
+            true,
+            true,
+            25_000,
+            Some(20_000),
+        );
+
+        // 2) Cold-caller facing open raise + 3-bet (NOT Hero opening!) -> MUST NOT enter V3B!
+        //    Seat 1 (BTN=SimHero) cold-calls Co's open, SB 3-bets, BTN folds.
+        let mut h_cc_vs_3bet_raw = RawParsedHand {
+            room: Room::Poker888,
+            room_hand_id: "af_cc_v3b".into(),
+            tournament_id: None,
+            table_name: "6Max".into(),
+            game_type: pd_model::GameType::Nlh,
+            format: pd_model::GameFormat::Cash,
+            currency: pd_model::Currency::Usd,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_747_000_100,
+            sb_units: 5_000,
+            bb_units: bb,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats: vec![
+                pd_model::RawSeat {
+                    seat_no: 1,
+                    player_name: "SimHero".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Js Ts"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 2,
+                    player_name: "Sb3b".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 3,
+                    player_name: "BbF".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 4,
+                    player_name: "LjF".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 5,
+                    player_name: "HjF".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                pd_model::RawSeat {
+                    seat_no: 6,
+                    player_name: "CoOpen".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(6, Street::Preflop, 25_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 25_000),
+                raise_ev(2, Street::Preflop, 110_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 85_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, 85_000),
+            ],
+            boards: BoardSet::EMPTY,
+            raw_text: "cc_v3b".into(),
+        };
+        h_cc_vs_3bet_raw.bb_units = bb;
+        let h_cc_vs_3bet = canonicalize_and_verify(h_cc_vs_3bet_raw, 0, 0).unwrap();
+
+        db.ingest_hands("v5064_af", vec![h_hu, h_cc_vs_3bet], vec![]).unwrap();
+        let hero_id = db.resolve_player_id(Room::Poker888, "SimHero").unwrap().unwrap();
+
+        let fp = extract_player_fingerprint_cancellable(&db, hero_id, &QueryFilter::new(), &|| false).unwrap();
+        assert!(!fp.open_sizes.contains_key("ALL"), "open_sizes must not double-count into ALL");
+        assert!(fp.open_sizes.contains_key("POS_HU"), "2-max open must key under POS_HU");
+        assert!(
+            fp.pre_ranges.keys().any(|k| k.starts_with("RFI:HU:")),
+            "2-max open must key under RFI:HU:*"
+        );
+        assert!(
+            !fp.pre_ranges.keys().any(|k| k.starts_with("V3B:")),
+            "cold-caller facing squeeze must NOT enter V3B (keys={:?})",
+            fp.pre_ranges.keys().collect::<Vec<_>>()
+        );
+
+        // Filtered portrait hands count must match QueryFilter (ts >= 1_747_000_050 excludes h_hu -> 1 hand, not 2!)
+        let pack = pd_stats::portrait_cubes_pack();
+        let filtered_q = QueryFilter {
+            min_timestamp_utc: Some(1_747_000_050),
+            ..Default::default()
+        };
+        let p_filtered = evaluate_player_portrait_with_pack_cancellable(
+            &db,
+            hero_id,
+            &filtered_q,
+            &pack,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(p_filtered.hands, 1, "portrait hands must reflect QueryFilter, not unfiltered db.player_hand_count");
+        assert_eq!(p_filtered.axes.len(), 94);
+        assert_eq!(p_filtered.groups.len(), 6);
+
+        // lookup_count must return 0 when actions==0 even if opps>0 (`ShareSpec` over empty bins returns None, not 0/N!)
+        let mut fake_stats = std::collections::HashMap::new();
+        fake_stats.insert(
+            "ZERO_ACT_NONZERO_OPP".to_string(),
+            pd_stats::StatResult {
+                id: "ZERO_ACT_NONZERO_OPP".to_string(),
+                actions: 0,
+                opps: 10,
+                pct: Some(0.0),
+                value: Some(0.0),
+                ev_net_bb_total: 0.0,
+                ev_from_node_bb_total: 0.0,
+                ev_from_street_bb_total: [0.0; 4],
+                net_bb_total: 0.0,
+                net_from_node_bb_total: 0.0,
+                net_currency_total: 0.0,
+                ev_currency_total: 0.0,
+                won_any_pot_cases: 0,
+                went_to_sd_cases: 0,
+                won_at_sd_cases: 0,
+                lost_at_sd_cases: 0,
+            },
+        );
+        let share_spec = crate::layers::ValueSpec::Detailed(crate::layers::ValueSpecObj {
+            share: Some(crate::layers::ShareSpec {
+                bins: vec!["ZERO_ACT_NONZERO_OPP".to_string()],
+                index: Some(0),
+                indices: None,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            extract_value(&share_spec, &fake_stats),
+            None,
+            "zero-action bins must NOT fall back to opps in lookup_count"
+        );
     }
 }

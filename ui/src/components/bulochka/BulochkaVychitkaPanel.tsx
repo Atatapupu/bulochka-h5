@@ -1045,7 +1045,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               <div className="bul-reward-box">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 650, color: 'var(--accent)' }}>
                   <Gift size={14} />
-                  {tr('Бесплатный старт для пользователей Hand2Note 5', 'Free starter pack for Hand2Note 5 users')}
+                  {tr('Бесплатный старт для пользователей Bulochka-h5', 'Free starter pack for Bulochka-h5 users')}
                 </div>
                 <div className="dim">
                   {tr(

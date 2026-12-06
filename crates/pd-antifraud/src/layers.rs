@@ -2,7 +2,7 @@
 //!
 //! Fully compatible with PopupStudio JSON profiles (`wpn-mtt-v2.json`, `wpn-mtt-v4.json`,
 //! and free-axis `values` + `layers` JSON files) plus built-in PokerDesk profiles and
-//! 102-axis `portrait-cubes` evaluation.
+//! 94-axis `portrait-cubes` evaluation.
 //!
 //! Ethical & honesty invariants:
 //! - NEVER auto-labels any player as "bot". Outputs strictly layer pass/fail flags,
@@ -15,8 +15,8 @@ use crate::stats_math::HonestSummary;
 use pd_model::{Room, Street};
 use pd_stats::{
     default_registry, portrait_cubes_pack, ActionMask, CmpOp, DrilldownFilter, ExpressionStatDef,
-    HandSet, NumericField, PlainStatDef, PortraitGroup, Pred, QueryFilter, StatEngine,
-    StatRegistry, StatResult, StatScope, Subject,
+    HandSet, NumericField, PlainStatDef, PortraitCubesPack, PortraitGroup, Pred, QueryFilter,
+    StatEngine, StatRegistry, StatResult, StatScope, Subject,
 };
 use pd_storage::Database;
 use serde::{Deserialize, Serialize};
@@ -742,16 +742,7 @@ pub fn extract_value(spec: &ValueSpec, stats: &HashMap<String, StatResult>) -> O
         let r = stats.get(key)?;
         r.pct.or(r.value).filter(|v| v.is_finite())
     };
-    let lookup_count = |key: &str| -> u64 {
-        let Some(r) = stats.get(key) else {
-            return 0;
-        };
-        if r.actions > 0 {
-            r.actions
-        } else {
-            r.opps
-        }
-    };
+    let lookup_count = |key: &str| -> u64 { stats.get(key).map(|r| r.actions).unwrap_or(0) };
 
     match spec {
         ValueSpec::StatKeyShorthand(k) => lookup_val(k),
@@ -893,7 +884,7 @@ pub fn evaluate_layers(
     }
 }
 
-/// Build an AntiFraud-ready `StatRegistry` combining `default_registry()` (73+ canonical + 102 portrait cubes)
+/// Build an AntiFraud-ready `StatRegistry` combining `default_registry()` (canonical + 94 portrait cubes)
 /// with native PokerDesk definitions for PopupStudio MTT river/turn sizing bins & IP/OOP river bets
 /// so `wpn-mtt-v2.json` and `wpn-mtt-v4.json` run seamlessly out-of-the-box on any `.pddb`.
 pub fn antifraud_registry() -> StatRegistry {
@@ -901,6 +892,8 @@ pub fn antifraud_registry() -> StatRegistry {
 
     let first_to_bet = Pred::and(vec![
         Pred::cmp_field(NumericField::NBets, CmpOp::Eq, 0.0),
+        Pred::cmp_field(NumericField::ToCallBb, CmpOp::Eq, 0.0),
+        Pred::cmp_field(NumericField::NShortAllins, CmpOp::Eq, 0.0),
         Pred::cmp_field(NumericField::ActionNumOnStreet, CmpOp::Eq, 0.0),
     ]);
     let act_bet = Pred::ActionIs(ActionMask::BET);
@@ -945,6 +938,7 @@ pub fn antifraud_registry() -> StatRegistry {
         for (suffix, lo_bp, hi_bp) in size_edges {
             let mut preds = vec![
                 act_bet.clone(),
+                Pred::not(Pred::IsModeAllIn),
                 Pred::cmp_field(NumericField::SizeToPotBp, CmpOp::Ge, lo_bp),
             ];
             if let Some(hi) = hi_bp {
@@ -1006,6 +1000,8 @@ pub fn antifraud_registry() -> StatRegistry {
             StatScope::River,
             Pred::and(vec![
                 Pred::not(Pred::IsPfa),
+                Pred::PfaIn,
+                Pred::cmp_field(NumericField::NFlop, CmpOp::Ge, 3.0),
                 Pred::IsOopAll,
                 Pred::FirstBettorRole {
                     street: Street::Flop,
@@ -1018,7 +1014,7 @@ pub fn antifraud_registry() -> StatRegistry {
                 first_to_bet,
             ]),
             act_bet,
-            "River bet OOP after check-check flop and turn",
+            "Multiway river bet OOP after check-check flop and turn (PFA still in hand)",
         )
         .with_group("AntiFraud"),
     );
@@ -1336,7 +1332,10 @@ where
 
     let passed_reduce_count = rows.iter().filter(|r| r.reduce).count() as u64;
     let passed_all_layers_count = rows.iter().filter(|r| r.passed_all_layers).count() as u64;
-    let vetoed_count = rows.iter().filter(|r| !r.veto.is_empty()).count() as u64;
+    let vetoed_count = rows
+        .iter()
+        .filter(|r| r.reduce && !r.veto.is_empty())
+        .count() as u64;
 
     // Honest Mean / Sum / n / Min..Max / sigma summaries per axis (ZERO medians!)
     let mut axis_summaries = BTreeMap::new();
@@ -1373,7 +1372,7 @@ where
     })
 }
 
-/// Evaluate all 102 `portrait-cubes` HUD axes for a single player (honest raw `actions/opps/pct`).
+/// Evaluate all 94 `portrait-cubes` HUD axes for a single player (honest raw `actions/opps/pct`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PlayerPortrait {
     pub player_id: u64,
@@ -1410,14 +1409,26 @@ pub fn evaluate_player_portrait_cancellable<F: Fn() -> bool + Sync>(
     query: &QueryFilter,
     is_cancelled: &F,
 ) -> Result<PlayerPortrait> {
+    let pack = portrait_cubes_pack();
+    evaluate_player_portrait_with_pack_cancellable(db, player_id, query, &pack, is_cancelled)
+}
+
+pub fn evaluate_player_portrait_with_pack_cancellable<F: Fn() -> bool + Sync>(
+    db: &Database,
+    player_id: u64,
+    query: &QueryFilter,
+    pack: &PortraitCubesPack,
+    is_cancelled: &F,
+) -> Result<PlayerPortrait> {
     if is_cancelled() {
         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
     }
     let info = db
         .get_player(player_id)?
         .ok_or_else(|| AntiFraudError::PlayerNotFound(format!("player_id={player_id}")))?;
-    let pack = portrait_cubes_pack();
-    let key_refs: Vec<&str> = pack.stat_keys.iter().map(String::as_str).collect();
+    let mut key_refs: Vec<&str> = Vec::with_capacity(pack.stat_keys.len() + 1);
+    key_refs.push("HANDS");
+    key_refs.extend(pack.stat_keys.iter().map(String::as_str));
     let results = StatEngine::compute_cancellable(
         db,
         &pack.registry,
@@ -1426,7 +1437,7 @@ pub fn evaluate_player_portrait_cancellable<F: Fn() -> bool + Sync>(
         &key_refs,
         is_cancelled,
     )?;
-    let hands = db.player_hand_count(player_id);
+    let hands = results.get("HANDS").map(|r| r.actions).unwrap_or(0);
     let room = Room::from_u8(info.room_id);
     let mark = db.get_player_mark(room, &info.name)?;
 
@@ -1460,7 +1471,7 @@ pub fn evaluate_player_portrait_cancellable<F: Fn() -> bool + Sync>(
         player_name: info.name,
         room: room.as_str().to_string(),
         hands,
-        groups: pack.groups,
+        groups: pack.groups.clone(),
         axes,
         human_mark: mark.as_ref().map(|m| m.mark.clone()),
         human_note: mark.map(|m| m.note).filter(|n| !n.is_empty()),

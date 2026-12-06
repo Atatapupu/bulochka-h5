@@ -58,13 +58,13 @@ fn main() {
         return;
     }
 
-    let setup_filename = format!("Hand2Note5-Setup-{app_ver}.exe");
+    let setup_filename = format!("Bulochka-h5-Setup-{app_ver}.exe");
     // Embed icon + VERSIONINFO (avoid duplicate manifest which MinGW CRT already provides).
     compile_rc(
         &out_dir,
         "setup",
         "Hand2Note5Setup",
-        "Hand2Note 5 Setup",
+        "Bulochka-h5 Setup",
         &setup_filename,
         &app_ver,
         (maj, min, pat),
@@ -73,8 +73,8 @@ fn main() {
         &out_dir,
         "uninstall",
         "UninstallHand2Note5",
-        "Hand2Note 5 Uninstaller",
-        "Uninstall Hand2Note 5.exe",
+        "Bulochka-h5 Uninstaller",
+        "Uninstall Bulochka-h5.exe",
         &app_ver,
         (maj, min, pat),
     );
@@ -107,12 +107,12 @@ BEGIN
     BEGIN
         BLOCK "040904b0"
         BEGIN
-            VALUE "CompanyName",      "Hand2Note 5"
+            VALUE "CompanyName",      "Bulochka-h5"
             VALUE "FileDescription",  "{desc}"
             VALUE "FileVersion",      "{app_ver}.0"
             VALUE "InternalName",     "{bin_name}"
             VALUE "OriginalFilename", "{orig_filename}"
-            VALUE "ProductName",      "Hand2Note 5"
+            VALUE "ProductName",      "Bulochka-h5"
             VALUE "ProductVersion",   "{app_ver}"
         END
     END

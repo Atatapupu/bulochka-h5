@@ -310,7 +310,7 @@ async fn missing_ui_fallback_page() -> Html<&'static str> {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Hand2Note 5</title>
+<title>Bulochka-h5</title>
 <style>
   html, body {
     margin: 0; height: 100%; background: #111315; color: #efebe4;
@@ -328,8 +328,8 @@ async fn missing_ui_fallback_page() -> Html<&'static str> {
 </head>
 <body>
   <div class="card">
-    <h1>Hand2Note 5 UI bundle not found</h1>
-    <p>The local Hand2Note 5 backend server is running, but built frontend assets (<code>ui/dist/index.html</code>) were not found next to <code>Hand2Note 5.exe</code>.</p>
+    <h1>Bulochka-h5 UI bundle not found</h1>
+    <p>The local Bulochka-h5 backend server is running, but built frontend assets (<code>ui/dist/index.html</code>) were not found next to <code>Bulochka-h5.exe</code>.</p>
     <p>Run <code>npm run build</code> inside <code>ui/</code> or pass <code>--ui-dir &lt;path&gt;</code>.</p>
   </div>
 </body>
@@ -817,7 +817,7 @@ fn run() -> Result<()> {
     let taskbar_icon = icon::build_window_icon(64);
 
     let mut window_builder = WindowBuilder::new()
-        .with_title(format!("Hand2Note 5 · v{}", env!("H2N5_APP_VERSION")))
+        .with_title(format!("Bulochka-h5 · v{}", env!("H2N5_APP_VERSION")))
         .with_inner_size(win_size)
         .with_min_inner_size(min_size)
         .with_resizable(true)
@@ -833,7 +833,7 @@ fn run() -> Result<()> {
 
     let window = window_builder
         .build(&event_loop)
-        .context("failed to create native Hand2Note 5 window")?;
+        .context("failed to create native Bulochka-h5 window")?;
     let main_window_id = window.id();
     #[cfg(windows)]
     let main_hwnd: isize = window.hwnd();
@@ -1202,9 +1202,9 @@ fn run() -> Result<()> {
                         entry.window.set_visible(false);
                     }
                     let msg = format!(
-                        "Hand2Note 5 local server stopped unexpectedly / локальный сервер неожиданно остановился:\n\n{reason}\n\nThe application will now close / Приложение будет закрыто."
+                        "Bulochka-h5 local server stopped unexpectedly / локальный сервер неожиданно остановился:\n\n{reason}\n\nThe application will now close / Приложение будет закрыто."
                     );
-                    win32::show_error_dialog("Hand2Note 5 — Server Stopped", &msg);
+                    win32::show_error_dialog("Bulochka-h5 — Server Stopped", &msg);
                     *control_flow = ControlFlow::Exit;
                 }
             }
@@ -1375,10 +1375,10 @@ fn install_crash_diagnostics(crash_log_path: PathBuf) {
             && !win32::is_shutdown_requested()
         {
             let msg = format!(
-                "Hand2Note 5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nCrash log saved to / Лог сохранён в:\n{}",
+                "Bulochka-h5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\n{payload}\n({loc})\n\nCrash log saved to / Лог сохранён в:\n{}",
                 log_for_hook.display()
             );
-            win32::show_error_dialog("Hand2Note 5 — Unexpected Error", &msg);
+            win32::show_error_dialog("Bulochka-h5 — Unexpected Error", &msg);
         }
     }));
 }
@@ -1389,7 +1389,7 @@ fn main() {
 
     if let Err(err) = run() {
         let msg = format!("{err:#}");
-        win32::show_error_dialog("Hand2Note 5 — Startup Error", &msg);
+        win32::show_error_dialog("Bulochka-h5 — Startup Error", &msg);
         std::process::exit(1);
     }
 }
@@ -1545,7 +1545,7 @@ mod tests {
 
     #[test]
     fn restart_manager_cli_flag_and_registration_work() {
-        let cli = DesktopCli::try_parse_from(["Hand2Note 5.exe", "--restarted"])
+        let cli = DesktopCli::try_parse_from(["Bulochka-h5.exe", "--restarted"])
             .expect("--restarted CLI flag should be accepted");
         assert!(cli.restarted);
         #[cfg(windows)]
@@ -1609,7 +1609,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
 
-        let cli_isolated = DesktopCli::try_parse_from(["Hand2Note 5.exe", "--port", "49123"])
+        let cli_isolated = DesktopCli::try_parse_from(["Bulochka-h5.exe", "--port", "49123"])
             .expect("--port should parse");
         let env_isolated = config::resolve_desktop_env_in_dir(&cli_isolated, &tmp, tmp.clone());
         assert_eq!(
@@ -1628,7 +1628,7 @@ mod tests {
         );
 
         let cli_default =
-            DesktopCli::try_parse_from(["Hand2Note 5.exe"]).expect("default CLI should parse");
+            DesktopCli::try_parse_from(["Bulochka-h5.exe"]).expect("default CLI should parse");
         let env_default = config::resolve_desktop_env_in_dir(&cli_default, &tmp, tmp.clone());
         assert_eq!(
             env_default

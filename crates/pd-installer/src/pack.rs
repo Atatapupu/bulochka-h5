@@ -193,12 +193,12 @@ fn audit_whitelist(entries: &[(String, PathBuf)]) -> Result<(), String> {
 fn collect_clean_app_files(root: &Path, uninstaller: Option<&Path>) -> Vec<(String, PathBuf)> {
     let dist = root.join("dist");
     let mut files: Vec<(String, PathBuf)> = vec![
-        ("Hand2Note 5.exe".to_string(), dist.join("Hand2Note 5.exe")),
+        ("Bulochka-h5.exe".to_string(), dist.join("Bulochka-h5.exe")),
         ("WebView2Loader.dll".to_string(), dist.join("WebView2Loader.dll")),
         ("pokerdesk.dll".to_string(), dist.join("pokerdesk.dll")),
     ];
     if let Some(uninst) = uninstaller {
-        files.push(("Uninstall Hand2Note 5.exe".to_string(), uninst.to_path_buf()));
+        files.push(("Uninstall Bulochka-h5.exe".to_string(), uninst.to_path_buf()));
     }
     files.push((
         "bindings/python/__init__.py".to_string(),
@@ -333,7 +333,7 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
     let mut all_dirs: BTreeSet<(usize, String, String)> = BTreeSet::new();
 
     for (rel, _) in files {
-        if rel == "Hand2Note 5.exe" {
+        if rel == "Bulochka-h5.exe" {
             continue;
         }
         if let Some((dir_rel, _)) = rel.rsplit_once('/') {
@@ -363,7 +363,7 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
     xml.push_str("    </DirectoryRef>\n\n    <ComponentGroup Id=\"AppPayloadFiles\">\n");
 
     for (idx, (rel, _)) in files.iter().enumerate() {
-        if rel == "Hand2Note 5.exe" {
+        if rel == "Bulochka-h5.exe" {
             continue;
         }
         let target_dir = match rel.rsplit_once('/') {
@@ -395,7 +395,7 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
         );
     }
     xml.push_str(
-        "        <RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"CleanStaleOnInstall\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n",
+        "        <RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyHand2Note5Exe\" Directory=\"INSTALLFOLDER\" Name=\"Hand2Note 5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyBulochkaUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Bulochka-h5.exe\" On=\"install\" />\n        <RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />\n        <RegistryValue Root=\"HKCU\" Key=\"Software\\Hand2Note5\\Files\" Name=\"CleanStaleOnInstall\" Type=\"integer\" Value=\"1\" KeyPath=\"yes\" />\n      </Component>\n",
     );
 
     xml.push_str(
@@ -512,16 +512,16 @@ mod tests {
     #[test]
     fn detects_windows_user_path_ascii_and_utf16le() {
         let ascii = br"panic at C:\Users\Alice\proj\main.rs:12";
-        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", ascii).is_err());
+        assert!(scan_bytes_for_leaks("Bulochka-h5.exe", ascii).is_err());
 
         let wide: Vec<u8> = "D:\\Users\\Bob\\secret.txt"
             .encode_utf16()
             .flat_map(|u| u.to_le_bytes())
             .collect();
-        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", &wide).is_err());
+        assert!(scan_bytes_for_leaks("Bulochka-h5.exe", &wide).is_err());
         let mut unaligned = vec![0x90u8];
         unaligned.extend_from_slice(&wide);
-        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", &unaligned).is_err());
+        assert!(scan_bytes_for_leaks("Bulochka-h5.exe", &unaligned).is_err());
     }
 
     #[test]
@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn allows_remapped_paths_and_https_urls() {
         let clean = br"/src/crates/pd-server/src/lib.rs /cargo/registry/src/crate C:\Poker\HandHistory https://github.com/Atatapupu/bulochka-h5 https://example.com/users/profile";
-        assert!(scan_bytes_for_leaks("Hand2Note 5.exe", clean).is_ok());
+        assert!(scan_bytes_for_leaks("Bulochka-h5.exe", clean).is_ok());
     }
 
     #[test]
@@ -547,7 +547,7 @@ mod tests {
         let wxs_path = tmp.join("AppFiles.wxs");
 
         let files = vec![
-            ("Hand2Note 5.exe".to_string(), tmp.join("Hand2Note 5.exe")),
+            ("Bulochka-h5.exe".to_string(), tmp.join("Bulochka-h5.exe")),
             ("WebView2Loader.dll".to_string(), tmp.join("WebView2Loader.dll")),
             ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
             ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
@@ -592,6 +592,7 @@ mod tests {
         assert!(xml.contains("<RemoveFile Id=\"RmStaleUiAssets\" Directory=\"Dir_ui_dist_assets_"));
         assert!(xml.contains("Name=\"*\" On=\"install\" />"));
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />"));
+        assert!(xml.contains("<RemoveFile Id=\"RmLegacyHand2Note5Exe\" Directory=\"INSTALLFOLDER\" Name=\"Hand2Note 5.exe\" On=\"install\" />"));
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />"));
 
         let _ = std::fs::remove_dir_all(&tmp);

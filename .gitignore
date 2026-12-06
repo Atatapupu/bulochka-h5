@@ -14,6 +14,7 @@ dist/*.exe
 dist/*.dll
 dist/*.msi
 /Hand2Note 5.exe
+/Bulochka-h5.exe
 /WebView2Loader.dll
 crates/pd-installer/payload.pdpk.zst
 crates/pd-installer/msi_stage/

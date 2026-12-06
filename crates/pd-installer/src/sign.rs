@@ -158,14 +158,15 @@ fn cmd_sign(
     if commit.is_empty() {
         return Err("--commit must not be empty".to_string());
     }
-    let expected_filename = format!("Hand2Note5-Setup-{version}.msi");
+    let expected_bulochka = format!("Bulochka-h5-Setup-{version}.msi");
+    let expected_legacy = format!("Hand2Note5-Setup-{version}.msi");
     let actual_filename = msi_path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| format!("invalid MSI path '{}'", msi_path.display()))?;
-    if actual_filename != expected_filename {
+    if actual_filename != expected_bulochka && actual_filename != expected_legacy {
         return Err(format!(
-            "MSI filename '{actual_filename}' does not match expected '{expected_filename}'"
+            "MSI filename '{actual_filename}' does not match expected '{expected_bulochka}' or '{expected_legacy}'"
         ));
     }
 
@@ -197,7 +198,7 @@ fn cmd_sign(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/download/{tag}/{expected_filename}"));
+        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/download/{tag}/{actual_filename}"));
 
     let manifest = UpdateManifest {
         schema_version: 1,
@@ -210,7 +211,7 @@ fn cmd_sign(
         notes_ru: notes_ru.to_string(),
         notes_en: notes_en.to_string(),
         windows_x64_msi: MsiArtifactSpec {
-            filename: expected_filename,
+            filename: actual_filename.to_string(),
             url,
             size_bytes,
             sha256: sha256.clone(),
@@ -456,6 +457,41 @@ mod tests {
         let tampered_manifest = dir.0.join("tampered.json");
         fs::write(&tampered_manifest, serde_json::to_string(&env).unwrap()).unwrap();
         assert!(verify_manifest_file(&kf.public_key_b64, &tampered_manifest, None).is_err());
+
+        // Also accept Bulochka-h5-Setup-{version}.msi cleanly while still rejecting arbitrary filenames
+        let bulochka_msi = dir.0.join("Bulochka-h5-Setup-5.0.64.msi");
+        let bulochka_manifest = dir.0.join("bulochka_latest.json");
+        fs::write(&bulochka_msi, vec![0x42u8; 4096]).unwrap();
+        cmd_sign(
+            &key_path,
+            &bulochka_msi,
+            "5.0.64",
+            "cafebabe1234",
+            DEFAULT_REPO,
+            None,
+            "Ребрендинг",
+            "Rebrand",
+            &bulochka_manifest,
+        )
+        .unwrap();
+        let verified_bulochka =
+            verify_manifest_file(&kf.public_key_b64, &bulochka_manifest, Some(&bulochka_msi)).unwrap();
+        assert_eq!(verified_bulochka.version, "5.0.64");
+
+        let bad_msi = dir.0.join("OtherApp-Setup-5.0.64.msi");
+        fs::write(&bad_msi, vec![0x42u8; 4096]).unwrap();
+        assert!(cmd_sign(
+            &key_path,
+            &bad_msi,
+            "5.0.64",
+            "cafebabe1234",
+            DEFAULT_REPO,
+            None,
+            "Bad",
+            "Bad",
+            &dir.0.join("bad_latest.json"),
+        )
+        .is_err());
 
         // 1-byte tampered MSI rejects
         let mut bytes = fs::read(&msi_path).unwrap();

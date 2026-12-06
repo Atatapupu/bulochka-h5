@@ -2658,6 +2658,8 @@ pub struct PortableAliasEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PortableConfigPack {
     pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub exported_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_name: Option<String>,
@@ -2755,7 +2757,40 @@ fn collect_popup_referenced_stat_keys(
                         }
                     }
                 },
+                pd_h2n::ImportedCellKind::ExpressionStat {
+                    formula: Some(f),
+                    ..
+                }
+                | pd_h2n::ImportedCellKind::Badge {
+                    formula: Some(f),
+                    ..
+                } => {
+                    if let Ok(parsed) = pd_stats::ExpressionStatDef::parse("_export_ref", f) {
+                        if let Ok(refs) = parsed.referenced_stat_ids() {
+                            for rid in refs {
+                                let k = rid.trim().to_ascii_lowercase();
+                                if !k.is_empty() {
+                                    out.insert(k);
+                                }
+                            }
+                        }
+                    }
+                }
                 _ => {}
+            }
+        }
+    }
+    for expr in popup.expressions.values() {
+        if let Ok(parsed) =
+            pd_stats::ExpressionStatDef::parse("_export_ref", &expr.expression.formula)
+        {
+            if let Ok(refs) = parsed.referenced_stat_ids() {
+                for rid in refs {
+                    let k = rid.trim().to_ascii_lowercase();
+                    if !k.is_empty() {
+                        out.insert(k);
+                    }
+                }
             }
         }
     }
@@ -2989,6 +3024,7 @@ pub(crate) fn build_portable_pack(
 
     Ok(PortableConfigPack {
         format: PORTABLE_PACK_FORMAT.to_string(),
+        app: Some("Bulochka-h5".to_string()),
         exported_at: now,
         pack_name: req.pack_name.clone().filter(|s| !s.trim().is_empty()),
         popups,
@@ -3155,11 +3191,23 @@ pub struct ImportConfigResponse {
     pub popups_renamed: usize,
     pub popups_skipped: usize,
     pub custom_stats_imported: usize,
+    pub custom_stats_renamed: usize,
+    pub custom_stats_skipped: usize,
     pub research_presets_imported: usize,
+    pub research_presets_renamed: usize,
+    pub research_presets_skipped: usize,
     pub aliases_imported: usize,
+    pub aliases_renamed: usize,
+    pub aliases_skipped: usize,
     pub sizing_buckets_updated: bool,
     pub popup_names: Vec<String>,
     pub conflicting_popup_names: Vec<String>,
+    pub conflicting_custom_stat_ids: Vec<String>,
+    pub conflicting_preset_names: Vec<String>,
+    pub conflicting_alias_names: Vec<String>,
+    pub sizing_buckets_conflict: bool,
+    pub total_conflicts: usize,
+    pub custom_stats_remapped: std::collections::BTreeMap<String, String>,
     pub first_popup_id: Option<i64>,
 }
 
@@ -3194,13 +3242,14 @@ pub async fn import_config_pack(
             .is_some_and(|f| f.starts_with("hand2note5-pack-"))
         {
             serde_json::from_value(raw_val)
-                .map_err(|e| ApiError::bad_request(format!("invalid Hand2Note 5 pack: {e}")))?
+                .map_err(|e| ApiError::bad_request(format!("invalid Bulochka-h5 pack: {e}")))?
         } else if raw_val.get("schemaVersion").is_some() {
             let ps_proj: pd_h2n::PopupStudioProject = serde_json::from_value(raw_val)
                 .map_err(|e| ApiError::bad_request(format!("invalid PopupStudio project: {e}")))?;
             let p = pd_h2n::import_popupstudio_project(&ps_proj);
             PortableConfigPack {
                 format: PORTABLE_PACK_FORMAT.to_string(),
+                app: None,
                 exported_at: 0,
                 pack_name: Some(p.name.clone()),
                 popups: vec![PortablePopupEntry {
@@ -3221,6 +3270,7 @@ pub async fn import_config_pack(
         {
             PortableConfigPack {
                 format: PORTABLE_PACK_FORMAT.to_string(),
+                app: None,
                 exported_at: 0,
                 pack_name: Some(standalone_popup.name.clone()),
                 popups: vec![PortablePopupEntry {
@@ -3240,6 +3290,7 @@ pub async fn import_config_pack(
             let p = pd_h2n::import_popupstudio_project(&ps_proj);
             PortableConfigPack {
                 format: PORTABLE_PACK_FORMAT.to_string(),
+                app: None,
                 exported_at: 0,
                 pack_name: Some(p.name.clone()),
                 popups: vec![PortablePopupEntry {
@@ -3255,7 +3306,7 @@ pub async fn import_config_pack(
             }
         } else {
             return Err(ApiError::bad_request(
-                "unsupported config file: expected Hand2Note 5 .pdpack.json or PopupStudio project.json",
+                "unsupported config file: expected Bulochka-h5 .pdpack.json or PopupStudio project.json",
             ));
         };
 
@@ -3268,6 +3319,205 @@ pub async fn import_config_pack(
     Ok(Json(resp))
 }
 
+fn json_values_equal(a: &str, b: &str) -> bool {
+    match (
+        serde_json::from_str::<serde_json::Value>(a),
+        serde_json::from_str::<serde_json::Value>(b),
+    ) {
+        (Ok(va), Ok(vb)) => va == vb,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+pub(crate) fn rewrite_formula_stat_refs(
+    formula: &str,
+    remap_lower: &std::collections::HashMap<String, String>,
+) -> String {
+    if remap_lower.is_empty() || formula.is_empty() {
+        return formula.to_string();
+    }
+    const EXPR_STAT_FUNCTIONS: &[&str] = &[
+        "value",
+        "actions",
+        "cases",
+        "opps",
+        "opportunities",
+        "evtotalnetbb",
+        "evfromnodebb",
+        "amountwon",
+        "amountwoncurrency",
+        "wonanypotcases",
+        "wonhandcases",
+        "wenttosdcases",
+        "wenttoshowdowncases",
+        "wonatsdcases",
+        "wonhandatsdcases",
+        "wonshowdowncases",
+        "lostatsdcases",
+        "losthandatsdcases",
+    ];
+    #[inline]
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    }
+
+    let bytes = formula.as_bytes();
+    let mut out = String::with_capacity(formula.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let tok = &formula[start..i];
+            let tok_lower = tok.to_ascii_lowercase();
+            let mut ws_end = i;
+            while ws_end < bytes.len() && bytes[ws_end].is_ascii_whitespace() {
+                ws_end += 1;
+            }
+            if ws_end < bytes.len()
+                && bytes[ws_end] == b'('
+                && EXPR_STAT_FUNCTIONS.contains(&tok_lower.as_str())
+            {
+                if let Some(rel_close) = formula[ws_end + 1..].find(')') {
+                    let close = ws_end + 1 + rel_close;
+                    let inside = &formula[ws_end + 1..close];
+                    let (arg_part, tail_part) = if tok_lower == "evtotalnetbb" {
+                        if let Some(comma_idx) = inside.find(',') {
+                            (&inside[..comma_idx], &inside[comma_idx..])
+                        } else {
+                            (inside, "")
+                        }
+                    } else {
+                        (inside, "")
+                    };
+                    let trimmed = arg_part.trim();
+                    let lead_len = arg_part.find(trimmed).unwrap_or(0);
+                    let trail_start = lead_len + trimmed.len();
+                    out.push_str(&formula[start..ws_end + 1]);
+                    out.push_str(&arg_part[..lead_len]);
+                    if let Some(new_id) = remap_lower.get(&trimmed.to_ascii_lowercase()) {
+                        out.push_str(new_id);
+                    } else {
+                        out.push_str(trimmed);
+                    }
+                    out.push_str(&arg_part[trail_start..]);
+                    out.push_str(tail_part);
+                    out.push(')');
+                    i = close + 1;
+                    continue;
+                }
+            }
+            if let Some(new_id) = remap_lower.get(&tok_lower) {
+                out.push_str(new_id);
+            } else {
+                out.push_str(tok);
+            }
+        } else {
+            let ch = formula[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn rewrite_custom_stat_spec_json(
+    spec_json: &str,
+    final_id: &str,
+    remap_lower: &std::collections::HashMap<String, String>,
+) -> String {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(spec_json) else {
+        return spec_json.to_string();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        if obj.contains_key("id") {
+            obj.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
+        }
+        if obj.contains_key("stat_id") {
+            obj.insert(
+                "stat_id".to_string(),
+                serde_json::Value::String(final_id.to_string()),
+            );
+        }
+        if let Some(plain) = obj.get_mut("plain").and_then(|v| v.as_object_mut()) {
+            if plain.contains_key("id") {
+                plain.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
+            }
+        }
+        if let Some(expr) = obj.get_mut("expression").and_then(|v| v.as_object_mut()) {
+            if expr.contains_key("id") {
+                expr.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
+            }
+            if let Some(serde_json::Value::String(f)) = expr.get_mut("formula") {
+                *f = rewrite_formula_stat_refs(f, remap_lower);
+            }
+        }
+        if let Some(serde_json::Value::String(f)) = obj.get_mut("formula") {
+            *f = rewrite_formula_stat_refs(f, remap_lower);
+        }
+    }
+    serde_json::to_string(&val).unwrap_or_else(|_| spec_json.to_string())
+}
+
+pub(crate) fn rewrite_popup_stat_refs(
+    popup: &mut pd_h2n::ImportedPopup,
+    remap: &std::collections::BTreeMap<String, String>,
+) {
+    if remap.is_empty() {
+        return;
+    }
+    let remap_lower: std::collections::HashMap<String, String> = remap
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clone()))
+        .collect();
+    let map_key = |s: &mut String| {
+        if let Some(new_id) = remap_lower.get(&s.trim().to_ascii_lowercase()) {
+            *s = new_id.clone();
+        }
+    };
+    for page in &mut popup.pages {
+        for cell in &mut page.cells {
+            match &mut cell.content {
+                pd_h2n::ImportedCellKind::BoundStat { stat_key, .. } => map_key(stat_key),
+                pd_h2n::ImportedCellKind::Derived { spec } => match spec {
+                    pd_h2n::DerivedCellSpec::Argmin { binds, .. }
+                    | pd_h2n::DerivedCellSpec::Sum { binds } => {
+                        for b in binds {
+                            map_key(b);
+                        }
+                    }
+                    pd_h2n::DerivedCellSpec::Score { terms, .. } => {
+                        for t in terms {
+                            for b in &mut t.binds {
+                                map_key(b);
+                            }
+                            if let Some(ref mut p) = t.presence {
+                                map_key(p);
+                            }
+                        }
+                    }
+                },
+                pd_h2n::ImportedCellKind::ExpressionStat {
+                    formula: Some(f),
+                    ..
+                }
+                | pd_h2n::ImportedCellKind::Badge {
+                    formula: Some(f),
+                    ..
+                } => {
+                    *f = rewrite_formula_stat_refs(f, &remap_lower);
+                }
+                _ => {}
+            }
+        }
+    }
+    for expr in popup.expressions.values_mut() {
+        expr.expression.formula = rewrite_formula_stat_refs(&expr.expression.formula, &remap_lower);
+    }
+}
+
 pub(crate) fn apply_portable_pack(
     state: &AppState,
     pack: PortableConfigPack,
@@ -3278,11 +3528,22 @@ pub(crate) fn apply_portable_pack(
     let mut popups_renamed = 0usize;
     let mut popups_skipped = 0usize;
     let mut custom_stats_imported = 0usize;
+    let mut custom_stats_renamed = 0usize;
+    let mut custom_stats_skipped = 0usize;
     let mut research_presets_imported = 0usize;
+    let mut research_presets_renamed = 0usize;
+    let mut research_presets_skipped = 0usize;
     let mut aliases_imported = 0usize;
+    let mut aliases_renamed = 0usize;
+    let mut aliases_skipped = 0usize;
     let mut sizing_buckets_updated = false;
     let mut popup_names = Vec::new();
     let mut conflicting_popup_names = Vec::new();
+    let mut conflicting_custom_stat_ids = Vec::new();
+    let mut conflicting_preset_names = Vec::new();
+    let mut conflicting_alias_names = Vec::new();
+    let mut sizing_buckets_conflict = false;
+    let mut custom_stats_remapped = std::collections::BTreeMap::<String, String>::new();
     let mut first_popup_id: Option<i64> = None;
 
     {
@@ -3311,24 +3572,281 @@ pub(crate) fn apply_portable_pack(
                     }
                 }
             }
+            if req.import_custom_stats {
+                let existing_by_lower: std::collections::HashMap<String, pd_storage::CustomStatRecord> = cfg
+                    .list_custom_stats(None)?
+                    .into_iter()
+                    .map(|ex| (ex.stat_id.to_ascii_lowercase(), ex))
+                    .collect();
+                let mut seen = std::collections::HashSet::<String>::new();
+                for st in &pack.custom_stats {
+                    let sid = crate::dto::strip_nul(&st.stat_id).trim().to_string();
+                    if sid.is_empty() || pd_stats::is_core_builtin_stat_id(&sid) {
+                        continue;
+                    }
+                    if let Some(ex) = existing_by_lower.get(&sid.to_ascii_lowercase()) {
+                        if !json_values_equal(&ex.spec_json, &st.spec_json)
+                            && seen.insert(sid.to_ascii_lowercase())
+                        {
+                            conflicting_custom_stat_ids.push(sid);
+                        }
+                    }
+                }
+            }
+            if req.import_research_presets {
+                let mut seen = std::collections::HashSet::<String>::new();
+                for pr in &pack.research_presets {
+                    let clean_name = pr.name.trim();
+                    if clean_name.is_empty() {
+                        continue;
+                    }
+                    let kind = if pr.kind.trim().is_empty() {
+                        "script"
+                    } else {
+                        pr.kind.trim()
+                    };
+                    let params_json = if pr.params_json.trim().is_empty() {
+                        "{}"
+                    } else {
+                        pr.params_json.as_str()
+                    };
+                    if let Some(ex) = cfg.get_script_preset_by_name(clean_name)? {
+                        let same = ex.kind == kind
+                            && ex.script_path == pr.script_path.trim()
+                            && ex.folder == pr.folder.trim()
+                            && json_values_equal(&ex.params_json, params_json);
+                        if !same && seen.insert(clean_name.to_ascii_lowercase()) {
+                            conflicting_preset_names.push(clean_name.to_string());
+                        }
+                    }
+                }
+            }
+            if req.import_aliases {
+                let mut seen = std::collections::HashSet::<String>::new();
+                for al in &pack.aliases {
+                    let clean_name = al.name.trim();
+                    if clean_name.is_empty() {
+                        continue;
+                    }
+                    let mj = if al.members_json.trim().is_empty() {
+                        "[]"
+                    } else {
+                        al.members_json.as_str()
+                    };
+                    if let Some(ex) = cfg.get_alias_by_name(clean_name)? {
+                        if !json_values_equal(&ex.members_json, mj)
+                            && seen.insert(clean_name.to_ascii_lowercase())
+                        {
+                            conflicting_alias_names.push(clean_name.to_string());
+                        }
+                    }
+                }
+            }
+            if req.import_sizing_buckets {
+                if let Some(ref sb) = pack.sizing_buckets {
+                    let clean = sb.sanitized();
+                    let new_raw = serde_json::to_string(&clean)?;
+                    if let Some(ex_raw) = cfg.get_setting(pd_storage::SETTING_SIZING_BUCKETS)? {
+                        if !ex_raw.trim().is_empty() && !json_values_equal(&ex_raw, &new_raw) {
+                            sizing_buckets_conflict = true;
+                        }
+                    }
+                }
+            }
+            let total_conflicts = conflicting_popup_names.len()
+                + conflicting_custom_stat_ids.len()
+                + conflicting_preset_names.len()
+                + conflicting_alias_names.len()
+                + usize::from(sizing_buckets_conflict);
             return Ok(ImportConfigResponse {
                 popups_imported: 0,
                 popups_updated: 0,
                 popups_renamed: 0,
                 popups_skipped: 0,
                 custom_stats_imported: 0,
+                custom_stats_renamed: 0,
+                custom_stats_skipped: 0,
                 research_presets_imported: 0,
+                research_presets_renamed: 0,
+                research_presets_skipped: 0,
                 aliases_imported: 0,
+                aliases_renamed: 0,
+                aliases_skipped: 0,
                 sizing_buckets_updated: false,
                 popup_names: Vec::new(),
                 conflicting_popup_names,
+                conflicting_custom_stat_ids,
+                conflicting_preset_names,
+                conflicting_alias_names,
+                sizing_buckets_conflict,
+                total_conflicts,
+                custom_stats_remapped: std::collections::BTreeMap::new(),
                 first_popup_id: None,
             });
         }
 
+        // 1. Custom stats FIRST so colliding stat IDs can be remapped safely across popups & compare presets.
+        if req.import_custom_stats && !pack.custom_stats.is_empty() {
+            let existing_stats = cfg.list_custom_stats(None)?;
+            let mut existing_by_lower: std::collections::HashMap<String, pd_storage::CustomStatRecord> =
+                std::collections::HashMap::with_capacity(existing_stats.len());
+            let mut used_lower: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(existing_stats.len() + pack.custom_stats.len());
+            let mut used_names_lower: std::collections::HashSet<String> =
+                std::collections::HashSet::with_capacity(existing_stats.len() + pack.custom_stats.len());
+            for ex in existing_stats {
+                used_lower.insert(ex.stat_id.to_ascii_lowercase());
+                used_names_lower.insert(ex.name.trim().to_ascii_lowercase());
+                existing_by_lower.insert(ex.stat_id.to_ascii_lowercase(), ex);
+            }
+            for st in &pack.custom_stats {
+                let sid = crate::dto::strip_nul(&st.stat_id).trim().to_string();
+                if !sid.is_empty() {
+                    used_lower.insert(sid.to_ascii_lowercase());
+                }
+            }
+
+            let mut to_persist: Vec<(String, String, String, String, bool)> = Vec::new();
+            let mut remap_lower: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            if req.popup_conflict_policy == PopupConflictPolicy::Rename {
+                // Bounded fixed-point pass so dependent expression stats whose referenced ID
+                // gets remapped (`STAT_B: Value(STAT_A)` -> `Value(STAT_A_2)`) are also cloned
+                // cleanly rather than left pointing to the pre-existing user `STAT_A`.
+                let mut handled = vec![false; pack.custom_stats.len()];
+                for _pass in 0..=pack.custom_stats.len() {
+                    let mut changed = false;
+                    for (idx, st) in pack.custom_stats.iter().enumerate() {
+                        if handled[idx] {
+                            continue;
+                        }
+                        let sid = crate::dto::strip_nul(&st.stat_id).trim().to_string();
+                        if sid.is_empty() || pd_stats::is_core_builtin_stat_id(&sid) {
+                            handled[idx] = true;
+                            continue;
+                        }
+                        let cat = if st.category.trim().is_empty() {
+                            "custom".to_string()
+                        } else {
+                            st.category.trim().to_string()
+                        };
+                        let orig_nm = if st.name.trim().is_empty() {
+                            sid.clone()
+                        } else {
+                            st.name.trim().to_string()
+                        };
+                        let rewritten_spec =
+                            rewrite_custom_stat_spec_json(&st.spec_json, &sid, &remap_lower);
+                        if let Some(ex) = existing_by_lower.get(&sid.to_ascii_lowercase()) {
+                            let same = json_values_equal(&ex.spec_json, &rewritten_spec);
+                            if same {
+                                continue;
+                            }
+                            let mut idx_n = 2usize;
+                            let mut candidate = format!("{sid}_{idx_n}");
+                            while used_lower.contains(&candidate.to_ascii_lowercase())
+                                || pd_stats::is_core_builtin_stat_id(&candidate)
+                            {
+                                idx_n += 1;
+                                candidate = format!("{sid}_{idx_n}");
+                            }
+                            used_lower.insert(candidate.to_ascii_lowercase());
+                            custom_stats_remapped.insert(sid.clone(), candidate.clone());
+                            remap_lower.insert(sid.to_ascii_lowercase(), candidate.clone());
+                            let mut final_nm = orig_nm.clone();
+                            if used_names_lower.contains(&final_nm.to_ascii_lowercase()) {
+                                let mut nidx = 2usize;
+                                let mut cand_nm = format!("{orig_nm} ({nidx})");
+                                while used_names_lower.contains(&cand_nm.to_ascii_lowercase()) {
+                                    nidx += 1;
+                                    cand_nm = format!("{orig_nm} ({nidx})");
+                                }
+                                final_nm = cand_nm;
+                            }
+                            used_names_lower.insert(final_nm.to_ascii_lowercase());
+                            to_persist.push((candidate, final_nm, cat, st.spec_json.clone(), true));
+                            handled[idx] = true;
+                            changed = true;
+                        } else {
+                            used_names_lower.insert(orig_nm.to_ascii_lowercase());
+                            to_persist.push((sid, orig_nm, cat, st.spec_json.clone(), false));
+                            handled[idx] = true;
+                        }
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+                for done in handled {
+                    if !done {
+                        custom_stats_skipped += 1;
+                    }
+                }
+            } else {
+                for st in &pack.custom_stats {
+                    let sid = crate::dto::strip_nul(&st.stat_id).trim().to_string();
+                    if sid.is_empty() || pd_stats::is_core_builtin_stat_id(&sid) {
+                        continue;
+                    }
+                    let cat = if st.category.trim().is_empty() {
+                        "custom".to_string()
+                    } else {
+                        st.category.trim().to_string()
+                    };
+                    let orig_nm = if st.name.trim().is_empty() {
+                        sid.clone()
+                    } else {
+                        st.name.trim().to_string()
+                    };
+                    if let Some(ex) = existing_by_lower.get(&sid.to_ascii_lowercase()) {
+                        let same = json_values_equal(&ex.spec_json, &st.spec_json);
+                        if same && req.popup_conflict_policy != PopupConflictPolicy::Overwrite {
+                            custom_stats_skipped += 1;
+                            continue;
+                        }
+                        match req.popup_conflict_policy {
+                            PopupConflictPolicy::Overwrite => {
+                                to_persist.push((
+                                    ex.stat_id.clone(),
+                                    orig_nm,
+                                    cat,
+                                    st.spec_json.clone(),
+                                    false,
+                                ));
+                            }
+                            PopupConflictPolicy::Skip | PopupConflictPolicy::Rename => {
+                                custom_stats_skipped += 1;
+                                conflicting_custom_stat_ids.push(sid);
+                            }
+                        }
+                    } else {
+                        used_names_lower.insert(orig_nm.to_ascii_lowercase());
+                        to_persist.push((sid, orig_nm, cat, st.spec_json.clone(), false));
+                    }
+                }
+            }
+
+            for (fid, fname, fcat, fspec, was_renamed) in to_persist {
+                let final_spec = if was_renamed || !remap_lower.is_empty() {
+                    rewrite_custom_stat_spec_json(&fspec, &fid, &remap_lower)
+                } else {
+                    fspec
+                };
+                cfg.upsert_custom_stat(&fid, &fname, &fcat, &final_spec)?;
+                custom_stats_imported += 1;
+                if was_renamed {
+                    custom_stats_renamed += 1;
+                }
+            }
+        }
+
+        // 2. Popups (rewrite remapped custom stat references BEFORE saving)
         if req.import_popups {
             for mut entry in pack.popups {
                 crate::state::sanitize_imported_popup(&mut entry.layout);
+                if !custom_stats_remapped.is_empty() {
+                    rewrite_popup_stat_refs(&mut entry.layout, &custom_stats_remapped);
+                }
                 let clean_name = if entry.name.trim().is_empty() {
                     entry.layout.name.clone()
                 } else {
@@ -3383,29 +3901,15 @@ pub(crate) fn apply_portable_pack(
             }
         }
 
-        if req.import_custom_stats {
-            for st in pack.custom_stats {
-                if st.stat_id.trim().is_empty() {
-                    continue;
-                }
-                let cat = if st.category.trim().is_empty() {
-                    "custom"
-                } else {
-                    st.category.trim()
-                };
-                let nm = if st.name.trim().is_empty() {
-                    st.stat_id.trim()
-                } else {
-                    st.name.trim()
-                };
-                cfg.upsert_custom_stat(st.stat_id.trim(), nm, cat, &st.spec_json)?;
-                custom_stats_imported += 1;
-            }
-        }
-
+        // 3. Research Presets (rewrite compare_matrix remapped custom stat IDs + conflict policy)
         if req.import_research_presets {
+            let remap_lower: std::collections::HashMap<String, String> = custom_stats_remapped
+                .iter()
+                .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.clone()))
+                .collect();
             for pr in pack.research_presets {
-                if pr.name.trim().is_empty() {
+                let clean_name = pr.name.trim().to_string();
+                if clean_name.is_empty() {
                     continue;
                 }
                 let kind = if pr.kind.trim().is_empty() {
@@ -3413,26 +3917,101 @@ pub(crate) fn apply_portable_pack(
                 } else {
                     pr.kind.trim()
                 };
-                let params_json = if pr.params_json.trim().is_empty() {
-                    "{}"
+                let mut params_json = if pr.params_json.trim().is_empty() {
+                    "{}".to_string()
                 } else {
-                    pr.params_json.as_str()
+                    pr.params_json.clone()
                 };
-                cfg.upsert_script_preset_in_folder(
-                    pr.name.trim(),
-                    kind,
-                    pr.script_path.trim(),
-                    params_json,
-                    pr.description.trim(),
-                    pr.folder.trim(),
-                )?;
-                research_presets_imported += 1;
+                if kind == "compare_matrix" && !remap_lower.is_empty() {
+                    if let Ok(mut pv) = serde_json::from_str::<serde_json::Value>(&params_json) {
+                        if let Some(arr) = pv.get_mut("stats").and_then(|v| v.as_array_mut()) {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    if let Some(new_id) = remap_lower.get(&s.trim().to_ascii_lowercase()) {
+                                        *item = serde_json::Value::String(new_id.clone());
+                                    }
+                                } else if let Some(obj) = item.as_object_mut() {
+                                    for k in ["stat_id", "statId", "id"] {
+                                        if let Some(serde_json::Value::String(s)) = obj.get_mut(k) {
+                                            if let Some(new_id) = remap_lower.get(&s.trim().to_ascii_lowercase()) {
+                                                *s = new_id.clone();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(ser) = serde_json::to_string(&pv) {
+                            params_json = ser;
+                        }
+                    }
+                }
+                let clean_sp = pr.script_path.trim();
+                let clean_desc = pr.description.trim();
+                let clean_folder = pr.folder.trim();
+
+                if let Some(ex) = cfg.get_script_preset_by_name(&clean_name)? {
+                    let same = ex.kind == kind
+                        && ex.script_path == clean_sp
+                        && ex.folder == clean_folder
+                        && json_values_equal(&ex.params_json, &params_json);
+                    if same && req.popup_conflict_policy != PopupConflictPolicy::Overwrite {
+                        research_presets_skipped += 1;
+                        continue;
+                    }
+                    match req.popup_conflict_policy {
+                        PopupConflictPolicy::Overwrite => {
+                            cfg.upsert_script_preset_in_folder(
+                                &ex.name,
+                                kind,
+                                clean_sp,
+                                &params_json,
+                                clean_desc,
+                                clean_folder,
+                            )?;
+                            research_presets_imported += 1;
+                        }
+                        PopupConflictPolicy::Skip => {
+                            research_presets_skipped += 1;
+                            conflicting_preset_names.push(clean_name);
+                        }
+                        PopupConflictPolicy::Rename => {
+                            let mut idx = 2usize;
+                            let mut cand = format!("{clean_name} ({idx})");
+                            while cfg.get_script_preset_by_name(&cand)?.is_some() {
+                                idx += 1;
+                                cand = format!("{clean_name} ({idx})");
+                            }
+                            cfg.upsert_script_preset_in_folder(
+                                &cand,
+                                kind,
+                                clean_sp,
+                                &params_json,
+                                clean_desc,
+                                clean_folder,
+                            )?;
+                            research_presets_imported += 1;
+                            research_presets_renamed += 1;
+                        }
+                    }
+                } else {
+                    cfg.upsert_script_preset_in_folder(
+                        &clean_name,
+                        kind,
+                        clean_sp,
+                        &params_json,
+                        clean_desc,
+                        clean_folder,
+                    )?;
+                    research_presets_imported += 1;
+                }
             }
         }
 
+        // 4. Aliases (respect conflict policy)
         if req.import_aliases {
             for al in pack.aliases {
-                let clean_name = al.name.trim();
+                let clean_name = al.name.trim().to_string();
                 if clean_name.is_empty() {
                     continue;
                 }
@@ -3441,24 +4020,80 @@ pub(crate) fn apply_portable_pack(
                 } else {
                     al.members_json.as_str()
                 };
-                cfg.upsert_alias(clean_name, mj)?;
-                aliases_imported += 1;
+                if let Some(ex) = cfg.get_alias_by_name(&clean_name)? {
+                    if json_values_equal(&ex.members_json, mj)
+                        && req.popup_conflict_policy != PopupConflictPolicy::Overwrite
+                    {
+                        aliases_skipped += 1;
+                        continue;
+                    }
+                    match req.popup_conflict_policy {
+                        PopupConflictPolicy::Overwrite => {
+                            cfg.upsert_alias(&ex.name, mj)?;
+                            aliases_imported += 1;
+                        }
+                        PopupConflictPolicy::Skip => {
+                            aliases_skipped += 1;
+                            conflicting_alias_names.push(clean_name);
+                        }
+                        PopupConflictPolicy::Rename => {
+                            let mut idx = 2usize;
+                            let mut cand = format!("{clean_name} ({idx})");
+                            while cfg.get_alias_by_name(&cand)?.is_some() {
+                                idx += 1;
+                                cand = format!("{clean_name} ({idx})");
+                            }
+                            cfg.upsert_alias(&cand, mj)?;
+                            aliases_imported += 1;
+                            aliases_renamed += 1;
+                        }
+                    }
+                } else {
+                    cfg.upsert_alias(&clean_name, mj)?;
+                    aliases_imported += 1;
+                }
             }
         }
 
+        // 5. Sizing buckets (preserve existing on Rename / Skip when existing differs)
         if req.import_sizing_buckets {
             if let Some(ref sb) = pack.sizing_buckets {
                 let clean = sb.sanitized();
-                let raw = serde_json::to_string(&clean)?;
-                cfg.set_setting(pd_storage::SETTING_SIZING_BUCKETS, &raw)?;
-                sizing_buckets_updated = true;
+                let new_raw = serde_json::to_string(&clean)?;
+                let existing_raw = cfg
+                    .get_setting(pd_storage::SETTING_SIZING_BUCKETS)?
+                    .unwrap_or_default();
+                let has_existing = !existing_raw.trim().is_empty();
+                let differs = has_existing && !json_values_equal(&existing_raw, &new_raw);
+                if differs {
+                    if req.popup_conflict_policy == PopupConflictPolicy::Overwrite {
+                        cfg.set_setting(pd_storage::SETTING_SIZING_BUCKETS, &new_raw)?;
+                        sizing_buckets_updated = true;
+                    } else {
+                        sizing_buckets_conflict = true;
+                    }
+                } else if !has_existing || req.popup_conflict_policy == PopupConflictPolicy::Overwrite {
+                    cfg.set_setting(pd_storage::SETTING_SIZING_BUCKETS, &new_raw)?;
+                    sizing_buckets_updated = true;
+                }
             }
         }
     }
 
-    if popups_imported > 0 || custom_stats_imported > 0 || aliases_imported > 0 {
+    if popups_imported > 0
+        || custom_stats_imported > 0
+        || aliases_imported > 0
+        || research_presets_imported > 0
+        || sizing_buckets_updated
+    {
         state.invalidate_popup_caches();
     }
+
+    let total_conflicts = conflicting_popup_names.len()
+        + conflicting_custom_stat_ids.len()
+        + conflicting_preset_names.len()
+        + conflicting_alias_names.len()
+        + usize::from(sizing_buckets_conflict);
 
     Ok(ImportConfigResponse {
         popups_imported,
@@ -3466,11 +4101,23 @@ pub(crate) fn apply_portable_pack(
         popups_renamed,
         popups_skipped,
         custom_stats_imported,
+        custom_stats_renamed,
+        custom_stats_skipped,
         research_presets_imported,
+        research_presets_renamed,
+        research_presets_skipped,
         aliases_imported,
+        aliases_renamed,
+        aliases_skipped,
         sizing_buckets_updated,
         popup_names,
         conflicting_popup_names,
+        conflicting_custom_stat_ids,
+        conflicting_preset_names,
+        conflicting_alias_names,
+        sizing_buckets_conflict,
+        total_conflicts,
+        custom_stats_remapped,
         first_popup_id,
     })
 }

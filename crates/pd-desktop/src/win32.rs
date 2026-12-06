@@ -577,9 +577,9 @@ mod imp {
                 .map(String::as_str)
                 .unwrap_or("%LOCALAPPDATA%\\Hand2Note 5\\logs\\crash.log");
             let dialog_msg = format!(
-                "Hand2Note 5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\nCode / Код: 0x{code:08X} ({label})\n{mem}\n\nCrash report saved to / Отчёт записан в файл:\n{log_path}\n\nPlease send this report to support / Отправьте этот файл разработчику."
+                "Bulochka-h5 v{ver} encountered an internal error / столкнулся с внутренней ошибкой:\n\nCode / Код: 0x{code:08X} ({label})\n{mem}\n\nCrash report saved to / Отчёт записан в файл:\n{log_path}\n\nPlease send this report to support / Отправьте этот файл разработчику."
             );
-            show_error_dialog("Hand2Note 5 — Crash Report", &dialog_msg);
+            show_error_dialog("Bulochka-h5 — Crash Report", &dialog_msg);
         }
         1 // EXCEPTION_EXECUTE_HANDLER
     }
@@ -653,7 +653,8 @@ mod imp {
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
             });
-            file_name == "hand2note 5.exe"
+            file_name == "bulochka-h5.exe"
+                || file_name == "hand2note 5.exe"
                 || file_name == "hand2note5.exe"
                 || file_name == "pd-desktop.exe"
                 || self_exe.as_deref() == Some(file_name.as_str())
@@ -671,7 +672,9 @@ mod imp {
                 return 1;
             }
             let title = String::from_utf16_lossy(&buf[..len as usize]);
-            if title.starts_with("Hand2Note 5") && is_h2n5_process_hwnd(hwnd) {
+            if (title.starts_with("Bulochka-h5") || title.starts_with("Hand2Note 5"))
+                && is_h2n5_process_hwnd(hwnd)
+            {
                 let target = lparam as *mut HWND;
                 if !target.is_null() {
                     *target = hwnd;

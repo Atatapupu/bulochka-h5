@@ -29,6 +29,7 @@ import type {
 import { useI18n } from '../i18n';
 import { useTheme, type UiTheme } from '../theme';
 import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
+import { buildBulochkaPackFilename } from '../utils/packFilename';
 import { getUiPref, setUiPref } from '../utils/uiPrefs';
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
@@ -126,6 +127,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [pendingPackConflict, setPendingPackConflict] = useState<{
     filePath: string;
     conflicts: string[];
+    customStatConflicts?: string[];
+    presetConflicts?: string[];
+    aliasConflicts?: string[];
+    sizingBucketsConflict?: boolean;
   } | null>(null);
 
   const [postflopDraft, setPostflopDraft] = useState(DEFAULT_POSTFLOP_EDGES.join(', '));
@@ -251,7 +256,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onUpdateStatusChanged?.(st);
       onNotify(
         'info',
-        tr('Запущен установщик .msi. Закройте Hand2Note 5 во время установки, если мастер попросит.', 'Launched .msi installer wizard.')
+        tr('Запущен установщик .msi. Закройте Bulochka-h5 во время установки, если мастер попросит.', 'Launched .msi installer wizard.')
       );
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось запустить установщик', 'Failed to launch installer'));
@@ -409,7 +414,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const handleExportPack = async (
     overridePopupIds?: number[],
-    defaultFileName?: string,
+    defaultLabel?: string,
     overridePresetIds?: number[]
   ) => {
     setBusyExport(true);
@@ -425,17 +430,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ? Array.from(selectedPresetIds)
             : [];
       const includePresets = singlePreset ? true : singlePopup ? false : incResearchPresets && presetIds.length > 0;
-      const saveDlg = await api.saveFile({
-        title: tr('Экспорт пакета настроек (.pdpack.json)', 'Export Config Pack (.pdpack.json)'),
-        default_name: defaultFileName ?? 'hand2note5-config.pdpack.json',
-        filters: [
-          { name: 'Hand2Note 5 Pack (.pdpack.json)', extensions: ['json'] },
-        ],
-      });
-      if (saveDlg.cancelled) return;
-
-      const outputPath = saveDlg.path ?? null;
-      const res = await api.exportConfigPack({
+      const reqBase = {
         popup_ids: ids,
         include_all_popups: false,
         include_custom_stats: singlePopup || singlePreset ? false : incCustomStats,
@@ -444,15 +439,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         include_research_presets: includePresets,
         preset_ids: includePresets ? presetIds : undefined,
         include_aliases: singlePopup || singlePreset ? false : incAliases,
-        output_path: outputPath,
+        pack_name: defaultLabel,
+      };
+      const previewRes = await api.exportConfigPack({
+        ...reqBase,
+        output_path: null,
       });
+      const jsonStr = JSON.stringify(previewRes.pack ?? {}, null, 2);
+      const kind: 'Popup' | 'Config' | 'Presets' = singlePopup
+        ? 'Popup'
+        : singlePreset
+          ? 'Presets'
+          : 'Config';
+      const defaultFileName = buildBulochkaPackFilename({
+        kind,
+        label: defaultLabel ?? 'Config',
+        contentJson: jsonStr,
+      });
+      const saveDlg = await api.saveFile({
+        title: tr('Экспорт пакета настроек (.pdpack.json)', 'Export Config Pack (.pdpack.json)'),
+        default_name: defaultFileName,
+        filters: [
+          { name: 'Bulochka-h5 Pack (.pdpack.json)', extensions: ['json'] },
+        ],
+      });
+      if (saveDlg.cancelled) return;
 
-      if (!outputPath && res.pack) {
-        const blob = new Blob([JSON.stringify(res.pack, null, 2)], { type: 'application/json' });
+      const outputPath = saveDlg.path ?? null;
+      const res = outputPath
+        ? await api.exportConfigPack({
+            ...reqBase,
+            output_path: outputPath,
+          })
+        : previewRes;
+
+      if (!outputPath && previewRes.pack) {
+        const blob = new Blob([jsonStr], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = defaultFileName ?? 'hand2note5-config.pdpack.json';
+        a.download = defaultFileName;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -536,7 +562,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const pick = await api.pickFiles({
         title: tr('Импорт пакета настроек (.pdpack.json)', 'Import Config Pack (.pdpack.json)'),
         multiple: false,
-        filters: [{ name: 'Hand2Note 5 Pack / JSON', extensions: ['json'] }],
+        filters: [{ name: 'Bulochka-h5 Pack / JSON', extensions: ['json'] }],
       });
       if (pick.cancelled || pick.paths.length === 0) return;
       const filePath = pick.paths[0];
@@ -544,15 +570,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const dryRes = await api.importConfigPack({
           file_path: filePath,
           import_popups: true,
-          import_custom_stats: false,
-          import_sizing_buckets: false,
-          import_research_presets: false,
-          import_aliases: false,
+          import_custom_stats: true,
+          import_sizing_buckets: true,
+          import_research_presets: true,
+          import_aliases: true,
           dry_run: true,
         });
         const conflicts = dryRes.conflicting_popup_names ?? [];
-        if (conflicts.length > 0) {
-          setPendingPackConflict({ filePath, conflicts });
+        const customStatConflicts = dryRes.conflicting_custom_stat_ids ?? [];
+        const presetConflicts = dryRes.conflicting_preset_names ?? [];
+        const aliasConflicts = dryRes.conflicting_alias_names ?? [];
+        const sizingBucketsConflict = Boolean(dryRes.sizing_buckets_conflict);
+        const total =
+          dryRes.total_conflicts ??
+          conflicts.length +
+            customStatConflicts.length +
+            presetConflicts.length +
+            aliasConflicts.length +
+            (sizingBucketsConflict ? 1 : 0);
+        if (total > 0) {
+          setPendingPackConflict({
+            filePath,
+            conflicts,
+            customStatConflicts,
+            presetConflicts,
+            aliasConflicts,
+            sizingBucketsConflict,
+          });
           return;
         }
         await executeImportPack(filePath, 'rename');
@@ -737,7 +781,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       footer={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', width: '100%', gap: 10 }}>
           <span className="faint mono" style={{ fontSize: 11.5 }}>
-            {appVersion ? `Hand2Note 5 · v${appVersion}` : 'Hand2Note 5'}
+            {appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}
           </span>
           <button type="button" className="pd-btn sm gold" onClick={onClose}>
             {tr('Готово', 'Done')}
@@ -1370,14 +1414,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Sparkles size={12} />
                 {busyStarter
                   ? tr('Создание...', 'Creating...')
-                  : tr('Установить базовый демо-шаблон (17 статов)', 'Install Basic Demo (17 stats)')}
+                  : tr('Установить базовый демо-шаблон (48 статов)', 'Install Basic Demo (48 stats)')}
               </button>
             </div>
             {popups.length === 0 ? (
               <div className="faint" style={{ fontSize: 12, padding: '6px 0' }}>
                 {tr(
-                  'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config, скачайте из Каталога или поставьте базовый демо-шаблон (17 статов).',
-                  'No popups yet. Import .pdpack.json, H2N3 Config, browse Catalog, or install the Basic Demo (17 stats).'
+                  'Попапов пока нет. Импортируйте .pdpack.json, H2N3 Config, скачайте из Каталога или поставьте базовый демо-шаблон (48 статов).',
+                  'No popups yet. Import .pdpack.json, H2N3 Config, browse Catalog, or install the Basic Demo (48 stats).'
                 )}
               </div>
             ) : (
@@ -1390,7 +1434,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   }
                   return popups.map((p) => {
                     const checked = selectedPopupIds.has(p.popup_id);
-                    const safeFile = `${cleanText(p.name).replace(/[\\/:*?"<>|]+/g, '_')}.pdpack.json`;
+                    const popupLabel = cleanText(p.name);
                     const isDupName = (nameCounts.get(cleanText(p.name).trim().toLowerCase()) ?? 0) > 1;
                     return (
                       <div
@@ -1428,7 +1472,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="button"
                             className="pd-btn xs ghost icon-only"
                             title={tr('Экспортировать только этот попап', 'Export only this popup')}
-                            onClick={() => void handleExportPack([p.popup_id], safeFile)}
+                            onClick={() => void handleExportPack([p.popup_id], popupLabel)}
                           >
                             <Download size={12} />
                           </button>
@@ -1467,7 +1511,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   const checked = selectedPresetIds.has(pr.preset_id);
                   const isMatrix = pr.kind === 'compare_matrix';
                   const isPots = pr.kind === 'pots_report';
-                  const safeFile = `${cleanText(pr.name).replace(/[\\/:*?"<>|]+/g, '_')}.pdpack.json`;
+                  const safeFile = cleanText(pr.name);
                   return (
                     <div
                       key={pr.preset_id}
@@ -1715,6 +1759,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       <PopupConflictModal
         open={pendingPackConflict != null}
         conflicts={pendingPackConflict?.conflicts ?? []}
+        customStatConflicts={pendingPackConflict?.customStatConflicts ?? []}
+        presetConflicts={pendingPackConflict?.presetConflicts ?? []}
+        aliasConflicts={pendingPackConflict?.aliasConflicts ?? []}
+        sizingBucketsConflict={pendingPackConflict?.sizingBucketsConflict ?? false}
         busy={busyImport}
         onChoose={(policy) => {
           if (pendingPackConflict) {

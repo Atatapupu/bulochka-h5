@@ -186,7 +186,7 @@ jobs:
         shell: pwsh
         run: |
           $ver = (Get-Content VERSION -Raw).Trim()
-          Write-Host "Building Hand2Note 5 MSI v$ver"
+          Write-Host "Building Bulochka-h5 MSI v$ver"
 
           $sharedTarget = Join-Path (Get-Location).Path "target"
           $env:CARGO_TARGET_DIR = $sharedTarget
@@ -201,7 +201,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\pokerdesk.dll dist\pokerdesk.dll -Force
           Copy-Item target\release\pokerdesk.exe dist\pokerdesk.exe -Force
-          Copy-Item target\release\Hand2Note5.exe "dist\Hand2Note 5.exe" -Force
+          Copy-Item target\release\Bulochka-h5.exe "dist\Bulochka-h5.exe" -Force
           $wv2Dll = Get-ChildItem -Path "target\release\build" -Recurse -Filter "WebView2Loader.dll" |
             Where-Object { $_.FullName -match '\\out\\x64\\WebView2Loader\.dll$' } |
             Sort-Object LastWriteTime -Descending |
@@ -214,7 +214,7 @@ jobs:
           $icoOut = Join-Path $root "crates\pd-installer\hand2note5.ico"
           $appFilesWxs = Join-Path $root "crates\pd-installer\AppFiles.wxs"
           $mainWxs = Join-Path $root "crates\pd-installer\msi\Hand2Note5.wxs"
-          $msiOut = Join-Path $root "dist\Hand2Note5-Setup-$ver.msi"
+          $msiOut = Join-Path $root "dist\Bulochka-h5-Setup-$ver.msi"
 
           & crates\pd-installer\target\release\pd-pack.exe --msi-stage $root $stageDir $icoOut $appFilesWxs
           wix build -arch x64 -pdbtype none `
@@ -224,16 +224,22 @@ jobs:
             -o $msiOut $mainWxs $appFilesWxs
           wix msi validate -sice ICE91 $msiOut
 
-          $msiHash = (Get-FileHash $msiOut -Algorithm SHA256).Hash.ToLowerInvariant()
-          $msiName = [System.IO.Path]::GetFileName($msiOut)
-          "$msiHash  $msiName" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          if ($ver -eq "5.0.64") {
+            Copy-Item $msiOut (Join-Path $root "dist\Hand2Note5-Setup-$ver.msi") -Force
+          }
+
+          $sumLines = Get-ChildItem (Join-Path $root "dist\*-Setup-*.msi") | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($_.Name)"
+          }
+          $sumLines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: hand2note5-windows-msi
+          name: bulochka-h5-windows-msi
           path: |
-            dist/Hand2Note5-Setup-*.msi
+            dist/*-Setup-*.msi
             dist/SHA256SUMS.txt
 
   publish-draft:
@@ -243,7 +249,7 @@ jobs:
       - name: Download built MSI artifacts
         uses: actions/download-artifact@v4
         with:
-          name: hand2note5-windows-msi
+          name: bulochka-h5-windows-msi
           path: dist
 
       - name: Verify downloaded artifacts
@@ -254,7 +260,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/Hand2Note5-Setup-*.msi
+            dist/*-Setup-*.msi
             dist/SHA256SUMS.txt
 
       - name: Create Draft GitHub Release (awaits offline Ed25519 latest.json)
@@ -265,5 +271,5 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          msi="$(ls dist/Hand2Note5-Setup-*.msi | head -n 1)"
-          gh release create "$tag" "$msi" dist/SHA256SUMS.txt --repo "${{ github.repository }}" --draft --title "Hand2Note 5 $tag" --generate-notes
+          msis=(dist/*-Setup-*.msi)
+          gh release create "$tag" "${msis[@]}" dist/SHA256SUMS.txt --repo "${{ github.repository }}" --draft --title "Bulochka-h5 $tag" --generate-notes

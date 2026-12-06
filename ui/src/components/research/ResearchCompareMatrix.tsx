@@ -68,35 +68,76 @@ interface MatrixSubject {
   spec: SubjectSpec;
 }
 
-type StatPresetId = 'core' | 'rfi' | 'custom';
+type StatPresetId = 'core' | 'rfi' | 'preflop' | 'postflop' | 'custom';
 
 const STAT_PRESETS: Record<Exclude<StatPresetId, 'custom'>, { label: string; stats: ResearchCompareStatReq[] }> = {
   core: {
-    label: 'База (9)',
+    label: 'База (10)',
     stats: [
       { stat_id: 'HANDS', label: 'Hands' },
       { stat_id: 'VPIP', label: 'VPIP' },
       { stat_id: 'PFR', label: 'PFR' },
-      { stat_id: 'RFI', label: 'RFI' },
+      { stat_id: 'THREEBET', label: '3Bet' },
+      { stat_id: 'CBET_FLOP', label: 'CBet F' },
+      { stat_id: 'AFQ', label: 'AFq' },
       { stat_id: 'WWSF', label: 'WWSF' },
       { stat_id: 'WTSD', label: 'WTSD' },
       { stat_id: 'WSD', label: 'W$SD' },
       { stat_id: 'BB_PER_100', label: 'bb/100' },
-      { stat_id: 'EV_BB_PER_100', label: 'EV bb/100' },
     ],
   },
   rfi: {
-    label: 'RFI (9)',
+    label: 'RFI (10)',
     stats: [
       { stat_id: 'RFI', label: 'RFI Total' },
       { stat_id: 'RFI_UTG', label: 'RFI UTG' },
       { stat_id: 'RFI_UTG+1', label: 'RFI UTG+1' },
-      { stat_id: 'RFI_UTG+2', label: 'RFI UTG+2' },
+      { stat_id: 'RFI_MP', label: 'RFI MP' },
       { stat_id: 'RFI_LJ', label: 'RFI LJ' },
       { stat_id: 'RFI_HJ', label: 'RFI HJ' },
       { stat_id: 'RFI_CO', label: 'RFI CO' },
       { stat_id: 'RFI_BTN', label: 'RFI BTN' },
       { stat_id: 'RFI_SB', label: 'RFI SB' },
+      { stat_id: 'RFI_HU', label: 'RFI HU' },
+    ],
+  },
+  preflop: {
+    label: 'Префлоп (14)',
+    stats: [
+      { stat_id: 'LIMP', label: 'Limp' },
+      { stat_id: 'ISO_RAISE', label: 'Iso Raise' },
+      { stat_id: 'COLD_CALL', label: 'Cold Call' },
+      { stat_id: 'THREEBET', label: '3Bet' },
+      { stat_id: 'SQUEEZE', label: 'Squeeze' },
+      { stat_id: 'FOLD_TO_3BET', label: 'Fold vs 3B' },
+      { stat_id: 'CALL_3BET', label: 'Call 3B' },
+      { stat_id: 'FOURBET', label: '4Bet' },
+      { stat_id: 'BB_FOLD_VS_OPEN', label: 'BB Fold' },
+      { stat_id: 'BB_CALL_VS_OPEN', label: 'BB Call' },
+      { stat_id: 'BB_3BET_VS_OPEN', label: 'BB 3B' },
+      { stat_id: 'SB_FOLD_VS_OPEN', label: 'SB Fold' },
+      { stat_id: 'SB_CALL_VS_OPEN', label: 'SB Call' },
+      { stat_id: 'SB_3BET_VS_OPEN', label: 'SB 3B' },
+    ],
+  },
+  postflop: {
+    label: 'Постфлоп (15)',
+    stats: [
+      { stat_id: 'CBET_FLOP', label: 'CBet F' },
+      { stat_id: 'CBET_TURN', label: 'CBet T' },
+      { stat_id: 'CBET_RIVER', label: 'CBet R' },
+      { stat_id: 'DELAYED_CBET_TURN', label: 'Delay CB' },
+      { stat_id: 'FOLD_TO_CBET_FLOP', label: 'Fold CB F' },
+      { stat_id: 'CALL_CBET_FLOP', label: 'Call CB F' },
+      { stat_id: 'RAISE_CBET_FLOP', label: 'Raise CB F' },
+      { stat_id: 'FOLD_TO_CBET_TURN', label: 'Fold CB T' },
+      { stat_id: 'FOLD_TO_CBET_RIVER', label: 'Fold CB R' },
+      { stat_id: 'DONK_FLOP', label: 'Donk F' },
+      { stat_id: 'PROBE_TURN', label: 'Probe T' },
+      { stat_id: 'PROBE_RIVER', label: 'Probe R' },
+      { stat_id: 'FLOAT_TURN', label: 'Float T' },
+      { stat_id: 'FLOAT_RIVER', label: 'Float R' },
+      { stat_id: 'CHECK_RAISE_FLOP', label: 'XR F' },
     ],
   },
 };
@@ -1185,7 +1226,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         <div className="cmp-controls-row">
           <span className="cmp-bar-label">{tr('Статы:', 'Stats:')}</span>
           <div className="pd-seg" role="group" aria-label={tr('Набор статов', 'Stat set')}>
-            {(['core', 'rfi'] as const).map((pid) => (
+            {(['core', 'rfi', 'preflop', 'postflop'] as const).map((pid) => (
               <button
                 key={pid}
                 type="button"
@@ -1197,8 +1238,12 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 }}
               >
                 {pid === 'core'
-                  ? tr('База (9)', 'Core (9)')
-                  : tr('RFI (9)', 'RFI (9)')}
+                  ? tr('База (10)', 'Core (10)')
+                  : pid === 'rfi'
+                    ? tr('RFI (10)', 'RFI (10)')
+                    : pid === 'preflop'
+                      ? tr('Префлоп (14)', 'Preflop (14)')
+                      : tr('Постфлоп (15)', 'Postflop (15)')}
               </button>
             ))}
             <button

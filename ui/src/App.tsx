@@ -790,7 +790,7 @@ export const App: React.FC = () => {
       .then((h) => {
         if (h.version) {
           setAppVersion(h.version);
-          document.title = `Hand2Note 5 · v${h.version}`;
+          document.title = `Bulochka-h5 · v${h.version}`;
         }
         setAgentGuidePath(h.agent_guide_path ?? null);
         if (h.opening_db_path || h.opening_db_error) {
@@ -1564,11 +1564,11 @@ export const App: React.FC = () => {
       {/* Single Minimalist 52px Top Bar (ZERO second clutter bar!) */}
       <header className="pd-topbar">
         <div className="pd-topbar-left">
-          <div className="pd-brand" title={appVersion ? `Hand2Note 5 · v${appVersion}` : 'Hand2Note 5'}>
+          <div className="pd-brand" title={appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}>
             <span className="pd-brand-mark" aria-hidden="true">
-              H5
+              B5
             </span>
-            <span className="pd-brand-text">Hand2Note 5</span>
+            <span className="pd-brand-text">Bulochka-h5</span>
           </div>
 
           <div className="pd-db-picker">
@@ -1699,7 +1699,7 @@ export const App: React.FC = () => {
         </div>
 
         {/* ONLY 3 CLEAN TABS */}
-        <nav className="pd-nav" aria-label={tr('Разделы Hand2Note 5', 'Hand2Note 5 sections')}>
+        <nav className="pd-nav" aria-label={tr('Разделы Bulochka-h5', 'Bulochka-h5 sections')}>
           <button
             type="button"
             className="pd-nav-tab"

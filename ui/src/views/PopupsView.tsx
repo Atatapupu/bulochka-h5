@@ -54,6 +54,7 @@ import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupE
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
 import { cleanText, fmtInt, fmtSignedBb } from '../utils/format';
+import { buildBulochkaPackFilename } from '../utils/packFilename';
 import { registerEscapeHandler } from '../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
 
@@ -203,7 +204,7 @@ function compactSample(value: number): string {
 function displayPopupName(name?: string | null, fallback = 'Popup'): string {
   const cleaned = cleanText(name);
   if (!cleaned) return fallback;
-  return cleaned.replace(/\bPokerDesk\b/g, 'Hand2Note 5');
+  return cleaned.replace(/\b(PokerDesk|Hand2Note 5)\b/g, 'Bulochka-h5');
 }
 
 interface PageTreeNode {
@@ -1570,6 +1571,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const [pendingPackConflict, setPendingPackConflict] = useState<{
     filePath: string;
     conflicts: string[];
+    customStatConflicts?: string[];
+    presetConflicts?: string[];
+    aliasConflicts?: string[];
+    sizingBucketsConflict?: boolean;
   } | null>(null);
   const [statBuilderOpen, setStatBuilderOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
@@ -1799,7 +1804,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       const pick = await api.pickFiles({
         title: tr('Импорт пакета попапов (.pdpack.json)', 'Import Popup Pack (.pdpack.json)'),
         multiple: false,
-        filters: [{ name: 'Hand2Note 5 Pack / JSON', extensions: ['json'] }],
+        filters: [{ name: 'Bulochka-h5 Pack / JSON', extensions: ['json'] }],
       });
       if (pick.cancelled || pick.paths.length === 0) return;
       const filePath = pick.paths[0];
@@ -1814,15 +1819,25 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       const previewCheck = await api.importConfigPack({
         file_path: filePath,
         import_popups: true,
-        import_custom_stats: false,
-        import_sizing_buckets: false,
+        import_custom_stats: true,
+        import_sizing_buckets: true,
         import_research_presets: false,
         import_aliases: false,
         dry_run: true,
       });
       const conflicts = previewCheck.conflicting_popup_names ?? [];
-      if (conflicts.length > 0) {
-        setPendingPackConflict({ filePath, conflicts });
+      const customStatConflicts = previewCheck.conflicting_custom_stat_ids ?? [];
+      const sizingBucketsConflict = Boolean(previewCheck.sizing_buckets_conflict);
+      const total =
+        previewCheck.total_conflicts ??
+        conflicts.length + customStatConflicts.length + (sizingBucketsConflict ? 1 : 0);
+      if (total > 0) {
+        setPendingPackConflict({
+          filePath,
+          conflicts,
+          customStatConflicts,
+          sizingBucketsConflict,
+        });
         return;
       }
       await executeImportPackFile(filePath, 'rename');
@@ -2528,16 +2543,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     setMoreMenuOpen(false);
     try {
       const niceName = displayPopupName(popupDetail.name);
-      const safeFile = `${niceName.replace(/[^a-zA-Z0-9а-яА-ЯёЁ _-]+/g, '_').trim() || 'popup'}.pdpack.json`;
-      const saveDlg = await api.saveFile({
-        title: tr('Экспорт попапа (.pdpack.json)', 'Export Popup (.pdpack.json)'),
-        default_name: safeFile,
-        filters: [{ name: 'Hand2Note 5 Pack (.pdpack.json)', extensions: ['json'] }],
-      });
-      if (saveDlg.cancelled) return;
-
-      const outputPath = saveDlg.path ?? null;
-      const res = await api.exportConfigPack({
+      const reqBase = {
         popup_ids: [activePopupId],
         include_all_popups: false,
         include_custom_stats: false,
@@ -2546,11 +2552,34 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         include_research_presets: false,
         include_aliases: false,
         pack_name: niceName,
-        output_path: outputPath,
+      };
+      const previewRes = await api.exportConfigPack({
+        ...reqBase,
+        output_path: null,
       });
+      const contentJson = JSON.stringify(previewRes.pack ?? {}, null, 2);
+      const safeFile = buildBulochkaPackFilename({
+        kind: 'Popup',
+        label: niceName,
+        contentJson,
+      });
+      const saveDlg = await api.saveFile({
+        title: tr('Экспорт попапа (.pdpack.json)', 'Export Popup (.pdpack.json)'),
+        default_name: safeFile,
+        filters: [{ name: 'Bulochka-h5 Pack (.pdpack.json)', extensions: ['json'] }],
+      });
+      if (saveDlg.cancelled) return;
 
-      if (!outputPath && res.pack) {
-        const blob = new Blob([JSON.stringify(res.pack, null, 2)], { type: 'application/json' });
+      const outputPath = saveDlg.path ?? null;
+      const res = outputPath
+        ? await api.exportConfigPack({
+            ...reqBase,
+            output_path: outputPath,
+          })
+        : previewRes;
+
+      if (!outputPath && previewRes.pack) {
+        const blob = new Blob([contentJson], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -3399,8 +3428,8 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <h3>{tr('Попапы не подключены', 'No Popups Installed')}</h3>
                     <p>
                       {tr(
-                        'Подключите готовый попап из Каталога, импортируйте Hand2Note 3 Config / .pdpack.json или создайте свой. Демо-шаблон содержит только 17 базовых статов.',
-                        'Install a community popup from Catalog, import Hand2Note 3 Config / .pdpack.json, or build your own. Basic Demo contains only 17 core stats.'
+                        'Подключите готовый попап из Каталога, импортируйте Hand2Note 3 Config / .pdpack.json или создайте свой. Демо-шаблон содержит 48 базовых статов.',
+                        'Install a community popup from Catalog, import Hand2Note 3 Config / .pdpack.json, or build your own. Basic Demo contains 48 core stats.'
                       )}
                     </p>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, justifyContent: 'center' }}>
@@ -3432,7 +3461,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                         <Sparkles size={15} />
                         {creatingStarter
                           ? tr('Установка...', 'Installing...')
-                          : tr('Установить базовый демо-шаблон (17 статов)', 'Install Basic Demo (17 stats)')}
+                          : tr('Установить базовый демо-шаблон (48 статов)', 'Install Basic Demo (48 stats)')}
                       </button>
                       <button
                         type="button"
@@ -3675,6 +3704,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       <PopupConflictModal
         open={pendingPackConflict != null}
         conflicts={pendingPackConflict?.conflicts ?? []}
+        customStatConflicts={pendingPackConflict?.customStatConflicts ?? []}
+        presetConflicts={pendingPackConflict?.presetConflicts ?? []}
+        aliasConflicts={pendingPackConflict?.aliasConflicts ?? []}
+        sizingBucketsConflict={pendingPackConflict?.sizingBucketsConflict ?? false}
         busy={importingPack}
         onChoose={(policy) => {
           if (pendingPackConflict) {

@@ -37,7 +37,7 @@ export async function detachHandToWindow(opts: {
       unit: opts.unitMode ?? 'bb',
       mask: Boolean(opts.maskNames),
       db_path: opts.dbPath ?? null,
-      title: `Hand2Note 5 · #${opts.handUid}`,
+      title: `Bulochka-h5 · #${opts.handUid}`,
     });
     if (!res.native) {
       const url = `${window.location.origin}/?${res.query}`;
@@ -229,7 +229,7 @@ export const DetachedHandWindow: React.FC = () => {
 
   useEffect(() => {
     if (handUid != null) {
-      document.title = `Hand2Note 5 · #${handUid}`;
+      document.title = `Bulochka-h5 · #${handUid}`;
     }
   }, [handUid]);
 

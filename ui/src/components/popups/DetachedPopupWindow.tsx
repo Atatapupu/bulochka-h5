@@ -58,7 +58,7 @@ export async function detachPopupToWindow(opts: {
       filter_json: opts.filter ? JSON.stringify(opts.filter) : null,
       db_path: opts.dbPath ?? null,
       zoom: typeof opts.zoom === 'number' ? opts.zoom : null,
-      title: `Hand2Note 5 · ${titleLabel}`,
+      title: `Bulochka-h5 · ${titleLabel}`,
     });
     if (!res.native) {
       const url = `${window.location.origin}/?${res.query}`;
@@ -271,7 +271,7 @@ export const DetachedPopupWindow: React.FC = () => {
   useEffect(() => {
     const subjectLabelText =
       subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
-    document.title = `Hand2Note 5 · ${subjectLabelText}`;
+    document.title = `Bulochka-h5 · ${subjectLabelText}`;
   }, [subjectInfo, tr]);
 
   useEffect(() => {
@@ -586,8 +586,8 @@ export const DetachedPopupWindow: React.FC = () => {
           <AlertTriangle size={14} style={{ flex: 'none' }} />
           <span>
             {tr(
-              'Нет связи с локальным сервером Hand2Note 5 — повторная попытка каждые 15 сек.',
-              'Lost connection to local Hand2Note 5 server — retrying every 15s.'
+              'Нет связи с локальным сервером Bulochka-h5 — повторная попытка каждые 15 сек.',
+              'Lost connection to local Bulochka-h5 server — retrying every 15s.'
             )}
           </span>
         </div>

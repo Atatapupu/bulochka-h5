@@ -7,13 +7,12 @@ use axum::Json;
 use pd_antifraud::{
     build_spin_blast_profile_cancellable, compare_players, compile_profile,
     detect_chipdump_softplay_cancellable, detect_coseat_cancellable,
-    evaluate_player_portrait_cancellable, extract_fingerprints_batch_cancellable,
+    evaluate_player_portrait_with_pack_cancellable, extract_fingerprints_batch_cancellable,
     run_profile_cancellable, AntiFraudProfile, ChipdumpSoftplayConfig, CompiledProfile,
     CoseatConfig, HonestSummary, LayerOp, LayerRule, RunProfileOptions, SimilarityConfig,
     SpinBlastConfig, SpinBlastProfileReport,
 };
 use pd_model::Room;
-use pd_stats::QueryFilter;
 use pd_storage::PlayerSummaryQuery;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -813,7 +812,7 @@ pub async fn run_antifraud(
             let needs_review = row.passed_all_layers;
             let verdict = if needs_review {
                 "review"
-            } else if veto_triggered {
+            } else if row.reduce && veto_triggered {
                 "vetoed"
             } else if row.reduce {
                 "watch"
@@ -886,8 +885,14 @@ pub async fn run_antifraud(
 }
 
 // ============================================================================
-// GET /api/antifraud/portrait/{player_id} (102 Portrait Cubes)
+// GET / POST /api/antifraud/portrait/{player_id} (Clean 94 Portrait Cubes)
 // ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct PortraitRequest {
+    #[serde(default)]
+    pub filter: FilterSpec,
+}
 
 #[derive(Serialize)]
 pub struct PortraitCubeDto {
@@ -904,6 +909,7 @@ pub struct PortraitCubeDto {
 
 #[derive(Serialize)]
 pub struct PortraitGroupDto {
+    pub group_id: String,
     pub group: String,
     pub cubes: Vec<PortraitCubeDto>,
 }
@@ -921,7 +927,26 @@ pub async fn get_player_portrait(
     State(state): State<Arc<AppState>>,
     AxumPath(player_id): AxumPath<u64>,
 ) -> ApiResult<Json<PortraitResponse>> {
+    eval_player_portrait_impl(state, player_id, FilterSpec::default()).await
+}
+
+pub async fn post_player_portrait(
+    State(state): State<Arc<AppState>>,
+    AxumPath(player_id): AxumPath<u64>,
+    body: Option<Json<PortraitRequest>>,
+) -> ApiResult<Json<PortraitResponse>> {
+    let filter_spec = body.map(|Json(r)| r.filter).unwrap_or_default();
+    eval_player_portrait_impl(state, player_id, filter_spec).await
+}
+
+async fn eval_player_portrait_impl(
+    state: Arc<AppState>,
+    player_id: u64,
+    filter_spec: FilterSpec,
+) -> ApiResult<Json<PortraitResponse>> {
     let (_p, db_arc) = state.active_db()?;
+    let query = build_query_filter(Some(&filter_spec))?;
+    let pack = state.portrait_pack.clone();
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
     let permit = state
@@ -943,10 +968,11 @@ pub async fn get_player_portrait(
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let is_cancelled = || client_cancelled.load(Ordering::Relaxed);
-        let portrait = evaluate_player_portrait_cancellable(
+        let portrait = evaluate_player_portrait_with_pack_cancellable(
             &db,
             player_id,
-            &QueryFilter::new(),
+            &query,
+            &pack,
             &is_cancelled,
         )?;
 
@@ -983,6 +1009,7 @@ pub async fn get_player_portrait(
                 });
             }
             groups.push(PortraitGroupDto {
+                group_id: g.id.clone(),
                 group: g.label.clone(),
                 cubes,
             });

@@ -1,14 +1,14 @@
-# Hand2Note 5 — Инструкция для AI-агентов и аналитиков: статы, ресерчи и антифрод
+# Bulochka-h5 — Инструкция для AI-агентов и аналитиков: статы, ресерчи и антифрод
 
-Это рабочее руководство для создания **новых статов**, **пользовательских Python-ресерчей** и **JSON-профилей антифрода** в Hand2Note 5 (`poker-desk`).
+Это рабочее руководство для создания **новых статов**, **пользовательских Python-ресерчей** и **JSON-профилей антифрода** в Bulochka-h5 (`poker-desk`).
 
 ---
 
 ## 1. Где лежат файлы и движок
 
-| Компонент | Установленный MSI (`%LOCALAPPDATA%\Programs\Hand2Note 5\`) | Сборка из исходников (репозиторий) | Назначение |
+| Компонент | Установленный MSI (`%LOCALAPPDATA%\Programs\Bulochka-h5\`) | Сборка из исходников (репозиторий) | Назначение |
 |---|---|---|---|
-| Настольное приложение | `Hand2Note 5.exe` | `dist/Hand2Note 5.exe` | Нативное окно Windows (WebView2 + локальный HTTP-сервер) |
+| Настольное приложение | `Bulochka-h5.exe` | `dist/Bulochka-h5.exe` | Нативное окно Windows (WebView2 + локальный HTTP-сервер) |
 | Нативная библиотека (FFI) | `pokerdesk.dll` | `target/release/pokerdesk.dll` | Zero-copy доступ к `.pddb` и прямой оффлайн-доступ к `config.sqlite` из Python |
 | Python SDK | `bindings/python/pokerdesk.py` | `bindings/python/pokerdesk.py` | Тонкая обёртка `ctypes` над `pokerdesk.dll` (работает даже без `127.0.0.1`) |
 | CLI-движок *(опционально)* | *в MSI не входит — всё доступно через UI/HTTP/SDK* | `target/release/pokerdesk.exe` (`cargo build --release -p pd-cli`) | Headless-импорт, статы, раздачи, H2N3-конвертер, антифрод, запуск скриптов |
@@ -44,7 +44,7 @@
   - один игрок: `{ "kind": "player", "player_id": 123 }`
   - алиас / когорта: `{ "kind": "alias", "alias_id": 1 }` или `{ "kind": "cohort", "cohort_id": 1 }`
   - фильтр румов: `{ "kind": "room", "rooms": ["Poker888", "PokerStars"] }`
-- **Минимум встроенных статов (17 штук) — всё остальное создаётся явно:** встроенный каталог (`stats_catalog()` / `GET /api/stats/catalog`) намеренно ограничен **17 базовыми статами** (`HANDS`, `VPIP`, `PFR`, `BB_PER_100`, `EV_BB_PER_100`, `WTSD`, `WSD`, `WWSF`, `RFI` и 8 позиций `RFI_UTG`..`RFI_SB`). Все постфлоп- и префлоп-линии (`3-Bet`, `4-Bet`, `C-Bet`, `Donk`, `Probe`, `XXB`, сплиты по типам банков `SRP`/`3BP` и т.д.) создаются явно под свою задачу через кастомные `plain`/`expression` спецификации, импорт H2N3 Config или попапы из Каталога сообщества.
+- **48 базовых встроенных статов — всё остальное создаётся явно:** встроенный каталог (`stats_catalog()` / `GET /api/stats/catalog`) включает **48 базовых статов** (`HANDS`, `VPIP`, `PFR`, `BB_PER_100`, `EV_BB_PER_100`, `WTSD`, `WSD`, `WWSF`, `AFQ`, `RFI`, 8 позиций `RFI_UTG`..`RFI_SB` с `RFI_MP` вместо `UTG+2`, `RFI_HU`, а также базовые префлоп- и постфлоп-линии). Более детальные споты (сплиты по сайзингам, текстурам доски, типам банков `SRP`/`3BP`) создаются явно под свою задачу через кастомные `plain`/`expression` спецификации, импорт H2N3 Config или попапы из Каталога сообщества.
 - **Сверяй ID статов:** список доступных базовых, кастомных и импортированных ID (например `VPIP`, `PFR`, `RFI_BTN` или ваши кастомные статы) проверяй через `stats_catalog()` / `GET /api/stats/catalog`, а точную логику/AST любого стата — через `GET /api/stats/def/{stat_id}` (`?popup_id=`). Несуществующий ID вернёт ошибку.
 - **Raw scan vs QueryFilter:**
   - `db.scan_hands_raw(..., game_type=0)` использует константы из `bindings/python/pokerdesk.py`: `POS_*` (`POS_UNK..POS_BTN`), `ROOM_*` (`ROOM_POKER888..ROOM_CLAWPOKER`), `GAME_*` (`GAME_NLH=0..GAME_SHORT_DECK=4`), `FORMAT_*`, `CURRENCY_*`, `STREET_*`, `ACTION_*`, а также битовые маски `EV_FLAG_*`, `HAND_FLAG_*`, `PF_FLAG_*`.
@@ -71,7 +71,7 @@
 
 ### 3.2 Полностью оффлайн через Python SDK (`pokerdesk.dll`) — работает в Codex Work Mode и песочницах без `127.0.0.1`
 
-Если песочница или Codex Work Mode блокирует локальный HTTP (`127.0.0.1`), агент работает **полностью оффлайн** напрямую через `bindings/python/pokerdesk.py` (`pokerdesk.dll`). Все изменения пишутся в `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (или в переданный `config_path`). Запущенный `Hand2Note 5.exe` автоматически отслеживает внешние записи в `config.sqlite` через SQLite `PRAGMA data_version` и сам сбрасывает кеши без перезапуска окна.
+Если песочница или Codex Work Mode блокирует локальный HTTP (`127.0.0.1`), агент работает **полностью оффлайн** напрямую через `bindings/python/pokerdesk.py` (`pokerdesk.dll`). Все изменения пишутся в `%LOCALAPPDATA%\Hand2Note 5\config.sqlite` (или в переданный `config_path`). Запущенный `Bulochka-h5.exe` автоматически отслеживает внешние записи в `config.sqlite` через SQLite `PRAGMA data_version` и сам сбрасывает кеши без перезапуска окна.
 
 - **Методы `PokerDesk` (с открытой базой `.pddb`):**
   - `db.preview_stat(mode="plain"|"expression", plain=..., expression=..., player_id=..., alias_name=..., alias_id=..., query=..., sample_limit=10)` — компилирует черновик стата, считает по `.pddb` и возвращает `stat`, `action_hands`, `miss_hands`, `eval_ms`.
@@ -106,9 +106,9 @@ add_stat_to_popup("OFFLINE_CBET_F", new_popup_name="Мои статы", new_page
 
 ### 3.3 Через локальный HTTP API
 
-Пока запущен `Hand2Note 5.exe` (`runtime.json` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
+Пока запущен `Bulochka-h5.exe` (`runtime.json` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json`) или `pokerdesk.exe serve <db.pddb> --port 8787`, доступны эндпоинты:
 
-> **Авторизация сессии (v5.0.54+):** при запуске `Hand2Note 5.exe` создаёт одноразовый 256-битный `token` и записывает `{ "port": ..., "token": "..." }` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (доступ только у текущего пользователя). Все HTTP-запросы к `/api/*` обязаны передавать точный заголовок `Host: 127.0.0.1:<port>` и заголовок `X-H2N5-Token: <token>` (либо `Authorization: Bearer <token>`). При работе оффлайн через `pokerdesk.dll` (раздел 3.2) токен не нужен.
+> **Авторизация сессии (v5.0.54+):** при запуске `Bulochka-h5.exe` создаёт одноразовый 256-битный `token` и записывает `{ "port": ..., "token": "..." }` в `%LOCALAPPDATA%\Hand2Note 5\runtime.json` (доступ только у текущего пользователя). Все HTTP-запросы к `/api/*` обязаны передавать точный заголовок `Host: 127.0.0.1:<port>` и заголовок `X-H2N5-Token: <token>` (либо `Authorization: Bearer <token>`). При работе оффлайн через `pokerdesk.dll` (раздел 3.2) токен не нужен.
 
 - `GET /api/stats/catalog` — список всех встроенных и кастомных статов (с их `group`) + полный список из **82** числовых полей `numeric_fields`.
 - `GET /api/stats/def/{stat_id}` (`?popup_id=`) — точное определение любого встроенного, кастомного или H2N3 стата (`kind`, `scope`, `value_mode`, `opp`/`act` AST, `formula`, `referenced_stat_ids`, `custom_spec`).
@@ -219,6 +219,7 @@ def _ensure_sdk_on_path(sdk_dir_arg: str = "") -> None:
     candidates.extend([str(p / "bindings" / "python") for p in here.parents[:4]])
     local_app = os.environ.get("LOCALAPPDATA", "")
     if local_app:
+        candidates.append(str(Path(local_app) / "Programs" / "Bulochka-h5" / "bindings" / "python"))
         candidates.append(str(Path(local_app) / "Programs" / "Hand2Note 5" / "bindings" / "python"))
     for cand in candidates:
         if cand and Path(cand).joinpath("pokerdesk.py").is_file() and cand not in sys.path:
@@ -265,7 +266,7 @@ def main() -> None:
         # sim = db.compare_players(pid_a, pid_b)
         # cohort = db.eval_dynamic_cohort("Regs", rule_expr="hands >= 500 AND VPIP >= 20 AND VPIP <= 30", save=True)
 
-        # 3) Собрать payload (см. схемы в разделе 4.3) и сохранить результат в UI Hand2Note 5
+        # 3) Собрать payload (см. схемы в разделе 4.3) и сохранить результат в UI Bulochka-h5
         payload = {
             "rows": [
                 {
@@ -293,11 +294,11 @@ if __name__ == "__main__":
 
 Все 3 способа работают на одном и том же шаблоне выше без правки кода (нужен **Python 3.10+**):
 
-- **Из интерфейса Hand2Note 5 (установленный MSI):** `Ресерчи` → `Отчёты и скрипты` → **`+ Скрипт`** → **`Выбрать .py…`** → аргументы по желанию (например `--game nlh`) → **`Запустить`** (UI сам задаёт `PYTHONPATH`, `POKERDESK_DB` и `POKERDESK_DLL`).
+- **Из интерфейса Bulochka-h5 (установленный MSI):** `Ресерчи` → `Отчёты и скрипты` → **`+ Скрипт`** → **`Выбрать .py…`** → аргументы по желанию (например `--game nlh`) → **`Запустить`** (UI сам задаёт `PYTHONPATH`, `POKERDESK_DB` и `POKERDESK_DLL`).
 - **Напрямую из PowerShell (с установленным MSI, без репозитория):**
   ```powershell
-  $env:PYTHONPATH = "$env:LOCALAPPDATA\Programs\Hand2Note 5\bindings\python"
-  python my_research.py --db D:\Hand2Note5\my_base.pddb --dll "$env:LOCALAPPDATA\Programs\Hand2Note 5\pokerdesk.dll" --game nlh
+  $env:PYTHONPATH = "$env:LOCALAPPDATA\Programs\Bulochka-h5\bindings\python"
+  python my_research.py --db D:\Hand2Note5\my_base.pddb --dll "$env:LOCALAPPDATA\Programs\Bulochka-h5\pokerdesk.dll" --game nlh
   ```
 - **Из CLI (если собран из исходников `cargo build --release -p pd-cli`):**
   ```powershell
@@ -319,7 +320,7 @@ if __name__ == "__main__":
 - `callout` — блок выводов и методологии (`tone: "gold" | "info" | "warn"`, `items: [{ label, text, tone? }]`).
 - `range_13x13` — встроенная матрица карманных рук `13×13`.
 
-**Тона (`tone` — строго из единой палитры Hand2Note 5):** `"gold"`, `"good"`, `"bad"`, `"info"`, `"warn"`, `"fold"`, `"check"`, `"call"`, `"raise"`, `"allin"`, `"neutral"`.
+**Тона (`tone` — строго из единой палитры Bulochka-h5):** `"gold"`, `"good"`, `"bad"`, `"info"`, `"warn"`, `"fold"`, `"check"`, `"call"`, `"raise"`, `"allin"`, `"neutral"`.
 
 ```json
 {
@@ -511,7 +512,7 @@ if __name__ == "__main__":
 
 **Что настраивается в JSON-профиле:**
 - `values`: словарь любых вычисляемых осей:
-  - `"ключ": "STAT_ID"` или `{ "statKey": "STAT_ID", "label": "..." }` — любой стат из каталога (`GET /api/stats/catalog`) или 102 портретных кубов (`portrait-cubes`);
+  - `"ключ": "STAT_ID"` или `{ "statKey": "STAT_ID", "label": "..." }` — любой стат из каталога (`GET /api/stats/catalog`) или 94 портретных кубов (`portrait-cubes`);
   - `{ "sub": ["STAT_A", "STAT_B"], "label": "..." }` — разница двух статов;
   - `{ "share": { "bins": [...], "indices": [0, 1] }, "label": "..." }` — доля выбранных корзин от суммы всех корзин (`0..100%`).
 - `layers`:

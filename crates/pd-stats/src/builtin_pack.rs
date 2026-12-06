@@ -1,7 +1,7 @@
 use crate::query::QueryFilter;
 use crate::vm::{
     pos_bit, ActionMask, CmpOp, ExpressionStatDef, HeroPrevMatch, LineAnchor, LinePattern,
-    NumericField, PlainStatDef, PotType, Pred, StatDef, StatRegistry, StatScope, StreetLineMatch,
+    NumericField, PlainStatDef, Pred, StatDef, StatRegistry, StatScope, StreetLineMatch,
     StreetRole, BLINDS_POS_MASK, STEAL_POS_MASK,
 };
 use pd_model::{GameFormat, Position, Street};
@@ -43,7 +43,6 @@ fn cmp_gt(field: NumericField, val: f64) -> Pred {
 /// Shared canonical predicate building blocks used by both [`canonical_pack`] and [`portrait_cubes_pack`]
 /// so preflop/postflop poker rules stay 100% consistent across catalogs, HUDs, and AntiFraud vectors.
 struct BuiltinPreds {
-    not_bb: Pred,
     act_raise: Pred,
     act_call: Pred,
     act_fold: Pred,
@@ -56,6 +55,8 @@ struct BuiltinPreds {
     vs_open_first_opp: Pred,
     vs_3bet_opp: Pred,
     vs_4bet_opp: Pred,
+    iso_raise_opp: Pred,
+    cold_call_opp: Pred,
     first_to_bet: Pred,
     facing_bet: Pred,
     facing_raise: Pred,
@@ -74,37 +75,37 @@ struct BuiltinPreds {
     bet_vs_dbl_missed_cbet_opp: Pred,
     probe_turn_opp: Pred,
     probe_river_opp: Pred,
+    float_turn_opp: Pred,
+    float_river_opp: Pred,
     check_raise_opp: Pred,
 }
 
 impl BuiltinPreds {
     fn new() -> Self {
-        let not_bb = Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb)));
         let act_raise = Pred::ActionIs(ActionMask::BET_OR_RAISE);
         let act_call = Pred::ActionIs(ActionMask::CALL);
         let act_fold = Pred::ActionIs(ActionMask::FOLD);
         let act_bet = Pred::ActionIs(ActionMask::BET);
         let act_check = Pred::ActionIs(ActionMask::CHECK);
 
-        // LIMP_OK = "v != 'x' and not (v == 'c' and eff_allin)"
-        let limp_ok = Pred::and(vec![
-            Pred::not(act_check.clone()),
-            Pred::not(Pred::and(vec![act_call.clone(), Pred::IsEffectiveAllIn])),
-        ]);
+        // Straddle-safe pre-decision limp opportunity: must face chips to call (>0 bb, excludes free BB/straddle check)
+        // and calling must not put Hero all-in.
         let limp_opp = Pred::and(vec![
             Pred::not(Pred::HeroActedBeforeOnStreet),
             Pred::NoRaiseBeforeOnStreet,
-            not_bb.clone(),
-            limp_ok,
+            cmp_gt(NumericField::ToCallBb, 0.0),
+            Pred::not(Pred::CallIsAllIn),
         ]);
 
         let threebet_opp = Pred::and(vec![
             cmp_eq(NumericField::NBets, 1.0),
+            cmp_eq(NumericField::NShortAllins, 0.0),
             Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck),
             Pred::RaiseAvail,
         ]);
         let threebet_nai_opp = Pred::and(vec![
             cmp_eq(NumericField::NBets, 1.0),
+            cmp_eq(NumericField::NShortAllins, 0.0),
             Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck),
             Pred::NaiRaiseAvail,
         ]);
@@ -115,6 +116,21 @@ impl BuiltinPreds {
             cmp_eq(NumericField::NShortAllins, 0.0),
             Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck),
             Pred::RaiseAvail,
+        ]);
+        let iso_raise_opp = Pred::and(vec![
+            Pred::not(Pred::HeroActedBeforeOnStreet),
+            Pred::NoRaiseBeforeOnStreet,
+            cmp_ge(NumericField::NCallers, 1.0),
+            Pred::RaiseAvail,
+        ]);
+        // Non-blind cold call facing a single open raise without calling an all-in.
+        let cold_call_opp = Pred::and(vec![
+            cmp_eq(NumericField::NBets, 1.0),
+            cmp_eq(NumericField::NShortAllins, 0.0),
+            Pred::not(Pred::HeroActedBeforeOnStreet),
+            Pred::not(Pred::HeroPosIn(BLINDS_POS_MASK)),
+            Pred::not(Pred::FacingAllIn),
+            Pred::not(Pred::CallIsAllIn),
         ]);
         let vs_open_first_opp = Pred::and(vec![
             cmp_eq(NumericField::NBets, 1.0),
@@ -134,8 +150,12 @@ impl BuiltinPreds {
             Pred::HeroPrevOnStreet(HeroPrevMatch::HasBetOrRaise),
         ]);
 
+        // Require `ToCallBb == 0` and `NShortAllins == 0` so postflop incomplete short all-ins `< 1 bb`
+        // never create false first-to-bet or opp-checked-before opportunities.
         let first_to_bet = Pred::and(vec![
             cmp_eq(NumericField::NBets, 0.0),
+            cmp_eq(NumericField::ToCallBb, 0.0),
+            cmp_eq(NumericField::NShortAllins, 0.0),
             cmp_eq(NumericField::ActionNumOnStreet, 0.0),
         ]);
         let facing_bet = Pred::and(vec![
@@ -158,6 +178,8 @@ impl BuiltinPreds {
         ]);
         let opp_checked_before = Pred::and(vec![
             cmp_eq(NumericField::NBets, 0.0),
+            cmp_eq(NumericField::ToCallBb, 0.0),
+            cmp_eq(NumericField::NShortAllins, 0.0),
             cmp_ge(NumericField::NChecked, 1.0),
             cmp_eq(NumericField::ActionNumOnStreet, 0.0),
         ]);
@@ -241,7 +263,6 @@ impl BuiltinPreds {
             Pred::not(Pred::PfaAllIn),
             Pred::not(Pred::PfaBefore),
             first_to_bet.clone(),
-            Pred::not(Pred::PotTypeIs(PotType::Limp)),
         ]);
         // Require single bet on prior street (`NbFlop == 1` / `NbTurn == 1`) so Hero's continuation
         // lead after check-raising the prior street is never misclassified as a Donk Bet.
@@ -294,19 +315,61 @@ impl BuiltinPreds {
             },
             Pred::not(Pred::PfaBefore),
             first_to_bet.clone(),
-            Pred::not(Pred::PotTypeIs(PotType::Limp)),
         ]);
+        // R24 school canon: Probe River is an OOP lead into PFA's missed Turn barrel after PFA
+        // c-bet Flop unraised and Hero called (excludes Hero flop donk/XR and excludes XXB).
         let probe_river_opp = Pred::and(vec![
             Pred::not(Pred::IsPfa),
             Pred::PfaIn,
             Pred::not(Pred::PfaAllIn),
+            Pred::not(Pred::PfaBefore),
+            Pred::FirstBettorRole {
+                street: Street::Flop,
+                role: StreetRole::Pfa,
+            },
+            cmp_eq(NumericField::NbFlop, 1.0),
+            Pred::HeroStreetLine {
+                street: Street::Flop,
+                line: StreetLineMatch::CallOrCheckCall,
+            },
             Pred::FirstBettorRole {
                 street: Street::Turn,
                 role: StreetRole::None,
             },
-            Pred::not(Pred::PfaBefore),
             first_to_bet.clone(),
-            Pred::not(Pred::PotTypeIs(PotType::Limp)),
+        ]);
+        // R24 school canon: Float Turn / River are the exact IP mirrors of Probe Turn / River.
+        let float_turn_opp = Pred::and(vec![
+            Pred::not(Pred::IsPfa),
+            Pred::PfaIn,
+            Pred::not(Pred::PfaAllIn),
+            Pred::PfaBefore,
+            Pred::FirstBettorRole {
+                street: Street::Flop,
+                role: StreetRole::Pfa,
+            },
+            cmp_eq(NumericField::NbFlop, 1.0),
+            Pred::HeroStreetLine {
+                street: Street::Flop,
+                line: StreetLineMatch::CallOrCheckCall,
+            },
+            first_to_bet.clone(),
+        ]);
+        let float_river_opp = Pred::and(vec![
+            Pred::not(Pred::IsPfa),
+            Pred::PfaIn,
+            Pred::not(Pred::PfaAllIn),
+            Pred::PfaBefore,
+            Pred::FirstBettorRole {
+                street: Street::Turn,
+                role: StreetRole::Pfa,
+            },
+            cmp_eq(NumericField::NbTurn, 1.0),
+            Pred::HeroStreetLine {
+                street: Street::Turn,
+                line: StreetLineMatch::CallOrCheckCall,
+            },
+            first_to_bet.clone(),
         ]);
         let check_raise_opp = Pred::and(vec![
             Pred::HeroPrevOnStreet(HeroPrevMatch::Check),
@@ -315,7 +378,6 @@ impl BuiltinPreds {
         ]);
 
         Self {
-            not_bb,
             act_raise,
             act_call,
             act_fold,
@@ -325,6 +387,8 @@ impl BuiltinPreds {
             threebet_opp,
             threebet_nai_opp,
             squeeze_opp,
+            iso_raise_opp,
+            cold_call_opp,
             vs_open_first_opp,
             vs_3bet_opp,
             vs_4bet_opp,
@@ -346,32 +410,68 @@ impl BuiltinPreds {
             bet_vs_dbl_missed_cbet_opp,
             probe_turn_opp,
             probe_river_opp,
+            float_turn_opp,
+            float_river_opp,
             check_raise_opp,
         }
     }
 }
 
-/// Minimal 17 indisputable built-in stats exposed in the public catalog and Starter Demo.
-/// Everything else (postflop/preflop trees, spot lines, formulas) is created by the user or
-/// imported from H2N3 Config / Community Catalog `.pdpack.json`.
+/// Clean 48 built-in core stats exposed in the public catalog, Starter Demo, and Research Compare.
+/// Uses the non-overlapping 8-seat scale (`MP` instead of `UTG+2`) with 2-max (`HU`) isolated into `RFI_HU`.
 pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
+    // Overview, Winrate, Showdown & Aggression (9)
     "HANDS",
     "VPIP",
     "PFR",
     "BB_PER_100",
     "EV_BB_PER_100",
+    "WWSF",
     "WTSD",
     "WSD",
-    "WWSF",
+    "AFQ",
+    // RFI non-overlapping MP scale + HU (10)
     "RFI",
     "RFI_UTG",
     "RFI_UTG+1",
-    "RFI_UTG+2",
+    "RFI_MP",
     "RFI_LJ",
     "RFI_HJ",
     "RFI_CO",
     "RFI_BTN",
     "RFI_SB",
+    "RFI_HU",
+    // Preflop Spots & Blind Defense (14)
+    "LIMP",
+    "ISO_RAISE",
+    "COLD_CALL",
+    "THREEBET",
+    "SQUEEZE",
+    "FOLD_TO_3BET",
+    "CALL_3BET",
+    "FOURBET",
+    "BB_FOLD_VS_OPEN",
+    "BB_CALL_VS_OPEN",
+    "BB_3BET_VS_OPEN",
+    "SB_FOLD_VS_OPEN",
+    "SB_CALL_VS_OPEN",
+    "SB_3BET_VS_OPEN",
+    // Postflop Lines (15)
+    "CBET_FLOP",
+    "CBET_TURN",
+    "CBET_RIVER",
+    "DELAYED_CBET_TURN",
+    "FOLD_TO_CBET_FLOP",
+    "CALL_CBET_FLOP",
+    "RAISE_CBET_FLOP",
+    "FOLD_TO_CBET_TURN",
+    "FOLD_TO_CBET_RIVER",
+    "DONK_FLOP",
+    "PROBE_TURN",
+    "PROBE_RIVER",
+    "FLOAT_TURN",
+    "FLOAT_RIVER",
+    "CHECK_RAISE_FLOP",
 ];
 
 pub fn is_core_builtin_stat_id(id: &str) -> bool {
@@ -568,40 +668,45 @@ pub fn canonical_pack() -> StatRegistry {
     // =========================================================================
     // 2. Preflop (all exact hh888 preflop stats + sibling closure stats)
     // =========================================================================
-    let not_bb = &p.not_bb;
     let act_raise = &p.act_raise;
     let act_call = &p.act_call;
     let act_fold = &p.act_fold;
     let act_bet = &p.act_bet;
-    let act_check = &p.act_check;
 
     reg.register_plain(
         PlainStatDef::freq(
             "RFI",
             StatScope::Preflop,
-            Pred::and(vec![Pred::Unopened, not_bb.clone(), Pred::RaiseAvail]),
+            Pred::and(vec![
+                Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb))),
+                Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::RaiseAvail,
+            ]),
             act_raise.clone(),
-            "Raise first in: everyone before folded, player has chips for a raise (not BB).",
+            "Raise first in: everyone before folded, Hero (non-BB) faces >=0.5bb to call and has chips for a raise (partitions into 3..9m RFI + RFI_HU).",
         )
         .with_group("Preflop"),
     );
 
     for (suffix, pos, desc) in [
-        ("UTG", Position::Utg, "RFI from UTG (9-max seat 1; positions counted backwards from BTN)."),
-        ("UTG+1", Position::Utg1, "RFI from UTG+1 (8-max first seat / 9-max seat 2)."),
-        ("UTG+2", Position::Utg2, "RFI from UTG+2 (7-max first seat / 8-max seat 2 / 9-max seat 3)."),
-        ("LJ", Position::Lj, "RFI from LJ (6-max first seat / 7-9 max LJ)."),
-        ("HJ", Position::Hj, "RFI from HJ."),
-        ("CO", Position::Co, "RFI from CO."),
-        ("BTN", Position::Btn, "RFI from BTN."),
-        ("SB", Position::Sb, "RFI from SB."),
+        ("UTG", Position::Utg, "RFI from UTG (9-max seat 1; 3..9-max tables only)."),
+        ("UTG+1", Position::Utg1, "RFI from UTG+1 (8-max first seat / 9-max seat 2; 3..9-max tables only)."),
+        ("MP", Position::Utg2, "RFI from MP (7-max first seat / 8-max seat 2 / 9-max seat 3; 3..9-max tables only)."),
+        ("LJ", Position::Lj, "RFI from LJ (6-max first seat / 7..9-max LJ; 3..9-max tables only)."),
+        ("HJ", Position::Hj, "RFI from HJ (3..9-max tables only)."),
+        ("CO", Position::Co, "RFI from CO (3..9-max tables only)."),
+        ("BTN", Position::Btn, "RFI from BTN (3..9-max tables only)."),
+        ("SB", Position::Sb, "RFI from SB (3..9-max tables only; excludes 2-max HU)."),
     ] {
         reg.register_plain(
             PlainStatDef::freq(
                 format!("RFI_{suffix}"),
                 StatScope::Preflop,
                 Pred::and(vec![
+                    Pred::not(Pred::IsHuTable),
                     Pred::Unopened,
+                    cmp_gt(NumericField::ToCallBb, 0.0),
                     Pred::HeroPosIn(pos_bit(pos)),
                     Pred::RaiseAvail,
                 ]),
@@ -611,34 +716,67 @@ pub fn canonical_pack() -> StatRegistry {
             .with_group("Preflop"),
         );
     }
+    // Hidden legacy alias preserved for saved user popups/formulas created before `RFI_MP` naming.
+    reg.register_plain(
+        PlainStatDef::freq(
+            "RFI_UTG+2",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::not(Pred::IsHuTable),
+                Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::HeroPosIn(pos_bit(Position::Utg2)),
+                Pred::RaiseAvail,
+            ]),
+            act_raise.clone(),
+            "Legacy alias for RFI_MP (7-max first seat / 8-max seat 2 / 9-max seat 3).",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "RFI_HU",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::IsHuTable,
+                Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb))),
+                Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::RaiseAvail,
+            ]),
+            act_raise.clone(),
+            "RFI from BTN/SB on 2-max heads-up tables.",
+        )
+        .with_group("Preflop"),
+    );
     reg.register_plain(
         PlainStatDef::freq(
             "RFI_EP",
             StatScope::Preflop,
             Pred::and(vec![
+                Pred::not(Pred::IsHuTable),
                 Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
                 Pred::HeroPosIn(pos_bit(Position::Utg) | pos_bit(Position::Utg1) | pos_bit(Position::Utg2)),
                 Pred::RaiseAvail,
             ]),
             act_raise.clone(),
-            "RFI from any Early Position (UTG, UTG+1 or UTG+2).",
+            "RFI from any Early Position (UTG, UTG+1 or MP; 3..9-max tables only).",
         )
         .with_group("Preflop"),
     );
-
-    // LIMP_OK = "v != 'x' and not (v == 'c' and eff_allin)"
-    let limp_ok = Pred::and(vec![
-        Pred::not(act_check.clone()),
-        Pred::not(Pred::and(vec![act_call.clone(), Pred::IsEffectiveAllIn])),
-    ]);
 
     reg.register_plain(
         PlainStatDef::freq(
             "OPEN_LIMP",
             StatScope::Preflop,
-            Pred::and(vec![Pred::Unopened, not_bb.clone(), limp_ok.clone()]),
+            Pred::and(vec![
+                Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::not(Pred::CallIsAllIn),
+            ]),
             act_call.clone(),
-            "Call first in (includes SB completing; excludes all-in call and blind check).",
+            "Call first in (includes SB completing; excludes all-in call and blind/straddle check).",
         )
         .with_group("Preflop"),
     );
@@ -648,11 +786,13 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             Pred::and(vec![
                 Pred::Unopened,
+                Pred::not(Pred::IsHuTable),
                 Pred::not(Pred::HeroPosIn(BLINDS_POS_MASK)),
-                limp_ok.clone(),
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::not(Pred::CallIsAllIn),
             ]),
             act_call.clone(),
-            "Call first in from a non-blind position.",
+            "Call first in from a non-blind position (3..9-max tables).",
         )
         .with_group("Preflop"),
     );
@@ -662,7 +802,7 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             p.limp_opp.clone(),
             act_call.clone(),
-            "Any limp as first action: first in or behind other limpers.",
+            "Any limp as first action: first in or behind other limpers (excludes blind/straddle check and all-in calls).",
         )
         .with_group("Preflop"),
     );
@@ -676,16 +816,10 @@ pub fn canonical_pack() -> StatRegistry {
                 cmp_eq(NumericField::NShortAllins, 0.0),
                 Pred::not(Pred::HeroPosIn(pos_bit(Position::Sb))),
                 Pred::not(Pred::and(vec![Pred::IsHuTable, Pred::IsSbOnBtn])),
-                Pred::not(Pred::and(vec![
-                    Pred::HeroPosIn(pos_bit(Position::Bb)),
-                    cmp_eq(NumericField::ToCallBb, 0.0),
-                ])),
+                cmp_gt(NumericField::ToCallBb, 0.0),
             ]),
-            Pred::or(vec![
-                act_call.clone(),
-                Pred::and(vec![act_check.clone(), not_bb.clone()]),
-            ]),
-            "Limp as Hand2Note counts it (first preflop action, no raise/short-allin before, not SB).",
+            act_call.clone(),
+            "Limp as Hand2Note counts it (first preflop call, no raise/short-allin before, not SB).",
         )
         .with_group("Preflop"),
     );
@@ -694,12 +828,13 @@ pub fn canonical_pack() -> StatRegistry {
             "STEAL",
             StatScope::Preflop,
             Pred::and(vec![
+                Pred::not(Pred::IsHuTable),
                 Pred::Unopened,
                 Pred::HeroPosIn(STEAL_POS_MASK),
                 Pred::RaiseAvail,
             ]),
             act_raise.clone(),
-            "RFI from CO, BTN or SB.",
+            "RFI from CO, BTN or SB (3..9-max tables only).",
         )
         .with_group("Preflop"),
     );
@@ -707,13 +842,9 @@ pub fn canonical_pack() -> StatRegistry {
         PlainStatDef::freq(
             "ISO_RAISE",
             StatScope::Preflop,
-            Pred::and(vec![
-                Pred::not(Pred::HeroActedBeforeOnStreet),
-                line_suffix("O.c[fnL]"),
-                Pred::RaiseAvail,
-            ]),
+            p.iso_raise_opp.clone(),
             act_raise.clone(),
-            "First raise of the street as first action over a non-allin limp.",
+            "First raise of the street as first action over one or more limpers.",
         )
         .with_group("Preflop"),
     );
@@ -721,12 +852,9 @@ pub fn canonical_pack() -> StatRegistry {
         PlainStatDef::freq(
             "COLD_CALL",
             StatScope::Preflop,
-            Pred::and(vec![
-                cmp_eq(NumericField::NBets, 1.0),
-                Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck),
-            ]),
+            p.cold_call_opp.clone(),
             act_call.clone(),
-            "Call of a single raise without having put chips in voluntarily.",
+            "Call of a single open raise from a non-blind position (excludes SB/BB defense and calling an all-in).",
         )
         .with_group("Preflop"),
     );
@@ -792,12 +920,15 @@ pub fn canonical_pack() -> StatRegistry {
             "SQUEEZE_ONE_CALLER",
             StatScope::Preflop,
             Pred::and(vec![
+                cmp_eq(NumericField::NBets, 1.0),
+                cmp_eq(NumericField::NShortAllins, 0.0),
+                Pred::OpenFirstIn,
                 Pred::not(Pred::HeroActedBeforeOnStreet),
                 line_suffix("O.r[fn] O.c[fn]"),
                 Pred::RaiseAvail,
             ]),
             act_raise.clone(),
-            "Re-raise as first action after a raise and one call, both first actions, neither all-in.",
+            "Re-raise as first action after a first-in open and one call, both first actions, neither all-in.",
         )
         .with_group("Preflop"),
     );
@@ -805,12 +936,9 @@ pub fn canonical_pack() -> StatRegistry {
         PlainStatDef::freq(
             "FOLD_VS_OPEN",
             StatScope::Preflop,
-            Pred::and(vec![
-                Pred::not(Pred::HeroActedBeforeOnStreet),
-                line_suffix("O.r[FfR]"),
-            ]),
+            p.vs_open_first_opp.clone(),
             act_fold.clone(),
-            "First action directly after a first-in raise (no callers between), folds.",
+            "First action directly after a first-in open raise (no callers or short all-ins), folds.",
         )
         .with_group("Preflop"),
     );
@@ -932,6 +1060,7 @@ pub fn canonical_pack() -> StatRegistry {
     );
 
     let bb_vs_steal = Pred::and(vec![
+        Pred::not(Pred::IsHuTable),
         Pred::HeroPosIn(pos_bit(Position::Bb)),
         p.vs_open_first_opp.clone(),
         Pred::OpenerPosIn(STEAL_POS_MASK),
@@ -942,7 +1071,7 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             bb_vs_steal.clone(),
             act_fold.clone(),
-            "BB faces a first-in raise from CO, BTN or SB with no callers, folds.",
+            "BB faces a first-in raise from CO, BTN or SB with no callers (3..9m), folds.",
         )
         .with_group("Preflop"),
     );
@@ -952,7 +1081,7 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             bb_vs_steal.clone(),
             act_call.clone(),
-            "BB faces a steal with no callers, calls.",
+            "BB faces a steal with no callers (3..9m), calls.",
         )
         .with_group("Preflop"),
     );
@@ -962,12 +1091,13 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             Pred::and(vec![bb_vs_steal, Pred::RaiseAvail]),
             act_raise.clone(),
-            "BB faces a steal with no callers, 3-bets (own raise_avail denominator).",
+            "BB faces a steal with no callers (3..9m), 3-bets (own raise_avail denominator).",
         )
         .with_group("Preflop"),
     );
 
     let sb_vs_steal = Pred::and(vec![
+        Pred::not(Pred::IsHuTable),
         Pred::HeroPosIn(pos_bit(Position::Sb)),
         p.vs_open_first_opp.clone(),
         Pred::OpenerPosIn(pos_bit(Position::Co) | pos_bit(Position::Btn)),
@@ -978,7 +1108,7 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             sb_vs_steal.clone(),
             act_fold.clone(),
-            "SB faces a first-in raise from CO or BTN with no callers, folds.",
+            "SB faces a first-in raise from CO or BTN with no callers (3..9m), folds.",
         )
         .with_group("Preflop"),
     );
@@ -988,7 +1118,7 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             sb_vs_steal.clone(),
             act_call.clone(),
-            "SB faces a steal from CO or BTN with no callers, calls.",
+            "SB faces a steal from CO or BTN with no callers (3..9m), calls.",
         )
         .with_group("Preflop"),
     );
@@ -998,7 +1128,79 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Preflop,
             Pred::and(vec![sb_vs_steal, Pred::RaiseAvail]),
             act_raise.clone(),
-            "SB faces a steal from CO or BTN with no callers, 3-bets.",
+            "SB faces a steal from CO or BTN with no callers (3..9m), 3-bets.",
+        )
+        .with_group("Preflop"),
+    );
+
+    let bb_vs_open = Pred::and(vec![
+        Pred::not(Pred::IsHuTable),
+        Pred::HeroPosIn(pos_bit(Position::Bb)),
+        p.vs_open_first_opp.clone(),
+    ]);
+    reg.register_plain(
+        PlainStatDef::freq(
+            "BB_FOLD_VS_OPEN",
+            StatScope::Preflop,
+            bb_vs_open.clone(),
+            act_fold.clone(),
+            "BB faces any first-in open raise with no callers (3..9m), folds.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "BB_CALL_VS_OPEN",
+            StatScope::Preflop,
+            bb_vs_open.clone(),
+            act_call.clone(),
+            "BB faces any first-in open raise with no callers (3..9m), calls.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "BB_3BET_VS_OPEN",
+            StatScope::Preflop,
+            Pred::and(vec![bb_vs_open, Pred::RaiseAvail]),
+            act_raise.clone(),
+            "BB faces any first-in open raise with no callers (3..9m), 3-bets.",
+        )
+        .with_group("Preflop"),
+    );
+
+    let sb_vs_open = Pred::and(vec![
+        Pred::not(Pred::IsHuTable),
+        Pred::HeroPosIn(pos_bit(Position::Sb)),
+        p.vs_open_first_opp.clone(),
+    ]);
+    reg.register_plain(
+        PlainStatDef::freq(
+            "SB_FOLD_VS_OPEN",
+            StatScope::Preflop,
+            sb_vs_open.clone(),
+            act_fold.clone(),
+            "SB faces any first-in open raise with no callers (3..9m), folds.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "SB_CALL_VS_OPEN",
+            StatScope::Preflop,
+            sb_vs_open.clone(),
+            act_call.clone(),
+            "SB faces any first-in open raise with no callers (3..9m), calls.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "SB_3BET_VS_OPEN",
+            StatScope::Preflop,
+            Pred::and(vec![sb_vs_open, Pred::RaiseAvail]),
+            act_raise.clone(),
+            "SB faces any first-in open raise with no callers (3..9m), 3-bets.",
         )
         .with_group("Preflop"),
     );
@@ -1308,7 +1510,27 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::River,
             p.probe_river_opp.clone(),
             act_bet.clone(),
-            "Turn was checked through, player acts before PFA on the river and bets.",
+            "Called PFA's unraised flop c-bet, turn checked through, Hero acts OOP before PFA on river and bets.",
+        )
+        .with_group("Postflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "FLOAT_TURN",
+            StatScope::Turn,
+            p.float_turn_opp.clone(),
+            act_bet.clone(),
+            "Called PFA's unraised flop c-bet, PFA checks turn, Hero acts IP after PFA and bets.",
+        )
+        .with_group("Postflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "FLOAT_RIVER",
+            StatScope::River,
+            p.float_river_opp.clone(),
+            act_bet.clone(),
+            "Called PFA's unraised turn bet, PFA checks river, Hero acts IP after PFA and bets.",
         )
         .with_group("Postflop"),
     );
@@ -1652,9 +1874,9 @@ pub fn canonical_pack() -> StatRegistry {
         PlainStatDef::freq(
             "CBET_FLOP_3BP_HU",
             StatScope::Flop,
-            Pred::and(vec![tbp_line.clone(), first_to_bet.clone()]),
+            Pred::and(vec![tbp_line.clone(), n_flop_2.clone(), first_to_bet.clone()]),
             act_bet.clone(),
-            "3-bet a first-in raise, opener called, nobody else: bets flop.",
+            "3-bet a first-in raise, opener called, 2 players on flop: bets flop.",
         )
         .with_group("Postflop Lines"),
     );
@@ -1664,6 +1886,7 @@ pub fn canonical_pack() -> StatRegistry {
             StatScope::Turn,
             Pred::and(vec![
                 tbp_line,
+                n_flop_2,
                 Pred::HeroStreetLine {
                     street: Street::Flop,
                     line: StreetLineMatch::SingleBet,
@@ -1699,7 +1922,7 @@ pub fn canonical_pack() -> StatRegistry {
 }
 
 // ============================================================================
-// 102 HUD Axes (`portrait-cubes.json`) for AntiFraud & Player Portraits
+// 94 Clean Portrait Axes (`portrait-cubes`) for AntiFraud & Player Portraits
 // ============================================================================
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1713,7 +1936,7 @@ pub struct PortraitGroup {
 pub struct PortraitCubesPack {
     pub id: String,
     pub label: String,
-    /// Exact ordered 102 stat keys for the `portrait-cubes` antifraud vector.
+    /// Clean ordered 94 stat keys for the `portrait-cubes` antifraud vector.
     pub stat_keys: Vec<String>,
     pub groups: Vec<PortraitGroup>,
     pub registry: StatRegistry,
@@ -1725,12 +1948,24 @@ impl PortraitCubesPack {
     }
 }
 
-/// Build the complete **102-axis `portrait-cubes`** pack.
+/// Build the clean **94-axis `portrait-cubes`** pack without overlapping RFI buckets,
+/// duplicates, or complement bloat.
 pub fn portrait_cubes_pack() -> PortraitCubesPack {
     let p = BuiltinPreds::new();
     let mut reg = StatRegistry::new();
-    let mut keys: Vec<String> = Vec::with_capacity(102);
+    // Register `HANDS` so AntiFraud portraits can compute filtered hand counts in the same engine pass
+    // without adding a dedicated axis card to `stat_keys`.
+    reg.register_plain(
+        PlainStatDef::count(
+            "HANDS",
+            StatScope::Hand,
+            Pred::True,
+            "Hands in which the player was dealt cards.",
+        )
+        .with_group("Hand"),
+    );
 
+    let mut keys: Vec<String> = Vec::with_capacity(94);
     let mut add = |def: PlainStatDef| {
         keys.push(def.id.clone());
         reg.register_plain(def);
@@ -1741,17 +1976,33 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     let act_call = &p.act_call;
     let act_bet = &p.act_bet;
     let act_raise = &p.act_raise;
-    let not_bb = &p.not_bb;
     let first_to_bet = &p.first_to_bet;
     let facing_bet = &p.facing_bet;
     let facing_raise = &p.facing_raise;
-    let facing_any_bet_or_raise = cmp_ge(NumericField::NBets, 1.0);
+    let facing_any_bet_or_raise = Pred::and(vec![
+        cmp_ge(NumericField::NBets, 1.0),
+        cmp_gt(NumericField::ToCallBb, 0.0),
+    ]);
     let opp_checked_before = &p.opp_checked_before;
 
     // ---- Preflop (31 axes) ----
     add(PlainStatDef::freq("VPIP", StatScope::Hand, Pred::ActedPre, Pred::Vpip, "VPIP").with_group("Preflop"));
     add(PlainStatDef::freq("PFR", StatScope::Hand, Pred::ActedPre, Pred::Pfr, "PFR").with_group("Preflop"));
-    add(PlainStatDef::freq("RFI", StatScope::Preflop, Pred::and(vec![Pred::Unopened, not_bb.clone(), Pred::RaiseAvail]), act_raise.clone(), "RFI").with_group("Preflop"));
+    add(
+        PlainStatDef::freq(
+            "RFI",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb))),
+                Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::RaiseAvail,
+            ]),
+            act_raise.clone(),
+            "RFI",
+        )
+        .with_group("Preflop"),
+    );
     add(PlainStatDef::freq("3Bet", StatScope::Preflop, p.threebet_opp.clone(), act_raise.clone(), "3Bet").with_group("Preflop"));
     add(PlainStatDef::freq("4Bet", StatScope::Preflop, Pred::and(vec![p.vs_3bet_opp.clone(), Pred::RaiseAvail]), act_raise.clone(), "4Bet").with_group("Preflop"));
     add(PlainStatDef::freq("Fold to 3Bet", StatScope::Preflop, p.vs_3bet_opp.clone(), act_fold.clone(), "Fold to 3Bet").with_group("Preflop"));
@@ -1773,11 +2024,11 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
         )
         .with_group("Preflop"),
     );
-    add(PlainStatDef::freq("Cold Call", StatScope::Preflop, Pred::and(vec![cmp_eq(NumericField::NBets, 1.0), Pred::HeroPrevOnStreet(HeroPrevMatch::EmptyOrCheck)]), act_call.clone(), "Cold Call").with_group("Preflop"));
+    add(PlainStatDef::freq("Cold Call", StatScope::Preflop, p.cold_call_opp.clone(), act_call.clone(), "Cold Call").with_group("Preflop"));
     add(PlainStatDef::freq("Call vs Open", StatScope::Preflop, p.vs_open_first_opp.clone(), act_call.clone(), "Call vs Open").with_group("Preflop"));
     add(PlainStatDef::freq("Squeeze", StatScope::Preflop, p.squeeze_opp.clone(), act_raise.clone(), "Squeeze").with_group("Preflop"));
     add(PlainStatDef::freq("Limp", StatScope::Preflop, p.limp_opp.clone(), act_call.clone(), "Limp").with_group("Preflop"));
-    add(PlainStatDef::freq("Isolate", StatScope::Preflop, Pred::and(vec![Pred::not(Pred::HeroActedBeforeOnStreet), line_suffix("O.c[fnL]"), Pred::RaiseAvail]), act_raise.clone(), "Isolate").with_group("Preflop"));
+    add(PlainStatDef::freq("Isolate", StatScope::Preflop, p.iso_raise_opp.clone(), act_raise.clone(), "Isolate").with_group("Preflop"));
     add(
         PlainStatDef::freq(
             "BB Check",
@@ -1794,27 +2045,50 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
         .with_group("Preflop"),
     );
 
-    // Positional RFIs (EP, EP1, EP2, MP, LJ, HJ, CO, BTN, SB)
-    for (name, mask) in [
-        ("RFI EP", pos_bit(Position::Utg) | pos_bit(Position::Utg1) | pos_bit(Position::Utg2)),
-        ("RFI EP1", pos_bit(Position::Utg)),
-        ("RFI EP2", pos_bit(Position::Utg1)),
-        ("RFI MP", pos_bit(Position::Utg2) | pos_bit(Position::Lj)),
-        ("RFI LJ", pos_bit(Position::Lj)),
-        ("RFI HJ", pos_bit(Position::Hj)),
-        ("RFI CO", pos_bit(Position::Co)),
-        ("RFI BTN", pos_bit(Position::Btn)),
-        ("RFI SB", pos_bit(Position::Sb)),
+    // Clean non-overlapping 3..9m RFI positions (UTG, UTG+1, MP, LJ, HJ, CO, BTN, SB) + isolated RFI HU
+    for (name, pos) in [
+        ("RFI UTG", Position::Utg),
+        ("RFI UTG+1", Position::Utg1),
+        ("RFI MP", Position::Utg2),
+        ("RFI LJ", Position::Lj),
+        ("RFI HJ", Position::Hj),
+        ("RFI CO", Position::Co),
+        ("RFI BTN", Position::Btn),
+        ("RFI SB", Position::Sb),
     ] {
-        add(PlainStatDef::freq(
-            name,
-            StatScope::Preflop,
-            Pred::and(vec![Pred::Unopened, Pred::HeroPosIn(mask), Pred::RaiseAvail]),
-            act_raise.clone(),
-            name,
-        )
-        .with_group("Preflop"));
+        add(
+            PlainStatDef::freq(
+                name,
+                StatScope::Preflop,
+                Pred::and(vec![
+                    Pred::not(Pred::IsHuTable),
+                    Pred::Unopened,
+                    cmp_gt(NumericField::ToCallBb, 0.0),
+                    Pred::HeroPosIn(pos_bit(pos)),
+                    Pred::RaiseAvail,
+                ]),
+                act_raise.clone(),
+                name,
+            )
+            .with_group("Preflop"),
+        );
     }
+    add(
+        PlainStatDef::freq(
+            "RFI HU",
+            StatScope::Preflop,
+            Pred::and(vec![
+                Pred::IsHuTable,
+                Pred::not(Pred::HeroPosIn(pos_bit(Position::Bb))),
+                Pred::Unopened,
+                cmp_gt(NumericField::ToCallBb, 0.0),
+                Pred::RaiseAvail,
+            ]),
+            act_raise.clone(),
+            "RFI HU",
+        )
+        .with_group("Preflop"),
+    );
 
     add(PlainStatDef::freq(
         "3Bet Non-Allin",
@@ -1835,22 +2109,29 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     add(PlainStatDef::freq(
         "Fold BB to Open",
         StatScope::Preflop,
-        Pred::and(vec![Pred::HeroPosIn(pos_bit(Position::Bb)), p.vs_open_first_opp.clone()]),
+        Pred::and(vec![
+            Pred::not(Pred::IsHuTable),
+            Pred::HeroPosIn(pos_bit(Position::Bb)),
+            p.vs_open_first_opp.clone(),
+        ]),
         act_fold.clone(),
-        "Fold BB to Open",
+        "Fold BB to Open (3..9m)",
     )
     .with_group("Preflop"));
     add(PlainStatDef::freq(
         "Fold SB to Open",
         StatScope::Preflop,
-        Pred::and(vec![Pred::HeroPosIn(pos_bit(Position::Sb)), p.vs_open_first_opp.clone()]),
+        Pred::and(vec![
+            Pred::not(Pred::IsHuTable),
+            Pred::HeroPosIn(pos_bit(Position::Sb)),
+            p.vs_open_first_opp.clone(),
+        ]),
         act_fold.clone(),
-        "Fold SB to Open",
+        "Fold SB to Open (3..9m)",
     )
     .with_group("Preflop"));
 
-    // ---- Postflop Aggressor (16 axes) & Postflop Defender / vs Raise / Decision Tree / Caller Lines / Overall ----
-    // Follow exact portrait-cubes.json `statKeys` order!
+    // ---- Postflop Aggressor (19 axes) & Defense / vs Raise / Caller Lines / Overall ----
     add(PlainStatDef::freq("CBet Flop", StatScope::Flop, p.cbet_flop_opp.clone(), act_bet.clone(), "CBet Flop").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Fold to CBet", StatScope::Flop, p.vs_cbet_flop.clone(), act_fold.clone(), "Fold to CBet").with_group("Postflop Defender"));
     add(PlainStatDef::freq("Call CBet", StatScope::Flop, p.vs_cbet_flop.clone(), act_call.clone(), "Call CBet").with_group("Postflop Defender"));
@@ -1863,9 +2144,12 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     add(PlainStatDef::freq("Bet vs Missed CBet", StatScope::Flop, p.bet_vs_missed_cbet_flop_opp.clone(), act_bet.clone(), "Bet vs Missed CBet").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Bet vs Dbl Missed CBet", StatScope::Turn, p.bet_vs_dbl_missed_cbet_opp.clone(), act_bet.clone(), "Bet vs Double Missed CBet").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Double Barrel", StatScope::Turn, p.cbet_turn_opp.clone(), act_bet.clone(), "Double Barrel").with_group("Postflop Aggressor"));
+    add(PlainStatDef::freq("Delay CBet", StatScope::Turn, p.delayed_cbet_opp.clone(), act_bet.clone(), "Delayed CBet Turn").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Probe Turn", StatScope::Turn, p.probe_turn_opp.clone(), act_bet.clone(), "Probe Turn").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Triple Barrel", StatScope::River, p.cbet_river_opp.clone(), act_bet.clone(), "Triple Barrel").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Probe River", StatScope::River, p.probe_river_opp.clone(), act_bet.clone(), "Probe River").with_group("Postflop Aggressor"));
+    add(PlainStatDef::freq("Float Turn", StatScope::Turn, p.float_turn_opp.clone(), act_bet.clone(), "Float Turn").with_group("Postflop Aggressor"));
+    add(PlainStatDef::freq("Float River", StatScope::River, p.float_river_opp.clone(), act_bet.clone(), "Float River").with_group("Postflop Aggressor"));
 
     add(PlainStatDef::freq("Check-Raise Flop", StatScope::Flop, p.check_raise_opp.clone(), act_raise.clone(), "Check-Raise Flop").with_group("Postflop Defender"));
     add(PlainStatDef::freq("Check-Raise Turn", StatScope::Turn, p.check_raise_opp.clone(), act_raise.clone(), "Check-Raise Turn").with_group("Postflop Defender"));
@@ -1884,46 +2168,45 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
         add(PlainStatDef::freq(format!("Call Bet {st_name}"), scope, facing_bet.clone(), act_call.clone(), format!("Call Bet {st_name}")).with_group("Postflop Defender"));
     }
 
-    // Bet/Check vs Opp Check Flop
+    // Bet vs Opp Check Flop
     add(PlainStatDef::freq("Bet vs Opp Check Flop", StatScope::Flop, opp_checked_before.clone(), act_bet.clone(), "Bet vs Opp Check Flop").with_group("Caller Lines"));
-    add(PlainStatDef::freq("Check vs Opp Check Flop", StatScope::Flop, opp_checked_before.clone(), act_check.clone(), "Check vs Opp Check Flop").with_group("Caller Lines"));
 
-    // Generic Bet / Raise / Fold / Call / Hero Check per street
+    // Generic Bet / Raise / Fold / Call per street (`every_decision=true` on facing_any_bet_or_raise so Fold + Call + Raise <= 100%)
     add(PlainStatDef::freq("Bet Flop", StatScope::Flop, first_to_bet.clone(), act_bet.clone(), "Bet Flop").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Bet Turn", StatScope::Turn, first_to_bet.clone(), act_bet.clone(), "Bet Turn").with_group("Postflop Aggressor"));
     add(PlainStatDef::freq("Bet River", StatScope::River, first_to_bet.clone(), act_bet.clone(), "Bet River").with_group("Postflop Aggressor"));
-    add(PlainStatDef::freq("Raise Flop", StatScope::Flop, Pred::and(vec![facing_any_bet_or_raise.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise Flop").with_group("Postflop Aggressor"));
-    add(PlainStatDef::freq("Raise Turn", StatScope::Turn, Pred::and(vec![facing_any_bet_or_raise.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise Turn").with_group("Postflop Aggressor"));
-    add(PlainStatDef::freq("Raise River", StatScope::River, Pred::and(vec![facing_any_bet_or_raise.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise River").with_group("Postflop Aggressor"));
-    add(PlainStatDef::freq("Fold Turn", StatScope::Turn, facing_any_bet_or_raise.clone(), act_fold.clone(), "Fold Turn").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Fold River", StatScope::River, facing_any_bet_or_raise.clone(), act_fold.clone(), "Fold River").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Call Flop", StatScope::Flop, facing_any_bet_or_raise.clone(), act_call.clone(), "Call Flop").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Call Turn", StatScope::Turn, facing_any_bet_or_raise.clone(), act_call.clone(), "Call Turn").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Call River", StatScope::River, facing_any_bet_or_raise, act_call.clone(), "Call River").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Hero Check Flop", StatScope::Flop, first_to_bet.clone(), act_check.clone(), "Hero Check Flop").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Hero Check Turn", StatScope::Turn, first_to_bet.clone(), act_check.clone(), "Hero Check Turn").with_group("Postflop Defender"));
-    add(PlainStatDef::freq("Hero Check River", StatScope::River, first_to_bet.clone(), act_check.clone(), "Hero Check River").with_group("Postflop Defender"));
+    add(PlainStatDef::freq("Raise Flop", StatScope::Flop, Pred::and(vec![facing_any_bet_or_raise.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise Flop").with_every(true).with_group("Postflop Aggressor"));
+    add(PlainStatDef::freq("Raise Turn", StatScope::Turn, Pred::and(vec![facing_any_bet_or_raise.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise Turn").with_every(true).with_group("Postflop Aggressor"));
+    add(PlainStatDef::freq("Raise River", StatScope::River, Pred::and(vec![facing_any_bet_or_raise.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise River").with_every(true).with_group("Postflop Aggressor"));
+    add(PlainStatDef::freq("Fold Flop", StatScope::Flop, facing_any_bet_or_raise.clone(), act_fold.clone(), "Fold Flop").with_every(true).with_group("Postflop Defender"));
+    add(PlainStatDef::freq("Fold Turn", StatScope::Turn, facing_any_bet_or_raise.clone(), act_fold.clone(), "Fold Turn").with_every(true).with_group("Postflop Defender"));
+    add(PlainStatDef::freq("Fold River", StatScope::River, facing_any_bet_or_raise.clone(), act_fold.clone(), "Fold River").with_every(true).with_group("Postflop Defender"));
+    add(PlainStatDef::freq("Call Flop", StatScope::Flop, facing_any_bet_or_raise.clone(), act_call.clone(), "Call Flop").with_every(true).with_group("Postflop Defender"));
+    add(PlainStatDef::freq("Call Turn", StatScope::Turn, facing_any_bet_or_raise.clone(), act_call.clone(), "Call Turn").with_every(true).with_group("Postflop Defender"));
+    add(PlainStatDef::freq("Call River", StatScope::River, facing_any_bet_or_raise, act_call.clone(), "Call River").with_every(true).with_group("Postflop Defender"));
 
-    // Overall (8 axes: WTSD, W$SD, WWSF, WS HU, LS HU, WN HU, LN HU, WWSF HU)
+    // Overall (8 axes: WTSD, W$SD, WWSF, AFq, WS HU, LS HU, WN HU, LN HU)
     let hu_flop = Pred::and(vec![Pred::ActedFlop, cmp_eq(NumericField::NFlop, 2.0)]);
     add(PlainStatDef::freq("WTSD", StatScope::Hand, Pred::ActedFlop, Pred::Wtsd, "WTSD").with_group("Overall"));
     add(PlainStatDef::freq("W$SD", StatScope::Hand, Pred::and(vec![Pred::ActedFlop, Pred::Wtsd]), Pred::WonAtSd, "W$SD").with_group("Overall"));
     add(PlainStatDef::freq("WWSF", StatScope::Hand, Pred::ActedFlop, Pred::WonAnyPot, "WWSF").with_group("Overall"));
+    add(
+        PlainStatDef::freq(
+            "AFq",
+            StatScope::Postflop,
+            Pred::ActionIs(ActionMask::AFQ_DENOM),
+            Pred::ActionIs(ActionMask::AGGR),
+            "Aggression frequency",
+        )
+        .with_every(true)
+        .with_group("Overall"),
+    );
     add(PlainStatDef::freq("WS HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::WentToSd, Pred::WonAtSd]), "Won at Showdown (HU flop)").with_group("Overall"));
     add(PlainStatDef::freq("LS HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::WentToSd, Pred::not(Pred::WonAtSd)]), "Lost at Showdown (HU flop)").with_group("Overall"));
     add(PlainStatDef::freq("WN HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::not(Pred::WentToSd), Pred::WonAnyPot]), "Won without Showdown (HU flop)").with_group("Overall"));
-    add(PlainStatDef::freq("LN HU", StatScope::Hand, hu_flop.clone(), Pred::and(vec![Pred::not(Pred::WentToSd), Pred::not(Pred::WonAnyPot)]), "Lost without Showdown (HU flop)").with_group("Overall"));
-    add(PlainStatDef::freq("WWSF HU", StatScope::Hand, hu_flop, Pred::WonAnyPot, "Won any pot (incl. split) on HU flops.").with_group("Overall"));
+    add(PlainStatDef::freq("LN HU", StatScope::Hand, hu_flop, Pred::and(vec![Pred::not(Pred::WentToSd), Pred::not(Pred::WonAnyPot)]), "Lost without Showdown (HU flop)").with_group("Overall"));
 
-    // Decision Tree (6 axes)
-    add(PlainStatDef::freq("Check Flop", StatScope::Flop, p.cbet_flop_opp.clone(), act_check.clone(), "PFA checks flop when cbet available").with_group("Decision Tree"));
-    add(PlainStatDef::freq("Delay CBet", StatScope::Turn, p.delayed_cbet_opp.clone(), act_bet.clone(), "Delayed CBet Turn").with_group("Decision Tree"));
-    add(PlainStatDef::freq("Double Check", StatScope::Turn, p.delayed_cbet_opp.clone(), act_check.clone(), "PFA checks flop and checks turn").with_group("Decision Tree"));
-    add(PlainStatDef::freq("Check Turn after CBet", StatScope::Turn, p.cbet_turn_opp.clone(), act_check.clone(), "PFA bet flop, checks turn").with_group("Decision Tree"));
-    add(PlainStatDef::freq("Triple Barrel Line", StatScope::River, p.cbet_river_opp.clone(), act_bet.clone(), "PFA bet flop & turn, bets river").with_group("Decision Tree"));
-    add(PlainStatDef::freq("Check River after DBarrel", StatScope::River, p.cbet_river_opp.clone(), act_check.clone(), "PFA bet flop & turn, checks river").with_group("Decision Tree"));
-
-    // Caller Lines (10 remaining axes)
+    // Caller Lines (8 remaining axes)
     add(PlainStatDef::freq("Fold to DBarrel", StatScope::Turn, p.vs_cbet_turn.clone(), act_fold.clone(), "Fold to Double Barrel").with_group("Caller Lines"));
     add(PlainStatDef::freq("Call DBarrel", StatScope::Turn, p.vs_cbet_turn.clone(), act_call.clone(), "Call Double Barrel").with_group("Caller Lines"));
     add(PlainStatDef::freq("Raise DBarrel", StatScope::Turn, Pred::and(vec![p.vs_cbet_turn.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise Double Barrel").with_group("Caller Lines"));
@@ -1933,20 +2216,19 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     add(PlainStatDef::freq("Raise TBarrel", StatScope::River, Pred::and(vec![p.vs_cbet_river.clone(), Pred::RaiseAvail]), act_raise.clone(), "Raise Triple Barrel").with_group("Caller Lines"));
 
     add(PlainStatDef::freq("Bet vs Opp Check Turn", StatScope::Turn, opp_checked_before.clone(), act_bet.clone(), "Bet vs Opp Check Turn").with_group("Caller Lines"));
-    add(PlainStatDef::freq("Check vs Opp Check Turn", StatScope::Turn, opp_checked_before.clone(), act_check.clone(), "Check vs Opp Check Turn").with_group("Caller Lines"));
     add(PlainStatDef::freq("Bet vs Opp Check River", StatScope::River, opp_checked_before.clone(), act_bet.clone(), "Bet vs Opp Check River").with_group("Caller Lines"));
-    add(PlainStatDef::freq("Check vs Opp Check River", StatScope::River, opp_checked_before.clone(), act_check.clone(), "Check vs Opp Check River").with_group("Caller Lines"));
 
-    debug_assert_eq!(keys.len(), 102, "portrait-cubes must define exactly 102 HUD axes");
+    debug_assert_eq!(keys.len(), 94, "portrait-cubes must define exactly 94 clean axes");
 
     let groups = vec![
         PortraitGroup {
             id: "Preflop".into(),
             label: "Префлоп".into(),
             stat_keys: vec![
-                "VPIP", "PFR", "RFI", "RFI EP", "RFI EP1", "RFI EP2", "RFI MP", "RFI LJ",
-                "RFI HJ", "RFI CO", "RFI BTN", "RFI SB", "3Bet", "3Bet Non-Allin", "3Bet Allin",
-                "4Bet", "5Bet", "Fold to 3Bet", "Call 3Bet", "Fold to 4Bet", "Call 4Bet",
+                "VPIP", "PFR", "RFI", "RFI UTG", "RFI UTG+1", "RFI MP", "RFI LJ",
+                "RFI HJ", "RFI CO", "RFI BTN", "RFI SB", "RFI HU",
+                "3Bet", "3Bet Non-Allin", "3Bet Allin", "4Bet", "5Bet",
+                "Fold to 3Bet", "Call 3Bet", "Fold to 4Bet", "Call 4Bet",
                 "Fold to Open", "Fold Preflop", "Fold BB to Open", "Fold SB to Open",
                 "Cold Call", "Call vs Open", "Squeeze", "Limp", "Isolate", "BB Check",
             ]
@@ -1958,10 +2240,11 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
             id: "Postflop Aggressor".into(),
             label: "Агрессор".into(),
             stat_keys: vec![
-                "CBet Flop", "Double Barrel", "Triple Barrel", "Donk Bet Flop", "Donk Bet Turn",
-                "Donk Bet River", "Probe Turn", "Probe River", "Bet vs Missed CBet",
-                "Bet vs Dbl Missed CBet", "Bet Flop", "Bet Turn", "Bet River", "Raise Flop",
-                "Raise Turn", "Raise River",
+                "CBet Flop", "Double Barrel", "Triple Barrel", "Delay CBet",
+                "Donk Bet Flop", "Donk Bet Turn", "Donk Bet River",
+                "Probe Turn", "Probe River", "Float Turn", "Float River",
+                "Bet vs Missed CBet", "Bet vs Dbl Missed CBet",
+                "Bet Flop", "Bet Turn", "Bet River", "Raise Flop", "Raise Turn", "Raise River",
             ]
             .into_iter()
             .map(String::from)
@@ -1971,11 +2254,11 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
             id: "Postflop Defender".into(),
             label: "Защита".into(),
             stat_keys: vec![
-                "Fold to CBet", "Call CBet", "Raise CBet", "Check-Raise Flop", "Check-Raise Turn",
-                "Check-Raise River", "Fold to Bet Flop", "Call Bet Flop", "Fold to Bet Turn",
-                "Call Bet Turn", "Fold to Bet River", "Call Bet River", "Fold Turn", "Fold River",
-                "Call Flop", "Call Turn", "Call River", "Hero Check Flop", "Hero Check Turn",
-                "Hero Check River",
+                "Fold to CBet", "Call CBet", "Raise CBet",
+                "Check-Raise Flop", "Check-Raise Turn", "Check-Raise River",
+                "Fold to Bet Flop", "Call Bet Flop", "Fold to Bet Turn", "Call Bet Turn",
+                "Fold to Bet River", "Call Bet River",
+                "Fold Flop", "Fold Turn", "Fold River", "Call Flop", "Call Turn", "Call River",
             ]
             .into_iter()
             .map(String::from)
@@ -1994,25 +2277,12 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
             .collect(),
         },
         PortraitGroup {
-            id: "Decision Tree".into(),
-            label: "Линии".into(),
-            stat_keys: vec![
-                "Check Flop", "Delay CBet", "Double Check", "Check Turn after CBet",
-                "Triple Barrel Line", "Check River after DBarrel",
-            ]
-            .into_iter()
-            .map(String::from)
-            .collect(),
-        },
-        PortraitGroup {
             id: "Caller Lines".into(),
             label: "Колл-линии".into(),
             stat_keys: vec![
                 "Fold to DBarrel", "Call DBarrel", "Raise DBarrel",
                 "Fold to TBarrel", "Call TBarrel", "Raise TBarrel",
-                "Bet vs Opp Check Flop", "Check vs Opp Check Flop",
-                "Bet vs Opp Check Turn", "Check vs Opp Check Turn",
-                "Bet vs Opp Check River", "Check vs Opp Check River",
+                "Bet vs Opp Check Flop", "Bet vs Opp Check Turn", "Bet vs Opp Check River",
             ]
             .into_iter()
             .map(String::from)
@@ -2022,7 +2292,7 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
             id: "Overall".into(),
             label: "Итог".into(),
             stat_keys: vec![
-                "WTSD", "W$SD", "WWSF", "WS HU", "LS HU", "WN HU", "LN HU", "WWSF HU",
+                "WTSD", "W$SD", "WWSF", "AFq", "WS HU", "LS HU", "WN HU", "LN HU",
             ]
             .into_iter()
             .map(String::from)
@@ -2042,7 +2312,7 @@ pub fn portrait_cubes_pack() -> PortraitCubesPack {
     }
 }
 
-/// Build the **minimal 17-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
+/// Build the **48-stat public built-in registry** (`CORE_BUILTIN_STAT_IDS`).
 pub fn core_builtin_pack() -> StatRegistry {
     let canon = canonical_pack();
     let mut core = StatRegistry::new();

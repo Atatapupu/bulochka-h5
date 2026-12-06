@@ -936,7 +936,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       disabled={isJobRunning}
                       title={newDbParentDir || undefined}
                       onChange={(e) => setNewDbParentDir(e.target.value)}
-                      placeholder="D:\Hand2Note5"
+                      placeholder="D:\Bulochka-h5"
                     />
                     <button
                       type="button"

@@ -40,6 +40,7 @@ import {
   fileBasename,
   fmtDateCompact,
 } from '../utils/format';
+import { buildBulochkaPackFilename } from '../utils/packFilename';
 import { PdSelect } from '../components/PdSelect';
 import { Modal } from '../components/Modal';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -815,15 +816,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
   const handleExportSinglePreset = async (preset: ResearchPresetDto) => {
     try {
-      const safe = `${preset.name.replace(/[^a-zA-Z0-9а-яА-ЯёЁ _-]+/g, '_').trim() || 'template'}.pdpack.json`;
-      const saveDlg = await api.saveFile({
-        title: tr('Экспорт шаблона ресерча (.pdpack.json)', 'Export Research Template (.pdpack.json)'),
-        default_name: safe,
-        filters: [{ name: 'Hand2Note 5 Pack (.pdpack.json)', extensions: ['json'] }],
-      });
-      if (saveDlg.cancelled) return;
-      const outPath = saveDlg.path ?? null;
-      const res = await api.exportConfigPack({
+      const reqBase = {
         popup_ids: [],
         include_all_popups: false,
         include_custom_stats: false,
@@ -832,10 +825,31 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         preset_ids: [preset.preset_id],
         include_aliases: false,
         pack_name: preset.name,
-        output_path: outPath,
+      };
+      const previewRes = await api.exportConfigPack({
+        ...reqBase,
+        output_path: null,
       });
-      if (!outPath && res.pack) {
-        triggerJsonDownload(safe, res.pack);
+      const contentJson = JSON.stringify(previewRes.pack ?? {}, null, 2);
+      const safe = buildBulochkaPackFilename({
+        kind: 'Presets',
+        label: preset.name,
+        contentJson,
+      });
+      const saveDlg = await api.saveFile({
+        title: tr('Экспорт шаблона ресерча (.pdpack.json)', 'Export Research Template (.pdpack.json)'),
+        default_name: safe,
+        filters: [{ name: 'Bulochka-h5 Pack (.pdpack.json)', extensions: ['json'] }],
+      });
+      if (saveDlg.cancelled) return;
+      const outPath = saveDlg.path ?? null;
+      if (outPath) {
+        await api.exportConfigPack({
+          ...reqBase,
+          output_path: outPath,
+        });
+      } else if (previewRes.pack) {
+        triggerJsonDownload(safe, previewRes.pack);
       }
       onNotify('good', tr(`Экспортирован шаблон «${preset.name}»`, `Exported template "${preset.name}"`));
     } catch (err: unknown) {

@@ -408,6 +408,7 @@ def find_pokerdesk_dll(dll_path: Optional[str | Path] = None) -> Path:
     ]
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
+        candidates.append(Path(local_app) / "Programs" / "Bulochka-h5" / lib_name)
         candidates.append(Path(local_app) / "Programs" / "Hand2Note 5" / lib_name)
     for cand in candidates:
         if cand.is_file():

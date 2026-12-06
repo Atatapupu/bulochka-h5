@@ -623,12 +623,13 @@ export function buildTemplatePopup(
       ['RFI Total', 'RFI'],
       ['UTG (9m)', 'RFI_UTG'],
       ['UTG+1 (8m)', 'RFI_UTG+1'],
-      ['UTG+2 (7m)', 'RFI_UTG+2'],
+      ['MP (7m)', 'RFI_MP'],
       ['LJ (6m)', 'RFI_LJ'],
       ['HJ', 'RFI_HJ'],
       ['CO', 'RFI_CO'],
       ['BTN', 'RFI_BTN'],
       ['SB', 'RFI_SB'],
+      ['HU (2m)', 'RFI_HU'],
     ];
     colB.forEach(([lbl, key], idx) => {
       const r = idx + 1;
@@ -641,7 +642,7 @@ export function buildTemplatePopup(
       title: overviewTitle,
       path: overviewTitle,
       tab_id: 1,
-      rows: 10,
+      rows: 11,
       cols: 5,
       cells,
     });
@@ -672,11 +673,11 @@ export function buildTemplatePopup(
       cells,
     });
   } else if (kind === 'matrix') {
-    const positions = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
-    const rfiKeys = ['RFI_UTG', 'RFI_UTG+1', 'RFI_UTG+2', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null];
+    const positions = ['UTG', 'UTG+1', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB', 'HU'];
+    const rfiKeys = ['RFI_UTG', 'RFI_UTG+1', 'RFI_MP', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null, 'RFI_HU'];
     const cells: RawPopupCell[] = [
       makeTextCell(0, 0, en ? 'Positions' : 'Позиции', {
-        colSpan: 10,
+        colSpan: 11,
         style: EDITOR_STYLE_PRESETS.header(),
       }),
       makeTextCell(1, 0, en ? 'Position' : 'Позиция', { style: EDITOR_STYLE_PRESETS.header() }),
@@ -702,7 +703,7 @@ export function buildTemplatePopup(
       path: posTitle,
       tab_id: 1,
       rows: 6,
-      cols: 10,
+      cols: 11,
       cells,
     });
   } else {

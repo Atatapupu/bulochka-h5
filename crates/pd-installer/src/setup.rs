@@ -145,13 +145,15 @@ fn sc(px: i32, dpi: i32) -> i32 {
 
 fn check_target_not_locked(install_dir: &Path, lang: Lang) -> Result<(), String> {
     let targets = [
+        "Bulochka-h5.exe",
         "Hand2Note 5.exe",
         "WebView2Loader.dll",
         "pokerdesk.exe",
         "pokerdesk.dll",
+        "Uninstall Bulochka-h5.exe",
         "Uninstall Hand2Note 5.exe",
     ];
-    // Retry briefly (up to 1.5s) in case Hand2Note 5 was just closed and WebView2/SQLite are still releasing handles.
+    // Retry briefly (up to 1.5s) in case Bulochka-h5 was just closed and WebView2/SQLite are still releasing handles.
     for attempt in 0..6u32 {
         let mut locked: Option<&str> = None;
         for fname in targets {
@@ -170,11 +172,11 @@ fn check_target_not_locked(install_dir: &Path, lang: Lang) -> Result<(), String>
         }
         return Err(if lang == Lang::Ru {
             format!(
-                "Файл {fname} сейчас занят в целевой папке (запущен Hand2Note 5 или Python-скрипт). Закройте приложение и повторите установку."
+                "Файл {fname} сейчас занят в целевой папке (запущен Bulochka-h5 или Python-скрипт). Закройте приложение и повторите установку."
             )
         } else {
             format!(
-                "{fname} is currently in use in the target folder (Hand2Note 5 or a Python script is running). Close the app and retry setup."
+                "{fname} is currently in use in the target folder (Bulochka-h5 or a Python script is running). Close the app and retry setup."
             )
         });
     }
@@ -278,8 +280,8 @@ where
         }
     }
 
-    let app_exe = opts.install_dir.join("Hand2Note 5.exe");
-    let uninst_exe = opts.install_dir.join("Uninstall Hand2Note 5.exe");
+    let app_exe = opts.install_dir.join("Bulochka-h5.exe");
+    let uninst_exe = opts.install_dir.join("Uninstall Bulochka-h5.exe");
 
     if opts.create_desktop {
         on_progress(94, lang.t("Создание ярлыка на рабочем столе...", "Creating Desktop shortcut..."));
@@ -288,7 +290,7 @@ where
                 &desk_lnk,
                 &app_exe,
                 &opts.install_dir,
-                "Hand2Note 5 — Local Offline Poker Analytics",
+                "Bulochka-h5 — Local Offline Poker Analytics",
                 &app_exe,
             );
         }
@@ -298,17 +300,17 @@ where
         on_progress(96, lang.t("Создание ярлыков в меню «Пуск»...", "Creating Start Menu shortcuts..."));
         if let Some(sm_dir) = win_util::start_menu_dir() {
             let _ = win_util::create_shortcut(
-                &sm_dir.join("Hand2Note 5.lnk"),
+                &sm_dir.join("Bulochka-h5.lnk"),
                 &app_exe,
                 &opts.install_dir,
-                "Hand2Note 5 — Local Offline Poker Analytics",
+                "Bulochka-h5 — Local Offline Poker Analytics",
                 &app_exe,
             );
             let _ = win_util::create_shortcut(
-                &sm_dir.join("Uninstall Hand2Note 5.lnk"),
+                &sm_dir.join("Uninstall Bulochka-h5.lnk"),
                 &uninst_exe,
                 &opts.install_dir,
-                "Uninstall Hand2Note 5",
+                "Uninstall Bulochka-h5",
                 &uninst_exe,
             );
         }
@@ -356,8 +358,8 @@ fn is_checked(hwnd: HWND) -> bool {
 
 fn apply_language(st: &mut UiState) {
     let l = st.lang;
-    let title_ru = format!("Hand2Note 5 — Установка (v{})", win_util::APP_VERSION);
-    let title_en = format!("Hand2Note 5 — Setup (v{})", win_util::APP_VERSION);
+    let title_ru = format!("Bulochka-h5 — Установка (v{})", win_util::APP_VERSION);
+    let title_en = format!("Bulochka-h5 — Setup (v{})", win_util::APP_VERSION);
     set_text(st.hwnd_main, l.t(&title_ru, &title_en));
     set_text(st.hwnd_lang, if l == Lang::Ru { "EN" } else { "RU" });
     set_text(st.hwnd_lbl_dir, l.t("Папка установки:", "Installation folder:"));
@@ -372,7 +374,7 @@ fn apply_language(st: &mut UiState) {
     );
     set_text(
         st.hwnd_chk_launch,
-        l.t("Запустить Hand2Note 5 после установки", "Launch Hand2Note 5 after installation"),
+        l.t("Запустить Bulochka-h5 после установки", "Launch Bulochka-h5 after installation"),
     );
     set_text(
         st.hwnd_wv2,
@@ -392,7 +394,8 @@ fn apply_language(st: &mut UiState) {
         let est_mb = bundle::peek_payload_uncompressed_bytes(EMBEDDED_PAYLOAD)
             .map(|b| ((b + (1024 * 1024 - 1)) / (1024 * 1024)).max(1))
             .unwrap_or(30);
-        let is_upgrade = st.installed_dir.join("Hand2Note 5.exe").is_file();
+        let is_upgrade = st.installed_dir.join("Bulochka-h5.exe").is_file()
+        || st.installed_dir.join("Hand2Note 5.exe").is_file();
         st.status_text = if is_upgrade {
             if l == Lang::Ru {
                 format!("Обновление поверх установленной версии (~{est_mb} МБ, базы и настройки сохранятся)")
@@ -547,7 +550,7 @@ unsafe extern "system" fn wnd_proc(
                             st.font_title as _,
                         );
                         SetTextColor(hdc, colorref(0xE8, 0xB8, 0x73));
-                        let title = win_util::to_wide("Hand2Note 5");
+                        let title = win_util::to_wide("Bulochka-h5");
                         let mut rc_title = RECT {
                             left: sc(22, dpi),
                             top: sc(14, dpi),
@@ -617,7 +620,7 @@ unsafe extern "system" fn wnd_proc(
                         (
                             st.hwnd_main,
                             st.lang
-                                .t("Выберите папку для установки Hand2Note 5", "Select Hand2Note 5 installation folder")
+                                .t("Выберите папку для установки Bulochka-h5", "Select Bulochka-h5 installation folder")
                                 .to_string(),
                         )
                     };
@@ -625,9 +628,9 @@ unsafe extern "system" fn wnd_proc(
                         let ends_with_app = chosen
                             .file_name()
                             .and_then(|s| s.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case("Hand2Note 5"));
+                            .is_some_and(|n| n.eq_ignore_ascii_case("Bulochka-h5") || n.eq_ignore_ascii_case("Hand2Note 5"));
                         if !ends_with_app {
-                            chosen = chosen.join("Hand2Note 5");
+                            chosen = chosen.join("Bulochka-h5");
                         }
                         if let Ok(guard) = UI_STATE.lock() {
                             if let Some(st) = guard.as_ref() {
@@ -680,7 +683,7 @@ unsafe extern "system" fn wnd_proc(
                     }
                     set_text(
                         st.hwnd_status,
-                        st.lang.t("Готово! Hand2Note 5 установлен.", "Done! Hand2Note 5 is installed."),
+                        st.lang.t("Готово! Bulochka-h5 установлен.", "Done! Bulochka-h5 is installed."),
                     );
                     set_text(st.hwnd_install, st.lang.t("Готово", "Finish"));
                     set_text(st.hwnd_cancel, st.lang.t("Закрыть", "Close"));
@@ -694,8 +697,8 @@ unsafe extern "system" fn wnd_proc(
                     hwnd,
                     lang.t("Требуется WebView2 Runtime", "WebView2 Runtime Required"),
                     lang.t(
-                        "Hand2Note 5 установлен, но на этом ПК не найден Microsoft Edge WebView2 Runtime.\nСкачайте и установите Evergreen WebView2 Runtime с developer.microsoft.com, затем запустите Hand2Note 5.",
-                        "Hand2Note 5 is installed, but Microsoft Edge WebView2 Runtime was not detected.\nInstall Microsoft Edge WebView2 Evergreen Runtime from developer.microsoft.com, then launch Hand2Note 5.",
+                        "Bulochka-h5 установлен, но на этом ПК не найден Microsoft Edge WebView2 Runtime.\nСкачайте и установите Evergreen WebView2 Runtime с developer.microsoft.com, затем запустите Bulochka-h5.",
+                        "Bulochka-h5 is installed, but Microsoft Edge WebView2 Runtime was not detected.\nInstall Microsoft Edge WebView2 Evergreen Runtime from developer.microsoft.com, then launch Bulochka-h5.",
                     ),
                 );
             }
@@ -842,7 +845,7 @@ fn run_gui(initial_dir: PathBuf) {
         let x = ((sx - win_w) / 2).max(0);
         let y = ((sy - win_h) / 2).max(0);
 
-        let title_w = win_util::to_wide("Hand2Note 5 — Setup");
+        let title_w = win_util::to_wide("Bulochka-h5 — Setup");
         let hwnd = CreateWindowExW(
             0,
             cls_name.as_ptr(),
@@ -1165,11 +1168,11 @@ fn main() {
         let ru = win_util::system_prefers_russian();
         win_util::msg_warn(
             ptr::null_mut(),
-            if ru { "Hand2Note 5 — Установка" } else { "Hand2Note 5 — Setup" },
+            if ru { "Bulochka-h5 — Установка" } else { "Bulochka-h5 — Setup" },
             if ru {
-                "Установщик Hand2Note 5 уже запущен."
+                "Установщик Bulochka-h5 уже запущен."
             } else {
-                "Hand2Note 5 Setup is already running."
+                "Bulochka-h5 Setup is already running."
             },
         );
         return;

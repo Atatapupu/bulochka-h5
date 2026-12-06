@@ -4443,19 +4443,24 @@ mod tests {
         let cfg_s = cfg_path.display().to_string();
 
         unsafe {
-            // 1. Catalog before any custom stat: ONLY the 17 minimal core stats (no postflop/3bet slop)
+            // 1. Catalog before any custom stat: ONLY the 48 canonical built-in stats (zero legacy overlaps/slop)
             let cat0 = take_json(pd_stats_catalog_json(
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
             assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 82);
             let cat0_stats = cat0["stats"].as_array().unwrap();
-            assert_eq!(cat0_stats.len(), 17, "expected 17 minimal core stats, got {}", cat0_stats.len());
-            assert!(cat0_stats.iter().any(|s| s["id"] == "VPIP"));
-            for slop in ["CBET_FLOP", "PROBE_RIVER", "DONK_TURN", "THREEBET", "WTSD_ALL_FLOPS", "WSD_ALL"] {
+            assert_eq!(cat0_stats.len(), 48, "expected 48 canonical core stats, got {}", cat0_stats.len());
+            for expected in ["VPIP", "RFI_MP", "RFI_HU", "PROBE_RIVER", "FLOAT_RIVER", "COLD_CALL", "AFQ"] {
                 assert!(
-                    !cat0_stats.iter().any(|s| s["id"] == slop),
-                    "{slop} must NOT appear in pd_stats_catalog_json"
+                    cat0_stats.iter().any(|s| s["id"] == expected),
+                    "{expected} expected in pd_stats_catalog_json"
+                );
+            }
+            for removed in ["DONK_TURN", "RFI_UTG+2", "RFI_EP", "STEAL", "WTSD_ALL_FLOPS", "WSD_ALL"] {
+                assert!(
+                    !cat0_stats.iter().any(|s| s["id"] == removed),
+                    "{removed} must NOT appear in pd_stats_catalog_json"
                 );
             }
 

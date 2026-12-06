@@ -19,10 +19,10 @@ use crate::stats_math::{
     antifraud_pool, chi2_sf, sample_multivariate_hypergeometric, HonestSummary, SplitMix64,
 };
 use pd_model::{
-    ev_flags, pf_flags, ratio_bp, ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec, Room,
-    Street,
+    ev_flags, hand_flags, pf_flags, ratio_bp, ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec,
+    Position, Room, Street,
 };
-use pd_stats::{default_registry, QueryFilter, StatEngine, Subject};
+use pd_stats::{canonical_hero_position, default_registry, QueryFilter, StatEngine, Subject};
 use pd_storage::Database;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -534,6 +534,15 @@ fn accumulate_hand_into_fingerprint(
 ) {
     let hero_seat = player.seat_idx;
     let bb = hand.bb_units.max(1);
+    let is_hu_table = hand.n_players == 2 || (hand.flags & hand_flags::IS_HU_TABLE) != 0;
+    let pos_tag: &'static str = if is_hu_table {
+        "HU"
+    } else {
+        match Position::from_u8(canonical_hero_position(hand, player)) {
+            Position::Utg2 => "MP",
+            p => p.as_str(),
+        }
+    };
     let combo_opt = if player.hole_len == 2 {
         Card::matrix_169_index(Card(player.hole_cards[0]), Card(player.hole_cards[1]))
     } else {
@@ -543,6 +552,7 @@ fn accumulate_hand_into_fingerprint(
     let mut pre_raises = 0u8;
     let mut pre_limpers = 0u8;
     let mut hero_pre_acted = false;
+    let mut hero_opened_pre = false;
     let mut street_bets = [0u8; 4];
 
     for ev in events {
@@ -563,7 +573,7 @@ fn accumulate_hand_into_fingerprint(
                     Some("RFI")
                 } else if !hero_pre_acted && pre_raises == 1 {
                     Some("DEF")
-                } else if hero_pre_acted && pre_raises == 2 {
+                } else if hero_opened_pre && pre_raises == 2 {
                     Some("V3B")
                 } else {
                     None
@@ -571,7 +581,7 @@ fn accumulate_hand_into_fingerprint(
 
                 // Component 2: pre_ranges `[fold, call, raise]`
                 if let (Some(tag), Some(c169)) = (spot_tag, combo_opt) {
-                    let key = format!("{tag}:{}:{c169}", player.position);
+                    let key = format!("{tag}:{pos_tag}:{c169}");
                     let cell = fp.pre_ranges.entry(key).or_insert_with(|| vec![0, 0, 0]);
                     match act {
                         ActionKind::Fold => cell[0] += 1,
@@ -581,30 +591,33 @@ fn accumulate_hand_into_fingerprint(
                     }
                 }
 
-                // Component 3: open_sizes (BB buckets when opening first in)
+                // Component 3: open_sizes (BB buckets when opening first in; non-allin only, no "ALL" duplicate)
                 if spot_tag == Some("RFI")
                     && matches!(act, ActionKind::Raise | ActionKind::Bet | ActionKind::AllIn)
-                    && (ev.flags & ev_flags::STRICT_ALLIN) == 0
                 {
-                    let bb_cents = ((ev.total_street_bet as i128) * 100 / (bb as i128)) as i64;
-                    let b_idx = open_size_bucket(bb_cents);
-                    let pos_key = format!("POS_{}", player.position);
-                    fp.open_sizes
-                        .entry(pos_key)
-                        .or_insert_with(|| vec![0; OPEN_SIZE_EDGES_BB_CENTS.len() + 1])[b_idx] += 1;
-                    fp.open_sizes
-                        .entry("ALL".to_string())
-                        .or_insert_with(|| vec![0; OPEN_SIZE_EDGES_BB_CENTS.len() + 1])[b_idx] += 1;
+                    hero_opened_pre = true;
+                    if (ev.flags & (ev_flags::STRICT_ALLIN | ev_flags::EFFECTIVE_ALLIN)) == 0 {
+                        let bb_cents = ((ev.total_street_bet as i128) * 100 / (bb as i128)) as i64;
+                        let b_idx = open_size_bucket(bb_cents);
+                        let pos_key = format!("POS_{pos_tag}");
+                        fp.open_sizes
+                            .entry(pos_key)
+                            .or_insert_with(|| vec![0; OPEN_SIZE_EDGES_BB_CENTS.len() + 1])[b_idx] += 1;
+                    }
                 }
                 hero_pre_acted = true;
             }
 
             match act {
-                ActionKind::Raise | ActionKind::Bet => pre_raises = pre_raises.saturating_add(1),
-                ActionKind::AllIn => {
-                    if ev.total_street_bet > bb {
+                ActionKind::Raise | ActionKind::Bet => {
+                    if (ev.flags & ev_flags::INCOMPLETE_ALLIN) == 0 {
                         pre_raises = pre_raises.saturating_add(1);
-                    } else {
+                    }
+                }
+                ActionKind::AllIn => {
+                    if ev.total_street_bet > bb && (ev.flags & ev_flags::INCOMPLETE_ALLIN) == 0 {
+                        pre_raises = pre_raises.saturating_add(1);
+                    } else if ev.total_street_bet <= bb {
                         pre_limpers = pre_limpers.saturating_add(1);
                     }
                 }
@@ -637,14 +650,16 @@ fn accumulate_hand_into_fingerprint(
                     None
                 };
 
-                // Component 5: post_sizes
+                // Component 5: post_sizes (exclude strict & effective all-ins)
                 if let Some(bp) = pot_bp {
-                    let b_idx = post_size_bucket(bp);
-                    let role = if nb == 0 { "bet" } else { "raise" };
-                    let key = format!("{st_name}:{role}");
-                    fp.post_sizes
-                        .entry(key)
-                        .or_insert_with(|| vec![0; POST_SIZE_EDGES_BP.len() + 1])[b_idx] += 1;
+                    if (ev.flags & (ev_flags::STRICT_ALLIN | ev_flags::EFFECTIVE_ALLIN)) == 0 {
+                        let b_idx = post_size_bucket(bp);
+                        let role = if nb == 0 { "bet" } else { "raise" };
+                        let key = format!("{st_name}:{role}");
+                        fp.post_sizes
+                            .entry(key)
+                            .or_insert_with(|| vec![0; POST_SIZE_EDGES_BP.len() + 1])[b_idx] += 1;
+                    }
                 }
 
                 // Component 6: post_by_hand (6 categories x street x spot -> action/sizing vector)
@@ -657,8 +672,10 @@ fn accumulate_hand_into_fingerprint(
                 if let Some(cat) = decode_postflop_cat(raw_cls) {
                     let ip_tag = if (ev.flags & ev_flags::IS_IP_ALL) != 0 {
                         "ip"
-                    } else {
+                    } else if (ev.flags & ev_flags::IS_OOP_ALL) != 0 {
                         "oop"
+                    } else {
+                        "mid"
                     };
                     if nb == 0 {
                         // First bet spot: [check, small(<45%), med(45-80%), large(80%+)]

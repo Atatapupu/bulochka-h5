@@ -187,10 +187,11 @@ fn validate_https_host(url: &str) -> Result<(), String> {
 }
 
 fn validate_msi_spec(version: &str, msi: &MsiArtifactSpec) -> Result<(), String> {
-    let expected = format!("Hand2Note5-Setup-{version}.msi");
-    if msi.filename != expected {
+    let expected_bulochka = format!("Bulochka-h5-Setup-{version}.msi");
+    let expected_legacy = format!("Hand2Note5-Setup-{version}.msi");
+    if msi.filename != expected_bulochka && msi.filename != expected_legacy {
         return Err(format!(
-            "unexpected MSI filename '{}' (expected '{expected}')",
+            "unexpected MSI filename '{}' (expected '{expected_bulochka}' or '{expected_legacy}')",
             msi.filename
         ));
     }
@@ -401,7 +402,7 @@ fn build_update_http_client(timeout_secs: u64) -> ApiResult<reqwest::Client> {
         attempt.follow()
     });
     reqwest::Client::builder()
-        .user_agent(concat!("Hand2Note5/", env!("H2N5_APP_VERSION")))
+        .user_agent(concat!("Bulochka-h5/", env!("H2N5_APP_VERSION")))
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs))
         .redirect(policy)
@@ -896,6 +897,30 @@ mod tests {
             None,
         );
         assert!(verify_signed_envelope(&http_url, "5.0.31", &trusted).is_err());
+
+        let bulochka_file = make_signed_envelope(
+            &signing,
+            "5.0.64",
+            None,
+            Some("Bulochka-h5-Setup-5.0.64.msi"),
+        );
+        assert!(verify_signed_envelope(&bulochka_file, "5.0.63", &trusted).is_ok());
+
+        let legacy_file = make_signed_envelope(
+            &signing,
+            "5.0.64",
+            None,
+            Some("Hand2Note5-Setup-5.0.64.msi"),
+        );
+        assert!(verify_signed_envelope(&legacy_file, "5.0.63", &trusted).is_ok());
+
+        let unknown_file = make_signed_envelope(
+            &signing,
+            "5.0.64",
+            None,
+            Some("OtherApp-Setup-5.0.64.msi"),
+        );
+        assert!(verify_signed_envelope(&unknown_file, "5.0.63", &trusted).is_err());
 
         let bad_file = make_signed_envelope(&signing, "5.0.32", None, Some("../trojan.exe"));
         assert!(verify_signed_envelope(&bad_file, "5.0.31", &trusted).is_err());

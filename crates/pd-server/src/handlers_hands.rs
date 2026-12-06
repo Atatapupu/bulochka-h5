@@ -1512,7 +1512,7 @@ pub async fn open_hand_window(
     let title = req
         .title
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Hand2Note 5 · #{}", req.hand_uid));
+        .unwrap_or_else(|| format!("Bulochka-h5 · #{}", req.hand_uid));
 
     if let Some(host) = state.window_host() {
         let req_host = crate::state::OpenHandWindowRequest {
@@ -1630,9 +1630,9 @@ pub async fn open_popup_window(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
             if let Some(ref lbl) = req.subject_label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                format!("Hand2Note 5 · Popup · {lbl}")
+                format!("Bulochka-h5 · Popup · {lbl}")
             } else {
-                format!("Hand2Note 5 · Popup #{}", req.popup_id)
+                format!("Bulochka-h5 · Popup #{}", req.popup_id)
             }
         });
 

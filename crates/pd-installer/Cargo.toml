@@ -4,7 +4,7 @@
 name = "pd-installer"
 version = "5.0.55"
 edition = "2024"
-description = "Hand2Note 5 — Native Self-Contained Windows Setup & Uninstaller"
+description = "Bulochka-h5 — Native Self-Contained Windows Setup & Uninstaller"
 build = "build.rs"
 
 [[bin]]

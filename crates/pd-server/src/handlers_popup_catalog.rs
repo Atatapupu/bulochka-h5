@@ -1239,13 +1239,64 @@ pub async fn install_catalog_popup(
             src_trimmed
         };
 
+        let existing_pid = {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            let installed_map = load_and_prune_installed_map(&mut cfg)?;
+            match installed_map.get(&uid_cl).copied() {
+                Some(pid) if cfg.get_popup(pid)?.is_some() => Some(pid),
+                _ => None,
+            }
+        };
+
+        let mut custom_stats_imported = 0usize;
+        if !pack.custom_stats.is_empty() {
+            let custom_pack = PortableConfigPack {
+                format: pack.format,
+                app: pack.app,
+                exported_at: pack.exported_at,
+                pack_name: pack.pack_name,
+                popups: Vec::new(),
+                custom_stats: pack.custom_stats,
+                research_presets: Vec::new(),
+                aliases: Vec::new(),
+                sizing_buckets: None,
+            };
+            // Always use `Rename` for colliding custom stats even on catalog updates,
+            // so updating a catalog popup never overwrites another user's/popup's custom stat.
+            let stats_res = apply_portable_pack(
+                &state_cl,
+                custom_pack,
+                &ImportConfigRequest {
+                    file_path: None,
+                    pack: None,
+                    import_popups: false,
+                    import_custom_stats: true,
+                    import_sizing_buckets: false,
+                    import_research_presets: false,
+                    import_aliases: false,
+                    popup_conflict_policy: crate::handlers_db::PopupConflictPolicy::Rename,
+                    dry_run: false,
+                },
+            )?;
+            custom_stats_imported = stats_res.custom_stats_imported;
+            if !stats_res.custom_stats_remapped.is_empty() {
+                crate::handlers_db::rewrite_popup_stat_refs(
+                    &mut entry.layout,
+                    &stats_res.custom_stats_remapped,
+                );
+            }
+        }
+
         let (rec, updated_existing) = {
             let mut cfg = state_cl
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
             let mut installed_map = load_and_prune_installed_map(&mut cfg)?;
-            let existing_opt = match installed_map.get(&uid_cl).copied() {
+            let existing_opt = match existing_pid {
                 Some(pid) => cfg.get_popup(pid)?,
                 None => None,
             };
@@ -1287,32 +1338,6 @@ pub async fn install_catalog_popup(
             cfg.set_setting(SETTING_POPUP_CATALOG_INSTALLED, &raw_map)?;
             (rec, updated_existing)
         };
-
-        let custom_pack = PortableConfigPack {
-            format: pack.format,
-            exported_at: pack.exported_at,
-            pack_name: pack.pack_name,
-            popups: Vec::new(),
-            custom_stats: pack.custom_stats,
-            research_presets: Vec::new(),
-            aliases: Vec::new(),
-            sizing_buckets: None,
-        };
-        let stats_res = apply_portable_pack(
-            &state_cl,
-            custom_pack,
-            &ImportConfigRequest {
-                file_path: None,
-                pack: None,
-                import_popups: false,
-                import_custom_stats: true,
-                import_sizing_buckets: false,
-                import_research_presets: false,
-                import_aliases: false,
-                popup_conflict_policy: Default::default(),
-                dry_run: false,
-            },
-        )?;
         state_cl.invalidate_popup_caches();
 
         Ok(InstallCatalogPopupResponseDto {
@@ -1321,7 +1346,7 @@ pub async fn install_catalog_popup(
             popup_id: rec.popup_id,
             popup_name: rec.name,
             updated_existing,
-            custom_stats_imported: stats_res.custom_stats_imported,
+            custom_stats_imported,
             version,
             installs_count,
         })

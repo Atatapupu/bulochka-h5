@@ -115,7 +115,7 @@ async fn add_stat_to_starter_popup_transitions_source_to_custom_and_survives_rei
     );
     let detail = get_popup(State(state.clone()), Path(first.popup_id)).await.unwrap().0;
     assert_eq!(detail.source, "custom");
-    assert_eq!(detail.pages.len(), 2);
+    assert_eq!(detail.pages.len(), 3);
 }
 
 #[tokio::test]
@@ -211,7 +211,7 @@ async fn legacy_starter_with_added_cells_is_preserved_and_unedited_caches_under_
     assert_eq!(edited_item.page_count, 2, "edited starter must keep both pages");
 
     let upgraded_item = list.iter().find(|p| p.popup_id == unedited_rec.popup_id).unwrap();
-    assert_eq!(upgraded_item.page_count, 1, "unedited legacy starter must upgrade to 1 page");
+    assert_eq!(upgraded_item.page_count, 2, "unedited legacy starter must upgrade to 2 clean pages");
     assert!(upgraded_item.updated_at > old_updated_at);
 
     let mcache = state.popup_meta_cache.lock().unwrap();
@@ -224,12 +224,41 @@ async fn legacy_starter_with_added_cells_is_preserved_and_unedited_caches_under_
         "stale pre-upgrade key must not be cached"
     );
 
-    // Check Starter Demo default metrics align with PopupEditor (`bb_per_100` / `ev_bb_per_100`).
+    // Check Starter Demo default metrics align with PopupEditor (`bb_per_100` / `ev_bb_per_100`)
+    // and every bound stat cell belongs strictly to CORE_BUILTIN_STAT_IDS.
     drop(mcache);
     let starter_detail = get_popup(State(state.clone()), Path(unedited_rec.popup_id))
         .await
         .unwrap()
         .0;
+    assert_eq!(starter_detail.pages.len(), 2);
+    assert!(starter_detail.pages[0]
+        .cells
+        .iter()
+        .any(|c| c.stat_id.as_deref() == Some("RFI_MP")));
+    assert!(!starter_detail.pages[0]
+        .cells
+        .iter()
+        .any(|c| c.stat_id.as_deref() == Some("RFI_UTG+2")));
+    for sid in ["CBET_FLOP", "PROBE_RIVER", "FLOAT_RIVER"] {
+        assert!(
+            starter_detail.pages[1]
+                .cells
+                .iter()
+                .any(|c| c.stat_id.as_deref() == Some(sid)),
+            "expected {sid} on postflop page"
+        );
+    }
+    for page in &starter_detail.pages {
+        for cell in &page.cells {
+            if let Some(ref sid) = cell.stat_id {
+                assert!(
+                    pd_stats::is_core_builtin_stat_id(sid),
+                    "non-core stat {sid} found in Starter Demo"
+                );
+            }
+        }
+    }
     let bb_cell = starter_detail.pages[0]
         .cells
         .iter()

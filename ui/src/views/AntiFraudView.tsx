@@ -613,7 +613,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                       : vf === 'watch'
                         ? `${tr('Наблюд.', 'Watch')} (${verdictCounts.watch})`
                         : vf === 'vetoed'
-                          ? `${tr('Снят вето', 'Vetoed')} (${verdictCounts.vetoed})`
+                          ? `${tr('Снят (вето)', 'Vetoed')} (${verdictCounts.vetoed})`
                           : `${tr('Чисто', 'Clear')} (${verdictCounts.clear})`}
                 </button>
               ))}
@@ -772,7 +772,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                 onClick={() => onInspectSimilarity(selectedPlayer.player_id, selectedPlayer.player_name)}
               >
                 <GitCompare size={12} />
-                {tr('Сходство / 102 →', 'Clones / 102 →')}
+                {tr('Сходство / 94 →', 'Clones / 94 →')}
               </button>
             </div>
 
@@ -908,7 +908,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
 };
 
 /* ============================================================================
- * 2. Clone & Pair Similarity Finder (Clear 2-Mode UX + Visual Score Card + 2-Col 102 Portrait)
+ * 2. Clone & Pair Similarity Finder (Clear 2-Mode UX + Visual Score Card + Dynamic Portrait)
  * ============================================================================ */
 
 function similarityLevel(
@@ -926,7 +926,16 @@ function similarityLevel(
   return { label: en ? 'Distinct profiles' : 'Разные профили', tone: 'var(--dim)' };
 }
 
-function portraitGroupLabel(group: string, lang: 'ru' | 'en'): string {
+function portraitGroupLabel(group: string, lang: 'ru' | 'en', groupId?: string): string {
+  const id = (groupId || '').trim().toLowerCase();
+  if (lang === 'en') {
+    if (id === 'preflop') return 'Preflop';
+    if (id === 'postflop aggressor') return 'Aggressor';
+    if (id === 'postflop defender') return 'Defense';
+    if (id === 'vs raise') return 'Facing Raise';
+    if (id === 'caller lines') return 'Call Lines';
+    if (id === 'overall') return 'Showdown & Summary';
+  }
   if (lang !== 'en') return group;
   switch (group.trim().toLowerCase()) {
     case 'префлоп':
@@ -1198,7 +1207,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     };
   }, [mode, playerAId, playerBId, filter, dbKey, onNotify]);
 
-  // Auto-load 102-stat portraits for the currently active pair (works in BOTH Pair & Scan modes!)
+  // Auto-load portraits for the currently active pair (works in BOTH Pair & Scan modes!)
   useEffect(() => {
     if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
       portraitAbortRef.current?.abort();
@@ -1213,8 +1222,8 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     portraitAbortRef.current = ac;
     setLoadingPortraits(true);
     Promise.all([
-      api.getAntifraudPortrait(activeIdA, ac.signal).catch(() => null),
-      api.getAntifraudPortrait(activeIdB, ac.signal).catch(() => null),
+      api.getAntifraudPortrait(activeIdA, filter, ac.signal).catch(() => null),
+      api.getAntifraudPortrait(activeIdB, filter, ac.signal).catch(() => null),
     ])
       .then(([pA, pB]) => {
         if (!ac.signal.aborted) {
@@ -1232,7 +1241,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       ac.abort();
       if (portraitAbortRef.current === ac) portraitAbortRef.current = null;
     };
-  }, [activeIdA, activeIdB, dbKey]);
+  }, [activeIdA, activeIdB, filter, dbKey]);
 
   const handleScanClones = async () => {
     scanAbortRef.current?.abort();
@@ -1363,16 +1372,21 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             return { cA, cB, delta, lowSampleA, lowSampleB, lowSampleEither };
           })
           .filter((row) => row.cA.opps > 0 || (row.cB?.opps ?? 0) > 0)
-          // Exclude low-sample noise (n < 15 on either player) from "Различия (|Δ| ≥ 5)"!
+          // Exclude low-sample noise (n < 15 on either player) from "Различия (|Δ| ≥ 5)" and keep zero-opp stats (including RFI HU without HU hands) hidden!
           .filter((row) =>
             !onlyDivergent
               ? true
               : !row.lowSampleEither && row.delta != null && Math.abs(row.delta) >= 5
           );
-        return { group: grp.group, rows };
+        return { group: grp.group, group_id: grp.group_id, rows };
       })
       .filter((g) => g.rows.length > 0);
   }, [portraitA, portraitB, onlyDivergent]);
+
+  const portraitAxisCount = useMemo(
+    () => (portraitA ? portraitA.groups.reduce((n, g) => n + g.cubes.length, 0) : 0),
+    [portraitA]
+  );
 
   const activeSimCard = mode === 'pair' ? pairSim : selectedScanPair;
   const activeCovered = activeSimCard ? countCoveredComponents(activeSimCard.components) : 0;
@@ -1561,7 +1575,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
         </div>
       ) : null}
 
-      {/* MODE 2: Resizable Split (Ranked Clone Pairs + Full-Width 102-Stat Portrait) */}
+      {/* MODE 2: Resizable Split (Ranked Clone Pairs + Full-Width Portrait) */}
       <div
         ref={splitBoxRef}
         className={`sim-scan-split ${draggingSplit ? 'dragging' : ''}`}
@@ -1576,7 +1590,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             <h3 className="pd-panel-title">
               {tr('Найденные пары', 'Found Pairs')} ({visibleScanPairs.length})
               <span className="faint" style={{ fontSize: 11.5, fontWeight: 400, marginLeft: 8 }}>
-                {tr('кликните строку для разбора 102 статов ниже', 'click a row to inspect 102 stats below')}
+                {tr('кликните строку для разбора портрета ниже', 'click a row to inspect portrait below')}
               </span>
             </h3>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -1719,13 +1733,13 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
         </>
       ) : null}
 
-      {/* Full-Width 2-Column 102-Stat Portrait Comparison (ZERO empty right half!) */}
+      {/* Full-Width 2-Column Portrait Comparison (ZERO empty right half!) */}
       <section className="pd-panel scroll-col" style={{ flex: '1 1 0', minHeight: 150 }}>
         <div className="pd-panel-head">
           <h3 className="pd-panel-title">
             {portraitA && portraitB
-              ? `${tr('Портрет 102 статов', '102-Stat Portrait')}: ${portraitA.player_name} (${fmtInt(portraitA.hands)}) vs ${portraitB.player_name} (${fmtInt(portraitB.hands)})`
-              : tr('Детальный разбор 102 статов', 'Detailed 102-Stat Portrait')}
+              ? `${tr(`Портрет (${portraitAxisCount} статов)`, `${portraitAxisCount}-Stat Portrait`)}: ${portraitA.player_name} (${fmtInt(portraitA.hands)}) vs ${portraitB.player_name} (${fmtInt(portraitB.hands)})`
+              : tr('Детальный разбор статов', 'Detailed Stat Portrait')}
           </h3>
           {portraitA && portraitB ? (
             <div className="pd-seg">
@@ -1749,12 +1763,12 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
         <div className="scroll-body">
           {loadingPortraits ? (
-            <div className="pd-empty">{tr('Загрузка портрета 102 статов...', 'Loading 102-stat portrait...')}</div>
+            <div className="pd-empty">{tr('Загрузка портрета статов...', 'Loading stat portrait...')}</div>
           ) : !portraitA || !portraitB ? (
             <div className="pd-empty">
               {mode === 'pair'
                 ? tr('Выберите двух разных игроков сверху — сравнение рассчитается автоматически.', 'Pick two different players above — comparison updates automatically.')
-                : tr('Выберите пару из списка выше, чтобы сравнить их 102 показателя.', 'Click a pair above to inspect all 102 stats.')}
+                : tr('Выберите пару из списка выше, чтобы сравнить все показатели портрета.', 'Click a pair above to inspect all portrait stats.')}
             </div>
           ) : comparisonGroups.length === 0 ? (
             <div className="pd-empty">{tr('Нет различий ≥ 5 — переключите на «Все с данными».', 'No differences ≥ 5 — switch to "All with Data".')}</div>
@@ -1762,7 +1776,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             <div className="sim-portrait-grid">
               {comparisonGroups.map((grp) => (
                 <div key={grp.group} className="sim-group-card">
-                  <div className="sim-group-title">{portraitGroupLabel(grp.group, lang)}</div>
+                  <div className="sim-group-title">{portraitGroupLabel(grp.group, lang, grp.group_id)}</div>
                   <div className="pd-table-wrap">
                     <table className="pd-table">
                       <thead>
