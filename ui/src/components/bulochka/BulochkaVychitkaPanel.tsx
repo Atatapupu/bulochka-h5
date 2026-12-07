@@ -31,7 +31,8 @@ import type {
   VychitkaPreviewResponse,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { feltVariantForFormat, fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { formatBadgeShort } from '../../utils/handText';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { AnchoredPopover } from '../AnchoredPopover';
 import { CardRow } from '../CardTile';
@@ -1983,6 +1984,15 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                         {mistakeScope === 'cabinet' && nickOptions.length >= 2 && m.hero_name ? (
                           <span>{m.hero_name}</span>
                         ) : null}
+                        {m.format ? (
+                          <span
+                            className="vy-fmt-tag"
+                            data-felt={feltVariantForFormat(m.format)}
+                            title={m.tournament_label || formatBadgeShort(m.format, lang)}
+                          >
+                            {formatBadgeShort(m.format, lang)}
+                          </span>
+                        ) : null}
                         {dateShort ? <span className="num">{dateShort}</span> : null}
                         {m.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
                         {m.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
@@ -2022,6 +2032,9 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                   onUnitModeChange={setUnitMode}
                   maskNames={maskNames}
                   onMaskNamesChange={setMaskNames}
+                  showTableMeta
+                  showHandActions
+                  onNotify={onNotify}
                 />
               ) : (
                 <div className="pd-empty" style={{ margin: 'auto' }}>

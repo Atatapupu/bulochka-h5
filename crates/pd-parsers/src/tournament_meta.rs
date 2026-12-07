@@ -680,6 +680,274 @@ pub fn is_pokerstars_spin_and_go(
     total_start_chips == 900 * u || total_start_chips == 1200 * u || total_start_chips == 1500 * u
 }
 
+/// Extract the clean tournament ID (e.g. PokerStars/GG `"746658986548"`, CoinPoker `"998877"`,
+/// iPoker `<tournamentcode>`) from raw hand history text.
+pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
+    fn take_tid_token(s: &str) -> Option<String> {
+        let tok: String = s
+            .trim()
+            .trim_start_matches('#')
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if !tok.is_empty() && tok.len() <= 40 && tok.chars().any(|c| c.is_ascii_digit()) {
+            Some(tok)
+        } else {
+            None
+        }
+    }
+
+    let trimmed = raw_text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('<') {
+        if let Some(s) = trimmed.find("<tournamentcode>") {
+            let after = &trimmed[s + "<tournamentcode>".len()..];
+            if let Some(e) = after.find("</tournamentcode>") {
+                let val = after[..e].trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+        return None;
+    }
+
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).take(5) {
+        if room == Room::CoinPoker {
+            if let Some(rest) = line.strip_prefix("Tournament '") {
+                if let Some(mid) = rest.find("' '") {
+                    let after = &rest[mid + "' '".len()..];
+                    if let Some(end) = after.find('\'') {
+                        if let Some(tid) = take_tid_token(&after[..end]) {
+                            return Some(tid);
+                        }
+                    }
+                }
+            }
+        }
+        let lo = line.to_ascii_lowercase();
+        if let Some(pos) = lo.find("tournament #") {
+            if let Some(tid) = take_tid_token(&line[pos + "tournament #".len()..]) {
+                return Some(tid);
+            }
+        }
+        if let Some(pos) = lo.find("(tournament:") {
+            let after = &line[pos + "(tournament:".len()..];
+            let inner = after.split(')').next().unwrap_or(after);
+            if let Some(tid) = take_tid_token(inner) {
+                return Some(tid);
+            }
+        }
+    }
+    None
+}
+
+fn strip_redundant_iso_suffix(s: &str) -> Cow<'_, str> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Cow::Borrowed("");
+    }
+    let lo = t.to_ascii_lowercase();
+    for iso in [
+        " usdt", " cpcc", " usd", " eur", " gbp", " cny", " rmb", " jpy", " cad", " brl", " rub",
+    ] {
+        if lo.ends_with(iso) {
+            let prefix = t[..t.len() - iso.len()].trim_end();
+            if detect_symbol_currency(prefix).is_some() {
+                return Cow::Owned(prefix.to_string());
+            }
+        }
+    }
+    Cow::Borrowed(t)
+}
+
+fn is_zero_additive_buyin(expr: &str) -> bool {
+    let stripped = strip_redundant_iso_suffix(expr);
+    let clean = stripped.trim();
+    if !clean.contains('+') {
+        return false;
+    }
+    let parts: Vec<&str> = clean.split('+').map(str::trim).collect();
+    !parts.is_empty() && parts.iter().all(|p| parse_units(p) == Some(0))
+}
+
+/// Extract clean additive tournament buy-in breakdown (e.g. `"$9.72+$9.72+$2.16"`, `"18€+2€"`)
+/// from raw hand text without trailing redundant ISO currency when a symbol is present.
+pub fn extract_tournament_buyin_raw_from_raw(room: Room, raw_text: &str) -> Option<String> {
+    let trimmed = raw_text.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('<') {
+        if let Some(s) = trimmed.find("<buyin>") {
+            let after = &trimmed[s + "<buyin>".len()..];
+            if let Some(e) = after.find("</buyin>") {
+                let norm = normalize_currency_mojibake(after[..e].trim());
+                let val = strip_redundant_iso_suffix(norm.as_ref()).trim().to_string();
+                if !val.is_empty() && !is_zero_additive_buyin(&val) && val != "$0" && val != "0" {
+                    return Some(val);
+                }
+            }
+        }
+        return None;
+    }
+
+    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).take(5) {
+        let norm = normalize_currency_mojibake(line);
+        let l = norm.as_ref();
+        let l_lo = l.to_ascii_lowercase();
+
+        // Winamax / explicit `buyIn: 18€ + 2€`
+        if room == Room::Winamax || l_lo.contains("buyin:") {
+            if let Some(bpos) = l_lo.find("buyin:") {
+                let after = l[bpos + "buyin:".len()..].trim_start();
+                let mut end = after.len();
+                let after_lo = after.to_ascii_lowercase();
+                for stop in [" level:", " - ", " hold'em", " holdem", " omaha"] {
+                    if let Some(p) = after_lo.find(stop) {
+                        if p < end {
+                            end = p;
+                        }
+                    }
+                }
+                let raw_expr = after[..end].trim();
+                let compact = if raw_expr.contains('+') {
+                    raw_expr
+                        .split('+')
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("+")
+                } else {
+                    raw_expr.to_string()
+                };
+                let cleaned = strip_redundant_iso_suffix(&compact).trim().to_string();
+                if !cleaned.is_empty()
+                    && !is_zero_additive_buyin(&cleaned)
+                    && parse_tournament_buyin(&cleaned).known
+                {
+                    return Some(cleaned);
+                }
+            }
+        }
+
+        let scope = trim_title_at_game_or_level(l);
+        let (candidate, _) = split_before_satellite_target(scope);
+        let toks: Vec<&str> = candidate.split_whitespace().collect();
+
+        // 1. Glued additive (`$9.72+$9.72+$2.16`, `9€+9€+2€`)
+        for (idx, &raw_tok) in toks.iter().enumerate() {
+            let clean = clean_amount_token(raw_tok);
+            if !clean.contains('+') || clean.starts_with('+') || clean.ends_with('+') {
+                continue;
+            }
+            let parts: Vec<&str> = clean.split('+').collect();
+            if !(parts.len() == 2 || parts.len() == 3) {
+                continue;
+            }
+            if parts.iter().any(|p| parse_units(p).is_none()) {
+                continue;
+            }
+            let next_iso = toks
+                .get(idx + 1)
+                .map(|t| clean_amount_token(t))
+                .filter(|t| detect_iso_currency(t).is_some());
+            let has_cur = parts.iter().any(|p| token_has_currency_marker(p)) || next_iso.is_some();
+            if !has_cur {
+                continue;
+            }
+            let has_sym = parts.iter().any(|p| detect_symbol_currency(p).is_some());
+            let expr = if has_sym {
+                clean.to_string()
+            } else if let Some(iso) = next_iso {
+                format!("{clean} {iso}")
+            } else {
+                clean.to_string()
+            };
+            if !is_zero_additive_buyin(&expr) {
+                return Some(expr);
+            }
+        }
+
+        // 2. Spaced additive (`18€ + 2€`, `$9.72 + $9.72 + $2.16`)
+        let mut i = 0usize;
+        while i + 2 < toks.len() {
+            if toks[i + 1] == "+" {
+                let mut end = i + 2;
+                let mut parts = vec![clean_amount_token(toks[i]), clean_amount_token(toks[i + 2])];
+                while end + 2 < toks.len() && toks[end + 1] == "+" && parts.len() < 3 {
+                    parts.push(clean_amount_token(toks[end + 2]));
+                    end += 2;
+                }
+                if parts.iter().all(|p| parse_units(p).is_some()) {
+                    let next_iso = toks
+                        .get(end + 1)
+                        .map(|t| clean_amount_token(t))
+                        .filter(|t| detect_iso_currency(t).is_some());
+                    let has_cur =
+                        parts.iter().any(|p| token_has_currency_marker(p)) || next_iso.is_some();
+                    if has_cur {
+                        let has_sym = parts.iter().any(|p| detect_symbol_currency(p).is_some());
+                        let joined = parts.join("+");
+                        let expr = if has_sym {
+                            joined
+                        } else if let Some(iso) = next_iso {
+                            format!("{joined} {iso}")
+                        } else {
+                            joined
+                        };
+                        if !is_zero_additive_buyin(&expr) {
+                            return Some(expr);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Remove degenerate tournament titles that are merely a duplicate of the buy-in breakdown,
+/// `$0+$0`, or literal `"Tournament #<id>"`.
+pub fn clean_tournament_display_title(
+    raw_title: Option<&str>,
+    tournament_id: Option<&str>,
+    buyin_raw: Option<&str>,
+) -> Option<String> {
+    let norm_owned = normalize_currency_mojibake(raw_title?.trim());
+    let t = norm_owned.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if let Some(tid) = tournament_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let tid_clean = tid.trim_start_matches('#');
+        if t.eq_ignore_ascii_case(&format!("Tournament #{tid_clean}"))
+            || t.eq_ignore_ascii_case(&format!("#{tid_clean}"))
+        {
+            return None;
+        }
+    }
+    let t_no_iso = strip_redundant_iso_suffix(t);
+    if is_zero_additive_buyin(t_no_iso.as_ref()) {
+        return None;
+    }
+    if let Some(bi) = buyin_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        let bi_no_iso = strip_redundant_iso_suffix(bi);
+        let norm_cmp = |s: &str| {
+            s.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase()
+        };
+        if norm_cmp(t_no_iso.as_ref()) == norm_cmp(bi_no_iso.as_ref()) {
+            return None;
+        }
+    }
+    Some(t.to_string())
+}
+
 /// Extract the clean tournament title from raw hand text for per-tournament display.
 pub fn extract_tournament_title_from_raw(room: Room, raw_text: &str) -> Option<String> {
     let trimmed = raw_text.trim_start_matches('\u{feff}').trim_start();
@@ -1745,6 +2013,95 @@ You finished in 1st place.
         assert_eq!(ps_lost.multiplier_x100, Some(300));
         assert_eq!(ps_lost.hero_place, None);
         assert_eq!(ps_lost.hero_prize_cents, None);
+    }
+
+    #[test]
+    fn extract_tournament_id_buyin_raw_and_clean_title_all_rooms() {
+        // 1. PokerStars PKO ($9.72+$9.72+$2.16 USD) -> ID + breakdown buyin, title deduplicated to None
+        let ps_pko = "\
+PokerStars Hand #746658986548: Tournament #991122334, $9.72+$9.72+$2.16 USD Hold'em No Limit - Level I (200/400) - 2026/11/13 17:36:00 UTC
+Table '991122334 12' 9-max Seat #1 is the button";
+        let ps_tid = extract_tournament_id_from_raw(Room::PokerStars, ps_pko);
+        let ps_bi = extract_tournament_buyin_raw_from_raw(Room::PokerStars, ps_pko);
+        let ps_raw_title = extract_tournament_title_from_raw(Room::PokerStars, ps_pko);
+        assert_eq!(ps_tid.as_deref(), Some("991122334"));
+        assert_eq!(ps_bi.as_deref(), Some("$9.72+$9.72+$2.16"));
+        assert_eq!(
+            clean_tournament_display_title(ps_raw_title.as_deref(), ps_tid.as_deref(), ps_bi.as_deref()),
+            None
+        );
+
+        // 2. PokerStars Freezeout ($10+$1 USD)
+        let ps_free = "PokerStars Hand #123: Tournament #555, $10+$1 USD Hold'em No Limit - Level IV (150/300) - 2026/11/13 17:00:00 UTC";
+        assert_eq!(extract_tournament_id_from_raw(Room::PokerStars, ps_free).as_deref(), Some("555"));
+        assert_eq!(extract_tournament_buyin_raw_from_raw(Room::PokerStars, ps_free).as_deref(), Some("$10+$1"));
+        assert_eq!(
+            clean_tournament_display_title(
+                extract_tournament_title_from_raw(Room::PokerStars, ps_free).as_deref(),
+                Some("555"),
+                Some("$10+$1"),
+            ),
+            None
+        );
+
+        // 3. GGPoker PKO & Mystery
+        let gg_pko = "Poker Hand #TM482910234: Tournament #887766, Bounty Hunters Daily Main $54 Hold'em No Limit - Level5(100/200) - 2026/11/13 17:00:00";
+        assert_eq!(extract_tournament_id_from_raw(Room::GGPoker, gg_pko).as_deref(), Some("887766"));
+        assert_eq!(
+            clean_tournament_display_title(
+                extract_tournament_title_from_raw(Room::GGPoker, gg_pko).as_deref(),
+                Some("887766"),
+                None,
+            ).as_deref(),
+            Some("Bounty Hunters Daily Main $54")
+        );
+
+        let gg_mys = "Poker Hand #TM482910235: Tournament #887767, Mystery Bounty Main Event $108 Hold'em No Limit - Level8(500/1000) - 2026/11/13 17:00:00";
+        assert_eq!(extract_tournament_id_from_raw(Room::GGPoker, gg_mys).as_deref(), Some("887767"));
+        assert_eq!(
+            extract_tournament_title_from_raw(Room::GGPoker, gg_mys).as_deref(),
+            Some("Mystery Bounty Main Event $108")
+        );
+
+        // 4. Winamax
+        let wmx = "Winamax Poker - Tournament \"AFTER WORK\" buyIn: 18€ + 2€ level: 4 - HandId: #12345-1-1700000000 - Holdem no limit (100/200) - 2026/11/13 17:00:00 UTC";
+        assert_eq!(extract_tournament_buyin_raw_from_raw(Room::Winamax, wmx).as_deref(), Some("18€+2€"));
+        assert_eq!(
+            clean_tournament_display_title(
+                extract_tournament_title_from_raw(Room::Winamax, wmx).as_deref(),
+                None,
+                Some("18€+2€"),
+            ).as_deref(),
+            Some("AFTER WORK")
+        );
+
+        // 5. 888poker
+        let p888 = "#Game No : 987654\n***** 888poker Hand History for Game 987654 *****\n$100/$200 Blinds No Limit Holdem - *** 13 11 2026 17:00:00\nTournament #123456 $15+$1.50 Mystery Bounty - Table #1 9 Max (Real Money)";
+        assert_eq!(extract_tournament_id_from_raw(Room::Poker888, p888).as_deref(), Some("123456"));
+        assert_eq!(extract_tournament_buyin_raw_from_raw(Room::Poker888, p888).as_deref(), Some("$15+$1.50"));
+        assert_eq!(
+            extract_tournament_title_from_raw(Room::Poker888, p888).as_deref(),
+            Some("$15+$1.50 Mystery Bounty")
+        );
+
+        // 6. CoinPoker
+        let cp = "CoinPoker Hand #441122: Hold'em No Limit (200/400 ante 50) 2026/11/13 17:00:00\nTournament 'CSOP #12 PKO' '998877' $50+$50+$8\nTable '1' 8-max Seat #1 is the button";
+        assert_eq!(extract_tournament_id_from_raw(Room::CoinPoker, cp).as_deref(), Some("998877"));
+        assert_eq!(extract_tournament_buyin_raw_from_raw(Room::CoinPoker, cp).as_deref(), Some("$50+$50+$8"));
+        assert_eq!(
+            extract_tournament_title_from_raw(Room::CoinPoker, cp).as_deref(),
+            Some("CSOP #12 PKO")
+        );
+
+        // 7. iPoker XML & $0+$0 filtering
+        let ip = "<session><general><tournamentcode>445566</tournamentcode><tournamentname>Fists of Fury €20</tournamentname><buyin>€18.50+€1.50</buyin></general></session>";
+        assert_eq!(extract_tournament_id_from_raw(Room::IPoker, ip).as_deref(), Some("445566"));
+        assert_eq!(extract_tournament_buyin_raw_from_raw(Room::IPoker, ip).as_deref(), Some("€18.50+€1.50"));
+        assert_eq!(extract_tournament_title_from_raw(Room::IPoker, ip).as_deref(), Some("Fists of Fury €20"));
+
+        let zero_ps = "PokerStars Hand #1: Tournament #2, $0+$0 USD Hold'em No Limit - Level I (10/20)";
+        assert_eq!(extract_tournament_buyin_raw_from_raw(Room::PokerStars, zero_ps), None);
+        assert_eq!(clean_tournament_display_title(Some("$0+$0 USD"), Some("2"), None), None);
     }
 }
 

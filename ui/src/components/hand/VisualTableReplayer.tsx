@@ -2,10 +2,13 @@ import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronLeft,
   ChevronRight,
+  Copy,
   Eye,
   EyeOff,
+  FileText,
   HelpCircle,
   Pause,
   Play,
@@ -16,21 +19,25 @@ import {
   actionColor,
   actionLabelRu,
   currencySymbol,
-  feltVariantForFormat,
   fmtBb,
-  fmtDateCompact,
   fmtInt,
   fmtMoney,
   fmtPct,
   fmtSignedBb,
   isTournamentFormatKey,
-  roomLabel,
   ruPlural,
   streetLabelRu,
 } from '../../utils/format';
+import {
+  buildHandContextMeta,
+  copyHandRawToClipboard,
+  getHandIdentityKey,
+  getHandRawSource,
+} from '../../utils/handText';
 import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
+import { PlainHandCard } from './PlainHandCard';
 import {
   buildReplayNavStops,
   findNavStopIndex,
@@ -56,8 +63,11 @@ interface VisualTableReplayerProps {
   onUnitModeChange: (u: 'bb' | 'cash') => void;
   maskNames: boolean;
   onMaskNamesChange: (m: boolean) => void;
-  /** Show blinds / room / compact timestamp inside the table sub-bar (used when PlainHandCard is not visible). */
+  /** Show tournament title, format/felt badge, buy-in, room, blinds & level in the top context strip. */
   showTableMeta?: boolean;
+  /** Show "Copy" and "Text" controls in the table context bar (when PlainHandCard is not side-by-side). */
+  showHandActions?: boolean;
+  onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
   /** Whether the parent container handles `M` / Star bookmarking hotkeys. */
   canBookmark?: boolean;
   /** Optional hand-list navigation rendered in its own visually isolated capsule on the bottom-left anchor. */
@@ -182,6 +192,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
   maskNames,
   onMaskNamesChange,
   showTableMeta = false,
+  showHandActions = false,
+  onNotify,
   canBookmark = false,
   handNav = null,
 }) => {
@@ -202,13 +214,24 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       if (typeof pref === 'boolean') setRevealAllKnownState(pref);
     });
   }, []);
+  const handIdentityKey = useMemo(() => getHandIdentityKey(hand), [hand]);
   const [playing, setPlaying] = useState(false);
+  const [textOpen, setTextOpen] = useState(false);
+  const [textTab, setTextTab] = useState<'raw' | 'card'>('raw');
+  const [copiedRaw, setCopiedRaw] = useState(false);
   const [hotkeysOpen, setHotkeysOpen] = useState(false);
   const hotkeysRef = useRef<HTMLDivElement | null>(null);
 
   React.useEffect(() => {
     setPlaying(false);
-  }, [hand.hand_uid]);
+    setTextOpen(false);
+    setCopiedRaw(false);
+  }, [handIdentityKey]);
+
+  React.useEffect(() => {
+    if (!textOpen) return;
+    return registerEscapeHandler(() => setTextOpen(false));
+  }, [textOpen]);
 
   React.useEffect(() => {
     if (!hotkeysOpen) return;
@@ -231,6 +254,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
   const [canvasDims, setCanvasDims] = useState<{ w: number; h: number } | null>(null);
 
   useLayoutEffect(() => {
+    if (textOpen) return;
     const el = stageRef.current;
     if (!el) return;
     let rafId = 0;
@@ -271,7 +295,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       ro.disconnect();
       if (rafId) window.cancelAnimationFrame(rafId);
     };
-  }, []);
+  }, [textOpen]);
 
   const minStepIdx = useMemo(() => getReplayStartStepIdx(hand.steps), [hand.steps]);
   const maxStepIdx = hand.steps.length - 1;
@@ -327,7 +351,20 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     return () => window.clearInterval(id);
   }, [playing, curStopIdx, totalNavSteps, navStops, onStepChange]);
 
-  const feltVariant = feltVariantForFormat(hand.format);
+  const contextMeta = useMemo(() => buildHandContextMeta(hand, lang), [hand, lang]);
+  const rawSource = useMemo(() => getHandRawSource(hand), [hand]);
+  const feltVariant = contextMeta.feltVariant;
+
+  const handleCopyHand = async () => {
+    const ok = await copyHandRawToClipboard(hand);
+    if (ok) {
+      setCopiedRaw(true);
+      onNotify?.('good', tr('Исходник раздачи скопирован', 'Hand history copied'));
+      window.setTimeout(() => setCopiedRaw(false), 1600);
+    } else {
+      onNotify?.('bad', tr('Не удалось скопировать в буфер обмена', 'Failed to copy to clipboard'));
+    }
+  };
 
   const orderedSeats = useMemo(() => {
     const seats = [...hand.seats].sort((a, b) => a.seat_no - b.seat_no);
@@ -519,25 +556,89 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
   const curStep = snapshot.curStep;
 
-  const stakesPillLabel = useMemo(() => {
-    const fmtBlind = (val: number) => {
-      if (isTournament) {
-        return Number.isInteger(val) ? fmtInt(val) : String(val);
-      }
-      const sym = hand.currency_symbol || currencySymbol(hand.currency) || '$';
-      return `${sym}${Number.isInteger(val) ? val : val.toFixed(2)}`;
-    };
-    const base = `${fmtBlind(hand.sb)}/${fmtBlind(hand.bb)}`;
-    if (hand.ante > 0) {
-      return `${base} (${tr('анте', 'ante')} ${fmtBlind(hand.ante)})`;
-    }
-    return base;
-  }, [hand.sb, hand.bb, hand.ante, hand.currency, hand.currency_symbol, isTournament, tr]);
-
   return (
     <div className="tbl-wrap">
-      {/* Sub-bar: $, BB, Все карты, Скрыть ники | Smart Blinds Pill (table-only) | Живая телеметрия */}
-      <div className={`tbl-subbar ${showTableMeta ? 'with-meta' : ''}`}>
+      {(showTableMeta || showHandActions) ? (
+        <div className="tbl-context-bar" data-testid="tbl-context-bar">
+          <div className="tbl-context-info" title={contextMeta.fullTooltip}>
+            {contextMeta.formatBadge ? (
+              <span
+                className="tbl-fmt-badge"
+                data-felt={feltVariant}
+                data-testid="tbl-fmt-badge"
+                title={contextMeta.formatTooltip}
+              >
+                <i className="tbl-fmt-dot" aria-hidden="true" />
+                {contextMeta.formatBadge}
+              </span>
+            ) : null}
+            {contextMeta.primaryTitle ? (
+              <b className="tbl-context-title" data-testid="tbl-tournament-title">
+                {contextMeta.primaryTitle}
+              </b>
+            ) : null}
+            {contextMeta.buyinSuffix ? (
+              <span className="tbl-context-buyin num">{contextMeta.buyinSuffix}</span>
+            ) : null}
+            <div className="tbl-context-meta">
+              {contextMeta.roomText ? (
+                <span className="tbl-context-room">{contextMeta.roomText}</span>
+              ) : null}
+              {contextMeta.blindsText ? (
+                <span className="num">{contextMeta.blindsText}</span>
+              ) : null}
+              {contextMeta.levelText ? (
+                <span className="num">{contextMeta.levelText}</span>
+              ) : null}
+              {contextMeta.dateText ? (
+                <span className="tbl-context-date num">{contextMeta.dateText}</span>
+              ) : null}
+            </div>
+          </div>
+
+          {showHandActions ? (
+            <div className="tbl-context-actions">
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                data-testid="tbl-copy-hh-btn"
+                disabled={!rawSource.trim()}
+                onClick={() => void handleCopyHand()}
+                title={tr(
+                  'Скопировать исходник раздачи (для GTO Wizard, HRC, H2N)',
+                  'Copy raw hand history (for GTO Wizard, HRC, H2N)'
+                )}
+              >
+                {copiedRaw ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copiedRaw ? tr('Скопировано', 'Copied') : tr('Копировать', 'Copy')}</span>
+              </button>
+              <button
+                type="button"
+                className={`pd-btn xs ${textOpen ? 'active' : 'ghost'}`}
+                data-testid="tbl-toggle-text-btn"
+                aria-pressed={textOpen}
+                onClick={() => {
+                  setPlaying(false);
+                  if (!textOpen && !rawSource.trim()) {
+                    setTextTab('card');
+                  }
+                  setTextOpen((v) => !v);
+                }}
+                title={tr(
+                  'Показать текст раздачи (оригинал с нокаутами и карточку)',
+                  'Show hand history text (raw HH & structured card)'
+                )}
+              >
+                <FileText size={12} />
+                <span>{tr('Текст', 'Text')}</span>
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Sub-bar: $, BB, Все карты, Скрыть ники | Живая телеметрия */}
+      <div className="tbl-subbar">
         <div className="tbl-subbar-left">
           <div className="pd-seg" role="group" aria-label={tr('Единицы стеков', 'Stack units')}>
             <button
@@ -578,27 +679,6 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
           </button>
         </div>
 
-        {showTableMeta ? (
-          <div
-            className="tbl-meta-pill"
-            title={`${stakesPillLabel} · ${roomLabel(hand.room)} · ${fmtDateCompact(hand.timestamp_utc)}`}
-          >
-            <b className="tbl-meta-blinds num">{stakesPillLabel}</b>
-            {hand.room ? (
-              <>
-                <span className="tbl-meta-dot" aria-hidden="true">·</span>
-                <span className="tbl-meta-room">{roomLabel(hand.room)}</span>
-              </>
-            ) : null}
-            {hand.timestamp_utc > 0 ? (
-              <>
-                <span className="tbl-meta-dot tbl-meta-date" aria-hidden="true">·</span>
-                <span className="tbl-meta-date num">{fmtDateCompact(hand.timestamp_utc)}</span>
-              </>
-            ) : null}
-          </div>
-        ) : null}
-
         <div className="tbl-metric-pills">
           <span className="tbl-metric">
             {tr('Эфф. стек:', 'Eff. stack:')}{' '}
@@ -620,6 +700,77 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
         </div>
       </div>
 
+      {textOpen ? (
+        <div className="tbl-text-pane" data-testid="tbl-text-pane">
+          <div className="tbl-text-head">
+            <div className="pd-seg sm" role="tablist" aria-label={tr('Формат текста раздачи', 'Hand text format')}>
+              <button
+                type="button"
+                role="tab"
+                data-testid="tbl-text-tab-raw"
+                aria-selected={textTab === 'raw'}
+                aria-pressed={textTab === 'raw'}
+                disabled={!rawSource.trim()}
+                onClick={() => setTextTab('raw')}
+              >
+                {tr('Оригинал', 'Raw')}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                data-testid="tbl-text-tab-card"
+                aria-selected={textTab === 'card'}
+                aria-pressed={textTab === 'card'}
+                onClick={() => setTextTab('card')}
+              >
+                {tr('Карточка', 'Card')}
+              </button>
+            </div>
+
+            <div className="tbl-text-head-actions">
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                disabled={!rawSource.trim()}
+                onClick={() => void handleCopyHand()}
+              >
+                {copiedRaw ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copiedRaw ? tr('Скопировано', 'Copied') : tr('Копировать', 'Copy')}</span>
+              </button>
+              <button
+                type="button"
+                className="pd-btn xs"
+                data-testid="tbl-back-to-table-btn"
+                onClick={() => setTextOpen(false)}
+              >
+                <ChevronLeft size={12} />
+                <span>{tr('К столу', 'Back to table')}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="tbl-text-body">
+            {textTab === 'raw' && rawSource.trim() ? (
+              <pre className="h2n-raw-pre h2n-raw-pre-full" data-testid="tbl-raw-hh-pre">
+                {rawSource}
+              </pre>
+            ) : (
+              <PlainHandCard
+                hand={hand}
+                unitMode={unitMode}
+                maskNames={maskNames}
+                currentStepIdx={stepIdx}
+                onSelectStep={(idx) => {
+                  onStepChange(idx);
+                  setTextOpen(false);
+                }}
+                onNotify={onNotify}
+              />
+            )}
+          </div>
+        </div>
+      ) : (
+        <>
       {/* Stage with Leather Rail + Felt + Big bulochka.gg Plates & Hole Cards (mouse wheel steps hand!) */}
       <div
         className="tbl-stage"
@@ -1159,6 +1310,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       </div>
         );
       })()}
+        </>
+      )}
     </div>
   );
 };

@@ -58,6 +58,10 @@ pub struct FilterSpec {
     #[serde(default)]
     pub max_bb: Option<f64>,
     #[serde(default)]
+    pub min_level: Option<i16>,
+    #[serde(default)]
+    pub max_level: Option<i16>,
+    #[serde(default)]
     pub min_buyin_cents: Option<i32>,
     #[serde(default)]
     pub max_buyin_cents: Option<i32>,
@@ -423,6 +427,8 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     }
     q.min_bb_units = f.min_bb.map(units_from_f64);
     q.max_bb_units = f.max_bb.map(units_from_f64);
+    q.min_tournament_level = f.min_level;
+    q.max_tournament_level = f.max_level;
     q.min_buyin_cents = f.min_buyin_cents;
     q.max_buyin_cents = f.max_buyin_cents;
     q.only_unknown_buyin = f.only_unknown_buyin;

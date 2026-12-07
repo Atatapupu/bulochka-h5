@@ -3,8 +3,8 @@
 //! strict MTT/SNG NLH PokerStars UTC export, and zero secret exposure to frontend/exports.
 
 use crate::dto::{
-    build_query_filter, resolve_subject_global, strip_windows_unc_prefix_str, FilterSpec,
-    SubjectSpec,
+    build_query_filter, currency_symbol, game_format_str, resolve_subject_global,
+    strip_windows_unc_prefix_str, FilterSpec, SubjectSpec,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_hands::HandDetailResponse;
@@ -459,6 +459,14 @@ pub struct BulochkaEvalPayload {
     pub size_lo: Vec<f64>,
     #[serde(default)]
     pub size_hi: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_room: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tournament_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tournament_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tournament_buyin: Option<String>,
     pub decisions: Vec<BulochkaDecisionDto>,
 }
 
@@ -1356,7 +1364,11 @@ fn build_cabinet_mistake_record(
         if let Some(ch) = canonical.pop() {
             parsed_from_raw = true;
             let parsed_room = Room::from_u8(ch.hand_rec.room_id);
-            room = parsed_room.as_str().to_string();
+            let explicit_room = parse_remote_room(item.room.as_deref())
+                .filter(|r| !matches!(r, Room::Unknown));
+            if explicit_room.is_none() || room.is_empty() {
+                room = parsed_room.as_str().to_string();
+            }
             if !ch.room_hand_id.trim().is_empty() {
                 room_hand_id = ch.room_hand_id.clone();
             }
@@ -3359,6 +3371,10 @@ pub(crate) async fn evaluate_hand_remote_and_save(
         month: prev_month,
         size_lo,
         size_hi,
+        remote_room: None,
+        tournament_id: None,
+        tournament_name: None,
+        tournament_buyin: None,
         decisions,
     };
 
@@ -3941,7 +3957,15 @@ pub async fn get_cabinet_hand(
             let (mut canonical, _) =
                 crate::importer::process_hand_chunk(vec![rec.raw_text.clone()], true, 1);
             if let Some(ch) = canonical.pop() {
-                return crate::handlers_hands::build_hand_detail_from_canonical(&ch, target_nick);
+                let mut detail =
+                    crate::handlers_hands::build_hand_detail_from_canonical(&ch, target_nick)?;
+                enrich_hand_detail_from_bulochka_payload(
+                    &mut detail,
+                    &rec.payload_json,
+                    &rec.room,
+                    &rec.room_hand_id,
+                );
+                return Ok(detail);
             }
         }
 
@@ -3966,11 +3990,18 @@ pub async fn get_cabinet_hand(
                     if let Ok(Some(stored)) = db.get_hand_by_uid(uid) {
                         let target_pid = (!rec.hero_nick.trim().is_empty())
                             .then(|| resolve_hero_pid_in_hand(&db, uid, Some(&rec.hero_nick), 0));
-                        return crate::handlers_hands::build_hand_detail_from_stored(
+                        let mut detail = crate::handlers_hands::build_hand_detail_from_stored(
                             &db,
                             &stored,
                             target_pid,
+                        )?;
+                        enrich_hand_detail_from_bulochka_payload(
+                            &mut detail,
+                            &rec.payload_json,
+                            &rec.room,
+                            &rec.room_hand_id,
                         );
+                        return Ok(detail);
                     }
                 }
             }
@@ -5891,6 +5922,18 @@ fn merge_remote_mistake(map: &mut HashMap<String, ParsedRemoteMistake>, item: Pa
             if cur.payload.month.is_none() {
                 cur.payload.month = item.payload.month.clone();
             }
+            if cur.payload.remote_room.is_none() {
+                cur.payload.remote_room = item.payload.remote_room.clone();
+            }
+            if cur.payload.tournament_id.is_none() {
+                cur.payload.tournament_id = item.payload.tournament_id.clone();
+            }
+            if cur.payload.tournament_name.is_none() {
+                cur.payload.tournament_name = item.payload.tournament_name.clone();
+            }
+            if cur.payload.tournament_buyin.is_none() {
+                cur.payload.tournament_buyin = item.payload.tournament_buyin.clone();
+            }
             cur.done |= item.done;
             cur.starred |= item.starred;
         })
@@ -6070,6 +6113,200 @@ fn persist_remote_mistakes_into_db(
     Ok((matched, unmatched, matched_pairs))
 }
 
+fn clean_bulochka_buyin_str(raw: Option<&str>) -> Option<String> {
+    let owned = pd_parsers::tournament_meta::normalize_currency_mojibake(raw?.trim());
+    let mut s = owned.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let lo = s.to_ascii_lowercase();
+    for iso in [
+        " usdt", " cpcc", " usd", " eur", " gbp", " cny", " rmb", " jpy", " cad", " brl", " rub",
+    ] {
+        if lo.ends_with(iso) {
+            let prefix = s[..s.len() - iso.len()].trim_end();
+            if prefix.contains('$')
+                || prefix.contains('€')
+                || prefix.contains('£')
+                || prefix.contains('¥')
+                || prefix.contains('₮')
+                || prefix.contains('₽')
+            {
+                s = prefix;
+            }
+            break;
+        }
+    }
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.is_empty()
+        || matches!(
+            compact.as_str(),
+            "$0+$0" | "$0.00+$0.00" | "0+0" | "€0+€0" | "0€+0€" | "$0+$0+$0" | "$0.00+$0.00+$0.00"
+        )
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn refine_mtt_format_from_eval(
+    fmt: GameFormat,
+    title: Option<&str>,
+    buyin_raw: Option<&str>,
+    eval: Option<&BulochkaEvalPayload>,
+    id_prefix: &str,
+    has_seat_bounty: bool,
+) -> GameFormat {
+    if fmt != GameFormat::Mtt {
+        return fmt;
+    }
+    let combined = format!("{} {}", title.unwrap_or(""), buyin_raw.unwrap_or(""));
+    let bounty_cents = buyin_raw
+        .map(pd_parsers::tournament_meta::parse_tournament_buyin)
+        .map_or(0, |pb| pb.bounty_pool_cents);
+    let canonical = pd_parsers::tournament_meta::detect_tournament_format_canonical(
+        Room::Unknown,
+        &combined,
+        id_prefix,
+        has_seat_bounty,
+        bounty_cents,
+    );
+    if canonical != GameFormat::Mtt {
+        return canonical;
+    }
+    if let Some(ev) = eval {
+        for d in &ev.decisions {
+            if let Some(ref tt) = d.tournament_type {
+                let lo = tt.trim().to_ascii_lowercase();
+                if lo.contains("mystery") {
+                    return GameFormat::MysteryBounty;
+                }
+                if lo.contains("battle") {
+                    return GameFormat::BattleRoyale;
+                }
+                if lo.contains("pko")
+                    || lo.contains("bounty")
+                    || lo.contains("knockout")
+                    || lo == "ko"
+                {
+                    return GameFormat::Pko;
+                }
+                if lo.contains("sat") {
+                    return GameFormat::Satellite;
+                }
+                if lo.contains("spin") || lo.contains("blast") {
+                    return GameFormat::BlastSpin;
+                }
+                if lo.contains("sng") {
+                    return GameFormat::Sng;
+                }
+            }
+            if d.bounty == Some(true) {
+                return GameFormat::Pko;
+            }
+        }
+    }
+    GameFormat::Mtt
+}
+
+fn fmt_compact_buyin(buyin_cents: i32, cur: Currency) -> String {
+    let amt = (buyin_cents as f64) / 100.0;
+    let sym = if matches!(cur, Currency::Chips) {
+        "$"
+    } else {
+        currency_symbol(cur)
+    };
+    if amt >= 1000.0 || (amt - amt.round()).abs() < 1e-4 {
+        format!("{sym}{amt:.0}")
+    } else {
+        format!("{sym}{amt:.2}")
+    }
+}
+
+pub(crate) fn enrich_hand_detail_from_bulochka_payload(
+    detail: &mut HandDetailResponse,
+    payload_json: &str,
+    fallback_room: &str,
+    fallback_room_hand_id: &str,
+) {
+    if detail.room_hand_id.is_none() {
+        let fb = fallback_room_hand_id.trim();
+        if !fb.is_empty() {
+            detail.room_hand_id = Some(fb.to_string());
+        }
+    }
+
+    let payload_opt = if payload_json.trim().is_empty() {
+        None
+    } else {
+        serde_json::from_str::<BulochkaEvalPayload>(payload_json).ok()
+    };
+
+    if let Some(ref payload) = payload_opt {
+        if detail.tournament_id.is_none() {
+            detail.tournament_id = payload
+                .tournament_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+        }
+        if detail.tournament_buyin_raw.is_none() {
+            detail.tournament_buyin_raw = clean_bulochka_buyin_str(payload.tournament_buyin.as_deref());
+        }
+        if detail.tournament_title.is_none() {
+            detail.tournament_title = pd_parsers::tournament_meta::clean_tournament_display_title(
+                payload.tournament_name.as_deref(),
+                detail.tournament_id.as_deref(),
+                detail.tournament_buyin_raw.as_deref(),
+            );
+        }
+    }
+
+    let cur_room = detail.room.trim().to_ascii_lowercase();
+    if cur_room == "pokerstars" || cur_room == "unknown" || cur_room.is_empty() {
+        let candidate = payload_opt
+            .as_ref()
+            .and_then(|p| p.remote_room.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let fb = fallback_room.trim();
+                (!fb.is_empty()).then_some(fb)
+            });
+        if let Some(r) = parse_remote_room(candidate) {
+            if !matches!(r, Room::Unknown | Room::PokerStars) {
+                detail.room = r.as_str().to_string();
+            }
+        }
+    }
+
+    if detail.format == "mtt" {
+        let has_seat_bounty = detail.flags.is_pko || detail.seats.iter().any(|s| s.bounty > 0.0);
+        let id_prefix: String = detail
+            .room_hand_id
+            .as_deref()
+            .unwrap_or("")
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        let fallback_name = payload_opt.as_ref().and_then(|p| p.tournament_name.as_deref());
+        let upgraded = refine_mtt_format_from_eval(
+            GameFormat::Mtt,
+            detail.tournament_title.as_deref().or(fallback_name),
+            detail.tournament_buyin_raw.as_deref(),
+            payload_opt.as_ref(),
+            &id_prefix,
+            has_seat_bounty,
+        );
+        if upgraded != GameFormat::Mtt {
+            detail.format = game_format_str(upgraded);
+            if matches!(upgraded, GameFormat::Pko | GameFormat::BattleRoyale) {
+                detail.flags.is_pko = true;
+            }
+        }
+    }
+}
+
 fn parse_mistake_item_to_eval(
     item: &serde_json::Value,
     size_lo: &[f64],
@@ -6124,6 +6361,33 @@ fn parse_mistake_item_to_eval(
         .and_then(|x| x.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let tour_obj = item.get("tournament");
+    let tournament_id = tour_obj
+        .and_then(|t| t.get("id"))
+        .and_then(|x| {
+            x.as_str()
+                .map(String::from)
+                .or_else(|| x.as_u64().map(|n| n.to_string()))
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let tournament_name = tour_obj
+        .and_then(|t| t.get("name"))
+        .or_else(|| item.get("tournament_name"))
+        .or_else(|| item.get("tname"))
+        .and_then(|x| x.as_str())
+        .map(|s| {
+            pd_parsers::tournament_meta::normalize_currency_mojibake(s.trim())
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty());
+    let tournament_buyin = clean_bulochka_buyin_str(
+        tour_obj
+            .and_then(|t| t.get("buyin"))
+            .or_else(|| item.get("buyin"))
+            .and_then(|x| x.as_str()),
+    );
 
     let models: Vec<BulochkaModelVoteDto> = item
         .get("models")
@@ -6178,7 +6442,7 @@ fn parse_mistake_item_to_eval(
     let flag_keys: Vec<String> = flag_key.iter().cloned().collect();
     Some(ParsedRemoteMistake {
         hand_id: hid.clone(),
-        room,
+        room: room.clone(),
         hero_nick,
         done,
         starred,
@@ -6191,6 +6455,10 @@ fn parse_mistake_item_to_eval(
             month,
             size_lo: size_lo.to_vec(),
             size_hi: size_hi.to_vec(),
+            remote_room: room,
+            tournament_id,
+            tournament_name,
+            tournament_buyin,
             decisions,
         },
     })
@@ -7042,6 +7310,10 @@ pub struct VychitkaMistakeCardDto {
     pub pot_bb: f64,
     pub reviewed: bool,
     pub starred: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_label: Option<String>,
     pub eval: BulochkaEvalPayload,
 }
 
@@ -7168,6 +7440,58 @@ pub async fn list_vychitka_mistakes(
                 } else {
                     rec.updated_at
                 };
+                let head: String = rec
+                    .raw_text
+                    .lines()
+                    .filter(|l| !l.trim().is_empty())
+                    .take(14)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let room_parsed = parse_remote_room(
+                    eval.remote_room.as_deref().or(Some(rec.room.as_str())),
+                )
+                .unwrap_or(Room::Unknown);
+                let raw_tid = (!head.is_empty())
+                    .then(|| pd_parsers::tournament_meta::extract_tournament_id_from_raw(room_parsed, &head))
+                    .flatten();
+                let tid = eval
+                    .tournament_id
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(raw_tid.as_deref());
+                let bi_raw = (!head.is_empty())
+                    .then(|| pd_parsers::tournament_meta::extract_tournament_buyin_raw_from_raw(room_parsed, &head))
+                    .flatten()
+                    .or_else(|| clean_bulochka_buyin_str(eval.tournament_buyin.as_deref()));
+                let raw_title = (!head.is_empty())
+                    .then(|| pd_parsers::tournament_meta::extract_tournament_title_from_raw(room_parsed, &head))
+                    .flatten();
+                let clean_title = pd_parsers::tournament_meta::clean_tournament_display_title(
+                    eval.tournament_name.as_deref().or(raw_title.as_deref()),
+                    tid,
+                    bi_raw.as_deref(),
+                );
+                let has_seat_bounty = head
+                    .lines()
+                    .any(|l| l.starts_with("Seat ") && l.to_ascii_lowercase().contains("bounty"));
+                let id_prefix: String = rec
+                    .room_hand_id
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect();
+                let fmt = refine_mtt_format_from_eval(
+                    GameFormat::Mtt,
+                    clean_title
+                        .as_deref()
+                        .or(raw_title.as_deref())
+                        .or(eval.tournament_name.as_deref()),
+                    bi_raw.as_deref(),
+                    Some(&eval),
+                    &id_prefix,
+                    has_seat_bounty,
+                );
+                let card_format = Some(game_format_str(fmt).to_string());
+                let tournament_label = clean_title.or(bi_raw);
                 items.push(VychitkaMistakeCardDto {
                     hand_uid: 0,
                     cabinet_hand_id: Some(rec.remote_hand_id),
@@ -7192,6 +7516,8 @@ pub async fn list_vychitka_mistakes(
                     pot_bb: focus_dec.map(|d| d.pot_bb).unwrap_or(0.0),
                     reviewed: rec.reviewed,
                     starred: rec.starred,
+                    format: card_format,
+                    tournament_label,
                     eval,
                 });
             }
@@ -7315,6 +7641,37 @@ pub async fn list_vychitka_mistakes(
                     ("Hero".to_string(), String::new(), Vec::new(), Vec::new(), 0.0, rec.updated_at)
                 };
 
+            let (card_format, tournament_label) = if let Some((ref h, _)) = summary_opt {
+                let raw_fmt = GameFormat::from_u8(h.format);
+                let bi_raw = clean_bulochka_buyin_str(eval.tournament_buyin.as_deref());
+                let fmt = refine_mtt_format_from_eval(
+                    raw_fmt,
+                    eval.tournament_name.as_deref(),
+                    bi_raw.as_deref(),
+                    Some(&eval),
+                    "",
+                    (h.flags & hand_flags::HAS_PKO) != 0 || h.bounty_pool_cents > 0,
+                );
+                let clean_title = pd_parsers::tournament_meta::clean_tournament_display_title(
+                    eval.tournament_name.as_deref(),
+                    eval.tournament_id.as_deref(),
+                    bi_raw.as_deref(),
+                );
+                let label = clean_title.or(bi_raw).or_else(|| {
+                    (fmt.is_tournament() && h.buyin_is_known() && h.buyin_cents > 0)
+                        .then(|| fmt_compact_buyin(h.buyin_cents, Currency::from_u8(h.buyin_currency)))
+                });
+                (Some(game_format_str(fmt).to_string()), label)
+            } else {
+                let bi_raw = clean_bulochka_buyin_str(eval.tournament_buyin.as_deref());
+                let clean_title = pd_parsers::tournament_meta::clean_tournament_display_title(
+                    eval.tournament_name.as_deref(),
+                    eval.tournament_id.as_deref(),
+                    bi_raw.as_deref(),
+                );
+                (None, clean_title.or(bi_raw))
+            };
+
             let focus_dec = eval
                 .decisions
                 .iter()
@@ -7344,6 +7701,8 @@ pub async fn list_vychitka_mistakes(
                 pot_bb: focus_dec.map(|d| d.pot_bb).unwrap_or(0.0),
                 reviewed: rec.reviewed,
                 starred: rec.starred,
+                format: card_format,
+                tournament_label,
                 eval,
             });
         }
@@ -10447,9 +10806,15 @@ fn parse_eval_page_into_cabinet(
                 .as_ref()
                 .map(|p| p.flag_keys.clone())
                 .unwrap_or_default(),
-            month: ex_payload.and_then(|p| p.month),
+            month: ex_payload.as_ref().and_then(|p| p.month.clone()),
             size_lo,
             size_hi,
+            remote_room: room_raw
+                .map(String::from)
+                .or_else(|| ex_payload.as_ref().and_then(|p| p.remote_room.clone())),
+            tournament_id: ex_payload.as_ref().and_then(|p| p.tournament_id.clone()),
+            tournament_name: ex_payload.as_ref().and_then(|p| p.tournament_name.clone()),
+            tournament_buyin: ex_payload.and_then(|p| p.tournament_buyin),
             decisions,
         };
         let eval_rec = build_eval_record(0, 0, &payload)?;
@@ -11440,6 +11805,7 @@ struct LoadedStudyHand {
     hole_cards: String,
     raw_text: String,
     dedup_key: u64,
+    room: String,
     room_hand_id: String,
     timestamp_utc: i64,
     source_db_path: String,
@@ -11506,6 +11872,17 @@ fn load_global_study_hand_inner(
         .filter(|&k| k != 0)
         .or_else(|| set_hand_opt.as_ref().map(|h| h.dedup_key))
         .unwrap_or(0);
+    let room = eval_opt
+        .as_ref()
+        .map(|e| e.room.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            set_hand_opt
+                .as_ref()
+                .map(|h| h.room.clone())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or_default();
     let room_hand_id = eval_opt
         .as_ref()
         .map(|e| e.room_hand_id.clone())
@@ -11596,6 +11973,7 @@ fn load_global_study_hand_inner(
         hole_cards,
         raw_text,
         dedup_key,
+        room,
         room_hand_id,
         timestamp_utc,
         source_db_path,
@@ -11656,7 +12034,15 @@ pub async fn get_study_hand(
                         }
                     }
                 }
-                return crate::handlers_hands::build_hand_detail_from_canonical(&ch, target_nick);
+                let mut detail =
+                    crate::handlers_hands::build_hand_detail_from_canonical(&ch, target_nick)?;
+                enrich_hand_detail_from_bulochka_payload(
+                    &mut detail,
+                    loaded.fallback_payload_json.as_deref().unwrap_or(""),
+                    &loaded.room,
+                    &loaded.room_hand_id,
+                );
+                return Ok(detail);
             }
         }
 
@@ -11686,11 +12072,18 @@ pub async fn get_study_hand(
                         let target_pid = target_nick
                             .map(|tn| resolve_hero_pid_in_hand(&db, uid, Some(tn), loaded.hero_player_id))
                             .or((loaded.hero_player_id > 0).then_some(loaded.hero_player_id));
-                        return crate::handlers_hands::build_hand_detail_from_stored(
+                        let mut detail = crate::handlers_hands::build_hand_detail_from_stored(
                             &db,
                             &stored,
                             target_pid,
+                        )?;
+                        enrich_hand_detail_from_bulochka_payload(
+                            &mut detail,
+                            loaded.fallback_payload_json.as_deref().unwrap_or(""),
+                            &loaded.room,
+                            &loaded.room_hand_id,
                         );
+                        return Ok(detail);
                     }
                 }
             }
@@ -12335,5 +12728,140 @@ Seat 3: Hero 123 (big blind) folded on the Flop";
             ..stored_escape
         };
         assert!(is_supported_mtt_nlh_stored(&stored_valid_wmx_mtt));
+    }
+
+    #[test]
+    fn v5071_tournament_metadata_extraction_and_enrichment() {
+        // 1. `parse_mistake_item_to_eval` extracts tournament.{id, name, buyin} and room
+        let item = serde_json::json!({
+            "hand_id": "TM482910234",
+            "room": "GGPoker",
+            "played_at": "2026-11-13 20:36 MSK",
+            "tournament": {
+                "id": "887766",
+                "name": "Bounty Hunters Daily Main $54",
+                "buyin": "$25+$25+$4 USD"
+            },
+            "spot": { "street": "flop", "pot_bb": 6.5, "to_call_bb": 0.0 },
+            "zone": "<10%",
+            "hero_action": "check",
+            "models_consensus": "raise",
+            "tournament_type": "mtt",
+            "bounty": true,
+            "models": []
+        });
+        let parsed = parse_mistake_item_to_eval(&item, &[], &[]).expect("parsed remote mistake");
+        assert_eq!(parsed.room.as_deref(), Some("GGPoker"));
+        assert_eq!(parsed.payload.remote_room.as_deref(), Some("GGPoker"));
+        assert_eq!(parsed.payload.tournament_id.as_deref(), Some("887766"));
+        assert_eq!(
+            parsed.payload.tournament_name.as_deref(),
+            Some("Bounty Hunters Daily Main $54")
+        );
+        assert_eq!(parsed.payload.tournament_buyin.as_deref(), Some("$25+$25+$4"));
+
+        // 2. Canonical HandDetail builds accurate metadata for PS PKO, GG PKO, GG Mystery & Freezeout
+        let ps_pko_hh = "\
+PokerStars Hand #746658986548: Tournament #991122334, $9.72+$9.72+$2.16 USD Hold'em No Limit - Level I (200/400) - 2026/11/13 17:36:00 UTC
+Table '991122334 12' 6-max Seat #1 is the button
+Seat 1: Hero (24500 in chips, $9.72 bounty)
+Seat 2: Villain (24000 in chips, $9.72 bounty)
+Hero: posts the ante 50
+Villain: posts the ante 50
+Hero: posts small blind 200
+Villain: posts big blind 400
+*** HOLE CARDS ***
+Dealt to Hero [Kh Qc]
+Hero: folds
+Uncalled bet (200) returned to Villain
+Villain collected 500 from pot
+*** SUMMARY ***
+Total pot 500 | Rake 0";
+        let (mut ch_ps, _) = crate::importer::process_hand_chunk(vec![ps_pko_hh.into()], true, 1);
+        let d_ps = crate::handlers_hands::build_hand_detail_from_canonical(
+            &ch_ps.pop().expect("PS PKO hand"),
+            Some("Hero"),
+        )
+        .expect("PS PKO detail");
+        assert_eq!(d_ps.room_hand_id.as_deref(), Some("746658986548"));
+        assert_eq!(d_ps.tournament_id.as_deref(), Some("991122334"));
+        assert_eq!(d_ps.tournament_title, None);
+        assert_eq!(d_ps.tournament_buyin_raw.as_deref(), Some("$9.72+$9.72+$2.16"));
+        assert_eq!(d_ps.tournament_level, 1);
+        assert_eq!(d_ps.format, "pko");
+        assert!(d_ps.flags.is_pko);
+
+        let gg_mys_hh = "\
+Poker Hand #TM482910999: Tournament #776655, Mystery Bounty Main Event $108 Hold'em No Limit - Level8(500/1000) - 2026/11/13 17:36:00
+Table '12' 6-max Seat #1 is the button
+Seat 1: Hero (50000 in chips)
+Seat 2: Villain (50000 in chips)
+Hero: posts the ante 100
+Villain: posts the ante 100
+Hero: posts small blind 500
+Villain: posts big blind 1000
+*** HOLE CARDS ***
+Dealt to Hero [Ah Kd]
+Hero: folds
+Uncalled bet (500) returned to Villain
+Villain collected 1200 from pot
+*** SUMMARY ***
+Total pot 1200 | Rake 0";
+        let (mut ch_mys, _) = crate::importer::process_hand_chunk(vec![gg_mys_hh.into()], true, 1);
+        let d_mys = crate::handlers_hands::build_hand_detail_from_canonical(
+            &ch_mys.pop().expect("GG Mystery hand"),
+            Some("Hero"),
+        )
+        .expect("GG Mystery detail");
+        assert_eq!(d_mys.room_hand_id.as_deref(), Some("TM482910999"));
+        assert_eq!(d_mys.tournament_id.as_deref(), Some("776655"));
+        assert_eq!(d_mys.tournament_title.as_deref(), Some("Mystery Bounty Main Event $108"));
+        assert_eq!(d_mys.tournament_level, 8);
+        assert_eq!(d_mys.format, "mystery_bounty");
+
+        let ps_free_hh = "\
+PokerStars Hand #1122334455: Tournament #334455, $10+$1 USD Hold'em No Limit - Level IV (150/300) - 2026/11/13 17:36:00 UTC
+Table '334455 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 150
+Villain: posts big blind 300
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: folds
+Uncalled bet (150) returned to Villain
+Villain collected 300 from pot
+*** SUMMARY ***
+Total pot 300 | Rake 0";
+        let (mut ch_free, _) = crate::importer::process_hand_chunk(vec![ps_free_hh.into()], true, 1);
+        let mut d_free = crate::handlers_hands::build_hand_detail_from_canonical(
+            &ch_free.pop().expect("PS Freezeout hand"),
+            Some("Hero"),
+        )
+        .expect("PS Freezeout detail");
+        assert_eq!(d_free.tournament_buyin_raw.as_deref(), Some("$10+$1"));
+        assert_eq!(d_free.tournament_level, 4);
+        assert_eq!(d_free.format, "mtt");
+
+        // 3. `enrich_hand_detail_from_bulochka_payload` upgrades generic converted PS hand with real room + title + Mystery/PKO
+        d_free.tournament_buyin_raw = None;
+        let payload_json = serde_json::to_string(&parsed.payload).expect("serialize payload");
+        enrich_hand_detail_from_bulochka_payload(&mut d_free, &payload_json, "GGPoker", "TM482910234");
+        assert_eq!(d_free.room, "ggpoker");
+        assert_eq!(d_free.tournament_title.as_deref(), Some("Bounty Hunters Daily Main $54"));
+        assert_eq!(d_free.format, "pko");
+        assert!(d_free.flags.is_pko);
+
+        let mut d_mys_up = d_free;
+        d_mys_up.format = "mtt";
+        d_mys_up.flags.is_pko = false;
+        d_mys_up.tournament_title = None;
+        let mut mys_payload = parsed.payload;
+        mys_payload.tournament_name = Some("Mystery Millions $215".into());
+        mys_payload.decisions[0].tournament_type = Some("mystery".into());
+        let mys_json = serde_json::to_string(&mys_payload).expect("serialize mys payload");
+        enrich_hand_detail_from_bulochka_payload(&mut d_mys_up, &mys_json, "", "");
+        assert_eq!(d_mys_up.format, "mystery_bounty");
+        assert_eq!(d_mys_up.tournament_title.as_deref(), Some("Mystery Millions $215"));
     }
 }

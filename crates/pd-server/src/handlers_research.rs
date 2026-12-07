@@ -1817,6 +1817,10 @@ pub struct PotsReportRequest {
     #[serde(default)]
     pub max_stack_bb: Option<f64>,
     #[serde(default)]
+    pub min_stage_x: Option<f64>,
+    #[serde(default)]
+    pub max_stage_x: Option<f64>,
+    #[serde(default)]
     pub stack_edges_bb: Option<Vec<f64>>,
     #[serde(default)]
     pub min_pot_bb: Option<f64>,
@@ -1914,6 +1918,8 @@ fn pots_report_cache_key(
             spec.stack_basis,
             spec.min_stack_bb,
             spec.max_stack_bb,
+            spec.min_stage_x,
+            spec.max_stage_x,
             spec.min_pot_bb,
             spec.max_pot_bb,
         ),
@@ -1987,6 +1993,8 @@ pub async fn compute_pots_report(
             stack_basis: req.stack_basis,
             min_stack_bb: req.min_stack_bb,
             max_stack_bb: req.max_stack_bb,
+            min_stage_x: req.min_stage_x,
+            max_stage_x: req.max_stage_x,
             min_pot_bb: req.min_pot_bb,
             max_pot_bb: req.max_pot_bb,
             net_scope: req.net_scope,
@@ -2150,6 +2158,8 @@ pub async fn compute_pots_report(
                 "stack_basis": req.stack_basis,
                 "min_stack_bb": req.min_stack_bb,
                 "max_stack_bb": req.max_stack_bb,
+                "min_stage_x": req.min_stage_x,
+                "max_stage_x": req.max_stage_x,
                 "stack_edges_bb": report.stack_edges_bb,
                 "min_pot_bb": req.min_pot_bb,
                 "max_pot_bb": req.max_pot_bb,
@@ -2256,6 +2266,8 @@ fn build_pot_report_spec_for_hands(r: &PotsReportRequest) -> ApiResult<PotReport
         stack_basis: r.stack_basis,
         min_stack_bb: r.min_stack_bb,
         max_stack_bb: r.max_stack_bb,
+        min_stage_x: r.min_stage_x,
+        max_stage_x: r.max_stage_x,
         min_pot_bb: r.min_pot_bb,
         max_pot_bb: r.max_pot_bb,
         net_scope: r.net_scope,

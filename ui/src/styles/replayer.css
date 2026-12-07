@@ -386,6 +386,18 @@
   gap: 8px;
 }
 
+.h2n-top-tourney {
+  font-size: 12.5px;
+  color: var(--text);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+.h2n-top-tourney b {
+  font-weight: 650;
+  color: var(--text-strong);
+}
+
 .h2n-top-line2 {
   font-size: 12.5px;
   color: var(--dim);
@@ -683,6 +695,198 @@
   container-type: inline-size;
 }
 
+.tbl-context-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  min-height: 34px;
+  padding: 5px 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.tbl-context-info {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.tbl-fmt-badge,
+.vy-fmt-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex: none;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  color: var(--dim);
+}
+
+.tbl-fmt-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex: none;
+}
+
+.tbl-fmt-badge[data-felt="standard"],
+.vy-fmt-tag[data-felt="standard"] {
+  background: var(--hero-bg);
+  border-color: var(--hero-border);
+  color: var(--hero);
+}
+
+.tbl-fmt-badge[data-felt="standard"] .tbl-fmt-dot {
+  background: var(--felt-1);
+}
+
+.tbl-fmt-badge[data-felt="pko"],
+.vy-fmt-tag[data-felt="pko"] {
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+  color: var(--a-allin);
+}
+
+.tbl-fmt-badge[data-felt="pko"] .tbl-fmt-dot {
+  background: var(--felt-pko-1);
+}
+
+.tbl-fmt-badge[data-felt="mystery"],
+.vy-fmt-tag[data-felt="mystery"] {
+  background: color-mix(in srgb, var(--felt-mystery-1) 20%, transparent);
+  border-color: color-mix(in srgb, var(--felt-mystery-1) 55%, transparent);
+  color: color-mix(in srgb, var(--felt-mystery-1) 42%, var(--text-strong));
+}
+
+:root[data-theme="light"] .tbl-fmt-badge[data-felt="mystery"],
+:root[data-theme="light"] .vy-fmt-tag[data-felt="mystery"] {
+  background: color-mix(in srgb, var(--felt-mystery-1) 12%, transparent);
+  border-color: color-mix(in srgb, var(--felt-mystery-1) 42%, transparent);
+  color: color-mix(in srgb, var(--felt-mystery-1) 82%, var(--text-strong));
+}
+
+.tbl-fmt-badge[data-felt="mystery"] .tbl-fmt-dot {
+  background: var(--felt-mystery-1);
+}
+
+.tbl-context-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-strong);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+
+.tbl-context-buyin {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  flex: none;
+}
+
+.tbl-context-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  font-size: 11.5px;
+  color: var(--dim);
+  white-space: nowrap;
+  flex: none;
+  min-width: 0;
+}
+
+.tbl-context-meta > span + span::before {
+  content: '·';
+  margin: 0 5px;
+  color: var(--faint);
+  opacity: 0.7;
+}
+
+.tbl-context-room {
+  color: var(--text);
+  font-weight: 560;
+}
+
+.tbl-context-date {
+  color: var(--faint);
+}
+
+.tbl-context-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.tbl-text-pane {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface-code);
+}
+
+.tbl-text-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.tbl-text-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.tbl-text-body {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.tbl-text-body .h2n-card-wrap {
+  max-width: none;
+  height: 100%;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.tbl-text-body .h2n-card-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .tbl-subbar {
   padding: 7px 14px;
   background: var(--surface-sub);
@@ -695,13 +899,6 @@
   flex: none;
 }
 
-.tbl-subbar.with-meta {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 8px 12px;
-}
-
 .tbl-subbar-left {
   display: inline-flex;
   align-items: center;
@@ -709,65 +906,21 @@
   flex: none;
 }
 
-.tbl-meta-pill {
-  justify-self: center;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  max-width: 100%;
-  min-width: 0;
-  padding: 3px 11px;
-  border-radius: 999px;
-  background: var(--panel);
-  border: 1px solid var(--line-2);
-  font-size: 12px;
-  line-height: 1.25;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tbl-meta-blinds {
-  color: var(--text-strong);
-  font-weight: 720;
-  letter-spacing: 0.01em;
-}
-
-.tbl-meta-dot {
-  color: var(--faint);
-  opacity: 0.7;
-}
-
-.tbl-meta-room {
-  color: var(--dim);
-  font-weight: 560;
-}
-
-.tbl-meta-date {
-  color: var(--faint);
-  font-size: 11.5px;
-}
-
 @container tblwrap (max-width: 780px) {
-  .tbl-meta-date {
+  .tbl-context-date {
     display: none;
   }
 }
 
-@container tblwrap (max-width: 760px) {
-  .tbl-subbar.with-meta {
-    display: flex;
+@container tblwrap (max-width: 640px) {
+  .tbl-context-bar {
     flex-wrap: wrap;
-    justify-content: space-between;
+    padding: 5px 10px;
+    gap: 5px 8px;
   }
-  .tbl-meta-pill {
-    order: 2;
-    flex: 0 1 auto;
+  .tbl-context-actions {
     margin-left: auto;
   }
-}
-
-@container tblwrap (max-width: 640px) {
   .tbl-metric-pills {
     order: 3;
     flex-basis: 100%;
@@ -776,6 +929,16 @@
 }
 
 @container tblwrap (max-width: 540px) {
+  .tbl-context-bar {
+    padding: 5px 8px;
+  }
+  .tbl-context-info {
+    flex-wrap: wrap;
+    gap: 4px 6px;
+  }
+  .tbl-context-title {
+    flex: 1 1 140px;
+  }
   .tbl-subbar {
     padding: 5px 8px;
     gap: 4px 6px;
@@ -786,10 +949,6 @@
   .tbl-metric {
     padding: 2px 7px;
     font-size: 11.5px;
-  }
-  .tbl-meta-pill {
-    font-size: 11px;
-    padding: 2px 8px;
   }
 }
 

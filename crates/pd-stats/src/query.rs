@@ -270,7 +270,7 @@ pub enum AllInMode {
     H2n15Bb,
 }
 
-const ALL_TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
+pub(crate) const ALL_TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
     | (1u32 << (GameFormat::Pko as u32))
     | (1u32 << (GameFormat::MysteryBounty as u32))
     | (1u32 << (GameFormat::BlastSpin as u32))
@@ -347,6 +347,11 @@ pub struct QueryFilter {
     pub min_bb_units: Option<Units>,
     #[serde(default)]
     pub max_bb_units: Option<Units>,
+    /// Tournament blind level range on `HandRec::tournament_level` (matches only tournaments with `tournament_level > 0`).
+    #[serde(default)]
+    pub min_tournament_level: Option<i16>,
+    #[serde(default)]
+    pub max_tournament_level: Option<i16>,
     /// Tournament buy-in range in USD-equivalent cents (`HandRec::buyin_usd_cents()`).
     #[serde(default)]
     pub min_buyin_cents: Option<i32>,
@@ -431,6 +436,16 @@ impl QueryFilter {
         self
     }
 
+    pub fn with_tournament_level_range(
+        mut self,
+        min_lvl: Option<i16>,
+        max_lvl: Option<i16>,
+    ) -> Self {
+        self.min_tournament_level = min_lvl;
+        self.max_tournament_level = max_lvl;
+        self
+    }
+
     pub fn with_buyin_range(
         mut self,
         min_buyin_cents: Option<i32>,
@@ -490,6 +505,8 @@ impl QueryFilter {
             && self.game_formats.is_empty()
             && self.min_bb_units.is_none()
             && self.max_bb_units.is_none()
+            && self.min_tournament_level.is_none()
+            && self.max_tournament_level.is_none()
             && self.min_buyin_cents.is_none()
             && self.max_buyin_cents.is_none()
             && !self.only_unknown_buyin
@@ -579,6 +596,10 @@ impl QueryFilter {
             pos_mask,
             min_bb_units: self.min_bb_units,
             max_bb_units: self.max_bb_units,
+            min_tournament_level: self.min_tournament_level,
+            max_tournament_level: self.max_tournament_level,
+            has_level_filter: self.min_tournament_level.is_some()
+                || self.max_tournament_level.is_some(),
             min_buyin_cents: self.min_buyin_cents,
             max_buyin_cents: self.max_buyin_cents,
             only_unknown_buyin: self.only_unknown_buyin,
@@ -630,6 +651,9 @@ pub struct CompiledFilter {
     pub pos_mask: u16,
     pub min_bb_units: Option<Units>,
     pub max_bb_units: Option<Units>,
+    pub min_tournament_level: Option<i16>,
+    pub max_tournament_level: Option<i16>,
+    pub has_level_filter: bool,
     pub min_buyin_cents: Option<i32>,
     pub max_buyin_cents: Option<i32>,
     pub only_unknown_buyin: bool,
@@ -669,7 +693,7 @@ impl CompiledFilter {
         if self.format_mask != 0 && (hdr.format_mask & self.format_mask) == 0 {
             return false;
         }
-        if self.has_buyin_filter
+        if (self.has_buyin_filter || self.has_level_filter)
             && hdr.format_mask != 0
             && (hdr.format_mask & ALL_TOURNEY_FORMAT_MASK) == 0
         {
@@ -733,6 +757,24 @@ impl CompiledFilter {
         true
     }
 
+    #[inline]
+    fn matches_level_filter(&self, hand: &HandRec) -> bool {
+        if !GameFormat::from_u8(hand.format).is_tournament() || hand.tournament_level <= 0 {
+            return false;
+        }
+        if let Some(min_lvl) = self.min_tournament_level {
+            if hand.tournament_level < min_lvl {
+                return false;
+            }
+        }
+        if let Some(max_lvl) = self.max_tournament_level {
+            if hand.tournament_level > max_lvl {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Hand-header-only predicate check (room, game, format, stakes, time, table/player counts, board & hand flags).
     #[inline]
     pub fn matches_hand_header(&self, hand: &HandRec) -> bool {
@@ -759,6 +801,9 @@ impl CompiledFilter {
             }
         }
         if self.has_buyin_filter && !self.matches_buyin_filter(hand) {
+            return false;
+        }
+        if self.has_level_filter && !self.matches_level_filter(hand) {
             return false;
         }
         if let Some(min_ts) = self.min_timestamp_utc {
@@ -850,6 +895,9 @@ impl CompiledFilter {
             }
         }
         if self.has_buyin_filter && !self.matches_buyin_filter(hand) {
+            return false;
+        }
+        if self.has_level_filter && !self.matches_level_filter(hand) {
             return false;
         }
         if let Some(min_ts) = self.min_timestamp_utc {

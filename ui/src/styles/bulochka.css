@@ -847,6 +847,12 @@
   opacity: 0.7;
 }
 
+.vy-fmt-tag {
+  padding: 1px 5px;
+  font-size: 9.5px;
+  line-height: 1.25;
+}
+
 .vy-detail-pane {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(300px, 370px);
@@ -957,6 +963,11 @@
   .vy-detail-pane .tbl-stage {
     flex: none;
     min-height: 310px;
+  }
+  .vy-detail-pane .tbl-text-pane {
+    flex: none;
+    min-height: 320px;
+    max-height: 520px;
   }
   .vy-detail-pane .bul-panel {
     flex: none;
@@ -1484,6 +1495,11 @@
   .bul-study-main .tbl-stage {
     flex: none;
     min-height: 310px;
+  }
+  .bul-study-main .tbl-text-pane {
+    flex: none;
+    min-height: 320px;
+    max-height: 520px;
   }
   .bul-study-main .vy-detail-pane .bul-panel {
     flex: none;

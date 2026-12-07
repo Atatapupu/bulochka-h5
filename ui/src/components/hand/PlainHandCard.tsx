@@ -19,6 +19,12 @@ import {
   ruPlural,
   streetLabelRu,
 } from '../../utils/format';
+import {
+  buildHandContextMeta,
+  copyHandRawToClipboard,
+  getHandIdentityKey,
+  getHandRawSource,
+} from '../../utils/handText';
 import { CardRow } from '../CardTile';
 
 interface PlainHandCardProps {
@@ -45,12 +51,14 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
+  const handIdentityKey = useMemo(() => getHandIdentityKey(hand), [hand]);
   const [copiedKey, setCopiedKey] = useState<'raw' | 'png' | null>(null);
   const [showRaw, setShowRaw] = useState(false);
 
   useEffect(() => {
     setShowRaw(false);
-  }, [hand.hand_uid]);
+    setCopiedKey(null);
+  }, [handIdentityKey]);
   const playersWord = (n: number) =>
     lang === 'en' ? (n === 1 ? 'player' : 'players') : ruPlural(n, 'игрок', 'игрока', 'игроков');
   const foldsWord = (n: number) =>
@@ -93,6 +101,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         : '$';
   const fmtBounty = (b: number) => `${bountySym}${b.toFixed(2)}`;
 
+  const contextMeta = useMemo(() => buildHandContextMeta(hand, lang), [hand, lang]);
   const stakesHeader = `${hand.sb}/${hand.bb}${hand.ante > 0 ? ` (ante ${hand.ante})` : ''} ${gameTypeLabel(hand.game_type)}`;
 
   const fmtAmt = (cash: number, bb: number) =>
@@ -150,29 +159,13 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
     return parts.join(' ');
   };
 
-  const copyText = async (text: string, which: 'raw') => {
-    let ok = false;
-    try {
-      await navigator.clipboard.writeText(text);
-      ok = true;
-    } catch {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        ta.style.top = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        ok = document.execCommand('copy');
-        document.body.removeChild(ta);
-      } catch {
-        ok = false;
-      }
-    }
+  const rawSource = useMemo(() => getHandRawSource(hand), [hand]);
+
+  const handleCopySource = async () => {
+    if (!rawSource.trim()) return;
+    const ok = await copyHandRawToClipboard(hand);
     if (ok) {
-      setCopiedKey(which);
+      setCopiedKey('raw');
       onNotify?.('good', tr('Исходник раздачи скопирован', 'Hand history copied'));
       window.setTimeout(() => setCopiedKey(null), 1600);
     } else {
@@ -186,17 +179,6 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
 
   const rakeBb = hand.bb > 0 ? hand.rake / hand.bb : 0;
   const splashBb = hand.bb > 0 ? hand.splash / hand.bb : 0;
-
-  const rawSource =
-    hand.raw_text && hand.raw_text.trim().length > 0
-      ? hand.raw_text
-      : (hand.export_hh ?? '');
-
-  const handleCopySource = () => {
-    if (!rawSource.trim()) return;
-    const crlf = rawSource.replace(/\r?\n/g, '\r\n');
-    void copyText(crlf, 'raw');
-  };
 
   const encodeUint8Base64 = (bytes: Uint8Array | Uint8ClampedArray): string => {
     let bin = '';
@@ -386,13 +368,35 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
         <div className="h2n-top">
           <div className="h2n-top-line1">
             <span>{stakesHeader}</span>
+            {contextMeta.isTournament && contextMeta.formatBadge ? (
+              <span
+                className="tbl-fmt-badge"
+                data-felt={contextMeta.feltVariant}
+                title={contextMeta.formatTooltip}
+              >
+                <i className="tbl-fmt-dot" aria-hidden="true" />
+                {contextMeta.formatBadge}
+              </span>
+            ) : null}
           </div>
+          {contextMeta.isTournament &&
+          (hand.tournament_title || hand.tournament_buyin_raw || contextMeta.buyinSuffix) ? (
+            <div className="h2n-top-tourney" title={contextMeta.fullTooltip}>
+              {hand.tournament_title ? <b>{hand.tournament_title}</b> : null}
+              {hand.tournament_title && contextMeta.buyinSuffix ? (
+                <span> · {contextMeta.buyinSuffix}</span>
+              ) : !hand.tournament_title && hand.tournament_buyin_raw ? (
+                <b>{hand.tournament_buyin_raw}</b>
+              ) : null}
+            </div>
+          ) : null}
           <div className="h2n-top-line2">
             {hand.n_players} {playersWord(hand.n_players)},{' '}
             {fmtDate(hand.timestamp_utc, true, lang)}, {roomLabel(hand.room)}
+            {contextMeta.levelText ? ` · ${contextMeta.levelText}` : ''}
             {hand.flags.is_two_boards ? tr(' · 2 борда', ' · 2 Boards') : hand.flags.is_rit ? ' · RIT' : ''}
             {hand.flags.is_bomb_pot ? ' · Bomb Pot' : ''}
-            {hand.flags.is_pko ? ' · PKO' : ''}
+            {hand.flags.is_pko && !contextMeta.isTournament ? ' · PKO' : ''}
           </div>
         </div>
 

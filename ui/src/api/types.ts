@@ -89,6 +89,8 @@ export interface FilterSpec {
   game_formats?: GameFormat[];
   min_bb?: number | null;
   max_bb?: number | null;
+  min_level?: number | null;
+  max_level?: number | null;
   min_buyin_cents?: number | null;
   max_buyin_cents?: number | null;
   only_unknown_buyin?: boolean;
@@ -1484,6 +1486,7 @@ export interface PlainAllinEvDto {
 
 export interface HandDetailResponse {
   hand_uid: number;
+  room_hand_id?: string | null;
   room: Room;
   game_type: GameType;
   format: GameFormat;
@@ -1503,6 +1506,10 @@ export interface HandDetailResponse {
   buyin_currency_symbol?: string;
   buyin_usd_cents?: number;
   buyin_known?: boolean;
+  tournament_id?: string | null;
+  tournament_title?: string | null;
+  tournament_buyin_raw?: string | null;
+  tournament_level?: number;
   rake: number;
   splash: number;
   total_pot: number;
@@ -1774,6 +1781,8 @@ export interface PotsReportRequest {
   stack_basis?: PotReportStackBasis;
   min_stack_bb?: number | null;
   max_stack_bb?: number | null;
+  min_stage_x?: number | null;
+  max_stage_x?: number | null;
   stack_edges_bb?: number[];
   min_pot_bb?: number | null;
   max_pot_bb?: number | null;
@@ -2269,6 +2278,10 @@ export interface BulochkaEvalPayload {
   source: 'evaluate' | 'vychitka' | string;
   size_lo: number[];
   size_hi: number[];
+  remote_room?: string | null;
+  tournament_id?: string | null;
+  tournament_name?: string | null;
+  tournament_buyin?: string | null;
   decisions: BulochkaDecisionDto[];
 }
 
@@ -2449,6 +2462,8 @@ export interface VychitkaMistakeCardDto {
   pot_bb: number;
   reviewed: boolean;
   starred: boolean;
+  format?: string | null;
+  tournament_label?: string | null;
   eval: BulochkaEvalPayload;
 }
 

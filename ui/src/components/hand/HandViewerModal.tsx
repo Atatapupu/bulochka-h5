@@ -10,7 +10,16 @@ import type {
   HandPreviewItemDto,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { actionColor, actionLabelRu, fmtBuyin, fmtInt, fmtSignedBb } from '../../utils/format';
+import {
+  actionColor,
+  actionLabelRu,
+  feltVariantForFormat,
+  fmtBuyin,
+  fmtInt,
+  fmtSignedBb,
+  isTournamentFormatKey,
+} from '../../utils/format';
+import { feltLegendHint, formatBadgeShort } from '../../utils/handText';
 import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
@@ -490,9 +499,20 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           ) : null}
           <span>{tr('Просмотр раздачи', 'Hand Viewer')}</span>
           {handUid != null ? <span className="pd-badge gold">#{handUid}</span> : null}
+          {hand && isTournamentFormatKey(hand.format) ? (
+            <span
+              className="tbl-fmt-badge"
+              data-felt={feltVariantForFormat(hand.format)}
+              title={feltLegendHint(hand.format, lang)}
+            >
+              <i className="tbl-fmt-dot" aria-hidden="true" />
+              {formatBadgeShort(hand.format, lang)}
+            </span>
+          ) : null}
           {hand?.buyin_known ? (
             <span className="pd-badge" data-testid="hand-viewer-buyin-badge">
-              {fmtBuyin(hand.buyin_cents, hand.buyin_currency, hand.buyin_known, hand.buyin_usd_cents, lang)}
+              {hand.tournament_buyin_raw?.trim() ||
+                fmtBuyin(hand.buyin_cents, hand.buyin_currency, hand.buyin_known, hand.buyin_usd_cents, lang)}
             </span>
           ) : null}
           {loading && hand != null ? <span className="pop-eval-dot" aria-label={tr('Загрузка…', 'Loading…')} /> : null}
@@ -929,6 +949,8 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   maskNames={maskNames}
                   onMaskNamesChange={setMaskNames}
                   showTableMeta={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
+                  showHandActions={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
+                  onNotify={onNotify}
                   canBookmark
                   handNav={
                     hasList && currentListIndex >= 0

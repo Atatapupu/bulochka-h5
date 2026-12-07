@@ -466,6 +466,8 @@ export const DetachedHandWindow: React.FC = () => {
                 maskNames={maskNames}
                 onMaskNamesChange={setMaskNames}
                 showTableMeta={mode === 'table'}
+                showHandActions={mode === 'table'}
+                onNotify={notify}
                 handNav={
                   hasList && idx >= 0
                     ? {

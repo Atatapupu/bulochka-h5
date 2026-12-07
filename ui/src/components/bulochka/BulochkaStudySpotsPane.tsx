@@ -1060,6 +1060,9 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                     onUnitModeChange={setUnitMode}
                     maskNames={maskNames}
                     onMaskNamesChange={setMaskNames}
+                    showTableMeta
+                    showHandActions
+                    onNotify={onNotify}
                   />
                 ) : (
                   <div className="pd-empty" style={{ margin: 'auto' }}>

@@ -200,6 +200,8 @@ pub struct PlainViewDto {
 #[derive(Serialize)]
 pub struct HandDetailResponse {
     pub hand_uid: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_hand_id: Option<String>,
     pub room: String,
     pub game_type: &'static str,
     pub format: &'static str,
@@ -219,6 +221,13 @@ pub struct HandDetailResponse {
     pub buyin_currency_symbol: &'static str,
     pub buyin_usd_cents: i32,
     pub buyin_known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_buyin_raw: Option<String>,
+    pub tournament_level: i16,
     pub rake: f64,
     pub splash: f64,
     pub total_pot: f64,
@@ -1176,6 +1185,23 @@ fn build_hand_detail_core(
     }
 
     let plain_text = plain_lines.join("\n");
+    let room_hand_id = crate::handlers_bulochka::extract_room_hand_id_from_raw(&raw_text);
+    let (tournament_id, tournament_title, tournament_buyin_raw, tournament_level) =
+        if format.is_tournament() {
+            let tid = pd_parsers::tournament_meta::extract_tournament_id_from_raw(room, &raw_text);
+            let bi_raw =
+                pd_parsers::tournament_meta::extract_tournament_buyin_raw_from_raw(room, &raw_text);
+            let raw_title =
+                pd_parsers::tournament_meta::extract_tournament_title_from_raw(room, &raw_text);
+            let clean_title = pd_parsers::tournament_meta::clean_tournament_display_title(
+                raw_title.as_deref(),
+                tid.as_deref(),
+                bi_raw.as_deref(),
+            );
+            (tid, clean_title, bi_raw, h.tournament_level.max(0))
+        } else {
+            (None, None, None, 0)
+        };
     let has_raw_text = !raw_text.is_empty();
     let raw_text_opt = if has_raw_text { Some(raw_text) } else { None };
     let bi_cur = Currency::from_u8(h.buyin_currency);
@@ -1183,6 +1209,7 @@ fn build_hand_detail_core(
 
     Ok(HandDetailResponse {
         hand_uid: h.hand_uid,
+        room_hand_id,
         room: room.as_str().to_string(),
         game_type: game_type_str(game_type),
         format: game_format_str(format),
@@ -1210,6 +1237,10 @@ fn build_hand_detail_core(
         },
         buyin_usd_cents: if bi_known { h.buyin_usd_cents() } else { 0 },
         buyin_known: bi_known,
+        tournament_id,
+        tournament_title,
+        tournament_buyin_raw,
+        tournament_level,
         rake,
         splash,
         total_pot,

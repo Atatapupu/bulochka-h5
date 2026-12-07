@@ -471,6 +471,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [datePopoverOpen, setDatePopoverOpen] = useState(false);
   const datePopoverRef = useRef<HTMLDivElement | null>(null);
   const [positions, setPositions] = useState<Position[]>([]);
+  const [stageMode, setStageMode] = useState<'stage_x' | 'bb' | 'level'>('stage_x');
+  const [minStageX, setMinStageX] = useState('');
+  const [maxStageX, setMaxStageX] = useState('');
+  const [localMinBb, setLocalMinBb] = useState('');
+  const [localMaxBb, setLocalMaxBb] = useState('');
+  const [localMinLevel, setLocalMinLevel] = useState('');
+  const [localMaxLevel, setLocalMaxLevel] = useState('');
+  const [bucketsOpen, setBucketsOpen] = useState(false);
   const [stackBasis, setStackBasis] = useState<PotReportStackBasis>('effective');
   const [minStack, setMinStack] = useState('');
   const [maxStack, setMaxStack] = useState('');
@@ -713,6 +721,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         positions?: Position[];
         onlyHoleCards?: boolean;
         clearBuyin?: boolean;
+        clearBb?: boolean;
+        clearLevel?: boolean;
       }
     ): PotsReportRequest => {
       const mergedFilter: FilterSpec = { ...(filter ?? {}) };
@@ -740,6 +750,43 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           }
         }
       }
+      if (filterPatch?.clearBb) {
+        delete mergedFilter.min_bb;
+        delete mergedFilter.max_bb;
+      } else if (localMinBb.trim() !== '' || localMaxBb.trim() !== '') {
+        const lo = parseOptNum(localMinBb);
+        const hi = parseOptNum(localMaxBb);
+        const loOk = lo != null && lo > 0 ? lo : null;
+        const hiOk = hi != null && hi > 0 ? hi : null;
+        const normMin = loOk != null && hiOk != null ? Math.min(loOk, hiOk) : loOk;
+        const normMax = loOk != null && hiOk != null ? Math.max(loOk, hiOk) : hiOk;
+        if (normMin != null) mergedFilter.min_bb = normMin;
+        else delete mergedFilter.min_bb;
+        if (normMax != null) mergedFilter.max_bb = normMax;
+        else delete mergedFilter.max_bb;
+      }
+      if (!isCashOnlyScope && !filterPatch?.clearLevel) {
+        if (localMinLevel.trim() !== '' || localMaxLevel.trim() !== '') {
+          const lo = parseOptNum(localMinLevel);
+          const hi = parseOptNum(localMaxLevel);
+          const loInt = lo != null && lo >= 1 ? Math.round(lo) : null;
+          const hiInt = hi != null && hi >= 1 ? Math.round(hi) : null;
+          const normMin = loInt != null && hiInt != null ? Math.min(loInt, hiInt) : loInt;
+          const normMax = loInt != null && hiInt != null ? Math.max(loInt, hiInt) : hiInt;
+          if (normMin != null) mergedFilter.min_level = normMin;
+          else delete mergedFilter.min_level;
+          if (normMax != null) mergedFilter.max_level = normMax;
+          else delete mergedFilter.max_level;
+        }
+      } else if (filterPatch?.clearLevel) {
+        delete mergedFilter.min_level;
+        delete mergedFilter.max_level;
+      }
+
+      const sxLo = isCashOnlyScope ? null : parseOptNum(minStageX);
+      const sxHi = isCashOnlyScope ? null : parseOptNum(maxStageX);
+      const sxMin = sxLo != null && sxHi != null ? Math.min(sxLo, sxHi) : sxLo;
+      const sxMax = sxLo != null && sxHi != null ? Math.max(sxLo, sxHi) : sxHi;
 
       return {
         subject,
@@ -747,6 +794,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         stack_basis: stackBasis,
         min_stack_bb: parseOptNum(minStack),
         max_stack_bb: parseOptNum(maxStack),
+        min_stage_x: sxMin != null && sxMin > 0 ? sxMin : null,
+        max_stage_x: sxMax != null && sxMax > 0 ? sxMax : null,
         stack_edges_bb: parseEdgesInput(stackEdgesText),
         min_pot_bb: parseOptNum(minPot),
         max_pot_bb: parseOptNum(maxPot),
@@ -784,6 +833,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       localBuyinMin,
       localBuyinMax,
       localUnknownBuyin,
+      localMinBb,
+      localMaxBb,
+      localMinLevel,
+      localMaxLevel,
+      minStageX,
+      maxStageX,
       stackBasis,
       minStack,
       maxStack,
@@ -1083,6 +1138,21 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setLocalUnknownBuyin(savedUnknownBuyin);
       setLocalBuyinMin(savedUnknownBuyin ? '' : fmtCentsUsd(f?.min_buyin_cents));
       setLocalBuyinMax(savedUnknownBuyin ? '' : fmtCentsUsd(f?.max_buyin_cents));
+      const savedMinBb = f?.min_bb != null ? String(f.min_bb) : '';
+      const savedMaxBb = f?.max_bb != null ? String(f.max_bb) : '';
+      const savedMinLvl = f?.min_level != null ? String(f.min_level) : '';
+      const savedMaxLvl = f?.max_level != null ? String(f.max_level) : '';
+      const savedMinStage = p.min_stage_x != null ? String(p.min_stage_x) : '';
+      const savedMaxStage = p.max_stage_x != null ? String(p.max_stage_x) : '';
+      setLocalMinBb(savedMinBb);
+      setLocalMaxBb(savedMaxBb);
+      setLocalMinLevel(savedMinLvl);
+      setLocalMaxLevel(savedMaxLvl);
+      setMinStageX(savedMinStage);
+      setMaxStageX(savedMaxStage);
+      if (savedMinStage || savedMaxStage) setStageMode('stage_x');
+      else if (savedMinBb || savedMaxBb) setStageMode('bb');
+      else if (savedMinLvl || savedMaxLvl) setStageMode('level');
       setStackBasis((p.stack_basis as PotReportStackBasis) || 'effective');
       setMinStack(p.min_stack_bb != null ? String(p.min_stack_bb) : '');
       setMaxStack(p.max_stack_bb != null ? String(p.max_stack_bb) : '');
@@ -1140,6 +1210,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           if (f.min_buyin_cents == null) delete nextMergedFilter.min_buyin_cents;
           if (f.max_buyin_cents == null) delete nextMergedFilter.max_buyin_cents;
         }
+        if (f.min_bb != null || f.max_bb != null) {
+          if (f.min_bb == null) delete nextMergedFilter.min_bb;
+          if (f.max_bb == null) delete nextMergedFilter.max_bb;
+        }
+        if (f.min_level != null || f.max_level != null) {
+          if (f.min_level == null) delete nextMergedFilter.min_level;
+          if (f.max_level == null) delete nextMergedFilter.max_level;
+        }
       }
       return {
         subject,
@@ -1147,6 +1225,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         stack_basis: (p.stack_basis as PotReportStackBasis) || 'effective',
         min_stack_bb: (p.min_stack_bb as number | null) ?? null,
         max_stack_bb: (p.max_stack_bb as number | null) ?? null,
+        min_stage_x: (p.min_stage_x as number | null) ?? null,
+        max_stage_x: (p.max_stage_x as number | null) ?? null,
         stack_edges_bb: Array.isArray(p.stack_edges_bb) ? (p.stack_edges_bb as number[]) : undefined,
         min_pot_bb: (p.min_pot_bb as number | null) ?? null,
         max_pot_bb: (p.max_pot_bb as number | null) ?? null,
@@ -1219,6 +1299,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setLocalBuyinMin('');
     setLocalBuyinMax('');
     setLocalUnknownBuyin(false);
+    setLocalMinBb('');
+    setLocalMaxBb('');
+    setLocalMinLevel('');
+    setLocalMaxLevel('');
+    setMinStageX('');
+    setMaxStageX('');
     setStackEdgesText(DEFAULT_STACK_EDGES);
     setMinPot('');
     setMaxPot('');
@@ -1248,6 +1334,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       {
         subject,
         filter,
+        min_stage_x: null,
+        max_stage_x: null,
         stack_edges_bb: parseEdgesInput(DEFAULT_STACK_EDGES),
         pot_edges_bb: parseEdgesInput(DEFAULT_POT_EDGES),
         hand_strength_street: handStrengthStreet,
@@ -1605,7 +1693,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     if (isDateRangeActive(localDateRange)) n++;
     if (positions.length > 0) n++;
     if (minStack || maxStack) n++;
-    if (localBuyinMin || localBuyinMax || localUnknownBuyin) n++;
+    if (!isCashOnlyScope && (localBuyinMin || localBuyinMax || localUnknownBuyin)) n++;
+    if (!isCashOnlyScope && (minStageX || maxStageX)) n++;
+    if (localMinBb || localMaxBb) n++;
+    if (!isCashOnlyScope && (localMinLevel || localMaxLevel)) n++;
     if (minPot || maxPot) n++;
     if (minWon || minLost || minAbsNet) n++;
     if (minInv || maxInv) n++;
@@ -1625,9 +1716,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     positions,
     minStack,
     maxStack,
+    isCashOnlyScope,
     localBuyinMin,
     localBuyinMax,
     localUnknownBuyin,
+    minStageX,
+    maxStageX,
+    localMinBb,
+    localMaxBb,
+    localMinLevel,
+    localMaxLevel,
     minPot,
     maxPot,
     minWon,
@@ -2487,6 +2585,61 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   },
                 });
               }
+              if (!isCashOnlyScope && (minStageX.trim() !== '' || maxStageX.trim() !== '')) {
+                const lbl =
+                  minStageX.trim() && maxStageX.trim()
+                    ? `${tr('Стадия', 'Stage')}: ${minStageX}–${maxStageX}×`
+                    : maxStageX.trim()
+                    ? `${tr('Стадия', 'Stage')}: <${maxStageX}×`
+                    : `${tr('Стадия', 'Stage')}: ${minStageX}×+`;
+                chips.push({
+                  key: 'stage_x',
+                  label: lbl,
+                  onRemove: () => {
+                    setMinStageX('');
+                    setMaxStageX('');
+                    setActiveQuick('custom');
+                    void runReport(buildRequestPayload({ min_stage_x: null, max_stage_x: null }));
+                  },
+                });
+              }
+              if (localMinBb.trim() !== '' || localMaxBb.trim() !== '') {
+                const pfx = isCashOnlyScope ? '$' : '';
+                const lbl =
+                  localMinBb.trim() && localMaxBb.trim()
+                    ? `BB: ${pfx}${localMinBb}–${pfx}${localMaxBb}`
+                    : localMaxBb.trim()
+                    ? `BB: ≤${pfx}${localMaxBb}`
+                    : `BB: ${pfx}${localMinBb}+`;
+                chips.push({
+                  key: 'bb',
+                  label: lbl,
+                  onRemove: () => {
+                    setLocalMinBb('');
+                    setLocalMaxBb('');
+                    setActiveQuick('custom');
+                    void runReport(buildRequestPayload(undefined, undefined, { clearBb: true }));
+                  },
+                });
+              }
+              if (!isCashOnlyScope && (localMinLevel.trim() !== '' || localMaxLevel.trim() !== '')) {
+                const lbl =
+                  localMinLevel.trim() && localMaxLevel.trim()
+                    ? `${tr('Ур.', 'Lvl')}: ${localMinLevel}–${localMaxLevel}`
+                    : localMaxLevel.trim()
+                    ? `${tr('Ур.', 'Lvl')}: ≤${localMaxLevel}`
+                    : `${tr('Ур.', 'Lvl')}: ${localMinLevel}+`;
+                chips.push({
+                  key: 'level',
+                  label: lbl,
+                  onRemove: () => {
+                    setLocalMinLevel('');
+                    setLocalMaxLevel('');
+                    setActiveQuick('custom');
+                    void runReport(buildRequestPayload(undefined, undefined, { clearLevel: true }));
+                  },
+                });
+              }
               if (minStack || maxStack) {
                 chips.push({
                   key: 'stack',
@@ -2674,417 +2827,688 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               );
             })()}
 
-          {/* Expandable Deep Customization Panel (clean 3-column CSS Grid, zero overlap!) */}
-          {configOpen ? (
-            <div className="pots-config-grid">
-              <div className="pots-cfg-card">
-                <div className="pots-cfg-title">{tr('Даты и позиции', 'Dates & Positions')}</div>
-                <DateRangeControl
-                  compact
-                  value={localDateRange}
-                  onChange={(next) => {
-                    handleLocalDateChange(next, false);
-                    setActiveQuick('custom');
-                  }}
-                />
-                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 6 }}>
-                  {ALL_POSITIONS.map((pos) => (
-                    <button
-                      key={pos}
-                      type="button"
-                      className={`pd-btn xs ${positions.includes(pos) ? 'active' : ''}`}
-                      onClick={() => {
-                        setPositions((prev) =>
-                          prev.includes(pos) ? prev.filter((p) => p !== pos) : [...prev, pos]
-                        );
-                        setActiveQuick('custom');
-                      }}
-                    >
-                      {pos}
-                    </button>
-                  ))}
-                </div>
-                {!isCashOnlyScope ? (
-                  <div style={{ marginTop: 8, paddingTop: 7, borderTop: '1px solid var(--line)', display: 'grid', gap: 5 }} data-testid="pots-buyin-filter">
-                    <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
-                      <span className="faint" style={{ fontSize: 11 }}>{tr('Бай-ин ($ USD):', 'Buy-in ($ USD):')}</span>
-                      <input
-                        type="number"
-                        min={0}
-                        step="any"
-                        className="pd-input xs"
-                        data-testid="pots-buyin-min"
-                        style={{ width: 64 }}
-                        placeholder={tr('от $', 'min $')}
-                        value={localBuyinMin}
-                        onChange={(e) => {
-                          setLocalBuyinMin(e.target.value);
-                          setLocalUnknownBuyin(false);
-                          setActiveQuick('custom');
-                        }}
-                      />
-                      <span className="faint">–</span>
-                      <input
-                        type="number"
-                        min={0}
-                        step="any"
-                        className="pd-input xs"
-                        data-testid="pots-buyin-max"
-                        style={{ width: 64 }}
-                        placeholder={tr('до $', 'max $')}
-                        value={localBuyinMax}
-                        onChange={(e) => {
-                          setLocalBuyinMax(e.target.value);
-                          setLocalUnknownBuyin(false);
-                          setActiveQuick('custom');
-                        }}
-                      />
+          {/* Expandable Deep Customization Panel (crisp 3-column layout, compact stage/blinds filters) */}
+          {configOpen ? (() => {
+            const effectiveStageMode: 'stage_x' | 'bb' | 'level' = isCashOnlyScope ? 'bb' : stageMode;
+            const hasStageX = Boolean(minStageX.trim() || maxStageX.trim());
+            const hasBbFilter = Boolean(localMinBb.trim() || localMaxBb.trim());
+            const hasLevelFilter = Boolean(localMinLevel.trim() || localMaxLevel.trim());
+            const hasCustomEdges =
+              stackEdgesText.trim() !== DEFAULT_STACK_EDGES ||
+              potEdgesText.trim() !== DEFAULT_POT_EDGES;
+
+            const stageQuickItems =
+              effectiveStageMode === 'stage_x'
+                ? ([
+                    { key: 'sx_lt2', label: '<2×', min: '', max: '2' },
+                    { key: 'sx_2_5', label: '2–5×', min: '2', max: '5' },
+                    { key: 'sx_5_15', label: '5–15×', min: '5', max: '15' },
+                    { key: 'sx_15p', label: '15×+', min: '15', max: '' },
+                  ] as const)
+                : effectiveStageMode === 'bb'
+                ? isCashOnlyScope
+                  ? ([
+                      { key: 'bb_nl25', label: '≤$0.25', min: '', max: '0.25' },
+                      { key: 'bb_nl100', label: '$0.5–1', min: '0.5', max: '1' },
+                      { key: 'bb_nl500', label: '$2–5', min: '2', max: '5' },
+                      { key: 'bb_nl1k', label: '$10+', min: '10', max: '' },
+                    ] as const)
+                  : ([
+                      { key: 'bb_400', label: '≤400', min: '', max: '400' },
+                      { key: 'bb_2k', label: '400–2k', min: '400', max: '2000' },
+                      { key: 'bb_10k', label: '2k–10k', min: '2000', max: '10000' },
+                      { key: 'bb_10kp', label: '10k+', min: '10000', max: '' },
+                    ] as const)
+                : ([
+                    { key: 'lvl_1_10', label: '1–10', min: '1', max: '10' },
+                    { key: 'lvl_11_20', label: '11–20', min: '11', max: '20' },
+                    { key: 'lvl_21_30', label: '21–30', min: '21', max: '30' },
+                    { key: 'lvl_31p', label: '31+', min: '31', max: '' },
+                  ] as const);
+
+            const curStageMin =
+              effectiveStageMode === 'stage_x'
+                ? minStageX
+                : effectiveStageMode === 'bb'
+                ? localMinBb
+                : localMinLevel;
+            const curStageMax =
+              effectiveStageMode === 'stage_x'
+                ? maxStageX
+                : effectiveStageMode === 'bb'
+                ? localMaxBb
+                : localMaxLevel;
+
+            const setStageRange = (nextMin: string, nextMax: string) => {
+              if (effectiveStageMode === 'stage_x') {
+                setMinStageX(nextMin);
+                setMaxStageX(nextMax);
+              } else if (effectiveStageMode === 'bb') {
+                setLocalMinBb(nextMin);
+                setLocalMaxBb(nextMax);
+              } else {
+                setLocalMinLevel(nextMin);
+                setLocalMaxLevel(nextMax);
+              }
+              setActiveQuick('custom');
+            };
+
+            return (
+              <div className="pots-config-shell" data-testid="pots-config-panel">
+                <div className="pots-config-grid">
+                  {/* Column 1: Positions, Buy-in, Stage & Blinds */}
+                  <div className="pots-cfg-card">
+                    <div className="pots-cfg-head">
+                      <span className="pots-cfg-pip" />
+                      <span>
+                        {isCashOnlyScope
+                          ? tr('Позиции и лимит', 'Positions & Stakes')
+                          : tr('Турнир и стол', 'Tournament & Table')}
+                      </span>
                     </div>
-                    <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                      {BUYIN_QUICK_PRESETS.map((p) => {
-                        const isActive = p.unknown
-                          ? localUnknownBuyin
-                          : !localUnknownBuyin && localBuyinMin === p.minUsd && localBuyinMax === p.maxUsd;
+
+                    <div className="pots-pos-grid">
+                      {ALL_POSITIONS.map((pos) => {
+                        const active = positions.includes(pos);
                         return (
                           <button
-                            key={p.key}
+                            key={pos}
                             type="button"
-                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
-                            data-testid={`pots-buyin-chip-${p.key}`}
-                            aria-pressed={isActive}
+                            className={`pd-btn xs pots-pos-btn ${active ? 'active' : ''}`}
+                            aria-pressed={active}
                             onClick={() => {
-                              if (isActive) {
-                                setLocalBuyinMin('');
-                                setLocalBuyinMax('');
-                                setLocalUnknownBuyin(false);
-                              } else {
-                                setLocalBuyinMin(p.minUsd);
-                                setLocalBuyinMax(p.maxUsd);
-                                setLocalUnknownBuyin(p.unknown);
-                              }
+                              setPositions((prev) =>
+                                prev.includes(pos) ? prev.filter((p) => p !== pos) : [...prev, pos]
+                              );
                               setActiveQuick('custom');
                             }}
                           >
-                            {tr(p.ru, p.en)}
+                            {pos}
                           </button>
                         );
                       })}
                     </div>
+
+                    {!isCashOnlyScope ? (
+                      <>
+                        <div className="pots-cfg-divider" />
+                        <div className="pots-cfg-section" data-testid="pots-buyin-filter">
+                          <div className="pots-cfg-kv-row">
+                            <span className="pots-cfg-sublabel">{tr('Бай-ин ($)', 'Buy-in ($)')}</span>
+                            <div className="pots-range-pair">
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                className="pd-input xs"
+                                data-testid="pots-buyin-min"
+                                placeholder={tr('от $', 'min $')}
+                                value={localBuyinMin}
+                                onChange={(e) => {
+                                  setLocalBuyinMin(e.target.value);
+                                  setLocalUnknownBuyin(false);
+                                  setActiveQuick('custom');
+                                }}
+                              />
+                              <span className="pots-range-sep">–</span>
+                              <input
+                                type="number"
+                                min={0}
+                                step="any"
+                                className="pd-input xs"
+                                data-testid="pots-buyin-max"
+                                placeholder={tr('до $', 'max $')}
+                                value={localBuyinMax}
+                                onChange={(e) => {
+                                  setLocalBuyinMax(e.target.value);
+                                  setLocalUnknownBuyin(false);
+                                  setActiveQuick('custom');
+                                }}
+                              />
+                            </div>
+                          </div>
+                          <div className="pots-buyin-chips">
+                            {BUYIN_QUICK_PRESETS.map((p) => {
+                              const isActive = p.unknown
+                                ? localUnknownBuyin
+                                : !localUnknownBuyin && localBuyinMin === p.minUsd && localBuyinMax === p.maxUsd;
+                              return (
+                                <button
+                                  key={p.key}
+                                  type="button"
+                                  className={`pd-btn xs pots-chip-mini ${isActive ? 'active' : ''}`}
+                                  data-testid={`pots-buyin-chip-${p.key}`}
+                                  aria-pressed={isActive}
+                                  onClick={() => {
+                                    if (isActive) {
+                                      setLocalBuyinMin('');
+                                      setLocalBuyinMax('');
+                                      setLocalUnknownBuyin(false);
+                                    } else {
+                                      setLocalBuyinMin(p.minUsd);
+                                      setLocalBuyinMax(p.maxUsd);
+                                      setLocalUnknownBuyin(p.unknown);
+                                    }
+                                    setActiveQuick('custom');
+                                  }}
+                                >
+                                  {tr(p.ru, p.en)}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </>
+                    ) : null}
+
+                    <div className="pots-cfg-divider" />
+                    <div className="pots-cfg-section" data-testid="pots-stage-filter">
+                      <div className="pots-cfg-subhead">
+                        <span className="pots-cfg-sublabel">
+                          {isCashOnlyScope
+                            ? tr('Большой блайнд ($)', 'Big Blind ($)')
+                            : tr('Стадия / Блайнды', 'Stage / Blinds')}
+                        </span>
+                        {!isCashOnlyScope ? (
+                          <div className="pots-stage-seg" role="tablist" aria-label={tr('Режим стадии', 'Stage mode')}>
+                            {(
+                              [
+                                { id: 'stage_x', label: tr('× Старт', '× Start'), activeDot: hasStageX },
+                                { id: 'bb', label: 'BB', activeDot: hasBbFilter },
+                                { id: 'level', label: tr('Ур.', 'Lvl'), activeDot: hasLevelFilter },
+                              ] as const
+                            ).map((m) => {
+                              const selected = effectiveStageMode === m.id;
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={selected}
+                                  data-testid={`stage-mode-${m.id}`}
+                                  className={`pots-stage-tab ${selected ? 'active' : ''}`}
+                                  onClick={() => setStageMode(m.id)}
+                                >
+                                  <span>{m.label}</span>
+                                  {m.activeDot && !selected ? <span className="pots-seg-dot" /> : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="pots-range-pair">
+                        <input
+                          type="number"
+                          min={effectiveStageMode === 'level' ? 1 : 0}
+                          step={effectiveStageMode === 'level' ? 1 : 'any'}
+                          className="pd-input xs"
+                          data-testid="stage-input-min"
+                          placeholder={
+                            effectiveStageMode === 'stage_x'
+                              ? tr('от ×', 'min ×')
+                              : effectiveStageMode === 'level'
+                              ? tr('от ур.', 'min lvl')
+                              : isCashOnlyScope
+                              ? tr('от $', 'min $')
+                              : tr('от BB', 'min BB')
+                          }
+                          value={curStageMin}
+                          onChange={(e) => setStageRange(e.target.value, curStageMax)}
+                        />
+                        <span className="pots-range-sep">–</span>
+                        <input
+                          type="number"
+                          min={effectiveStageMode === 'level' ? 1 : 0}
+                          step={effectiveStageMode === 'level' ? 1 : 'any'}
+                          className="pd-input xs"
+                          data-testid="stage-input-max"
+                          placeholder={
+                            effectiveStageMode === 'stage_x'
+                              ? tr('до ×', 'max ×')
+                              : effectiveStageMode === 'level'
+                              ? tr('до ур.', 'max lvl')
+                              : isCashOnlyScope
+                              ? tr('до $', 'max $')
+                              : tr('до BB', 'max BB')
+                          }
+                          value={curStageMax}
+                          onChange={(e) => setStageRange(curStageMin, e.target.value)}
+                        />
+                      </div>
+
+                      <div className="pots-quick-4">
+                        {stageQuickItems.map((q) => {
+                          const isActive = curStageMin === q.min && curStageMax === q.max;
+                          return (
+                            <button
+                              key={q.key}
+                              type="button"
+                              className={`pd-btn xs pots-chip-mini ${isActive ? 'active' : ''}`}
+                              data-testid={`stage-quick-${q.key}`}
+                              aria-pressed={isActive}
+                              onClick={() => setStageRange(isActive ? '' : q.min, isActive ? '' : q.max)}
+                            >
+                              {q.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {!isCashOnlyScope && effectiveStageMode !== 'bb' ? (
+                        <div className="pots-cfg-hint">
+                          {effectiveStageMode === 'stage_x'
+                            ? tr('Ср. стек стола ÷ старт · все румы', 'Avg table stack ÷ start · all rooms')
+                            : tr('Только румы с уровнем в HH (PS, WPN, GG, Winamax)', 'Rooms with level in HH (PS, WPN, GG, Winamax)')}
+                        </div>
+                      ) : null}
+                    </div>
                   </div>
-                ) : null}
-              </div>
 
-              <div className="pots-cfg-card">
-                <div className="pots-cfg-title">{tr('Стек и банк (bb)', 'Stack & Pot Size (bb)')}</div>
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <PdSelect
-                    size="sm"
-                    ariaLabel={tr('Базис стека', 'Stack basis')}
-                    value={stackBasis}
-                    options={[
-                      { value: 'effective', label: tr('Эфф. стек', 'Eff Stack') },
-                      { value: 'own', label: tr('Свой стек', 'Own Stack') },
-                    ]}
-                    onChange={(v) => {
-                      setStackBasis(v as PotReportStackBasis);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 62 }}
-                    placeholder={tr('от', 'min')}
-                    value={minStack}
-                    onChange={(e) => {
-                      setMinStack(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <span className="faint">–</span>
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 62 }}
-                    placeholder={tr('до', 'max')}
-                    value={maxStack}
-                    onChange={(e) => {
-                      setMaxStack(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                </div>
-                <label className="pots-field-col" style={{ marginTop: 4 }}>
-                  <span>{tr('Границы бакетов стека (bb)', 'Stack bucket edges (bb)')}</span>
-                  <input
-                    className="pd-input xs"
-                    value={stackEdgesText}
-                    onChange={(e) => {
-                      setStackEdgesText(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                    placeholder="15, 30, 50, 80, 120"
-                  />
-                </label>
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center', marginTop: 4 }}>
-                  <span className="faint" style={{ fontSize: 11 }}>{tr('Банк:', 'Pot:')}</span>
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 58 }}
-                    placeholder={tr('от', 'min')}
-                    value={minPot}
-                    onChange={(e) => {
-                      setMinPot(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <span className="faint">–</span>
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 58 }}
-                    placeholder={tr('до', 'max')}
-                    value={maxPot}
-                    onChange={(e) => {
-                      setMaxPot(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <span className="faint" style={{ fontSize: 11 }}>{tr('Влож.:', 'Inv:')}</span>
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 54 }}
-                    placeholder={tr('от', 'min')}
-                    value={minInv}
-                    onChange={(e) => {
-                      setMinInv(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <span className="faint">–</span>
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 54 }}
-                    placeholder={tr('до', 'max')}
-                    value={maxInv}
-                    onChange={(e) => {
-                      setMaxInv(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                </div>
-                <label className="pots-field-col" style={{ marginTop: 4 }}>
-                  <span>{tr('Границы бакетов банка (bb)', 'Pot bucket edges (bb)')}</span>
-                  <input
-                    className="pd-input xs"
-                    value={potEdgesText}
-                    onChange={(e) => {
-                      setPotEdgesText(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                    placeholder="10, 25, 50, 100"
-                  />
-                </label>
-              </div>
+                  {/* Column 2: Stacks, Pot, Invested, ±bb Threshold & Collapsible Bucket Edges */}
+                  <div className="pots-cfg-card">
+                    <div className="pots-cfg-head">
+                      <span className="pots-cfg-pip" />
+                      <span>{tr('Стек, банк и порог ±bb', 'Stacks, Pot & ±bb')}</span>
+                    </div>
 
-              <div className="pots-cfg-card">
-                <div className="pots-cfg-title">{tr('Порог ±bb и споты', '±bb Threshold & Spots')}</div>
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', alignItems: 'center' }}>
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 82 }}
-                    placeholder={tr('Выигр ≥bb', 'Won ≥bb')}
-                    value={minWon}
-                    onChange={(e) => {
-                      setMinWon(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 84 }}
-                    placeholder={tr('Проигр ≥bb', 'Lost ≥bb')}
-                    value={minLost}
-                    onChange={(e) => {
-                      setMinLost(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <input
-                    className="pd-input xs"
-                    style={{ width: 78 }}
-                    placeholder="|Net| ≥bb"
-                    value={minAbsNet}
-                    onChange={(e) => {
-                      setMinAbsNet(e.target.value);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <PdSelect
-                    size="sm"
-                    ariaLabel={tr('Базис порога', 'Threshold scope')}
-                    value={netScope}
-                    options={[
-                      { value: 'whole_hand', label: tr('Вся раздача', 'Whole Hand') },
-                      { value: 'postflop', label: tr('С флопа', 'From Flop') },
-                    ]}
-                    onChange={(v) => {
-                      setNetScope(v as NetThresholdScope);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                </div>
-                <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginTop: 5 }}>
-                  <PdSelect
-                    size="sm"
-                    ariaLabel={tr('Игроки на флопе', 'Players on flop')}
-                    value={flopPlayers}
-                    options={[
-                      { value: 'any', label: tr('Флоп: любые', 'Flop: Any') },
-                      { value: 'hu', label: 'HU (2)' },
-                      { value: 'three_way', label: '3-way (3)' },
-                      { value: 'multiway', label: 'Multiway (3+)' },
-                    ]}
-                    onChange={(v) => {
-                      setFlopPlayers(v as FlopPlayersFilter);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <PdSelect
-                    size="sm"
-                    ariaLabel={tr('Флоп', 'Saw flop')}
-                    value={sawFlop}
-                    options={[
-                      { value: 'any', label: tr('Флоп: все', 'Flop: All') },
-                      { value: 'only', label: tr('С флопом', 'Saw Flop') },
-                      { value: 'exclude', label: tr('Без флопа', 'No Flop') },
-                    ]}
-                    onChange={(v) => {
-                      setSawFlop(v as TriFilter);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <PdSelect
-                    size="sm"
-                    ariaLabel={tr('All-in PF', 'All-in PF')}
-                    value={allinPreflop}
-                    options={[
-                      { value: 'any', label: tr('AI PF: все', 'AI PF: All') },
-                      { value: 'only', label: tr('Только AI PF', 'AI PF Only') },
-                      { value: 'exclude', label: tr('Без AI PF', 'No AI PF') },
-                    ]}
-                    onChange={(v) => {
-                      setAllinPreflop(v as TriFilter);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                  <PdSelect
-                    size="sm"
-                    ariaLabel={tr('Шоудаун', 'Showdown')}
-                    value={wentToSd}
-                    options={[
-                      { value: 'any', label: tr('SD: все', 'SD: All') },
-                      { value: 'only', label: tr('Только SD', 'SD Only') },
-                      { value: 'exclude', label: tr('Без SD', 'No SD') },
-                    ]}
-                    onChange={(v) => {
-                      setWentToSd(v as TriFilter);
-                      setActiveQuick('custom');
-                    }}
-                  />
-                </div>
-                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 5 }}>
-                  {(
-                    [
-                      ['srp', 'SRP'],
-                      ['three_bet', '3-Bet'],
-                      ['four_bet_plus', '4-Bet+'],
-                      ['bvb', 'BvB'],
-                      ['limped', tr('Лимп', 'Limped')],
-                    ] as const
-                  ).map(([k, lbl]) => (
-                    <button
-                      key={k}
-                      type="button"
-                      className={`pd-btn xs ${potTypes.includes(k) ? 'active' : ''}`}
-                      onClick={() => {
-                        setPotTypes((prev) =>
-                          prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]
-                        );
-                        setActiveQuick('custom');
-                      }}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                  <label className="pots-chk" style={{ marginLeft: 4 }}>
-                    <input
-                      type="checkbox"
-                      checked={vpipOnly}
-                      onChange={(e) => {
-                        setVpipOnly(e.target.checked);
-                        setActiveQuick('custom');
-                      }}
-                    />
-                    VPIP
-                  </label>
-                  {Boolean(result?.summary.is_cash) ||
-                  (filter?.game_formats?.length === 1 && filter.game_formats[0] === 'cash') ? null : (
-                    <label className="pots-chk">
-                      <input
-                        type="checkbox"
-                        checked={bustedOnly}
-                        onChange={(e) => {
-                          setBustedOnly(e.target.checked);
+                    <div className="pots-cfg-section">
+                      <div className="pots-cfg-kv-row">
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Базис стека', 'Stack basis')}
+                          value={stackBasis}
+                          options={[
+                            { value: 'effective', label: tr('Эфф. стек', 'Eff Stack') },
+                            { value: 'own', label: tr('Свой стек', 'Own Stack') },
+                          ]}
+                          onChange={(v) => {
+                            setStackBasis(v as PotReportStackBasis);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                        <div className="pots-range-pair">
+                          <input
+                            className="pd-input xs"
+                            placeholder={tr('от bb', 'min bb')}
+                            value={minStack}
+                            onChange={(e) => {
+                              setMinStack(e.target.value);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                          <span className="pots-range-sep">–</span>
+                          <input
+                            className="pd-input xs"
+                            placeholder={tr('до bb', 'max bb')}
+                            value={maxStack}
+                            onChange={(e) => {
+                              setMaxStack(e.target.value);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="pots-cfg-kv-row">
+                        <span className="pots-cfg-sublabel">{tr('Банк (bb)', 'Pot (bb)')}</span>
+                        <div className="pots-range-pair">
+                          <input
+                            className="pd-input xs"
+                            placeholder={tr('от', 'min')}
+                            value={minPot}
+                            onChange={(e) => {
+                              setMinPot(e.target.value);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                          <span className="pots-range-sep">–</span>
+                          <input
+                            className="pd-input xs"
+                            placeholder={tr('до', 'max')}
+                            value={maxPot}
+                            onChange={(e) => {
+                              setMaxPot(e.target.value);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="pots-cfg-kv-row">
+                        <span className="pots-cfg-sublabel">{tr('Вложено (bb)', 'Invested (bb)')}</span>
+                        <div className="pots-range-pair">
+                          <input
+                            className="pd-input xs"
+                            placeholder={tr('от', 'min')}
+                            value={minInv}
+                            onChange={(e) => {
+                              setMinInv(e.target.value);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                          <span className="pots-range-sep">–</span>
+                          <input
+                            className="pd-input xs"
+                            placeholder={tr('до', 'max')}
+                            value={maxInv}
+                            onChange={(e) => {
+                              setMaxInv(e.target.value);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pots-cfg-divider" />
+                    <div className="pots-cfg-section">
+                      <div className="pots-cfg-subhead">
+                        <span className="pots-cfg-sublabel">{tr('Порог результата (bb)', 'Net Threshold (bb)')}</span>
+                        <div style={{ width: 124 }}>
+                          <PdSelect
+                            size="xs"
+                            fullWidth
+                            ariaLabel={tr('Базис порога', 'Threshold scope')}
+                            value={netScope}
+                            options={[
+                              { value: 'whole_hand', label: tr('Вся раздача', 'Whole Hand') },
+                              { value: 'postflop', label: tr('С флопа', 'From Flop') },
+                            ]}
+                            onChange={(v) => {
+                              setNetScope(v as NetThresholdScope);
+                              setActiveQuick('custom');
+                            }}
+                          />
+                        </div>
+                      </div>
+                      <div className="pots-net-3">
+                        <input
+                          className="pd-input xs"
+                          placeholder={tr('Выигр ≥', 'Won ≥')}
+                          value={minWon}
+                          onChange={(e) => {
+                            setMinWon(e.target.value);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                        <input
+                          className="pd-input xs"
+                          placeholder={tr('Проигр ≥', 'Lost ≥')}
+                          value={minLost}
+                          onChange={(e) => {
+                            setMinLost(e.target.value);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                        <input
+                          className="pd-input xs"
+                          placeholder="|Net| ≥"
+                          value={minAbsNet}
+                          onChange={(e) => {
+                            setMinAbsNet(e.target.value);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pots-cfg-divider" />
+                    <div className="pots-cfg-section">
+                      <button
+                        type="button"
+                        className="pots-buckets-toggle"
+                        data-testid="btn-toggle-bucket-edges"
+                        aria-expanded={bucketsOpen}
+                        onClick={() => setBucketsOpen((v) => !v)}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          {bucketsOpen ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+                          <span>{tr('Границы бакетов (таблицы)', 'Table Bucket Edges')}</span>
+                        </span>
+                        {hasCustomEdges ? (
+                          <span className="pd-badge" style={{ fontSize: 10 }}>
+                            {tr('изм.', 'custom')}
+                          </span>
+                        ) : null}
+                      </button>
+                      {bucketsOpen ? (
+                        <div className="pots-buckets-body" data-testid="pots-bucket-edges-body">
+                          <label className="pots-field-col">
+                            <span>{tr('Бакеты стека (bb)', 'Stack bucket edges (bb)')}</span>
+                            <input
+                              className="pd-input xs"
+                              value={stackEdgesText}
+                              onChange={(e) => {
+                                setStackEdgesText(e.target.value);
+                                setActiveQuick('custom');
+                              }}
+                              placeholder={DEFAULT_STACK_EDGES}
+                            />
+                          </label>
+                          <label className="pots-field-col">
+                            <span>{tr('Бакеты банка (bb)', 'Pot bucket edges (bb)')}</span>
+                            <input
+                              className="pd-input xs"
+                              value={potEdgesText}
+                              onChange={(e) => {
+                                setPotEdgesText(e.target.value);
+                                setActiveQuick('custom');
+                              }}
+                              placeholder={DEFAULT_POT_EDGES}
+                            />
+                          </label>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  {/* Column 3: Pot Type, Structured 2x2 Conditions & Toggle Pills */}
+                  <div className="pots-cfg-card">
+                    <div className="pots-cfg-head">
+                      <span className="pots-cfg-pip" />
+                      <span>{tr('Спот и структура', 'Spot & Structure')}</span>
+                    </div>
+
+                    <div className="pots-cfg-section">
+                      <span className="pots-cfg-sublabel">{tr('Тип банка', 'Pot Type')}</span>
+                      <div className="pots-pottype-row">
+                        {(
+                          [
+                            ['srp', 'SRP'],
+                            ['three_bet', '3-Bet'],
+                            ['four_bet_plus', '4-Bet+'],
+                            ['bvb', 'BvB'],
+                            ['limped', tr('Лимп', 'Limped')],
+                          ] as const
+                        ).map(([k, lbl]) => {
+                          const active = potTypes.includes(k);
+                          return (
+                            <button
+                              key={k}
+                              type="button"
+                              className={`pd-btn xs pots-chip-mini ${active ? 'active' : ''}`}
+                              aria-pressed={active}
+                              onClick={() => {
+                                setPotTypes((prev) =>
+                                  prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]
+                                );
+                                setActiveQuick('custom');
+                              }}
+                            >
+                              {lbl}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="pots-cfg-divider" />
+                    <div className="pots-cond-grid">
+                      <div className="pots-cond-field">
+                        <span>{tr('Игроков на флопе', 'Flop Players')}</span>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Игроки на флопе', 'Flop Players')}
+                          value={flopPlayers}
+                          options={[
+                            { value: 'any', label: tr('Любое кол-во', 'Any') },
+                            { value: 'hu', label: 'HU (2)' },
+                            { value: 'three_way', label: '3-way (3)' },
+                            { value: 'multiway', label: tr('Мультивей 3+', 'Multiway 3+') },
+                          ]}
+                          onChange={(v) => {
+                            setFlopPlayers(v as FlopPlayersFilter);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                      </div>
+                      <div className="pots-cond-field">
+                        <span>{tr('Выход на флоп', 'Saw Flop')}</span>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Выход на флоп', 'Saw Flop')}
+                          value={sawFlop}
+                          options={[
+                            { value: 'any', label: tr('Все раздачи', 'All Hands') },
+                            { value: 'only', label: tr('С флопом', 'Saw Flop') },
+                            { value: 'exclude', label: tr('Без флопа', 'No Flop') },
+                          ]}
+                          onChange={(v) => {
+                            setSawFlop(v as TriFilter);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                      </div>
+                      <div className="pots-cond-field">
+                        <span>{tr('Олл-ин префлоп', 'All-in Preflop')}</span>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Олл-ин префлоп', 'All-in Preflop')}
+                          value={allinPreflop}
+                          options={[
+                            { value: 'any', label: tr('Все раздачи', 'All Hands') },
+                            { value: 'only', label: tr('Только AI PF', 'AI PF Only') },
+                            { value: 'exclude', label: tr('Без AI PF', 'No AI PF') },
+                          ]}
+                          onChange={(v) => {
+                            setAllinPreflop(v as TriFilter);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                      </div>
+                      <div className="pots-cond-field">
+                        <span>{tr('Шоудаун', 'Showdown')}</span>
+                        <PdSelect
+                          size="xs"
+                          fullWidth
+                          ariaLabel={tr('Шоудаун', 'Showdown')}
+                          value={wentToSd}
+                          options={[
+                            { value: 'any', label: tr('Все раздачи', 'All Hands') },
+                            { value: 'only', label: tr('Только SD', 'SD Only') },
+                            { value: 'exclude', label: tr('Без SD', 'No SD') },
+                          ]}
+                          onChange={(v) => {
+                            setWentToSd(v as TriFilter);
+                            setActiveQuick('custom');
+                          }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pots-cfg-divider" />
+                    <div className="pots-flags-row">
+                      <button
+                        type="button"
+                        className={`pots-flag-pill ${vpipOnly ? 'active' : ''}`}
+                        aria-pressed={vpipOnly}
+                        onClick={() => {
+                          setVpipOnly((v) => !v);
                           setActiveQuick('custom');
                         }}
-                      />
-                      {tr('Вылет', 'Bust')}
-                    </label>
-                  )}
-                  <label className="pots-chk">
-                    <input
-                      type="checkbox"
-                      checked={onlyHoleCards}
-                      onChange={(e) => {
-                        setOnlyHoleCards(e.target.checked);
-                        setActiveQuick('custom');
-                      }}
-                    />
-                    {tr('С картами', 'Cards')}
-                  </label>
+                      >
+                        VPIP
+                      </button>
+                      {!isCashOnlyScope ? (
+                        <button
+                          type="button"
+                          className={`pots-flag-pill ${bustedOnly ? 'active' : ''}`}
+                          aria-pressed={bustedOnly}
+                          onClick={() => {
+                            setBustedOnly((v) => !v);
+                            setActiveQuick('custom');
+                          }}
+                        >
+                          {tr('Вылет', 'Bust')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className={`pots-flag-pill ${onlyHoleCards ? 'active' : ''}`}
+                        aria-pressed={onlyHoleCards}
+                        onClick={() => {
+                          setOnlyHoleCards((v) => !v);
+                          setActiveQuick('custom');
+                        }}
+                      >
+                        {tr('С картами', 'Known Cards')}
+                      </button>
+                    </div>
+                  </div>
                 </div>
-              </div>
-              <div className="pots-cfg-footer">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+
+                <div className="pots-cfg-footer">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      disabled={loading}
+                      onClick={() => openSaveSpotModal(null)}
+                    >
+                      <Plus size={12} />
+                      {tr('Сохранить как спот', 'Save as Spot')}
+                    </button>
+                    <button
+                      type="button"
+                      className="pd-btn xs"
+                      disabled={loading}
+                      onClick={() => openSaveModal('preset')}
+                    >
+                      <BookmarkPlus size={12} />
+                      {tr('Сохранить как шаблон', 'Save as Template')}
+                    </button>
+                    {activeFilterCount > 0 ? (
+                      <button
+                        type="button"
+                        className="pd-btn xs ghost"
+                        disabled={loading}
+                        onClick={() => resetAllFilters()}
+                      >
+                        <RotateCcw size={11} />
+                        {tr('Сбросить', 'Reset')}
+                      </button>
+                    ) : null}
+                  </div>
                   <button
                     type="button"
-                    className="pd-btn xs"
+                    className="pd-btn xs gold"
+                    data-testid="btn-apply-pots-filters"
                     disabled={loading}
-                    onClick={() => openSaveSpotModal(null)}
+                    onClick={() => void runReport(undefined, undefined, true)}
                   >
-                    <Plus size={12} />
-                    {tr('Сохранить как спот', 'Save as Spot')}
-                  </button>
-                  <button
-                    type="button"
-                    className="pd-btn xs"
-                    disabled={loading}
-                    onClick={() => openSaveModal('preset')}
-                  >
-                    <BookmarkPlus size={12} />
-                    {tr('Сохранить как шаблон', 'Save as Template')}
+                    <Play size={12} />
+                    {tr('Применить фильтры', 'Apply Filters')}
                   </button>
                 </div>
-                <button
-                  type="button"
-                  className="pd-btn xs gold"
-                  disabled={loading}
-                  onClick={() => void runReport(undefined, undefined, true)}
-                >
-                  <Play size={12} />
-                  {tr('Применить фильтры', 'Apply Filters')}
-                </button>
               </div>
-            </div>
-          ) : null}
+            );
+          })() : null}
         </div>
 
         {/* Compact loading state before first result arrives */}
