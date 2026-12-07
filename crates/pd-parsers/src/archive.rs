@@ -1778,7 +1778,7 @@ fn run_extractor_with_cancel(
     })?;
 
     let started = std::time::Instant::now();
-    const MAX_EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
+    const MAX_EXTRACT_TIMEOUT: Duration = Duration::from_secs(3600);
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             let _ = child.kill();

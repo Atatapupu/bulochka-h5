@@ -549,7 +549,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         {
           script_path: trimmedPath,
           args: parsedArgs,
-          timeout_secs: 300,
+          timeout_secs: 3600,
           folder: scriptFolder.trim() || undefined,
           save_preset_name: saveAsPreset ? autoName : null,
           save_preset_folder: scriptFolder.trim() || undefined,
@@ -644,7 +644,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       const res = await api.runResearchPreset(
         preset.preset_id,
         {
-          timeout_secs: 300,
+          timeout_secs: 3600,
           ...(approveSha256 ? { approve_script_sha256: approveSha256 } : {}),
         },
         ac.signal

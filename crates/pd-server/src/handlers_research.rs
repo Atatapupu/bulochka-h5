@@ -653,6 +653,15 @@ impl Drop for WindowsJobGuard {
     }
 }
 
+const DEFAULT_SCRIPT_TIMEOUT_SECS: u64 = 3600;
+const MAX_SCRIPT_TIMEOUT_SECS: u64 = 14_400;
+
+fn resolve_script_timeout_secs(timeout_secs: Option<u64>) -> u64 {
+    timeout_secs
+        .unwrap_or(DEFAULT_SCRIPT_TIMEOUT_SECS)
+        .clamp(1, MAX_SCRIPT_TIMEOUT_SECS)
+}
+
 async fn execute_python_research_script(
     state: &Arc<AppState>,
     script_path: PathBuf,
@@ -670,7 +679,7 @@ async fn execute_python_research_script(
     let (db_path, db_arc) = state.active_db()?;
     let dll_opt = state.resolve_dll_path();
     let sdk_dir_opt = state.resolve_python_sdk_dir();
-    let timeout = Duration::from_secs(timeout_secs.clamp(1, 1800));
+    let timeout = Duration::from_secs(timeout_secs.clamp(1, MAX_SCRIPT_TIMEOUT_SECS));
 
     // Capture max existing run_id before running script
     let db_arc_before = db_arc.clone();
@@ -912,7 +921,7 @@ pub async fn run_research_preset(
         &state,
         script_path,
         args,
-        req.timeout_secs.unwrap_or(300),
+        resolve_script_timeout_secs(req.timeout_secs),
         target_folder,
     )
     .await?;
@@ -932,7 +941,7 @@ pub async fn run_research_script(
         &state,
         script_path.clone(),
         req.args.clone(),
-        req.timeout_secs.unwrap_or(300),
+        resolve_script_timeout_secs(req.timeout_secs),
         req.folder.clone(),
     )
     .await?;
@@ -2483,4 +2492,17 @@ pub async fn query_pots_report_tournament_hands(
         total,
         hands,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_script_timeout_secs;
+
+    #[test]
+    fn resolve_script_timeout_secs_uses_hour_default_and_four_hour_cap() {
+        assert_eq!(resolve_script_timeout_secs(None), 3600);
+        assert_eq!(resolve_script_timeout_secs(Some(0)), 1);
+        assert_eq!(resolve_script_timeout_secs(Some(900)), 900);
+        assert_eq!(resolve_script_timeout_secs(Some(99_999)), 14_400);
+    }
 }
