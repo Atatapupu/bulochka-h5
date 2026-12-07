@@ -223,11 +223,10 @@ if ($valOut) { $valOut | ForEach-Object { Write-Host $_ } }
 if ($LASTEXITCODE -ne 0) {
     throw "wix msi validate failed with exit code $LASTEXITCODE"
 }
-if ($ver -eq "5.0.64") {
-    $bridgeMsi = Join-Path $root "dist\Hand2Note5-Setup-$ver.msi"
-    Copy-Item $msiOut $bridgeMsi -Force
-    Write-Host "BRIDGE_MSI_PATH=$bridgeMsi"
-}
+# Keep legacy filename copy so <= v5.0.63 updater clients can upgrade seamlessly.
+$bridgeMsi = Join-Path $root "dist\Hand2Note5-Setup-$ver.msi"
+Copy-Item $msiOut $bridgeMsi -Force
+Write-Host "BRIDGE_MSI_PATH=$bridgeMsi"
 
 function Invoke-MsiQuery($db, [string]$sql) {
     $view = $db.GetType().InvokeMember("OpenView", "InvokeMethod", $null, $db, ([object[]]@([string]$sql)))

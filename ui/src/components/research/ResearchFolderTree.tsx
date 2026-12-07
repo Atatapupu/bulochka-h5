@@ -172,7 +172,7 @@ export function ResearchFolderTree<T extends FolderTreeItem<TId>, TId extends st
       <div key={node.fullPath} className="res-folder-branch">
         <div
           className={`res-folder-row ${isDropOver ? 'drop-over' : ''}`}
-          style={{ paddingLeft: 4 + Math.min(depth, 4) * 7 }}
+          style={{ paddingLeft: 4 + Math.min(depth, 4) * 5 }}
           onDragOver={(e) => handleDragOver(e, node.fullPath)}
           onDragLeave={(e) => {
             if (e.relatedTarget && e.currentTarget.contains(e.relatedTarget as Node)) return;
@@ -239,7 +239,7 @@ export function ResearchFolderTree<T extends FolderTreeItem<TId>, TId extends st
         </div>
 
         {!isCollapsed ? (
-          <div className="res-folder-children" style={{ paddingLeft: 6 }}>
+          <div className="res-folder-children" style={{ paddingLeft: 5 }}>
             {node.children.map((ch) => renderNode(ch, depth + 1))}
             {node.items.length > 0 ? (
               <div className="res-folder-items" style={{ marginTop: 2 }}>

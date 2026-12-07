@@ -224,9 +224,8 @@ jobs:
             -o $msiOut $mainWxs $appFilesWxs
           wix msi validate -sice ICE91 $msiOut
 
-          if ($ver -eq "5.0.64") {
-            Copy-Item $msiOut (Join-Path $root "dist\Hand2Note5-Setup-$ver.msi") -Force
-          }
+          # Keep legacy filename copy so <= v5.0.63 updater clients can upgrade seamlessly.
+          Copy-Item $msiOut (Join-Path $root "dist\Hand2Note5-Setup-$ver.msi") -Force
 
           $sumLines = Get-ChildItem (Join-Path $root "dist\*-Setup-*.msi") | Sort-Object Name | ForEach-Object {
             $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()

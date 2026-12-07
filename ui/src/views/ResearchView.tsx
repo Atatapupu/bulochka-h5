@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   BookmarkPlus,
   BookOpen,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   FolderInput,
@@ -226,6 +228,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [showDeltas, setShowDeltas] = useState(false);
   const [savedCompareTransposed, setSavedCompareTransposed] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [runsSectionCollapsed, setRunsSectionCollapsed] = useState(false);
+  const [presetsSectionCollapsed, setPresetsSectionCollapsed] = useState(false);
   const [refreshingRuns, setRefreshingRuns] = useState(false);
   const lastAutoRefreshRef = useRef<number>(0);
   const prevVisibleRef = useRef<boolean>(visible);
@@ -349,6 +353,49 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const filteredRuns = useMemo(
     () => (kindFilter ? runs.filter((r) => r.kind === kindFilter) : runs),
     [runs, kindFilter]
+  );
+
+  const newestRuns = useMemo(
+    () =>
+      [...runs].sort((a, b) =>
+        b.created_at !== a.created_at ? b.created_at - a.created_at : b.run_id - a.run_id
+      ),
+    [runs]
+  );
+
+  const findMatchingRunForPreset = useCallback(
+    (preset: ResearchPresetDto): ResearchRunSummary | null => {
+      if (newestRuns.length === 0 || preset.kind === 'pots_report') return null;
+      const pSha = preset.embedded_code_sha256?.trim() ?? '';
+      if (pSha) {
+        const byHash = newestRuns.find((r) => r.script_hash && r.script_hash === pSha);
+        if (byHash) return byHash;
+      }
+      const pBase = preset.script_path?.trim() ? fileBasename(preset.script_path).toLowerCase() : '';
+      if (pBase) {
+        const byFile = newestRuns.find(
+          (r) => r.script_path?.trim() && fileBasename(r.script_path).toLowerCase() === pBase
+        );
+        if (byFile) return byFile;
+      }
+      const pTitle = preset.name.trim().toLowerCase();
+      if (pTitle) {
+        const byTitle = newestRuns.find((r) => r.title.trim().toLowerCase() === pTitle);
+        if (byTitle) return byTitle;
+      }
+      return null;
+    },
+    [newestRuns]
+  );
+
+  const openSavedRunFromSidebar = useCallback(
+    (run: ResearchRunSummary) => {
+      if (kindFilter && run.kind !== kindFilter) {
+        setKindFilter('');
+      }
+      setSelectedRunId(run.run_id);
+    },
+    [kindFilter]
   );
 
   useEffect(() => {
@@ -1128,276 +1175,381 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               </div>
             </div>
 
-            <div className="scroll-body" style={{ padding: 6, display: 'grid', alignContent: 'start', gap: 8 }}>
-              {/* Global Reusable Templates (shared across ALL databases) with Nested Folders */}
-              <div className="res-side-section">
-                <div className="res-side-head">
-                  <span>{tr('Шаблоны', 'Templates')}</span>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <button
-                      type="button"
-                      className="pd-btn xs ghost icon-only"
-                      onClick={() => openCreateFolder('presets', '')}
-                      title={tr('Создать папку для шаблонов', 'Create folder for templates')}
-                      aria-label={tr('Новая папка шаблонов', 'New template folder')}
-                    >
-                      <FolderPlus size={12} />
-                    </button>
-                    <span className="pd-badge" style={{ fontSize: 10 }}>{scriptPresets.length + 1}</span>
-                  </div>
-                </div>
-                {/* Pinned built-in system template: always #1 in Global Templates */}
-                <div
-                  className="preset-item"
-                  style={{ borderColor: 'var(--accent-border)', cursor: 'pointer' }}
-                  onClick={() => {
-                    setPotsMounted(true);
-                    setInnerTab('pots');
-                  }}
-                >
-                  <div className="preset-item-info">
-                    <div className="preset-item-title" title={tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}>
-                      {tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}
-                    </div>
-                    <div className="preset-item-meta" title={tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}>
-                      <span style={{ color: 'var(--accent)' }}>
-                        {tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}
-                      </span>
-                    </div>
-                  </div>
-                  <div className="preset-item-actions">
-                    <button
-                      type="button"
-                      className="pd-btn xs gold icon-only"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPotsMounted(true);
-                        setInnerTab('pots');
-                      }}
-                      title={tr('Открыть встроенный отчёт «Банки, позиции и стеки»', 'Open built-in Pots, Positions & Stacks report')}
-                      aria-label={tr('Открыть Банки, позиции и стеки', 'Open Pots, Positions & Stacks')}
-                    >
-                      <Play size={11} />
-                    </button>
-                  </div>
-                </div>
-                {scriptPresets.length > 0 || presetFolders.length > 0 ? (
-                <ResearchFolderTree
-                  scope="presets"
-                  folders={presetFolders}
-                  items={scriptPresets.map((p) => ({ ...p, id: p.preset_id }))}
-                  emptyText={tr(
-                    'Добавляйте .py скрипты через «+ Скрипт» или сохраняйте фильтры кнопкой «Шаблон».',
-                    'Add .py scripts via "+ Script" or save filter presets via "Template".'
-                  )}
-                  onCreateSubfolder={(parent) => openCreateFolder('presets', parent)}
-                  onRenameFolder={(path) => openRenameFolder('presets', path)}
-                  onDeleteFolder={(path) => void handleDeleteFolder('presets', path)}
-                  onDropItemToFolder={(id, target) => void handleMoveItemToFolder('presets', id, target)}
-                  renderItem={(p) => {
-                    const isThisRunning = runningPresetId === p.preset_id;
-                    const isPots = p.kind === 'pots_report';
-                    const runnable = isPots || p.script_exists || p.has_embedded_code;
-                    return (
-                      <div className="preset-item">
-                        <div className="preset-item-info">
-                          <div className="preset-item-title" title={p.name}>
-                            {p.name}
-                          </div>
-                          <div className="preset-item-meta" title={p.script_path ? cleanPath(p.script_path) : undefined}>
-                            {isPots ? (
-                              <span style={{ color: 'var(--accent)' }}>{tr('Банки и позиции', 'Pots & Positions')}</span>
-                            ) : (
-                              <>
-                                {p.script_path ? fileBasename(p.script_path) : tr('Встроенный .py', 'Embedded .py')}
-                                {p.has_embedded_code ? (
-                                  <span className="preset-embed-tag" title={tr('Код встроен в общий конфиг — работает на любой базе и при экспорте .pdpack.json', 'Source embedded in shared config — runs on any DB & exports via .pdpack.json')}>
-                                    · {tr('встроен', 'embedded')}
-                                  </span>
-                                ) : !p.script_exists ? (
-                                  <span style={{ color: 'var(--a-allin)' }}> · {tr('файл не найден', 'file missing')}</span>
-                                ) : null}
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        <div className="preset-item-actions">
-                          <button
-                            type="button"
-                            className="pd-btn xs gold icon-only"
-                            disabled={!runnable || running || runningPresetId != null}
-                            onClick={() => void handleRunPreset(p)}
-                            title={isPots ? tr('Открыть и запустить отчёт с этими фильтрами', 'Open and run Pots report with this template') : tr('Запустить шаблон по текущей базе', 'Run template on current database')}
-                            aria-label={tr(`Запустить ${p.name}`, `Run ${p.name}`)}
-                          >
-                            <Play size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost icon-only"
-                            onClick={() => void handleExportSinglePreset(p)}
-                            title={tr('Экспортировать этот шаблон (.pdpack.json)', 'Export this template (.pdpack.json)')}
-                            aria-label={tr(`Экспорт ${p.name}`, `Export ${p.name}`)}
-                          >
-                            <Download size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost icon-only"
-                            onClick={() => {
-                              setMoveModal({
-                                scope: 'presets',
-                                id: p.preset_id,
-                                title: p.name,
-                                currentFolder: p.folder ?? '',
-                              });
-                              setMoveTargetFolder(p.folder ?? '');
-                            }}
-                            title={tr('Переместить в папку…', 'Move to folder…')}
-                            aria-label={tr(`Переместить ${p.name}`, `Move ${p.name}`)}
-                          >
-                            <FolderInput size={11} />
-                          </button>
-                          <button
-                            type="button"
-                            className="pd-btn xs ghost-danger icon-only"
-                            disabled={isThisRunning}
-                            onClick={() => void handleDeletePreset(p)}
-                            title={tr('Удалить общий шаблон', 'Delete shared template')}
-                            aria-label={tr(`Удалить ${p.name}`, `Delete ${p.name}`)}
-                          >
-                            <X size={11} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  }}
-                />
-                ) : null}
-              </div>
-
-              {/* Per-Database Computed Reports with Nested Folders + Import */}
-              <div className="res-side-section" style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
-                <div className="res-side-head">
-                  <span>{tr('Отчёты этой базы', 'Reports in this DB')}</span>
-                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
-                    <input
-                      ref={importReportInputRef}
-                      type="file"
-                      accept=".json,.pdreport.json"
-                      style={{ display: 'none' }}
-                      onChange={(e) => void handleImportReportFile(e)}
-                    />
-                    <button
-                      type="button"
-                      className="pd-btn xs ghost icon-only"
-                      onClick={() => importReportInputRef.current?.click()}
-                      title={tr('Импортировать готовый отчёт (.pdreport.json)', 'Import shared report (.pdreport.json)')}
-                      aria-label={tr('Импорт отчёта', 'Import report')}
-                    >
-                      <Upload size={12} />
-                    </button>
-                    <button
-                      type="button"
-                      className="pd-btn xs ghost icon-only"
-                      onClick={() => openCreateFolder('runs', '')}
-                      title={tr('Создать папку для отчётов', 'Create folder for reports')}
-                      aria-label={tr('Новая папка отчётов', 'New report folder')}
-                    >
-                      <FolderPlus size={12} />
-                    </button>
-                    <span className="pd-badge" style={{ fontSize: 10 }}>
-                      {kindFilter ? `${filteredRuns.length}/${runs.length}` : runs.length}
-                    </span>
-                  </div>
-                </div>
-                {runs.length > 0 || kindFilter ? (
-                  <div style={{ marginBottom: 4 }}>
-                    <PdSelect
-                      fullWidth
-                      size="sm"
-                      ariaLabel={tr('Фильтр типа отчёта', 'Report kind filter')}
-                      value={kindFilter}
-                      options={[
-                        { value: '', label: tr('Все типы', 'All types') },
-                        { value: 'pots_report', label: tr('Банки и стеки', 'Pots & Stacks') },
-                        { value: 'dashboard', label: tr('Дашборды', 'Dashboards') },
-                        { value: 'spot_map', label: tr('Карта спотов', 'Spot Map') },
-                        { value: 'subjects_compare', label: tr('Сравнение субъектов', 'Subjects Compare') },
-                        { value: 'distribution', label: tr('Распределения', 'Distributions') },
-                        { value: 'table', label: tr('Таблицы', 'Tables') },
-                      ]}
-                      onChange={(val) => setKindFilter(val)}
-                    />
-                  </div>
-                ) : null}
-                <ResearchFolderTree
-                  scope="runs"
-                  folders={runFolders}
-                  items={filteredRuns.map((r) => ({ ...r, id: r.run_id }))}
-                  emptyText={tr(
-                    'В этой базе пока нет сохранённых отчётов. Откройте «Банки и позиции», запустите шаблон или импортируйте .pdreport.json.',
-                    'No saved reports in this DB yet. Open Pots & Positions, run a template, or import a .pdreport.json.'
-                  )}
-                  onCreateSubfolder={(parent) => openCreateFolder('runs', parent)}
-                  onRenameFolder={(path) => openRenameFolder('runs', path)}
-                  onDeleteFolder={(path) => void handleDeleteFolder('runs', path)}
-                  onDropItemToFolder={(id, target) => void handleMoveItemToFolder('runs', id, target)}
-                  renderItem={(r) => (
-                    <div
-                      className={`run-item-wrap ${selectedRunId === r.run_id ? 'active' : ''}`}
-                    >
+            <div className="scroll-body" style={{ padding: 6, display: 'grid', alignContent: 'start', gap: 10 }}>
+              {(() => {
+                const renderPresetsSection = (isFirst: boolean) => (
+                  <div
+                    className="res-side-section"
+                    data-testid="res-presets-section"
+                    style={isFirst ? undefined : { borderTop: '1px solid var(--line)', paddingTop: 8 }}
+                  >
+                    <div className="res-side-head">
                       <button
                         type="button"
-                        className="run-item"
-                        aria-current={selectedRunId === r.run_id ? 'true' : undefined}
-                        onClick={() => setSelectedRunId(r.run_id)}
+                        className="res-side-toggle"
+                        data-testid="res-presets-toggle"
+                        aria-expanded={!presetsSectionCollapsed}
+                        onClick={() => setPresetsSectionCollapsed((v) => !v)}
                       >
-                        <div className="run-item-top">
-                          <span className="run-item-title" title={r.title}>
-                            {r.title}
-                          </span>
-                        </div>
-                        <div className="run-item-meta">
-                          {kindLabel(r.kind, lang)} · {fmtDateCompact(r.created_at)}
-                        </div>
+                        {presetsSectionCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                        <span>{tr('Шаблоны', 'Templates')}</span>
                       </button>
-                      <div className="run-item-inline-actions">
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                         <button
                           type="button"
                           className="pd-btn xs ghost icon-only"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void handleExportSingleReport(r.run_id, r.title);
-                          }}
-                          title={tr('Экспортировать отчёт (.pdreport.json)', 'Export report (.pdreport.json)')}
-                          aria-label={tr(`Экспорт ${r.title}`, `Export ${r.title}`)}
+                          onClick={() => openCreateFolder('presets', '')}
+                          title={tr('Создать папку для шаблонов', 'Create folder for templates')}
+                          aria-label={tr('Новая папка шаблонов', 'New template folder')}
                         >
-                          <Download size={11} />
+                          <FolderPlus size={12} />
                         </button>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost icon-only"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMoveModal({
-                              scope: 'runs',
-                              id: r.run_id,
-                              title: r.title,
-                              currentFolder: r.folder ?? '',
-                            });
-                            setMoveTargetFolder(r.folder ?? '');
-                          }}
-                          title={tr('Переместить в папку…', 'Move to folder…')}
-                          aria-label={tr(`Переместить ${r.title}`, `Move ${r.title}`)}
-                        >
-                          <FolderInput size={11} />
-                        </button>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>{scriptPresets.length + 1}</span>
                       </div>
                     </div>
-                  )}
-                />
-              </div>
+                    {!presetsSectionCollapsed ? (
+                      <>
+                        {/* Pinned built-in system template: always #1 in Global Templates */}
+                        <div
+                          className="preset-item has-run"
+                          style={{ borderColor: 'var(--accent-border)' }}
+                          onClick={() => {
+                            setPotsMounted(true);
+                            setInnerTab('pots');
+                          }}
+                        >
+                          <div className="preset-item-top">
+                            <button
+                              type="button"
+                              className="preset-item-title-btn"
+                              title={tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPotsMounted(true);
+                                setInnerTab('pots');
+                              }}
+                            >
+                              <span className="preset-item-title">
+                                {tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="pd-btn xs gold icon-only"
+                              style={{ flex: 'none' }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setPotsMounted(true);
+                                setInnerTab('pots');
+                              }}
+                              title={tr('Открыть встроенный отчёт «Банки, позиции и стеки»', 'Open built-in Pots, Positions & Stacks report')}
+                              aria-label={tr('Открыть Банки, позиции и стеки', 'Open Pots, Positions & Stacks')}
+                            >
+                              <Play size={11} />
+                            </button>
+                          </div>
+                          <div className="preset-item-bottom">
+                            <div className="preset-item-meta" title={tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}>
+                              <span style={{ color: 'var(--accent)' }}>
+                                {tr('Позиции, стеки, фильтры банков, MTT-входы', 'Positions, stacks, pot filters, MTT entries')}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                        {scriptPresets.length > 0 || presetFolders.length > 0 ? (
+                          <ResearchFolderTree
+                            scope="presets"
+                            folders={presetFolders}
+                            items={scriptPresets.map((p) => ({ ...p, id: p.preset_id }))}
+                            emptyText={tr(
+                              'Добавляйте .py скрипты через «+ Скрипт» или сохраняйте фильтры кнопкой «Шаблон».',
+                              'Add .py scripts via "+ Script" or save filter presets via "Template".'
+                            )}
+                            onCreateSubfolder={(parent) => openCreateFolder('presets', parent)}
+                            onRenameFolder={(path) => openRenameFolder('presets', path)}
+                            onDeleteFolder={(path) => void handleDeleteFolder('presets', path)}
+                            onDropItemToFolder={(id, target) => void handleMoveItemToFolder('presets', id, target)}
+                            renderItem={(p) => {
+                              const isThisRunning = runningPresetId === p.preset_id;
+                              const isPots = p.kind === 'pots_report';
+                              const runnable = isPots || p.script_exists || p.has_embedded_code;
+                              const matchedRun = findMatchingRunForPreset(p);
+                              const isRunActive = Boolean(
+                                matchedRun && selectedRunId === matchedRun.run_id && innerTab === 'scripts'
+                              );
+                              return (
+                                <div
+                                  className={`preset-item ${matchedRun ? 'has-run' : ''} ${isRunActive ? 'active' : ''}`}
+                                  data-testid={`res-preset-item-${p.preset_id}`}
+                                  onClick={matchedRun ? () => openSavedRunFromSidebar(matchedRun) : undefined}
+                                >
+                                  <div className="preset-item-top">
+                                    {matchedRun ? (
+                                      <button
+                                        type="button"
+                                        className="preset-item-title-btn"
+                                        title={tr(
+                                          `${p.name} — нажмите, чтобы открыть сохранённый отчёт`,
+                                          `${p.name} — click to view saved report`
+                                        )}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openSavedRunFromSidebar(matchedRun);
+                                        }}
+                                      >
+                                        <span className="preset-item-title">{p.name}</span>
+                                      </button>
+                                    ) : (
+                                      <div className="preset-item-title" title={p.name}>
+                                        {p.name}
+                                      </div>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="pd-btn xs gold icon-only"
+                                      style={{ flex: 'none' }}
+                                      disabled={!runnable || running || runningPresetId != null}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleRunPreset(p);
+                                      }}
+                                      title={isPots ? tr('Открыть и запустить отчёт с этими фильтрами', 'Open and run Pots report with this template') : tr('Запустить шаблон по текущей базе', 'Run template on current database')}
+                                      aria-label={tr(`Запустить ${p.name}`, `Run ${p.name}`)}
+                                    >
+                                      <Play size={11} />
+                                    </button>
+                                  </div>
+                                  <div className="preset-item-bottom">
+                                    <div className="preset-item-meta" title={p.script_path ? cleanPath(p.script_path) : undefined}>
+                                      {isPots ? (
+                                        <span style={{ color: 'var(--accent)' }}>{tr('Банки и позиции', 'Pots & Positions')}</span>
+                                      ) : (
+                                        <>
+                                          {p.script_path ? fileBasename(p.script_path) : tr('Встроенный .py', 'Embedded .py')}
+                                          {p.has_embedded_code ? (
+                                            <span className="preset-embed-tag" title={tr('Код встроен в общий конфиг — работает на любой базе и при экспорте .pdpack.json', 'Source embedded in shared config — runs on any DB & exports via .pdpack.json')}>
+                                              · {tr('встроен', 'embedded')}
+                                            </span>
+                                          ) : !p.script_exists ? (
+                                            <span style={{ color: 'var(--a-allin)' }}> · {tr('файл не найден', 'file missing')}</span>
+                                          ) : null}
+                                        </>
+                                      )}
+                                    </div>
+                                    <div className="preset-item-actions">
+                                      <button
+                                        type="button"
+                                        className="pd-btn xs ghost icon-only"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleExportSinglePreset(p);
+                                        }}
+                                        title={tr('Экспортировать этот шаблон (.pdpack.json)', 'Export this template (.pdpack.json)')}
+                                        aria-label={tr(`Экспорт ${p.name}`, `Export ${p.name}`)}
+                                      >
+                                        <Download size={11} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="pd-btn xs ghost icon-only"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setMoveModal({
+                                            scope: 'presets',
+                                            id: p.preset_id,
+                                            title: p.name,
+                                            currentFolder: p.folder ?? '',
+                                          });
+                                          setMoveTargetFolder(p.folder ?? '');
+                                        }}
+                                        title={tr('Переместить в папку…', 'Move to folder…')}
+                                        aria-label={tr(`Переместить ${p.name}`, `Move ${p.name}`)}
+                                      >
+                                        <FolderInput size={11} />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="pd-btn xs ghost-danger icon-only"
+                                        disabled={isThisRunning}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void handleDeletePreset(p);
+                                        }}
+                                        title={tr('Удалить общий шаблон', 'Delete shared template')}
+                                        aria-label={tr(`Удалить ${p.name}`, `Delete ${p.name}`)}
+                                      >
+                                        <X size={11} />
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            }}
+                          />
+                        ) : null}
+                      </>
+                    ) : null}
+                  </div>
+                );
+
+                const renderRunsSection = (isFirst: boolean) => (
+                  <div
+                    className="res-side-section"
+                    data-testid="res-runs-section"
+                    style={isFirst ? undefined : { borderTop: '1px solid var(--line)', paddingTop: 8 }}
+                  >
+                    <div className="res-side-head">
+                      <button
+                        type="button"
+                        className="res-side-toggle"
+                        data-testid="res-runs-toggle"
+                        aria-expanded={!runsSectionCollapsed}
+                        onClick={() => setRunsSectionCollapsed((v) => !v)}
+                      >
+                        {runsSectionCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                        <span>{tr('Отчёты этой базы', 'Reports in this DB')}</span>
+                      </button>
+                      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <input
+                          ref={importReportInputRef}
+                          type="file"
+                          accept=".json,.pdreport.json"
+                          style={{ display: 'none' }}
+                          onChange={(e) => void handleImportReportFile(e)}
+                        />
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost icon-only"
+                          onClick={() => importReportInputRef.current?.click()}
+                          title={tr('Импортировать готовый отчёт (.pdreport.json)', 'Import shared report (.pdreport.json)')}
+                          aria-label={tr('Импорт отчёта', 'Import report')}
+                        >
+                          <Upload size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="pd-btn xs ghost icon-only"
+                          onClick={() => openCreateFolder('runs', '')}
+                          title={tr('Создать папку для отчётов', 'Create folder for reports')}
+                          aria-label={tr('Новая папка отчётов', 'New report folder')}
+                        >
+                          <FolderPlus size={12} />
+                        </button>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                          {kindFilter ? `${filteredRuns.length}/${runs.length}` : runs.length}
+                        </span>
+                      </div>
+                    </div>
+                    {!runsSectionCollapsed ? (
+                      <>
+                        {runs.length > 0 || kindFilter ? (
+                          <div style={{ marginBottom: 4 }}>
+                            <PdSelect
+                              fullWidth
+                              size="sm"
+                              ariaLabel={tr('Фильтр типа отчёта', 'Report kind filter')}
+                              value={kindFilter}
+                              options={[
+                                { value: '', label: tr('Все типы', 'All types') },
+                                { value: 'pots_report', label: tr('Банки и стеки', 'Pots & Stacks') },
+                                { value: 'dashboard', label: tr('Дашборды', 'Dashboards') },
+                                { value: 'spot_map', label: tr('Карта спотов', 'Spot Map') },
+                                { value: 'subjects_compare', label: tr('Сравнение субъектов', 'Subjects Compare') },
+                                { value: 'distribution', label: tr('Распределения', 'Distributions') },
+                                { value: 'table', label: tr('Таблицы', 'Tables') },
+                              ]}
+                              onChange={(val) => setKindFilter(val)}
+                            />
+                          </div>
+                        ) : null}
+                        <ResearchFolderTree
+                          scope="runs"
+                          folders={runFolders}
+                          items={filteredRuns.map((r) => ({ ...r, id: r.run_id }))}
+                          emptyText={tr(
+                            'В этой базе пока нет сохранённых отчётов. Откройте «Банки и позиции», запустите шаблон или импортируйте .pdreport.json.',
+                            'No saved reports in this DB yet. Open Pots & Positions, run a template, or import a .pdreport.json.'
+                          )}
+                          onCreateSubfolder={(parent) => openCreateFolder('runs', parent)}
+                          onRenameFolder={(path) => openRenameFolder('runs', path)}
+                          onDeleteFolder={(path) => void handleDeleteFolder('runs', path)}
+                          onDropItemToFolder={(id, target) => void handleMoveItemToFolder('runs', id, target)}
+                          renderItem={(r) => (
+                            <div
+                              className={`run-item-wrap ${selectedRunId === r.run_id ? 'active' : ''}`}
+                              data-testid={`res-run-item-${r.run_id}`}
+                              onClick={() => openSavedRunFromSidebar(r)}
+                            >
+                              <button
+                                type="button"
+                                className="run-item-trigger"
+                                aria-current={selectedRunId === r.run_id ? 'true' : undefined}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openSavedRunFromSidebar(r);
+                                }}
+                              >
+                                <span className="run-item-title" title={r.title}>
+                                  {r.title}
+                                </span>
+                              </button>
+                              <div className="run-item-bottom">
+                                <div className="run-item-meta">
+                                  {kindLabel(r.kind, lang)} · {fmtDateCompact(r.created_at)}
+                                </div>
+                                <div className="run-item-inline-actions">
+                                  <button
+                                    type="button"
+                                    className="pd-btn xs ghost icon-only"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void handleExportSingleReport(r.run_id, r.title);
+                                    }}
+                                    title={tr('Экспортировать отчёт (.pdreport.json)', 'Export report (.pdreport.json)')}
+                                    aria-label={tr(`Экспорт ${r.title}`, `Export ${r.title}`)}
+                                  >
+                                    <Download size={11} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="pd-btn xs ghost icon-only"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setMoveModal({
+                                        scope: 'runs',
+                                        id: r.run_id,
+                                        title: r.title,
+                                        currentFolder: r.folder ?? '',
+                                      });
+                                      setMoveTargetFolder(r.folder ?? '');
+                                    }}
+                                    title={tr('Переместить в папку…', 'Move to folder…')}
+                                    aria-label={tr(`Переместить ${r.title}`, `Move ${r.title}`)}
+                                  >
+                                    <FolderInput size={11} />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        />
+                      </>
+                    ) : null}
+                  </div>
+                );
+
+                return runs.length > 0 || Boolean(kindFilter) ? (
+                  <>
+                    {renderRunsSection(true)}
+                    {renderPresetsSection(false)}
+                  </>
+                ) : (
+                  <>
+                    {renderPresetsSection(true)}
+                    {renderRunsSection(false)}
+                  </>
+                );
+              })()}
             </div>
           </aside>
           ) : null}
