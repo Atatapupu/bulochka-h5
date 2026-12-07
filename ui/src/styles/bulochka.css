@@ -913,6 +913,10 @@
   border: 1px solid var(--accent-border);
 }
 
+.hstrip-bul-badge.is-reviewed {
+  opacity: 0.68;
+}
+
 /* Settings Bulochka card */
 .bul-settings-balances {
   display: grid;

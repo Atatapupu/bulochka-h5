@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, ExternalLink, Eye, EyeOff, PanelLeftClose, PanelLeftOpen, Sparkles, Star } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
+  BulochkaBadgeRecord,
   BulochkaHandStateResponse,
   BulochkaStatusDto,
   HandBookmarkDto,
@@ -25,6 +26,7 @@ import {
   buildHeroDecisionStepMap,
   zoneCssClass,
 } from '../bulochka/BulochkaHandPanel';
+import { BulochkaBadgeGroup, badgeFromHandState } from '../bulochka/BulochkaBadgeGroup';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { registerEscapeHandler } from '../../utils/escapeStack';
@@ -164,6 +166,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const [stepIdx, setStepIdx] = useState(0);
   const [rightTab, setRightTab] = useState<'hand' | 'bulochka'>('hand');
   const [bulHandState, setBulHandState] = useState<BulochkaHandStateResponse | null>(null);
+  const [railBulBadges, setRailBulBadges] = useState<Record<string, BulochkaBadgeRecord>>({});
   const [starNoteDraft, setStarNoteDraft] = useState('');
   const [fetchedPreviews, setFetchedPreviews] = useState<Map<number, HandPreviewItemDto>>(() => new Map());
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
@@ -190,6 +193,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   }, [handPreviews]);
 
   const fetchedUidsRef = useRef<Set<number>>(new Set());
+  const fetchedBadgeUidsRef = useRef<Set<number>>(new Set());
 
   // Reset fetched preview cache when modal closes or target player changes
   useEffect(() => {
@@ -200,6 +204,15 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     }
     setFetchedPreviews(new Map());
   }, [isOpen, targetPlayerId]);
+
+  useEffect(() => {
+    fetchedBadgeUidsRef.current.clear();
+    if (!isOpen) {
+      setRailBulBadges({});
+      return;
+    }
+    setRailBulBadges({});
+  }, [isOpen, targetPlayerId, aliasId, bulochkaStatus?.connected]);
 
   const previewMap = useMemo(() => {
     const m = new Map<number, HandPreviewItemDto>(fetchedPreviews);
@@ -256,6 +269,61 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, hasList, uniqueHandListKey, targetPlayerId]);
 
+  // Hydrate Bulochka Vychitka/eval badges for hands in the left browser rail (even offline / cross-DB!)
+  useEffect(() => {
+    if (!isOpen || !hasList) return;
+    const uidsToFetch = uniqueHandList.filter((uid) => !fetchedBadgeUidsRef.current.has(uid));
+    if (uidsToFetch.length === 0) return;
+    const ac = new AbortController();
+    const CHUNK = 500;
+    (async () => {
+      for (let i = 0; i < uidsToFetch.length; i += CHUNK) {
+        if (ac.signal.aborted) return;
+        const chunk = uidsToFetch.slice(i, i + CHUNK);
+        try {
+          const res = await api.bulochkaBadges(chunk, targetPlayerId ?? null, ac.signal, aliasId ?? null);
+          if (ac.signal.aborted) return;
+          for (const uid of chunk) fetchedBadgeUidsRef.current.add(uid);
+          if (res.badges && Object.keys(res.badges).length > 0) {
+            setRailBulBadges((prev) => ({ ...prev, ...res.badges }));
+          }
+        } catch {
+          if (ac.signal.aborted) return;
+          break;
+        }
+      }
+    })();
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId, aliasId, bulochkaStatus?.connected]);
+
+  const syncHandStateAndBadge = useCallback((st: BulochkaHandStateResponse | null) => {
+    setBulHandState(st);
+    if (!st) return;
+    const key = String(st.hand_uid);
+    const nextBadge = badgeFromHandState(st);
+    setRailBulBadges((prev) => {
+      const cur = prev[key];
+      if (!nextBadge) {
+        if (!cur) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      if (
+        cur &&
+        cur.worst_zone === nextBadge.worst_zone &&
+        cur.reviewed === nextBadge.reviewed &&
+        cur.has_ask === nextBadge.has_ask &&
+        cur.primary_topic === nextBadge.primary_topic &&
+        cur.starred === nextBadge.starred
+      ) {
+        return prev;
+      }
+      return { ...prev, [key]: nextBadge };
+    });
+  }, []);
+
   useEffect(() => {
     if (handUid == null) {
       setHand(null);
@@ -263,7 +331,6 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       setRightTab('hand');
       return;
     }
-    setRightTab('hand');
     setBulHandState(null);
     const ac = new AbortController();
     setLoading(true);
@@ -282,17 +349,17 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false);
       });
-    // Lightweight local SQLite check for cached Bulochka eval/asks & MTT eligibility
+    // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks
     api
       .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId)
       .then((st) => {
-        if (!ac.signal.aborted) setBulHandState(st);
+        if (!ac.signal.aborted) syncHandStateAndBadge(st);
       })
       .catch(() => {
         // ignore
       });
     return () => ac.abort();
-  }, [handUid, targetPlayerId, aliasId]);
+  }, [handUid, targetPlayerId, aliasId, syncHandStateAndBadge]);
 
   const heroDecisionZones = useMemo(() => {
     const map = new Map<number, string>();
@@ -835,18 +902,25 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                             <i />
                           </span>
                         )}
-                        <span
-                          className="hv-rail-net num"
-                          style={{
-                            color:
-                              p == null || p.net_bb == null
-                                ? 'var(--faint)'
-                                : p.net_bb >= 0
-                                  ? 'var(--hero)'
-                                  : 'var(--a-allin)',
-                          }}
-                        >
-                          {p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
+                        <span className="hv-rail-right">
+                          <BulochkaBadgeGroup
+                            badge={railBulBadges[String(uid)]}
+                            lang={lang}
+                            testId="hv-rail-bul-badge"
+                          />
+                          <span
+                            className="hv-rail-net num"
+                            style={{
+                              color:
+                                p == null || p.net_bb == null
+                                  ? 'var(--faint)'
+                                  : p.net_bb >= 0
+                                    ? 'var(--hero)'
+                                    : 'var(--a-allin)',
+                            }}
+                          >
+                            {p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
+                          </span>
                         </span>
                       </div>
                       <div className="hv-rail-bottom">
@@ -1034,7 +1108,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                             }
                           : undefined
                       }
-                      onHandStateLoaded={setBulHandState}
+                      onHandStateLoaded={syncHandStateAndBadge}
                       onNotify={onNotify}
                     />
                   ) : (

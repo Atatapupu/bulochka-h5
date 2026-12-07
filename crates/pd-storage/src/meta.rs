@@ -3565,16 +3565,40 @@ impl MetaStore {
                 payload_json, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(hand_uid, hero_player_id) DO UPDATE SET
-                source = excluded.source,
-                worst_zone = excluded.worst_zone,
+                source = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.source
+                    ELSE excluded.source
+                END,
+                worst_zone = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.worst_zone
+                    ELSE excluded.worst_zone
+                END,
                 primary_topic = CASE WHEN excluded.primary_topic != '' THEN excluded.primary_topic ELSE bulochka_hand_evals.primary_topic END,
-                primary_street = excluded.primary_street,
-                hero_dec_index = excluded.hero_dec_index,
-                min_hero_prob = excluded.min_hero_prob,
+                primary_street = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.primary_street
+                    ELSE excluded.primary_street
+                END,
+                hero_dec_index = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.hero_dec_index
+                    ELSE excluded.hero_dec_index
+                END,
+                min_hero_prob = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.min_hero_prob
+                    ELSE excluded.min_hero_prob
+                END,
                 reviewed = CASE WHEN excluded.reviewed != 0 THEN 1 ELSE bulochka_hand_evals.reviewed END,
                 starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE bulochka_hand_evals.starred END,
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at",
+                payload_json = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.payload_json
+                    ELSE excluded.payload_json
+                END,
+                updated_at = MAX(bulochka_hand_evals.updated_at, excluded.updated_at)",
             params![
                 rec.hand_uid as i64,
                 rec.hero_player_id as i64,
@@ -4756,6 +4780,86 @@ mod tests {
                 .unwrap_or(false);
             assert!(has_idx, "idx_hand_bookmarks_folder must exist after migration");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evaluate_hand_eval_is_never_overwritten_by_vychitka_resync() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_eval_protect_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("meta.sqlite");
+        let store = MetaStore::open_or_create(&db_path, false).unwrap();
+
+        let vychitka_1 = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "vychitka".into(),
+            worst_zone: "<10%".into(),
+            primary_topic: "".into(),
+            primary_street: "river".into(),
+            hero_dec_index: 3,
+            min_hero_prob: 0.04,
+            reviewed: false,
+            starred: false,
+            payload_json: "{\"source\":\"vychitka\",\"decisions\":[{\"street\":\"river\"}]}".into(),
+            updated_at: 100,
+        };
+        store.upsert_bulochka_hand_eval(&vychitka_1).unwrap();
+
+        // Upgrading vychitka -> evaluate succeeds and replaces payload_json
+        let full_eval = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "evaluate".into(),
+            worst_zone: "10-20%".into(),
+            primary_topic: "".into(),
+            primary_street: "flop".into(),
+            hero_dec_index: 1,
+            min_hero_prob: 0.14,
+            reviewed: false,
+            starred: false,
+            payload_json: "{\"source\":\"evaluate\",\"decisions\":[{\"street\":\"preflop\"},{\"street\":\"flop\"},{\"street\":\"river\"}]}".into(),
+            updated_at: 200,
+        };
+        store.upsert_bulochka_hand_eval(&full_eval).unwrap();
+        let got_after_upgrade = store.get_bulochka_hand_eval(101, Some(7)).unwrap().unwrap();
+        assert_eq!(got_after_upgrade.source, "evaluate");
+        assert!(got_after_upgrade.payload_json.contains("\"preflop\""));
+
+        // Re-syncing partial vychitka must NOT overwrite full evaluate payload/source/zone/street,
+        // while still merging non-empty topic + reviewed/starred flags.
+        let vychitka_2 = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "vychitka".into(),
+            worst_zone: "<10%".into(),
+            primary_topic: "River Bluff".into(),
+            primary_street: "river".into(),
+            hero_dec_index: 3,
+            min_hero_prob: 0.04,
+            reviewed: true,
+            starred: true,
+            payload_json: "{\"source\":\"vychitka\",\"decisions\":[{\"street\":\"river\"}]}".into(),
+            updated_at: 300,
+        };
+        store.upsert_bulochka_hand_eval(&vychitka_2).unwrap();
+
+        let preserved = store.get_bulochka_hand_eval(101, Some(7)).unwrap().unwrap();
+        assert_eq!(preserved.source, "evaluate");
+        assert_eq!(preserved.worst_zone, "10-20%");
+        assert_eq!(preserved.primary_street, "flop");
+        assert_eq!(preserved.hero_dec_index, 1);
+        assert!((preserved.min_hero_prob - 0.14).abs() < 1e-9);
+        assert!(preserved.payload_json.contains("\"source\":\"evaluate\""));
+        assert_eq!(preserved.primary_topic, "River Bluff");
+        assert!(preserved.reviewed);
+        assert!(preserved.starred);
+        assert_eq!(preserved.updated_at, 300);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

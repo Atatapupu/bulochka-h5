@@ -9,7 +9,7 @@ use crate::error::{now_unix_secs, Result};
 use crate::meta::BulochkaStudySetRecord;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -227,6 +227,35 @@ pub struct BulochkaCabinetAskRecord {
     pub error_text: String,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GlobalEvalBadgeRow {
+    pub dedup_key: u64,
+    pub hero_nick: String,
+    pub source: String,
+    pub worst_zone: String,
+    pub primary_topic: String,
+    pub primary_street: String,
+    pub hero_dec_index: u32,
+    pub min_hero_prob: f64,
+    pub reviewed: bool,
+    pub starred: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CabinetMistakeBadgeRow {
+    pub dedup_key: u64,
+    pub remote_hand_id: String,
+    pub hero_nick: String,
+    pub worst_zone: String,
+    pub primary_topic: String,
+    pub primary_street: String,
+    pub hero_dec_index: u32,
+    pub min_hero_prob: f64,
+    pub reviewed: bool,
+    pub starred: bool,
+    pub has_ask: bool,
 }
 
 #[inline]
@@ -698,6 +727,174 @@ impl BulochkaCabinetStore {
         Ok(None)
     }
 
+    /// Strict cross-DB lookup in `cabinet_mistakes` matching any candidate `dedup_key`, `room_hand_id`,
+    /// or `remote_hand_id`, while preventing Hero's mistakes from leaking onto a Villain seat.
+    pub fn find_cabinet_mistake_for_local_hand(
+        &self,
+        scope_key: &str,
+        dedup_keys: &[u64],
+        room_hand_ids: &[String],
+        hero_nick: Option<&str>,
+        allow_hero_alias: bool,
+    ) -> Result<Option<BulochkaCabinetMistakeRecord>> {
+        let mut clean_dedups: Vec<u64> = Vec::with_capacity(dedup_keys.len());
+        for &dk in dedup_keys {
+            if dk != 0 && !clean_dedups.contains(&dk) {
+                clean_dedups.push(dk);
+            }
+        }
+        let mut clean_rids: Vec<&str> = Vec::with_capacity(room_hand_ids.len());
+        for r in room_hand_ids {
+            let t = r.trim();
+            if !t.is_empty() && !clean_rids.contains(&t) {
+                clean_rids.push(t);
+            }
+        }
+        if clean_dedups.is_empty() && clean_rids.is_empty() {
+            return Ok(None);
+        }
+
+        let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + clean_dedups.len() + clean_rids.len() * 2);
+        vals.push(rusqlite::types::Value::Text(scope_key.to_string()));
+        let mut ors: Vec<String> = Vec::new();
+        if !clean_dedups.is_empty() {
+            let phs: Vec<String> = clean_dedups
+                .iter()
+                .map(|&dk| {
+                    vals.push(rusqlite::types::Value::Integer(dk as i64));
+                    format!("?{}", vals.len())
+                })
+                .collect();
+            ors.push(format!("dedup_key IN ({})", phs.join(",")));
+        }
+        if !clean_rids.is_empty() {
+            let mut rid_phs: Vec<String> = Vec::with_capacity(clean_rids.len());
+            for rid in &clean_rids {
+                vals.push(rusqlite::types::Value::Text((*rid).to_string()));
+                rid_phs.push(format!("?{}", vals.len()));
+            }
+            let joined = rid_phs.join(",");
+            ors.push(format!("room_hand_id IN ({joined})"));
+            ors.push(format!("remote_hand_id IN ({joined})"));
+        }
+
+        let sql = format!(
+            "SELECT scope_key, remote_hand_id, room_hand_id, room, hero_nick,
+                    position, hole_cards, board_cards, timestamp_utc, net_bb,
+                    worst_zone, primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                    reviewed, starred, payload_json, raw_text, dedup_key, updated_at
+             FROM cabinet_mistakes
+             WHERE scope_key = ?1 AND ({})
+             ORDER BY updated_at DESC
+             LIMIT 32",
+            ors.join(" OR ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), map_cabinet_mistake_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let want_hn = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+        let mut best: Option<(u8, BulochkaCabinetMistakeRecord)> = None;
+        for row in rows {
+            let row_hn = row.hero_nick.trim();
+            let tier = match want_hn {
+                Some(w) if row_hn.eq_ignore_ascii_case(w) => 0u8,
+                Some(w)
+                    if allow_hero_alias
+                        && (w.eq_ignore_ascii_case("Hero") || row_hn.eq_ignore_ascii_case("Hero")) =>
+                {
+                    1u8
+                }
+                Some(_) if row_hn.is_empty() && allow_hero_alias => 2u8,
+                Some(_) => continue,
+                None => {
+                    if row_hn.is_empty() {
+                        2u8
+                    } else {
+                        1u8
+                    }
+                }
+            };
+            let dk_bonus: u8 = if row.dedup_key != 0 && clean_dedups.contains(&row.dedup_key) {
+                0
+            } else {
+                3
+            };
+            let rank = tier + dk_bonus;
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, row));
+            }
+        }
+        Ok(best.map(|(_, r)| r))
+    }
+
+    pub fn list_cabinet_mistake_badges_by_dedups(
+        &self,
+        scope_key: &str,
+        dedup_keys: &[u64],
+    ) -> Result<HashMap<u64, Vec<CabinetMistakeBadgeRow>>> {
+        let mut out: HashMap<u64, Vec<CabinetMistakeBadgeRow>> = HashMap::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut clean: Vec<u64> = Vec::with_capacity(dedup_keys.len().min(500));
+        for &dk in dedup_keys {
+            if dk != 0 && seen.insert(dk) {
+                clean.push(dk);
+                if clean.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if clean.is_empty() {
+            return Ok(out);
+        }
+        let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(1 + clean.len());
+        vals.push(rusqlite::types::Value::Text(scope_key.to_string()));
+        let phs: Vec<String> = clean
+            .iter()
+            .map(|&dk| {
+                vals.push(rusqlite::types::Value::Integer(dk as i64));
+                format!("?{}", vals.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT m.dedup_key, m.remote_hand_id, m.hero_nick, m.worst_zone, m.primary_topic,
+                    m.primary_street, m.hero_dec_index, m.min_hero_prob, m.reviewed, m.starred,
+                    EXISTS(
+                        SELECT 1 FROM cabinet_asks a
+                        WHERE a.scope_key = m.scope_key
+                          AND a.remote_hand_id = m.remote_hand_id
+                          AND a.status = 'done'
+                    ) AS has_ask
+             FROM cabinet_mistakes m
+             WHERE m.scope_key = ?1 AND m.dedup_key IN ({})
+             ORDER BY m.updated_at DESC",
+            phs.join(",")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(CabinetMistakeBadgeRow {
+                    dedup_key: r.get::<_, i64>(0)? as u64,
+                    remote_hand_id: r.get(1)?,
+                    hero_nick: r.get(2)?,
+                    worst_zone: r.get(3)?,
+                    primary_topic: r.get(4)?,
+                    primary_street: r.get(5)?,
+                    hero_dec_index: r.get::<_, i64>(6)?.max(0) as u32,
+                    min_hero_prob: r.get(7)?,
+                    reviewed: r.get::<_, i64>(8)? != 0,
+                    starred: r.get::<_, i64>(9)? != 0,
+                    has_ask: r.get::<_, i64>(10)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for row in rows {
+            out.entry(row.dedup_key).or_default().push(row);
+        }
+        Ok(out)
+    }
+
     pub fn mark_cabinet_mistake(
         &self,
         scope_key: &str,
@@ -1029,6 +1226,63 @@ impl BulochkaCabinetStore {
             .query_map(rusqlite::params_from_iter(vals.iter()), map_global_eval_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    pub fn list_global_eval_badges_by_dedups(
+        &self,
+        dedup_keys: &[u64],
+    ) -> Result<HashMap<u64, Vec<GlobalEvalBadgeRow>>> {
+        let mut out: HashMap<u64, Vec<GlobalEvalBadgeRow>> = HashMap::new();
+        let mut seen: HashSet<u64> = HashSet::new();
+        let mut clean: Vec<u64> = Vec::with_capacity(dedup_keys.len().min(500));
+        for &dk in dedup_keys {
+            if dk != 0 && seen.insert(dk) {
+                clean.push(dk);
+                if clean.len() >= 500 {
+                    break;
+                }
+            }
+        }
+        if clean.is_empty() {
+            return Ok(out);
+        }
+        let mut vals: Vec<rusqlite::types::Value> = Vec::with_capacity(clean.len());
+        let phs: Vec<String> = clean
+            .iter()
+            .map(|&dk| {
+                vals.push(rusqlite::types::Value::Integer(dk as i64));
+                format!("?{}", vals.len())
+            })
+            .collect();
+        let sql = format!(
+            "SELECT dedup_key, hero_nick, source, worst_zone, primary_topic,
+                    primary_street, hero_dec_index, min_hero_prob, reviewed, starred
+             FROM global_hand_evals
+             WHERE dedup_key IN ({})
+             ORDER BY (source = 'evaluate') DESC, updated_at DESC",
+            phs.join(",")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(GlobalEvalBadgeRow {
+                    dedup_key: r.get::<_, i64>(0)? as u64,
+                    hero_nick: r.get(1)?,
+                    source: r.get(2)?,
+                    worst_zone: r.get(3)?,
+                    primary_topic: r.get(4)?,
+                    primary_street: r.get(5)?,
+                    hero_dec_index: r.get::<_, i64>(6)?.max(0) as u32,
+                    min_hero_prob: r.get(7)?,
+                    reviewed: r.get::<_, i64>(8)? != 0,
+                    starred: r.get::<_, i64>(9)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for row in rows {
+            out.entry(row.dedup_key).or_default().push(row);
+        }
+        Ok(out)
     }
 
     pub fn mark_global_hand_eval(

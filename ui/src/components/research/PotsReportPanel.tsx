@@ -23,7 +23,9 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { BulochkaBadgeGroup } from '../bulochka/BulochkaBadgeGroup';
 import type {
+  BulochkaBadgeRecord,
   BulochkaStatusDto,
   CustomStatDto,
   FilterSpec,
@@ -122,7 +124,7 @@ const HAND_COL_DEFS: HandColDef[] = [
   { id: 'ev_diff', ru: 'EV Δ', en: 'EV Δ', defaultWidth: 70, minWidth: 56, align: 'right', sortPair: ['ev_diff_desc', 'ev_diff_asc'] },
   { id: 'invested', ru: 'Влож.', en: 'Inv', defaultWidth: 62, minWidth: 50, align: 'right', sortPair: ['invested_desc', 'invested_asc'] },
   { id: 'stack', ru: 'Стек', en: 'Stack', defaultWidth: 62, minWidth: 50, align: 'right', sortPair: ['stack_desc', 'stack_asc'] },
-  { id: 'spot', ru: 'Спот', en: 'Spot', defaultWidth: 132, minWidth: 92 },
+  { id: 'spot', ru: 'Спот', en: 'Spot', defaultWidth: 156, minWidth: 92 },
 ];
 
 const DEFAULT_HAND_COLS: HandColId[] = HAND_COL_DEFS.filter((c) => c.id !== 'ev_diff').map((c) => c.id);
@@ -678,6 +680,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     window.addEventListener('pointercancel', onUp);
   };
   const [handsItems, setHandsItems] = useState<PotTopHand[]>([]);
+  const [handsBulBadges, setHandsBulBadges] = useState<Record<string, BulochkaBadgeRecord>>({});
   const [handsRawOffset, setHandsRawOffset] = useState<number>(0);
   const [handsTotal, setHandsTotal] = useState<number>(0);
   const [handsHasMore, setHandsHasMore] = useState<boolean>(false);
@@ -697,6 +700,45 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
 
   const targetPlayerId = subject.kind === 'player' ? subject.player_id : null;
   const targetAliasId = subject.kind === 'alias' ? subject.alias_id : null;
+  const handsBulUids = useMemo(() => {
+    const out: number[] = [];
+    const seen = new Set<number>();
+    for (const h of handsItems) {
+      if (!seen.has(h.hand_uid)) {
+        seen.add(h.hand_uid);
+        out.push(h.hand_uid);
+      }
+    }
+    return out;
+  }, [handsItems]);
+  const handsBulUidsKey = useMemo(() => handsBulUids.join(','), [handsBulUids]);
+
+  useEffect(() => {
+    if (!dbKey || !handsBulUidsKey) {
+      setHandsBulBadges({});
+      return;
+    }
+    const ac = new AbortController();
+    const CHUNK = 500;
+    (async () => {
+      const merged: Record<string, BulochkaBadgeRecord> = {};
+      for (let i = 0; i < handsBulUids.length; i += CHUNK) {
+        if (ac.signal.aborted) return;
+        const chunk = handsBulUids.slice(i, i + CHUNK);
+        try {
+          const res = await api.bulochkaBadges(chunk, targetPlayerId, ac.signal, targetAliasId);
+          if (ac.signal.aborted) return;
+          if (res.badges) Object.assign(merged, res.badges);
+        } catch {
+          if (ac.signal.aborted) return;
+          return;
+        }
+      }
+      if (!ac.signal.aborted) setHandsBulBadges(merged);
+    })();
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dbKey, handsBulUidsKey, targetPlayerId, targetAliasId, bulochkaStatus?.connected]);
   const isHugeAllPlayers = subject.kind === 'all' && totalHands > 5_000_000;
   const currentScopeKey = `${dbKey}|${JSON.stringify(subject)}`;
   const hasExplicitNonCashFilter =
@@ -4475,6 +4517,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   (c) => visibleCols.includes(c.id) && !(c.id === 'buyin' && Boolean(result?.summary.is_cash))
                 );
                 const isPloList = handsItems.some((h) => h.hole_cards.length >= 4);
+                const hasAnyBulBadge = handsItems.some((h) => Boolean(handsBulBadges[String(h.hand_uid)]));
                 return (
                   <>
                     <div className="pots-table-wrap">
@@ -4484,7 +4527,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                             const baseW =
                               col.id === 'cards' && isPloList && colWidths[col.id] == null
                                 ? 104
-                                : colWidths[col.id] ?? col.defaultWidth;
+                                : col.id === 'pos' && hasAnyBulBadge && colWidths[col.id] == null
+                                  ? 98
+                                  : colWidths[col.id] ?? col.defaultWidth;
                             return <col key={col.id} style={{ width: `${baseW}px` }} />;
                           })}
                         </colgroup>
@@ -4546,8 +4591,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                     );
                                   case 'pos':
                                     return (
-                                      <td key={col.id}>
+                                      <td key={col.id} style={{ whiteSpace: 'nowrap' }}>
                                         <span className="pd-badge" style={{ fontSize: 10 }}>{h.position}</span>
+                                        <BulochkaBadgeGroup
+                                          badge={handsBulBadges[String(h.hand_uid)]}
+                                          lang={lang}
+                                          testId="pots-hand-bul-badge"
+                                          style={{ marginLeft: 4, verticalAlign: 'middle' }}
+                                        />
                                       </td>
                                     );
                                   case 'cards':
@@ -4655,6 +4706,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                                           <span className="pd-badge" style={{ marginLeft: 4, fontSize: 9.5 }}>
                                             AI PF
                                           </span>
+                                        ) : null}
+                                        {!visibleCols.includes('pos') ? (
+                                          <BulochkaBadgeGroup
+                                            badge={handsBulBadges[String(h.hand_uid)]}
+                                            lang={lang}
+                                            testId="pots-hand-bul-badge"
+                                            style={{ marginLeft: 5, verticalAlign: 'middle' }}
+                                          />
                                         ) : null}
                                       </td>
                                     );

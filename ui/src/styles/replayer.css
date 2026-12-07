@@ -138,6 +138,20 @@
   border: 1px solid var(--line-2);
 }
 
+.hv-rail-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  flex-shrink: 0;
+}
+
+.hv-rail-top .hstrip-bul-badge {
+  font-size: 9.5px;
+  padding: 0 4px;
+  line-height: 15px;
+}
+
 .hv-rail-net {
   font-size: 12px;
   font-weight: 700;
