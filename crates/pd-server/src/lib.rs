@@ -15976,4 +15976,194 @@ You finished in 1st place.
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn v5069_multiselect_slots_buckets_and_aqua_theme_persistence() {
+        let dir = TempDir::new("v5069_ms_aqua");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        let db_path = dir.0.join("db.pddb");
+        let cfg_path = dir.0.join("config.sqlite");
+
+        // 3 PokerStars cash hands where Hero opens preflop, Villain calls, and Hero c-bets flop with:
+        // H1: Trash (Kh Qs on 2c 7d 9s), cbet 30 (30% of pot 100)
+        // H2: Top Pair Strong (As Kc on Ad 7h 2s), cbet 65 (65% of pot 100)
+        // H3: Set (7c 7d on 7h 2s Jc), cbet 120 (120% of pot 100)
+        let hh = "\
+PokerStars Hand #88100001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 10:00:00 UTC
+Table 'Multi1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: Villain ($100.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Kh Qs]
+Hero: raises $1.50 to $2.00
+Villain: calls $1.00
+*** FLOP *** [2c 7d 9s]
+Villain: checks
+Hero: bets $1.20
+Villain: folds
+Uncalled bet ($1.20) returned to Hero
+Hero collected $4.00 from pot
+*** SUMMARY ***
+Total pot $4.00 | Rake $0
+
+PokerStars Hand #88100002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/02 10:00:00 UTC
+Table 'Multi2' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: Villain ($100.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [As Kc]
+Hero: raises $1.50 to $2.00
+Villain: calls $1.00
+*** FLOP *** [Ad 7h 2s]
+Villain: checks
+Hero: bets $2.60
+Villain: folds
+Uncalled bet ($2.60) returned to Hero
+Hero collected $4.00 from pot
+*** SUMMARY ***
+Total pot $4.00 | Rake $0
+
+PokerStars Hand #88100003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/03 10:00:00 UTC
+Table 'Multi3' 6-max Seat #1 is the button
+Seat 1: Hero ($150.00 in chips)
+Seat 2: Villain ($150.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [7c 7d]
+Hero: raises $1.50 to $2.00
+Villain: calls $1.00
+*** FLOP *** [7h 2s Jc]
+Villain: checks
+Hero: bets $4.80
+Villain: folds
+Uncalled bet ($4.80) returned to Hero
+Hero collected $4.00 from pot
+*** SUMMARY ***
+Total pot $4.00 | Rake $0
+";
+        fs::write(dir.0.join("src").join("cbet.txt"), hh).unwrap();
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": dir.0.join("src").display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 1. Aqua Splash theme roundtrip
+        let save_theme = http_request(
+            addr,
+            "POST",
+            "/api/settings",
+            Some(&serde_json::json!({ "ui_theme": "aqua" })),
+        )
+        .await;
+        assert_eq!(save_theme.status, 200);
+        assert_eq!(save_theme.json()["ui_theme"], "aqua");
+        let get_theme = http_request(addr, "GET", "/api/settings", None).await;
+        assert_eq!(get_theme.status, 200);
+        assert_eq!(get_theme.json()["ui_theme"], "aqua");
+
+        let players = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        let hero_pid = players.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 2. Inspect CBET_FLOP -> discover exact populated hand_class_slots & bucket_indices
+        let base_resp = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "sizing_basis": "amount_to_pot"
+            })),
+        )
+        .await;
+        assert_eq!(base_resp.status, 200);
+        let bj = base_resp.json();
+        let populated_slots: Vec<u64> = bj["postflop_diagram"]["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["count"].as_u64().unwrap_or(0) > 0)
+            .map(|c| c["slot"].as_u64().unwrap())
+            .collect();
+        assert_eq!(populated_slots.len(), 3, "expected 3 distinct postflop strength slots, got {populated_slots:?}");
+
+        let populated_buckets: Vec<u64> = bj["histograms"][0]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["count"].as_u64().unwrap_or(0) > 0)
+            .map(|b| b["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(populated_buckets.len(), 3, "expected 3 distinct sizing buckets, got {populated_buckets:?}");
+
+        // Multi-slot selection returns union of 2 classes in newest-first order
+        let ms_slots = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "sizing_basis": "amount_to_pot",
+                "hand_class_slots": [populated_slots[0], populated_slots[2]],
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(ms_slots.status, 200);
+        let slot_items = ms_slots.json()["hands"]["items"].as_array().unwrap().clone();
+        assert_eq!(slot_items.len(), 2);
+        assert!(slot_items[0]["timestamp_utc"].as_i64().unwrap() > slot_items[1]["timestamp_utc"].as_i64().unwrap());
+
+        // Multi-bucket selection returns union of 2 sizing buckets
+        let ms_buckets = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "sizing_basis": "amount_to_pot",
+                "bucket_indices": [populated_buckets[0], populated_buckets[1]],
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(ms_buckets.status, 200);
+        let b_items = ms_buckets.json()["hands"]["items"].as_array().unwrap().clone();
+        assert_eq!(b_items.len(), 2);
+        assert!(b_items[0]["timestamp_utc"].as_i64().unwrap() > b_items[1]["timestamp_utc"].as_i64().unwrap());
+    }
 }

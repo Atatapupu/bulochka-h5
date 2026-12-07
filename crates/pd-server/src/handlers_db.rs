@@ -1057,7 +1057,7 @@ pub async fn update_settings(
             }
             if let Some(ref theme) = req.ui_theme {
                 let norm = theme.trim().to_ascii_lowercase();
-                if norm == "dark" || norm == "light" || norm == "neon" {
+                if matches!(norm.as_str(), "dark" | "light" | "neon" | "aqua") {
                     cfg.set_setting(pd_storage::SETTING_UI_THEME, &norm)?;
                 }
             }

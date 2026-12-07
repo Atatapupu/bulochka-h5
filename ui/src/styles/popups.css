@@ -1657,6 +1657,10 @@
   background: linear-gradient(90deg, #0d1428 0%, #0e5a7a 28%, #06b6d4 66%, #00e5ff 100%);
 }
 
+:root[data-theme="aqua"] .matrix-scale-bar {
+  background: linear-gradient(90deg, #0e181c 0%, #1d575f 28%, #54afb4 66%, #85ced1 100%);
+}
+
 .matrix-scale-bar.ev {
   background: linear-gradient(90deg, rgba(242, 119, 122, 0.85), #252a2f 50%, rgba(47, 174, 122, 0.9));
 }
@@ -1667,6 +1671,10 @@
 
 :root[data-theme="neon"] .matrix-scale-bar.ev {
   background: linear-gradient(90deg, rgba(255, 61, 129, 0.88), #141c36 50%, rgba(0, 245, 160, 0.9));
+}
+
+:root[data-theme="aqua"] .matrix-scale-bar.ev {
+  background: linear-gradient(90deg, rgba(242, 109, 125, 0.88), #162328 50%, rgba(76, 224, 166, 0.9));
 }
 
 .matrix-copy-group {
@@ -2072,6 +2080,20 @@
 :root[data-theme="neon"] .hstrip-act.villain.kind-check { color: #94a3d4; }
 :root[data-theme="neon"] .hstrip-act.villain.kind-fold { color: #7382ab; }
 :root[data-theme="neon"] .hstrip-act.villain.kind-allin { color: #ff5c93; }
+
+/* Aqua Splash (PANTONE 14-4812) hand strip action colors */
+:root[data-theme="aqua"] .hstrip-act.hero.kind-raise,
+:root[data-theme="aqua"] .hstrip-act.hero.kind-bet { color: #f4b95a; }
+:root[data-theme="aqua"] .hstrip-act.hero.kind-call { color: #4ce0a6; }
+:root[data-theme="aqua"] .hstrip-act.hero.kind-check { color: #85ced1; }
+:root[data-theme="aqua"] .hstrip-act.hero.kind-fold { color: #e28b97; }
+:root[data-theme="aqua"] .hstrip-act.hero.kind-allin { color: #f26d7d; }
+:root[data-theme="aqua"] .hstrip-act.villain.kind-raise,
+:root[data-theme="aqua"] .hstrip-act.villain.kind-bet { color: #64b5f6; }
+:root[data-theme="aqua"] .hstrip-act.villain.kind-call { color: #a7d8db; }
+:root[data-theme="aqua"] .hstrip-act.villain.kind-check { color: #90b0b4; }
+:root[data-theme="aqua"] .hstrip-act.villain.kind-fold { color: #67878b; }
+:root[data-theme="aqua"] .hstrip-act.villain.kind-allin { color: #f28290; }
 
 .hstrip-eff {
   font-size: 11px;

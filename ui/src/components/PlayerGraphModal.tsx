@@ -87,6 +87,21 @@ const GRAPH_PALETTE: Record<
     tipStroke: 'rgba(0, 229, 255, 0.45)',
     tipText: '#edf3ff',
   },
+  aqua: {
+    net: '#4ce0a6',
+    ev: '#85ced1',
+    sd: '#64b5f6',
+    nsd: '#f26d7d',
+    bg: '#091013',
+    gridH: 'rgba(133,206,209,0.1)',
+    gridV: 'rgba(133,206,209,0.06)',
+    zero: 'rgba(133,206,209,0.32)',
+    tick: '#85a6a9',
+    crosshair: 'rgba(133,206,209,0.52)',
+    tipBg: 'rgba(15, 24, 28, 0.95)',
+    tipStroke: 'rgba(133, 206, 209, 0.44)',
+    tipText: '#eaf6f6',
+  },
 };
 
 export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({

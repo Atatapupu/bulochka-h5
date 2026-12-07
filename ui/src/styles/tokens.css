@@ -305,3 +305,93 @@
   --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.58), 0 0 18px rgba(0, 229, 255, 0.06);
   --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.72), 0 0 28px rgba(0, 229, 255, 0.1);
 }
+
+/* ============================================================================
+ * Aqua Splash Theme (PANTONE 14-4812 #85ced1 — fresh marine slate & seafoam)
+ * ============================================================================ */
+
+:root[data-theme="aqua"] {
+  color-scheme: dark;
+
+  --bg: #0c1417;
+  --bg-deep: #070d10;
+  --panel: #131e22;
+  --panel-2: #19282d;
+  --panel-3: #21343b;
+  --surface-sub: #0f181c;
+  --surface-popover: #162328;
+  --surface-canvas: #091013;
+  --surface-sheet: #111b1f;
+  --surface-code: #080f12;
+  --text-code: #c7e7e9;
+  --text-strong: #f4fbfb;
+  --surface-cell: #152227;
+  --surface-cell-text: #0f181c;
+  --surface-cell-head: #1b2c32;
+  --surface-cell-stat: #162429;
+  --surface-cell-hover: #21363e;
+  --surface-cell-active: #27414a;
+  --surface-track: rgba(133, 206, 209, 0.11);
+  --hover-subtle: rgba(133, 206, 209, 0.07);
+  --hairline: rgba(133, 206, 209, 0.12);
+  --backdrop: rgba(6, 12, 15, 0.8);
+
+  --line: #21343b;
+  --line-2: #2c454e;
+  --line-3: #3d5f6b;
+
+  --text: #eaf6f6;
+  --dim: #9ab9bc;
+  --faint: #67878b;
+
+  --accent: #85ced1;
+  --accent-ink: #071e22;
+  --accent-bg: rgba(133, 206, 209, 0.14);
+  --accent-bg-hover: rgba(133, 206, 209, 0.23);
+  --accent-soft: rgba(133, 206, 209, 0.09);
+  --accent-border: rgba(133, 206, 209, 0.45);
+  --hero: #4ce0a6;
+  --hero-bg: rgba(76, 224, 166, 0.13);
+  --hero-border: rgba(76, 224, 166, 0.42);
+
+  --danger-bg: rgba(242, 109, 125, 0.15);
+  --danger-border: rgba(242, 109, 125, 0.45);
+  --warn-bg: rgba(244, 185, 90, 0.15);
+  --warn-border: rgba(244, 185, 90, 0.44);
+  --info-bg: rgba(133, 206, 209, 0.15);
+  --info-border: rgba(133, 206, 209, 0.42);
+  --progress-grad: linear-gradient(90deg, #4ce0a6 0%, #85ced1 100%);
+
+  --a-fold: #7f9ca0;
+  --a-check: #64b5f6;
+  --a-call: #4ce0a6;
+  --a-raise: #f4b95a;
+  --a-allin: #f26d7d;
+
+  --s-s: #2e3b42;
+  --s-s-card: #3d4e57;
+  --s-h: #e05263;
+  --s-d: #2e90fa;
+  --s-c: #25b874;
+
+  --felt-1: #165e63;
+  --felt-2: #0a3136;
+  --felt-glow: rgba(133, 206, 209, 0.22);
+  --felt-pko-1: #8c2648;
+  --felt-pko-2: #3b0d1f;
+  --felt-pko-glow: rgba(242, 109, 125, 0.24);
+  --felt-mystery-1: #2b5978;
+  --felt-mystery-2: #12283d;
+  --felt-mystery-glow: rgba(133, 206, 209, 0.26);
+  --stage-bg-in: #102026;
+  --stage-bg-out: #070d10;
+
+  --good: #4ce0a6;
+  --warn: #f4b95a;
+  --bad: #f26d7d;
+  --info: #85ced1;
+
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.4);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.54), 0 0 16px rgba(133, 206, 209, 0.06);
+  --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.7), 0 0 24px rgba(133, 206, 209, 0.09);
+}

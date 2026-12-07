@@ -186,7 +186,7 @@ export interface GlobalSettingsDto {
   recent_dbs: string[];
   sizing_buckets?: SizingBucketsConfig;
   ui_language?: 'ru' | 'en';
-  ui_theme?: 'dark' | 'light' | 'neon';
+  ui_theme?: 'dark' | 'light' | 'neon' | 'aqua';
   last_subject_by_db?: Record<string, unknown>;
   ui_prefs?: Record<string, unknown>;
   import_rename_hero_enabled?: boolean;
@@ -1074,12 +1074,14 @@ export interface StatsInspectRequest {
   minus_hand_set?: HandSet | null;
   sizing_basis?: SizingBasis;
   bucket_index?: number | null;
+  bucket_indices?: number[] | null;
   combo_169?: number | null;
   combo_label?: string | null;
   combo_169s?: number[] | null;
   combo_labels?: string[] | null;
   postflop_category?: PostflopCategory | null;
   hand_class_slot?: number | null;
+  hand_class_slots?: number[] | null;
   limit?: number;
   offset?: number;
   only_with_hole_cards?: boolean;
@@ -1892,6 +1894,8 @@ export interface MttTournamentRow {
   room_id: number;
   room: string;
   game_format: number;
+  player_id?: number;
+  player_name?: string;
   title?: string | null;
   buyin_cents: number;
   buyin_usd_cents: number;

@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { api } from './api/client';
 
-export type UiTheme = 'dark' | 'light' | 'neon';
+export type UiTheme = 'dark' | 'light' | 'neon' | 'aqua';
 
 export const THEME_STORAGE_KEY = 'h2n5:ui-theme';
 
@@ -9,10 +9,11 @@ const THEME_META_COLOR: Record<UiTheme, string> = {
   dark: '#111315',
   light: '#efede8',
   neon: '#070a14',
+  aqua: '#0c1417',
 };
 
 export function normalizeUiTheme(raw: unknown): UiTheme | null {
-  if (raw === 'dark' || raw === 'light' || raw === 'neon') return raw;
+  if (raw === 'dark' || raw === 'light' || raw === 'neon' || raw === 'aqua') return raw;
   return null;
 }
 

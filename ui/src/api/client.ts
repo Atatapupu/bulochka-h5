@@ -237,7 +237,7 @@ export const api = {
     antifraud_profiles_dir?: string | null;
     sizing_buckets?: SizingBucketsConfig | null;
     ui_language?: 'ru' | 'en';
-    ui_theme?: 'dark' | 'light' | 'neon';
+    ui_theme?: 'dark' | 'light' | 'neon' | 'aqua';
     last_subject_by_db?: Record<string, unknown>;
     set_last_subject?: { db_path: string; subject: unknown };
     patch_ui_prefs?: Record<string, unknown>;
@@ -882,6 +882,7 @@ export const api = {
   queryPotsReportTournamentHands: (
     payload: {
       subject?: SubjectSpec;
+      player_id?: number | null;
       room_id: number;
       tournament_hash: string;
       limit?: number;

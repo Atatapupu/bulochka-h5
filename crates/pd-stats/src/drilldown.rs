@@ -37,6 +37,9 @@ pub struct DrilldownFilter {
     pub sizing_basis: Option<SizingBasis>,
     #[serde(default)]
     pub bucket_index: Option<usize>,
+    /// Optional 32-bit mask for multi-bucket selection in Sizing histograms (`bit i` = bucket `i`).
+    #[serde(default)]
+    pub bucket_index_mask: Option<u32>,
     #[serde(default)]
     pub custom_buckets: Option<Vec<SizingBucketDef>>,
     #[serde(default)]
@@ -48,6 +51,9 @@ pub struct DrilldownFilter {
     pub postflop_category: Option<PostflopCategory>,
     #[serde(default)]
     pub hand_class_slot: Option<u8>,
+    /// Optional 32-bit mask for multi-class selection in the 19-class Postflop Diagram (`bit s` = slot `s`).
+    #[serde(default)]
+    pub hand_class_slot_mask: Option<u32>,
     /// Filter hand list strictly to hands where hero/target hole cards are known (showdown / hero).
     #[serde(default)]
     pub only_with_hole_cards: bool,
@@ -118,6 +124,54 @@ impl DrilldownFilter {
         }
         if let Some(want) = self.combo_169 {
             return c169 == Some(want);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn has_bucket_filter(&self) -> bool {
+        self.bucket_index.is_some() || self.bucket_index_mask.is_some_and(|m| m != 0)
+    }
+
+    #[inline]
+    pub fn matches_bucket(&self, bidx: Option<usize>) -> bool {
+        if let Some(mask) = self.bucket_index_mask {
+            if mask != 0 {
+                let Some(idx) = bidx else {
+                    return false;
+                };
+                if idx >= 32 {
+                    return false;
+                }
+                return ((mask >> idx) & 1) != 0;
+            }
+        }
+        if let Some(want) = self.bucket_index {
+            return bidx == Some(want);
+        }
+        true
+    }
+
+    #[inline]
+    pub fn has_hand_class_slot_filter(&self) -> bool {
+        self.hand_class_slot.is_some() || self.hand_class_slot_mask.is_some_and(|m| m != 0)
+    }
+
+    #[inline]
+    pub fn matches_hand_class_slot(&self, slot: Option<u8>) -> bool {
+        if let Some(mask) = self.hand_class_slot_mask {
+            if mask != 0 {
+                let Some(s) = slot else {
+                    return false;
+                };
+                if s >= 32 {
+                    return false;
+                }
+                return ((mask >> s) & 1) != 0;
+            }
+        }
+        if let Some(want) = self.hand_class_slot {
+            return slot == Some(want);
         }
         true
     }
@@ -362,13 +416,17 @@ where
         }
     }
 
-    let bucket_defs: Option<Vec<SizingBucketDef>> = filter.bucket_index.map(|_| {
+    let bucket_defs: Option<Vec<SizingBucketDef>> = if filter.has_bucket_filter() {
         let basis = filter.sizing_basis.unwrap_or(SizingBasis::AmountToPot);
-        filter
-            .custom_buckets
-            .clone()
-            .unwrap_or_else(|| default_buckets_for_basis(basis))
-    });
+        Some(
+            filter
+                .custom_buckets
+                .clone()
+                .unwrap_or_else(|| default_buckets_for_basis(basis)),
+        )
+    } else {
+        None
+    };
 
     let batch = CompiledBatch::compile(&all_defs);
     let global_filter = query.compile(subject);
@@ -401,8 +459,9 @@ where
                 return None;
             }
         }
-        if let Some(want_slot) = filter.hand_class_slot {
-            if resolve_postflop_strength_slot(hand, player, cat_street) != Some(want_slot) {
+        if filter.has_hand_class_slot_filter() {
+            let slot = resolve_postflop_strength_slot(hand, player, cat_street);
+            if !filter.matches_hand_class_slot(slot) {
                 return None;
             }
         }
@@ -431,10 +490,13 @@ where
                 }
             }
         });
-        if let (Some(want_bidx), Some(defs)) = (filter.bucket_index, bucket_defs.as_ref()) {
-            let bp = sizing_bp?;
-            if find_bucket_index(defs, bp) != Some(want_bidx) {
-                return None;
+        if filter.has_bucket_filter() {
+            if let Some(defs) = bucket_defs.as_ref() {
+                let bp = sizing_bp?;
+                let bidx = find_bucket_index(defs, bp);
+                if !filter.matches_bucket(bidx) {
+                    return None;
+                }
             }
         }
         Some((postflop_category, sizing_bp))
@@ -760,7 +822,7 @@ where
     let need_hole_cards = filter.only_with_hole_cards
         || filter.has_combo_filter()
         || filter.postflop_category.is_some()
-        || filter.hand_class_slot.is_some();
+        || filter.has_hand_class_slot_filter();
 
     // Sort segments newest-first by actual hand timestamp (not upload arrival order!).
     let mut seg_refs: Vec<&pd_storage::SegmentReader> = db.segments().iter().collect();
@@ -1960,4 +2022,38 @@ where
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DrilldownFilter;
+
+    #[test]
+    fn drilldown_filter_bitmasks_cover_single_and_multi_selection() {
+        let empty = DrilldownFilter::default();
+        assert!(!empty.has_bucket_filter());
+        assert!(!empty.has_hand_class_slot_filter());
+        assert!(empty.matches_bucket(Some(0)));
+        assert!(empty.matches_hand_class_slot(Some(0)));
+
+        let masked = DrilldownFilter {
+            bucket_index: Some(1),
+            bucket_index_mask: Some((1 << 1) | (1 << 4)),
+            hand_class_slot: Some(0),
+            hand_class_slot_mask: Some((1 << 0) | (1 << 2) | (1 << 11)),
+            ..DrilldownFilter::default()
+        };
+        assert!(masked.has_bucket_filter());
+        assert!(masked.matches_bucket(Some(1)));
+        assert!(masked.matches_bucket(Some(4)));
+        assert!(!masked.matches_bucket(Some(2)));
+        assert!(!masked.matches_bucket(None));
+
+        assert!(masked.has_hand_class_slot_filter());
+        assert!(masked.matches_hand_class_slot(Some(0)));
+        assert!(masked.matches_hand_class_slot(Some(2)));
+        assert!(masked.matches_hand_class_slot(Some(11)));
+        assert!(!masked.matches_hand_class_slot(Some(5)));
+        assert!(!masked.matches_hand_class_slot(None));
+    }
 }

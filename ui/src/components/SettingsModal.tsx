@@ -818,13 +818,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {
                     id: 'neon' as UiTheme,
                     label: 'Neon',
+                    title: 'Neon',
                     bg: '#070a14',
                     panel: '#121a34',
                     accent: '#00e5ff',
                     hero: '#a855f7',
                     bar: '#2b3966',
                   },
-                ] as const
+                  {
+                    id: 'aqua' as UiTheme,
+                    label: 'Aqua Splash',
+                    title: 'Aqua Splash — PANTONE 14-4812',
+                    bg: '#0c1417',
+                    panel: '#18272c',
+                    accent: '#85ced1',
+                    hero: '#4ce0a6',
+                    bar: '#2a434b',
+                  },
+                ] as readonly {
+                  id: UiTheme;
+                  label: string;
+                  title?: string;
+                  bg: string;
+                  panel: string;
+                  accent: string;
+                  hero: string;
+                  bar: string;
+                }[]
               ).map((t) => {
                 const active = theme === t.id;
                 return (
@@ -832,6 +852,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     key={t.id}
                     type="button"
                     className="theme-card"
+                    data-testid={`theme-card-${t.id}`}
+                    title={t.title ?? t.label}
                     aria-pressed={active}
                     onClick={() => setTheme(t.id)}
                   >
@@ -842,6 +864,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         boxShadow:
                           t.id === 'neon'
                             ? 'inset 0 0 0 1px rgba(0, 229, 255, 0.35), 0 0 10px rgba(0, 229, 255, 0.14)'
+                            : t.id === 'aqua'
+                            ? 'inset 0 0 0 1px rgba(133, 206, 209, 0.35), 0 0 10px rgba(133, 206, 209, 0.14)'
                             : undefined,
                       }}
                     >
@@ -851,7 +875,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           className="theme-card-dot"
                           style={{
                             background: t.accent,
-                            boxShadow: t.id === 'neon' ? '0 0 8px #00e5ff' : undefined,
+                            boxShadow:
+                              t.id === 'neon'
+                                ? '0 0 8px #00e5ff'
+                                : t.id === 'aqua'
+                                ? '0 0 8px #85ced1'
+                                : undefined,
                           }}
                         />
                       </div>

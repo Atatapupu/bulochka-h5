@@ -3017,6 +3017,151 @@
   overflow-x: hidden;
 }
 
+.pots-workspace {
+  display: grid;
+  grid-template-columns: clamp(248px, 20vw, 296px) minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  min-width: 0;
+  padding-bottom: 18px;
+}
+
+.pots-workspace.sidebar-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pots-sidebar {
+  position: sticky;
+  top: 0;
+  max-height: calc(100vh - 110px);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.pots-sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.pots-sidebar-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pots-sidebar-search {
+  position: relative;
+  min-width: 0;
+}
+
+.pots-sidebar-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding-right: 2px;
+}
+
+.pots-side-section {
+  display: grid;
+  gap: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+  min-width: 0;
+}
+
+.pots-side-section:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.pots-side-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pots-side-sec-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 10.5px;
+  font-weight: 720;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  padding: 2px 0;
+  text-align: left;
+  min-width: 0;
+}
+
+.pots-side-sec-btn:hover {
+  color: var(--text);
+}
+
+.pots-side-list {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.pots-side-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--dim);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  font-weight: 560;
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: background 100ms ease, border-color 100ms ease, color 100ms ease;
+}
+
+.pots-side-item:hover:not(:disabled) {
+  background: var(--hover-subtle);
+  color: var(--text);
+}
+
+.pots-side-item.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 680;
+}
+
+.pots-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  align-content: start;
+  min-width: 0;
+}
+
 .pots-stack {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -3027,11 +3172,62 @@
 }
 
 .pots-header-card {
-  padding: 10px 12px;
+  padding: 9px 12px;
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
+}
+
+.pots-active-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+  min-width: 0;
+}
+
+.pots-chip-rm {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.35;
+}
+
+.pots-chip-rm:hover:not(:disabled) {
+  background: var(--accent-bg);
+}
+
+.pots-cfg-footer {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 7px;
+  border-top: 1px solid var(--hairline);
+}
+
+.pots-mtt-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 9px 12px 6px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
 }
 
 .pots-top-bar {
@@ -3265,8 +3461,8 @@
 }
 
 .pots-table {
-  width: max-content;
-  min-width: min(100%, 840px);
+  width: 100%;
+  min-width: 680px;
   border-collapse: collapse;
   font-size: 12.2px;
   font-variant-numeric: tabular-nums;
@@ -3274,7 +3470,7 @@
 
 .pots-table thead th:first-child,
 .pots-table tbody td:first-child {
-  min-width: 164px;
+  min-width: 150px;
 }
 
 .pots-table th.num,
@@ -3284,7 +3480,7 @@
 
 .pots-hands-table {
   width: max-content;
-  min-width: 0;
+  min-width: 100%;
   table-layout: fixed;
   border-right: 1px solid var(--line);
 }
@@ -3547,6 +3743,16 @@
 @media (max-width: 1120px) {
   .pots-kpi-grid {
     grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1024px) {
+  .pots-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .pots-sidebar {
+    position: static;
+    max-height: none;
   }
 }
 

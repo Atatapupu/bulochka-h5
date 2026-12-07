@@ -1591,7 +1591,7 @@ impl AppState {
         if let Ok(cfg) = self.global_config.lock() {
             if let Ok(Some(raw)) = cfg.get_setting(SETTING_UI_THEME) {
                 let norm = raw.trim().to_ascii_lowercase();
-                if norm == "dark" || norm == "light" || norm == "neon" {
+                if matches!(norm.as_str(), "dark" | "light" | "neon" | "aqua") {
                     return norm;
                 }
             }

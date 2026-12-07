@@ -2445,6 +2445,8 @@ pub struct PotsReportTournamentHandsRequest {
     pub room_id: u8,
     pub tournament_hash: String,
     #[serde(default)]
+    pub player_id: Option<u64>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -2474,9 +2476,30 @@ pub async fn query_pots_report_tournament_hands(
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+        let effective_subject = if let Some(pid) = req.player_id {
+            if pid == 0 {
+                return Err(ApiError::bad_request("invalid player_id"));
+            }
+            match subject {
+                pd_stats::Subject::Alias { name, members } => {
+                    let filtered: Vec<_> = members
+                        .into_iter()
+                        .filter(|m| m.player_id == pid)
+                        .collect();
+                    if filtered.is_empty() {
+                        pd_stats::Subject::player(pid)
+                    } else {
+                        pd_stats::Subject::alias(name, filtered)
+                    }
+                }
+                _ => pd_stats::Subject::player(pid),
+            }
+        } else {
+            subject
+        };
         Ok(pd_stats::collect_tournament_hands(
             &db,
-            &subject,
+            &effective_subject,
             req.room_id,
             th_u64,
             limit,

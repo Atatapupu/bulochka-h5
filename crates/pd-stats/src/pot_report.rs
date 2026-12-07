@@ -472,6 +472,10 @@ pub struct MttTournamentRow {
     pub tournament_hash: String,
     pub room_id: u8,
     pub room: String,
+    #[serde(default)]
+    pub player_id: u64,
+    #[serde(default)]
+    pub player_name: String,
     pub game_format: u8,
     #[serde(default)]
     pub title: Option<String>,
@@ -3108,7 +3112,11 @@ fn compute_pot_report_inner(
 
     let mtt_entries = match precomputed_mtt_entries {
         Some(cached) => cached,
-        None if collect_mtt_inline => aggregate_mtt_stubs(std::mem::take(&mut final_state.mtt_stubs)),
+        None if collect_mtt_inline => {
+            let mut summary = aggregate_mtt_stubs(std::mem::take(&mut final_state.mtt_stubs));
+            enrich_mtt_tournament_players(db, &mut summary);
+            summary
+        }
         None => compute_mtt_entries_with_tombstones(db, subject, &spec.filter, &tombstoned, cancel)?,
     };
 
@@ -3333,6 +3341,32 @@ fn resolve_same_timestamp_runs(group: &mut [MttHandStub]) {
     }
 }
 
+fn enrich_mtt_tournament_players(db: &Database, summary: &mut Option<MttEntriesSummary>) {
+    let Some(mtt) = summary.as_mut() else {
+        return;
+    };
+    if mtt.tournaments.is_empty() {
+        return;
+    }
+    let mut pids: Vec<u64> = mtt
+        .tournaments
+        .iter()
+        .map(|t| t.player_id)
+        .filter(|&pid| pid != 0)
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    if pids.is_empty() {
+        return;
+    }
+    let names = db.player_names_batch(&pids);
+    for row in &mut mtt.tournaments {
+        if let Some((_, name)) = names.get(&row.player_id) {
+            row.player_name = name.clone();
+        }
+    }
+}
+
 fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary> {
     if stubs.is_empty() {
         return None;
@@ -3398,6 +3432,7 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
     let mut good_transitions = 0u64;
 
     struct TourneyAcc {
+        player_id: u64,
         room_id: u8,
         tournament_hash: u64,
         game_format: u8,
@@ -3443,7 +3478,7 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
             self.hands_seq.push((h.timestamp_utc, h.bb_units, h.hand_uid));
         }
     }
-    let mut tourney_map: std::collections::HashMap<(u8, u64), TourneyAcc> =
+    let mut tourney_map: std::collections::HashMap<(u64, u8, u64), TourneyAcc> =
         std::collections::HashMap::new();
 
     let mut g_start = 0usize;
@@ -3470,8 +3505,9 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         let mut had_reentry_in_window = false;
         let mut cur_bullet_is_reentry = false;
         let first = group[0];
-        let t_key = (first.room_id, first.tournament_hash);
+        let t_key = (first.player_id, first.room_id, first.tournament_hash);
         let tacc = tourney_map.entry(t_key).or_insert_with(|| TourneyAcc {
+            player_id: first.player_id,
             room_id: first.room_id,
             tournament_hash: first.tournament_hash,
             game_format: first.game_format,
@@ -3576,6 +3612,8 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
                 tournament_hash: acc.tournament_hash.to_string(),
                 room_id: acc.room_id,
                 room: Room::from_u8(acc.room_id).as_str().to_string(),
+                player_id: acc.player_id,
+                player_name: String::new(),
                 game_format: acc.game_format,
                 title: None,
                 buyin_cents: if acc.buyin_known { acc.buyin_cents } else { 0 },
@@ -3608,13 +3646,15 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         })
         .collect();
     tournaments.sort_by(|a, b| {
-        b.last_ts
-            .cmp(&a.last_ts)
+        b.first_ts
+            .cmp(&a.first_ts)
+            .then_with(|| b.last_ts.cmp(&a.last_ts))
             .then_with(|| b.first_hand_uid.cmp(&a.first_hand_uid))
+            .then_with(|| a.player_id.cmp(&b.player_id))
     });
     let total_tournaments_count = tournaments.len() as u64;
-    if tournaments.len() > 500 {
-        tournaments.truncate(500);
+    if tournaments.len() > 2_000 {
+        tournaments.truncate(2_000);
     }
 
     let unique_tournaments = initial_entries.len() as u64;
@@ -3923,7 +3963,9 @@ fn compute_mtt_entries_with_tombstones(
         })?
     };
 
-    Ok(aggregate_mtt_stubs(all_stubs))
+    let mut summary = aggregate_mtt_stubs(all_stubs);
+    enrich_mtt_tournament_players(db, &mut summary);
+    Ok(summary)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5602,6 +5644,7 @@ pub fn collect_tournament_hands(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AliasMember;
     use pd_model::{
         canonicalize_and_verify, BoardSet, Currency, GameType, HoleCards, RawEvent, RawParsedHand,
         RawSeat, Room, Street,
@@ -7268,6 +7311,133 @@ mod tests {
             .find(|t| t.hands == 6)
             .expect("t1005 slow blinds row");
         assert_ne!(t1005.late_hand_uid, t1005.first_hand_uid, "late_hand_uid must advance past hand 0 when blinds grow <2x");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5069_alias_per_player_tournaments_first_ts_sort_and_player_isolation() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd_v5069_mtt_{}_{nanos}", std::process::id()));
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb: Units = 10_000;
+        let mk_player = |hid: &str, tid: &str, ts: i64, hero_name: &str| {
+            let raw = RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: Some(tid.to_string()),
+                table_name: "T1".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Pko,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 2500,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: hero_name.into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Kd"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Villain".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Poker Hand #{hid}"),
+            };
+            canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        // Shared tournament #9001: Alice & Bob both play, starting at ts=100 (Alice finishes late at ts=500)
+        // Tournament #9002: Alice only, starts LATER at ts=200 and finishes earlier at ts=250.
+        // Expected default order: #9002 (first_ts=200) BEFORE #9001 rows (first_ts=100)!
+        let hands = vec![
+            mk_player("a1", "9001", 1_700_000_100, "Alice"),
+            mk_player("a2", "9001", 1_700_000_500, "Alice"),
+            mk_player("b1", "9001", 1_700_000_120, "Bob"),
+            mk_player("a3", "9002", 1_700_000_200, "Alice"),
+            mk_player("a4", "9002", 1_700_000_250, "Alice"),
+        ];
+        db.ingest_hands("v5069_alias_mtt.txt", hands, vec![]).unwrap();
+        let alice_id = db.resolve_player_id(Room::GGPoker, "Alice").unwrap().unwrap();
+        let bob_id = db.resolve_player_id(Room::GGPoker, "Bob").unwrap().unwrap();
+        let school_alias = Subject::alias(
+            "SchoolAlias",
+            vec![AliasMember::unbounded(alice_id), AliasMember::unbounded(bob_id)],
+        );
+
+        let (rep, _) = compute_pot_report_with_index(&db, &school_alias, "SchoolAlias", &PotReportSpec::default(), None).unwrap();
+        let mtt = rep.mtt_entries.as_ref().expect("mtt entries present");
+        assert_eq!(mtt.tournaments.len(), 3, "expected 1 row per (player, tournament): Alice #9002, Alice #9001, Bob #9001");
+        assert!(
+            mtt.tournaments.windows(2).all(|w| w[0].first_ts >= w[1].first_ts),
+            "tournaments must be sorted descending by first_ts matching displayed start date"
+        );
+        assert_eq!(mtt.tournaments[0].player_name, "Alice");
+        assert_eq!(mtt.tournaments[0].hands, 2);
+        let shared_alice = mtt
+            .tournaments
+            .iter()
+            .find(|t| t.player_id == alice_id && t.hands == 2 && t.first_ts == 1_700_000_100)
+            .expect("Alice row in shared #9001");
+        let shared_bob = mtt
+            .tournaments
+            .iter()
+            .find(|t| t.player_id == bob_id && t.hands == 1 && t.first_ts == 1_700_000_120)
+            .expect("Bob row in shared #9001");
+        assert_eq!(shared_alice.player_name, "Alice");
+        assert_eq!(shared_bob.player_name, "Bob");
+
+        // Player-isolated hand collection for shared #9001 must return only Bob's hand when queried for Bob
+        let th_shared: u64 = shared_bob.tournament_hash.parse().unwrap();
+        let bob_hands = collect_tournament_hands(&db, &Subject::player(bob_id), shared_bob.room_id, th_shared, 500).unwrap();
+        assert_eq!(bob_hands.len(), 1);
+        let alice_hands = collect_tournament_hands(&db, &Subject::player(alice_id), shared_alice.room_id, th_shared, 500).unwrap();
+        assert_eq!(alice_hands.len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -652,9 +652,30 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
             const hasHands = item.count > 0;
             const w = displayMode === 'hands' ? item.rawWeight : item.weight;
 
-            let bg = theme === 'light' ? '#eceae3' : theme === 'neon' ? '#0b1022' : '#15181c';
-            let fg = theme === 'light' ? '#989da6' : theme === 'neon' ? '#3d4c73' : '#4c525b';
-            let subFg = theme === 'light' ? '#a6abb3' : theme === 'neon' ? '#344166' : '#454b54';
+            let bg =
+              theme === 'light'
+                ? '#eceae3'
+                : theme === 'neon'
+                  ? '#0b1022'
+                  : theme === 'aqua'
+                    ? '#111c20'
+                    : '#15181c';
+            let fg =
+              theme === 'light'
+                ? '#989da6'
+                : theme === 'neon'
+                  ? '#3d4c73'
+                  : theme === 'aqua'
+                    ? '#4d6f74'
+                    : '#4c525b';
+            let subFg =
+              theme === 'light'
+                ? '#a6abb3'
+                : theme === 'neon'
+                  ? '#344166'
+                  : theme === 'aqua'
+                    ? '#416065'
+                    : '#454b54';
             let textShadow: string | undefined;
             let fillHeightPct = 0;
             let fillBg = 'transparent';
@@ -678,6 +699,13 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
                         : `rgba(255, 61, 129, ${alpha.toFixed(2)})`;
                     fg = alpha >= 0.58 ? '#041218' : '#edf3ff';
                     subFg = alpha >= 0.58 ? 'rgba(4, 18, 24, 0.86)' : 'rgba(237, 243, 255, 0.84)';
+                  } else if (theme === 'aqua') {
+                    bg =
+                      item.evMean >= 0
+                        ? `rgba(76, 224, 166, ${alpha.toFixed(2)})`
+                        : `rgba(242, 109, 125, ${alpha.toFixed(2)})`;
+                    fg = alpha >= 0.6 ? '#071e22' : '#eaf6f6';
+                    subFg = alpha >= 0.6 ? 'rgba(7, 30, 34, 0.86)' : 'rgba(234, 246, 246, 0.84)';
                   } else {
                     bg =
                       item.evMean >= 0
@@ -694,6 +722,10 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
                   bg = '#111936';
                   fg = '#8b9cc4';
                   subFg = '#63739c';
+                } else if (theme === 'aqua') {
+                  bg = '#162429';
+                  fg = '#9ab9bc';
+                  subFg = '#67878b';
                 } else {
                   bg = '#1b1f24';
                   fg = '#9aa0a8';
@@ -760,6 +792,35 @@ export const RangeMatrix13x13: React.FC<RangeMatrix13x13Props> = ({
                     fillBg = '#00e5ff';
                     fg = '#031520';
                     subFg = 'rgba(3, 21, 32, 0.84)';
+                  }
+                } else if (theme === 'aqua') {
+                  if (w < 0.05) {
+                    bg = '#101a1e';
+                    fillBg = '#24585f';
+                    fg = '#7a9ea2';
+                    subFg = '#56787c';
+                  } else if (w < 0.25) {
+                    bg = '#132025';
+                    fillBg = '#317b82';
+                    fg = '#d4eded';
+                    subFg = '#9ac6c9';
+                    textShadow = '0 1px 2px rgba(4, 14, 16, 0.85)';
+                  } else if (w < 0.6) {
+                    bg = '#15252b';
+                    fillBg = '#49a3a8';
+                    fg = '#eefafa';
+                    subFg = '#cbeceb';
+                    textShadow = '0 1px 2px rgba(4, 16, 18, 0.85)';
+                  } else if (w < 0.85) {
+                    bg = '#182b32';
+                    fillBg = '#68bec2';
+                    fg = '#062024';
+                    subFg = 'rgba(6, 32, 36, 0.82)';
+                  } else {
+                    bg = '#19323a';
+                    fillBg = '#85ced1';
+                    fg = '#071e22';
+                    subFg = 'rgba(7, 30, 34, 0.84)';
                   }
                 } else {
                   if (w < 0.05) {

@@ -23,6 +23,7 @@ import {
   actionColor,
   actionLabelRu,
   cleanText,
+  fmtDateCompact,
   fmtInt,
   fmtNum,
   fmtRatioBp,
@@ -116,6 +117,43 @@ function mapDrilldownItemsToPreviews(items: StatsInspectResponse['hands']['items
 function stripPct(raw?: string | null): string {
   if (!raw) return '--';
   return raw.trim().replace(/%$/, '');
+}
+
+/** Shared single / Ctrl+toggle / Shift+range selector for ordered numeric bucket/slot lists. */
+function applyOrderedMultiSelect(
+  prev: number[],
+  clicked: number,
+  visibleOrdered: number[],
+  anchorRef: { current: number | null },
+  e: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }
+): number[] {
+  if (e.shiftKey && anchorRef.current != null) {
+    const i1 = visibleOrdered.indexOf(anchorRef.current);
+    const i2 = visibleOrdered.indexOf(clicked);
+    if (i1 >= 0 && i2 >= 0) {
+      const lo = Math.min(i1, i2);
+      const hi = Math.max(i1, i2);
+      const range = visibleOrdered.slice(lo, hi + 1);
+      if (e.ctrlKey || e.metaKey) {
+        const merged = new Set([...prev, ...range]);
+        return Array.from(merged).sort((a, b) => a - b);
+      }
+      return Array.from(new Set(range)).sort((a, b) => a - b);
+    }
+  }
+  if (e.ctrlKey || e.metaKey) {
+    anchorRef.current = clicked;
+    if (prev.includes(clicked)) {
+      return prev.filter((x) => x !== clicked);
+    }
+    return [...prev, clicked].sort((a, b) => a - b);
+  }
+  if (prev.length === 1 && prev[0] === clicked) {
+    anchorRef.current = null;
+    return [];
+  }
+  anchorRef.current = clicked;
+  return [clicked];
 }
 
 function fmtFcrInline(fcr?: FcrDto | null): string | null {
@@ -217,9 +255,13 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   );
   const basisUserPickedRef = useRef(false);
   const [moreBasesOpen, setMoreBasesOpen] = useState(false);
-  const [selectedBucket, setSelectedBucket] = useState<number | null>(null);
+  const [selectedBuckets, setSelectedBuckets] = useState<number[]>([]);
+  const bucketAnchorRef = useRef<number | null>(null);
+  const selectedBucketsKey = selectedBuckets.join(',');
   const [selectedCombos, setSelectedCombos] = useState<string[]>([]);
-  const [selectedStrengthSlot, setSelectedStrengthSlot] = useState<number | null>(null);
+  const [selectedStrengthSlots, setSelectedStrengthSlots] = useState<number[]>([]);
+  const strengthAnchorRef = useRef<number | null>(null);
+  const selectedStrengthSlotsKey = selectedStrengthSlots.join(',');
   const selectedCombosKey = selectedCombos.join(',');
   const [showEmptyClasses, setShowEmptyClasses] = useState(false);
   const [onlyWithCards, setOnlyWithCards] = useState<boolean>(() => {
@@ -257,9 +299,11 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   };
 
   useEffect(() => {
-    setSelectedBucket(null);
+    setSelectedBuckets([]);
+    bucketAnchorRef.current = null;
     setSelectedCombos([]);
-    setSelectedStrengthSlot(null);
+    setSelectedStrengthSlots([]);
+    strengthAnchorRef.current = null;
     basisUserPickedRef.current = false;
     setSizingBasis(inferDefaultSizingBasis(statId, statTitle));
     setOffset(0);
@@ -332,10 +376,12 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           minus_stat_id: compareOpen && minusStatId ? minusStatId : null,
           minus_hand_set: compareOpen && minusStatId ? minusHandSet : null,
           sizing_basis: sizingBasis,
-          bucket_index: selectedBucket,
+          bucket_index: selectedBuckets.length === 1 ? selectedBuckets[0] : null,
+          bucket_indices: selectedBuckets.length > 0 ? selectedBuckets : null,
           combo_label: selectedCombos.length === 1 ? selectedCombos[0] : null,
           combo_labels: selectedCombos.length > 0 ? selectedCombos : null,
-          hand_class_slot: selectedStrengthSlot,
+          hand_class_slot: selectedStrengthSlots.length === 1 ? selectedStrengthSlots[0] : null,
+          hand_class_slots: selectedStrengthSlots.length > 0 ? selectedStrengthSlots : null,
           only_with_hole_cards: onlyWithCards,
           is_facing_bet: canFastHandsOnly ? (activeHist?.is_facing_bet ?? null) : null,
           limit: pageLimit,
@@ -386,10 +432,10 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     compareOpen,
     minusStatId,
     minusHandSet,
-    selectedBucket != null ? sizingBasis : null,
-    selectedBucket,
+    selectedBuckets.length > 0 ? sizingBasis : null,
+    selectedBucketsKey,
     selectedCombosKey,
-    selectedStrengthSlot,
+    selectedStrengthSlotsKey,
     onlyWithCards,
     pageLimit,
     offset,
@@ -437,10 +483,12 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           minus_stat_id: compareOpen && minusStatId ? minusStatId : null,
           minus_hand_set: compareOpen && minusStatId ? minusHandSet : null,
           sizing_basis: sizingBasis,
-          bucket_index: selectedBucket,
+          bucket_index: selectedBuckets.length === 1 ? selectedBuckets[0] : null,
+          bucket_indices: selectedBuckets.length > 0 ? selectedBuckets : null,
           combo_label: selectedCombos.length === 1 ? selectedCombos[0] : null,
           combo_labels: selectedCombos.length > 0 ? selectedCombos : null,
-          hand_class_slot: selectedStrengthSlot,
+          hand_class_slot: selectedStrengthSlots.length === 1 ? selectedStrengthSlots[0] : null,
+          hand_class_slots: selectedStrengthSlots.length > 0 ? selectedStrengthSlots : null,
           only_with_hole_cards: true,
           is_facing_bet: activeHist?.is_facing_bet ?? null,
           limit: Math.min(Math.max(limit, 1), 20_000),
@@ -470,9 +518,9 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
       minusStatId,
       minusHandSet,
       sizingBasis,
-      selectedBucket,
+      selectedBuckets,
       selectedCombos,
-      selectedStrengthSlot,
+      selectedStrengthSlots,
       activeHist?.is_facing_bet,
     ]
   );
@@ -486,9 +534,9 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     const rawCnt = data.hands.total_count;
     const rawLower = Boolean(data.hands.total_is_lower_bound);
     const noSubFilters =
-      selectedBucket == null &&
+      selectedBuckets.length === 0 &&
       selectedCombos.length === 0 &&
-      selectedStrengthSlot == null &&
+      selectedStrengthSlots.length === 0 &&
       !(compareOpen && minusStatId);
     let exactFromStat: number | null = null;
     if (noSubFilters && !onlyWithCards && stat) {
@@ -517,9 +565,9 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     data,
     stat,
     handSet,
-    selectedBucket,
+    selectedBucketsKey,
     selectedCombosKey,
-    selectedStrengthSlot,
+    selectedStrengthSlotsKey,
     compareOpen,
     minusStatId,
     onlyWithCards,
@@ -539,10 +587,12 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
       minus_stat_id: compareOpen && minusStatId ? minusStatId : null,
       minus_hand_set: compareOpen && minusStatId ? minusHandSet : null,
       sizing_basis: sizingBasis,
-      bucket_index: selectedBucket,
+      bucket_index: selectedBuckets.length === 1 ? selectedBuckets[0] : null,
+      bucket_indices: selectedBuckets.length > 0 ? selectedBuckets : null,
       combo_label: selectedCombos.length === 1 ? selectedCombos[0] : null,
       combo_labels: selectedCombos.length > 0 ? selectedCombos : null,
-      hand_class_slot: selectedStrengthSlot,
+      hand_class_slot: selectedStrengthSlots.length === 1 ? selectedStrengthSlots[0] : null,
+      hand_class_slots: selectedStrengthSlots.length > 0 ? selectedStrengthSlots : null,
       only_with_hole_cards: onlyWithCards,
       is_facing_bet: activeHist?.is_facing_bet ?? null,
     };
@@ -627,13 +677,29 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   );
 
   const extraActive = extraBasesLocalized.find((b) => b.id === sizingBasis);
-  const selectedClassObj =
-    selectedStrengthSlot != null
-      ? data?.postflop_diagram?.classes.find((c) => c.slot === selectedStrengthSlot)
-      : null;
-  const selectedClassLabel = selectedClassObj
-    ? strengthLabelForLang(selectedClassObj.key, selectedClassObj.label, lang)
-    : null;
+  const selectedBucketLabels = useMemo(
+    () =>
+      selectedBuckets.map((idx) => ({
+        index: idx,
+        label:
+          activeHist?.buckets.find((b) => b.index === idx)?.label ??
+          `${tr('Интервал', 'Bucket')} #${idx + 1}`,
+      })),
+    [selectedBuckets, activeHist, tr]
+  );
+  const selectedClassItems = useMemo(
+    () =>
+      selectedStrengthSlots.map((slot) => {
+        const cls = data?.postflop_diagram?.classes.find((c) => c.slot === slot);
+        return {
+          slot,
+          label: cls
+            ? strengthLabelForLang(cls.key, cls.label, lang)
+            : `#${slot}`,
+        };
+      }),
+    [selectedStrengthSlots, data, lang]
+  );
 
   const villFcrStr = fmtFcrInline(ext?.next_villain_fcr);
   const heroBxStr = fmtBxInline(ext?.next_hero_bx);
@@ -1020,7 +1086,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                         onClick={() => {
                           basisUserPickedRef.current = true;
                           setSizingBasis('amount_to_pot');
-                          setSelectedBucket(null);
+                          setSelectedBuckets([]);
+                          bucketAnchorRef.current = null;
                           setOffset(0);
                         }}
                       >
@@ -1032,7 +1099,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                         onClick={() => {
                           basisUserPickedRef.current = true;
                           setSizingBasis('in_bb');
-                          setSelectedBucket(null);
+                          setSelectedBuckets([]);
+                          bucketAnchorRef.current = null;
                           setOffset(0);
                         }}
                       >
@@ -1059,7 +1127,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                               onClick={() => {
                                 basisUserPickedRef.current = true;
                                 setSizingBasis(b.id);
-                                setSelectedBucket(null);
+                                setSelectedBuckets([]);
+                                bucketAnchorRef.current = null;
                                 setMoreBasesOpen(false);
                                 setOffset(0);
                               }}
@@ -1102,7 +1171,10 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                   </div>
                   {activeHist.buckets.map((b) => {
                     const isFacing = Boolean(activeHist.is_facing_bet);
-                    const active = selectedBucket === b.index;
+                    const visibleBucketIndices = activeHist.buckets
+                      .filter((x) => !(isFacing ? (x.opps ?? 0) === 0 : x.count === 0))
+                      .map((x) => x.index);
+                    const active = selectedBuckets.includes(b.index);
                     const bucketOpps = b.opps ?? 0;
                     const freqVal = isFacing ? b.action_pct : (b.share_of_opps ?? b.share_of_street);
                     const sharePct = b.share_of_street ?? 0;
@@ -1113,27 +1185,31 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                     const showStrengthBar =
                       isPostflop && (!isFacing || b.known_strength_count > 0);
                     const barPct = isFacing ? (b.action_pct ?? 0) : sharePct;
+                    const multiHint = tr('Ctrl+клик — несколько, Shift — диапазон', 'Ctrl+click multi-select, Shift range');
                     return (
                       <button
                         key={b.index}
                         type="button"
+                        data-testid={`sz-row-${b.index}`}
                         disabled={empty}
                         aria-pressed={active}
                         className={`h2n-sz-row ${active ? 'active' : ''} ${empty ? 'empty' : ''}`}
-                        onClick={() => {
+                        onClick={(e) => {
                           if (empty) return;
-                          setSelectedBucket(active ? null : b.index);
+                          setSelectedBuckets((prev) =>
+                            applyOrderedMultiSelect(prev, b.index, visibleBucketIndices, bucketAnchorRef, e)
+                          );
                           setOffset(0);
                         }}
                         title={
                           !empty
                             ? isFacing
                               ? lang === 'en'
-                                ? `vs ${b.label}: ${fmtInt(b.count)} / ${fmtInt(bucketOpps)} (${freqVal?.toFixed(1) ?? '--'}%) · Hero F/C/R ${fcrStr ?? '--'} · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)}`
-                                : `против ${b.label}: ${fmtInt(b.count)} / ${fmtInt(bucketOpps)} (${freqVal?.toFixed(1) ?? '--'}%) · Герой F/C/R ${fcrStr ?? '--'} · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)}`
+                                ? `vs ${b.label}: ${fmtInt(b.count)} / ${fmtInt(bucketOpps)} (${freqVal?.toFixed(1) ?? '--'}%) · Hero F/C/R ${fcrStr ?? '--'} · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)} · ${multiHint}`
+                                : `против ${b.label}: ${fmtInt(b.count)} / ${fmtInt(bucketOpps)} (${freqVal?.toFixed(1) ?? '--'}%) · Герой F/C/R ${fcrStr ?? '--'} · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)} · ${multiHint}`
                               : lang === 'en'
-                                ? `${b.label}: ${fmtInt(b.count)} bets (${sharePct.toFixed(1)}% of bets, ${freqVal?.toFixed(1) ?? '--'}% of opps) · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)}`
-                                : `${b.label}: ${fmtInt(b.count)} ставок (${sharePct.toFixed(1)}% от ставок, ${freqVal?.toFixed(1) ?? '--'}% от возможностей) · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)}`
+                                ? `${b.label}: ${fmtInt(b.count)} bets (${sharePct.toFixed(1)}% of bets, ${freqVal?.toFixed(1) ?? '--'}% of opps) · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)} · ${multiHint}`
+                                : `${b.label}: ${fmtInt(b.count)} ставок (${sharePct.toFixed(1)}% от ставок, ${freqVal?.toFixed(1) ?? '--'}% от возможностей) · EV ${fmtSignedBb(b.ev_from_node_bb_mean, 2)} · ${multiHint}`
                             : `${b.label}: ${tr('нет выборки', 'no sample')}`
                         }
                       >
@@ -1223,21 +1299,32 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                     <span className="num">EV bb</span>
                   </div>
                   {diagramClasses.map((cls) => {
-                    const active = selectedStrengthSlot === cls.slot;
+                    const visibleSlots = diagramClasses.filter((c) => c.count > 0).map((c) => c.slot);
+                    const active = selectedStrengthSlots.includes(cls.slot);
                     const barW =
                       cls.share_pct != null && cls.count > 0
                         ? Math.max(3, Math.round((cls.share_pct / maxClassShare) * 100))
                         : 0;
+                    const clsLabel = strengthLabelForLang(cls.key, cls.label, lang);
+                    const multiHint = tr('Ctrl+клик — несколько, Shift — диапазон', 'Ctrl+click multi-select, Shift range');
                     return (
                       <button
                         key={cls.slot}
                         type="button"
+                        data-testid={`diag-row-${cls.slot}`}
                         disabled={cls.count === 0}
                         aria-pressed={active}
                         className={`h2n-diag-row ${active ? 'active' : ''} ${cls.count === 0 ? 'empty' : ''}`}
-                        onClick={() => {
+                        title={
+                          cls.count > 0
+                            ? `${clsLabel}: ${fmtInt(cls.count)}/${fmtInt(data.postflop_diagram.classified_count)} · EV ${fmtSignedBb(cls.ev_from_node_bb_mean, 2)} · ${multiHint}`
+                            : `${clsLabel}: 0`
+                        }
+                        onClick={(e) => {
                           if (cls.count === 0) return;
-                          setSelectedStrengthSlot(active ? null : cls.slot);
+                          setSelectedStrengthSlots((prev) =>
+                            applyOrderedMultiSelect(prev, cls.slot, visibleSlots, strengthAnchorRef, e)
+                          );
                           setOffset(0);
                         }}
                       >
@@ -1352,25 +1439,47 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                       <span>{tr('Вычитка', 'Vychitka')}</span>
                     </button>
                   ) : null}
-                  {selectedBucket != null && activeHist ? (
-                    <button
-                      type="button"
-                      className="pd-badge gold"
-                      style={{ cursor: 'pointer', border: 0 }}
-                      onClick={() => {
-                        setSelectedBucket(null);
-                        setOffset(0);
-                      }}
-                      title={tr('Снять фильтр сайзинга', 'Clear sizing filter')}
-                    >
-                      {activeHist.buckets.find((b) => b.index === selectedBucket)?.label ?? `${tr('Интервал', 'Bucket')} #${selectedBucket + 1}`} ×
-                    </button>
+                  {selectedBucketLabels.length > 0 && activeHist ? (
+                    selectedBucketLabels.length <= 3 ? (
+                      selectedBucketLabels.map((item) => (
+                        <button
+                          key={item.index}
+                          type="button"
+                          data-testid="inspector-filter-chip"
+                          className="pd-badge gold"
+                          style={{ cursor: 'pointer', border: 0 }}
+                          onClick={() => {
+                            setSelectedBuckets((cur) => cur.filter((x) => x !== item.index));
+                            setOffset(0);
+                          }}
+                          title={tr(`Убрать ${item.label} из фильтра`, `Remove ${item.label} from filter`)}
+                        >
+                          {item.label} ×
+                        </button>
+                      ))
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="inspector-filter-chip"
+                        className="pd-badge gold"
+                        style={{ cursor: 'pointer', border: 0 }}
+                        onClick={() => {
+                          setSelectedBuckets([]);
+                          bucketAnchorRef.current = null;
+                          setOffset(0);
+                        }}
+                        title={`${selectedBucketLabels.map((x) => x.label).join(', ')} — ${tr('нажмите, чтобы сбросить все', 'click to clear all')}`}
+                      >
+                        {tr(`${selectedBucketLabels.length} сайзингов`, `${selectedBucketLabels.length} sizings`)} ×
+                      </button>
+                    )
                   ) : null}
                   {selectedCombos.length > 0 && selectedCombos.length <= 4 ? (
                     selectedCombos.map((lbl) => (
                       <button
                         key={lbl}
                         type="button"
+                        data-testid="inspector-filter-chip"
                         className="pd-badge gold"
                         style={{ cursor: 'pointer', border: 0 }}
                         onClick={() => {
@@ -1385,6 +1494,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                   ) : selectedCombos.length > 4 ? (
                     <button
                       type="button"
+                      data-testid="inspector-filter-chip"
                       className="pd-badge gold"
                       style={{ cursor: 'pointer', border: 0 }}
                       onClick={() => {
@@ -1396,18 +1506,40 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                       {summarizeComboSelection(selectedCombos)} ×
                     </button>
                   ) : null}
-                  {selectedClassLabel ? (
-                    <button
-                      type="button"
-                      className="pd-badge gold"
-                      style={{ cursor: 'pointer', border: 0 }}
-                      onClick={() => {
-                        setSelectedStrengthSlot(null);
-                        setOffset(0);
-                      }}
-                    >
-                      {selectedClassLabel} ×
-                    </button>
+                  {selectedClassItems.length > 0 ? (
+                    selectedClassItems.length <= 3 ? (
+                      selectedClassItems.map((item) => (
+                        <button
+                          key={item.slot}
+                          type="button"
+                          data-testid="inspector-filter-chip"
+                          className="pd-badge gold"
+                          style={{ cursor: 'pointer', border: 0 }}
+                          onClick={() => {
+                            setSelectedStrengthSlots((cur) => cur.filter((x) => x !== item.slot));
+                            setOffset(0);
+                          }}
+                          title={tr(`Убрать ${item.label} из фильтра`, `Remove ${item.label} from filter`)}
+                        >
+                          {item.label} ×
+                        </button>
+                      ))
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid="inspector-filter-chip"
+                        className="pd-badge gold"
+                        style={{ cursor: 'pointer', border: 0 }}
+                        onClick={() => {
+                          setSelectedStrengthSlots([]);
+                          strengthAnchorRef.current = null;
+                          setOffset(0);
+                        }}
+                        title={`${selectedClassItems.map((x) => x.label).join(', ')} — ${tr('нажмите, чтобы сбросить все', 'click to clear all')}`}
+                      >
+                        {tr(`${selectedClassItems.length} категорий`, `${selectedClassItems.length} categories`)} ×
+                      </button>
+                    )
                   ) : null}
                 </div>
               </div>
@@ -1420,7 +1552,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                 <div className="hstrip-list">
                   {data.hands.items.map((h, i) => {
                     const timeline = h.timeline ?? [];
-                    const tip = `#${h.hand_uid} · ${h.player_name} (${h.position}) · ${h.room} · ${fmtSignedBb(h.net_bb, 1)}`;
+                    const datePrefix = h.timestamp_utc ? `${fmtDateCompact(h.timestamp_utc)} · ` : '';
+                    const tip = `${datePrefix}#${h.hand_uid} · ${h.player_name} (${h.position}) · ${h.room} · ${fmtSignedBb(h.net_bb, 1)}`;
                     return (
                       <div key={`${h.hand_uid}-${h.player_id}-${i}`} className="hstrip-row-wrap">
                         <button

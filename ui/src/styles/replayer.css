@@ -1147,6 +1147,24 @@
   border-color: rgba(0, 229, 255, 0.28);
 }
 
+:root[data-theme="aqua"] .tbl-plate {
+  background: #101b1f;
+  border-color: #2f4d57;
+}
+
+:root[data-theme="aqua"] .tbl-felt {
+  border-color: #0e1e23;
+  box-shadow:
+    0 24px 52px rgba(0, 0, 0, 0.74),
+    0 0 0 1px rgba(133, 206, 209, 0.24),
+    0 0 28px rgba(133, 206, 209, 0.11),
+    inset 0 3px 16px rgba(0, 0, 0, 0.5);
+}
+
+:root[data-theme="aqua"] .tbl-felt::before {
+  border-color: rgba(133, 206, 209, 0.28);
+}
+
 :root[data-theme="light"] .tbl-felt {
   box-shadow:
     0 18px 38px rgba(15, 22, 32, 0.34),

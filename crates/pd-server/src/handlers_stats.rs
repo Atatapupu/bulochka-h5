@@ -515,6 +515,8 @@ pub struct InspectStatRequest {
     #[serde(default)]
     pub bucket_index: Option<usize>,
     #[serde(default)]
+    pub bucket_indices: Option<Vec<usize>>,
+    #[serde(default)]
     pub combo_169: Option<u8>,
     #[serde(default)]
     pub combo_label: Option<String>,
@@ -526,6 +528,8 @@ pub struct InspectStatRequest {
     pub postflop_category: Option<String>,
     #[serde(default)]
     pub hand_class_slot: Option<u8>,
+    #[serde(default)]
+    pub hand_class_slots: Option<Vec<u8>>,
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]
@@ -1071,7 +1075,41 @@ pub async fn inspect_stat(
         let qf = build_query_filter(req.filter.as_ref())?;
         let sizing_cfg = state_cl.sizing_buckets();
         let active_basis = sizing_basis_opt.unwrap_or(SizingBasis::AmountToPot);
-        let hand_class_slot_clean = req.hand_class_slot.filter(|&s| (s as usize) < H2N_STRENGTH_SLOTS);
+        let mut bucket_mask = 0u32;
+        if let Some(b) = req.bucket_index.filter(|&i| i < 32) {
+            bucket_mask |= 1u32 << b;
+        }
+        if let Some(ref bs) = req.bucket_indices {
+            for &b in bs {
+                if b < 32 {
+                    bucket_mask |= 1u32 << b;
+                }
+            }
+        }
+        let bucket_mask_opt = (bucket_mask != 0).then_some(bucket_mask);
+        let bucket_single_opt = if bucket_mask.count_ones() == 1 {
+            Some(bucket_mask.trailing_zeros() as usize)
+        } else {
+            None
+        };
+
+        let mut slot_mask = 0u32;
+        if let Some(s) = req.hand_class_slot.filter(|&s| (s as usize) < H2N_STRENGTH_SLOTS) {
+            slot_mask |= 1u32 << s;
+        }
+        if let Some(ref ss) = req.hand_class_slots {
+            for &s in ss {
+                if (s as usize) < H2N_STRENGTH_SLOTS {
+                    slot_mask |= 1u32 << s;
+                }
+            }
+        }
+        let slot_mask_opt = (slot_mask != 0).then_some(slot_mask);
+        let hand_class_slot_clean = if slot_mask.count_ones() == 1 {
+            Some(slot_mask.trailing_zeros() as u8)
+        } else {
+            None
+        };
         let popup_ver = cached_popup.as_deref().map(|cp| (cp.popup_id, cp.updated_at));
 
         let inspect_cache_key = serde_json::to_string(&(
@@ -1086,11 +1124,13 @@ pub async fn inspect_stat(
                 hand_set_str(hand_set),
                 minus_hand_set.map(hand_set_str),
                 sizing_basis_str(active_basis),
-                req.bucket_index,
+                bucket_single_opt,
+                bucket_mask_opt,
                 combo_opt,
                 combo_mask_opt,
                 cat_opt.map(postflop_category_str),
                 hand_class_slot_clean,
+                slot_mask_opt,
                 req.only_with_hole_cards,
                 req.is_facing_bet,
             ),
@@ -1152,7 +1192,7 @@ pub async fn inspect_stat(
             });
         }
 
-        let custom_buckets = if req.bucket_index.is_some() {
+        let custom_buckets = if bucket_mask_opt.is_some() {
             match active_basis {
                 SizingBasis::AmountToPot
                 | SizingBasis::AmountToInitialPot
@@ -1166,12 +1206,14 @@ pub async fn inspect_stat(
 
         let mut dd_filter = DrilldownFilter {
             sizing_basis: Some(active_basis),
-            bucket_index: req.bucket_index,
+            bucket_index: bucket_single_opt,
+            bucket_index_mask: bucket_mask_opt,
             custom_buckets,
             combo_169: combo_opt,
             combo_169_mask: combo_mask_opt,
             postflop_category: cat_opt,
             hand_class_slot: hand_class_slot_clean,
+            hand_class_slot_mask: slot_mask_opt,
             only_with_hole_cards: req.only_with_hole_cards,
             is_facing_bet: req.is_facing_bet,
         };
@@ -1347,10 +1389,10 @@ pub async fn inspect_stat(
         // Single-pass inspection: collect the exact newest drilldown hands page INSIDE the same
         // parallel pass as `compute_cell_distribution` whenever no secondary sub-filter is active
         // (eliminates the entire 2nd full-DB scan on every stat click!).
-        let can_inline_dd = dd_filter.bucket_index.is_none()
+        let can_inline_dd = !dd_filter.has_bucket_filter()
             && !dd_filter.has_combo_filter()
             && dd_filter.postflop_category.is_none()
-            && dd_filter.hand_class_slot.is_none()
+            && !dd_filter.has_hand_class_slot_filter()
             && minus_pair.is_none();
         let inline_spec = if can_inline_dd {
             Some(InlineDrilldownSpec {
@@ -1587,10 +1629,10 @@ pub async fn inspect_stat(
         let postflop_diagram_dto = build_postflop_diagram_dto(&dist.postflop_diagram);
 
         // When drilldown used early-stop pagination with no secondary filters, display exact total from `dist.stat`
-        let has_secondary_dd_filter = dd_filter.bucket_index.is_some()
+        let has_secondary_dd_filter = dd_filter.has_bucket_filter()
             || dd_filter.has_combo_filter()
             || dd_filter.postflop_category.is_some()
-            || dd_filter.hand_class_slot.is_some()
+            || dd_filter.has_hand_class_slot_filter()
             || dd_filter.only_with_hole_cards
             || minus_pair.is_some();
         let (exact_total, total_is_lower_bound) = if !has_secondary_dd_filter {
