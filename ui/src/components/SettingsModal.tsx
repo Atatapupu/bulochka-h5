@@ -30,7 +30,13 @@ import { useI18n } from '../i18n';
 import { useTheme, type UiTheme } from '../theme';
 import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
 import { buildBulochkaPackFilename } from '../utils/packFilename';
-import { getUiPref, setUiPref } from '../utils/uiPrefs';
+import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
+import {
+  POPUP_DECIMALS_EVENT,
+  readStoredPopupDecimals,
+  writeStoredPopupDecimals,
+  type PopupDecimals,
+} from '../views/PopupsView';
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
 import { PopupConflictModal } from './popups/PopupConflictModal';
@@ -107,6 +113,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { lang, setLang, tr } = useI18n();
   const { theme, setTheme } = useTheme();
+  const [popupDecimals, setPopupDecimalsState] = useState<PopupDecimals>(() =>
+    readStoredPopupDecimals()
+  );
+
+  useEffect(() => {
+    const syncDecimals = () => setPopupDecimalsState(readStoredPopupDecimals());
+    const unsubPrefs = subscribeUiPrefs(syncDecimals);
+    window.addEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    return () => {
+      unsubPrefs();
+      window.removeEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    };
+  }, []);
 
   const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
   const [selectedPopupIds, setSelectedPopupIds] = useState<Set<number>>(new Set());
@@ -922,6 +941,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button type="button" aria-pressed={lang === 'en'} onClick={() => setLang('en')}>
                 English (EN)
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              paddingTop: 10,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <b style={{ fontSize: 13.5 }}>
+              {tr('Знаки после запятой в попапах', 'Popup Decimal Places')}
+            </b>
+            <div
+              className="pd-seg"
+              role="group"
+              aria-label={tr('Знаки после запятой в попапах', 'Popup Decimal Places')}
+            >
+              <button
+                type="button"
+                data-testid="settings-popup-decimals-0"
+                aria-pressed={popupDecimals === 0}
+                onClick={() => {
+                  setPopupDecimalsState(0);
+                  writeStoredPopupDecimals(0);
+                }}
+              >
+                {tr('0 (целые · 46)', '0 (whole · 46)')}
+              </button>
+              <button
+                type="button"
+                data-testid="settings-popup-decimals-1"
+                aria-pressed={popupDecimals === 1}
+                onClick={() => {
+                  setPopupDecimalsState(1);
+                  writeStoredPopupDecimals(1);
+                }}
+              >
+                {tr('1 (десятые · 45.6)', '1 (tenths · 45.6)')}
               </button>
             </div>
           </div>

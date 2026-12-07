@@ -316,6 +316,19 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
     return `${sign}${sym}${num}`;
   };
 
+  const fmtHoverRate = (pt: PlayerGraphPointDto, k: 'net' | 'ev' | 'sd' | 'nsd') => {
+    const rawStr = fmtVal(valOf(pt, k));
+    if (pt.hand_index <= 0) return rawStr;
+    if (unit === 'chips') {
+      const rate = (valOf(pt, k) / pt.hand_index) * 100;
+      return `${fmtSigned(rate, 1)} / 100 (${rawStr})`;
+    }
+    const bbVal =
+      k === 'net' ? pt.net_bb : k === 'ev' ? pt.ev_bb : k === 'sd' ? pt.sd_bb : pt.nsd_bb;
+    const rate = (bbVal / pt.hand_index) * 100;
+    return `${fmtSigned(rate, 1)} bb/100 (${rawStr})`;
+  };
+
   const hoveredPt =
     chart && hoverIdx != null && hoverIdx >= 0 && hoverIdx < chart.pts.length
       ? chart.pts[hoverIdx]
@@ -476,49 +489,79 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
                 );
               })()}
             </div>
-            <div className="res-kpi-card" style={{ borderColor: showNet ? 'var(--hero-border)' : undefined }}>
-              <small style={{ color: LINE_COLORS.net }}>{tr('Net Won (зелёная)', 'Net Won (Green)')}</small>
-              <b style={{ color: (unit === 'bb' ? data.net_bb : unit === 'chips' ? (data.net_chips ?? data.net_cash) : data.net_cash) >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
-                {fmtVal(unit === 'bb' ? data.net_bb : unit === 'chips' ? (data.net_chips ?? data.net_cash) : data.net_cash)}
-              </b>
-              <span>
+            <div className="res-kpi-card" data-testid="graph-kpi-net" style={{ borderColor: showNet ? 'var(--hero-border)' : undefined }}>
+              <small style={{ color: LINE_COLORS.net }}>{tr('Винрейт (зелёная)', 'Winrate (Green)')}</small>
+              <b
+                style={{
+                  color:
+                    (unit === 'chips'
+                      ? (data.net_chips_per_game ?? data.chips_per_100 ?? data.net_chips ?? data.net_cash)
+                      : (data.bb_per_100 ?? (unit === 'bb' ? data.net_bb : data.net_cash))) >= 0
+                      ? 'var(--hero)'
+                      : 'var(--a-allin)',
+                }}
+              >
                 {unit === 'chips'
-                  ? `${(data.chips_per_100 ?? null) != null ? `${fmtSigned(data.chips_per_100, 1)} / 100` : '--'}${data.net_chips_per_game != null ? ` · ${fmtSigned(data.net_chips_per_game, 1)} / ${tr('игру', 'game')}` : ''}`
+                  ? data.net_chips_per_game != null
+                    ? `${fmtSigned(data.net_chips_per_game, 1)} / ${tr('игру', 'game')}`
+                    : data.chips_per_100 != null
+                      ? `${fmtSigned(data.chips_per_100, 1)} / 100`
+                      : '--'
                   : data.bb_per_100 != null
                     ? `${fmtSigned(data.bb_per_100, 1)} bb/100`
                     : '--'}
-              </span>
-            </div>
-            <div className="res-kpi-card" style={{ borderColor: showEv ? 'var(--accent-border)' : undefined }}>
-              <small style={{ color: LINE_COLORS.ev }}>All-in EV</small>
-              <b style={{ color: (unit === 'bb' ? data.ev_bb : unit === 'chips' ? (data.ev_chips ?? data.ev_cash) : data.ev_cash) >= 0 ? 'var(--accent)' : 'var(--a-allin)' }}>
-                {fmtVal(unit === 'bb' ? data.ev_bb : unit === 'chips' ? (data.ev_chips ?? data.ev_cash) : data.ev_cash)}
               </b>
               <span>
                 {unit === 'chips'
-                  ? `${(data.ev_chips_per_100 ?? null) != null ? `${fmtSigned(data.ev_chips_per_100, 1)} / 100` : '--'}${data.cev_per_game != null ? ` · ${fmtSigned(data.cev_per_game, 1)} ${tr('cEV/игру', 'cEV/game')}` : ''}`
+                  ? `${fmtVal(data.net_chips ?? data.net_cash)}${data.net_chips_per_game != null && data.chips_per_100 != null ? ` · ${fmtSigned(data.chips_per_100, 1)} / 100` : ''}`
+                  : fmtVal(unit === 'bb' ? data.net_bb : data.net_cash)}
+              </span>
+            </div>
+            <div className="res-kpi-card" data-testid="graph-kpi-ev" style={{ borderColor: showEv ? 'var(--accent-border)' : undefined }}>
+              <small style={{ color: LINE_COLORS.ev }}>All-in EV</small>
+              <b
+                style={{
+                  color:
+                    (unit === 'chips'
+                      ? (data.cev_per_game ?? data.ev_chips_per_100 ?? data.ev_chips ?? data.ev_cash)
+                      : (data.ev_bb_per_100 ?? (unit === 'bb' ? data.ev_bb : data.ev_cash))) >= 0
+                      ? 'var(--accent)'
+                      : 'var(--a-allin)',
+                }}
+              >
+                {unit === 'chips'
+                  ? data.cev_per_game != null
+                    ? `${fmtSigned(data.cev_per_game, 1)} ${tr('cEV/игру', 'cEV/game')}`
+                    : data.ev_chips_per_100 != null
+                      ? `${fmtSigned(data.ev_chips_per_100, 1)} / 100`
+                      : '--'
                   : data.ev_bb_per_100 != null
                     ? `${fmtSigned(data.ev_bb_per_100, 1)} bb/100`
                     : '--'}
+              </b>
+              <span>
+                {unit === 'chips'
+                  ? `${fmtVal(data.ev_chips ?? data.ev_cash)}${data.cev_per_game != null && data.ev_chips_per_100 != null ? ` · ${fmtSigned(data.ev_chips_per_100, 1)} / 100` : ''}`
+                  : fmtVal(unit === 'bb' ? data.ev_bb : data.ev_cash)}
               </span>
             </div>
-            <div className="res-kpi-card" style={{ borderColor: showSd ? 'var(--info-border)' : undefined }}>
+            <div className="res-kpi-card" data-testid="graph-kpi-sd" style={{ borderColor: showSd ? 'var(--info-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.sd }}>{tr('Шоудаун', 'Showdown')}</small>
-              <b>{fmtVal(unit === 'bb' ? data.sd_bb : unit === 'chips' ? (data.sd_chips ?? data.sd_cash) : data.sd_cash)}</b>
-              <span>
+              <b>
                 {unit === 'chips'
                   ? (data.sd_chips_per_100 != null ? `${fmtSigned(data.sd_chips_per_100, 1)} / 100` : '--')
                   : (data.sd_bb_per_100 != null ? `${fmtSigned(data.sd_bb_per_100, 1)} bb/100` : '--')}
-              </span>
+              </b>
+              <span>{fmtVal(unit === 'bb' ? data.sd_bb : unit === 'chips' ? (data.sd_chips ?? data.sd_cash) : data.sd_cash)}</span>
             </div>
-            <div className="res-kpi-card" style={{ borderColor: showNsd ? 'var(--danger-border)' : undefined }}>
+            <div className="res-kpi-card" data-testid="graph-kpi-nsd" style={{ borderColor: showNsd ? 'var(--danger-border)' : undefined }}>
               <small style={{ color: LINE_COLORS.nsd }}>{tr('Без шоудауна', 'Non-SD')}</small>
-              <b>{fmtVal(unit === 'bb' ? data.nsd_bb : unit === 'chips' ? (data.nsd_chips ?? data.nsd_cash) : data.nsd_cash)}</b>
-              <span>
+              <b>
                 {unit === 'chips'
                   ? (data.nsd_chips_per_100 != null ? `${fmtSigned(data.nsd_chips_per_100, 1)} / 100` : '--')
                   : (data.nsd_bb_per_100 != null ? `${fmtSigned(data.nsd_bb_per_100, 1)} bb/100` : '--')}
-              </span>
+              </b>
+              <span>{fmtVal(unit === 'bb' ? data.nsd_bb : unit === 'chips' ? (data.nsd_chips ?? data.nsd_cash) : data.nsd_cash)}</span>
             </div>
           </div>
         ) : null}
@@ -563,10 +606,10 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
                 {tr('Рука', 'Hand')} <b style={{ color: 'var(--text)' }}>#{fmtInt(hoveredPt.hand_index)}</b>
                 {hoveredPt.timestamp_utc > 0 ? ` · ${fmtDateCompact(hoveredPt.timestamp_utc)}` : ''}
               </span>
-              {showNet ? <b style={{ color: LINE_COLORS.net }}>Net {fmtVal(valOf(hoveredPt, 'net'))}</b> : null}
-              {showEv ? <b style={{ color: LINE_COLORS.ev }}>EV {fmtVal(valOf(hoveredPt, 'ev'))}</b> : null}
-              {showSd ? <b style={{ color: LINE_COLORS.sd }}>SD {fmtVal(valOf(hoveredPt, 'sd'))}</b> : null}
-              {showNsd ? <b style={{ color: LINE_COLORS.nsd }}>nSD {fmtVal(valOf(hoveredPt, 'nsd'))}</b> : null}
+              {showNet ? <b style={{ color: LINE_COLORS.net }}>Net {fmtHoverRate(hoveredPt, 'net')}</b> : null}
+              {showEv ? <b style={{ color: LINE_COLORS.ev }}>EV {fmtHoverRate(hoveredPt, 'ev')}</b> : null}
+              {showSd ? <b style={{ color: LINE_COLORS.sd }}>SD {fmtHoverRate(hoveredPt, 'sd')}</b> : null}
+              {showNsd ? <b style={{ color: LINE_COLORS.nsd }}>nSD {fmtHoverRate(hoveredPt, 'nsd')}</b> : null}
             </div>
           ) : (
             <span className="faint" style={{ fontSize: 11.5 }}>
@@ -710,12 +753,12 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
               {/* Hover Crosshair, Dots & Strictly Clamped In-Chart Tooltip */}
               {hoveredPt ? (() => {
                 const hx = chart.xOf(hoveredPt.hand_index);
-                const tipW = 218;
+                const tipW = 286;
                 const rows: Array<{ label: string; val: string; color: string }> = [];
-                if (showNet) rows.push({ label: 'Net', val: fmtVal(valOf(hoveredPt, 'net')), color: LINE_COLORS.net });
-                if (showEv) rows.push({ label: 'EV', val: fmtVal(valOf(hoveredPt, 'ev')), color: LINE_COLORS.ev });
-                if (showSd) rows.push({ label: 'SD', val: fmtVal(valOf(hoveredPt, 'sd')), color: LINE_COLORS.sd });
-                if (showNsd) rows.push({ label: 'nSD', val: fmtVal(valOf(hoveredPt, 'nsd')), color: LINE_COLORS.nsd });
+                if (showNet) rows.push({ label: 'Net', val: fmtHoverRate(hoveredPt, 'net'), color: LINE_COLORS.net });
+                if (showEv) rows.push({ label: 'EV', val: fmtHoverRate(hoveredPt, 'ev'), color: LINE_COLORS.ev });
+                if (showSd) rows.push({ label: 'SD', val: fmtHoverRate(hoveredPt, 'sd'), color: LINE_COLORS.sd });
+                if (showNsd) rows.push({ label: 'nSD', val: fmtHoverRate(hoveredPt, 'nsd'), color: LINE_COLORS.nsd });
                 const tipH = 26 + rows.length * 16 + 8;
                 const preferRight = hx + 12 + tipW <= W - PAD_R - 4;
                 const tipX = Math.max(

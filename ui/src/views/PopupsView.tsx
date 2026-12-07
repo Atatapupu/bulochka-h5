@@ -98,10 +98,41 @@ interface PopupsViewProps {
 export type ZoomMode = 'fit' | 'fit-width' | number;
 
 const SHOW_SAMPLES_KEY = 'h2n5:popup-show-samples';
+const POPUP_DECIMALS_KEY = 'h2n5:popup-decimals';
+export const POPUP_DECIMALS_EVENT = 'h2n5:popup-decimals-changed';
 const ZOOM_MODE_KEY = 'h2n5:popup-zoom-mode';
 const INSPECTOR_WIDE_KEY = 'h2n5:inspector-wide';
 const LAST_POPUP_ID_KEY = 'h2n5:last-popup-id';
 const LAST_POPUP_PAGES_KEY = 'h2n5:last-popup-pages';
+
+export type PopupDecimals = 0 | 1;
+
+function normalizePopupDecimals(raw: unknown): PopupDecimals {
+  return raw === 0 || raw === '0' ? 0 : 1;
+}
+
+export function readStoredPopupDecimals(): PopupDecimals {
+  const pref = getUiPref<unknown>('popup_decimals', null);
+  if (pref !== null) return normalizePopupDecimals(pref);
+  try {
+    const raw = window.localStorage.getItem(POPUP_DECIMALS_KEY);
+    if (raw != null) return normalizePopupDecimals(raw);
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+export function writeStoredPopupDecimals(decimals: PopupDecimals): void {
+  const next: PopupDecimals = decimals === 0 ? 0 : 1;
+  setUiPref('popup_decimals', next);
+  try {
+    window.localStorage.setItem(POPUP_DECIMALS_KEY, String(next));
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new CustomEvent(POPUP_DECIMALS_EVENT, { detail: next }));
+}
 
 function normalizeZoomMode(raw: unknown): ZoomMode {
   if (raw === 'fit' || raw === 'auto' || raw == null || raw === '') return 'fit';
@@ -185,12 +216,26 @@ function writeLastPageForPopup(popupId: number, pageId: string): void {
   }
 }
 
-function formatStatDisplay(raw: string | null | undefined): string {
+function formatStatDisplay(raw: string | null | undefined, decimals: PopupDecimals = 1): string {
   if (!raw) return '--';
   // Real Hand2Note convention: NEVER waste popup cell width on trailing `%`!
   const trimmed = raw.trim().replace(/%$/, '');
   if (/^-?\d{4,}$/.test(trimmed)) {
     return fmtInt(Number(trimmed));
+  }
+  if (decimals === 0) {
+    const decMatch = trimmed.match(/^([+\-−])?(\d+\.\d+)$/);
+    if (decMatch) {
+      const signPrefix = decMatch[1] ?? '';
+      const num = Number(`${signPrefix === '−' ? '-' : signPrefix}${decMatch[2]}`);
+      if (Number.isFinite(num)) {
+        const rounded = Math.round(num);
+        if (rounded === 0) return '0';
+        const absStr = Math.abs(rounded) >= 1000 ? fmtInt(Math.abs(rounded)) : String(Math.abs(rounded));
+        if (rounded < 0) return `−${absStr}`;
+        return signPrefix === '+' ? `+${absStr}` : absStr;
+      }
+    }
   }
   return trimmed;
 }
@@ -1192,6 +1237,7 @@ interface PopupSheetGridProps {
   evaluatedCells: Record<string, EvaluatedCellDto>;
   evaluating?: boolean;
   showSamples: boolean;
+  popupDecimals: PopupDecimals;
   inspectedCellId: string | null;
   popupIdsSet: Set<number>;
   onActivateCell: (cell: PopupCellLayout, resolvedStatId: string | null, canInspect: boolean, hasAssignedPopup: boolean) => void;
@@ -1213,6 +1259,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     evaluatedCells,
     evaluating = false,
     showSamples,
+    popupDecimals,
     inspectedCellId,
     popupIdsSet,
     onActivateCell,
@@ -1369,7 +1416,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
             >
               {statLike ? (
                 (() => {
-                  const formattedVal = ev ? formatStatDisplay(ev.display) : evaluating ? '…' : '--';
+                  const formattedVal = ev ? formatStatDisplay(ev.display, popupDecimals) : evaluating ? '…' : '--';
                   const isLongVal = formattedVal.length >= 7 && colSpan === 1;
                   return (
                     <span
@@ -1530,9 +1577,16 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       return false;
     }
   });
+  const [popupDecimals, setPopupDecimalsState] = useState<PopupDecimals>(() => readStoredPopupDecimals());
 
   useEffect(() => {
-    return subscribeUiPrefs(() => {
+    const syncDecimals = () => setPopupDecimalsState(readStoredPopupDecimals());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === POPUP_DECIMALS_KEY || e.key === 'h2n5:pref:popup_decimals') {
+        syncDecimals();
+      }
+    };
+    const unsubPrefs = subscribeUiPrefs(() => {
       if (!detachedMode) {
         setZoomModeState(readStoredZoomMode());
       }
@@ -1540,7 +1594,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       if (typeof wide === 'boolean') setInspectorWide(wide);
       const samples = getUiPref<boolean | null>('popup_show_samples', null);
       if (typeof samples === 'boolean') setShowSamples(samples);
+      syncDecimals();
     });
+    window.addEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      unsubPrefs();
+      window.removeEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+      window.removeEventListener('storage', onStorage);
+    };
   }, [detachedMode]);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -3203,6 +3265,29 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <span>{tr('Показывать выборку (n)', 'Show sample size (n)')}</span>
                       {showSamples ? <Check size={13} style={{ color: 'var(--accent)' }} /> : null}
                     </button>
+                    <div className="pop-menu-item" style={{ cursor: 'default' }}>
+                      <span>{tr('Десятые в ячейках', 'Cell decimals')}</span>
+                      <div
+                        className="pd-seg sm"
+                        role="group"
+                        aria-label={tr('Десятые в ячейках', 'Cell decimals')}
+                      >
+                        {([0, 1] as const).map((dec) => (
+                          <button
+                            key={dec}
+                            type="button"
+                            data-testid={`popup-menu-decimals-${dec}`}
+                            aria-pressed={popupDecimals === dec}
+                            onClick={() => {
+                              setPopupDecimalsState(dec);
+                              writeStoredPopupDecimals(dec);
+                            }}
+                          >
+                            {dec}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="pop-menu-item"
@@ -3543,6 +3628,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                                 evaluatedCells={evaluatedCells}
                                 evaluating={evaluating}
                                 showSamples={showSamples}
+                                popupDecimals={popupDecimals}
                                 inspectedCellId={inspected?.cellId ?? null}
                                 popupIdsSet={popupIdsSet}
                                 onActivateCell={handleActivateCell}
@@ -3562,6 +3648,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           evaluatedCells={evaluatedCells}
                           evaluating={evaluating}
                           showSamples={showSamples}
+                          popupDecimals={popupDecimals}
                           inspectedCellId={inspected?.cellId ?? null}
                           popupIdsSet={popupIdsSet}
                           onActivateCell={handleActivateCell}
@@ -3662,7 +3749,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           <div className="pop-tooltip-title">{tooltip.title}</div>
           <div className="pop-tooltip-row">
             <span>{tr('Значение', 'Value')}</span>
-            <b>{formatStatDisplay(tooltip.ev.display)}</b>
+            <b>{formatStatDisplay(tooltip.ev.display, 1)}</b>
           </div>
           <div className="pop-tooltip-row">
             <span>{tr('Выборка (n)', 'Sample (n)')}</span>
