@@ -343,8 +343,12 @@ fn reconstruct_spin_games(
             if s.starting_stack <= 0 || ch.expected_next_stack <= 0 {
                 continue;
             }
+            let same_game = thash_is_informative
+                && s.tournament_hash != 0
+                && s.tournament_hash == ch.t_hash;
             let diff = (s.starting_stack - ch.expected_next_stack).abs();
-            if diff > 1 {
+            // A lost hand breaks the stack chain, but one tournament hash is one game.
+            if diff > 1 && !same_game {
                 continue;
             }
             let hid_ok = s.room_hand_id_num == 0
@@ -358,7 +362,7 @@ fn reconstruct_spin_games(
             } else {
                 1
             };
-            let key = (diff + same_th * 10, ch.last_ts);
+            let key = (diff.min(1) + same_th * 10, ch.last_ts);
             if best_idx.is_none() || key.0 < best_score.0 || (key.0 == best_score.0 && key.1 > best_score.1) {
                 best_idx = Some(idx);
                 best_score = key;
