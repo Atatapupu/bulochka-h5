@@ -1447,7 +1447,8 @@ fn build_prior_combos(
     notes: &mut FilterCompileNotes,
 ) -> Vec<(Vec<LineStep>, Vec<Pred>)> {
     let mut prior_combos: Vec<(Vec<LineStep>, Vec<Pred>)> = vec![(Vec::new(), Vec::new())];
-    let mut dropped = 0usize;
+    // Combinations the uncapped expansion would produce (product of usable branches per street).
+    let mut total = 1usize;
     for ps in prior_streets {
         let Some(st) = h2n_street_to_pd(ps.street) else {
             continue;
@@ -1482,10 +1483,11 @@ fn build_prior_combos(
         }
         if !next_combos.is_empty() {
             let usable = ps.branches.iter().filter(|br| !br.actions.is_empty()).count();
-            dropped += (prior_combos.len() * usable).saturating_sub(next_combos.len());
+            total = total.saturating_mul(usable);
             prior_combos = next_combos;
         }
     }
+    let dropped = total.saturating_sub(prior_combos.len());
     if dropped > 0 {
         notes
             .warnings
