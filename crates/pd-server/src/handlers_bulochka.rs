@@ -4835,6 +4835,14 @@ fn scan_vychitka_candidates(
     let compiled_qf = qf
         .as_ref()
         .map(|f| f.compile(&pd_stats::Subject::AllPlayers));
+    // The exporter also rejects hands whose raw text reads as cash (`is_supported_mtt_nlh_stored`);
+    // the header-only fold below must apply the same rule or it counts hands that are never written.
+    let raw_text_is_cash = |uid: u64| {
+        db.get_raw_hand_by_uid(uid)
+            .ok()
+            .flatten()
+            .is_some_and(|raw| raw_text_looks_like_cash(&raw))
+    };
 
     if hero_pids.len() == 1 && req.hand_uids.is_empty() {
         let pid = hero_pids[0];
@@ -4913,6 +4921,10 @@ fn scan_vychitka_candidates(
                         };
                     if !has_hero_dec {
                         acc.skipped_no_decision += 1;
+                        return;
+                    }
+                    if raw_text_is_cash(h.hand_uid) {
+                        acc.skipped_non_mtt_or_plo += 1;
                         return;
                     }
                     acc.eligible_mtt_nlh += 1;
@@ -5079,6 +5091,8 @@ fn scan_vychitka_candidates(
                                 };
                             if !has_hero_dec {
                                 AliasHandOutcome::SkippedNoDecision
+                            } else if raw_text_is_cash(h.hand_uid) {
+                                AliasHandOutcome::SkippedNonMttOrPlo
                             } else {
                                 AliasHandOutcome::Eligible {
                                     ts: h.timestamp_utc,
