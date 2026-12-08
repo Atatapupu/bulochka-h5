@@ -5820,21 +5820,25 @@ async fn sync_single_upload_inner(
             let m_url = format!(
                 "{base_url}/api/v1/uploads/{remote_id}/mistakes?threshold=20&limit=200&offset={offset}&include_bins=1&include_raw=1"
             );
-            let Ok(mr) = state
+            // A failed download must not finalize the upload as `done`: return the error so the
+            // stored record stays active and the next poll or manual sync retries.
+            let mr = state
                 .bulochka_http
                 .get(&m_url)
                 .header("Authorization", format!("Bearer {api_key}"))
                 .send()
                 .await
-            else {
-                break;
-            };
+                .map_err(|e| ApiError::internal(format!("mistakes download error: {e}")))?;
             if !mr.status().is_success() {
-                break;
+                return Err(ApiError::internal(format!(
+                    "mistakes download failed: HTTP {}",
+                    mr.status().as_u16()
+                )));
             }
-            let Ok(mj) = mr.json::<serde_json::Value>().await else {
-                break;
-            };
+            let mj = mr
+                .json::<serde_json::Value>()
+                .await
+                .map_err(|e| ApiError::internal(format!("bad mistakes json: {e}")))?;
             let size_lo: Vec<f64> = mj
                 .get("size_lo")
                 .and_then(|x| serde_json::from_value(x.clone()).ok())
