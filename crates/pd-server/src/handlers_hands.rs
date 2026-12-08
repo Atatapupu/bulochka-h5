@@ -2727,15 +2727,16 @@ pub fn build_export_hh(
         let bi_cur = Currency::from_u8(h.buyin_currency);
         let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
         let buyin_clause = if h.buyin_cents > 0 {
-            let total = (h.buyin_cents as f64) / 100.0;
+            // Split in integer cents so the parts always sum to the stored total.
+            let total = h.buyin_cents as i64;
+            let rake = total / 10;
+            let rest = total - rake;
+            let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
             if is_pko {
-                let half = total * 0.45;
-                let rake = total * 0.10;
-                format!("{bi_sym}{half:.2}+{bi_sym}{half:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                let half = rest / 2;
+                format!("{}+{}+{} {bi_iso} ", cs(half), cs(rest - half), cs(rake))
             } else {
-                let prize = total * 0.90;
-                let rake = total * 0.10;
-                format!("{bi_sym}{prize:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
             }
         } else if h.buyin_is_known() {
             format!("Freeroll {bi_iso} ")
@@ -2899,7 +2900,13 @@ pub fn build_export_hh(
                     cur_bet = ev.total_street_bet;
                 }
             }
-            ActionKind::PostDead | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+            ActionKind::PostStraddle => {
+                let _ = writeln!(&mut out, "{nm}: posts straddle {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::PostDead | ActionKind::PostAutoAllin => {
                 let _ = writeln!(&mut out, "{nm}: posts small & big blinds {amt_s}{ai_suffix}");
                 if ev.total_street_bet > cur_bet {
                     cur_bet = ev.total_street_bet;
