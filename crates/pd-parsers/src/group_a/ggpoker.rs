@@ -246,6 +246,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut total_pot_reported: Option<Units> = None;
     let mut is_rit = false;
     let mut cashouts: Vec<(usize, Units, Units)> = Vec::new(); // (seat_idx, payout, fee)
+    let mut saw_cashout_event = false;
     let mut seen_show: Vec<(usize, u8)> = Vec::new();
     let mut dealt_with_cards_count = 0usize;
     let mut last_dealt_idx = None;
@@ -262,6 +263,9 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         }
 
         if in_summary {
+            if !l.starts_with("Seat ") && has_cashout_keyword(l) {
+                saw_cashout_event = true;
+            }
             if l.starts_with("Total pot ") {
                 let (tp, rk, sf, jp) = parse_summary_pot_line(l);
                 total_pot_reported = tp;
@@ -402,6 +406,9 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         if let Some((sidx, act)) = split_actor_colon(l, &seats) {
             let seat_no = seats[sidx].seat_no;
             let act_trim = act.trim();
+            if has_cashout_keyword(act_trim) {
+                saw_cashout_event = true;
+            }
 
             if act_trim == "folds" || act_trim.starts_with("folds ") {
                 if let Some(rest) = act_trim.strip_prefix("folds ") {
@@ -831,6 +838,9 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         // `<name> collected X from ...` or `<name> cashed out ...`
         if let Some((sidx, tail)) = split_actor_space(l, &seats) {
             let seat_no = seats[sidx].seat_no;
+            if has_cashout_keyword(tail) {
+                saw_cashout_event = true;
+            }
             if let Some(rest) = tail.strip_prefix("collected ") {
                 if let Some(amt) = parse_leading_units(rest) {
                     seat_active[sidx] = true;
@@ -872,6 +882,18 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 continue;
             }
         }
+        if split_actor_colon(l, &seats).is_none()
+            && split_actor_space(l, &seats).is_none()
+            && !l.starts_with("Seat ")
+            && !l.starts_with("*** ")
+            && !l.starts_with("Poker Hand ")
+            && !l.starts_with("Table ")
+            && !l.starts_with("Dealt to ")
+            && !l.starts_with("Uncalled bet ")
+            && has_cashout_keyword(l)
+        {
+            saw_cashout_event = true;
+        }
     }
 
     if dealt_with_cards_count == 1 {
@@ -896,9 +918,6 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     let mut cashout_fee_units: Units = 0;
     let remaining_gap = (pot_after_fees + splash_dropped_units) - total_collected;
-    let saw_cashout_keyword = contains_ascii_ci(raw_hand, b"cashout")
-        || contains_ascii_ci(raw_hand, b"cashed out")
-        || contains_ascii_ci(raw_hand, b"insurance");
     if !cashouts.is_empty() {
         let explicit_payout: Units = cashouts.iter().map(|&(_, p, _)| p).sum();
         let explicit_fee_sum: Units = cashouts.iter().map(|&(_, _, f)| f).sum();
@@ -921,7 +940,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         {
             cashout_fee_units = delta;
         }
-    } else if saw_cashout_keyword
+    } else if saw_cashout_event
         && remaining_gap > 100
         && had_allin
         && total_collected > 0
@@ -1158,4 +1177,11 @@ fn parse_gg_summary_seat(line: &str, seats: &[RawSeat]) -> Option<(usize, HoleCa
 fn has_allin_tag(s: &str) -> bool {
     crate::group_a::ps_common::contains_ascii_ci(s, b"all-in")
         || crate::group_a::ps_common::contains_ascii_ci(s, b"allin")
+}
+
+#[inline]
+fn has_cashout_keyword(s: &str) -> bool {
+    contains_ascii_ci(s, b"cashout")
+        || contains_ascii_ci(s, b"cashed out")
+        || contains_ascii_ci(s, b"insurance")
 }

@@ -335,8 +335,8 @@ export interface BuyinQuickPreset {
 export const BUYIN_QUICK_PRESETS: BuyinQuickPreset[] = [
   { key: 'freeroll', ru: 'Фрироллы', en: 'Freerolls', minUsd: '0', maxUsd: '0', unknown: false },
   { key: 'micro', ru: '<$11', en: '<$11', minUsd: '0.01', maxUsd: '10.99', unknown: false },
-  { key: 'low', ru: '$11–$33', en: '$11–$33', minUsd: '11', maxUsd: '33', unknown: false },
-  { key: 'mid', ru: '$33–$109', en: '$33–$109', minUsd: '33', maxUsd: '109', unknown: false },
+  { key: 'low', ru: '$11–<$33', en: '$11–<$33', minUsd: '11', maxUsd: '32.99', unknown: false },
+  { key: 'mid', ru: '$33–<$109', en: '$33–<$109', minUsd: '33', maxUsd: '108.99', unknown: false },
   { key: 'high', ru: '$109+', en: '$109+', minUsd: '109', maxUsd: '', unknown: false },
   { key: 'unknown', ru: 'Неизвестен', en: 'Unknown', minUsd: '', maxUsd: '', unknown: true },
 ];
@@ -384,24 +384,46 @@ export function feltVariantForFormat(format?: string | null): 'standard' | 'pko'
   return 'standard';
 }
 
-/** Canonical preflop action order matching H2N / bulochka seat roster order. */
+/** Canonical preflop cut-from-left position order (10-max EP .. BB). */
 const PREFLOP_POS_ORDER: Record<string, number> = {
+  EP: 0,
+  EP1: 1,
   UTG: 1,
+  EP2: 2,
   'UTG+1': 2,
+  UTG1: 2,
+  MP: 3,
   'UTG+2': 3,
-  EP: 3,
+  UTG2: 3,
   LJ: 4,
-  MP: 4,
   MP1: 4,
+  HJ: 5,
   MP2: 5,
-  HJ: 6,
-  CO: 7,
-  BTN: 8,
-  SB: 9,
-  BB: 10,
-  STR: 11,
+  CO: 6,
+  BTN: 7,
+  SB: 8,
+  BB: 9,
+  STR: 10,
   UNK: 99,
 };
+
+/** Normalize legacy UTG/UTG+1/UTG+2 strings into unified EP1/EP2/MP labels for display. */
+export function formatPositionLabel(pos?: string | null): string {
+  const s = (pos || '').trim();
+  if (!s) return '';
+  switch (s.toUpperCase()) {
+    case 'UTG':
+      return 'EP1';
+    case 'UTG+1':
+    case 'UTG1':
+      return 'EP2';
+    case 'UTG+2':
+    case 'UTG2':
+      return 'MP';
+    default:
+      return s;
+  }
+}
 
 export function preflopPositionRank(pos: string): number {
   return PREFLOP_POS_ORDER[(pos || '').toUpperCase()] ?? 50;

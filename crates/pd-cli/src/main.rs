@@ -30,8 +30,8 @@ use pd_server::importer::{
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
-    compile_custom_stats_two_pass_with_groups, default_registry, query_stat_hands, DrilldownFilter,
-    HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
+    canonical_table_position, compile_custom_stats_two_pass_with_groups, default_registry,
+    query_stat_hands, DrilldownFilter, HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
 };
 use pd_storage::{
     default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
@@ -482,7 +482,7 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
             .player_name(p.player_id)
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| format!("player_{}", p.player_id));
-        let pos = Position::from_u8(p.position).as_str();
+        let pos = Position::from_u8(canonical_table_position(h, p)).as_str();
         seat_labels.insert(p.seat_idx, format!("{pos} {name}"));
         let cards_str = if p.hole_len > 0 {
             let cs: Vec<String> = (0..(p.hole_len as usize).min(6))
@@ -1275,7 +1275,7 @@ async fn main() -> Result<()> {
                             "player_id": p.player_id,
                             "name": name,
                             "seat_no": p.seat_no,
-                            "position": Position::from_u8(p.position).as_str(),
+                            "position": Position::from_u8(canonical_table_position(h, p)).as_str(),
                             "net_bb": p.net_units as f64 / bb,
                             "ev_net_bb": p.ev_net_units as f64 / bb,
                         })

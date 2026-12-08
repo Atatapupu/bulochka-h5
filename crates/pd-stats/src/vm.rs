@@ -6625,7 +6625,7 @@ fn infer_seat_positions(
         }
         return;
     }
-    const FROM_BTN: [Position; 7] = [
+    const FROM_BTN: [Position; 8] = [
         Position::Btn,
         Position::Co,
         Position::Hj,
@@ -6633,6 +6633,7 @@ fn infer_seat_positions(
         Position::Utg2,
         Position::Utg1,
         Position::Utg,
+        Position::Ep,
     ];
     if (bb_seat as usize) < n {
         let bb = bb_seat as usize;

@@ -56,6 +56,34 @@ pub fn parse_units(raw: &str) -> Option<Units> {
         }
     }
 
+    // European decimal comma support (`9,50€` -> 9.50, `10,5€` -> 10.50):
+    // when there is NO '.' and exactly one ',' followed by 1..=2 digits (and >=1 digits before it),
+    // interpret ',' as a decimal separator rather than a thousands separator (`1,500`).
+    let comma_is_decimal = {
+        let mut n_dots = 0usize;
+        let mut n_commas = 0usize;
+        let mut digits_before_comma = 0usize;
+        let mut digits_after_comma = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '.' => n_dots += 1,
+                ',' => n_commas += 1,
+                '0'..='9' => {
+                    if n_commas == 0 {
+                        digits_before_comma += 1;
+                    } else {
+                        digits_after_comma += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        n_dots == 0
+            && n_commas == 1
+            && digits_before_comma >= 1
+            && (digits_after_comma == 1 || digits_after_comma == 2)
+    };
+
     let mut int_part: i64 = 0;
     let mut frac_part: i64 = 0;
     let mut frac_digits: u32 = 0;
@@ -85,6 +113,12 @@ pub fn parse_units(raw: &str) -> Option<Units> {
                 }
             }
             '.' => {
+                if in_frac {
+                    return None;
+                }
+                in_frac = true;
+            }
+            ',' if comma_is_decimal => {
                 if in_frac {
                     return None;
                 }

@@ -23,6 +23,8 @@ mod regress_starter_popup;
 mod regress_v5078;
 #[cfg(test)]
 mod regress_v5079;
+#[cfg(test)]
+mod regress_v5080;
 
 pub use error::{ApiError, ApiResult};
 pub use state::{
@@ -13415,6 +13417,8 @@ Total pot $1.00 | Rake $0.00
             "VPIP_H2N",
             "LIMP_H2N",
             "RFI_EP",
+            "RFI_UTG",
+            "RFI_UTG+1",
             "RFI_UTG+2",
             "STEAL",
             "BET_FLOP",
@@ -13948,13 +13952,14 @@ Seat 3: VillBB (big blind) folded on the River
         assert_eq!(pages[1]["id"], "starter_postflop");
         let p0_cells = pages[0]["cells"].as_array().unwrap().clone();
         let p1_cells = pages[1]["cells"].as_array().unwrap().clone();
-        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+1"));
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_EP1"));
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_EP2"));
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_MP"));
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_HU"));
         assert!(p1_cells.iter().any(|c| c["stat_id"] == "CBET_FLOP"));
         assert!(p1_cells.iter().any(|c| c["stat_id"] == "PROBE_RIVER"));
         assert!(p1_cells.iter().any(|c| c["stat_id"] == "FLOAT_RIVER"));
-        for removed in ["DONK_TURN", "RFI_UTG+2", "RFI_EP", "STEAL"] {
+        for removed in ["DONK_TURN", "RFI_UTG", "RFI_UTG+1", "RFI_UTG+2", "RFI_EP", "STEAL"] {
             assert!(
                 !p0_cells.iter().any(|c| c["stat_id"] == removed)
                     && !p1_cells.iter().any(|c| c["stat_id"] == removed),

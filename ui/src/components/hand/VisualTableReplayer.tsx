@@ -24,6 +24,7 @@ import {
   fmtMoney,
   fmtPct,
   fmtSignedBb,
+  formatPositionLabel,
   isTournamentFormatKey,
   ruPlural,
   streetLabelRu,
@@ -687,7 +688,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
           <span className="tbl-metric">
             {tr('Эфф. стек:', 'Eff. stack:')}{' '}
             <b>
-              {curStep
+              {curStep && curStep.eff_stack_at_decision_bb > 0
                 ? fmtAmt(curStep.eff_stack_at_decision_bb * hand.bb, curStep.eff_stack_at_decision_bb)
                 : '--'}
             </b>
@@ -898,12 +899,13 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
               (revealAllKnown || s.is_target || s.is_hero || st.showed || snapshot.isFinalStep);
 
             const isHeroOrTarget = Boolean(hasTargetSeat ? s.is_target : s.is_hero);
+            const posLabel = formatPositionLabel(s.position);
             const displayNick = maskNames
               ? isHeroOrTarget
                 ? 'Hero'
-                : s.position || tr('Игрок', 'Player')
+                : posLabel || tr('Игрок', 'Player')
               : s.player_name;
-            const showPosPill = Boolean(s.position) && displayNick !== s.position;
+            const showPosPill = Boolean(posLabel) && displayNick !== posLabel;
 
             const lastAct = st.lastAction;
             const actKind = (lastAct?.action || '').toLowerCase();
@@ -943,7 +945,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                       <span className="tbl-nick" title={displayNick}>
                         {displayNick}
                       </span>
-                      {showPosPill ? <span className="tbl-pos">{s.position}</span> : null}
+                      {showPosPill ? <span className="tbl-pos">{posLabel}</span> : null}
                     </div>
                     <div className="tbl-plate-bot">
                       <span className={`tbl-stack ${st.allin ? 'allin' : ''}`}>
@@ -1044,7 +1046,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
               <span className="dim">
                 (
                 {curNavStop.collapsedFolds
-                  .map((f) => f.position || (maskNames ? tr('Игрок', 'Player') : f.name))
+                  .map((f) => formatPositionLabel(f.position) || (maskNames ? tr('Игрок', 'Player') : f.name))
                   .join(', ')}
                 )
               </span>

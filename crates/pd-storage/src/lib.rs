@@ -2167,6 +2167,13 @@ impl Database {
             self.manifest.updated_at = now_unix_secs();
             self.save_manifest()?;
         }
+        if !new_dedup_entries.is_empty() && self.meta.has_hand_bookmarks_with_dedup()? {
+            let rebind_pairs: Vec<(u64, u64)> = new_dedup_entries
+                .iter()
+                .map(|e| (e.dedup_key, e.hand_uid))
+                .collect();
+            let _ = self.meta.rebind_hand_bookmarks_by_dedup(&rebind_pairs)?;
+        }
         self.invalidate_disk_bytes_cache();
 
         Ok(ChunkReceipt {
@@ -2780,6 +2787,22 @@ impl Database {
         Some(base_hand.timestamp_utc)
     }
 
+    /// Zero-allocation liveness check by `hand_uid`, returning `false` if absent or tombstoned.
+    pub fn hand_uid_is_live(&self, hand_uid: u64) -> bool {
+        self.hand_timestamp_utc_by_uid(hand_uid).is_some()
+    }
+
+    /// Zero-allocation header `dedup_key` lookup by `hand_uid`, returning `None` if absent or tombstoned.
+    pub fn hand_dedup_key_by_uid(&self, hand_uid: u64) -> Option<u64> {
+        let loc = self.find_hand_location_by_uid(hand_uid)?;
+        let seg = self.segment_by_id(loc.segment_id)?;
+        let base_hand = seg.hand(loc.local_idx)?;
+        if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+            return None;
+        }
+        Some(base_hand.dedup_key)
+    }
+
     /// Fast summary-only hand lookup (`HandRec` + `Vec<PlayerHandRec>` with card overlays),
     /// skipping decompression of `events.zst` and `raw_blocks.zst`. Ideal for mistake/hand cards.
     pub fn get_hand_summary_by_uid(&self, hand_uid: u64) -> Result<Option<(HandRec, Vec<PlayerHandRec>)>> {
@@ -3249,6 +3272,20 @@ impl Database {
             return Err(StorageError::Busy(
                 "cannot rollback an upload while an import is in progress".into(),
             ));
+        }
+        let missing_uids = self.meta.list_hand_bookmark_uids_missing_dedup()?;
+        if !missing_uids.is_empty() {
+            let mut pairs = Vec::with_capacity(missing_uids.len());
+            for uid in missing_uids {
+                if let Some(dk) = self.hand_dedup_key_by_uid(uid) {
+                    if dk != 0 {
+                        pairs.push((uid, dk));
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                let _ = self.meta.backfill_hand_bookmarks_dedup(&pairs)?;
+            }
         }
         let updated = self.meta.rollback_upload(upload_id)?;
         if updated {
@@ -4771,8 +4808,14 @@ impl Database {
         folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
         self.require_writable()?;
-        self.meta
-            .upsert_hand_bookmark(hand_uid, target_player_id, note, folder_id)
+        let dedup_key = self.hand_dedup_key_by_uid(hand_uid).unwrap_or(0);
+        self.meta.upsert_hand_bookmark_with_dedup(
+            hand_uid,
+            dedup_key,
+            target_player_id,
+            note,
+            folder_id,
+        )
     }
 
     pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
@@ -5060,8 +5103,17 @@ impl Database {
     }
 
     pub fn upsert_bulochka_hand_eval(&self, rec: &BulochkaHandEvalRecord) -> Result<()> {
+        self.upsert_bulochka_hand_eval_with_flags(rec, false)
+    }
+
+    pub fn upsert_bulochka_hand_eval_with_flags(
+        &self,
+        rec: &BulochkaHandEvalRecord,
+        overwrite_flags: bool,
+    ) -> Result<()> {
         self.require_writable()?;
-        self.meta.upsert_bulochka_hand_eval(rec)
+        self.meta
+            .upsert_bulochka_hand_eval_with_flags(rec, overwrite_flags)
     }
 
     pub fn get_bulochka_hand_eval(
@@ -5377,7 +5429,7 @@ fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
 /// Fast room-aware tournament ID extraction from raw hand history headers (first ~6 non-empty lines)
 /// used by [`Database::backfill_tournament_hashes`] across PS, GGPoker, CoinPoker, WPN, Winamax,
 /// 888poker, iPoker, Chico, ClubGG, WPT, and Suprema.
-fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
+pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
     let trimmed = raw_text.trim_start_matches('\u{feff}');
 
     // iPoker native XML (`<tournamentcode>...</tournamentcode>`)

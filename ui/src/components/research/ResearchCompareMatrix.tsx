@@ -90,8 +90,8 @@ const STAT_PRESETS: Record<Exclude<StatPresetId, 'custom'>, { label: string; sta
     label: 'RFI (10)',
     stats: [
       { stat_id: 'RFI', label: 'RFI Total' },
-      { stat_id: 'RFI_UTG', label: 'RFI UTG' },
-      { stat_id: 'RFI_UTG+1', label: 'RFI UTG+1' },
+      { stat_id: 'RFI_EP1', label: 'RFI EP1' },
+      { stat_id: 'RFI_EP2', label: 'RFI EP2' },
       { stat_id: 'RFI_MP', label: 'RFI MP' },
       { stat_id: 'RFI_LJ', label: 'RFI LJ' },
       { stat_id: 'RFI_HJ', label: 'RFI HJ' },

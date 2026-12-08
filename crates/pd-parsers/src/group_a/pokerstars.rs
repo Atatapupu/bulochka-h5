@@ -126,6 +126,11 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         tournament_level = parse_level(lvl_tok);
     }
 
+    if let Some(variant) = detect_unsupported_ps_variant(rest) {
+        return Err(QuarantineReason::ParseError(format!(
+            "pokerstars: unsupported game variant ({variant}) in `{head}`"
+        )));
+    }
     let (sb_units, bb_units, mut ante_units, stakes_slice) = find_stakes_parens(rest)
         .ok_or_else(|| QuarantineReason::ParseError(format!("pokerstars: cannot parse stakes in `{head}`")))?;
     let mut game_type = detect_game_type(rest);
@@ -812,6 +817,65 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         boards,
         raw_text: raw_hand.to_owned(),
     })
+}
+
+fn detect_unsupported_ps_variant(rest: &str) -> Option<&'static str> {
+    let before_ts = rest
+        .find(" - 20")
+        .or_else(|| rest.find(" - 19"))
+        .map_or(rest, |i| &rest[..i]);
+    let lo = before_ts.to_ascii_lowercase();
+    for (needle, label) in [
+        ("2-7 triple draw", "2-7 Triple Draw"),
+        ("triple draw", "Triple Draw"),
+        ("2-7 single draw", "2-7 Single Draw"),
+        ("single draw", "Single Draw"),
+        ("5-card draw", "5-Card Draw"),
+        ("5 card draw", "5 Card Draw"),
+        ("five card draw", "Five Card Draw"),
+        ("badugi", "Badugi"),
+        ("7 card stud hi/lo", "7 Card Stud Hi/Lo"),
+        ("7 card stud", "7 Card Stud"),
+        ("7-card stud", "7-Card Stud"),
+        ("seven card stud", "Seven Card Stud"),
+        ("stud hi/lo", "Stud Hi/Lo"),
+        ("stud h/l", "Stud H/L"),
+        ("razz", "Razz"),
+        ("courchevel", "Courchevel"),
+        ("omaha hi/lo", "Omaha Hi/Lo"),
+        ("omaha hi-lo", "Omaha Hi/Lo"),
+        ("omaha h/l", "Omaha H/L"),
+        ("8-game", "8-Game"),
+        ("fixed limit", "Fixed Limit"),
+    ] {
+        if lo.contains(needle) {
+            return Some(label);
+        }
+    }
+    if lo.contains("horse (") || lo.starts_with("horse ") || lo.contains(" horse -") {
+        return Some("HORSE");
+    }
+    for (pat, label) in [
+        ("hold'em limit", "Limit Hold'em"),
+        ("holdem limit", "Limit Hold'em"),
+        ("limit hold'em", "Limit Hold'em"),
+        ("limit holdem", "Limit Hold'em"),
+    ] {
+        let mut scan_from = 0usize;
+        while let Some(rel) = lo[scan_from..].find(pat) {
+            let pos = scan_from + rel;
+            let prefix = lo[..pos].trim_end();
+            let preceded_by_no_or_pot = prefix.ends_with("no")
+                || prefix.ends_with("pot")
+                || prefix.ends_with("no-")
+                || prefix.ends_with("pot-");
+            if !preceded_by_no_or_pot {
+                return Some(label);
+            }
+            scan_from = pos + pat.len();
+        }
+    }
+    None
 }
 
 fn find_stakes_parens(rest: &str) -> Option<(Units, Units, Units, &str)> {

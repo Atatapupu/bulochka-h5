@@ -2013,6 +2013,16 @@ pub fn extract_external_archive_to_temp(
     extract_external_archive_to_dir(archive_path, None, cancel)
 }
 
+fn format_archive_open_err(prefix: &str, err: &dyn std::fmt::Display) -> String {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("password") || lower.contains("encrypt") || lower.contains("decrypt") {
+        format!("{prefix}: archive is password protected ({raw})")
+    } else {
+        format!("{prefix}: {raw}")
+    }
+}
+
 /// Stream all hands from a `.7z` archive completely in memory using pure-Rust `sevenz-rust2`
 /// (zero external `7z.exe`/`tar.exe` dependency and zero temporary disk writes!).
 /// Supports LZMA, LZMA2 (solid & multi-block), BCJ/BCJ2, Delta, Deflate, BZip2, PPMd, Zstd,
@@ -2072,7 +2082,7 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
     let mut archive = SevenZArchiveReader::new(reader, SevenZPassword::empty()).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("7z open failed: {e}"),
+            format_archive_open_err("7z open failed", &e),
         )
     })?;
     // Keep decoding bounded to 1 thread per reader so multi-worker imports never oversubscribe CPU.
@@ -2209,7 +2219,7 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
     if let Err(e) = iter_res {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("7z decode failed: {e}"),
+            format_archive_open_err("7z decode failed", &e),
         ));
     }
 
@@ -2592,8 +2602,12 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
     if depth > MAX_ZIP_NEST_DEPTH {
         return Ok(0);
     }
-    let mut archive = ZipArchive::new(reader)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zip open failed: {e}")))?;
+    let mut archive = ZipArchive::new(reader).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format_archive_open_err("zip open failed", &e),
+        )
+    })?;
     let mut total = 0usize;
 
     for i in 0..archive.len() {
@@ -2603,7 +2617,10 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
         let mut entry = match archive.by_index(i) {
             Ok(e) => e,
             Err(e) => {
-                let io_err = io::Error::new(io::ErrorKind::InvalidData, format!("zip entry {i} failed: {e}"));
+                let io_err = io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format_archive_open_err(&format!("zip entry {i} failed"), &e),
+                );
                 let label = inner_prefix
                     .map(|p| format!("{p}::entry#{i}"))
                     .unwrap_or_else(|| format!("entry#{i}"));

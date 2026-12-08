@@ -1247,11 +1247,14 @@ mod tests {
         use pd_model::Position;
         use pd_stats::{pos_bit, Pred};
 
-        // 1. MP (64) and EP (896 = UTG2|UTG1|UTG) must be strictly disjoint!
+        // 1. MP (64) and EP (896 = UTG2|UTG1|UTG -> EP2|EP1|EP) must be strictly disjoint!
         let mp_mask = h2n_pos_mask_to_pd_mask(64);
         let ep_mask = h2n_pos_mask_to_pd_mask(896);
         assert_eq!(mp_mask, pos_bit(Position::Utg2));
-        assert_eq!(ep_mask, pos_bit(Position::Utg1) | pos_bit(Position::Utg));
+        assert_eq!(
+            ep_mask,
+            pos_bit(Position::Ep) | pos_bit(Position::Utg1) | pos_bit(Position::Utg)
+        );
         assert_eq!(mp_mask & ep_mask, 0, "MP and EP masks must NEVER overlap");
 
         fn has_hero_pos(p: &Pred, expected: u16) -> bool {

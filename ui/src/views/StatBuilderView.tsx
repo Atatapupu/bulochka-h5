@@ -182,7 +182,7 @@ interface VisualLineStep {
   street: LineStreet;
 }
 
-const ALL_POSITIONS = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+const ALL_POSITIONS = ['EP', 'EP1', 'EP2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
 
 const CYRILLIC_MAP: Record<string, string> = {
   а: 'A', б: 'B', в: 'V', г: 'G', д: 'D', е: 'E', ё: 'E', ж: 'ZH', з: 'Z',

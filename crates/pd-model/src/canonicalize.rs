@@ -197,7 +197,7 @@ fn assign_non_blind_positions(rem: &[usize], positions: &mut [Position]) {
             positions[rem[5]] = Position::Co;
         }
         _ => {
-            // 10+ max: earliest seats get UTG, last 5 get UTG1, UTG2, LJ, HJ, CO
+            // 10+ max: earliest seats get EP, last 6 get EP1(Utg), EP2(Utg1), MP(Utg2), LJ, HJ, CO
             for (k, &idx) in rem.iter().enumerate() {
                 let from_end = m - 1 - k;
                 positions[idx] = match from_end {
@@ -206,7 +206,8 @@ fn assign_non_blind_positions(rem: &[usize], positions: &mut [Position]) {
                     2 => Position::Lj,
                     3 => Position::Utg2,
                     4 => Position::Utg1,
-                    _ => Position::Utg,
+                    5 => Position::Utg,
+                    _ => Position::Ep,
                 };
             }
         }

@@ -29,6 +29,7 @@ import {
   fmtInt,
   fmtSignedBb,
   formatLabel,
+  formatPositionLabel,
   isTournamentFormatKey,
   roomLabel,
 } from '../../utils/format';
@@ -1086,7 +1087,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
 
                         <div className="pd-star-row-cards">
                           <div className="pd-star-player">
-                            <span className="pd-badge">{row.position || '—'}</span>
+                            <span className="pd-badge">{formatPositionLabel(row.position) || '—'}</span>
                             <b className="pd-star-player-name">{row.player_name || '—'}</b>
                           </div>
 

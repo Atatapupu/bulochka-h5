@@ -7482,27 +7482,27 @@ mod tests {
         let qf = QueryFilter::new();
         let pid = |name: &str| db.resolve_player_id(Room::PokerStars, name).unwrap().unwrap();
 
-        // Pool RFI partition closure: sum(RFI_UTG..RFI_SB + RFI_HU) == RFI
+        // Pool RFI partition closure: sum(RFI_EP1..RFI_SB + RFI_HU) == RFI (with EP1/EP2/MP legacy alias parity)
         let r_pool = StatEngine::compute(
             &db,
             &reg,
             &Subject::AllPlayers,
             &qf,
             &[
-                "RFI", "RFI_UTG", "RFI_UTG+1", "RFI_MP", "RFI_LJ", "RFI_HJ", "RFI_CO", "RFI_BTN",
+                "RFI", "RFI_EP1", "RFI_EP2", "RFI_MP", "RFI_LJ", "RFI_HJ", "RFI_CO", "RFI_BTN",
                 "RFI_SB", "RFI_HU",
             ],
         )
         .unwrap();
         let sum_pos_opps: u64 = [
-            "RFI_UTG", "RFI_UTG+1", "RFI_MP", "RFI_LJ", "RFI_HJ", "RFI_CO", "RFI_BTN", "RFI_SB",
+            "RFI_EP1", "RFI_EP2", "RFI_MP", "RFI_LJ", "RFI_HJ", "RFI_CO", "RFI_BTN", "RFI_SB",
             "RFI_HU",
         ]
         .iter()
         .map(|k| r_pool[*k].opps)
         .sum();
         let sum_pos_acts: u64 = [
-            "RFI_UTG", "RFI_UTG+1", "RFI_MP", "RFI_LJ", "RFI_HJ", "RFI_CO", "RFI_BTN", "RFI_SB",
+            "RFI_EP1", "RFI_EP2", "RFI_MP", "RFI_LJ", "RFI_HJ", "RFI_CO", "RFI_BTN", "RFI_SB",
             "RFI_HU",
         ]
         .iter()

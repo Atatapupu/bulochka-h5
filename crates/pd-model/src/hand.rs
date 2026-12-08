@@ -44,6 +44,8 @@ pub enum Position {
     Hj = 7,
     Co = 8,
     Btn = 9,
+    // Note: bit 10 in `pd_stats::pos_bit` is reserved for `STRADDLE_POS_BIT`.
+    Ep = 11,
 }
 
 impl Position {
@@ -58,6 +60,7 @@ impl Position {
             7 => Self::Hj,
             8 => Self::Co,
             9 => Self::Btn,
+            11 => Self::Ep,
             _ => Self::Unknown,
         }
     }
@@ -67,9 +70,10 @@ impl Position {
             Self::Unknown => "UNK",
             Self::Sb => "SB",
             Self::Bb => "BB",
-            Self::Utg => "UTG",
-            Self::Utg1 => "UTG+1",
-            Self::Utg2 => "UTG+2",
+            Self::Ep => "EP",
+            Self::Utg => "EP1",
+            Self::Utg1 => "EP2",
+            Self::Utg2 => "MP",
             Self::Lj => "LJ",
             Self::Hj => "HJ",
             Self::Co => "CO",

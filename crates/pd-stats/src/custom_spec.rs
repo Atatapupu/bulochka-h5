@@ -132,9 +132,10 @@ fn parse_position_str(s: &str) -> Result<Position> {
     match s.trim().to_ascii_uppercase().as_str() {
         "SB" => Ok(Position::Sb),
         "BB" => Ok(Position::Bb),
-        "UTG" | "EP" => Ok(Position::Utg),
-        "UTG+1" | "UTG1" | "EP1" => Ok(Position::Utg1),
-        "UTG+2" | "UTG2" | "EP2" | "MP" => Ok(Position::Utg2),
+        "EP" => Ok(Position::Ep),
+        "EP1" | "UTG" => Ok(Position::Utg),
+        "EP2" | "UTG+1" | "UTG1" => Ok(Position::Utg1),
+        "MP" | "UTG+2" | "UTG2" => Ok(Position::Utg2),
         "LJ" => Ok(Position::Lj),
         "HJ" | "MP1" | "MP2" => Ok(Position::Hj),
         "CO" => Ok(Position::Co),

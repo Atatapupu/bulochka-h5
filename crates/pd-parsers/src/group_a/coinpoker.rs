@@ -262,10 +262,7 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
     while idx < lines.len() {
         let l = lines[idx];
         if l.starts_with("Seat ") {
-            if let Some(mut s) = parse_ps_seat_line(l) {
-                if s.player_name == "Hero" {
-                    s.is_hero = true;
-                }
+            if let Some(s) = parse_ps_seat_line(l) {
                 seats.push(s);
                 idx += 1;
                 continue;
@@ -317,6 +314,9 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
     let mut cashouts: Vec<(usize, Units, Units)> = Vec::new(); // (seat_idx, payout, fee)
     let mut second_flop_seen = false;
     let mut actions_after_second_flop = false;
+
+    let mut dealt_with_cards_count = 0usize;
+    let mut last_dealt_idx: Option<usize> = None;
 
     for &raw_l in &lines[idx..] {
         let l = raw_l.trim_end();
@@ -436,7 +436,8 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                     let hc = HoleCards::parse_tokens(cards_part);
                     if !hc.is_empty() {
                         merge_hole_cards(&mut seats[sidx].hole_cards, hc);
-                        seats[sidx].is_hero = true;
+                        dealt_with_cards_count += 1;
+                        last_dealt_idx = Some(sidx);
                         seat_active[sidx] = true;
                     }
                 }
@@ -959,6 +960,13 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                     synthesized: false,
                 });
             }
+        }
+    }
+
+    // Only mark Hero when a single seat received dealt cards (never mark multiple seats or a villain literally named "Hero").
+    if dealt_with_cards_count == 1 {
+        if let Some(sidx) = last_dealt_idx {
+            seats[sidx].is_hero = true;
         }
     }
 

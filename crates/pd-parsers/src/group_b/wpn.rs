@@ -127,6 +127,11 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     };
 
     let timestamp_utc = parse_timestamp_utc(header);
+    if timestamp_utc <= 0 {
+        return Err(QuarantineReason::ParseError(format!(
+            "wpn: unparseable or missing timestamp in `{header}`"
+        )));
+    }
 
     // Parse table line & seat lines
     let mut table_name = String::new();

@@ -1495,17 +1495,30 @@ fn build_folders_snapshot(
     all_bookmarks: &[HandBookmarkRecord],
 ) -> ApiResult<(Vec<HandBookmarkFolderDto>, HashMap<i64, String>, usize, usize)> {
     let raw_folders = db.list_hand_bookmark_folders()?;
-    let mut folders = Vec::with_capacity(raw_folders.len());
     let mut names = HashMap::with_capacity(raw_folders.len());
-    for (rec, count) in raw_folders {
+    for (rec, _) in &raw_folders {
         names.insert(rec.folder_id, rec.name.clone());
-        folders.push(HandBookmarkFolderDto::from_record(rec, count));
     }
-    let total_all = all_bookmarks.len();
-    let unfiled_count = all_bookmarks
-        .iter()
-        .filter(|b| b.folder_id.is_none_or(|fid| !names.contains_key(&fid)))
-        .count();
+    let mut live_counts: HashMap<i64, usize> = HashMap::with_capacity(raw_folders.len());
+    let mut total_all = 0usize;
+    let mut unfiled_count = 0usize;
+    for b in all_bookmarks {
+        if !db.hand_uid_is_live(b.hand_uid) {
+            continue;
+        }
+        total_all += 1;
+        match b.folder_id.filter(|fid| names.contains_key(fid)) {
+            Some(fid) => *live_counts.entry(fid).or_insert(0) += 1,
+            None => unfiled_count += 1,
+        }
+    }
+    let folders = raw_folders
+        .into_iter()
+        .map(|(rec, _)| {
+            let cnt = live_counts.get(&rec.folder_id).copied().unwrap_or(0);
+            HandBookmarkFolderDto::from_record(rec, cnt)
+        })
+        .collect();
     Ok((folders, names, unfiled_count, total_all))
 }
 
@@ -1710,6 +1723,7 @@ pub async fn list_starred_hand_ids(
         let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
         let items: Vec<HandBookmarkDto> = all
             .into_iter()
+            .filter(|r| db.hand_uid_is_live(r.hand_uid))
             .map(|r| HandBookmarkDto::from_record(r, &names))
             .collect();
         Ok(StarredHandIdsResponse {
@@ -1742,6 +1756,7 @@ pub async fn list_starred_hands(
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let all = db.list_hand_bookmarks()?;
         let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        let mut stale_count = 0usize;
         let filtered: Vec<HandBookmarkRecord> = all
             .into_iter()
             .filter(|b| {
@@ -1753,15 +1768,21 @@ pub async fn list_starred_hands(
                     true
                 }
             })
+            .filter(|b| {
+                if db.hand_uid_is_live(b.hand_uid) {
+                    true
+                } else {
+                    stale_count += 1;
+                    false
+                }
+            })
             .collect();
         let total = filtered.len();
         let start = offset.min(total);
-        let mut stale_count = 0usize;
         let mut items = Vec::with_capacity(limit.min(total.saturating_sub(start)));
 
         for b in filtered.into_iter().skip(start).take(limit) {
             let Some(stored) = db.get_hand_by_uid(b.hand_uid)? else {
-                stale_count += 1;
                 continue;
             };
             let preview = build_hand_preview_item(&db, &stored, b.target_player_id);
@@ -2005,7 +2026,11 @@ pub async fn delete_starred_hand(
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let removed = db.delete_hand_bookmark(uid)?;
-        let total_starred = db.list_hand_bookmarks()?.len();
+        let total_starred = db
+            .list_hand_bookmarks()?
+            .into_iter()
+            .filter(|b| db.hand_uid_is_live(b.hand_uid))
+            .count();
         Ok(DeleteStarredHandResponse {
             removed,
             total_starred,
@@ -2585,7 +2610,7 @@ fn fmt_chips_export(units: i64) -> String {
     }
 }
 
-fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
+pub(crate) fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
     match c {
         Currency::Eur => ("€", "EUR"),
         Currency::Gbp => ("£", "GBP"),

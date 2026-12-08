@@ -18,6 +18,7 @@ import {
   fmtBuyin,
   fmtInt,
   fmtSignedBb,
+  formatPositionLabel,
   isTournamentFormatKey,
 } from '../../utils/format';
 import { feltLegendHint, formatBadgeShort } from '../../utils/handText';
@@ -943,7 +944,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                       <div className="hv-rail-bottom">
                         <span className="hv-rail-meta">
                           {star ? '★ ' : ''}
-                          {p?.position ? <b>{p.position}</b> : `#${uid}`}
+                          {p?.position ? <b>{formatPositionLabel(p.position)}</b> : `#${uid}`}
                           {p?.action ? (
                             <>
                               {' '}

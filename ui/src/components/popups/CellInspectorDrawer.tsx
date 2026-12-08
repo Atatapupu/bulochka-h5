@@ -30,6 +30,7 @@ import {
   fmtRatioBp,
   fmtSigned,
   fmtSignedBb,
+  formatPositionLabel,
 } from '../../utils/format';
 import { strengthLabelForLang, useI18n } from '../../i18n';
 import { registerEscapeHandler } from '../../utils/escapeStack';
@@ -1602,7 +1603,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                   {data.hands.items.map((h, i) => {
                     const timeline = h.timeline ?? [];
                     const datePrefix = h.timestamp_utc ? `${fmtDateCompact(h.timestamp_utc)} · ` : '';
-                    const tip = `${datePrefix}#${h.hand_uid} · ${h.player_name} (${h.position}) · ${h.room} · ${fmtSignedBb(h.net_bb, 1)}`;
+                    const posLbl = formatPositionLabel(h.position);
+                    const tip = `${datePrefix}#${h.hand_uid} · ${h.player_name} (${posLbl}) · ${h.room} · ${fmtSignedBb(h.net_bb, 1)}`;
                     return (
                       <div key={`${h.hand_uid}-${h.player_id}-${i}`} className="hstrip-row-wrap">
                         <button
@@ -1614,7 +1616,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                           <span className="hstrip-hole">
                             <CardRow cards={h.hole_cards} width={22} flat tight emptyPlaceholder />
                           </span>
-                          <span className="hstrip-pos">{h.position}</span>
+                          <span className="hstrip-pos">{posLbl}</span>
                           <span className="hstrip-line">
                             {timeline.length > 0 ? (
                               timeline.map((st, si) => (

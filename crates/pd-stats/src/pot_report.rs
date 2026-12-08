@@ -1443,7 +1443,8 @@ fn make_top_hand(hand: &HandRec, player: &PlayerHandRec, a: &AnalyzedHand) -> Po
 // Worker Aggregation State
 // ============================================================================
 
-const POS_ORDER: [Position; 9] = [
+const POS_ORDER: [Position; 10] = [
+    Position::Ep,
     Position::Utg,
     Position::Utg1,
     Position::Utg2,
@@ -1538,7 +1539,7 @@ struct ReportState {
     cached_hands: Vec<CachedPotHand>,
     mtt_stubs: Vec<MttHandStub>,
     summary: BucketAcc,
-    by_pos: Vec<BucketAcc>,      // len 10, indexed by Position as u8 (0..=9)
+    by_pos: Vec<BucketAcc>,      // len 12, indexed by Position as u8 (0..=11)
     by_stack: Vec<BucketAcc>,
     by_pot: Vec<BucketAcc>,
     by_pot_type: Vec<BucketAcc>, // len 9
@@ -1553,8 +1554,8 @@ struct ReportState {
 
 impl ReportState {
     fn new_boxed(n_stack_buckets: usize, n_pot_buckets: usize, collect_index: bool) -> Box<Self> {
-        let mut by_pos = Vec::with_capacity(10);
-        for _ in 0..10 {
+        let mut by_pos = Vec::with_capacity(12);
+        for _ in 0..12 {
             by_pos.push(BucketAcc::new());
         }
         let mut by_stack = Vec::with_capacity(n_stack_buckets);
@@ -2072,7 +2073,11 @@ fn record_matched_hand(
     st.summary.add(a, sample_cap);
 
     if spec.sections.by_position {
-        let p_idx = (a.hero_pos_u8 as usize).min(9);
+        let p_idx = if (a.hero_pos_u8 as usize) < st.by_pos.len() {
+            a.hero_pos_u8 as usize
+        } else {
+            0
+        };
         st.by_pos[p_idx].add(a, sample_cap);
     }
     if spec.sections.by_stack {
@@ -3756,20 +3761,11 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
             let last_hand_uid = acc.hands_seq.last().map_or(0, |x| x.2);
             let n_seq = acc.hands_seq.len();
             let idx_pct = (n_seq * 3) / 4;
-            let first_bb = acc.hands_seq.first().map_or(0, |x| x.1);
-            let max_bb = acc.max_bb_units;
-            let idx_blinds = if max_bb > 0 && first_bb.saturating_mul(2) < max_bb {
-                acc.hands_seq
-                    .iter()
-                    .position(|x| x.1.saturating_mul(2) >= max_bb)
-                    .unwrap_or(idx_pct)
-            } else {
-                idx_pct
-            };
+            let idx_last100 = n_seq.saturating_sub(100);
             let late_idx = if n_seq <= 1 {
                 0
             } else {
-                idx_blinds.min(idx_pct).clamp(1, n_seq - 1)
+                idx_pct.max(idx_last100).clamp(1, n_seq - 1)
             };
             let late_hand_uid = acc.hands_seq.get(late_idx).map_or(last_hand_uid, |x| x.2);
 
@@ -8039,6 +8035,74 @@ mod tests {
             .find(|t| t.hands == 6)
             .expect("t1005 slow blinds row");
         assert_ne!(t1005.late_hand_uid, t1005.first_hand_uid, "late_hand_uid must advance past hand 0 when blinds grow <2x");
+
+        // Regression v5.0.80: late-reg jump where blinds double on hand 4 of 100 must NOT pull late_hand_uid back to hand 4;
+        // <= 400 hands uses last 25% (idx = 75 for 100 hands, idx = 30 for 40 hands), > 400 hands uses last 100 hands (idx = 500 for 600 hands).
+        let mut late100 = Vec::with_capacity(100);
+        for i in 0..100u32 {
+            let hbb = if i < 4 { bb_slow } else { bb_slow * 2 };
+            late100.push(mk(
+                &format!("lr_{i}"),
+                Some("1006"),
+                1_700_010_000 + i64::from(i) * 60,
+                GameFormat::Mtt,
+                1100,
+                Currency::Usd,
+                true,
+                hbb,
+            ));
+        }
+        let mut short40 = Vec::with_capacity(40);
+        for i in 0..40u32 {
+            short40.push(mk(
+                &format!("sh_{i}"),
+                Some("1007"),
+                1_700_020_000 + i64::from(i) * 60,
+                GameFormat::Mtt,
+                1100,
+                Currency::Usd,
+                true,
+                bb_slow,
+            ));
+        }
+        let mut deep600 = Vec::with_capacity(600);
+        for i in 0..600u32 {
+            let hbb = if i < 10 { bb_slow } else { bb_slow * 4 };
+            deep600.push(mk(
+                &format!("dp_{i}"),
+                Some("1008"),
+                1_700_030_000 + i64::from(i) * 60,
+                GameFormat::Mtt,
+                1100,
+                Currency::Usd,
+                true,
+                hbb,
+            ));
+        }
+        db.ingest_hands("v5080_late100.txt", late100, vec![]).unwrap();
+        db.ingest_hands("v5080_short40.txt", short40, vec![]).unwrap();
+        db.ingest_hands("v5080_deep600.txt", deep600, vec![]).unwrap();
+        let (rep_late, _) = compute_pot_report_with_index(
+            &db,
+            &subj,
+            "Hero",
+            &PotReportSpec {
+                filter: QueryFilter::new().with_buyin_range(Some(1000), Some(1200)),
+                ..PotReportSpec::default()
+            },
+            None,
+        )
+        .unwrap();
+        let ts_late = &rep_late.mtt_entries.as_ref().unwrap().tournaments;
+        let check_idx = |hands_cnt: u64, expected_idx: usize| {
+            let row = ts_late.iter().find(|t| t.hands == hands_cnt).unwrap();
+            let seq = collect_tournament_hands(&db, &subj, row.room_id, row.tournament_hash.parse().unwrap(), 2000).unwrap();
+            assert_eq!(seq.len(), hands_cnt as usize);
+            assert_eq!(row.late_hand_uid, seq[expected_idx].hand_uid, "hands={hands_cnt}");
+        };
+        check_idx(100, 75);
+        check_idx(40, 30);
+        check_idx(600, 500);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,10 +8,10 @@
     <script>
       try {
         var t = localStorage.getItem('h2n5:ui-theme');
-        if (t === 'light' || t === 'neon') {
+        if (t === 'light' || t === 'neon' || t === 'aqua') {
           document.documentElement.setAttribute('data-theme', t);
           var m = document.querySelector('meta[name="theme-color"]');
-          if (m) m.content = t === 'light' ? '#efede8' : '#070a14';
+          if (m) m.content = t === 'light' ? '#efede8' : t === 'aqua' ? '#0c1417' : '#070a14';
         }
       } catch (_) {}
     </script>

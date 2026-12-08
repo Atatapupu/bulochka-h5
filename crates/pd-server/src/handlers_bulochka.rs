@@ -16,7 +16,7 @@ use pd_model::{
     compute_hand_dedup_key, ev_flags, hand_flags, parse_units, pf_flags, units_to_f64, ActionKind,
     Card, Currency, GameFormat, GameType, HandRec, Position, Room, Street,
 };
-use pd_stats::Subject;
+use pd_stats::{canonical_table_position, Subject};
 use pd_storage::{
     compute_global_eval_key, read_legacy_study_data_from_inactive_db,
     read_player_names_from_inactive_db, BulochkaBadgeRecord, BulochkaCabinetAskRecord,
@@ -699,7 +699,9 @@ fn save_cabinet_state(db: &Database, st: &BulochkaCabinetState) -> ApiResult<()>
     Ok(())
 }
 
-fn cabinet_scope_key(base_url: &str, api_key: &str, player_scope: Option<&str>) -> String {
+pub(crate) const UPLOAD_SCOPE_STATE_KEY: &str = "__upload_scope__";
+
+pub(crate) fn cabinet_scope_key(base_url: &str, api_key: &str, player_scope: Option<&str>) -> String {
     let url = clean_base_url(base_url);
     let key_hash = sha256_hex(api_key.trim().as_bytes());
     let ps = player_scope
@@ -846,7 +848,7 @@ where
 
     let room = Room::from_u8(h.room_id).as_str().to_string();
     let position = hero_rec
-        .map(|p| Position::from_u8(p.position).as_str().to_string())
+        .map(|p| Position::from_u8(canonical_table_position(h, p)).as_str().to_string())
         .unwrap_or_default();
     let hole_cards = hero_rec
         .map(|p| join_cards(&p.hole_cards, p.hole_len as usize))
@@ -1466,7 +1468,9 @@ fn build_cabinet_mistake_record(
                 if hero_nick.is_empty() && !hp.player_name.trim().is_empty() {
                     hero_nick = hp.player_name.trim().to_string();
                 }
-                position = Position::from_u8(hp.rec.position).as_str().to_string();
+                position = Position::from_u8(canonical_table_position(&ch.hand_rec, &hp.rec))
+                    .as_str()
+                    .to_string();
                 hole_cards = join_cards(&hp.rec.hole_cards, hp.rec.hole_len as usize);
                 net_bb = (hp.rec.net_units as f64) / bb_f;
             }
@@ -1516,7 +1520,9 @@ fn build_cabinet_mistake_record(
                                 hero_nick = nm.trim().to_string();
                             }
                         }
-                        position = Position::from_u8(hp.position).as_str().to_string();
+                        position = Position::from_u8(canonical_table_position(h, hp))
+                            .as_str()
+                            .to_string();
                         hole_cards = join_cards(&hp.hole_cards, hp.hole_len as usize);
                         net_bb = (hp.net_units as f64) / bb_f;
                     }
@@ -1574,12 +1580,20 @@ fn build_cabinet_mistake_record(
     })
 }
 
+#[derive(Default)]
+struct CabinetPrunePlan {
+    emptied_months: HashSet<String>,
+    fetched_month_ids: HashMap<String, HashSet<String>>,
+    full_keep_ids: Option<HashSet<String>>,
+}
+
 fn mirror_parsed_mistakes_to_global_cabinet(
     state: &AppState,
     scope_key: &str,
     by_hid: &HashMap<String, ParsedRemoteMistake>,
     db_opt: Option<&Database>,
     fallback_hero_pid: u64,
+    prune_plan: &CabinetPrunePlan,
 ) -> ApiResult<(Vec<String>, u64)> {
     let mut recs: Vec<BulochkaCabinetMistakeRecord> = Vec::with_capacity(by_hid.len());
     let mut nicks_map: HashMap<String, String> = HashMap::new();
@@ -1597,7 +1611,19 @@ fn mirror_parsed_mistakes_to_global_cabinet(
         .bulochka_cabinet
         .lock()
         .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
-    cab.upsert_cabinet_mistakes(&recs)?;
+    cab.upsert_cabinet_mistakes_with_flags(&recs, true)?;
+    if !prune_plan.emptied_months.is_empty() {
+        let empty_keep = HashSet::new();
+        for month in &prune_plan.emptied_months {
+            let _ = cab.prune_cabinet_mistakes_for_month(scope_key, month, &empty_keep)?;
+        }
+    }
+    for (month, keep_ids) in &prune_plan.fetched_month_ids {
+        let _ = cab.prune_cabinet_mistakes_for_month(scope_key, month, keep_ids)?;
+    }
+    if let Some(ref all_keep) = prune_plan.full_keep_ids {
+        let _ = cab.prune_cabinet_mistakes_not_in(scope_key, all_keep)?;
+    }
     let (cab_total, _) = cab.list_cabinet_mistakes(
         scope_key,
         Some("20"),
@@ -2550,7 +2576,11 @@ pub fn format_hand_as_ps_tournament_utc(
     stored: &StoredHand,
     hero_player_id: u64,
 ) -> Option<(String, String, String)> {
-    format_hand_as_ps_tournament_utc_with_names(stored, hero_player_id, |pid| {
+    let tour_hash = db
+        .segment_by_id(stored.segment_id)
+        .map(|seg| seg.tournament_hash(stored.local_idx))
+        .filter(|&th| th != 0);
+    format_hand_as_ps_tournament_utc_impl(stored, hero_player_id, tour_hash, |pid| {
         db.player_name_owned(pid).map(|(_, n)| n.to_string())
     })
 }
@@ -2558,6 +2588,18 @@ pub fn format_hand_as_ps_tournament_utc(
 pub fn format_hand_as_ps_tournament_utc_with_names<F>(
     stored: &StoredHand,
     hero_player_id: u64,
+    resolve_name: F,
+) -> Option<(String, String, String)>
+where
+    F: Fn(u64) -> Option<String>,
+{
+    format_hand_as_ps_tournament_utc_impl(stored, hero_player_id, None, resolve_name)
+}
+
+fn format_hand_as_ps_tournament_utc_impl<F>(
+    stored: &StoredHand,
+    hero_player_id: u64,
+    tournament_hash_override: Option<u64>,
     resolve_name: F,
 ) -> Option<(String, String, String)>
 where
@@ -2611,27 +2653,48 @@ where
         extract_room_hand_id_from_raw(&stored.raw_text).as_deref(),
         h.hand_uid,
     );
-    let tour_id = 900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997);
+    let tour_hash = tournament_hash_override.unwrap_or_else(|| {
+        let room = Room::from_u8(h.room_id);
+        pd_storage::extract_tournament_id_from_raw(room, &stored.raw_text)
+            .map(|tid| pd_model::compute_tournament_hash(room, &tid))
+            .unwrap_or(0)
+    });
+    let tour_id = if tour_hash != 0 {
+        100_000_000u64 + (tour_hash % 899_999_999)
+    } else {
+        900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997)
+    };
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
         .unwrap_or_else(Utc::now);
     let ts_utc = dt.format("%Y/%m/%d %H:%M:%S UTC");
     let lvl = roman_level(h.tournament_level.max(1));
-    let buyin_str = {
-        let total = (h.buyin_cents.max(100) as f64) / 100.0;
-        let is_pko = matches!(
-            GameFormat::from_u8(h.format),
-            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
-        ) || (h.flags & hand_flags::HAS_PKO) != 0
-            || h.bounty_pool_cents > 0;
+    let is_pko = matches!(
+        GameFormat::from_u8(h.format),
+        GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
+    ) || (h.flags & hand_flags::HAS_PKO) != 0
+        || h.bounty_pool_cents > 0;
+    let bi_cur = Currency::from_u8(h.buyin_currency);
+    let (bi_sym, bi_iso) = crate::handlers_hands::cash_currency_ps(bi_cur);
+    let buyin_clause = if h.buyin_cents > 0 {
+        let total = h.buyin_cents as i64;
+        let rake = total / 10;
+        let rest = total - rake;
+        let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
         if is_pko {
-            let half = total * 0.45;
-            let rake = total * 0.10;
-            format!("${half:.2}+${half:.2}+${rake:.2} USD")
+            let bounty = if h.bounty_pool_cents > 0 && (h.bounty_pool_cents as i64) < total {
+                (h.bounty_pool_cents as i64).min(rest)
+            } else {
+                rest / 2
+            };
+            let prize = rest - bounty;
+            format!("{}+{}+{} {bi_iso} ", cs(prize), cs(bounty), cs(rake))
         } else {
-            let prize = total * 0.90;
-            let rake = total * 0.10;
-            format!("${prize:.2}+${rake:.2} USD")
+            format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
         }
+    } else if h.buyin_is_known() {
+        "Freeroll ".to_string()
+    } else {
+        String::new()
     };
     let table_max = h.table_max.max(h.n_players).clamp(2, 10);
     let btn_seat_no = players_sorted
@@ -2644,7 +2707,7 @@ where
     use std::fmt::Write as _;
     let _ = writeln!(
         &mut out,
-        "PokerStars Hand #{ps_hand_id}: Tournament #{tour_id}, {buyin_str} Hold'em No Limit - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
+        "PokerStars Hand #{ps_hand_id}: Tournament #{tour_id}, {buyin_clause}Hold'em No Limit - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
         fmt_chips_ps(h.sb_units.max(1)),
         fmt_chips_ps(h.bb_units.max(1)),
     );
@@ -5673,12 +5736,19 @@ async fn execute_vychitka_upload(
         let db_w = db_arc.clone();
         let rec_w = rec.clone();
         let rid_w = remote_id.clone();
+        let cab_w = state.clone();
+        let ps_w = cur_player_scope.clone();
         tokio::task::spawn_blocking(move || -> ApiResult<()> {
             let db = db_w
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
             db.upsert_bulochka_upload(&rec_w)?;
             db.record_bulochka_sent_hands_entries(&rid_w, &sent_entries)?;
+            if let Some(ref ps) = ps_w {
+                if let Ok(cab) = cab_w.bulochka_cabinet.lock() {
+                    let _ = cab.set_cloud_sync_value(UPLOAD_SCOPE_STATE_KEY, &rid_w, ps);
+                }
+            }
             Ok(())
         })
         .await
@@ -5691,6 +5761,7 @@ async fn execute_vychitka_upload(
             local.base_url.clone(),
             api_key.clone(),
             remote_id,
+            cur_player_scope.clone(),
         );
         created_uploads.push(rec);
     }
@@ -5721,6 +5792,7 @@ fn spawn_upload_poller(
     base_url: String,
     api_key: String,
     remote_id: String,
+    player_scope: Option<String>,
 ) {
     tokio::spawn(async move {
         for attempt in 0..90 {
@@ -5732,7 +5804,16 @@ fn spawn_upload_poller(
                 30
             };
             tokio::time::sleep(Duration::from_secs(wait_s)).await;
-            match sync_single_upload_inner(&state, &db_arc, &base_url, &api_key, &remote_id).await {
+            match sync_single_upload_inner(
+                &state,
+                &db_arc,
+                &base_url,
+                &api_key,
+                &remote_id,
+                player_scope.as_deref(),
+            )
+            .await
+            {
                 Ok(rec) if !is_active_upload_status(&rec.status) => break,
                 _ => {}
             }
@@ -5740,12 +5821,13 @@ fn spawn_upload_poller(
     });
 }
 
-async fn sync_single_upload_inner(
+pub(crate) async fn sync_single_upload_inner(
     state: &Arc<AppState>,
     db_arc: &Arc<std::sync::RwLock<Database>>,
     base_url: &str,
     api_key: &str,
     remote_id: &str,
+    player_scope: Option<&str>,
 ) -> ApiResult<BulochkaUploadRecord> {
     let url = format!("{base_url}/api/v1/uploads/{remote_id}");
     let r = state
@@ -5921,7 +6003,25 @@ async fn sync_single_upload_inner(
         let db_w = db_arc.clone();
         let rec_w = rec.clone();
         let remote_id_cl = remote_id.to_string();
-        let scope_key = cabinet_scope_key(base_url, api_key, None);
+        let stored_scope = state.bulochka_cabinet.lock().ok().and_then(|cab| {
+            cab.get_cloud_sync_value(UPLOAD_SCOPE_STATE_KEY, remote_id)
+                .ok()
+                .flatten()
+        });
+        let remote_json_scope = j
+            .get("player")
+            .or_else(|| j.get("student"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let resolved_player_scope = player_scope
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or(stored_scope)
+            .or(remote_json_scope);
+        let scope_key = cabinet_scope_key(base_url, api_key, resolved_player_scope.as_deref());
         let scope_key_cl = scope_key.clone();
         let state_cab = Arc::clone(state);
         tokio::task::spawn_blocking(move || -> ApiResult<()> {
@@ -6279,7 +6379,7 @@ fn persist_remote_mistakes_into_db(
             let mut ev_rec = build_eval_record(uid, hero_pid, &item.payload)?;
             ev_rec.reviewed = item.done;
             ev_rec.starred = item.starred;
-            db.upsert_bulochka_hand_eval(&ev_rec)?;
+            db.upsert_bulochka_hand_eval_with_flags(&ev_rec, remote_source_id == "cabinet")?;
             sent_entries.push((uid, hero_pid, hid.clone()));
             if hero_pid > 0 {
                 let nick = item
@@ -6691,7 +6791,8 @@ pub async fn sync_vychitka_upload(
         .ok_or_else(|| ApiError::bad_request("API-ключ bulochka.gg не подключён"))?;
     let (_p, db_arc) = state.active_db()?;
     let rec =
-        sync_single_upload_inner(&state, &db_arc, &local.base_url, &api_key, &remote_id).await?;
+        sync_single_upload_inner(&state, &db_arc, &local.base_url, &api_key, &remote_id, None)
+            .await?;
     Ok(Json(rec))
 }
 
@@ -6883,6 +6984,7 @@ pub async fn sync_vychitka_cabinet(
                                         &local.base_url,
                                         &api_key,
                                         rid,
+                                        cur_player_scope.as_deref(),
                                     )
                                     .await
                                     .is_ok()
@@ -7100,6 +7202,12 @@ pub async fn sync_vychitka_cabinet(
         prev_state.month_versions.clone()
     };
 
+    let has_months_array = cab_json
+        .get("months")
+        .and_then(|x| x.as_array())
+        .is_some();
+    let mut remote_active_months: HashSet<String> = HashSet::new();
+    let mut emptied_months: HashSet<String> = HashSet::new();
     let mut months_to_fetch: Vec<(String, String)> = Vec::new();
     if let Some(arr) = cab_json.get("months").and_then(|x| x.as_array()) {
         for m in arr {
@@ -7109,8 +7217,11 @@ pub async fn sync_vychitka_cabinet(
             let c10 = m.get("count_10").and_then(|x| x.as_u64()).unwrap_or(0);
             let c20 = m.get("count_20").and_then(|x| x.as_u64()).unwrap_or(0);
             if c10 == 0 && c20 == 0 {
+                emptied_months.insert(m_str.to_string());
+                new_month_versions.remove(m_str);
                 continue;
             }
+            remote_active_months.insert(m_str.to_string());
             let v10 = m.get("version_10").and_then(|x| x.as_str()).unwrap_or("");
             let v20 = m.get("version_20").and_then(|x| x.as_str()).unwrap_or("");
             let ver = format!("{c10}:{v10}|{c20}:{v20}");
@@ -7123,15 +7234,23 @@ pub async fn sync_vychitka_cabinet(
                 months_to_fetch.push((m_str.to_string(), ver));
             }
         }
+        for old_month in prev_state.month_versions.keys() {
+            if !remote_active_months.contains(old_month) {
+                emptied_months.insert(old_month.clone());
+                new_month_versions.remove(old_month);
+            }
+        }
     }
 
     let mut fetched_items: Vec<ParsedRemoteMistake> = Vec::new();
+    let mut fetched_month_ids: HashMap<String, HashSet<String>> = HashMap::new();
     let mut months_synced = 0u32;
     let mut any_month_failed = false;
 
     for (month, ver) in months_to_fetch {
         let mut offset = 0usize;
         let mut month_ok = true;
+        let mut month_ids: HashSet<String> = HashSet::new();
         loop {
             let mut url = format!(
                 "{}/api/v1/cabinet/mistakes?month={}&threshold=20&include_bins=1&include_raw=1&limit=200&offset={offset}",
@@ -7183,6 +7302,7 @@ pub async fn sync_vychitka_cabinet(
                     if parsed.payload.month.is_none() {
                         parsed.payload.month = Some(month.clone());
                     }
+                    month_ids.insert(parsed.hand_id.clone());
                     fetched_items.push(parsed);
                 }
             }
@@ -7206,7 +7326,8 @@ pub async fn sync_vychitka_cabinet(
             offset = next_off;
         }
         if month_ok {
-            new_month_versions.insert(month, ver);
+            new_month_versions.insert(month.clone(), ver);
+            fetched_month_ids.insert(month, month_ids);
             months_synced += 1;
         } else {
             any_month_failed = true;
@@ -7221,6 +7342,12 @@ pub async fn sync_vychitka_cabinet(
         normalize_and_sort_eval_decisions(&mut item.payload.decisions);
     }
     let mistakes_fetched = by_hid.len() as u64;
+    let prune_plan = CabinetPrunePlan {
+        emptied_months,
+        fetched_month_ids,
+        full_keep_ids: (force_refetch && !any_month_failed && has_months_array)
+            .then(|| by_hid.keys().cloned().collect()),
+    };
 
     // Step A (ALWAYS runs — zero DB size gate, zero active-DB requirement):
     // Parse raw hands & persist all fetched mistakes + raw histories into global `bulochka_cabinet.sqlite`.
@@ -7238,10 +7365,18 @@ pub async fn sync_vychitka_cabinet(
                         &by_hid_cab,
                         Some(&db),
                         0,
+                        &prune_plan,
                     );
                 }
             }
-            mirror_parsed_mistakes_to_global_cabinet(&state_cab, &sk_cab, &by_hid_cab, None, 0)
+            mirror_parsed_mistakes_to_global_cabinet(
+                &state_cab,
+                &sk_cab,
+                &by_hid_cab,
+                None,
+                0,
+                &prune_plan,
+            )
         },
     )
     .await
@@ -7809,7 +7944,7 @@ pub async fn list_vychitka_mistakes(
                         .and_then(|p| db.player_name_owned(p.player_id).map(|(_, n)| n.to_string()))
                         .unwrap_or_else(|| "Hero".to_string());
                     let pos = p_rec
-                        .map(|p| Position::from_u8(p.position).as_str().to_string())
+                        .map(|p| Position::from_u8(canonical_table_position(h, p)).as_str().to_string())
                         .unwrap_or_default();
                     let hc: Vec<String> = p_rec
                         .map(|p| {
@@ -9057,7 +9192,7 @@ pub async fn start_study_set(
                             .or_else(|| db.player_name_owned(pid).map(|(_, n)| n.to_string()))
                             .unwrap_or_else(|| "Hero".to_string());
                         let pos = hero_rec
-                            .map(|p| Position::from_u8(p.position).as_str().to_string())
+                            .map(|p| Position::from_u8(canonical_table_position(h, p)).as_str().to_string())
                             .unwrap_or_default();
                         let hc = hero_rec
                             .map(|p| join_cards(&p.hole_cards, p.hole_len as usize))
@@ -9605,7 +9740,7 @@ pub async fn list_study_sets(
                 .bulochka_cabinet
                 .lock()
                 .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
-            let raw_sets = store.list_global_study_sets(500)?;
+            let raw_sets = store.list_global_study_sets(0)?;
             let mut folder_map = store.list_study_set_folders_map()?;
             let folders = store.list_study_folders()?;
             let sets = raw_sets
@@ -9766,6 +9901,7 @@ pub async fn get_study_set_detail(
                             &local.base_url,
                             &api_key,
                             &remote_id,
+                            None,
                         )
                         .await;
                     }
@@ -10679,7 +10815,7 @@ pub async fn sync_study_sets_cloud(
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct RemoteCloudHints {
+pub(crate) struct RemoteCloudHints {
     evals_count: Option<u64>,
     evals_updated_at_ms: Option<i64>,
     study_sets_count: Option<u64>,
@@ -11020,7 +11156,9 @@ fn parse_eval_page_into_cabinet(
                     if canon_hero.is_empty() && !hp.player_name.trim().is_empty() {
                         canon_hero = hp.player_name.trim().to_string();
                     }
-                    canon_pos = Position::from_u8(hp.rec.position).as_str().to_string();
+                    canon_pos = Position::from_u8(canonical_table_position(&ch.hand_rec, &hp.rec))
+                        .as_str()
+                        .to_string();
                     canon_hole = join_cards(&hp.rec.hole_cards, hp.rec.hole_len as usize);
                     canon_net_bb = (hp.rec.net_units as f64) / bb_f;
                 }
@@ -11417,7 +11555,7 @@ async fn push_study_set_to_cloud(
     true
 }
 
-async fn sync_cloud_evals_and_study_sets(
+pub(crate) async fn sync_cloud_evals_and_study_sets(
     state: &Arc<AppState>,
     base_url: &str,
     api_key: &str,
@@ -11682,8 +11820,9 @@ async fn sync_cloud_evals_and_study_sets(
     if !skip_sets {
         let mut cursor: Option<String> = None;
         let mut sets_all_ok = true;
+        let mut reached_end = false;
         let mut max_sets_ms = sets_since_ms;
-        for _page in 0..100 {
+        for _page in 0..5000 {
             let mut url = format!("{base_url}/api/v1/cabinet/study-sets?limit=10&include_hands=1");
             if !force && sets_since_ms > 0 {
                 url.push_str(&format!("&since={sets_since_ms}"));
@@ -12048,9 +12187,18 @@ async fn sync_cloud_evals_and_study_sets(
                 .filter(|s| !s.is_empty())
                 .map(String::from);
             if !has_more || next_c.is_none() {
+                reached_end = true;
+                break;
+            }
+            if next_c.as_deref() == cursor.as_deref() {
+                sets_all_ok = false;
+                result.ok = false;
                 break;
             }
             cursor = next_c;
+        }
+        if !reached_end {
+            sets_all_ok = false;
         }
         if sets_all_ok && max_sets_ms > 0 {
             let st_save = state.clone();
@@ -12085,7 +12233,7 @@ async fn sync_cloud_evals_and_study_sets(
                 .bulochka_cabinet
                 .lock()
                 .map_err(|_| ApiError::internal("cabinet store lock poisoned"))?;
-            let sets = store.list_global_study_sets(500)?;
+            let sets = store.list_global_study_sets(0)?;
             let remote_ts_map = store.list_study_set_remote_timestamps()?;
             let mut out = Vec::new();
             for s in sets {
@@ -13443,21 +13591,21 @@ Seat 2: VillainSeat (big blind) showed [Js Qd] and lost";
         let base_url = format!("http://{addr}");
 
         // 1. mistakes=1 + HTTP 500 -> MUST fail so upload is retried later
-        let err = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r1")
+        let err = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r1", None)
             .await
             .expect_err("failed mistakes download with mistakes=1 must return error");
         assert!(err.message.contains("500"), "got: {}", err.message);
 
         // 2. mistakes=0 (int) -> done cleanly even when /mistakes errors
         *status_body.lock().unwrap() = r#"{"status":"done","hands":5,"mistakes":0}"#.to_string();
-        let rec_int = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r2")
+        let rec_int = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r2", None)
             .await
             .expect("mistakes=0 int must finish");
         assert_eq!(rec_int.mistakes_count, 0);
 
         // 3. mistakes=0.0 (float) -> done cleanly AND mistakes_count=0!
         *status_body.lock().unwrap() = r#"{"status":"done","hands":5,"mistakes":0.0}"#.to_string();
-        let rec_flt = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r3")
+        let rec_flt = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r3", None)
             .await
             .expect("mistakes=0.0 float must finish cleanly");
         assert_eq!(rec_flt.mistakes_count, 0);

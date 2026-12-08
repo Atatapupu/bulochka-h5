@@ -18,7 +18,7 @@ import type {
   SubjectSpec,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { fmtDateCompact, fmtInt, fmtSignedBb, formatPositionLabel } from '../../utils/format';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
@@ -966,7 +966,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, flexWrap: 'wrap' }}>
                           <CardRow cards={it.hole_cards} width={20} flat tight emptyPlaceholder />
-                          <span className="pd-badge" style={{ fontSize: 10 }}>{it.position || '—'}</span>
+                          <span className="pd-badge" style={{ fontSize: 10 }}>{formatPositionLabel(it.position) || '—'}</span>
                           {distinctHeroes.length > 1 && it.hero_name ? (
                             <span className="pd-badge" style={{ fontSize: 10 }}>{it.hero_name}</span>
                           ) : null}

@@ -28,8 +28,8 @@ use pd_model::{
     Room, Street, UNIT_SCALE,
 };
 use pd_stats::{
-    build_plain_stat_from_spec, compile_custom_stat_spec_into_registry_with_group,
-    compile_custom_stats_two_pass_with_groups, compute_cell_distribution_cancellable,
+    build_plain_stat_from_spec, canonical_table_position,
+    compile_custom_stat_spec_into_registry_with_group, compile_custom_stats_two_pass_with_groups, compute_cell_distribution_cancellable,
     compute_cell_distribution_with_hands_cancellable, core_builtin_pack, default_registry,
     is_core_builtin_stat_id, portrait_cubes_pack, query_stat_hands_cancellable,
     query_stat_hands_with_minus_set_cancellable, CellDistributionRequest, CustomStatStoredSpec,
@@ -2232,7 +2232,7 @@ pub extern "C" fn pd_get_hand_json(db: *mut PdDbHandle, hand_uid: u64) -> *mut c
                     "player_name": name,
                     "seat_idx": p.seat_idx,
                     "seat_no": p.seat_no,
-                    "position": Position::from_u8(p.position).as_str(),
+                    "position": Position::from_u8(canonical_table_position(h, p)).as_str(),
                     "starting_stack_units": p.starting_stack,
                     "starting_stack_bb": p.starting_stack as f64 / bb,
                     "bounty_units": p.bounty_units,

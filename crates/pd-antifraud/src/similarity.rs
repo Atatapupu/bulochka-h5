@@ -538,10 +538,7 @@ fn accumulate_hand_into_fingerprint(
     let pos_tag: &'static str = if is_hu_table {
         "HU"
     } else {
-        match Position::from_u8(canonical_hero_position(hand, player)) {
-            Position::Utg2 => "MP",
-            p => p.as_str(),
-        }
+        Position::from_u8(canonical_hero_position(hand, player)).as_str()
     };
     let combo_opt = if player.hole_len == 2 {
         Card::matrix_169_index(Card(player.hole_cards[0]), Card(player.hole_cards[1]))

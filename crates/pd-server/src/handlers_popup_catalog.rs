@@ -29,7 +29,7 @@ fn download_http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .user_agent(concat!("Hand2Note5/", env!("H2N5_APP_VERSION")))
+            .user_agent(concat!("Bulochka-h5/", env!("H2N5_APP_VERSION")))
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .connect_timeout(Duration::from_secs(12))

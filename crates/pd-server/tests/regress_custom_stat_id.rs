@@ -53,7 +53,7 @@ fn req(stat_id: &str) -> UpsertCustomStatRequest {
 async fn custom_stat_with_core_builtin_id_is_rejected_case_insensitively() {
     let (state, _tmp) = new_state("reject");
     assert!(state.default_registry.get("VPIP").is_some());
-    for id in ["VPIP", "vpip", "Pfr", "rfi_utg+1", "Ev_Bb_Per_100"] {
+    for id in ["VPIP", "vpip", "Pfr", "rfi_ep1", "rfi_ep2", "Ev_Bb_Per_100"] {
         assert!(pd_stats::is_core_builtin_stat_id(id), "{id} is expected to be a core id");
         let res = upsert_custom_stat(State(state.clone()), Json(req(id))).await;
         let err = match res {

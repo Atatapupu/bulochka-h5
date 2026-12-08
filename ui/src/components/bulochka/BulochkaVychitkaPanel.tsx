@@ -33,7 +33,7 @@ import type {
   VychitkaPreviewResponse,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { feltVariantForFormat, fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { feltVariantForFormat, fmtDateCompact, fmtInt, fmtSignedBb, formatPositionLabel } from '../../utils/format';
 import { formatBadgeShort } from '../../utils/handText';
 import { AnchoredPopover } from '../AnchoredPopover';
 import { CardRow } from '../CardTile';
@@ -1994,7 +1994,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                         <CardRow cards={m.hole_cards} width={20} flat tight emptyPlaceholder />
-                        <span className="pd-badge" style={{ fontSize: 10 }}>{m.position || '—'}</span>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>{formatPositionLabel(m.position) || '—'}</span>
                         {m.primary_topic ? (
                           <span className="pd-badge" style={{ fontSize: 10 }}>{m.primary_topic}</span>
                         ) : null}

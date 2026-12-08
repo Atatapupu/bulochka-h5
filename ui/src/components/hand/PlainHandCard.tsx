@@ -12,6 +12,7 @@ import {
   fmtMoney,
   fmtPct,
   fmtSignedBb,
+  formatPositionLabel,
   gameTypeLabel,
   isTournamentFormatKey,
   preflopPositionRank,
@@ -83,7 +84,10 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
       } else if (hasTarget ? s.is_target : s.is_hero) {
         map.set(s.player_name, 'Hero');
       } else {
-        map.set(s.player_name, `${s.position || tr(`Игрок ${idx + 1}`, `Player ${idx + 1}`)}`);
+        map.set(
+          s.player_name,
+          `${formatPositionLabel(s.position) || tr(`Игрок ${idx + 1}`, `Player ${idx + 1}`)}`
+        );
       }
     });
     return map;
@@ -207,7 +211,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
           : '';
       const ko = s.bounty > 0 ? ` KO ${fmtBounty(s.bounty)}` : '';
       lines.push({
-        text: `${s.position.padEnd(5)} ${dispName(s.player_name).slice(0, 18).padEnd(19)} ${fmtMoney(
+        text: `${formatPositionLabel(s.position).padEnd(5)} ${dispName(s.player_name).slice(0, 18).padEnd(19)} ${fmtMoney(
           s.starting_stack,
           chipCurrency
         ).padStart(8)}  ${fmtBb(s.starting_stack_bb, 0).padStart(7)}${ko}${hud}`,
@@ -423,7 +427,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                 className={`h2n-seat-row ${isFocusSeat(s) ? 'target' : ''}`}
                 title={seatTooltip}
               >
-                <span className="h2n-seat-pos">{s.position}</span>
+                <span className="h2n-seat-pos">{formatPositionLabel(s.position)}</span>
                 <span className="h2n-seat-nick">
                   {dispName(s.player_name)}
                   {s.hole_cards.length > 0 && isFocusSeat(s) ? (
@@ -564,7 +568,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
                 {w.hole_cards.length > 0 ? (
                   <CardRow cards={w.hole_cards} width={24} flat />
                 ) : (
-                  <span className="pd-badge">{w.position}</span>
+                  <span className="pd-badge">{formatPositionLabel(w.position)}</span>
                 )}
                 <div className="h2n-result-info">
                   <span className="h2n-result-name">

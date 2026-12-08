@@ -678,7 +678,7 @@ impl AppState {
             inactive_db_cache: Mutex::new(HashMap::new()),
             window_host: RwLock::new(None),
             bulochka_http: reqwest::Client::builder()
-                .user_agent(concat!("Hand2Note5/", env!("H2N5_APP_VERSION")))
+                .user_agent(concat!("Bulochka-h5/", env!("H2N5_APP_VERSION")))
                 .timeout(Duration::from_secs(90))
                 .connect_timeout(Duration::from_secs(12))
                 .build()

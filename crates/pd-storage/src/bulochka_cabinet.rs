@@ -489,10 +489,22 @@ impl BulochkaCabinetStore {
         &mut self,
         recs: &[BulochkaCabinetMistakeRecord],
     ) -> Result<usize> {
+        self.upsert_cabinet_mistakes_with_flags(recs, false)
+    }
+
+    /// Insert or refresh synced cabinet mistakes. When `overwrite_flags` is `true`
+    /// (full remote cabinet sync), remote `reviewed`/`starred` booleans authoritatively
+    /// replace local flags so `1 -> 0` un-star/un-review changes propagate cleanly.
+    pub fn upsert_cabinet_mistakes_with_flags(
+        &mut self,
+        recs: &[BulochkaCabinetMistakeRecord],
+        overwrite_flags: bool,
+    ) -> Result<usize> {
         if recs.is_empty() {
             return Ok(0);
         }
         let now = now_unix_secs();
+        let overwrite_flag_int = i64::from(overwrite_flags);
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -521,8 +533,8 @@ impl BulochkaCabinetStore {
                     primary_street = excluded.primary_street,
                     hero_dec_index = excluded.hero_dec_index,
                     min_hero_prob = excluded.min_hero_prob,
-                    reviewed = CASE WHEN excluded.reviewed != 0 THEN 1 ELSE cabinet_mistakes.reviewed END,
-                    starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE cabinet_mistakes.starred END,
+                    reviewed = CASE WHEN ?22 != 0 OR excluded.reviewed != 0 THEN excluded.reviewed ELSE cabinet_mistakes.reviewed END,
+                    starred = CASE WHEN ?22 != 0 OR excluded.starred != 0 THEN excluded.starred ELSE cabinet_mistakes.starred END,
                     payload_json = excluded.payload_json,
                     raw_text = CASE WHEN excluded.raw_text != '' THEN excluded.raw_text ELSE cabinet_mistakes.raw_text END,
                     dedup_key = CASE WHEN excluded.dedup_key != 0 THEN excluded.dedup_key ELSE cabinet_mistakes.dedup_key END,
@@ -551,11 +563,88 @@ impl BulochkaCabinetStore {
                     rec.raw_text,
                     rec.dedup_key as i64,
                     if rec.updated_at > 0 { rec.updated_at } else { now },
+                    overwrite_flag_int,
                 ])?;
             }
         }
         tx.commit()?;
         Ok(recs.len())
+    }
+
+    /// Delete stale local cabinet mistakes in `month` (`YYYY-MM`) that are absent from `keep_remote_ids`.
+    pub fn prune_cabinet_mistakes_for_month(
+        &mut self,
+        scope_key: &str,
+        month: &str,
+        keep_remote_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let to_delete: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT remote_hand_id, payload_json, timestamp_utc
+                 FROM cabinet_mistakes
+                 WHERE scope_key = ?1",
+            )?;
+            let rows = stmt.query_map(params![scope_key], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            let mut doomed = Vec::new();
+            for row in rows {
+                let (rid, payload_json, ts) = row?;
+                if !keep_remote_ids.contains(&rid)
+                    && mistake_row_month(&payload_json, ts).as_deref() == Some(month)
+                {
+                    doomed.push(rid);
+                }
+            }
+            doomed
+        };
+        if !to_delete.is_empty() {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM cabinet_mistakes WHERE scope_key = ?1 AND remote_hand_id = ?2",
+            )?;
+            for rid in &to_delete {
+                del.execute(params![scope_key, rid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
+    }
+
+    /// Delete all local cabinet mistakes for `scope_key` absent from a complete remote snapshot `keep_remote_ids`.
+    pub fn prune_cabinet_mistakes_not_in(
+        &mut self,
+        scope_key: &str,
+        keep_remote_ids: &HashSet<String>,
+    ) -> Result<usize> {
+        let tx = self.conn.transaction()?;
+        let to_delete: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT remote_hand_id FROM cabinet_mistakes WHERE scope_key = ?1")?;
+            let rows = stmt.query_map(params![scope_key], |r| r.get::<_, String>(0))?;
+            let mut doomed = Vec::new();
+            for row in rows {
+                let rid = row?;
+                if !keep_remote_ids.contains(&rid) {
+                    doomed.push(rid);
+                }
+            }
+            doomed
+        };
+        if !to_delete.is_empty() {
+            let mut del = tx.prepare_cached(
+                "DELETE FROM cabinet_mistakes WHERE scope_key = ?1 AND remote_hand_id = ?2",
+            )?;
+            for rid in &to_delete {
+                del.execute(params![scope_key, rid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1600,6 +1689,20 @@ impl BulochkaCabinetStore {
     }
 
     pub fn list_global_study_sets(&self, limit: usize) -> Result<Vec<BulochkaStudySetRecord>> {
+        if limit == 0 {
+            let mut stmt = self.conn.prepare(
+                "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
+                        focus_street, stat_id, remote_upload_id, status,
+                        total_hands, done_hands, cached_hands, failed_hands, charged_hands,
+                        error_text, created_at, updated_at
+                 FROM global_study_sets
+                 ORDER BY created_at DESC, updated_at DESC",
+            )?;
+            let rows = stmt
+                .query_map([], map_global_study_set_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            return Ok(rows);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT set_id, name, mode, subject_label, hero_player_id, alias_id,
                     focus_street, stat_id, remote_upload_id, status,
@@ -1610,7 +1713,7 @@ impl BulochkaCabinetStore {
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit.max(1) as i64], map_global_study_set_row)?
+            .query_map(params![limit as i64], map_global_study_set_row)?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -2392,6 +2495,37 @@ fn map_global_study_set_hand_row(
         status: r.get(15)?,
         error_text: r.get(16)?,
     })
+}
+
+fn utc_month_from_ts(ts_sec: i64) -> Option<String> {
+    if ts_sec <= 0 {
+        return None;
+    }
+    let days = ts_sec.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    Some(format!("{year:04}-{m:02}"))
+}
+
+fn mistake_row_month(payload_json: &str, timestamp_utc: i64) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload_json) {
+        if let Some(m) = v
+            .get("month")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| s.len() == 7 && s.as_bytes().get(4) == Some(&b'-'))
+        {
+            return Some(m.to_string());
+        }
+    }
+    utc_month_from_ts(timestamp_utc)
 }
 
 #[cfg(test)]

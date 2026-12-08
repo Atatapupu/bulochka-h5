@@ -252,7 +252,8 @@ function formatStatDisplay(raw: string | null | undefined, decimals: PopupDecima
       const signPrefix = decMatch[1] ?? '';
       const num = Number(`${signPrefix === '−' ? '-' : signPrefix}${decMatch[2]}`);
       if (Number.isFinite(num)) {
-        const rounded = Math.round(num);
+        const rawRounded = num < 0 ? -Math.round(Math.abs(num)) : Math.round(num);
+        const rounded = Object.is(rawRounded, -0) ? 0 : rawRounded;
         if (rounded === 0) return '0';
         const absStr = Math.abs(rounded) >= 1000 ? fmtInt(Math.abs(rounded)) : String(Math.abs(rounded));
         if (rounded < 0) return `−${absStr}`;

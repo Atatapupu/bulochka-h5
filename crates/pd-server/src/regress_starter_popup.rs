@@ -5,7 +5,7 @@ use crate::handlers_popups::{
 use crate::{ApiResult, AppState, ServerConfig};
 use axum::extract::{Path, State};
 use axum::Json;
-use pd_h2n::{starter_text, ImportedPage, ImportedPopup};
+use pd_h2n::{starter_stat, starter_text, ImportedPage, ImportedPopup};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -166,7 +166,9 @@ async fn legacy_starter_with_added_cells_is_preserved_and_unedited_caches_under_
         .popup_id
     };
 
-    // Unedited 2-page legacy starter (63 / 48) created >1s earlier so upgrade bumps `updated_at`.
+    // Unedited 2-page legacy starter (63 / 48) containing legacy `RFI_UTG`, created >1s earlier so upgrade bumps `updated_at`.
+    let mut legacy_p0_cells = make_cells(63);
+    legacy_p0_cells[0] = starter_stat(0, 0, "RFI_UTG", None);
     let unedited_legacy = ImportedPopup {
         source_format: "starter_oss".to_string(),
         id: "starter-nlh".to_string(),
@@ -178,7 +180,7 @@ async fn legacy_starter_with_added_cells_is_preserved_and_unedited_caches_under_
                 tab_id: 1,
                 rows: 16,
                 cols: 8,
-                cells: make_cells(63),
+                cells: legacy_p0_cells,
                 ..Default::default()
             },
             ImportedPage {
@@ -235,11 +237,24 @@ async fn legacy_starter_with_added_cells_is_preserved_and_unedited_caches_under_
     assert!(starter_detail.pages[0]
         .cells
         .iter()
-        .any(|c| c.stat_id.as_deref() == Some("RFI_MP")));
-    assert!(!starter_detail.pages[0]
+        .any(|c| c.stat_id.as_deref() == Some("RFI_EP1")));
+    assert!(starter_detail.pages[0]
         .cells
         .iter()
-        .any(|c| c.stat_id.as_deref() == Some("RFI_UTG+2")));
+        .any(|c| c.stat_id.as_deref() == Some("RFI_EP2")));
+    assert!(starter_detail.pages[0]
+        .cells
+        .iter()
+        .any(|c| c.stat_id.as_deref() == Some("RFI_MP")));
+    for removed in ["RFI_UTG", "RFI_UTG+1", "RFI_UTG+2"] {
+        assert!(
+            !starter_detail.pages[0]
+                .cells
+                .iter()
+                .any(|c| c.stat_id.as_deref() == Some(removed)),
+            "Starter Demo must not expose legacy {removed}"
+        );
+    }
     for sid in ["CBET_FLOP", "PROBE_RIVER", "FLOAT_RIVER"] {
         assert!(
             starter_detail.pages[1]

@@ -36,9 +36,10 @@ export type GameFormat =
 export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'rub' | 'other';
 
 export type Position =
-  | 'UTG'
-  | 'UTG+1'
-  | 'UTG+2'
+  | 'EP'
+  | 'EP1'
+  | 'EP2'
+  | 'MP'
   | 'LJ'
   | 'HJ'
   | 'CO'

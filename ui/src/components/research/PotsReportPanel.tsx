@@ -201,7 +201,7 @@ function fmtHandNetChips(h: PotTopHand): string {
   return `${sign}${fmtMoney(Math.abs(val), isCash ? h.currency || 'USD' : 'chips')}`;
 }
 
-const ALL_POSITIONS: Position[] = ['UTG', 'UTG+1', 'UTG+2', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+const ALL_POSITIONS: Position[] = ['EP', 'EP1', 'EP2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
 const DEFAULT_STACK_EDGES = '15, 30, 50, 80, 120';
 const DEFAULT_POT_EDGES = '10, 25, 50, 100';
 const HANDS_PAGE_SIZE = 100;
@@ -1595,7 +1595,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         mode === 'late'
           ? allUids.includes(row.late_hand_uid)
             ? row.late_hand_uid
-            : allUids[Math.floor(allUids.length * 0.75)]
+            : allUids[Math.max(Math.floor(allUids.length * 0.75), Math.max(0, allUids.length - 100))]
           : allUids[0];
       onOpenHand(startUid, allUids, previews, pid ?? targetPlayerId, null, targetAliasId);
     } catch (err: unknown) {

@@ -614,8 +614,53 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
         main_part.trim()
     };
 
-    // First whitespace-delimited token should be "sb/bb" or "sb/bb/ante"
-    let ratio = blinds_part.split_whitespace().next()?;
+    // First whitespace-delimited token should be "sb/bb" or "sb/bb/ante";
+    // any trailing tokens must be valid currency/cap markers (rejects title tags like `(1/2 stack)`).
+    let mut parts_iter = blinds_part.split_whitespace();
+    let ratio = parts_iter.next()?;
+    for trailing in parts_iter {
+        let t = trailing.trim_matches(|c: char| matches!(c, ',' | '(' | ')' | '[' | ']' | ':'));
+        if t.is_empty() || t == "-" {
+            continue;
+        }
+        let tl = t.to_ascii_lowercase();
+        let is_cur_word = matches!(
+            tl.as_str(),
+            "usd"
+                | "eur"
+                | "gbp"
+                | "cad"
+                | "cny"
+                | "brl"
+                | "rub"
+                | "usdt"
+                | "sek"
+                | "czk"
+                | "aud"
+                | "chf"
+                | "pln"
+                | "dkk"
+                | "nok"
+                | "inr"
+                | "jpy"
+                | "krw"
+                | "play"
+                | "money"
+                | "chips"
+                | "cap"
+                | "real"
+                | "sc"
+                | "gc"
+        );
+        let has_cur_amt = (t.starts_with(['$', '€', '£', '¥', '₮', '₽'])
+            || tl.starts_with("us$")
+            || tl.starts_with("c$")
+            || tl.starts_with("r$"))
+            && parse_units(t).is_some();
+        if !is_cur_word && !has_cur_amt {
+            return None;
+        }
+    }
     let parts: Vec<&str> = ratio.split('/').collect();
     if parts.len() < 2 {
         return None;

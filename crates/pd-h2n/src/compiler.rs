@@ -138,16 +138,16 @@ pub fn h2n_pos_mask_to_pd_mask(h2n_mask: u32) -> u16 {
         out |= pos_bit(Position::Lj);
     }
     if (h2n_mask & 64) != 0 {
-        // H2N MP (seat 7 from BB) -> Utg2 in 9-max canonical seat order (disjoint from EP!)
+        // H2N MP (seat 7 from BB) -> Utg2 (MP) in canonical cut-from-left order (disjoint from EP1/EP2!)
         out |= pos_bit(Position::Utg2);
     }
     if (h2n_mask & (128 | 256)) != 0 {
-        // H2N UTG2 / UTG1 (seat 8 from BB) -> Utg1 in 9-max canonical seat order
+        // H2N UTG2 / UTG1 (seat 8 from BB) -> Utg1 (EP2)
         out |= pos_bit(Position::Utg1);
     }
     if (h2n_mask & 512) != 0 {
-        // H2N UTG (seat 9 from BB) -> Utg
-        out |= pos_bit(Position::Utg);
+        // H2N UTG (seat 9+ from BB) -> Utg (EP1) and 10-max EP
+        out |= pos_bit(Position::Ep) | pos_bit(Position::Utg);
     }
     if (h2n_mask & 1024) != 0 {
         // H2N Straddle (bit 10) -> orthogonal straddle position bit

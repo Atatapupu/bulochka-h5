@@ -38,7 +38,7 @@ fn save_custom_stat_rejects_core_builtin_ids_and_stores_nothing() {
     std::fs::create_dir_all(&dir).unwrap();
     let cfg = dir.join("config.sqlite").to_string_lossy().to_string();
 
-    for id in ["VPIP", "vpip", "Pfr", "rfi_utg+1"] {
+    for id in ["VPIP", "vpip", "Pfr", "rfi_ep1", "rfi_ep2"] {
         let res = call(pd_save_custom_stat_json, save_req(&cfg, id));
         assert_eq!(res["ok"], false, "custom stat '{id}' must be rejected: it shadows a built-in ({res})");
     }
