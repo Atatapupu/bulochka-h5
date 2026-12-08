@@ -213,6 +213,26 @@ pub fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
     }
 }
 
+/// True when `"YYYY/MM/DD H:MM:SS"` (Eastern wall time) falls in the hour 01:xx that occurs twice
+/// on the day US daylight saving time ends.
+fn is_et_fallback_hour(et_time: &str) -> bool {
+    let mut parts = et_time.split_whitespace();
+    let (Some(d_part), Some(t_part)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let mut di = d_part.split(|c| c == '/' || c == '-');
+    let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (
+        di.next().map(str::parse::<i32>),
+        di.next().map(str::parse::<u32>),
+        di.next().map(str::parse::<u32>),
+    ) else {
+        return false;
+    };
+    t_part.split(':').next().and_then(|h| h.parse::<u32>().ok()) == Some(1)
+        && us_eastern_offset_secs(y, m, d, 1) == -4 * 3600
+        && us_eastern_offset_secs(y, m, d, 2) == -5 * 3600
+}
+
 /// Find the first `YYYY/MM/DD H:MM:SS [TZ]` occurrence inside a header line and convert to UTC epoch seconds.
 pub fn extract_header_timestamp(line: &str) -> i64 {
     let bytes = line.as_bytes();
@@ -237,16 +257,34 @@ pub fn extract_header_timestamp(line: &str) -> i64 {
             let tz = toks.next().filter(|tok| !tok.starts_with('['));
             // PokerStars writes a literal `CET` all year and adds the DST-aware Eastern time in
             // brackets (`... CET [... ET]`); prefer the bracketed ET over the fixed-offset label.
-            let bracket_ts = tz
-                .and_then(|_| {
-                    let (bd, bt, btz) = (toks.next()?, toks.next()?, toks.next()?);
-                    let bd = bd.strip_prefix('[')?;
-                    (btz.trim_end_matches(']') == "ET").then(|| format!("{bd} {bt}"))
-                })
-                .map_or(0, |et_time| parse_ymd_hms_tz(&et_time, Some("ET")));
+            let et_time = tz.and_then(|_| {
+                let (bd, bt, btz) = (toks.next()?, toks.next()?, toks.next()?);
+                let bd = bd.strip_prefix('[')?;
+                (btz.trim_end_matches(']') == "ET").then(|| format!("{bd} {bt}"))
+            });
+            let bracket_ts = et_time
+                .as_deref()
+                .map_or(0, |et_time| parse_ymd_hms_tz(et_time, Some("ET")));
             let date_time = format!("{d} {t}");
             let ts = if bracket_ts > 0 {
-                bracket_ts
+                // The ET wall hour 01:xx on the US fall-back day happens twice (EDT, then EST);
+                // the labelled local time tells the two passes apart.
+                let label_ts = parse_ymd_hms_tz(&date_time, tz);
+                match et_time {
+                    Some(et_time)
+                        if label_ts > 0
+                            && tz.and_then(parse_tz_offset_secs).is_some()
+                            && is_et_fallback_hour(&et_time) =>
+                    {
+                        let (edt_ts, est_ts) = (bracket_ts, bracket_ts + 3600);
+                        if (label_ts - est_ts).abs() < (label_ts - edt_ts).abs() {
+                            est_ts
+                        } else {
+                            edt_ts
+                        }
+                    }
+                    _ => bracket_ts,
+                }
             } else {
                 parse_ymd_hms_tz(&date_time, tz)
             };
