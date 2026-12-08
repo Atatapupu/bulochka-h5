@@ -1685,6 +1685,7 @@ pub fn available_archive_backends(is_rar: bool) -> Vec<ExternalArchiveBackend> {
 pub struct ExtractedArchiveDir {
     dir: PathBuf,
     backend_label: &'static str,
+    failed_entries: Vec<String>,
 }
 
 impl ExtractedArchiveDir {
@@ -1694,6 +1695,12 @@ impl ExtractedArchiveDir {
 
     pub fn backend_label(&self) -> &'static str {
         self.backend_label
+    }
+
+    /// Entries the extractor reported as failed (for example a CRC error); they were removed
+    /// from the folder and only the remaining entries were extracted.
+    pub fn failed_entries(&self) -> &[String] {
+        &self.failed_entries
     }
 }
 
@@ -1711,13 +1718,46 @@ fn resolve_extract_root(base_dir: Option<&Path>) -> io::Result<PathBuf> {
     Ok(root)
 }
 
+/// Judges a non-zero 7-Zip exit: codes 1 and 2 mean "finished with warnings or errors" and the
+/// other entries are extracted. Accepted only when every error line names its entry (a failed
+/// entry is removed from `dest_dir`), no password error is involved and a file is left.
+/// Returns the failed entry names, or `None` to keep rejecting the archive.
+fn accept_seven_zip_partial(code: Option<i32>, err_text: &str, dest_dir: &Path) -> Option<Vec<String>> {
+    if !matches!(code, Some(1 | 2)) {
+        return None;
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for line in err_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let rest = line
+            .strip_prefix("ERROR: ")
+            .or_else(|| line.strip_prefix("WARNING: "))?;
+        let (msg, name) = rest.split_once(" : ")?;
+        let name = name.trim();
+        let safe = !name.is_empty()
+            && Path::new(name)
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+        if !safe || msg.to_ascii_lowercase().contains("password") {
+            return None;
+        }
+        failed.push(name.to_string());
+    }
+    if failed.is_empty() {
+        return None;
+    }
+    for name in &failed {
+        let _ = std::fs::remove_file(dest_dir.join(name));
+    }
+    dir_has_any_file(dest_dir).then_some(failed)
+}
+
 fn run_extractor_with_cancel(
     backend: &ExternalArchiveBackend,
     archive_path: &Path,
     dest_dir: &Path,
     err_root: &Path,
     cancel: Option<&AtomicBool>,
-) -> io::Result<()> {
+) -> io::Result<Vec<String>> {
     static ERR_SEQ: AtomicU64 = AtomicU64::new(1);
     let err_seq = ERR_SEQ.fetch_add(1, Ordering::Relaxed);
     let err_log_path = err_root.join(format!(
@@ -1826,7 +1866,12 @@ fn run_extractor_with_cancel(
     let _ = std::fs::remove_file(&err_log_path);
 
     if status.success() {
-        Ok(())
+        Ok(Vec::new())
+    } else if let Some(failed) = matches!(backend, ExternalArchiveBackend::SevenZip(_))
+        .then(|| accept_seven_zip_partial(status.code(), &err_text, dest_dir))
+        .flatten()
+    {
+        Ok(failed)
     } else {
         let snippet: String = err_text
             .lines()
@@ -1911,7 +1956,7 @@ pub fn extract_external_archive_to_dir(
         let dir = root.join(format!("h2n5_extract_{}_{seq}", std::process::id()));
         std::fs::create_dir_all(&dir)?;
         match run_extractor_with_cancel(backend, archive_path, &dir, &root, cancel) {
-            Ok(()) => {
+            Ok(failed_entries) => {
                 if archive_len > 0 && !dir_has_any_file(&dir) {
                     let _ = std::fs::remove_dir_all(&dir);
                     last_err = Some(io::Error::new(
@@ -1927,6 +1972,7 @@ pub fn extract_external_archive_to_dir(
                 return Ok(ExtractedArchiveDir {
                     dir,
                     backend_label: backend.label(),
+                    failed_entries,
                 });
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -1946,6 +1992,16 @@ pub fn extract_external_archive_to_dir(
             format!("не удалось распаковать архив {}", archive_path.display()),
         )
     }))
+}
+
+/// Reports every entry the extractor failed on as an entry error.
+fn report_failed_entries<FE: FnMut(&str, &io::Error)>(dir: &ExtractedArchiveDir, on_entry_err: &mut FE) {
+    for name in dir.failed_entries() {
+        on_entry_err(
+            name,
+            &io::Error::new(io::ErrorKind::InvalidData, "entry failed to extract (damaged archive entry)"),
+        );
+    }
 }
 
 /// Extract a `.rar` (or fallback `.7z`) archive into the OS temporary directory.
@@ -2098,6 +2154,7 @@ pub fn stream_hands_and_summaries_from_7z_reader_with_cancel<
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
+                report_failed_entries(&extracted, on_entry_err);
                 stream_hands_and_summaries_from_extracted_dir(
                     extracted.path(),
                     container_path,
@@ -2436,6 +2493,7 @@ fn stream_hands_and_summaries_from_extracted_dir<
                 } else if is_external_archive_name(&lower) {
                     extract_external_archive_to_dir(&p, extract_base_dir, cancel).and_then(
                         |nested| {
+                            report_failed_entries(&nested, on_entry_err);
                             stream_hands_and_summaries_from_extracted_dir(
                                 nested.path(),
                                 container_path,
@@ -2614,6 +2672,7 @@ pub fn stream_hands_and_summaries_from_zip_reader_in_dir<
                 drop(f);
                 let extracted =
                     extract_external_archive_to_dir(&tmp_arch, extract_base_dir, cancel)?;
+                report_failed_entries(&extracted, on_entry_err);
                 stream_hands_and_summaries_from_extracted_dir(
                     extracted.path(),
                     container_path,

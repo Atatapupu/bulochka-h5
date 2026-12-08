@@ -2345,6 +2345,12 @@ where
 
                             match extract_res {
                                 Ok(extracted) => {
+                                    for name in extracted.failed_entries() {
+                                        observer.on_entry_error(
+                                            &clean_name,
+                                            &format!("{name}: entry failed to extract (damaged archive entry)"),
+                                        );
+                                    }
                                     match discover_import_files_cancellable(
                                         &[extracted.path().to_path_buf()],
                                         Some(cancel_w.as_ref()),
