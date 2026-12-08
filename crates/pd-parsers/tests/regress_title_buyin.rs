@@ -1,0 +1,108 @@
+use pd_model::{Currency, GameFormat};
+use pd_parsers::tournament_meta::parse_tournament_buyin;
+use pd_parsers::{apply_source_format_hint, parse_hand_auto};
+
+fn gg(title: &str) -> String {
+    format!(
+        "Poker Hand #TM900001: Tournament #7001, {title} - Level1(50/100) - 2026/12/03 10:00:00
+Table '7001 1' 6-max Seat #1 is the button
+Seat 1: Ann (10,000 in chips)
+Seat 2: Bob (10,000 in chips)
+Bob: posts small blind 50
+Ann: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Ann [Ah Ad]
+Bob: folds
+Uncalled bet (50) returned to Ann
+Ann collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+"
+    )
+}
+
+fn hand(title: &str, file: Option<&str>) -> (GameFormat, i32, bool) {
+    let mut h = parse_hand_auto(&gg(title)).expect("parse");
+    if let Some(f) = file {
+        apply_source_format_hint(f, &mut h);
+    }
+    (h.format, h.buyin_cents, h.buyin_known)
+}
+
+// PSG-103: a [Cash Drops] tag in a header with an explicit buy-in does not zero it.
+#[test]
+fn cash_drops_tag_with_paid_header_keeps_buyin_and_mtt() {
+    let r = hand("Mega Sunday $50 [Cash Drops] Hold'em No Limit", None);
+    assert_eq!(r, (GameFormat::Mtt, 5000, true));
+}
+
+// PSG-103: the same tag in the file name only does not zero a paid header either.
+#[test]
+fn cash_drops_file_name_keeps_paid_header_buyin() {
+    for f in [
+        "GG20261203-1234 - Mega Sunday $50 [Cash Drops].txt",
+        "GG20261203 - Mega Sunday $50 [Cash_Drops].txt",
+        "GG20261203-1234 - Mega Sunday $50 Flipout.txt",
+    ] {
+        let r = hand("Mega Sunday $50 Hold'em No Limit", Some(f));
+        assert_eq!(r, (GameFormat::Mtt, 5000, true), "{f}");
+    }
+    let r = hand(
+        "Mega Sunday $50 [Cash Drops] Hold'em No Limit",
+        Some("GG20261203-1234 - Mega Sunday $50 [Cash Drops].txt"),
+    );
+    assert_eq!(r, (GameFormat::Mtt, 5000, true));
+}
+
+// PSG-103: real free events stay Flipout with a zero buy-in.
+#[test]
+fn free_flipout_and_cash_drop_events_stay_zero() {
+    let r = hand("Daily $100,000 #ThanksGG Flipout Hold'em No Limit", None);
+    assert_eq!(r, (GameFormat::Flipout, 0, true));
+    let r = hand("Cash Drop Freeroll Hold'em No Limit", None);
+    assert_eq!(r, (GameFormat::Flipout, 0, true));
+    // No buy-in in the header: the file name may still mark a free cash drop event.
+    let r = hand(
+        "Mega Cash Drops Hold'em No Limit",
+        Some("GG20261203 - Mega Cash Drops.txt"),
+    );
+    assert_eq!(r, (GameFormat::Flipout, 0, true));
+}
+
+// TMT-104: ' to ' in a non-satellite title keeps the buy-in.
+#[test]
+fn title_with_to_before_amount_keeps_buyin() {
+    let p = parse_tournament_buyin("Road to Millions $10+$1");
+    assert_eq!((p.buyin_cents, p.known, p.currency), (1100, true, Currency::Usd));
+    let r = hand("Road to Millions $10+$1 Hold'em No Limit", None);
+    assert_eq!((r.1, r.2), (1100, true));
+}
+
+// TMT-104: a game word at the start of the title keeps the buy-in after it.
+#[test]
+fn title_with_game_word_before_amount_keeps_buyin() {
+    let r = hand("Omaha Series $10+$1 Pot Limit Omaha", None);
+    assert_eq!((r.1, r.2), (1100, true));
+    let p = parse_tournament_buyin("Mega Omaha Series $10+$1");
+    assert_eq!((p.buyin_cents, p.known, p.currency), (1100, true, Currency::Usd));
+    let p = parse_tournament_buyin("Special Hold'em Series $10+$1");
+    assert_eq!((p.buyin_cents, p.known), (1100, true));
+}
+
+// TMT-104: satellites still ignore the target price.
+#[test]
+fn satellite_titles_still_ignore_target_price() {
+    let p = parse_tournament_buyin("MEGA to $525 Bounty Hunters HR");
+    assert!(!p.known);
+    let p = parse_tournament_buyin("$55 MEGA to $525 Bounty Hunters HR");
+    assert_eq!((p.buyin_cents, p.known), (5500, true));
+}
+
+// TMT-105: a guarantee amount followed by the word Guarantee is not the buy-in.
+#[test]
+fn guarantee_word_is_a_prize_qualifier() {
+    let r = hand("Sunday $100,000 Guarantee $55 Hold'em No Limit", None);
+    assert_eq!((r.1, r.2), (5500, true));
+    let p = parse_tournament_buyin("Sunday $100,000 Guarantee $55");
+    assert_eq!((p.buyin_cents, p.known), (5500, true));
+}
