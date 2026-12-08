@@ -40,6 +40,9 @@ use tokio::net::TcpListener;
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+#[cfg(test)]
+mod regress_vychitka_preview;
+
 pub const DEFAULT_BULOCHKA_BASE_URL: &str = "https://bulochka.gg";
 const DEFAULT_ASK_MODEL: &str = "neon";
 const DEFAULT_ASK_EFFORT: &str = "high";
