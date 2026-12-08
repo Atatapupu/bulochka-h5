@@ -106,3 +106,42 @@ fn guarantee_word_is_a_prize_qualifier() {
     let p = parse_tournament_buyin("Sunday $100,000 Guarantee $55");
     assert_eq!((p.buyin_cents, p.known), (5500, true));
 }
+
+// PSG-103 (round 2): a `Cash Drop` that is part of the event name, not a bracketed tag, is
+// handled as before: a free flipout, whatever amount the title carries (values of v5.0.73).
+#[test]
+fn unbracketed_cash_drop_name_stays_free_flipout() {
+    for t in [
+        "Daily $5,000 Cash Drops",
+        "$80,000 Bounty Hunters Series Cash Drop",
+        "Cash Drops $5,000",
+        "Mega $50 Cash Drops Hold'em",
+        "Mega $50 [Cash Drops] Cash Drop",
+        "Mega $50 (Cash Drops)",
+        "Mega $50 [Cash Drops Special]",
+        "Daily $5,000 Cash Drops $20 [Cash Drops]",
+        "Road to Cash Drop $10+$1",
+    ] {
+        for full in [t.to_string(), format!("{t} Hold'em No Limit")] {
+            assert_eq!(hand(&full, None), (GameFormat::Flipout, 0, true), "{full}");
+            let p = parse_tournament_buyin(&full);
+            assert_eq!((p.buyin_cents, p.known), (0, true), "{full}");
+        }
+    }
+}
+
+// PSG-103 (round 2): a game word cuts the title before `Cash Drop`, so the amount stays.
+#[test]
+fn unbracketed_cash_drop_after_game_word_keeps_v5073_reading() {
+    for full in ["$80,000 Omaha Cash Drop", "$80,000 Omaha Cash Drop Hold'em No Limit"] {
+        assert_eq!(hand(full, None), (GameFormat::Flipout, 8_000_000, true), "{full}");
+    }
+}
+
+// PSG-103 (round 2): the bracketed tag in any letter case still yields to a paid buy-in.
+#[test]
+fn bracketed_cash_drop_tag_spellings_keep_paid_buyin() {
+    for t in ["Mega $50 [Cash Drop]", "Mega $50 [CASH DROPS]", "Mega $50 [cash drops]"] {
+        assert_eq!(hand(t, None), (GameFormat::Mtt, 5000, true), "{t}");
+    }
+}
