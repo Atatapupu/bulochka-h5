@@ -30,6 +30,9 @@ use rayon::prelude::*;
 use sevenz_rust2::{ArchiveReader as SevenZArchiveReader, EntryDecision, Password as SevenZPassword};
 use zip::ZipArchive;
 
+#[cfg(test)]
+mod regress_rar_partial;
+
 /// Origin metadata for a hand streamed from a file or archive.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceRef {
