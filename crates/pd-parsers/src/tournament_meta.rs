@@ -2208,7 +2208,11 @@ fn split_placement_name_prize(rhs: &str) -> Option<(&str, u64)> {
             }
         }
     }
-    None
+    // No comma leaves one well-formed amount: keep the older reading (last comma, `parse_units`
+    // decides) so spellings such as `+$5` or `$1 000` still yield their prize.
+    let (who, prize_raw) = rhs.rsplit_once(',')?;
+    let prize_clean = normalize_currency_mojibake(prize_raw.trim());
+    parse_money_cents(prize_clean.as_ref()).map(|cents| (who, cents))
 }
 
 /// Parse a GGPoker / Spin&Gold tournament summary text block:
