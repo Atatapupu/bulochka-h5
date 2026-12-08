@@ -369,7 +369,10 @@ function parseOptNum(raw: string): number | null {
 
 function utcSecToDateStr(ts?: number | null): string {
   if (ts == null || !Number.isFinite(ts) || ts <= 0) return '';
-  return new Date(ts * 1000).toISOString().slice(0, 10);
+  // dateStrToUtcStart/End write local calendar days, so read them back as local days too.
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function fmtSigned(v: number | null | undefined, digits = 1, suffix = ''): string {
