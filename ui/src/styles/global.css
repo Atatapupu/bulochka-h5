@@ -1243,6 +1243,16 @@ button:disabled {
   }
 }
 
+@media (max-width: 640px) {
+  .pd-filter-popover {
+    position: fixed;
+    left: auto;
+    right: 8px;
+    top: 108px;
+    width: min(372px, calc(100vw - 16px));
+  }
+}
+
 @media (max-width: 560px) {
   .pd-topbar {
     padding: 6px 8px;
@@ -1269,6 +1279,13 @@ button:disabled {
     width: auto;
     max-height: calc(100dvh - 118px);
     overflow-y: auto;
+  }
+}
+
+@media (max-width: 400px) {
+  .pd-filter-popover {
+    left: 4px;
+    right: 4px;
   }
 }
 
