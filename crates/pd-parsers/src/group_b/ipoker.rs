@@ -935,6 +935,13 @@ fn build_ipoker_hand(
         return Err(QuarantineReason::TooFewSeats);
     }
 
+    let Some(timestamp_utc) = parse_ipoker_startdate(&game.startdate) else {
+        return Err(QuarantineReason::ParseError(format!(
+            "ipoker: unreadable startdate '{}'",
+            game.startdate
+        )));
+    };
+
     let table_max = session.table_size.max(seats.len() as u8);
     let table_name = if !session.table_name.is_empty() {
         session.table_name.clone()
@@ -968,7 +975,7 @@ fn build_ipoker_hand(
         currency,
         table_max,
         button_seat,
-        timestamp_utc: parse_timestamp_utc(&game.startdate),
+        timestamp_utc,
         sb_units: game.sb,
         bb_units: game.bb,
         ante_units,
@@ -993,6 +1000,34 @@ fn build_ipoker_hand(
         boards,
         raw_text: game.raw_snippet,
     })
+}
+
+/// Parse an iPoker `<startdate>`: `YYYY-MM-DD`/`YYYY/MM/DD` as in `parse_timestamp_utc`, or the
+/// `NN-NN-YYYY` form (also `/`) of the Twister samples. For the latter a field above 12 fixes
+/// the order; when both readings are valid it is MM-DD-YYYY, the order those samples use.
+/// Returns `None` when the date cannot be read (never epoch 0).
+fn parse_ipoker_startdate(s: &str) -> Option<i64> {
+    let ts = parse_timestamp_utc(s);
+    if ts != 0 {
+        return Some(ts);
+    }
+    let mut parts = s.trim().splitn(2, char::is_whitespace);
+    let date = parts.next()?;
+    let rest = parts.next().unwrap_or("");
+    let sep = if date.contains('-') { '-' } else { '/' };
+    let mut f = date.split(sep);
+    let (Some(a), Some(b), Some(y), None) = (f.next(), f.next(), f.next(), f.next()) else {
+        return None;
+    };
+    if a.len() != 2 || b.len() != 2 || y.len() != 4 {
+        return None;
+    }
+    let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+    let (month, day) = if a > 12 { (b, a) } else { (a, b) };
+    match parse_timestamp_utc(&format!("{y}-{month:02}-{day:02} {rest}")) {
+        0 => None,
+        t => Some(t),
+    }
 }
 
 /// Parse Hold'em Manager 3 (HM3) exported iPoker text hand history (`GAME #<id> Version:...`).
