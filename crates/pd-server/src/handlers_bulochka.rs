@@ -3082,11 +3082,22 @@ pub async fn get_hand_bulochka_state(
         };
         if eval_meta.is_none() && dedup_key != 0 {
             if let Ok(store) = state_cl.bulochka_cabinet.lock() {
-                if let Ok(Some(g)) = store.find_global_hand_eval_by_dedup(
-                    dedup_key,
-                    eligibility.hero_nick.as_deref(),
-                    false,
-                ) {
+                // Same nick rule and row order as get_hand_badges, so the badge and the state agree.
+                let best_global = store
+                    .list_global_hand_evals_by_dedup(dedup_key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| {
+                        bulochka_nick_matches_strict(
+                            &r.hero_nick,
+                            eligibility.hero_nick.as_deref(),
+                            allow_hero_alias,
+                        )
+                        .map(|tier| (tier, r))
+                    })
+                    .min_by_key(|(tier, r)| (u8::from(r.source != "evaluate"), *tier))
+                    .map(|(_, r)| r);
+                if let Some(g) = best_global {
                     eval_meta = Some(global_eval_to_local_record(
                         &g,
                         hand_uid,
