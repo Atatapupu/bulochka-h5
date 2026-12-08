@@ -145,3 +145,89 @@ fn bracketed_cash_drop_tag_spellings_keep_paid_buyin() {
         assert_eq!(hand(t, None), (GameFormat::Mtt, 5000, true), "{t}");
     }
 }
+
+// A game word before a freeroll / flipout / cash drop / step 0 / satellite marker must not make
+// the fallback read an amount: these titles keep the buy-in they had before (unknown).
+#[test]
+fn game_word_before_marker_keeps_buyin_unknown() {
+    let mut bad = Vec::new();
+    for t in [
+        "Omaha Freeroll $500",
+        "Omaha Series $100 Freeroll",
+        "Omaha Step 0 $5",
+        "Omaha Mega Satellite to Sunday Million $11",
+        "Omaha Qualifier to Main $100",
+    ] {
+        for full in [t.to_string(), format!("{t} Pot Limit Omaha")] {
+            let r = hand(&full, None);
+            if (r.1, r.2) != (0, false) {
+                bad.push(format!("{full}: {r:?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// The same for the Flipout names: format stays Flipout, the buy-in stays unknown.
+#[test]
+fn game_word_before_flipout_or_cash_drop_keeps_buyin_unknown() {
+    let mut bad = Vec::new();
+    for t in ["Omaha Flipout $50", "Omaha Cash Drop $50", "Omaha Cash Drops $50"] {
+        let r = hand(t, None);
+        if r != (GameFormat::Flipout, 0, false) {
+            bad.push(format!("{t}: {r:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// PartyPoker info lines without a `(Buyin ...)` part go through the same function.
+#[test]
+fn partypoker_title_without_buyin_part_keeps_unknown() {
+    let mut bad = Vec::new();
+    for t in [
+        "MTT Freeroll $500",
+        "Omaha Freeroll MTT $500",
+        "MTT Guarantee $100,000 $55",
+    ] {
+        let hand = format!(
+            "***** Hand History For Game 17964170574227ukmkx6b45o *****
+30/60 Tourney Texas Holdem Game Table (NL) ({t} Tournament #424692901) - Fri Dec 04 15:43:53 EST 2026
+Table (424692901) Table #1 (Real Money) -- Seat 1 is the button
+Total number of players : 2/2
+Seat 1: Bob (1000)
+Seat 2: Hero (1000)
+Bob posts small blind (30)
+Hero posts big blind (60)
+** Dealing down cards **
+Dealt to Hero [ 8c, 8h ]
+Bob folds
+** Summary **
+Main Pot: 90
+Hero balance 1030, bet 60, collected 90, net +30
+"
+        );
+        let h = parse_hand_auto(&hand).expect("parse");
+        if (h.buyin_cents, h.buyin_known) != (0, false) {
+            bad.push(format!("{t}: {:?}", (h.buyin_cents, h.buyin_known)));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// Guards: the intended readings next to the fallback stay.
+#[test]
+fn game_word_fallback_still_reads_paid_buyin() {
+    for t in [
+        "Omaha Series $10+$1",
+        "Hold'em Series $10+$1",
+        "Road to Millions $10+$1",
+    ] {
+        let r = hand(t, None);
+        assert_eq!((r.1, r.2), (1100, true), "{t}");
+    }
+    let r = hand("Omaha Sunday $100,000 Guarantee $55", None);
+    assert_eq!((r.1, r.2), (5500, true));
+    let p = parse_tournament_buyin("Omaha Sunday $100,000 Guarantee $55");
+    assert_eq!((p.buyin_cents, p.known), (5500, true));
+}
