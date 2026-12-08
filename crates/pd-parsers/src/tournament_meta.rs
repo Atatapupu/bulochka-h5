@@ -1221,7 +1221,12 @@ pub fn reclassify_raw_header_with_source(
     let has_seat_bounty = trimmed
         .lines()
         .take(18)
-        .any(|l| l.starts_with("Seat ") && l.to_ascii_lowercase().contains("bounty"));
+        .any(|l| {
+            // Only the "(stack in chips, $x bounty)" part counts, never the nickname before it.
+            l.starts_with("Seat ")
+                && l.rfind(" (")
+                    .is_some_and(|i| l[i..].to_ascii_lowercase().contains("bounty"))
+        });
 
     let (mut new_fmt, mut pb): (GameFormat, ParsedBuyin) = if room == Room::IPoker && trimmed.starts_with('<')
     {

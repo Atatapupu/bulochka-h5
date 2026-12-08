@@ -1356,6 +1356,10 @@ async fn main() -> Result<()> {
                 pd_parsers::tournament_meta::reclassify_raw_header_with_source,
             )?;
             let t_rep = db_h.backfill_tournament_hashes()?;
+            let stored_sums = db_h.list_tournament_summaries()?;
+            if !stored_sums.is_empty() {
+                let _ = db_h.apply_tournament_summaries_to_segments(&stored_sums)?;
+            }
             if json {
                 println!(
                     "{}",
