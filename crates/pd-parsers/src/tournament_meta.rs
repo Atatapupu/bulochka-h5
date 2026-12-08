@@ -467,6 +467,7 @@ pub fn parse_tournament_buyin_with_context(
     // Charity tournaments without explicit currency stay UNKNOWN (SharkScope proves e.g. $5/$12 paid buy-ins)
     if lo.contains("freeroll")
         || lo.contains("flipout")
+        || has_cash_drop_outside_tag(&lo)
         || has_word_ci(&lo, "step 0")
         || lo.contains("step0")
     {
@@ -546,6 +547,14 @@ pub fn parse_tournament_buyin_with_context(
     ParsedBuyin::UNKNOWN
 }
 
+/// `true` when `cash drop` appears in the (lower-case) title outside a `[Cash Drops]` / `[Cash Drop]` tag:
+/// then it is the event's own name (a free promo), not a tag appended to a paid event.
+fn has_cash_drop_outside_tag(lo: &str) -> bool {
+    lo.replace("[cash drops]", "")
+        .replace("[cash drop]", "")
+        .contains("cash drop")
+}
+
 fn level_trimmed(s: &str) -> &str {
     let end = [" - Level", " - Table"]
         .iter()
@@ -597,6 +606,7 @@ pub fn detect_tournament_format_canonical(
     if lo.contains("flipout")
         || lo.contains("flip & go")
         || lo.contains("flip&go")
+        || (lo.contains("cash drop") && has_cash_drop_outside_tag(&lo))
         || (lo.contains("cash drop") && {
             // A `[Cash Drops]` tag on a title with its own buy-in is a paid event.
             let pb = parse_tournament_buyin(title);
