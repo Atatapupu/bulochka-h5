@@ -1014,12 +1014,14 @@ fn parse_ipoker_startdate(s: &str) -> Option<i64> {
     }
     let s = s.trim();
     let sep_at = s.find(|c: char| c.is_whitespace() || c == 'T');
-    let (date, rest) = match sep_at {
-        Some(i) => (&s[..i], s[i + 1..].trim()),
-        None => (s, ""),
+    // The separator may be a multibyte blank (no-break space): skip its full length.
+    let sep_char = sep_at.and_then(|i| s[i..].chars().next());
+    let (date, rest) = match (sep_at, sep_char) {
+        (Some(i), Some(c)) => (&s[..i], s[i + c.len_utf8()..].trim()),
+        _ => (s, ""),
     };
     // After `T` the time may carry a fraction and a zone; after a blank it is passed on as is.
-    let (time, offset) = if sep_at.is_some_and(|i| s.as_bytes()[i] == b'T') {
+    let (time, offset) = if sep_char == Some('T') {
         let at = rest.find(|c: char| matches!(c, 'Z' | '+' | '-')).unwrap_or(rest.len());
         let time = rest[..at].split('.').next().unwrap_or("");
         if rest.contains(char::is_whitespace) || time.is_empty() {
