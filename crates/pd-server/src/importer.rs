@@ -2973,6 +2973,10 @@ impl ImportLiveObserver for ImportJobHandle {
     fn on_warning(&self, msg: String) {
         self.add_warning(msg);
     }
+
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.add_warning(msg.to_string());
+    }
 }
 
 pub struct ImportJobManager {
