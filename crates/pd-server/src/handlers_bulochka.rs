@@ -2389,16 +2389,7 @@ pub fn raw_text_looks_like_cash(raw_text: &str) -> bool {
     }
     if let Some(header) = trimmed.lines().find(|l| !l.trim().is_empty()) {
         let h_lo = header.trim().to_ascii_lowercase();
-        if h_lo.contains("cashgame")
-            || h_lo.contains("cash game")
-            || h_lo.contains("go fast")
-            || h_lo.contains("gofast")
-            || h_lo.contains("hold-up")
-            || h_lo.contains("holdup")
-            || h_lo.contains("short track")
-            || h_lo.contains("incognito")
-            || h_lo.contains("fight club")
-        {
+        if h_lo.starts_with("winamax poker - cashgame") {
             return true;
         }
         let has_tour_kw = h_lo.contains("tournament")
@@ -2414,7 +2405,18 @@ pub fn raw_text_looks_like_cash(raw_text: &str) -> bool {
             || h_lo.contains("blast")
             || h_lo.contains("freeroll")
             || h_lo.contains("satellite");
-        if h_lo.contains("escape") && !has_tour_kw {
+        if !has_tour_kw
+            && (h_lo.contains("cashgame")
+                || h_lo.contains("cash game")
+                || h_lo.contains("go fast")
+                || h_lo.contains("gofast")
+                || h_lo.contains("hold-up")
+                || h_lo.contains("holdup")
+                || h_lo.contains("short track")
+                || h_lo.contains("incognito")
+                || h_lo.contains("fight club")
+                || h_lo.contains("escape"))
+        {
             return true;
         }
         if !has_tour_kw {
@@ -3082,11 +3084,22 @@ pub async fn get_hand_bulochka_state(
         };
         if eval_meta.is_none() && dedup_key != 0 {
             if let Ok(store) = state_cl.bulochka_cabinet.lock() {
-                if let Ok(Some(g)) = store.find_global_hand_eval_by_dedup(
-                    dedup_key,
-                    eligibility.hero_nick.as_deref(),
-                    false,
-                ) {
+                // Exact same nick and source ranking as get_hand_badges so badge and modal state match.
+                let best_global = store
+                    .list_global_hand_evals_by_dedup(dedup_key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|r| {
+                        bulochka_nick_matches_strict(
+                            &r.hero_nick,
+                            eligibility.hero_nick.as_deref(),
+                            allow_hero_alias,
+                        )
+                        .map(|tier| (tier, r))
+                    })
+                    .min_by_key(|(tier, r)| (u8::from(r.source != "evaluate"), *tier))
+                    .map(|(_, r)| r);
+                if let Some(g) = best_global {
                     eval_meta = Some(global_eval_to_local_record(
                         &g,
                         hand_uid,
@@ -5798,7 +5811,13 @@ async fn sync_single_upload_inner(
     if let Some(h) = j.get("hands").and_then(|x| x.as_u64()) {
         rec.hands_parsed = h;
     }
-    if let Some(m) = j.get("mistakes").and_then(|x| x.as_u64()) {
+    if let Some(m) = j.get("mistakes").and_then(|x| {
+        x.as_u64().or_else(|| {
+            x.as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
+                .map(|v| v as u64)
+        })
+    }) {
         rec.mistakes_count = m;
     }
     if let Some(ch) = j.get("charged").and_then(|x| x.as_u64()) {
@@ -5813,6 +5832,9 @@ async fn sync_single_upload_inner(
 
     // When `done`, pull all mistakes (both `<10%` and `10-20%`, with bins if supported) into local SQLite cache!
     if rec.status == "done" {
+        let remote_says_zero_mistakes = j.get("mistakes").is_some_and(|x| {
+            x.as_u64() == Some(0) || x.as_f64().is_some_and(|v| v == 0.0)
+        });
         let mut offset = 0usize;
         let mut total_fetched = 0usize;
         let mut fetched_items: Vec<ParsedRemoteMistake> = Vec::new();
@@ -5820,20 +5842,30 @@ async fn sync_single_upload_inner(
             let m_url = format!(
                 "{base_url}/api/v1/uploads/{remote_id}/mistakes?threshold=20&limit=200&offset={offset}&include_bins=1&include_raw=1"
             );
-            let Ok(mr) = state
+            let mr = match state
                 .bulochka_http
                 .get(&m_url)
                 .header("Authorization", format!("Bearer {api_key}"))
                 .send()
                 .await
-            else {
-                break;
+            {
+                Ok(r) => r,
+                Err(_) if remote_says_zero_mistakes => break,
+                Err(e) => return Err(ApiError::internal(format!("mistakes download error: {e}"))),
             };
             if !mr.status().is_success() {
-                break;
+                if remote_says_zero_mistakes {
+                    break;
+                }
+                return Err(ApiError::internal(format!(
+                    "mistakes download failed: HTTP {}",
+                    mr.status().as_u16()
+                )));
             }
-            let Ok(mj) = mr.json::<serde_json::Value>().await else {
-                break;
+            let mj = match mr.json::<serde_json::Value>().await {
+                Ok(v) => v,
+                Err(_) if remote_says_zero_mistakes => break,
+                Err(e) => return Err(ApiError::internal(format!("bad mistakes json: {e}"))),
             };
             let size_lo: Vec<f64> = mj
                 .get("size_lo")
@@ -13358,6 +13390,79 @@ Seat 2: VillainSeat (big blind) showed [Js Qd] and lost";
         .unwrap();
         assert!(villain_badges.badges.is_empty(), "Villain badge lookup must stay empty");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5078_k33_sync_single_upload_errors_on_download_failure_unless_zero_mistakes() {
+        use crate::ServerConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = std::env::temp_dir().join(format!("pd_v5078_k33_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("test.pddb");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        let _ = Database::open_or_create(&db_dir).unwrap();
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("cfg.sqlite")).unwrap();
+        let (_p, db_arc) = state.set_active_db(&db_dir).unwrap();
+
+        let status_body = std::sync::Arc::new(std::sync::Mutex::new(
+            r#"{"status":"done","hands":5,"mistakes":1}"#.to_string(),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_srv = status_body.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..10 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("/mistakes") {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail".to_string()
+                } else {
+                    let b = body_srv.lock().unwrap().clone();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        b
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base_url = format!("http://{addr}");
+
+        // 1. mistakes=1 + HTTP 500 -> MUST fail so upload is retried later
+        let err = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r1")
+            .await
+            .expect_err("failed mistakes download with mistakes=1 must return error");
+        assert!(err.message.contains("500"), "got: {}", err.message);
+
+        // 2. mistakes=0 (int) -> done cleanly even when /mistakes errors
+        *status_body.lock().unwrap() = r#"{"status":"done","hands":5,"mistakes":0}"#.to_string();
+        let rec_int = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r2")
+            .await
+            .expect("mistakes=0 int must finish");
+        assert_eq!(rec_int.mistakes_count, 0);
+
+        // 3. mistakes=0.0 (float) -> done cleanly AND mistakes_count=0!
+        *status_body.lock().unwrap() = r#"{"status":"done","hands":5,"mistakes":0.0}"#.to_string();
+        let rec_flt = sync_single_upload_inner(&state, &db_arc, &base_url, "k", "r3")
+            .await
+            .expect("mistakes=0.0 float must finish cleanly");
+        assert_eq!(rec_flt.mistakes_count, 0);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

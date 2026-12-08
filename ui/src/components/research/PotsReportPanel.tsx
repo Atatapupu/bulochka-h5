@@ -369,7 +369,10 @@ function parseOptNum(raw: string): number | null {
 
 function utcSecToDateStr(ts?: number | null): string {
   if (ts == null || !Number.isFinite(ts) || ts <= 0) return '';
-  return new Date(ts * 1000).toISOString().slice(0, 10);
+  // dateStrToUtcStart/End interpret local calendar days, so format back in local time too.
+  const d = new Date(ts * 1000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function fmtSigned(v: number | null | undefined, digits = 1, suffix = ''): string {
@@ -482,6 +485,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [maxStageX, setMaxStageX] = useState('');
   const [localMinBb, setLocalMinBb] = useState('');
   const [localMaxBb, setLocalMaxBb] = useState('');
+  const [bbKind, setBbKind] = useState<'cash' | 'mtt' | null>(null);
   const [localMinLevel, setLocalMinLevel] = useState('');
   const [localMaxLevel, setLocalMaxLevel] = useState('');
   const [bucketsOpen, setBucketsOpen] = useState(false);
@@ -764,6 +768,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         filter.game_formats.every((gf) => isCashFormatKey(gf))),
     [scopeMatchesResult, result?.summary.is_cash, hasExplicitNonCashFilter, filter?.game_formats]
   );
+  const explicitFormatKind: 'cash' | 'mtt' | null = hasExplicitNonCashFilter
+    ? 'mtt'
+    : filter?.game_formats != null &&
+      filter.game_formats.length > 0 &&
+      filter.game_formats.every((gf) => isCashFormatKey(gf))
+    ? 'cash'
+    : null;
+  const bbMatchesScope =
+    bbKind == null || explicitFormatKind == null || bbKind === explicitFormatKind;
 
   const buildRequestPayload = useCallback(
     (
@@ -805,7 +818,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       if (filterPatch?.clearBb) {
         delete mergedFilter.min_bb;
         delete mergedFilter.max_bb;
-      } else if (localMinBb.trim() !== '' || localMaxBb.trim() !== '') {
+      } else if (bbMatchesScope && (localMinBb.trim() !== '' || localMaxBb.trim() !== '')) {
         const lo = parseOptNum(localMinBb);
         const hi = parseOptNum(localMaxBb);
         const loOk = lo != null && lo > 0 ? lo : null;
@@ -882,6 +895,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       positions,
       onlyHoleCards,
       isCashOnlyScope,
+      bbMatchesScope,
       localBuyinMin,
       localBuyinMax,
       localUnknownBuyin,
@@ -1218,6 +1232,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       const savedMaxStage = p.max_stage_x != null ? String(p.max_stage_x) : '';
       setLocalMinBb(savedMinBb);
       setLocalMaxBb(savedMaxBb);
+      setBbKind(null);
       setLocalMinLevel(savedMinLvl);
       setLocalMaxLevel(savedMaxLvl);
       setMinStageX(savedMinStage);
@@ -1373,6 +1388,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     setLocalUnknownBuyin(false);
     setLocalMinBb('');
     setLocalMaxBb('');
+    setBbKind(null);
     setLocalMinLevel('');
     setLocalMaxLevel('');
     setMinStageX('');
@@ -1767,7 +1783,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     if (minStack || maxStack) n++;
     if (!isCashOnlyScope && (localBuyinMin || localBuyinMax || localUnknownBuyin)) n++;
     if (!isCashOnlyScope && (minStageX || maxStageX)) n++;
-    if (localMinBb || localMaxBb) n++;
+    if (bbMatchesScope && (localMinBb || localMaxBb)) n++;
     if (!isCashOnlyScope && (localMinLevel || localMaxLevel)) n++;
     if (minPot || maxPot) n++;
     if (minWon || minLost || minAbsNet) n++;
@@ -1789,6 +1805,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     minStack,
     maxStack,
     isCashOnlyScope,
+    bbMatchesScope,
     localBuyinMin,
     localBuyinMax,
     localUnknownBuyin,
@@ -2675,7 +2692,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   },
                 });
               }
-              if (localMinBb.trim() !== '' || localMaxBb.trim() !== '') {
+              if (bbMatchesScope && (localMinBb.trim() !== '' || localMaxBb.trim() !== '')) {
                 const pfx = isCashOnlyScope ? '$' : '';
                 const lbl =
                   localMinBb.trim() && localMaxBb.trim()
@@ -2689,6 +2706,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                   onRemove: () => {
                     setLocalMinBb('');
                     setLocalMaxBb('');
+                    setBbKind(null);
                     setActiveQuick('custom');
                     void runReport(buildRequestPayload(undefined, undefined, { clearBb: true }));
                   },
@@ -2903,7 +2921,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           {configOpen ? (() => {
             const effectiveStageMode: 'stage_x' | 'bb' | 'level' = isCashOnlyScope ? 'bb' : stageMode;
             const hasStageX = Boolean(minStageX.trim() || maxStageX.trim());
-            const hasBbFilter = Boolean(localMinBb.trim() || localMaxBb.trim());
+            const hasBbFilter =
+              bbMatchesScope && Boolean(localMinBb.trim() || localMaxBb.trim());
             const hasLevelFilter = Boolean(localMinLevel.trim() || localMaxLevel.trim());
             const hasCustomEdges =
               stackEdgesText.trim() !== DEFAULT_STACK_EDGES ||
@@ -2942,13 +2961,17 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               effectiveStageMode === 'stage_x'
                 ? minStageX
                 : effectiveStageMode === 'bb'
-                ? localMinBb
+                ? bbMatchesScope
+                  ? localMinBb
+                  : ''
                 : localMinLevel;
             const curStageMax =
               effectiveStageMode === 'stage_x'
                 ? maxStageX
                 : effectiveStageMode === 'bb'
-                ? localMaxBb
+                ? bbMatchesScope
+                  ? localMaxBb
+                  : ''
                 : localMaxLevel;
 
             const setStageRange = (nextMin: string, nextMax: string) => {
@@ -2958,6 +2981,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
               } else if (effectiveStageMode === 'bb') {
                 setLocalMinBb(nextMin);
                 setLocalMaxBb(nextMax);
+                setBbKind(explicitFormatKind);
               } else {
                 setLocalMinLevel(nextMin);
                 setLocalMaxLevel(nextMax);
@@ -3895,7 +3919,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         );
                         const showTourneyPlayerCol =
                           subject.kind === 'alias' || subject.kind === 'all' || distinctPlayers.size > 1;
-                        const qTourney = mttSearch.trim().toLowerCase();
+                        const qTourney = rawTourneys.length > 10 ? mttSearch.trim().toLowerCase() : '';
                         const filteredTourneys = qTourney
                           ? rawTourneys.filter((t) => {
                               const title = (t.title ?? '').toLowerCase();

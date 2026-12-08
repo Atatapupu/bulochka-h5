@@ -662,6 +662,39 @@ fn resolve_script_timeout_secs(timeout_secs: Option<u64>) -> u64 {
         .clamp(1, MAX_SCRIPT_TIMEOUT_SECS)
 }
 
+fn collect_new_runs_since(
+    db: &pd_storage::Database,
+    prev_max_id: i64,
+    norm_target_folder: Option<&str>,
+) -> ApiResult<Vec<ResearchRunSummaryDto>> {
+    const PAGE: usize = 50;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let latest = db.list_research_runs(None, PAGE, offset)?;
+        let page_len = latest.len();
+        let mut reached_old = false;
+        for mut r in latest {
+            if r.run_id > prev_max_id {
+                if let Some(fld) = norm_target_folder {
+                    if r.folder.is_empty() {
+                        let _ = db.set_research_run_folder(r.run_id, fld);
+                        r.folder = fld.to_string();
+                    }
+                }
+                out.push(to_summary(r));
+            } else {
+                reached_old = true;
+            }
+        }
+        if reached_old || page_len < PAGE {
+            break;
+        }
+        offset += PAGE;
+    }
+    Ok(out)
+}
+
 async fn execute_python_research_script(
     state: &Arc<AppState>,
     script_path: PathBuf,
@@ -755,20 +788,7 @@ async fn execute_python_research_script(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let latest = db.list_research_runs(None, 50, 0)?;
-        let mut out = Vec::new();
-        for mut r in latest {
-            if r.run_id > prev_max_id {
-                if let Some(ref fld) = norm_target_folder {
-                    if r.folder.is_empty() {
-                        let _ = db.set_research_run_folder(r.run_id, fld);
-                        r.folder = fld.clone();
-                    }
-                }
-                out.push(to_summary(r));
-            }
-        }
-        Ok(out)
+        collect_new_runs_since(&db, prev_max_id, norm_target_folder.as_deref())
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1953,8 +1973,11 @@ fn mtt_entries_cache_key(
     db_sig: &str,
     subject: &pd_stats::Subject,
     filter: &pd_stats::QueryFilter,
+    min_stage_x: Option<f64>,
+    max_stage_x: Option<f64>,
 ) -> String {
-    serde_json::to_string(&(db_path_str, db_sig, subject, filter)).unwrap_or_default()
+    serde_json::to_string(&(db_path_str, db_sig, subject, filter, min_stage_x, max_stage_x))
+        .unwrap_or_default()
 }
 
 pub async fn compute_pots_report(
@@ -2037,7 +2060,14 @@ pub async fn compute_pots_report(
             let db_sig = db.db_snapshot_sig();
             state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
             let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-            let mtt_key = mtt_entries_cache_key(&db_path_str, &db_sig, &subject, &spec.filter);
+            let mtt_key = mtt_entries_cache_key(
+                &db_path_str,
+                &db_sig,
+                &subject,
+                &spec.filter,
+                spec.min_stage_x,
+                spec.max_stage_x,
+            );
             let cached_mtt = state_cl
                 .mtt_entries_cache
                 .lock()
@@ -2539,5 +2569,24 @@ mod tests {
         assert_eq!(resolve_script_timeout_secs(Some(0)), 1);
         assert_eq!(resolve_script_timeout_secs(Some(900)), 900);
         assert_eq!(resolve_script_timeout_secs(Some(99_999)), 14_400);
+    }
+
+    #[test]
+    fn v5078_k31_collect_new_runs_pages_beyond_50_runs() {
+        let dir = std::env::temp_dir().join(format!("pd_v5078_k31_{}.pddb", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = pd_storage::Database::open_or_create(&dir).unwrap();
+        let base = db
+            .create_research_run("old", "script", "old.py", "", "{}", "{}")
+            .unwrap();
+        for i in 1..=65 {
+            db.create_research_run(&format!("run_{i}"), "script", "bulk.py", "", "{}", "{}")
+                .unwrap();
+        }
+        let got = super::collect_new_runs_since(&db, base.run_id, Some("BatchFolder")).unwrap();
+        assert_eq!(got.len(), 65, "all 65 newly created runs must be collected across pages");
+        assert!(got.iter().all(|r| r.folder == "BatchFolder"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

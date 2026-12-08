@@ -935,6 +935,13 @@ fn build_ipoker_hand(
         return Err(QuarantineReason::TooFewSeats);
     }
 
+    let Some(timestamp_utc) = parse_ipoker_startdate(&game.startdate) else {
+        return Err(QuarantineReason::ParseError(format!(
+            "ipoker: unreadable startdate '{}'",
+            game.startdate
+        )));
+    };
+
     let table_max = session.table_size.max(seats.len() as u8);
     let table_name = if !session.table_name.is_empty() {
         session.table_name.clone()
@@ -968,7 +975,7 @@ fn build_ipoker_hand(
         currency,
         table_max,
         button_seat,
-        timestamp_utc: parse_timestamp_utc(&game.startdate),
+        timestamp_utc,
         sb_units: game.sb,
         bb_units: game.bb,
         ante_units,
@@ -993,6 +1000,77 @@ fn build_ipoker_hand(
         boards,
         raw_text: game.raw_snippet,
     })
+}
+
+/// Parse an iPoker `<startdate>`: `YYYY-MM-DD HH:MM:SS` (also `/`), `MM-DD-YYYY` / `DD-MM-YYYY`
+/// (with `> 12` disambiguation, defaulting to `MM-DD-YYYY`), ISO `YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]`,
+/// or a bare date (`00:00:00 UTC`). Returns `None` when unreadable instead of epoch 0.
+fn parse_ipoker_startdate(s: &str) -> Option<i64> {
+    let ts = parse_timestamp_utc(s);
+    if ts != 0 {
+        return Some(ts);
+    }
+    let s = s.trim();
+    let sep_at = s.find(|c: char| c.is_whitespace() || c == 'T');
+    let sep_char = sep_at.and_then(|i| s[i..].chars().next());
+    let (date, rest) = match (sep_at, sep_char) {
+        (Some(i), Some(c)) => (&s[..i], s[i + c.len_utf8()..].trim()),
+        _ => (s, ""),
+    };
+    let (time, offset) = if sep_char == Some('T') {
+        let at = rest
+            .find(|c: char| matches!(c, 'Z' | '+' | '-'))
+            .unwrap_or(rest.len());
+        let time = rest[..at].split('.').next().unwrap_or("");
+        if rest.contains(char::is_whitespace) || time.is_empty() {
+            return None;
+        }
+        let zone = &rest[at..];
+        let offset = match zone {
+            "" | "Z" => 0,
+            _ => {
+                let sign = if zone.starts_with('-') { -1 } else { 1 };
+                let digits = zone.get(1..)?.replace(':', "");
+                if !(digits.len() == 2 || digits.len() == 4)
+                    || !digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return None;
+                }
+                let h: i64 = digits[..2].parse().ok()?;
+                let m: i64 = if digits.len() == 4 {
+                    digits[2..].parse().ok()?
+                } else {
+                    0
+                };
+                if h > 14 || m > 59 {
+                    return None;
+                }
+                sign * (h * 3600 + m * 60)
+            }
+        };
+        (time, offset)
+    } else {
+        (rest, 0)
+    };
+    let time = if time.is_empty() { "00:00:00" } else { time };
+    let sep = if date.contains('-') { '-' } else { '/' };
+    let mut f = date.split(sep);
+    let (Some(a), Some(b), Some(c), None) = (f.next(), f.next(), f.next(), f.next()) else {
+        return None;
+    };
+    let ymd = if a.len() == 4 && b.len() == 2 && c.len() == 2 {
+        format!("{a}-{b}-{c}")
+    } else if a.len() == 2 && b.len() == 2 && c.len() == 4 {
+        let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+        let (month, day) = if a > 12 { (b, a) } else { (a, b) };
+        format!("{c}-{month:02}-{day:02}")
+    } else {
+        return None;
+    };
+    match parse_timestamp_utc(&format!("{ymd} {time}")) {
+        0 => None,
+        t => Some(t - offset),
+    }
 }
 
 /// Parse Hold'em Manager 3 (HM3) exported iPoker text hand history (`GAME #<id> Version:...`).

@@ -5,7 +5,10 @@ use std::borrow::Cow;
 
 use crate::group_a::ps_common::{parse_ps_seat_line, parse_ps_table_line};
 use crate::group_b::common::parse_timestamp_utc;
-use pd_model::{compute_tournament_hash, hand_flags, parse_units, Currency, GameFormat, HandRec, Room};
+use pd_model::{
+    compute_tournament_hash, hand_flags, parse_units, Currency, GameFormat, HandRec, Room,
+    UNIT_SCALE,
+};
 use serde::{Deserialize, Serialize};
 
 /// Parsed tournament buy-in metadata.
@@ -47,7 +50,7 @@ pub fn currency_from_code(s: &str) -> Currency {
         "USDT" | "CPCC" | "₮" => Currency::Usdt,
         "EUR" | "€" => Currency::Eur,
         "GBP" | "£" => Currency::Gbp,
-        "CNY" | "RMB" | "JPY" | "¥" => Currency::Cny,
+        "CNY" | "RMB" | "¥" => Currency::Cny,
         "CAD" | "C$" | "CA$" => Currency::Cad,
         "BRL" | "R$" => Currency::Brl,
         "RUB" | "RUR" | "₽" => Currency::Rub,
@@ -88,7 +91,7 @@ fn detect_iso_currency(s: &str) -> Option<Currency> {
     let up = s.to_ascii_uppercase();
     if up.contains("USDT") || up.contains("CPCC") {
         Some(Currency::Usdt)
-    } else if has_word_ci(&up, "CNY") || has_word_ci(&up, "RMB") || has_word_ci(&up, "JPY") {
+    } else if has_word_ci(&up, "CNY") || has_word_ci(&up, "RMB") {
         Some(Currency::Cny)
     } else if has_word_ci(&up, "EUR") {
         Some(Currency::Eur)
@@ -144,12 +147,50 @@ fn token_has_currency_marker(tok: &str) -> bool {
         || lo == "gbp"
         || lo == "cny"
         || lo == "rmb"
-        || lo == "jpy"
         || lo == "cad"
         || lo == "brl"
         || lo == "rub"
         || lo == "usdt"
         || lo == "cpcc"
+}
+
+#[inline]
+fn is_unsupported_iso_code(code: &str) -> bool {
+    matches!(
+        code.to_ascii_uppercase().as_str(),
+        "AUD"
+            | "MXN"
+            | "INR"
+            | "SEK"
+            | "NOK"
+            | "DKK"
+            | "PLN"
+            | "CHF"
+            | "CZK"
+            | "HUF"
+            | "RON"
+            | "BGN"
+            | "UAH"
+            | "KZT"
+            | "KRW"
+            | "NZD"
+            | "HKD"
+            | "SGD"
+            | "ZAR"
+            | "JPY"
+    )
+}
+
+#[inline]
+fn has_glued_unsupported_iso(clean_tok: &str) -> bool {
+    let b = clean_tok.as_bytes();
+    if b.len() < 4 {
+        return false;
+    }
+    let tail = &b[b.len() - 3..];
+    b[b.len() - 4].is_ascii_digit()
+        && tail.iter().all(|c| c.is_ascii_alphabetic())
+        && std::str::from_utf8(tail).is_ok_and(is_unsupported_iso_code)
 }
 
 #[inline]
@@ -266,27 +307,40 @@ fn clean_amount_token(tok: &str) -> &str {
     tok.trim_matches(|c: char| matches!(c, ',' | ')' | '(' | '[' | ']' | ':' | '"' | '\''))
 }
 
+#[derive(Clone, Copy)]
+enum AmountParse {
+    Matched(ParsedBuyin),
+    UnsupportedCurrency,
+    None,
+}
+
 fn parse_additive_sequence(
     toks: &[&str],
     default_cur: Currency,
     allow_bare_numbers: bool,
-) -> Option<ParsedBuyin> {
+) -> AmountParse {
     // 1. Check glued tokens containing '+' (`$4.90+$4.90+$1.20`, `9€+9€+2€`, `10+1`)
     for (idx, &raw_tok) in toks.iter().enumerate() {
         let clean = clean_amount_token(raw_tok);
         if !clean.contains('+') || clean.starts_with('+') || clean.ends_with('+') {
             continue;
         }
-        let parts_str: Vec<&str> = clean.split('+').collect();
+        let next_tok = toks.get(idx + 1).map(|t| clean_amount_token(t));
+        let next_unsupported = next_tok.is_some_and(is_unsupported_iso_code);
+        let glued_unsupported = has_glued_unsupported_iso(clean);
+        let trimmed_clean = if glued_unsupported {
+            &clean[..clean.len() - 3]
+        } else {
+            clean
+        };
+        let parts_str: Vec<&str> = trimmed_clean.split('+').collect();
         if !(parts_str.len() == 2 || parts_str.len() == 3) {
             continue;
         }
-        let next_is_iso = toks
-            .get(idx + 1)
-            .and_then(|t| detect_iso_currency(clean_amount_token(t)))
-            .is_some();
-        let has_cur = parts_str.iter().any(|p| token_has_currency_marker(p)) || next_is_iso;
-        if !has_cur && !allow_bare_numbers {
+        let next_is_iso = next_tok.and_then(detect_iso_currency).is_some();
+        let has_sym = parts_str.iter().any(|p| token_has_currency_marker(p));
+        let has_cur = has_sym || next_is_iso;
+        if !has_cur && !allow_bare_numbers && !(next_unsupported || glued_unsupported) {
             continue;
         }
         let parsed: Vec<i64> = parts_str
@@ -294,6 +348,12 @@ fn parse_additive_sequence(
             .filter_map(|p| parse_units(p).map(|u| u / 100))
             .collect();
         if parsed.len() == parts_str.len() && parsed.iter().all(|&v| v >= 0) {
+            if (has_sym || allow_bare_numbers) && (next_unsupported || glued_unsupported) {
+                return AmountParse::UnsupportedCurrency;
+            }
+            if !has_cur && !allow_bare_numbers {
+                continue;
+            }
             let sum: i64 = parsed.iter().sum();
             let bounty = if parsed.len() == 3 {
                 if parsed[0] == parsed[2] && parsed[1] < parsed[0] {
@@ -304,12 +364,10 @@ fn parse_additive_sequence(
             } else {
                 0
             };
-            let iso = toks
-                .get(idx + 1)
-                .and_then(|t| detect_iso_currency(clean_amount_token(t)));
+            let iso = next_tok.and_then(detect_iso_currency);
             let sym = parts_str.iter().find_map(|p| detect_symbol_currency(p));
             let cur = resolve_buyin_currency(iso, sym, default_cur);
-            return Some(ParsedBuyin {
+            return AmountParse::Matched(ParsedBuyin {
                 buyin_cents: sum as i32,
                 bounty_pool_cents: bounty as i32,
                 currency: if cur == Currency::Chips && default_cur == Currency::Chips {
@@ -336,17 +394,24 @@ fn parse_additive_sequence(
                 parts_str.push(clean_amount_token(toks[end + 2]));
                 end += 2;
             }
-            let next_is_iso = toks
-                .get(end + 1)
-                .and_then(|t| detect_iso_currency(clean_amount_token(t)))
-                .is_some();
-            let has_cur = parts_str.iter().any(|p| token_has_currency_marker(p)) || next_is_iso;
-            if has_cur || allow_bare_numbers {
+            let next_tok = toks.get(end + 1).map(|t| clean_amount_token(t));
+            let next_unsupported = next_tok.is_some_and(is_unsupported_iso_code);
+            let next_is_iso = next_tok.and_then(detect_iso_currency).is_some();
+            let has_sym = parts_str.iter().any(|p| token_has_currency_marker(p));
+            let has_cur = has_sym || next_is_iso;
+            if has_cur || allow_bare_numbers || next_unsupported {
                 let parsed: Vec<i64> = parts_str
                     .iter()
                     .filter_map(|p| parse_units(p).map(|u| u / 100))
                     .collect();
                 if parsed.len() == parts_str.len() && parsed.iter().all(|&v| v >= 0) {
+                    if (has_sym || allow_bare_numbers) && next_unsupported {
+                        return AmountParse::UnsupportedCurrency;
+                    }
+                    if !has_cur && !allow_bare_numbers {
+                        i += 1;
+                        continue;
+                    }
                     let sum: i64 = parsed.iter().sum();
                     let bounty = if parsed.len() == 3 {
                         if parsed[0] == parsed[2] && parsed[1] < parsed[0] {
@@ -357,12 +422,10 @@ fn parse_additive_sequence(
                     } else {
                         0
                     };
-                    let iso = toks
-                        .get(end + 1)
-                        .and_then(|t| detect_iso_currency(clean_amount_token(t)));
+                    let iso = next_tok.and_then(detect_iso_currency);
                     let sym = parts_str.iter().find_map(|p| detect_symbol_currency(p));
                     let cur = resolve_buyin_currency(iso, sym, default_cur);
-                    return Some(ParsedBuyin {
+                    return AmountParse::Matched(ParsedBuyin {
                         buyin_cents: sum as i32,
                         bounty_pool_cents: bounty as i32,
                         currency: cur,
@@ -374,14 +437,14 @@ fn parse_additive_sequence(
         i += 1;
     }
 
-    None
+    AmountParse::None
 }
 
 fn parse_single_amount(
     toks: &[&str],
     default_cur: Currency,
     allow_bare_numbers: bool,
-) -> Option<ParsedBuyin> {
+) -> AmountParse {
     for (idx, &raw_tok) in toks.iter().enumerate() {
         if idx > 0 && toks[idx - 1].eq_ignore_ascii_case("to") {
             continue;
@@ -393,13 +456,19 @@ fn parse_single_amount(
         if clean.is_empty() || clean.starts_with('+') || clean.starts_with('#') {
             continue;
         }
-        if clean.ends_with('K')
-            || clean.ends_with('k')
-            || clean.ends_with('M')
-            || clean.ends_with('m')
+        let glued_unsupported = has_glued_unsupported_iso(clean);
+        let numeric_clean = if glued_unsupported {
+            &clean[..clean.len() - 3]
+        } else {
+            clean
+        };
+        if numeric_clean.ends_with('K')
+            || numeric_clean.ends_with('k')
+            || numeric_clean.ends_with('M')
+            || numeric_clean.ends_with('m')
         {
             // Reject `$250K`, `$10M`, `$1.5M` guarantee tokens
-            let prefix = &clean[..clean.len() - 1];
+            let prefix = &numeric_clean[..numeric_clean.len() - 1];
             if prefix.chars().any(|c| c.is_ascii_digit()) {
                 continue;
             }
@@ -410,22 +479,27 @@ fn parse_single_amount(
             }
         }
 
-        let sym_cur = detect_symbol_currency(clean);
-        let next_iso = toks
-            .get(idx + 1)
-            .and_then(|t| detect_iso_currency(clean_amount_token(t)));
+        let sym_cur = detect_symbol_currency(numeric_clean);
+        let next_tok = toks.get(idx + 1).map(|t| clean_amount_token(t));
+        let next_unsupported = next_tok.is_some_and(is_unsupported_iso_code);
+        let next_iso = next_tok.and_then(detect_iso_currency);
+        if (sym_cur.is_some() || allow_bare_numbers) && (next_unsupported || glued_unsupported) {
+            if parse_units(numeric_clean).is_some_and(|u| u >= 0) {
+                return AmountParse::UnsupportedCurrency;
+            }
+        }
         if sym_cur.is_none() && next_iso.is_none() && !allow_bare_numbers {
             continue;
         }
         // Avoid catching raw title numbers (`12-M:`, `108` without currency unless `allow_bare_numbers`)
-        if let Some(u) = parse_units(clean) {
+        if let Some(u) = parse_units(numeric_clean) {
             if u >= 0 {
                 let cents = (u / 100) as i32;
                 let cur = resolve_buyin_currency(next_iso, sym_cur, default_cur);
                 if cents == 0 && sym_cur.is_none() && !allow_bare_numbers {
                     continue;
                 }
-                return Some(ParsedBuyin {
+                return AmountParse::Matched(ParsedBuyin {
                     buyin_cents: cents,
                     bounty_pool_cents: 0,
                     currency: cur,
@@ -434,7 +508,316 @@ fn parse_single_amount(
             }
         }
     }
+    AmountParse::None
+}
+
+/// True when `cash drop` appears in the (lower-case) title outside a `[Cash Drops]` / `[Cash Drop]` tag:
+/// then it is the event's own free promo name, not a tag appended to a paid event.
+fn has_cash_drop_outside_tag(lo: &str) -> bool {
+    lo.replace("[cash drops]", "")
+        .replace("[cash drop]", "")
+        .contains("cash drop")
+}
+
+fn has_free_event_marker(lo: &str) -> bool {
+    lo.contains("freeroll")
+        || lo.contains("flipout")
+        || has_cash_drop_outside_tag(lo)
+        || has_word_ci(lo, "step 0")
+        || lo.contains("step0")
+}
+
+fn is_amount_token_for_guarantee(t: &str, require_marker_or_km: bool) -> bool {
+    let clean = clean_amount_token(t);
+    if clean.is_empty()
+        || clean.starts_with('+')
+        || clean.starts_with('#')
+        || !clean.chars().any(|c| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let starts_ok = clean.starts_with(|c: char| c.is_ascii_digit())
+        || detect_symbol_currency(clean).is_some();
+    if !starts_ok {
+        return false;
+    }
+    if !require_marker_or_km {
+        return true;
+    }
+    let has_km = matches!(clean.as_bytes().last(), Some(b'k' | b'K' | b'm' | b'M'))
+        && clean[..clean.len() - 1].chars().any(|c| c.is_ascii_digit());
+    token_has_currency_marker(clean) || has_km
+}
+
+fn parse_guarantee_or_buyin_single_units(t: &str, require_marker_or_km: bool) -> Option<i64> {
+    if !is_amount_token_for_guarantee(t, require_marker_or_km) {
+        return None;
+    }
+    let clean = clean_amount_token(t);
+    if clean.contains('+') && !clean.starts_with('+') && !clean.ends_with('+') {
+        let mut sum = 0i64;
+        for part in clean.split('+') {
+            sum = sum.saturating_add(parse_units(part)?);
+        }
+        return Some(sum);
+    }
+    if let Some(&last) = clean.as_bytes().last() {
+        if matches!(last, b'k' | b'K' | b'm' | b'M') {
+            let mult: f64 = if matches!(last, b'k' | b'K') {
+                1_000.0
+            } else {
+                1_000_000.0
+            };
+            let mut prefix = clean[..clean.len() - 1].trim();
+            for pfx in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
+                if prefix.len() > pfx.len()
+                    && prefix
+                        .get(..pfx.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(pfx))
+                {
+                    prefix = &prefix[pfx.len()..];
+                    break;
+                }
+            }
+            let prefix = prefix.trim_start_matches(|c: char| {
+                matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')
+            });
+            let valid_num = !prefix.is_empty()
+                && prefix.chars().any(|c| c.is_ascii_digit())
+                && prefix
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c == ',' || c == '.')
+                && prefix.bytes().filter(|&b| b == b'.').count() <= 1;
+            if valid_num {
+                let stripped: String = prefix.chars().filter(|&c| c != ',').collect();
+                if let Ok(v) = stripped.parse::<f64>() {
+                    if v.is_finite() && v >= 0.0 {
+                        return Some((v * mult * (UNIT_SCALE as f64)).round() as i64);
+                    }
+                }
+            }
+            return None;
+        }
+    }
+    parse_units(clean)
+}
+
+fn parse_amount_ending_at(toks: &[&str], keep: &[bool], end_idx: usize) -> Option<(usize, i64, bool)> {
+    if end_idx >= 5
+        && keep[end_idx - 5..end_idx].iter().all(|&k| k)
+        && toks[end_idx - 4] == "+"
+        && toks[end_idx - 2] == "+"
+    {
+        if let (Some(a), Some(b), Some(c)) = (
+            parse_guarantee_or_buyin_single_units(toks[end_idx - 5], false),
+            parse_guarantee_or_buyin_single_units(toks[end_idx - 3], false),
+            parse_guarantee_or_buyin_single_units(toks[end_idx - 1], false),
+        ) {
+            return Some((end_idx - 5, a.saturating_add(b).saturating_add(c), true));
+        }
+    }
+    if end_idx >= 3
+        && keep[end_idx - 3..end_idx].iter().all(|&k| k)
+        && toks[end_idx - 2] == "+"
+    {
+        if let (Some(a), Some(b)) = (
+            parse_guarantee_or_buyin_single_units(toks[end_idx - 3], false),
+            parse_guarantee_or_buyin_single_units(toks[end_idx - 1], false),
+        ) {
+            return Some((end_idx - 3, a.saturating_add(b), true));
+        }
+    }
+    if end_idx >= 1 && keep[end_idx - 1] {
+        let is_add = clean_amount_token(toks[end_idx - 1]).contains('+');
+        if let Some(a) = parse_guarantee_or_buyin_single_units(toks[end_idx - 1], true) {
+            return Some((end_idx - 1, a, is_add));
+        }
+    }
     None
+}
+
+fn parse_amount_starting_at(toks: &[&str], keep: &[bool], start_idx: usize) -> Option<(usize, i64)> {
+    if start_idx + 4 < toks.len()
+        && keep[start_idx..start_idx + 5].iter().all(|&k| k)
+        && toks[start_idx + 1] == "+"
+        && toks[start_idx + 3] == "+"
+    {
+        if let (Some(a), Some(b), Some(c)) = (
+            parse_guarantee_or_buyin_single_units(toks[start_idx], false),
+            parse_guarantee_or_buyin_single_units(toks[start_idx + 2], false),
+            parse_guarantee_or_buyin_single_units(toks[start_idx + 4], false),
+        ) {
+            return Some((start_idx + 5, a.saturating_add(b).saturating_add(c)));
+        }
+    }
+    if start_idx + 2 < toks.len()
+        && keep[start_idx..start_idx + 3].iter().all(|&k| k)
+        && toks[start_idx + 1] == "+"
+    {
+        if let (Some(a), Some(b)) = (
+            parse_guarantee_or_buyin_single_units(toks[start_idx], false),
+            parse_guarantee_or_buyin_single_units(toks[start_idx + 2], false),
+        ) {
+            return Some((start_idx + 3, a.saturating_add(b)));
+        }
+    }
+    if start_idx < toks.len() && keep[start_idx] {
+        let has_next_iso = start_idx + 1 < toks.len()
+            && keep[start_idx + 1]
+            && {
+                let code = clean_amount_token(toks[start_idx + 1]);
+                detect_iso_currency(code).is_some() || is_unsupported_iso_code(code)
+            };
+        if let Some(a) = parse_guarantee_or_buyin_single_units(toks[start_idx], !has_next_iso) {
+            let end_idx = if has_next_iso { start_idx + 2 } else { start_idx + 1 };
+            return Some((end_idx, a));
+        }
+    }
+    None
+}
+
+fn guarantee_phrase_len(toks: &[&str], keep: &[bool], i: usize) -> Option<usize> {
+    if i >= toks.len() || !keep[i] {
+        return None;
+    }
+    let norm = |idx: usize| -> String {
+        toks[idx]
+            .trim_matches(|c: char| matches!(c, ',' | ')' | '(' | '[' | ']' | ':' | '.' | '!' | '-' | '–'))
+            .to_ascii_lowercase()
+    };
+    let w0 = norm(i);
+    if i + 1 < toks.len() && keep[i + 1] {
+        let w1 = norm(i + 1);
+        if matches!(
+            (w0.as_str(), w1.as_str()),
+            ("prize", "pool") | ("prize", "money") | ("guaranteed", "prize")
+        ) {
+            return Some(2);
+        }
+    }
+    if matches!(
+        w0.as_str(),
+        "guarantee" | "guaranteed" | "gtd" | "prizepool"
+    ) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// Remove the guarantee/prize-pool amount around `Guarantee` / `Guaranteed` / `Gtd` /
+/// `Prize Pool` / `Prize Money` / `Guaranteed Prize` regardless of word order: when amounts
+/// appear on both sides, drop the larger amount (leaving the true buy-in); when on one side only,
+/// drop that guarantee phrase and amount.
+fn strip_guarantee_amounts<'a>(toks: &[&'a str]) -> Vec<&'a str> {
+    let mut keep = vec![true; toks.len()];
+    let mut i = 0usize;
+    while i < toks.len() {
+        if !keep[i] {
+            i += 1;
+            continue;
+        }
+        let Some(kw_len) = guarantee_phrase_len(toks, &keep, i) else {
+            i += 1;
+            continue;
+        };
+        let kw_end = i + kw_len;
+        let after_conn = if kw_end < toks.len() && keep[kw_end] {
+            let conn = toks[kw_end].trim_matches(|c: char| matches!(c, ',' | ':' | '.' | '-' | '–'));
+            if conn.is_empty() || conn.eq_ignore_ascii_case("of") {
+                kw_end + 1
+            } else {
+                kw_end
+            }
+        } else {
+            kw_end
+        };
+        let left = parse_amount_ending_at(toks, &keep, i);
+        let right = parse_amount_starting_at(toks, &keep, after_conn);
+        match (left, right) {
+            (Some((ls, lval, _)), Some((re, rval))) => {
+                if lval >= rval {
+                    for slot in &mut keep[ls..after_conn.min(toks.len())] {
+                        *slot = false;
+                    }
+                    i = after_conn;
+                    continue;
+                } else {
+                    for slot in &mut keep[i..re] {
+                        *slot = false;
+                    }
+                    i = re;
+                    continue;
+                }
+            }
+            (Some((ls, _, is_add)), None) => {
+                if !is_add {
+                    for slot in &mut keep[ls..kw_end] {
+                        *slot = false;
+                    }
+                }
+            }
+            (None, Some((re, _))) => {
+                for slot in &mut keep[i..re] {
+                    *slot = false;
+                }
+                i = re;
+                continue;
+            }
+            (None, None) => {}
+        }
+        i = kw_end;
+    }
+    toks.iter()
+        .enumerate()
+        .filter_map(|(idx, &t)| keep[idx].then_some(t))
+        .collect()
+}
+
+fn level_trimmed(s: &str) -> &str {
+    let end = [" - Level", " - Table"]
+        .iter()
+        .filter_map(|pat| s.find(pat))
+        .min()
+        .unwrap_or(s.len());
+    s[..end].trim()
+}
+
+fn is_satellite_title(lo: &str, title: &str, before_target: &str) -> bool {
+    if lo.contains("satellite")
+        || lo.contains("qualifier")
+        || lo.contains("mega to ")
+        || lo.contains("mega step")
+        || lo.contains("step to ")
+        || lo.contains("sat to ")
+        || lo.contains("sat_to")
+        || lo.contains("sub-sat")
+        || lo.contains("ticket to ")
+        || lo.contains("tickets to ")
+        || lo.contains("seat to ")
+        || lo.contains("seats to ")
+        || has_step_digit(lo)
+        || title.contains("Сателлит")
+        || title.contains("сателлит")
+        || title.contains("Степ ")
+        || title.contains("степ ")
+    {
+        return true;
+    }
+    let rest = title[before_target.len()..].trim_start();
+    let rest = rest.split_once(char::is_whitespace).map_or("", |(_, r)| r);
+    rest.split_whitespace().next().map_or(true, |t| {
+        t.chars().any(|c| c.is_ascii_digit()) || detect_symbol_currency(t).is_some()
+    })
+}
+
+fn game_word_fallback_blocked(full: &str) -> bool {
+    let lo = full.to_ascii_lowercase();
+    if has_free_event_marker(&lo) || lo.contains("free roll") {
+        return true;
+    }
+    let (before_target, has_target) = split_before_satellite_target(full);
+    has_target && is_satellite_title(&lo, full, before_target)
 }
 
 /// Parse tournament buy-in, PKO bounty component, currency, and known flag from a header or title string.
@@ -464,12 +847,7 @@ pub fn parse_tournament_buyin_with_context(
 
     // Explicit free / flipout tournaments (`known = true, buyin_cents = 0`)
     // Charity tournaments without explicit currency stay UNKNOWN (SharkScope proves e.g. $5/$12 paid buy-ins)
-    if lo.contains("freeroll")
-        || lo.contains("flipout")
-        || lo.contains("cash drop")
-        || has_word_ci(&lo, "step 0")
-        || lo.contains("step0")
-    {
+    if has_free_event_marker(&lo) {
         return ParsedBuyin {
             buyin_cents: 0,
             bounty_pool_cents: 0,
@@ -484,28 +862,80 @@ pub fn parse_tournament_buyin_with_context(
 
     // For satellites (`... to ...` / `... к ...`), ONLY parse the buy-in BEFORE `" to "` / `" к "`
     // so target tournament prices (`MEGA to $525 Bounty Hunters`) never leak into the satellite's buy-in.
-    let (candidate_slice, is_satellite_target) = split_before_satellite_target(trimmed);
-    let toks: Vec<&str> = candidate_slice.split_whitespace().collect();
-
-    if let Some(mut res) = parse_additive_sequence(&toks, header_cur, allow_bare_numbers) {
-        if res.currency == Currency::Chips && default_cur != Currency::Chips {
-            res.currency = default_cur;
-        }
-        return res;
+    let (mut candidate_slice, mut is_satellite_target) = split_before_satellite_target(trimmed);
+    if is_satellite_target && !is_satellite_title(&lo, trimmed, candidate_slice) {
+        // Plain event title containing ` to ` (`Road to Millions $10+$1`).
+        candidate_slice = trimmed;
+        is_satellite_target = false;
     }
-    if let Some(mut res) = parse_single_amount(&toks, header_cur, allow_bare_numbers) {
-        if res.currency == Currency::Chips && default_cur != Currency::Chips {
-            res.currency = default_cur;
+    let raw_toks: Vec<&str> = candidate_slice.split_whitespace().collect();
+    let toks = strip_guarantee_amounts(&raw_toks);
+
+    match parse_additive_sequence(&toks, header_cur, allow_bare_numbers) {
+        AmountParse::Matched(mut res) => {
+            if res.currency == Currency::Chips && default_cur != Currency::Chips {
+                res.currency = default_cur;
+            }
+            return res;
         }
-        return res;
+        AmountParse::UnsupportedCurrency => return ParsedBuyin::UNKNOWN,
+        AmountParse::None => {}
+    }
+    match parse_single_amount(&toks, header_cur, allow_bare_numbers) {
+        AmountParse::Matched(mut res) => {
+            if res.currency == Currency::Chips && default_cur != Currency::Chips {
+                res.currency = default_cur;
+            }
+            return res;
+        }
+        AmountParse::UnsupportedCurrency => return ParsedBuyin::UNKNOWN,
+        AmountParse::None => {}
     }
 
     // Check explicit `$0` / `0€` when not covered above
     if !is_satellite_target {
-        let all_toks: Vec<&str> = trimmed.split_whitespace().collect();
-        if let Some(res) = parse_single_amount(&all_toks, header_cur, allow_bare_numbers) {
-            return res;
+        let all_raw: Vec<&str> = trimmed.split_whitespace().collect();
+        let all_toks = strip_guarantee_amounts(&all_raw);
+        match parse_single_amount(&all_toks, header_cur, allow_bare_numbers) {
+            AmountParse::Matched(res) => return res,
+            AmountParse::UnsupportedCurrency => return ParsedBuyin::UNKNOWN,
+            AmountParse::None => {}
         }
+        // Fallback past game words (`WSOP Omaha Series $55`) when level/table suffixes are stripped.
+        let full = level_trimmed(norm.as_ref());
+        if full.len() > trimmed.len() && !game_word_fallback_blocked(full) {
+            let full_raw: Vec<&str> = full.split_whitespace().collect();
+            let full_toks = strip_guarantee_amounts(&full_raw);
+            let cur = resolve_buyin_currency(
+                detect_iso_currency(full),
+                detect_symbol_currency(full),
+                default_cur,
+            );
+            match parse_additive_sequence(&full_toks, cur, false) {
+                AmountParse::Matched(res) => return res,
+                AmountParse::UnsupportedCurrency => return ParsedBuyin::UNKNOWN,
+                AmountParse::None => {}
+            }
+            match parse_single_amount(&full_toks, cur, false) {
+                AmountParse::Matched(res) => return res,
+                AmountParse::UnsupportedCurrency => return ParsedBuyin::UNKNOWN,
+                AmountParse::None => {}
+            }
+        }
+    }
+
+    // `[Cash Drops]` tag without an explicit buy-in: free event.
+    if lo.contains("cash drop") {
+        return ParsedBuyin {
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            currency: if header_cur == Currency::Chips {
+                Currency::Usd
+            } else {
+                header_cur
+            },
+            known: true,
+        };
     }
 
     ParsedBuyin::UNKNOWN
@@ -527,7 +957,11 @@ pub fn detect_tournament_format_canonical(
     if lo.contains("flipout")
         || lo.contains("flip & go")
         || lo.contains("flip&go")
-        || lo.contains("cash drop")
+        || (lo.contains("cash drop") && has_cash_drop_outside_tag(&lo))
+        || (lo.contains("cash drop") && {
+            let pb = parse_tournament_buyin(title);
+            !(pb.known && pb.buyin_cents > 0)
+        })
     {
         return GameFormat::Flipout;
     }
@@ -1116,6 +1550,34 @@ pub fn reclassify_raw_header(
     reclassify_raw_header_with_source(room, None, raw_text, existing)
 }
 
+/// Check parenthesized seat segments after `: ` so nicknames with `bounty` (e.g. `bounty_king`
+/// or `Player (bounty)`) never trigger PKO, while `(5000 in chips, $4.60 bounty) (moved ...)` does.
+fn seat_line_has_bounty(line: &str) -> bool {
+    if !line.starts_with("Seat ") {
+        return false;
+    }
+    let Some((_, after_colon)) = line.split_once(": ") else {
+        return false;
+    };
+    let mut rest = after_colon;
+    while let Some(open) = rest.find('(') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find(')') else {
+            break;
+        };
+        let inner = &after_open[..close];
+        let inner_lo = inner.trim_start().to_ascii_lowercase();
+        let starts_amount = inner.trim_start().starts_with(|c: char| {
+            c.is_ascii_digit() || matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽')
+        });
+        if inner_lo.contains("bounty") && (inner_lo.contains("in chips") || starts_amount) {
+            return true;
+        }
+        rest = &after_open[close + 1..];
+    }
+    false
+}
+
 /// Same as [`reclassify_raw_header`], with optional original `source_path` (from `uploads`) so
 /// H2N3-converted PokerStars headers keep/upgrade file-level [`crate::SourceFormatHint`] tags identically to import.
 pub fn reclassify_raw_header_with_source(
@@ -1137,7 +1599,7 @@ pub fn reclassify_raw_header_with_source(
     let has_seat_bounty = trimmed
         .lines()
         .take(18)
-        .any(|l| l.starts_with("Seat ") && l.to_ascii_lowercase().contains("bounty"));
+        .any(seat_line_has_bounty);
 
     let (mut new_fmt, mut pb): (GameFormat, ParsedBuyin) = if room == Room::IPoker && trimmed.starts_with('<')
     {
@@ -1429,6 +1891,20 @@ pub fn reclassify_raw_header_with_source(
                     | GameFormat::BlastSpin
             )
         {
+            new_fmt = existing_fmt;
+        } else if new_fmt == GameFormat::Mtt
+            && matches!(
+                existing_fmt,
+                GameFormat::Pko | GameFormat::Satellite | GameFormat::BattleRoyale
+            )
+            && source_path.map_or(true, |p| {
+                let p = p.trim().to_ascii_lowercase();
+                [".zip", ".7z", ".rar", ".gz", ".tar"]
+                    .iter()
+                    .any(|ext| p.ends_with(ext))
+            })
+        {
+            // Keep archive/pathless format hints (e.g. PKO filenames inside a zip).
             new_fmt = existing_fmt;
         }
     }
@@ -2163,6 +2639,53 @@ fn parse_leading_place(tok: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
+fn is_single_money_token(s: &str) -> bool {
+    let mut t = s.trim();
+    for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
+        if t.len() > prefix.len()
+            && t.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            t = &t[prefix.len()..];
+            break;
+        }
+    }
+    let mark = |c: char| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽' | ' ' | '\u{00a0}');
+    let t = t.trim_matches(mark);
+    let (int_part, frac) = match t.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (t, None),
+    };
+    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let mut groups = int_part.split(',');
+    let first = groups.next().unwrap_or("");
+    let rest: Vec<&str> = groups.collect();
+    let digits = |g: &str| g.bytes().all(|b| b.is_ascii_digit());
+    if rest.is_empty() {
+        return digits(first) && (!first.is_empty() || frac.is_some());
+    }
+    (1..=3).contains(&first.len())
+        && digits(first)
+        && rest.iter().all(|g| g.len() == 3 && digits(g))
+}
+
+/// Split placement remainder (`Hero, $10,000`) into `(nick, prize_cents)` at the leftmost comma
+/// leaving a valid thousands-grouped money token so both commas in nicknames and `$10,000` work.
+fn split_placement_name_prize(rhs: &str) -> Option<(&str, u64)> {
+    for (i, _) in rhs.match_indices(',') {
+        let prize_clean = normalize_currency_mojibake(rhs[i + 1..].trim());
+        if is_single_money_token(prize_clean.as_ref()) {
+            if let Some(cents) = parse_money_cents(prize_clean.as_ref()) {
+                return Some((&rhs[..i], cents));
+            }
+        }
+    }
+    let (who, prize_raw) = rhs.rsplit_once(',')?;
+    let prize_clean = normalize_currency_mojibake(prize_raw.trim());
+    parse_money_cents(prize_clean.as_ref()).map(|cents| (who, cents))
+}
+
 /// Parse a GGPoker / Spin&Gold tournament summary text block:
 /// `Tournament #326025542, Spin&Gold #4, Hold'em No Limit`
 pub fn parse_gg_tournament_summary(text: &str) -> Option<ParsedTournamentSummary> {
@@ -2262,12 +2785,8 @@ pub fn parse_gg_tournament_summary(text: &str) -> Option<ParsedTournamentSummary
         }
         if let Some((rank_tok, rhs)) = l.split_once(':') {
             if let Some(place) = parse_leading_place(rank_tok) {
-                if let Some((who_raw, prize_raw)) = rhs.rsplit_once(',') {
-                    let who = who_raw.trim().to_string();
-                    let prize_clean = normalize_currency_mojibake(prize_raw.trim());
-                    if let Some(cents) = parse_money_cents(prize_clean.as_ref()) {
-                        placements.push((Some(place), who, cents));
-                    }
+                if let Some((who_raw, cents)) = split_placement_name_prize(rhs) {
+                    placements.push((Some(place), who_raw.trim().to_string(), cents));
                 }
             }
         }

@@ -1635,7 +1635,16 @@ pub async fn inspect_stat(
             || dd_filter.has_hand_class_slot_filter()
             || dd_filter.only_with_hole_cards
             || minus_pair.is_some();
-        let (exact_total, total_is_lower_bound) = if !has_secondary_dd_filter {
+        let every_decision_list = registry
+            .resolve_plain_dependencies(&resolved_stat_id)
+            .map(|deps| {
+                deps.iter()
+                    .any(|d| registry.get_plain(d).is_some_and(|p| p.every_decision))
+            })
+            .unwrap_or(false);
+        let (exact_total, total_is_lower_bound) = if every_decision_list {
+            (dd.total_count, dd.total_is_lower_bound)
+        } else if !has_secondary_dd_filter {
             let exact = match hand_set {
                 HandSet::Action => dist.stat.actions,
                 HandSet::Miss => dist.stat.opps.saturating_sub(dist.stat.actions),

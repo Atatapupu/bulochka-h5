@@ -850,6 +850,8 @@ pub trait ImportLiveObserver: Send + Sync {
     fn on_file_started(&self, file_label: &str);
     fn on_file_finished(&self, files_done: u64);
     fn on_warning(&self, msg: String);
+    fn on_no_hands_recognised(&self, _msg: &str) {}
+    fn on_archive_entry_failed(&self, _msg: &str) {}
     fn on_entry_error(&self, _source: &str, _msg: &str) {}
     fn on_tournament_summary(&self, _summary: ParsedTournamentSummary) {}
 }
@@ -980,6 +982,12 @@ impl ImportLiveObserver for SummaryCollector<'_> {
     }
     fn on_warning(&self, msg: String) {
         self.inner.on_warning(msg);
+    }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        self.inner.on_no_hands_recognised(msg);
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.inner.on_archive_entry_failed(msg);
     }
     fn on_entry_error(&self, source: &str, msg: &str) {
         self.inner.on_entry_error(source, msg);
@@ -1689,7 +1697,20 @@ fn process_extracted_archive_files(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if is_external_archive_name(&lower) {
-                match extract_external_archive_to_dir(p, extract_base_dir, Some(cancel.as_ref())) {
+                let nested_res =
+                    extract_external_archive_to_dir(p, extract_base_dir, Some(cancel.as_ref()));
+                if let Ok(nested) = &nested_res {
+                    for name in nested.failed_entries() {
+                        observer.on_entry_error(
+                            &p.display().to_string(),
+                            &format!("{name}: entry failed to extract (damaged archive entry)"),
+                        );
+                        observer.on_archive_entry_failed(&format!(
+                            "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                        ));
+                    }
+                }
+                match nested_res {
                     Ok(nested) => match discover_import_files_cancellable(
                         &[nested.path().to_path_buf()],
                         Some(cancel.as_ref()),
@@ -1812,11 +1833,23 @@ fn process_extracted_archive_files(
                             .unwrap_or("")
                             .to_ascii_lowercase();
                         if is_external_archive_name(&lower) {
-                            match extract_external_archive_to_dir(
+                            let nested_res = extract_external_archive_to_dir(
                                 p,
                                 extract_base_dir,
                                 Some(cancel.as_ref()),
-                            ) {
+                            );
+                            if let Ok(nested) = &nested_res {
+                                for name in nested.failed_entries() {
+                                    observer.on_entry_error(
+                                        &p.display().to_string(),
+                                        &format!("{name}: entry failed to extract (damaged archive entry)"),
+                                    );
+                                    observer.on_archive_entry_failed(&format!(
+                                        "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                                    ));
+                                }
+                            }
+                            match nested_res {
                                 Ok(nested) => match discover_import_files_cancellable(
                                     &[nested.path().to_path_buf()],
                                     Some(cancel.as_ref()),
@@ -2345,6 +2378,15 @@ where
 
                             match extract_res {
                                 Ok(extracted) => {
+                                    for name in extracted.failed_entries() {
+                                        observer.on_entry_error(
+                                            &clean_name,
+                                            &format!("{name}: entry failed to extract (damaged archive entry)"),
+                                        );
+                                        observer.on_archive_entry_failed(&format!(
+                                            "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                                        ));
+                                    }
                                     match discover_import_files_cancellable(
                                         &[extracted.path().to_path_buf()],
                                         Some(cancel_w.as_ref()),
@@ -2588,9 +2630,11 @@ where
             .and_then(|n| n.to_str())
             .unwrap_or("file");
         let size_kb = (bytes_total + 1023) / 1024;
-        observer.on_warning(format!(
+        let msg = format!(
             "В {files_total} непустых файлах ({size_kb} КБ, например «{first_name}») не распознано ни одной раздачи: формат истории рук не поддерживается либо файлы не содержат раздач (например, summary турнира)."
-        ));
+        );
+        observer.on_warning(msg.clone());
+        observer.on_no_hands_recognised(&msg);
     }
     let rooms_vec = fd_rooms
         .lock()
@@ -2949,6 +2993,10 @@ impl ImportLiveObserver for ImportJobHandle {
 
     fn on_warning(&self, msg: String) {
         self.add_warning(msg);
+    }
+
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.add_warning(msg.to_string());
     }
 }
 

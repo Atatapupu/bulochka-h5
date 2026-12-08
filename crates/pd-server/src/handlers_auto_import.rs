@@ -406,11 +406,24 @@ fn collect_changed_files(
 #[derive(Default)]
 struct AutoImportObs {
     warnings: Mutex<Vec<String>>,
+    no_hands_msg: Mutex<Option<String>>,
+    entry_failed_msgs: Mutex<Vec<String>>,
 }
 
 impl AutoImportObs {
     fn take_warnings(&self) -> Vec<String> {
         self.warnings
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    fn take_no_hands_msg(&self) -> Option<String> {
+        self.no_hands_msg.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn take_entry_failed_msgs(&self) -> Vec<String> {
+        self.entry_failed_msgs
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
@@ -427,6 +440,17 @@ impl ImportLiveObserver for AutoImportObs {
             if g.len() < 128 {
                 g.push(msg);
             }
+        }
+    }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        if let Ok(mut g) = self.no_hands_msg.lock() {
+            *g = Some(msg.to_string());
+        }
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.on_warning(msg.to_string());
+        if let Ok(mut g) = self.entry_failed_msgs.lock() {
+            g.push(msg.to_string());
         }
     }
 }
@@ -755,8 +779,15 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                 match finish_res {
                     Ok(receipt) => {
                         let warnings = obs.take_warnings();
-                        let batch_has_unattributed_warning = !warnings.is_empty()
-                            && warnings.iter().any(|w| {
+                        let no_hands_msg = obs.take_no_hands_msg();
+                        let entry_failed_msgs = obs.take_entry_failed_msgs();
+                        let failure_warnings: Vec<&String> = warnings
+                            .iter()
+                            .filter(|w| no_hands_msg.as_ref() != Some(*w))
+                            .filter(|w| !entry_failed_msgs.contains(*w))
+                            .collect();
+                        let batch_has_unattributed_warning = !failure_warnings.is_empty()
+                            && failure_warnings.iter().any(|w| {
                                 !changed.iter().any(|f| {
                                     f.path
                                         .file_name()
@@ -783,7 +814,8 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                                     .file_name()
                                     .and_then(|n| n.to_str())
                                     .is_some_and(|fnm| {
-                                        !fnm.is_empty() && warnings.iter().any(|w| w.contains(fnm))
+                                        !fnm.is_empty()
+                                            && failure_warnings.iter().any(|w| w.contains(fnm))
                                     });
                                 if file_warned {
                                     continue;
@@ -1293,4 +1325,27 @@ pub async fn discover_room_folders(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))?;
 
     Ok(Json(DiscoverRoomFoldersResponse { detected }))
+}
+
+#[cfg(test)]
+mod tests_v5078 {
+    use super::AutoImportObs;
+    use crate::importer::ImportLiveObserver;
+
+    #[test]
+    fn v5078_k28_and_k07b_observer_separates_non_failure_warnings() {
+        let obs = AutoImportObs::default();
+        obs.on_warning("summary.txt: no hands".into());
+        obs.on_no_hands_recognised("summary.txt: no hands");
+        obs.on_archive_entry_failed("Ошибка в записи архива bad.txt: damaged");
+        let all = obs.take_warnings();
+        assert_eq!(all.len(), 2);
+        let no_hands = obs.take_no_hands_msg();
+        let entry_failed = obs.take_entry_failed_msgs();
+        let failures: Vec<_> = all
+            .iter()
+            .filter(|w| no_hands.as_ref() != Some(*w) && !entry_failed.contains(*w))
+            .collect();
+        assert!(failures.is_empty(), "neither summary-only nor partial-entry warning should block seen state");
+    }
 }

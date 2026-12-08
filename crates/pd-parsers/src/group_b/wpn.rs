@@ -1034,7 +1034,8 @@ fn synthesize_wpn_omitted_folds(
         if ev.street == Street::Preflop && ev.action.is_decision() {
             acted_preflop.insert(ev.actor_seat);
         }
-        if ev.action == ActionKind::PostBb {
+        // First PostBb is the real big blind; later ones are live posts out of turn.
+        if ev.action == ActionKind::PostBb && bb_seat.is_none() {
             bb_seat = Some(ev.actor_seat);
         }
         if ev.action.is_post() && ev.is_allin_marked {

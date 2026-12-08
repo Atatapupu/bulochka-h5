@@ -2382,6 +2382,7 @@ fn compute_pot_report_inner(
         && compiled_filter.hand_flags_all == 0
         && compiled_filter.hand_flags_none == 0
         && !compiled_filter.has_any_stack_filter
+        && !need_dec_stacks
         && !spec.vpip_only
         && spec.went_to_sd == TriFilter::Any
         && spec.saw_flop == TriFilter::Any
@@ -3268,7 +3269,14 @@ fn compute_pot_report_inner(
             enrich_mtt_tournament_players(db, &mut summary);
             summary
         }
-        None => compute_mtt_entries_with_tombstones(db, subject, &spec.filter, &tombstoned, cancel)?,
+        None => compute_mtt_entries_with_tombstones(
+            db,
+            subject,
+            &spec.filter,
+            &tombstoned,
+            cancel,
+            stage_base.as_ref().map(|b| (spec, b)),
+        )?,
     };
 
     let cached_index = if final_state.collect_index && !final_state.index_overflowed {
@@ -3868,7 +3876,7 @@ pub fn compute_mtt_entries(
     filter: &QueryFilter,
 ) -> Result<Option<MttEntriesSummary>> {
     let tombstoned = load_tombstoned_set(db)?;
-    compute_mtt_entries_with_tombstones(db, subject, filter, &tombstoned, None)
+    compute_mtt_entries_with_tombstones(db, subject, filter, &tombstoned, None, None)
 }
 
 fn compute_mtt_entries_with_tombstones(
@@ -3877,6 +3885,7 @@ fn compute_mtt_entries_with_tombstones(
     filter: &QueryFilter,
     tombstoned: &std::collections::HashSet<u32>,
     cancel: Option<&(dyn Fn() -> bool + Sync)>,
+    stage: Option<(&PotReportSpec, &StageBaseStacks)>,
 ) -> Result<Option<MttEntriesSummary>> {
     let Some(members) = subject.explicit_members() else {
         return Ok(None);
@@ -3920,6 +3929,13 @@ fn compute_mtt_entries_with_tombstones(
     let has_buyin_filter = only_unknown_buyin || min_buyin.is_some() || max_buyin.is_some();
     let global_min_ts = filter.min_timestamp_utc;
     let global_max_ts = filter.max_timestamp_utc;
+    let min_level = filter.min_tournament_level;
+    let max_level = filter.max_tournament_level;
+    let has_level_filter = min_level.is_some() || max_level.is_some();
+    let compiled_dec = {
+        let cf = filter.compile(subject);
+        (!cf.decision_stack_filters.is_empty()).then_some(cf)
+    };
 
     let mut member_windows: std::collections::HashMap<u64, Vec<(Option<i64>, Option<i64>)>> =
         std::collections::HashMap::new();
@@ -4042,6 +4058,16 @@ fn compute_mtt_entries_with_tombstones(
                         }
                     }
                 }
+                if has_level_filter {
+                    if hand.tournament_level <= 0 {
+                        return false;
+                    }
+                    if min_level.is_some_and(|lo| hand.tournament_level < lo)
+                        || max_level.is_some_and(|hi| hand.tournament_level > hi)
+                    {
+                        return false;
+                    }
+                }
                 if let Some(lo) = min_ts {
                     if hand.timestamp_utc < lo {
                         return false;
@@ -4059,11 +4085,43 @@ fn compute_mtt_entries_with_tombstones(
             return Ok(Vec::new());
         }
         let seg_has_th = seg.has_tournament_hashes();
+        let need_events = stage.is_some() || compiled_dec.is_some();
+        let is_v2 = seg.is_v2();
+        let mut cur_blk: Option<(usize, u64, usize)> = None;
+        let mut ev_buf: Vec<EventV2Rec> = Vec::new();
         let mut out = Vec::with_capacity(recs.len());
         for rec in recs {
             let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                 continue;
             };
+            if need_events {
+                let events = resolve_hand_events(
+                    seg,
+                    hand,
+                    rec.hand_local_idx,
+                    is_v2,
+                    &mut cur_blk,
+                    &mut ev_buf,
+                )?;
+                if let Some(ref cf) = compiled_dec {
+                    if !crate::vm::hand_matches_decision_stacks(hand, &rec, events, cf) {
+                        continue;
+                    }
+                }
+                if let Some((spec, base)) = stage {
+                    let a = analyze_hand(
+                        hand,
+                        &rec,
+                        events,
+                        spec.stack_basis,
+                        spec.filter.allin_mode,
+                        None,
+                    );
+                    if !passes_stage_x_filter(Some(base), seg, hand, &rec, &a, spec) {
+                        continue;
+                    }
+                }
+            }
             let th = if seg_has_th {
                 seg.tournament_hash(rec.hand_local_idx)
             } else {
@@ -4459,7 +4517,8 @@ fn collect_stage_base_stacks(
             return Ok(StageBaseStacks::ByTourney(std::collections::HashMap::new()));
         }
 
-        type TourneyMap = std::collections::HashMap<(u8, u64), (i64, u64, u8, Units)>;
+        // Hero seat first (matches player S0), then earliest hand, lowest seat.
+        type TourneyMap = std::collections::HashMap<(u8, u64), (bool, i64, u64, u8, Units)>;
         let merged: TourneyMap = stats_pool().install(|| {
             segs.into_par_iter()
                 .try_fold(
@@ -4519,6 +4578,7 @@ fn collect_stage_base_stacks(
                                 }
                                 let k = (hand.room_id, th);
                                 let cand = (
+                                    (raw_rec.preflop_flags & pf_flags::IS_HERO) == 0,
                                     hand.timestamp_utc,
                                     hand.hand_uid,
                                     raw_rec.seat_idx,
@@ -4526,7 +4586,9 @@ fn collect_stage_base_stacks(
                                 );
                                 acc.entry(k)
                                     .and_modify(|cur| {
-                                        if (cand.0, cand.1, cand.2) < (cur.0, cur.1, cur.2) {
+                                        if (cand.0, cand.1, cand.2, cand.3)
+                                            < (cur.0, cur.1, cur.2, cur.3)
+                                        {
                                             *cur = cand;
                                         }
                                     })
@@ -4544,7 +4606,9 @@ fn collect_stage_base_stacks(
                     for (k, cand) in b {
                         a.entry(k)
                             .and_modify(|cur| {
-                                if (cand.0, cand.1, cand.2) < (cur.0, cur.1, cur.2) {
+                                if (cand.0, cand.1, cand.2, cand.3)
+                                    < (cur.0, cur.1, cur.2, cur.3)
+                                {
                                     *cur = cand;
                                 }
                             })
@@ -4554,7 +4618,7 @@ fn collect_stage_base_stacks(
                 })
         })?;
         let mut out = std::collections::HashMap::with_capacity(merged.len());
-        for (k, (_, _, _, stack)) in merged {
+        for (k, (_, _, _, _, stack)) in merged {
             out.insert(k, stack);
         }
         Ok(StageBaseStacks::ByTourney(out))

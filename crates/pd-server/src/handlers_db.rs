@@ -3552,23 +3552,26 @@ fn rewrite_custom_stat_spec_json(
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(spec_json) else {
         return spec_json.to_string();
     };
+    let has_non_null_id = |o: &serde_json::Map<String, serde_json::Value>, k: &str| {
+        o.get(k).is_some_and(|v| !v.is_null())
+    };
     if let Some(obj) = val.as_object_mut() {
-        if obj.contains_key("id") {
+        if has_non_null_id(obj, "id") {
             obj.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
         }
-        if obj.contains_key("stat_id") {
+        if has_non_null_id(obj, "stat_id") {
             obj.insert(
                 "stat_id".to_string(),
                 serde_json::Value::String(final_id.to_string()),
             );
         }
         if let Some(plain) = obj.get_mut("plain").and_then(|v| v.as_object_mut()) {
-            if plain.contains_key("id") {
+            if has_non_null_id(plain, "id") {
                 plain.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
             }
         }
         if let Some(expr) = obj.get_mut("expression").and_then(|v| v.as_object_mut()) {
-            if expr.contains_key("id") {
+            if has_non_null_id(expr, "id") {
                 expr.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
             }
             if let Some(serde_json::Value::String(f)) = expr.get_mut("formula") {
@@ -4257,4 +4260,19 @@ pub(crate) fn apply_portable_pack(
         custom_stats_remapped,
         first_popup_id,
     })
+}
+
+#[cfg(test)]
+mod tests_v5078 {
+    use super::rewrite_custom_stat_spec_json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn v5078_k06_rewrite_custom_stat_spec_keeps_null_expression_id_null() {
+        let spec = r#"{"stat_id":"s_one","expression":{"id":null,"formula":"vpip * 2"}}"#;
+        let out = rewrite_custom_stat_spec_json(spec, "s_two", &HashMap::new());
+        let val: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(val["stat_id"], "s_two");
+        assert!(val["expression"]["id"].is_null(), "null expression.id must stay null: {val}");
+    }
 }

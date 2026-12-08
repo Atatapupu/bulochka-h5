@@ -340,8 +340,10 @@ fn reconstruct_spin_games(
             if s.starting_stack <= 0 || ch.expected_next_stack <= 0 {
                 continue;
             }
+            let same_game = s.tournament_hash != 0 && s.tournament_hash == ch.t_hash;
             let diff = (s.starting_stack - ch.expected_next_stack).abs();
-            if diff > 1 {
+            // A lost hand breaks the stack chain, but identical non-zero tournament hash is one game.
+            if diff > 1 && !same_game {
                 continue;
             }
             let hid_ok = s.room_hand_id_num == 0
@@ -350,12 +352,8 @@ fn reconstruct_spin_games(
             if !hid_ok {
                 continue;
             }
-            let same_th = if s.tournament_hash != 0 && s.tournament_hash == ch.t_hash {
-                0
-            } else {
-                1
-            };
-            let key = (diff + same_th * 10, ch.last_ts);
+            let same_th = if same_game { 0 } else { 1 };
+            let key = (diff.min(1) + same_th * 10, ch.last_ts);
             if best_idx.is_none() || key.0 < best_score.0 || (key.0 == best_score.0 && key.1 > best_score.1) {
                 best_idx = Some(idx);
                 best_score = key;
@@ -1844,4 +1842,44 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         stack_brackets,
         games: game_rows,
     })
+}
+
+#[cfg(test)]
+mod tests_v5078 {
+    use super::*;
+
+    fn mk_sample(ts: i64, hid: u64, th: u64, stack: i64, net: i64) -> HandChainSample {
+        HandChainSample {
+            hand_uid: hid,
+            timestamp_utc: ts,
+            room_hand_id_num: hid,
+            tournament_hash: th,
+            n_players: 3,
+            starting_stack: stack,
+            net_units: net,
+            ev_net_units: net,
+        }
+    }
+
+    #[test]
+    fn v5078_k27_single_and_multi_hash_spin_survive_missing_hand() {
+        // 1-hash profile with a lost middle hand (stack breaks 500 -> 800 != 500+100)
+        let single_hash = vec![
+            mk_sample(1_700_000_000, 1001, 0xAAAA_1111, 500_000, 100_000),
+            mk_sample(1_700_000_060, 1003, 0xAAAA_1111, 800_000, -800_000),
+        ];
+        let (chains_one, _) = reconstruct_spin_games(single_hash, 600);
+        assert_eq!(chains_one.len(), 1, "single-hash Spin with missing hand must reconstruct as 1 game");
+        assert_eq!(chains_one[0].hands, 2);
+
+        // 2-hash profile with missing hand inside second game
+        let multi_hash = vec![
+            mk_sample(1_700_000_000, 1001, 0xAAAA_1111, 500_000, -500_000),
+            mk_sample(1_700_001_000, 2001, 0xBBBB_2222, 500_000, 50_000),
+            mk_sample(1_700_001_060, 2003, 0xBBBB_2222, 700_000, -700_000),
+        ];
+        let (chains_two, _) = reconstruct_spin_games(multi_hash, 600);
+        assert_eq!(chains_two.len(), 2, "two distinct Spin hashes with a missing hand must stay 2 games");
+        assert_eq!(chains_two[1].hands, 2);
+    }
 }

@@ -343,8 +343,8 @@ button:disabled {
   top: calc(100% + 6px);
   right: 0;
   z-index: 70;
-  width: min(336px, calc(100vw - 20px));
-  max-height: calc(100dvh - 68px);
+  width: min(372px, calc(100vw / var(--pd-popover-zoom, 1) - 20px));
+  max-height: calc(100dvh / var(--pd-popover-zoom, 1) - 68px);
   overflow-y: auto;
   padding: 12px 13px;
   background: var(--surface-popover);
@@ -1243,6 +1243,17 @@ button:disabled {
   }
 }
 
+@media (max-width: 700px) {
+  .pd-filter-popover {
+    position: fixed;
+    left: auto;
+    right: 8px;
+    top: 108px;
+    width: min(380px, calc(100vw / var(--pd-popover-zoom, 1) - 16px));
+    max-height: calc(100dvh / var(--pd-popover-zoom, 1) - 116px);
+  }
+}
+
 @media (max-width: 560px) {
   .pd-topbar {
     padding: 6px 8px;
@@ -1267,8 +1278,15 @@ button:disabled {
     right: 8px;
     top: 108px;
     width: auto;
-    max-height: calc(100dvh - 118px);
+    max-height: calc(100dvh / var(--pd-popover-zoom, 1) - 118px);
     overflow-y: auto;
+  }
+}
+
+@media (max-width: 400px) {
+  .pd-filter-popover {
+    left: 4px;
+    right: 4px;
   }
 }
 

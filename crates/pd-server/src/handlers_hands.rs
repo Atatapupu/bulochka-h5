@@ -2695,6 +2695,11 @@ pub fn build_export_hh(
                 .iter()
                 .find(|p| p.player_id == pid && p.hole_len > 0)
         })
+        .or_else(|| {
+            players_sorted
+                .iter()
+                .find(|p| p.hole_len > 0 && (p.preflop_flags & pf_flags::IS_HERO) != 0)
+        })
         .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
 
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
@@ -2722,15 +2727,16 @@ pub fn build_export_hh(
         let bi_cur = Currency::from_u8(h.buyin_currency);
         let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
         let buyin_clause = if h.buyin_cents > 0 {
-            let total = (h.buyin_cents as f64) / 100.0;
+            // Split in integer cents so re-import always sums back to h.buyin_cents cleanly.
+            let total = h.buyin_cents as i64;
+            let rake = total / 10;
+            let rest = total - rake;
+            let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
             if is_pko {
-                let half = total * 0.45;
-                let rake = total * 0.10;
-                format!("{bi_sym}{half:.2}+{bi_sym}{half:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                let half = rest / 2;
+                format!("{}+{}+{} {bi_iso} ", cs(half), cs(rest - half), cs(rake))
             } else {
-                let prize = total * 0.90;
-                let rake = total * 0.10;
-                format!("{bi_sym}{prize:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
             }
         } else if h.buyin_is_known() {
             format!("Freeroll {bi_iso} ")
@@ -2749,9 +2755,14 @@ pub fn build_export_hh(
             "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
         );
     } else {
+        let cash_tag = if currency == Currency::Chips {
+            String::new()
+        } else {
+            format!(" {cash_iso}")
+        };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}:  {game_label} ({}/{} {cash_iso}) - {ts_utc} [{ts_utc}]",
+            "PokerStars Hand #{}:  {game_label} ({}/{}{cash_tag}) - {ts_utc} [{ts_utc}]",
             h.hand_uid,
             fmt_export_amt(sb_units, is_chips, cash_sym),
             fmt_export_amt(bb_units, is_chips, cash_sym),
@@ -2888,7 +2899,13 @@ pub fn build_export_hh(
                     cur_bet = ev.total_street_bet;
                 }
             }
-            ActionKind::PostDead | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+            ActionKind::PostStraddle => {
+                let _ = writeln!(&mut out, "{nm}: posts straddle {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::PostDead | ActionKind::PostAutoAllin => {
                 let _ = writeln!(&mut out, "{nm}: posts small & big blinds {amt_s}{ai_suffix}");
                 if ev.total_street_bet > cur_bet {
                     cur_bet = ev.total_street_bet;

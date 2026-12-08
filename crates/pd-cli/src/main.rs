@@ -1356,6 +1356,10 @@ async fn main() -> Result<()> {
                 pd_parsers::tournament_meta::reclassify_raw_header_with_source,
             )?;
             let t_rep = db_h.backfill_tournament_hashes()?;
+            let stored_sums = db_h.list_tournament_summaries()?;
+            if !stored_sums.is_empty() {
+                let _ = db_h.apply_tournament_summaries_to_segments(&stored_sums)?;
+            }
             if json {
                 println!(
                     "{}",
@@ -1364,6 +1368,7 @@ async fn main() -> Result<()> {
                         "segments_scanned": h_rep.segments_scanned,
                         "segments_written": h_rep.segments_written,
                         "hands_updated": h_rep.hands_updated,
+                        "hands_not_reclassifiable": h_rep.hands_not_reclassifiable,
                         "tourney_segments_written": t_rep.segments_written,
                         "tourney_hands_tagged": t_rep.hands_tagged,
                     }))?
@@ -1377,6 +1382,12 @@ async fn main() -> Result<()> {
                     t_rep.segments_written,
                     t_rep.hands_tagged
                 );
+                if h_rep.hands_not_reclassifiable > 0 {
+                    println!(
+                        "Not reclassifiable: {} iPoker hand(s) (the stored raw text lacks the session header with the tournament code and buy-in); re-import them to refresh formats/buy-ins.",
+                        h_rep.hands_not_reclassifiable
+                    );
+                }
             }
             Ok(())
         }

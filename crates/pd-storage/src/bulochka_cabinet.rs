@@ -1182,6 +1182,32 @@ impl BulochkaCabinetStore {
             .map_err(Into::into)
     }
 
+    /// All global evaluation rows for a `dedup_key` regardless of nick (`evaluate` rows first, newest first).
+    pub fn list_global_hand_evals_by_dedup(
+        &self,
+        dedup_key: u64,
+    ) -> Result<Vec<BulochkaGlobalEvalRecord>> {
+        if dedup_key == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT eval_key, dedup_key, room_hand_id, room, hero_nick, position,
+                    hole_cards, board_cards, timestamp_utc, net_bb, source, worst_zone,
+                    primary_topic, primary_street, hero_dec_index, min_hero_prob,
+                    reviewed, starred, payload_json, raw_text, source_db_path,
+                    source_hand_uid, source_hero_pid, updated_at
+             FROM global_hand_evals
+             WHERE dedup_key = ?1
+             ORDER BY (source = 'evaluate') DESC, updated_at DESC",
+        )?;
+        let rows = stmt.query_map(params![dedup_key as i64], map_global_eval_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     pub fn list_global_single_eval_hands(
         &self,
         hero_nicks: Option<&[String]>,

@@ -166,6 +166,10 @@ pub struct HeaderBackfillReport {
     pub segments_scanned: usize,
     pub segments_written: usize,
     pub hands_updated: u64,
+    /// iPoker tournament hands whose stored raw block (the `<game>` element) lacks the session
+    /// header with `<tournamentcode>`/`<buyin>`, so they cannot be reclassified here.
+    #[serde(default)]
+    pub hands_not_reclassifiable: u64,
 }
 
 pub const DB_FORMAT_VERSION: u32 = 2;
@@ -3516,7 +3520,19 @@ impl Database {
         let seg_has_raw = seg.has_raw_text();
         let hp_idx = seg.hand_players_index();
         let players_buf = if hp_idx.is_some() {
-            Some(seg.read_all_player_hands_ephemeral()?)
+            let buf = seg.read_all_player_hands_ephemeral()?;
+            // Like unreadable event blocks, unreadable player blocks must abort compaction, not drop rows.
+            if buf.len() != hdr.n_player_hands as usize {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().join("player_blocks.idx"),
+                    detail: format!(
+                        "segment header promises {} player-hand rows, {} could be read",
+                        hdr.n_player_hands,
+                        buf.len()
+                    ),
+                });
+            }
+            Some(buf)
         } else {
             None
         };
@@ -4034,6 +4050,7 @@ impl Database {
         }
 
         type SegDelta = Vec<(u32, u8, i32, i32, u8, u32)>;
+        let not_reclassifiable = AtomicU64::new(0);
         let scan_one = |seg_idx: usize| -> Result<(usize, SegDelta)> {
             let seg = &self.segments[seg_idx];
             let upload_id = seg.header().upload_id;
@@ -4056,6 +4073,11 @@ impl Database {
                             reclassify(Room::from_u8(h.room_id), src_path, raw_text, h)
                         {
                             deltas.push((local_idx, fmt, bi, bp, cur, flg));
+                        } else if h.room_id == Room::IPoker as u8
+                            && raw_text.trim_start().starts_with('<')
+                            && find_ascii_ci(raw_text, b"<tournamentcode>").is_none()
+                        {
+                            not_reclassifiable.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 },
@@ -4085,7 +4107,10 @@ impl Database {
             out
         };
 
-        let mut report = HeaderBackfillReport::default();
+        let mut report = HeaderBackfillReport {
+            hands_not_reclassifiable: not_reclassifiable.load(Ordering::Relaxed),
+            ..HeaderBackfillReport::default()
+        };
         for (seg_idx, deltas) in outcomes {
             report.segments_scanned += 1;
             if deltas.is_empty() {

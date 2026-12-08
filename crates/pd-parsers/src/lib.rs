@@ -217,6 +217,11 @@ pub(crate) fn apply_source_hint_fields(
             }
         }
         SourceFormatHint::FlipoutFree => {
+            // A GG-native header with its own paid buy-in wins over the file name
+            // (H2N3-stripped files carry a fake header from another room and stay zeroed).
+            if room == Room::GGPoker && *buyin_known && *buyin_cents > 0 {
+                return;
+            }
             *format = GameFormat::Flipout;
             *buyin_cents = 0;
             *bounty_pool_cents = 0;
