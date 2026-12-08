@@ -2102,6 +2102,12 @@ pub async fn player_graph(
             let mut cum_nsd_cash = 0.0f64;
             let mut cum_rake_cash = 0.0f64;
             let mut cum_splash_cash = 0.0f64;
+            // Chips fields count tournament hands only; with no tournaments they keep the cash sums (set after the loop).
+            let mut chips_hands = 0u64;
+            let mut cum_net_chips = 0.0f64;
+            let mut cum_ev_chips = 0.0f64;
+            let mut cum_sd_chips = 0.0f64;
+            let mut cum_nsd_chips = 0.0f64;
 
             let mut points: Vec<PlayerGraphPointDto> = Vec::with_capacity(max_points + 4);
             let mut first_ts_set = false;
@@ -2273,6 +2279,13 @@ pub async fn player_graph(
                 cum_nsd_cash += d.nsd_cash;
                 cum_rake_cash += d.rake_cash;
                 cum_splash_cash += d.splash_cash;
+                if d.tournament_hash != 0 {
+                    chips_hands += 1;
+                    cum_net_chips += d.net_cash;
+                    cum_ev_chips += d.ev_cash;
+                    cum_sd_chips += d.sd_cash;
+                    cum_nsd_chips += d.nsd_cash;
+                }
 
                 let pt = PlayerGraphPointDto {
                     hand_index: total_hands,
@@ -2285,10 +2298,10 @@ pub async fn player_graph(
                     ev_cash: cum_ev_cash,
                     sd_cash: cum_sd_cash,
                     nsd_cash: cum_nsd_cash,
-                    net_chips: cum_net_cash,
-                    ev_chips: cum_ev_cash,
-                    sd_chips: cum_sd_cash,
-                    nsd_chips: cum_nsd_cash,
+                    net_chips: cum_net_chips,
+                    ev_chips: cum_ev_chips,
+                    sd_chips: cum_sd_chips,
+                    nsd_chips: cum_nsd_chips,
                 };
 
                 if emit_every == 1 {
@@ -2539,13 +2552,27 @@ pub async fn player_graph(
                     ev_cash: cum_ev_cash,
                     sd_cash: cum_sd_cash,
                     nsd_cash: cum_nsd_cash,
-                    net_chips: cum_net_cash,
-                    ev_chips: cum_ev_cash,
-                    sd_chips: cum_sd_cash,
-                    nsd_chips: cum_nsd_cash,
+                    net_chips: cum_net_chips,
+                    ev_chips: cum_ev_chips,
+                    sd_chips: cum_sd_chips,
+                    nsd_chips: cum_nsd_chips,
                 };
                 if points.last().is_none_or(|p| p.hand_index != final_pt.hand_index) {
                     points.push(final_pt);
+                }
+            }
+
+            if distinct_tournaments.is_empty() {
+                chips_hands = total_hands;
+                cum_net_chips = cum_net_cash;
+                cum_ev_chips = cum_ev_cash;
+                cum_sd_chips = cum_sd_cash;
+                cum_nsd_chips = cum_nsd_cash;
+                for p in points.iter_mut() {
+                    p.net_chips = p.net_cash;
+                    p.ev_chips = p.ev_cash;
+                    p.sd_chips = p.sd_cash;
+                    p.nsd_chips = p.nsd_cash;
                 }
             }
 
@@ -2561,6 +2588,14 @@ pub async fn player_graph(
             let rate = |v: f64| {
                 if total_hands > 0 {
                     Some((v / (total_hands as f64)) * 100.0)
+                } else {
+                    None
+                }
+            };
+
+            let chips_rate = |v: f64| {
+                if chips_hands > 0 {
+                    Some((v / (chips_hands as f64)) * 100.0)
                 } else {
                     None
                 }
@@ -2588,18 +2623,18 @@ pub async fn player_graph(
                 rake_cash: cum_rake_cash,
                 splash_cash: cum_splash_cash,
                 fees_cash,
-                net_chips: cum_net_cash,
-                ev_chips: cum_ev_cash,
-                sd_chips: cum_sd_cash,
-                nsd_chips: cum_nsd_cash,
+                net_chips: cum_net_chips,
+                ev_chips: cum_ev_chips,
+                sd_chips: cum_sd_chips,
+                nsd_chips: cum_nsd_chips,
                 bb_per_100: rate(cum_net_bb),
                 ev_bb_per_100: rate(cum_ev_bb),
                 sd_bb_per_100: rate(cum_sd_bb),
                 nsd_bb_per_100: rate(cum_nsd_bb),
-                chips_per_100: rate(cum_net_cash),
-                ev_chips_per_100: rate(cum_ev_cash),
-                sd_chips_per_100: rate(cum_sd_cash),
-                nsd_chips_per_100: rate(cum_nsd_cash),
+                chips_per_100: chips_rate(cum_net_chips),
+                ev_chips_per_100: chips_rate(cum_ev_chips),
+                sd_chips_per_100: chips_rate(cum_sd_chips),
+                nsd_chips_per_100: chips_rate(cum_nsd_chips),
                 cev_per_game: None,
                 net_chips_per_game: None,
                 points,
