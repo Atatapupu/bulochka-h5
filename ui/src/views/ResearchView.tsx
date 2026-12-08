@@ -331,6 +331,12 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       }
       try {
         const res = await api.listResearch({ limit: 200 });
+        // Load the remaining pages until a short page comes back (hard stop at 50 pages).
+        for (let page = 1; page < 50 && res.runs.length === page * 200; page++) {
+          const more = await api.listResearch({ limit: 200, offset: page * 200 });
+          res.runs.push(...more.runs);
+          if (more.runs.length < 200) break;
+        }
         if (loadRunsSeqRef.current !== seq) return;
         setRuns(res.runs);
         setRunFolders(res.folders ?? []);
@@ -374,16 +380,16 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         const byHash = newestRuns.find((r) => r.script_hash && r.script_hash === pSha);
         if (byHash) return byHash;
       }
-      const pBase = preset.script_path?.trim() ? fileBasename(preset.script_path).toLowerCase() : '';
-      if (pBase) {
-        const byFile = newestRuns.find(
-          (r) => r.script_path?.trim() && fileBasename(r.script_path).toLowerCase() === pBase
-        );
-        if (byFile) return byFile;
+      const pPath = cleanPath(preset.script_path?.trim());
+      if (pPath) {
+        const byPath = newestRuns.find((r) => r.script_path?.trim() && cleanPath(r.script_path.trim()) === pPath);
+        if (byPath) return byPath;
       }
       const pTitle = preset.name.trim().toLowerCase();
       if (pTitle) {
-        const byTitle = newestRuns.find((r) => r.title.trim().toLowerCase() === pTitle);
+        const byTitle = newestRuns.find(
+          (r) => !r.script_path?.trim() && r.title.trim().toLowerCase() === pTitle
+        );
         if (byTitle) return byTitle;
       }
       return null;
