@@ -1642,6 +1642,10 @@ fn eval_cmp(lhs: f64, op: &str, rhs: f64) -> bool {
     }
 }
 
+fn is_supported_cmp_op(op: &str) -> bool {
+    matches!(op.trim(), ">=" | ">" | "<=" | "<" | "==" | "=" | "!=")
+}
+
 pub async fn create_cohort(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateCohortRequest>,
@@ -1695,6 +1699,12 @@ pub async fn create_cohort(
                     return Err(ApiError::bad_request(format!(
                         "unknown stat_id '{}' in cohort rule",
                         cond.stat_id
+                    )));
+                }
+                if !is_supported_cmp_op(&cond.op) {
+                    return Err(ApiError::bad_request(format!(
+                        "unsupported operator '{}' in cohort rule",
+                        cond.op
                     )));
                 }
             }
@@ -2609,6 +2619,7 @@ pub async fn player_graph(
             ev_cash: f64,
             rake_cash: f64,
             splash_cash: f64,
+            is_tourney: bool,
         }
 
         let alias_map: Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>> = match &subject {
@@ -2688,6 +2699,7 @@ pub async fn player_graph(
                     ev_cash,
                     rake_cash,
                     splash_cash,
+                    is_tourney: thash != 0,
                 });
             };
             {
@@ -2845,6 +2857,14 @@ pub async fn player_graph(
         let mut cum_rake_cash = 0.0f64;
         let mut cum_splash_cash = 0.0f64;
 
+        // Chips fields count tournament hands only; a player without tournaments keeps the cash sums.
+        let chips_all = distinct_tournaments.is_empty();
+        let mut chips_hands = 0u64;
+        let mut cum_net_chips = 0.0f64;
+        let mut cum_ev_chips = 0.0f64;
+        let mut cum_sd_chips = 0.0f64;
+        let mut cum_nsd_chips = 0.0f64;
+
         // Single-pass min/max-preserving bucket downsampling directly from `rows` (zero duplicate Vec!)
         let target_buckets = (max_points / 2).max(20);
         let use_buckets = rows.len() + 1 > max_points;
@@ -2894,6 +2914,16 @@ pub async fn player_graph(
                 cum_nsd_bb += r.net_bb;
                 cum_nsd_cash += r.net_cash;
             }
+            if chips_all || r.is_tourney {
+                chips_hands += 1;
+                cum_net_chips += r.net_cash;
+                cum_ev_chips += r.ev_cash;
+                if r.is_sd {
+                    cum_sd_chips += r.net_cash;
+                } else {
+                    cum_nsd_chips += r.net_cash;
+                }
+            }
             let pt = PlayerGraphPointDto {
                 hand_index: (i + 1) as u64,
                 timestamp_utc: r.ts,
@@ -2905,10 +2935,10 @@ pub async fn player_graph(
                 ev_cash: cum_ev_cash,
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
-                net_chips: cum_net_cash,
-                ev_chips: cum_ev_cash,
-                sd_chips: cum_sd_cash,
-                nsd_chips: cum_nsd_cash,
+                net_chips: cum_net_chips,
+                ev_chips: cum_ev_chips,
+                sd_chips: cum_sd_chips,
+                nsd_chips: cum_nsd_chips,
             };
             if !use_buckets {
                 points.push(pt);
@@ -2960,10 +2990,10 @@ pub async fn player_graph(
                 ev_cash: cum_ev_cash,
                 sd_cash: cum_sd_cash,
                 nsd_cash: cum_nsd_cash,
-                net_chips: cum_net_cash,
-                ev_chips: cum_ev_cash,
-                sd_chips: cum_sd_cash,
-                nsd_chips: cum_nsd_cash,
+                net_chips: cum_net_chips,
+                ev_chips: cum_ev_chips,
+                sd_chips: cum_sd_chips,
+                nsd_chips: cum_nsd_chips,
             };
             if points.last().is_none_or(|p| p.hand_index != final_pt.hand_index) {
                 points.push(final_pt);
@@ -2980,9 +3010,16 @@ pub async fn player_graph(
             }
         };
         let tournaments_count = distinct_tournaments.len() as u64;
-        let cev_per_game = (tournaments_count > 0).then(|| cum_ev_cash / (tournaments_count as f64));
+        let chips_rate = |v: f64| {
+            if chips_hands > 0 {
+                Some((v / (chips_hands as f64)) * 100.0)
+            } else {
+                None
+            }
+        };
+        let cev_per_game = (tournaments_count > 0).then(|| cum_ev_chips / (tournaments_count as f64));
         let net_chips_per_game =
-            (tournaments_count > 0).then(|| cum_net_cash / (tournaments_count as f64));
+            (tournaments_count > 0).then(|| cum_net_chips / (tournaments_count as f64));
 
         Ok(PlayerGraphResponse {
             subject_label,
@@ -3006,18 +3043,18 @@ pub async fn player_graph(
             rake_cash: cum_rake_cash,
             splash_cash: cum_splash_cash,
             fees_cash,
-            net_chips: cum_net_cash,
-            ev_chips: cum_ev_cash,
-            sd_chips: cum_sd_cash,
-            nsd_chips: cum_nsd_cash,
+            net_chips: cum_net_chips,
+            ev_chips: cum_ev_chips,
+            sd_chips: cum_sd_chips,
+            nsd_chips: cum_nsd_chips,
             bb_per_100: rate(cum_net_bb),
             ev_bb_per_100: rate(cum_ev_bb),
             sd_bb_per_100: rate(cum_sd_bb),
             nsd_bb_per_100: rate(cum_nsd_bb),
-            chips_per_100: rate(cum_net_cash),
-            ev_chips_per_100: rate(cum_ev_cash),
-            sd_chips_per_100: rate(cum_sd_cash),
-            nsd_chips_per_100: rate(cum_nsd_cash),
+            chips_per_100: chips_rate(cum_net_chips),
+            ev_chips_per_100: chips_rate(cum_ev_chips),
+            sd_chips_per_100: chips_rate(cum_sd_chips),
+            nsd_chips_per_100: chips_rate(cum_nsd_chips),
             cev_per_game,
             net_chips_per_game,
             points,
