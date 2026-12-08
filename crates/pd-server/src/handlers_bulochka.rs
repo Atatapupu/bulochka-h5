@@ -5813,6 +5813,7 @@ async fn sync_single_upload_inner(
 
     // When `done`, pull all mistakes (both `<10%` and `10-20%`, with bins if supported) into local SQLite cache!
     if rec.status == "done" {
+        let remote_says_zero_mistakes = j.get("mistakes").and_then(|x| x.as_u64()) == Some(0);
         let mut offset = 0usize;
         let mut total_fetched = 0usize;
         let mut fetched_items: Vec<ParsedRemoteMistake> = Vec::new();
@@ -5821,24 +5822,35 @@ async fn sync_single_upload_inner(
                 "{base_url}/api/v1/uploads/{remote_id}/mistakes?threshold=20&limit=200&offset={offset}&include_bins=1&include_raw=1"
             );
             // A failed download must not finalize the upload as `done`: return the error so the
-            // stored record stays active and the next poll or manual sync retries.
-            let mr = state
+            // stored record stays active and the next poll or manual sync retries. Exception: the
+            // status reply of this sync said `"mistakes": 0` explicitly, so there is nothing to lose.
+            let mr = match state
                 .bulochka_http
                 .get(&m_url)
                 .header("Authorization", format!("Bearer {api_key}"))
                 .send()
                 .await
-                .map_err(|e| ApiError::internal(format!("mistakes download error: {e}")))?;
+            {
+                Ok(r) => r,
+                Err(_) if remote_says_zero_mistakes => break,
+                Err(e) => {
+                    return Err(ApiError::internal(format!("mistakes download error: {e}")))
+                }
+            };
             if !mr.status().is_success() {
+                if remote_says_zero_mistakes {
+                    break;
+                }
                 return Err(ApiError::internal(format!(
                     "mistakes download failed: HTTP {}",
                     mr.status().as_u16()
                 )));
             }
-            let mj = mr
-                .json::<serde_json::Value>()
-                .await
-                .map_err(|e| ApiError::internal(format!("bad mistakes json: {e}")))?;
+            let mj = match mr.json::<serde_json::Value>().await {
+                Ok(v) => v,
+                Err(_) if remote_says_zero_mistakes => break,
+                Err(e) => return Err(ApiError::internal(format!("bad mistakes json: {e}"))),
+            };
             let size_lo: Vec<f64> = mj
                 .get("size_lo")
                 .and_then(|x| serde_json::from_value(x.clone()).ok())
