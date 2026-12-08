@@ -2695,6 +2695,11 @@ pub fn build_export_hh(
                 .iter()
                 .find(|p| p.player_id == pid && p.hole_len > 0)
         })
+        .or_else(|| {
+            players_sorted
+                .iter()
+                .find(|p| p.hole_len > 0 && (p.preflop_flags & pf_flags::IS_HERO) != 0)
+        })
         .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
 
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
@@ -2749,9 +2754,15 @@ pub fn build_export_hh(
             "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
         );
     } else {
+        // PokerStars writes play money without a currency tag.
+        let cash_tag = if currency == Currency::Chips {
+            String::new()
+        } else {
+            format!(" {cash_iso}")
+        };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}:  {game_label} ({}/{} {cash_iso}) - {ts_utc} [{ts_utc}]",
+            "PokerStars Hand #{}:  {game_label} ({}/{}{cash_tag}) - {ts_utc} [{ts_utc}]",
             h.hand_uid,
             fmt_export_amt(sb_units, is_chips, cash_sym),
             fmt_export_amt(bb_units, is_chips, cash_sym),
