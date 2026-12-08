@@ -244,6 +244,7 @@ fn is_prize_qualifier_token(tok: &str) -> bool {
         clean.as_str(),
         "gtd"
             | "guaranteed"
+            | "guarantee"
             | "for"
             | "added"
             | "seats"
@@ -466,7 +467,6 @@ pub fn parse_tournament_buyin_with_context(
     // Charity tournaments without explicit currency stay UNKNOWN (SharkScope proves e.g. $5/$12 paid buy-ins)
     if lo.contains("freeroll")
         || lo.contains("flipout")
-        || lo.contains("cash drop")
         || has_word_ci(&lo, "step 0")
         || lo.contains("step0")
     {
@@ -484,7 +484,12 @@ pub fn parse_tournament_buyin_with_context(
 
     // For satellites (`... to ...` / `... к ...`), ONLY parse the buy-in BEFORE `" to "` / `" к "`
     // so target tournament prices (`MEGA to $525 Bounty Hunters`) never leak into the satellite's buy-in.
-    let (candidate_slice, is_satellite_target) = split_before_satellite_target(trimmed);
+    let (mut candidate_slice, mut is_satellite_target) = split_before_satellite_target(trimmed);
+    if is_satellite_target && !is_satellite_title(&lo, trimmed, candidate_slice) {
+        // `Road to Millions $10+$1`: ` to ` inside a plain title, the price may follow it.
+        candidate_slice = trimmed;
+        is_satellite_target = false;
+    }
     let toks: Vec<&str> = candidate_slice.split_whitespace().collect();
 
     if let Some(mut res) = parse_additive_sequence(&toks, header_cur, allow_bare_numbers) {
@@ -506,9 +511,74 @@ pub fn parse_tournament_buyin_with_context(
         if let Some(res) = parse_single_amount(&all_toks, header_cur, allow_bare_numbers) {
             return res;
         }
+        // The title starts with or contains a game word (`Omaha Series $10+$1`): the price
+        // after it was cut off above, so look again with only the level / table suffix removed.
+        let full = level_trimmed(norm.as_ref());
+        if full.len() > trimmed.len() {
+            let toks: Vec<&str> = full.split_whitespace().collect();
+            let cur = resolve_buyin_currency(
+                detect_iso_currency(full),
+                detect_symbol_currency(full),
+                default_cur,
+            );
+            if let Some(res) = parse_additive_sequence(&toks, cur, false)
+                .or_else(|| parse_single_amount(&toks, cur, false))
+            {
+                return res;
+            }
+        }
+    }
+
+    // `[Cash Drops]` tag without an explicit buy-in: free event.
+    if lo.contains("cash drop") {
+        return ParsedBuyin {
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            currency: if header_cur == Currency::Chips {
+                Currency::Usd
+            } else {
+                header_cur
+            },
+            known: true,
+        };
     }
 
     ParsedBuyin::UNKNOWN
+}
+
+fn level_trimmed(s: &str) -> &str {
+    let end = [" - Level", " - Table"]
+        .iter()
+        .filter_map(|pat| s.find(pat))
+        .min()
+        .unwrap_or(s.len());
+    s[..end].trim()
+}
+
+/// `true` when the text after ` to ` / ` -> ` / ` к ` names a satellite target: the title carries
+/// a satellite marker or the target starts with a price (`MEGA to $525 ...`).
+fn is_satellite_title(lo: &str, title: &str, before_target: &str) -> bool {
+    if lo.contains("satellite")
+        || lo.contains("qualifier")
+        || lo.contains("mega to ")
+        || lo.contains("mega step")
+        || lo.contains("step to ")
+        || lo.contains("sat to ")
+        || lo.contains("sat_to")
+        || lo.contains("sub-sat")
+        || has_step_digit(lo)
+        || title.contains("Сателлит")
+        || title.contains("сателлит")
+        || title.contains("Степ ")
+        || title.contains("степ ")
+    {
+        return true;
+    }
+    let rest = title[before_target.len()..].trim_start();
+    let rest = rest.split_once(char::is_whitespace).map_or("", |(_, r)| r);
+    rest.split_whitespace().next().map_or(true, |t| {
+        t.chars().any(|c| c.is_ascii_digit()) || detect_symbol_currency(t).is_some()
+    })
 }
 
 /// Canonical SharkScope-verified tournament format classifier across all 12 rooms.
@@ -527,7 +597,11 @@ pub fn detect_tournament_format_canonical(
     if lo.contains("flipout")
         || lo.contains("flip & go")
         || lo.contains("flip&go")
-        || lo.contains("cash drop")
+        || (lo.contains("cash drop") && {
+            // A `[Cash Drops]` tag on a title with its own buy-in is a paid event.
+            let pb = parse_tournament_buyin(title);
+            !(pb.known && pb.buyin_cents > 0)
+        })
     {
         return GameFormat::Flipout;
     }
