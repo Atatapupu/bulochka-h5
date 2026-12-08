@@ -1002,31 +1002,68 @@ fn build_ipoker_hand(
     })
 }
 
-/// Parse an iPoker `<startdate>`: `YYYY-MM-DD`/`YYYY/MM/DD` as in `parse_timestamp_utc`, or the
-/// `NN-NN-YYYY` form (also `/`) of the Twister samples. For the latter a field above 12 fixes
-/// the order; when both readings are valid it is MM-DD-YYYY, the order those samples use.
-/// Returns `None` when the date cannot be read (never epoch 0).
+/// Parse an iPoker `<startdate>`: `YYYY-MM-DD HH:MM:SS` (also `/`) as in `parse_timestamp_utc`, the
+/// `NN-NN-YYYY` form (also `/`) of the Twister samples, ISO `YYYY-MM-DDTHH:MM:SS[.fff][Z|+HH:MM]`
+/// and a bare date (00:00:00 UTC). For `NN-NN-YYYY` a field above 12 fixes the order; when both
+/// readings are valid it is MM-DD-YYYY, the order those samples use. A time without a zone is UTC;
+/// a numeric ISO offset is applied. Returns `None` when the date cannot be read (never epoch 0).
 fn parse_ipoker_startdate(s: &str) -> Option<i64> {
     let ts = parse_timestamp_utc(s);
     if ts != 0 {
         return Some(ts);
     }
-    let mut parts = s.trim().splitn(2, char::is_whitespace);
-    let date = parts.next()?;
-    let rest = parts.next().unwrap_or("");
+    let s = s.trim();
+    let sep_at = s.find(|c: char| c.is_whitespace() || c == 'T');
+    let (date, rest) = match sep_at {
+        Some(i) => (&s[..i], s[i + 1..].trim()),
+        None => (s, ""),
+    };
+    // After `T` the time may carry a fraction and a zone; after a blank it is passed on as is.
+    let (time, offset) = if sep_at.is_some_and(|i| s.as_bytes()[i] == b'T') {
+        let at = rest.find(|c: char| matches!(c, 'Z' | '+' | '-')).unwrap_or(rest.len());
+        let time = rest[..at].split('.').next().unwrap_or("");
+        if rest.contains(char::is_whitespace) || time.is_empty() {
+            return None;
+        }
+        let zone = &rest[at..];
+        let offset = match zone {
+            "" | "Z" => 0,
+            _ => {
+                let sign = if zone.starts_with('-') { -1 } else { 1 };
+                let digits = zone.get(1..)?.replace(':', "");
+                if !(digits.len() == 2 || digits.len() == 4) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let h: i64 = digits[..2].parse().ok()?;
+                let m: i64 = if digits.len() == 4 { digits[2..].parse().ok()? } else { 0 };
+                if h > 14 || m > 59 {
+                    return None;
+                }
+                sign * (h * 3600 + m * 60)
+            }
+        };
+        (time, offset)
+    } else {
+        (rest, 0)
+    };
+    let time = if time.is_empty() { "00:00:00" } else { time };
     let sep = if date.contains('-') { '-' } else { '/' };
     let mut f = date.split(sep);
-    let (Some(a), Some(b), Some(y), None) = (f.next(), f.next(), f.next(), f.next()) else {
+    let (Some(a), Some(b), Some(c), None) = (f.next(), f.next(), f.next(), f.next()) else {
         return None;
     };
-    if a.len() != 2 || b.len() != 2 || y.len() != 4 {
+    let ymd = if a.len() == 4 && b.len() == 2 && c.len() == 2 {
+        format!("{a}-{b}-{c}")
+    } else if a.len() == 2 && b.len() == 2 && c.len() == 4 {
+        let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
+        let (month, day) = if a > 12 { (b, a) } else { (a, b) };
+        format!("{c}-{month:02}-{day:02}")
+    } else {
         return None;
-    }
-    let (a, b): (u32, u32) = (a.parse().ok()?, b.parse().ok()?);
-    let (month, day) = if a > 12 { (b, a) } else { (a, b) };
-    match parse_timestamp_utc(&format!("{y}-{month:02}-{day:02} {rest}")) {
+    };
+    match parse_timestamp_utc(&format!("{ymd} {time}")) {
         0 => None,
-        t => Some(t),
+        t => Some(t - offset),
     }
 }
 
