@@ -370,12 +370,14 @@ pub fn canonicalize_and_verify(
             any_timings = true;
         }
 
-        if ev.street == Street::Showdown {
+        if ev.street == Street::Showdown
+            && !matches!(ev.action, ActionKind::Show | ActionKind::Muck)
+        {
             seen_showdown = true;
         }
 
         // Strict street transition validation (prevents out-of-order streets like TURN before FLOP)
-        if ev.street.is_betting_street() {
+        if ev.street.is_betting_street() && !matches!(ev.action, ActionKind::Show | ActionKind::Muck) {
             if seen_showdown {
                 return Err(QuarantineReason::InvalidAction(format!(
                     "betting street {:?} event after showdown",
@@ -391,7 +393,10 @@ pub fn canonicalize_and_verify(
         }
 
         // Street transition resets street bets & action counters
-        if ev.street.is_betting_street() && ev.street != current_street {
+        if ev.street.is_betting_street()
+            && !matches!(ev.action, ActionKind::Show | ActionKind::Muck)
+            && ev.street != current_street
+        {
             let req_board_len = match ev.street {
                 Street::Flop => 3u8,
                 Street::Turn => 4u8,

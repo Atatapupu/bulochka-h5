@@ -64,6 +64,7 @@ import {
 } from './utils/format';
 import {
   type DateRangeSpec,
+  dateRangeEquals,
   EMPTY_DATE_RANGE,
   formatDateRangeBadge,
   getUiPref,
@@ -320,6 +321,8 @@ export const App: React.FC = () => {
   const [dateRange, setDateRangeState] = useState<DateRangeSpec>(() =>
     normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE))
   );
+  const dateRangeRef = useRef(dateRange);
+  dateRangeRef.current = dateRange;
   const [dateRangeStampMs, setDateRangeStampMs] = useState<number>(() => Date.now());
   const [allinMode, setAllinModeState] = useState<AllInMode>(() => {
     const saved = getUiPref<string>('global_allin_mode', 'strict');
@@ -347,21 +350,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     return subscribeUiPrefs(() => {
       const srvDate = normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE));
-      setDateRangeState(srvDate);
-      setDateRangeStampMs(Date.now());
+      if (!dateRangeEquals(dateRangeRef.current, srvDate)) {
+        setDateRangeState(srvDate);
+        setDateRangeStampMs(Date.now());
+      }
       const srvAllin = getUiPref<string>('global_allin_mode', 'strict');
-      setAllinModeState(srvAllin === 'h2n_15bb' ? 'h2n_15bb' : 'strict');
+      const nextAllin = srvAllin === 'h2n_15bb' ? 'h2n_15bb' : 'strict';
+      setAllinModeState((prev) => (prev === nextAllin ? prev : nextAllin));
     });
   }, []);
-
-  useEffect(() => {
-    if (dateRange.mode !== 'rolling') return;
-    setDateRangeStampMs(Date.now());
-    const id = window.setInterval(() => {
-      setDateRangeStampMs(Date.now());
-    }, 60_000);
-    return () => window.clearInterval(id);
-  }, [dateRange.mode]);
 
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -1088,6 +1085,18 @@ export const App: React.FC = () => {
     () => databases.find((d) => d.is_active) ?? databases[0] ?? null,
     [databases]
   );
+
+  const prevDbSnapshotSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sig = activeDb?.db_snapshot_sig ?? null;
+    if (sig == null) return;
+    if (prevDbSnapshotSigRef.current !== null && prevDbSnapshotSigRef.current !== sig) {
+      if (dateRangeRef.current.mode === 'rolling') {
+        setDateRangeStampMs(Date.now());
+      }
+    }
+    prevDbSnapshotSigRef.current = sig;
+  }, [activeDb?.db_snapshot_sig]);
 
   const dbGameTypes = useMemo(() => activeDb?.game_types ?? [], [activeDb]);
   const dbGameFormats = useMemo(() => activeDb?.game_formats ?? [], [activeDb]);

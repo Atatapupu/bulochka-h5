@@ -2977,13 +2977,6 @@ pub fn build_export_hh(
                     fmt_export_amt(won, is_chips, cash_sym)
                 );
             }
-        } else if showed_seats.contains(&p.seat_idx) && n_hole > 0 {
-            let _ = writeln!(
-                &mut out,
-                "Seat {}: {nm}{role} showed [{}] and lost",
-                p.seat_no.max(1),
-                fmt_cards_ps(&p.hole_cards, n_hole)
-            );
         } else if let Some(&fst) = folded_street.get(&p.seat_idx) {
             let where_s = match fst {
                 0 => "before Flop",
@@ -2992,6 +2985,13 @@ pub fn build_export_hh(
                 _ => "on the River",
             };
             let _ = writeln!(&mut out, "Seat {}: {nm}{role} folded {where_s}", p.seat_no.max(1));
+        } else if showed_seats.contains(&p.seat_idx) && n_hole > 0 {
+            let _ = writeln!(
+                &mut out,
+                "Seat {}: {nm}{role} showed [{}] and lost",
+                p.seat_no.max(1),
+                fmt_cards_ps(&p.hole_cards, n_hole)
+            );
         } else {
             let _ = writeln!(&mut out, "Seat {}: {nm}{role} mucked", p.seat_no.max(1));
         }
@@ -3329,6 +3329,103 @@ Board [Kh Qd 4s 2c 9h]\n";
         assert!(!hh_unk.contains("$0.90+$0.10"), "unknown emitted fake $0.90+$0.10: {hh_unk}");
         let parsed_unk = pd_parsers::parse_hand_auto(&hh_unk).unwrap();
         assert!(!parsed_unk.buyin_known && parsed_unk.buyin_cents == 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_export_hh_voluntary_turn_show_issue3_roundtrips_without_bogus_showdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pd_export_hh_issue3_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut db = Database::open_or_create(&tmp).unwrap();
+
+        let wpn_issue3 = "\
+Game Hand #2648081297 - Tournament #34339204 - Holdem (No Limit) - Level 11 (2250.00/4500.00) - 2026/01/18 10:11:08 UTC
+Table '7' 8-max Seat #8 is the button
+Seat 1: Valeron1244 (203036.00)
+Seat 2: Guteren (1006082.00)
+Seat 4: MillerMaks (167114.00)
+Seat 5: tofu123 (187340.00)
+Seat 6: ToeTag23 (655397.00)
+Seat 8: tuktuk1 (679002.00)
+Valeron1244 posts ante 550.00
+Guteren posts ante 550.00
+MillerMaks posts ante 550.00
+tofu123 posts ante 550.00
+ToeTag23 posts ante 550.00
+tuktuk1 posts ante 550.00
+Valeron1244 posts the small blind 2250.00
+Guteren posts the big blind 4500.00
+*** HOLE CARDS ***
+Main pot 3300.00
+Dealt to MillerMaks [Td 4s]
+MillerMaks folds
+tofu123 calls 4500.00
+ToeTag23 folds
+tuktuk1 folds
+Valeron1244 folds
+Guteren checks
+*** FLOP *** [4d Th 8s]
+Main pot 14550.00
+Guteren checks
+tofu123 checks
+*** TURN *** [4d Th 8s] [8h]
+Main pot 14550.00
+Guteren checks
+tofu123 bets 4500.00
+Guteren folds
+Guteren shows [2h 5c]
+Uncalled bet (4500.00) returned to tofu123
+tofu123 does not show
+*** SUMMARY ***
+Total pot 14550.00
+Board [4d Th 8s 8h]
+Seat 1: Valeron1244 (small blind) folded on the Pre-Flop
+Seat 2: Guteren (big blind) showed [2h 5c] and folded on the Turn
+Seat 4: MillerMaks folded on the Pre-Flop and did not bet
+Seat 5: tofu123 did not show and won 14550.00
+Seat 6: ToeTag23 folded on the Pre-Flop and did not bet
+Seat 8: tuktuk1 (button) folded on the Pre-Flop";
+
+        let mut raw = pd_parsers::parse_hand_auto(wpn_issue3).unwrap();
+        raw.raw_text.clear();
+        let mut ch = pd_model::canonicalize_and_verify(raw, 1, 1).unwrap();
+        pd_equity::classify::enrich_hand(&mut ch);
+        db.ingest_hands("wpn_issue3.txt", vec![ch], vec![]).unwrap();
+
+        let stored = db.get_hand_by_uid(1).unwrap().unwrap();
+        let hh = build_export_hh(&db, &stored, None);
+        assert!(
+            !hh.contains("*** SHOW DOWN ***"),
+            "voluntary Turn show must not emit bogus showdown header:\n{hh}"
+        );
+        let turn_pos = hh.find("*** TURN ***").expect("turn header");
+        let show_pos = hh
+            .find("Guteren: shows [2h 5c]")
+            .expect("Guteren Turn show line");
+        let uncalled_pos = hh.find("Uncalled bet").expect("uncalled bet line");
+        assert!(
+            turn_pos < show_pos && show_pos < uncalled_pos,
+            "expected Turn < Guteren shows < Uncalled bet:\n{hh}"
+        );
+        assert!(
+            hh.contains("Guteren (big blind) folded on the Turn"),
+            "folded Turn player must say folded on the Turn in summary:\n{hh}"
+        );
+        assert!(
+            !hh.contains("showed [2h 5c] and lost"),
+            "folded Turn player must NOT be labeled showed and lost:\n{hh}"
+        );
+
+        // Round-trip exported PokerStars HH cleanly through parser & canonicalize
+        let rt_raw = pd_parsers::parse_hand_auto(&hh)
+            .unwrap_or_else(|e| panic!("round-trip parse failed ({e:?}):\n{hh}"));
+        let rt_canon = pd_model::canonicalize_and_verify(rt_raw, 2, 1)
+            .unwrap_or_else(|e| panic!("round-trip canonicalize failed ({e:?}):\n{hh}"));
+        assert_eq!(rt_canon.accounting.imbalance_units, 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

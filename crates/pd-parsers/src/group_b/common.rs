@@ -855,6 +855,7 @@ pub fn parse_ps_like_hand(
             if let Some(ev_list) = parse_ps_colon_action(
                 sno,
                 current_street,
+                has_action_collect,
                 act,
                 sb_units,
                 bb_units,
@@ -1103,6 +1104,7 @@ fn split_actor_colon<'a>(
 fn parse_ps_colon_action(
     sno: u8,
     street: Street,
+    has_action_collect: bool,
     act: &str,
     sb_units: Units,
     bb_units: Units,
@@ -1262,11 +1264,21 @@ fn parse_ps_colon_action(
             seat.hole_cards = HoleCards::from_slice(&cards);
         }
         seat.showed_hand = true;
-        return Some(vec![RawEvent::simple(sno, Street::Showdown, ActionKind::Show, 0)]);
+        let show_street = if has_action_collect {
+            Street::Showdown
+        } else {
+            street
+        };
+        return Some(vec![RawEvent::simple(sno, show_street, ActionKind::Show, 0)]);
     }
     if clean.starts_with("mucks hand") || clean == "mucks" {
         seat.mucked_hand = true;
-        return Some(vec![RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0)]);
+        let show_street = if has_action_collect {
+            Street::Showdown
+        } else {
+            street
+        };
+        return Some(vec![RawEvent::simple(sno, show_street, ActionKind::Muck, 0)]);
     }
     None
 }

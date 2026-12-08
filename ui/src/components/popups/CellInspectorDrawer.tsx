@@ -280,7 +280,18 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   const moreRef = useRef<HTMLDivElement | null>(null);
   const loadedCoreKeyRef = useRef<string>('');
 
-  const subjectFilterKey = useMemo(
+  const dbPathIdentity = useMemo(() => {
+    if (dbPath) return dbPath;
+    const lastColon = dbKey.lastIndexOf(':');
+    return lastColon > 0 ? dbKey.slice(0, lastColon) : dbKey;
+  }, [dbPath, dbKey]);
+
+  const selectionScopeKey = useMemo(
+    () => JSON.stringify({ dbPathIdentity, subject }),
+    [dbPathIdentity, subject]
+  );
+
+  const filterScopeKey = useMemo(
     () => JSON.stringify({ dbKey, subjectsRev, subject, filter }),
     [dbKey, subjectsRev, subject, filter]
   );
@@ -307,7 +318,11 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     basisUserPickedRef.current = false;
     setSizingBasis(inferDefaultSizingBasis(statId, statTitle));
     setOffset(0);
-  }, [statId, statTitle, subjectFilterKey]);
+  }, [statId, statTitle, selectionScopeKey]);
+
+  useEffect(() => {
+    setOffset(0);
+  }, [filterScopeKey]);
 
   useEffect(() => {
     if (!visible || !moreBasesOpen) return;

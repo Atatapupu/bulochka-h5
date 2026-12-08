@@ -2872,13 +2872,6 @@ where
                     fmt_chips_ps(won)
                 );
             }
-        } else if showed_seats.contains(&p.seat_idx) && p.hole_len >= 2 {
-            let _ = writeln!(
-                &mut out,
-                "Seat {}: {nm}{role} showed [{}] and lost",
-                p.seat_no.max(1),
-                fmt_cards_vec(&p.hole_cards, 2)
-            );
         } else if let Some(&fst) = folded_street.get(&p.seat_idx) {
             let where_s = match fst {
                 0 => "before Flop",
@@ -2890,6 +2883,13 @@ where
                 &mut out,
                 "Seat {}: {nm}{role} folded {where_s}",
                 p.seat_no.max(1)
+            );
+        } else if showed_seats.contains(&p.seat_idx) && p.hole_len >= 2 {
+            let _ = writeln!(
+                &mut out,
+                "Seat {}: {nm}{role} showed [{}] and lost",
+                p.seat_no.max(1),
+                fmt_cards_vec(&p.hole_cards, 2)
             );
         } else {
             let _ = writeln!(&mut out, "Seat {}: {nm}{role} mucked", p.seat_no.max(1));

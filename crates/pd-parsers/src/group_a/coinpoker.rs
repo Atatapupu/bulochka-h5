@@ -807,12 +807,17 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                     merge_hole_cards(&mut seats[sidx].hole_cards, hc);
                 }
                 seats[sidx].showed_hand = true;
+                let show_street = if total_collected > 0 || !cashouts.is_empty() {
+                    Street::Showdown
+                } else {
+                    current_street
+                };
                 let key = (sidx, showdown_board_idx);
                 if !seen_show_on_board.contains(&key) {
                     seen_show_on_board.push(key);
                     events.push(RawEvent {
                         actor_seat: seat_no,
-                        street: Street::Showdown,
+                        street: show_street,
                         action: ActionKind::Show,
                         amount: 0,
                         is_raise_to: false,
@@ -827,9 +832,14 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
             if act_trim.starts_with("mucks") {
                 seat_active[sidx] = true;
                 seats[sidx].mucked_hand = true;
+                let show_street = if total_collected > 0 || !cashouts.is_empty() {
+                    Street::Showdown
+                } else {
+                    current_street
+                };
                 events.push(RawEvent::simple(
                     seat_no,
-                    Street::Showdown,
+                    show_street,
                     ActionKind::Muck,
                     0,
                 ));

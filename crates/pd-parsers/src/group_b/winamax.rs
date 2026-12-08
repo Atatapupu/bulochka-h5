@@ -653,7 +653,12 @@ impl RoomParser for WinamaxParser {
                 }
                 seats[idx].showed_hand = true;
                 seat_had_activity[idx] = true;
-                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Show, 0));
+                let show_street = if !collected_list.is_empty() {
+                    Street::Showdown
+                } else {
+                    current_street
+                };
+                events.push(RawEvent::simple(sno, show_street, ActionKind::Show, 0));
             } else if clean.starts_with("mucks") {
                 flush_uncalled(
                     current_street,
@@ -668,7 +673,12 @@ impl RoomParser for WinamaxParser {
                 );
                 seats[idx].mucked_hand = true;
                 seat_had_activity[idx] = true;
-                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0));
+                let show_street = if !collected_list.is_empty() {
+                    Street::Showdown
+                } else {
+                    current_street
+                };
+                events.push(RawEvent::simple(sno, show_street, ActionKind::Muck, 0));
             } else if let Some(after) = clean.strip_prefix("collected ") {
                 if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
                     seat_had_activity[idx] = true;

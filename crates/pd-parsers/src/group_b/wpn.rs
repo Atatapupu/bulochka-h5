@@ -809,11 +809,21 @@ fn parse_wpn_action(
             }
         }
         seat.showed_hand = true;
-        return Some(vec![RawEvent::simple(sno, Street::Showdown, ActionKind::Show, 0)]);
+        let show_street = if *has_action_collect {
+            Street::Showdown
+        } else {
+            street
+        };
+        return Some(vec![RawEvent::simple(sno, show_street, ActionKind::Show, 0)]);
     }
     if clean.starts_with("mucks") {
         seat.mucked_hand = true;
-        return Some(vec![RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0)]);
+        let show_street = if *has_action_collect {
+            Street::Showdown
+        } else {
+            street
+        };
+        return Some(vec![RawEvent::simple(sno, show_street, ActionKind::Muck, 0)]);
     }
     if let Some(after) = clean.strip_prefix("collected ") {
         let amt = parse_units(after.split_whitespace().next()?)?;
