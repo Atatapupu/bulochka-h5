@@ -23,6 +23,7 @@ import type {
 } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { cleanPath, fileBasename } from '../../utils/format';
+import { hydrateUiPrefsFromServer } from '../../utils/uiPrefs';
 import { ToastStack, type ToastMessage } from '../Modal';
 import { SubjectPickerModal, type ActiveSubjectInfo } from '../SubjectPickerModal';
 import { HandViewerModal } from '../hand/HandViewerModal';
@@ -58,6 +59,7 @@ export async function detachPopupToWindow(opts: {
       filter_json: opts.filter ? JSON.stringify(opts.filter) : null,
       db_path: opts.dbPath ?? null,
       zoom: typeof opts.zoom === 'number' ? opts.zoom : null,
+      zoom_mode: opts.zoom === 'fit' || opts.zoom === 'fit-width' ? opts.zoom : null,
       title: `Bulochka-h5 · ${titleLabel}`,
     });
     if (!res.native) {
@@ -128,11 +130,15 @@ function parseInitialParams(): ParsedPopupParams {
   }
 
   let initialZoom: ZoomMode | null = null;
-  const zoomRaw = sp.get('zoom');
-  if (zoomRaw && zoomRaw.trim()) {
-    const z = Number(zoomRaw.trim());
-    if (Number.isFinite(z) && z >= 0.5 && z <= 1.4) {
-      initialZoom = Math.round(z * 100) / 100;
+  const zoomRaw = sp.get('zoom')?.trim();
+  if (zoomRaw) {
+    if (zoomRaw === 'fit' || zoomRaw === 'fit-width') {
+      initialZoom = zoomRaw;
+    } else {
+      const z = Number(zoomRaw);
+      if (Number.isFinite(z) && z >= 0.5 && z <= 1.4) {
+        initialZoom = Math.round(z * 100) / 100;
+      }
     }
   }
 
@@ -350,6 +356,7 @@ export const DetachedPopupWindow: React.FC = () => {
       .getSettings()
       .then((s) => {
         if (!alive) return;
+        hydrateUiPrefsFromServer(s.ui_prefs);
         if (s.h2n_config_dir) {
           setH2nConfigPathState(s.h2n_config_dir);
         }

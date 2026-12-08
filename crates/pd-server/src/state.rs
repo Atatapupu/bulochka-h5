@@ -503,6 +503,12 @@ pub trait DesktopWindowHost: Send + Sync {
         mode: Option<String>,
         auto_fit: bool,
     ) -> Result<(), String>;
+    fn get_main_zoom(&self) -> f64 {
+        1.0
+    }
+    fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+        Ok(zoom)
+    }
 }
 
 /// Live progress & error state for an asynchronous background `.pddb` open (e.g. 270M-hand DBs on startup).

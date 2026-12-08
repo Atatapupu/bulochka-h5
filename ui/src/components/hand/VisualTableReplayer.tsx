@@ -777,6 +777,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
         ref={stageRef}
         data-felt={feltVariant}
         onWheel={(e) => {
+          if (e.ctrlKey || e.metaKey) return;
           if (Math.abs(e.deltaY) < 4 || navStops.length === 0) return;
           const now = Date.now();
           if (now - wheelLockRef.current < 90) return;

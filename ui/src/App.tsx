@@ -34,6 +34,7 @@ import type {
   UpdateStatusDto,
 } from './api/types';
 import { registerEscapeHandler } from './utils/escapeStack';
+import { initAppZoom } from './utils/appZoom';
 import { DateRangeControl } from './components/DateRangeControl';
 import { HandViewerModal } from './components/hand/HandViewerModal';
 import { StarredHandsModal } from './components/hand/StarredHandsModal';
@@ -896,6 +897,8 @@ export const App: React.FC = () => {
     beginCompactPolling,
     stopCompactPolling,
   ]);
+
+  useEffect(() => initAppZoom(), []);
 
   // Live progress poll while the backend is opening a large DB in the background
   const openingDbPathActive = Boolean(openingDb?.path);

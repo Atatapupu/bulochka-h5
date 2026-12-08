@@ -16,9 +16,9 @@ use axum::response::Html;
 use axum::routing::get;
 use clap::Parser;
 use config::{
-    load_settings, remove_runtime_info, resolve_default_runtime_info_path, resolve_desktop_env,
-    save_last_db_path, save_popout_sizes, write_runtime_info, DesktopCli, ResolvedDesktopEnv,
-    RuntimeInfo, SavedWindowSize,
+    load_settings, normalize_zoom_factor, remove_runtime_info, resolve_default_runtime_info_path,
+    resolve_desktop_env, save_last_db_path, save_popout_sizes, save_window_zooms,
+    write_runtime_info, DesktopCli, ResolvedDesktopEnv, RuntimeInfo, SavedWindowSize,
 };
 use pd_server::{build_router, AppState, DesktopWindowHost, OpenHandWindowRequest};
 use std::cell::RefCell;
@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition};
@@ -36,12 +36,14 @@ use tao::platform::run_return::EventLoopExtRunReturn;
 use tao::window::{Theme, Window, WindowBuilder, WindowId};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 #[cfg(windows)]
 use tao::platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows};
 #[cfg(windows)]
-use wry::WebViewBuilderExtWindows;
+use webview2_com::ZoomFactorChangedEventHandler;
+#[cfg(windows)]
+use wry::{WebViewBuilderExtWindows, WebViewExtWindows};
 
 const DEFAULT_WINDOW_WIDTH: f64 = 1480.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 920.0;
@@ -430,6 +432,16 @@ enum DesktopCommand {
         mode: Option<String>,
         auto_fit: bool,
     },
+    SetMainZoom {
+        zoom: f64,
+    },
+    ZoomChanged {
+        window_id: Option<u64>,
+        zoom: f64,
+    },
+    ReapplyInitialZoom {
+        window_id: Option<u64>,
+    },
     ServerStopped {
         reason: String,
     },
@@ -444,6 +456,7 @@ struct PendingWindowCommands {
 struct TaoWindowHost {
     proxy: EventLoopProxy<DesktopCommand>,
     next_id: AtomicU64,
+    live_main_zoom_bits: Arc<AtomicU64>,
 }
 
 impl DesktopWindowHost for TaoWindowHost {
@@ -479,15 +492,32 @@ impl DesktopWindowHost for TaoWindowHost {
             })
             .map_err(|_| "desktop event loop closed".to_string())
     }
+
+    fn get_main_zoom(&self) -> f64 {
+        f64::from_bits(self.live_main_zoom_bits.load(Ordering::Relaxed))
+    }
+
+    fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+        let norm = normalize_zoom_factor(zoom).unwrap_or(1.0);
+        self.live_main_zoom_bits
+            .store(norm.to_bits(), Ordering::Relaxed);
+        self.proxy
+            .send_event(DesktopCommand::SetMainZoom { zoom: norm })
+            .map_err(|_| "desktop event loop closed".to_string())?;
+        Ok(norm)
+    }
 }
 
 struct DetachedWindowEntry {
     app_id: u64,
     mode: String,
     ignore_resize_until: Instant,
-    // IMPORTANT: `_webview` MUST be declared before `window` so Rust drops the WebView2 controller
+    ignore_zoom_until: Instant,
+    initial_zoom: f64,
+    initial_zoom_pending: bool,
+    // IMPORTANT: `webview` MUST be declared before `window` so Rust drops the WebView2 controller
     // strictly before destroying its parent HWND!
-    _webview: WebView,
+    webview: WebView,
     window: Window,
 }
 
@@ -495,7 +525,62 @@ struct PendingDetachedOpen {
     app_id: u64,
     mode_key: String,
     child_url: String,
+    initial_zoom: f64,
     window: Window,
+}
+
+#[cfg(windows)]
+fn read_webview_zoom(webview: &WebView) -> Option<f64> {
+    let mut factor = 1.0_f64;
+    if unsafe { webview.controller().ZoomFactor(&mut factor) }.is_ok() {
+        Some(factor)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+fn read_webview_zoom(_webview: &WebView) -> Option<f64> {
+    None
+}
+
+#[cfg(windows)]
+fn attach_zoom_listener(
+    webview: &WebView,
+    proxy: EventLoopProxy<DesktopCommand>,
+    window_id: Option<u64>,
+) {
+    let handler = ZoomFactorChangedEventHandler::create(Box::new(move |sender, _| {
+        if let Some(ctrl) = sender {
+            let mut factor = 1.0_f64;
+            if unsafe { ctrl.ZoomFactor(&mut factor) }.is_ok() {
+                let _ = proxy.send_event(DesktopCommand::ZoomChanged {
+                    window_id,
+                    zoom: factor,
+                });
+            }
+        }
+        Ok(())
+    }));
+    let mut token: i64 = 0;
+    unsafe {
+        let _ = webview.controller().add_ZoomFactorChanged(&handler, &mut token);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_zoom_listener(
+    _webview: &WebView,
+    _proxy: EventLoopProxy<DesktopCommand>,
+    _window_id: Option<u64>,
+) {
+}
+
+fn notify_webview_app_zoom(webview: &WebView, zoom: f64) {
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent('h2n5:app-zoom-changed',{{detail:{{zoom:{zoom:.2}}}}}));"
+    );
+    let _ = webview.evaluate_script(&script);
 }
 
 struct DeferredQueues {
@@ -529,13 +614,17 @@ fn build_detached_webview(
     pending: PendingDetachedOpen,
     devtools_enabled: bool,
     token_init_script: &str,
+    proxy: &EventLoopProxy<DesktopCommand>,
 ) -> Option<DetachedWindowEntry> {
     let PendingDetachedOpen {
         app_id,
         mode_key,
         child_url,
+        initial_zoom,
         window: child_win,
     } = pending;
+    let load_proxy = proxy.clone();
+    let loaded_once = Arc::new(AtomicBool::new(false));
     let mut wvb = WebViewBuilder::new_with_web_context(ctx)
         .with_url(&child_url)
         .with_initialization_script(token_init_script)
@@ -543,6 +632,13 @@ fn build_detached_webview(
         .with_hotkeys_zoom(true)
         .with_focused(true)
         .with_devtools(devtools_enabled)
+        .with_on_page_load_handler(move |ev, _| {
+            if matches!(ev, PageLoadEvent::Finished) && !loaded_once.swap(true, Ordering::Relaxed) {
+                let _ = load_proxy.send_event(DesktopCommand::ReapplyInitialZoom {
+                    window_id: Some(app_id),
+                });
+            }
+        })
         .with_navigation_handler(|uri| {
             if is_external_http_url(&uri) {
                 win32::open_external_url(&uri);
@@ -561,6 +657,10 @@ fn build_detached_webview(
         wvb = wvb.with_theme(wry::Theme::Dark);
     }
     let child_wv = wvb.build(&child_win).ok()?;
+    if (initial_zoom - 1.0).abs() >= 0.005 {
+        let _ = child_wv.zoom(initial_zoom);
+    }
+    attach_zoom_listener(&child_wv, proxy.clone(), Some(app_id));
     #[cfg(windows)]
     win32::attach_smooth_resize_subclass(child_win.hwnd());
     if win32::is_shutdown_requested() {
@@ -572,7 +672,10 @@ fn build_detached_webview(
         app_id,
         mode: mode_key,
         ignore_resize_until: Instant::now() + Duration::from_millis(400),
-        _webview: child_wv,
+        ignore_zoom_until: Instant::now() + Duration::from_millis(600),
+        initial_zoom,
+        initial_zoom_pending: (initial_zoom - 1.0).abs() >= 0.005,
+        webview: child_wv,
         window: child_win,
     })
 }
@@ -803,11 +906,28 @@ fn run() -> Result<()> {
     }
     let mut event_loop = event_loop_builder.build();
 
+    let loaded_settings = load_settings(&env.settings_path);
+    let mut saved_popout_sizes: HashMap<String, SavedWindowSize> = loaded_settings.popout_sizes;
+    let mut saved_main_zoom: Option<f64> = loaded_settings
+        .main_zoom
+        .and_then(normalize_zoom_factor)
+        .filter(|z| (*z - 1.0).abs() >= 0.005);
+    let mut saved_popout_zooms: HashMap<String, f64> = loaded_settings
+        .popout_zooms
+        .into_iter()
+        .filter_map(|(k, v)| normalize_zoom_factor(v).map(|z| (k, z)))
+        .collect();
+    let initial_main_zoom = saved_main_zoom.unwrap_or(1.0);
+    let live_main_zoom_bits = Arc::new(AtomicU64::new(initial_main_zoom.to_bits()));
+    let mut main_ignore_zoom_until = Instant::now() + Duration::from_millis(600);
+    let mut main_initial_zoom_pending = (initial_main_zoom - 1.0).abs() >= 0.005;
+
     let proxy = event_loop.create_proxy();
     server.set_event_proxy(proxy.clone());
     server.state.set_window_host(Arc::new(TaoWindowHost {
         proxy: proxy.clone(),
         next_id: AtomicU64::new(1),
+        live_main_zoom_bits: Arc::clone(&live_main_zoom_bits),
     }));
     let server_guard = Rc::new(RefCell::new(Some(server)));
     let _server_cleanup = ServerCleanup(Rc::clone(&server_guard));
@@ -859,6 +979,8 @@ fn run() -> Result<()> {
 
     // Keep WebView2 user data inside `%LOCALAPPDATA%\Hand2Note 5\WebView2` so the app folder stays clean
     let mut web_context = WebContext::new(Some(env.webview_data_dir.clone()));
+    let main_load_proxy = proxy.clone();
+    let main_loaded_once = Arc::new(AtomicBool::new(false));
     let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&url)
         .with_initialization_script(&token_init_script)
@@ -866,6 +988,15 @@ fn run() -> Result<()> {
         .with_hotkeys_zoom(true)
         .with_focused(true)
         .with_devtools(env.devtools)
+        .with_on_page_load_handler(move |ev, _| {
+            if matches!(ev, PageLoadEvent::Finished)
+                && !main_loaded_once.swap(true, Ordering::Relaxed)
+            {
+                let _ = main_load_proxy.send_event(DesktopCommand::ReapplyInitialZoom {
+                    window_id: None,
+                });
+            }
+        })
         .with_navigation_handler(|uri| {
             if is_external_http_url(&uri) {
                 win32::open_external_url(&uri);
@@ -888,6 +1019,10 @@ fn run() -> Result<()> {
     let webview = webview_builder.build(&window).context(
         "failed to initialize Windows WebView2 (ensure Microsoft Edge WebView2 Runtime is installed)",
     )?;
+    if (initial_main_zoom - 1.0).abs() >= 0.005 {
+        let _ = webview.zoom(initial_main_zoom);
+    }
+    attach_zoom_listener(&webview, proxy.clone(), None);
     #[cfg(windows)]
     win32::attach_smooth_resize_subclass(window.hwnd());
 
@@ -898,8 +1033,6 @@ fn run() -> Result<()> {
     let base_url = url;
     let devtools_enabled = env.devtools;
     let settings_path = env.settings_path.clone();
-    let mut saved_popout_sizes: HashMap<String, SavedWindowSize> =
-        load_settings(&settings_path).popout_sizes;
     let mut popout_sizes_dirty = false;
     let detached_windows = Rc::new(RefCell::new(HashMap::<WindowId, DetachedWindowEntry>::new()));
     let app_id_to_wid = Rc::new(RefCell::new(HashMap::<u64, WindowId>::new()));
@@ -954,7 +1087,13 @@ fn run() -> Result<()> {
                     break;
                 };
                 inflight_rc.set(Some(pending_id));
-                let built = build_detached_webview(&mut ctx, pending, devtools_enabled, &detached_init_script);
+                let built = build_detached_webview(
+                    &mut ctx,
+                    pending,
+                    devtools_enabled,
+                    &detached_init_script,
+                    &replay_proxy,
+                );
                 *wc_rc.borrow_mut() = Some(ctx);
                 if let Some(entry) = built {
                     let app_id = entry.app_id;
@@ -1079,10 +1218,16 @@ fn run() -> Result<()> {
                     "{base_url}/?{}&win_id={window_id}{saved_flag}{saved_modes_q}",
                     req.url_query
                 );
+                let initial_zoom = saved_popout_zooms
+                    .get(&mode_key)
+                    .copied()
+                    .or(saved_main_zoom)
+                    .unwrap_or(1.0);
                 let pending = PendingDetachedOpen {
                     app_id: window_id,
                     mode_key,
                     child_url,
+                    initial_zoom,
                     window: child_win,
                 };
                 if cfg!(windows) {
@@ -1091,9 +1236,15 @@ fn run() -> Result<()> {
                 } else {
                     let built = {
                         let mut ctx_guard = web_context_rc.borrow_mut();
-                        ctx_guard
-                            .as_mut()
-                            .and_then(|ctx| build_detached_webview(ctx, pending, devtools_enabled, &token_init_script))
+                        ctx_guard.as_mut().and_then(|ctx| {
+                            build_detached_webview(
+                                ctx,
+                                pending,
+                                devtools_enabled,
+                                &token_init_script,
+                                &proxy,
+                            )
+                        })
                     };
                     if let Some(entry) = built {
                         let wid = entry.window.id();
@@ -1179,6 +1330,13 @@ fn run() -> Result<()> {
                             .window
                             .set_inner_size(LogicalSize::new(clamped_w, clamped_h));
                         clamp_window_onto_monitor(&entry.window, cur_mon, clamped_w, clamped_h);
+                        if mode_changed && !auto_fit {
+                            if let Some(&target_z) = saved_popout_zooms.get(&entry.mode) {
+                                entry.ignore_zoom_until = Instant::now() + Duration::from_millis(350);
+                                let _ = entry.webview.zoom(target_z);
+                                notify_webview_app_zoom(&entry.webview, target_z);
+                            }
+                        }
                     }
                 } else if in_flight_open_id.get() == Some(window_id)
                     || deferred_queues
@@ -1192,6 +1350,105 @@ fn run() -> Result<()> {
                         .entry(window_id)
                         .or_default()
                         .resize = Some((width, height, mode, auto_fit));
+                }
+            }
+            Event::UserEvent(DesktopCommand::ReapplyInitialZoom { window_id }) => {
+                match window_id {
+                    None => {
+                        if main_initial_zoom_pending {
+                            main_initial_zoom_pending = false;
+                            let target = saved_main_zoom.unwrap_or(1.0);
+                            if let Some(ref wv) = webview_slot {
+                                let needs_reapply = read_webview_zoom(wv)
+                                    .is_none_or(|cur| (cur - target).abs() >= 0.005);
+                                if needs_reapply && (target - 1.0).abs() >= 0.005 {
+                                    main_ignore_zoom_until =
+                                        Instant::now() + Duration::from_millis(350);
+                                    let _ = wv.zoom(target);
+                                }
+                                notify_webview_app_zoom(wv, target);
+                            }
+                        }
+                    }
+                    Some(app_id) => {
+                        if let Some(wid) = app_id_to_wid.borrow().get(&app_id).copied() {
+                            if let Some(entry) = detached_windows.borrow_mut().get_mut(&wid) {
+                                if entry.initial_zoom_pending {
+                                    entry.initial_zoom_pending = false;
+                                    let target = entry.initial_zoom;
+                                    let needs_reapply = read_webview_zoom(&entry.webview)
+                                        .is_none_or(|cur| (cur - target).abs() >= 0.005);
+                                    if needs_reapply && (target - 1.0).abs() >= 0.005 {
+                                        entry.ignore_zoom_until =
+                                            Instant::now() + Duration::from_millis(350);
+                                        let _ = entry.webview.zoom(target);
+                                    }
+                                    notify_webview_app_zoom(&entry.webview, target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Event::UserEvent(DesktopCommand::SetMainZoom { zoom }) => {
+                let z = normalize_zoom_factor(zoom).unwrap_or(1.0);
+                live_main_zoom_bits.store(z.to_bits(), Ordering::Relaxed);
+                main_initial_zoom_pending = false;
+                main_ignore_zoom_until = Instant::now() + Duration::from_millis(350);
+                if let Some(ref wv) = webview_slot {
+                    let _ = wv.zoom(z);
+                    notify_webview_app_zoom(wv, z);
+                }
+                saved_main_zoom = if (z - 1.0).abs() < 0.005 {
+                    None
+                } else {
+                    Some(z)
+                };
+                save_window_zooms(&settings_path, saved_main_zoom, &saved_popout_zooms);
+            }
+            Event::UserEvent(DesktopCommand::ZoomChanged { window_id, zoom }) => {
+                if let Some(z) = normalize_zoom_factor(zoom) {
+                    match window_id {
+                        None => {
+                            if Instant::now() >= main_ignore_zoom_until {
+                                let prev = saved_main_zoom.unwrap_or(1.0);
+                                live_main_zoom_bits.store(z.to_bits(), Ordering::Relaxed);
+                                if (z - prev).abs() >= 0.005 {
+                                    saved_main_zoom = if (z - 1.0).abs() < 0.005 {
+                                        None
+                                    } else {
+                                        Some(z)
+                                    };
+                                    save_window_zooms(
+                                        &settings_path,
+                                        saved_main_zoom,
+                                        &saved_popout_zooms,
+                                    );
+                                }
+                                if let Some(ref wv) = webview_slot {
+                                    notify_webview_app_zoom(wv, z);
+                                }
+                            }
+                        }
+                        Some(app_id) => {
+                            if let Some(wid) = app_id_to_wid.borrow().get(&app_id).copied() {
+                                if let Some(entry) = detached_windows.borrow().get(&wid) {
+                                    if Instant::now() >= entry.ignore_zoom_until {
+                                        let prev = saved_popout_zooms.get(&entry.mode).copied();
+                                        if prev.is_none_or(|p| (p - z).abs() >= 0.005) {
+                                            saved_popout_zooms.insert(entry.mode.clone(), z);
+                                            save_window_zooms(
+                                                &settings_path,
+                                                saved_main_zoom,
+                                                &saved_popout_zooms,
+                                            );
+                                        }
+                                        notify_webview_app_zoom(&entry.webview, z);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Event::UserEvent(DesktopCommand::ServerStopped { reason }) => {

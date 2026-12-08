@@ -723,6 +723,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/windows/hand", post(handlers_hands::open_hand_window))
         .route("/windows/popup", post(handlers_hands::open_popup_window))
         .route(
+            "/windows/zoom",
+            get(handlers_hands::get_window_zoom).post(handlers_hands::set_window_zoom),
+        )
+        .route(
             "/windows/{window_id}/pin",
             post(handlers_hands::pin_detached_window),
         )
@@ -8859,6 +8863,7 @@ Total pot 125 | Rake 0";
         struct MockPopupHost {
             opened: Mutex<Vec<OpenHandWindowRequest>>,
             resized: Mutex<Vec<(u64, u32, u32, Option<String>, bool)>>,
+            main_zoom: Mutex<f64>,
         }
         impl DesktopWindowHost for MockPopupHost {
             fn open_hand_window(&self, req: OpenHandWindowRequest) -> Result<u64, String> {
@@ -8882,6 +8887,13 @@ Total pot 125 | Rake 0";
                     .push((window_id, width, height, mode, auto_fit));
                 Ok(())
             }
+            fn get_main_zoom(&self) -> f64 {
+                *self.main_zoom.lock().unwrap()
+            }
+            fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+                *self.main_zoom.lock().unwrap() = zoom;
+                Ok(zoom)
+            }
         }
 
         let tmp = TempDir::new("stage2_folders_popup");
@@ -8896,6 +8908,7 @@ Total pot 125 | Rake 0";
         let mock_host = Arc::new(MockPopupHost {
             opened: Mutex::new(Vec::new()),
             resized: Mutex::new(Vec::new()),
+            main_zoom: Mutex::new(1.0),
         });
         state.set_window_host(mock_host.clone());
 
@@ -16165,5 +16178,170 @@ Total pot $4.00 | Rake $0
         let b_items = ms_buckets.json()["hands"]["items"].as_array().unwrap().clone();
         assert_eq!(b_items.len(), 2);
         assert!(b_items[0]["timestamp_utc"].as_i64().unwrap() > b_items[1]["timestamp_utc"].as_i64().unwrap());
+    }
+
+    #[tokio::test]
+    async fn window_zoom_endpoints_and_detached_popup_float_zoom() {
+        use std::sync::Mutex;
+
+        struct MockZoomHost {
+            main_zoom: Mutex<f64>,
+        }
+        impl DesktopWindowHost for MockZoomHost {
+            fn open_hand_window(&self, _req: OpenHandWindowRequest) -> Result<u64, String> {
+                Ok(99)
+            }
+            fn set_window_always_on_top(&self, _window_id: u64, _on_top: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize_window(
+                &self,
+                _window_id: u64,
+                _width: u32,
+                _height: u32,
+                _mode: Option<String>,
+                _auto_fit: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_main_zoom(&self) -> f64 {
+                *self.main_zoom.lock().unwrap()
+            }
+            fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+                *self.main_zoom.lock().unwrap() = zoom;
+                Ok(zoom)
+            }
+        }
+
+        // 1. Standalone mode (no DesktopWindowHost): persists in ui_prefs_json
+        let tmp_standalone = TempDir::new("zoom_standalone");
+        let cfg1 = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state1 = AppState::new_with_config_path(cfg1, tmp_standalone.0.join("cfg.sqlite")).unwrap();
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let h1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, build_router(state1)).await;
+        });
+
+        let g0 = http_request(addr1, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(g0.status, 200);
+        assert_eq!(g0.json()["native"], false);
+        assert_eq!(g0.json()["zoom"], 1.0);
+
+        let bad_z = http_request(
+            addr1,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": -1.0 })),
+        )
+        .await;
+        assert_eq!(bad_z.status, 400);
+
+        let s1 = http_request(
+            addr1,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": 0.854 })),
+        )
+        .await;
+        assert_eq!(s1.status, 200);
+        assert_eq!(s1.json()["native"], false);
+        assert_eq!(s1.json()["zoom"], 0.85);
+
+        let g1 = http_request(addr1, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(g1.status, 200);
+        assert_eq!(g1.json()["zoom"], 0.85);
+
+        let settings = http_request(addr1, "GET", "/api/settings", None).await;
+        assert_eq!(settings.json()["ui_prefs"]["app_zoom"], 0.85);
+
+        let s_reset = http_request(
+            addr1,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": 1.0 })),
+        )
+        .await;
+        assert_eq!(s_reset.status, 200);
+        assert_eq!(s_reset.json()["zoom"], 1.0);
+        let settings_after = http_request(addr1, "GET", "/api/settings", None).await;
+        assert!(settings_after.json()["ui_prefs"]["app_zoom"].is_null());
+
+        // Float zoom & zoom_mode on POST /api/windows/popup
+        let pop_float = http_request(
+            addr1,
+            "POST",
+            "/api/windows/popup",
+            Some(&serde_json::json!({
+                "popup_id": 1,
+                "zoom": 0.85
+            })),
+        )
+        .await;
+        assert_eq!(pop_float.status, 200);
+        let qf = pop_float.json()["query"].as_str().unwrap().to_string();
+        assert!(qf.contains("&zoom=0.85"), "expected float zoom=0.85 in query: {qf}");
+
+        let pop_mode = http_request(
+            addr1,
+            "POST",
+            "/api/windows/popup",
+            Some(&serde_json::json!({
+                "popup_id": 1,
+                "zoom_mode": "fit-width"
+            })),
+        )
+        .await;
+        assert_eq!(pop_mode.status, 200);
+        let qm = pop_mode.json()["query"].as_str().unwrap().to_string();
+        assert!(qm.contains("&zoom=fit-width"), "expected zoom=fit-width in query: {qm}");
+
+        h1.abort();
+
+        // 2. Native DesktopWindowHost mock mode
+        let tmp_native = TempDir::new("zoom_native");
+        let cfg2 = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state2 = AppState::new_with_config_path(cfg2, tmp_native.0.join("cfg.sqlite")).unwrap();
+        state2.set_window_host(Arc::new(MockZoomHost {
+            main_zoom: Mutex::new(1.15),
+        }));
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let h2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, build_router(state2)).await;
+        });
+
+        let gn = http_request(addr2, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(gn.status, 200);
+        assert_eq!(gn.json()["native"], true);
+        assert_eq!(gn.json()["zoom"], 1.15);
+
+        let sn = http_request(
+            addr2,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": 5.0 })),
+        )
+        .await;
+        assert_eq!(sn.status, 200);
+        assert_eq!(sn.json()["native"], true);
+        assert_eq!(sn.json()["zoom"], 2.0);
+
+        let gn2 = http_request(addr2, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(gn2.json()["zoom"], 2.0);
+
+        h2.abort();
     }
 }

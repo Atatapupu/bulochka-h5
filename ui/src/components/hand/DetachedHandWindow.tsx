@@ -4,6 +4,7 @@ import { api } from '../../api/client';
 import type { HandDetailResponse } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { cleanPath, fileBasename } from '../../utils/format';
+import { hydrateUiPrefsFromServer } from '../../utils/uiPrefs';
 import type { HandViewerMode } from './HandViewerModal';
 import { PlainHandCard } from './PlainHandCard';
 import { getReplayStartStepIdx, stepReplayNav } from './replayerSteps';
@@ -137,6 +138,19 @@ export const DetachedHandWindow: React.FC = () => {
         window.clearTimeout(switchModeTimerRef.current);
         switchModeTimerRef.current = null;
       }
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
+    void api
+      .getSettings()
+      .then((s) => {
+        if (alive) hydrateUiPrefsFromServer(s.ui_prefs);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
     };
   }, []);
 

@@ -63,6 +63,10 @@ pub struct DesktopSettings {
     pub last_db_path: Option<String>,
     #[serde(default)]
     pub popout_sizes: HashMap<String, SavedWindowSize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_zoom: Option<f64>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub popout_zooms: HashMap<String, f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,12 +329,42 @@ pub fn save_last_db_path(settings_path: &Path, db_path: &Path) {
     write_settings_atomic(settings_path, &settings);
 }
 
+pub fn normalize_zoom_factor(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let clamped = raw.clamp(0.50, 2.00);
+    Some((clamped * 100.0).round() / 100.0)
+}
+
 pub fn save_popout_sizes(settings_path: &Path, sizes: &HashMap<String, SavedWindowSize>) {
     if sizes.is_empty() {
         return;
     }
     let mut settings = load_settings(settings_path);
     settings.popout_sizes = sizes.clone();
+    write_settings_atomic(settings_path, &settings);
+}
+
+pub fn save_window_zooms(
+    settings_path: &Path,
+    main_zoom: Option<f64>,
+    popout_zooms: &HashMap<String, f64>,
+) {
+    let mut settings = load_settings(settings_path);
+    settings.main_zoom = main_zoom
+        .and_then(normalize_zoom_factor)
+        .filter(|z| (*z - 1.0).abs() >= 0.005);
+    settings.popout_zooms = popout_zooms
+        .iter()
+        .filter_map(|(k, &v)| {
+            let clean_key = k.trim();
+            if clean_key.is_empty() {
+                return None;
+            }
+            normalize_zoom_factor(v).map(|z| (clean_key.to_string(), z))
+        })
+        .collect();
     write_settings_atomic(settings_path, &settings);
 }
 
@@ -450,4 +484,71 @@ pub(crate) fn strip_win_verbatim_prefix(p: &Path) -> String {
         return format!(r"\\{rest}");
     }
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_zoom_factor_clamps_rounds_and_rejects_invalid() {
+        assert_eq!(normalize_zoom_factor(f64::NAN), None);
+        assert_eq!(normalize_zoom_factor(f64::INFINITY), None);
+        assert_eq!(normalize_zoom_factor(0.0), None);
+        assert_eq!(normalize_zoom_factor(-1.5), None);
+        assert_eq!(normalize_zoom_factor(0.1), Some(0.5));
+        assert_eq!(normalize_zoom_factor(5.0), Some(2.0));
+        assert_eq!(normalize_zoom_factor(0.849), Some(0.85));
+        assert_eq!(normalize_zoom_factor(1.124), Some(1.12));
+        assert_eq!(normalize_zoom_factor(1.0), Some(1.0));
+    }
+
+    #[test]
+    fn save_window_zooms_preserves_existing_settings_and_handles_legacy_json() {
+        let tmp = std::env::temp_dir().join(format!("pd_cfg_zoom_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let settings_path = tmp.join("settings.json");
+
+        // Legacy settings.json without zoom keys must load cleanly
+        fs::write(
+            &settings_path,
+            r#"{
+  "last_db_path": "D:\\db\\main.pddb",
+  "popout_sizes": {
+    "popup": { "width": 1200, "height": 800 }
+  }
+}"#,
+        )
+        .unwrap();
+        let legacy = load_settings(&settings_path);
+        assert_eq!(legacy.main_zoom, None);
+        assert!(legacy.popout_zooms.is_empty());
+
+        let mut popouts = HashMap::new();
+        popouts.insert("popup".to_string(), 0.854);
+        popouts.insert("table".to_string(), 3.0);
+        save_window_zooms(&settings_path, Some(0.849), &popouts);
+
+        let loaded = load_settings(&settings_path);
+        assert_eq!(loaded.last_db_path.as_deref(), Some(r"D:\db\main.pddb"));
+        assert_eq!(
+            loaded.popout_sizes.get("popup").copied(),
+            Some(SavedWindowSize {
+                width: 1200,
+                height: 800
+            })
+        );
+        assert_eq!(loaded.main_zoom, Some(0.85));
+        assert_eq!(loaded.popout_zooms.get("popup").copied(), Some(0.85));
+        assert_eq!(loaded.popout_zooms.get("table").copied(), Some(2.0));
+
+        // Resetting main_zoom to 1.0 clears main_zoom while retaining popout_zooms
+        save_window_zooms(&settings_path, Some(1.0), &popouts);
+        let reset = load_settings(&settings_path);
+        assert_eq!(reset.main_zoom, None);
+        assert_eq!(reset.popout_zooms.get("popup").copied(), Some(0.85));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

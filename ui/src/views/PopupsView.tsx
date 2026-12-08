@@ -101,6 +101,7 @@ const SHOW_SAMPLES_KEY = 'h2n5:popup-show-samples';
 const POPUP_DECIMALS_KEY = 'h2n5:popup-decimals';
 export const POPUP_DECIMALS_EVENT = 'h2n5:popup-decimals-changed';
 const ZOOM_MODE_KEY = 'h2n5:popup-zoom-mode';
+const DETACHED_ZOOM_MODE_KEY = 'h2n5:detached-popup-zoom-mode';
 const INSPECTOR_WIDE_KEY = 'h2n5:inspector-wide';
 const LAST_POPUP_ID_KEY = 'h2n5:last-popup-id';
 const LAST_POPUP_PAGES_KEY = 'h2n5:last-popup-pages';
@@ -160,6 +161,27 @@ function writeStoredZoomMode(mode: ZoomMode): void {
   setUiPref('popup_zoom_mode', mode);
   try {
     window.localStorage.setItem(ZOOM_MODE_KEY, String(mode));
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredDetachedZoomMode(): ZoomMode | null {
+  const pref = getUiPref<unknown>('detached_popup_zoom_mode', null);
+  if (pref !== null) return normalizeZoomMode(pref);
+  try {
+    const raw = window.localStorage.getItem(DETACHED_ZOOM_MODE_KEY);
+    if (raw) return normalizeZoomMode(raw);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeStoredDetachedZoomMode(mode: ZoomMode): void {
+  setUiPref('detached_popup_zoom_mode', mode);
+  try {
+    window.localStorage.setItem(DETACHED_ZOOM_MODE_KEY, String(mode));
   } catch {
     // ignore
   }
@@ -1535,13 +1557,20 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const evalSeqRef = useRef(0);
   const evaluatedPagesRef = useRef<Set<string>>(new Set());
 
-  const [zoomMode, setZoomModeState] = useState<ZoomMode>(() =>
-    detachedMode && initialZoom != null ? normalizeZoomMode(initialZoom) : readStoredZoomMode()
-  );
+  const [zoomMode, setZoomModeState] = useState<ZoomMode>(() => {
+    if (detachedMode) {
+      const savedDetached = readStoredDetachedZoomMode();
+      if (savedDetached !== null) return savedDetached;
+      if (initialZoom != null) return normalizeZoomMode(initialZoom);
+    }
+    return readStoredZoomMode();
+  });
   const setZoomMode = useCallback(
     (next: ZoomMode) => {
       setZoomModeState(next);
-      if (!detachedMode) {
+      if (detachedMode) {
+        writeStoredDetachedZoomMode(next);
+      } else {
         writeStoredZoomMode(next);
       }
     },
@@ -1587,7 +1616,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       }
     };
     const unsubPrefs = subscribeUiPrefs(() => {
-      if (!detachedMode) {
+      if (detachedMode) {
+        const dz = readStoredDetachedZoomMode();
+        if (dz !== null) setZoomModeState(dz);
+      } else {
         setZoomModeState(readStoredZoomMode());
       }
       const wide = getUiPref<boolean | null>('popup_inspector_wide', null);
@@ -2492,6 +2524,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
       }
+      if (document.querySelector('.pd-modal-backdrop')) return;
       if (e.key === '-' || e.key === '_') {
         e.preventDefault();
         stepPopupZoom(-0.05);

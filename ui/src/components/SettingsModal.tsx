@@ -32,6 +32,13 @@ import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/f
 import { buildBulochkaPackFilename } from '../utils/packFilename';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
 import {
+  APP_ZOOM_PRESETS,
+  getCurrentAppZoom,
+  setAppZoom,
+  stepAppZoom,
+  subscribeAppZoom,
+} from '../utils/appZoom';
+import {
   POPUP_DECIMALS_EVENT,
   readStoredPopupDecimals,
   writeStoredPopupDecimals,
@@ -116,13 +123,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [popupDecimals, setPopupDecimalsState] = useState<PopupDecimals>(() =>
     readStoredPopupDecimals()
   );
+  const [appZoom, setAppZoomState] = useState<number>(() => getCurrentAppZoom());
 
   useEffect(() => {
     const syncDecimals = () => setPopupDecimalsState(readStoredPopupDecimals());
     const unsubPrefs = subscribeUiPrefs(syncDecimals);
     window.addEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    setAppZoomState(getCurrentAppZoom());
+    const unsubZoom = subscribeAppZoom(setAppZoomState);
     return () => {
       unsubPrefs();
+      unsubZoom();
       window.removeEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
     };
   }, []);
@@ -985,6 +996,103 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }}
               >
                 {tr('1 (десятые · 45.6)', '1 (tenths · 45.6)')}
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              paddingTop: 10,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <div style={{ display: 'grid', gap: 2 }}>
+              <b style={{ fontSize: 13.5 }}>{tr('Масштаб интерфейса', 'Interface Scale')}</b>
+              <span className="faint" style={{ fontSize: 11.5 }}>
+                {tr('Ctrl + колесо или Ctrl + +/−/0 во всех окнах', 'Ctrl + wheel or Ctrl + +/−/0 across windows')}
+              </span>
+            </div>
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+                maxWidth: '100%',
+              }}
+            >
+              <button
+                type="button"
+                className="pd-btn xs"
+                data-testid="settings-app-zoom-dec"
+                disabled={appZoom <= 0.505}
+                title={tr('Уменьшить на 5% (Ctrl −)', 'Zoom out 5% (Ctrl −)')}
+                aria-label={tr('Уменьшить масштаб интерфейса', 'Decrease interface scale')}
+                onClick={() => void stepAppZoom(-0.05)}
+              >
+                −
+              </button>
+              <div
+                className="pd-seg"
+                role="group"
+                aria-label={tr('Масштаб интерфейса', 'Interface Scale')}
+              >
+                {APP_ZOOM_PRESETS.map((preset) => {
+                  const pct = Math.round(preset * 100);
+                  const active = Math.abs(appZoom - preset) < 0.005;
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      data-testid={`settings-app-zoom-${pct}`}
+                      aria-pressed={active}
+                      onClick={() => void setAppZoom(preset)}
+                    >
+                      {pct}%
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="pd-btn xs"
+                data-testid="settings-app-zoom-inc"
+                disabled={appZoom >= 1.995}
+                title={tr('Увеличить на 5% (Ctrl +)', 'Zoom in 5% (Ctrl +)')}
+                aria-label={tr('Увеличить масштаб интерфейса', 'Increase interface scale')}
+                onClick={() => void stepAppZoom(0.05)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="pd-badge"
+                data-testid="settings-app-zoom-value"
+                title={
+                  Math.abs(appZoom - 1.0) >= 0.005
+                    ? tr('Сбросить масштаб до 100% (Ctrl 0)', 'Reset interface scale to 100% (Ctrl 0)')
+                    : tr('Текущий масштаб', 'Current scale')
+                }
+                style={{
+                  minWidth: 48,
+                  justifyContent: 'center',
+                  cursor: Math.abs(appZoom - 1.0) >= 0.005 ? 'pointer' : 'default',
+                  border: '1px solid var(--line)',
+                  background: 'var(--panel-2)',
+                  color: Math.abs(appZoom - 1.0) >= 0.005 ? 'var(--accent)' : 'var(--dim)',
+                }}
+                onClick={() => {
+                  if (Math.abs(appZoom - 1.0) >= 0.005) {
+                    void setAppZoom(1.0);
+                  }
+                }}
+              >
+                {Math.round(appZoom * 100)}%
               </button>
             </div>
           </div>

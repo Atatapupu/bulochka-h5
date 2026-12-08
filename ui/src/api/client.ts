@@ -793,6 +793,7 @@ export const api = {
     filter_json?: string | null;
     db_path?: string | null;
     zoom?: number | null;
+    zoom_mode?: 'fit' | 'fit-width' | null;
     title?: string | null;
   }) =>
     requestJson<{
@@ -805,6 +806,15 @@ export const api = {
     }>('/api/windows/popup', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+
+  getWindowZoom: () =>
+    requestJson<{ ok: boolean; native: boolean; zoom: number }>('/api/windows/zoom'),
+
+  setWindowZoom: (zoom: number) =>
+    requestJson<{ ok: boolean; native: boolean; zoom: number }>('/api/windows/zoom', {
+      method: 'POST',
+      body: JSON.stringify({ zoom }),
     }),
 
   pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>

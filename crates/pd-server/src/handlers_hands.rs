@@ -2153,7 +2153,9 @@ pub struct OpenPopupWindowApiRequest {
     #[serde(default)]
     pub db_path: Option<String>,
     #[serde(default)]
-    pub zoom: Option<u32>,
+    pub zoom: Option<f64>,
+    #[serde(default)]
+    pub zoom_mode: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
 }
@@ -2346,8 +2348,17 @@ pub async fn open_popup_window(
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
     }
-    if let Some(z) = req.zoom {
-        q.push_str(&format!("&zoom={}", z.clamp(50, 200)));
+    if let Some(zm) = req
+        .zoom_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| matches!(*m, "fit" | "fit-width"))
+    {
+        q.push_str(&format!("&zoom={zm}"));
+    } else if let Some(raw_z) = req.zoom.filter(|z| z.is_finite() && *z > 0.0) {
+        let scaled = if raw_z > 10.0 { raw_z / 100.0 } else { raw_z };
+        let z = (scaled.clamp(0.50, 1.40) * 100.0).round() / 100.0;
+        q.push_str(&format!("&zoom={z:.2}"));
     }
 
     let title = req
@@ -2423,7 +2434,6 @@ pub async fn pin_detached_window(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub struct ResizeWindowRequest {
     pub width: u32,
@@ -2461,6 +2471,103 @@ pub async fn resize_detached_window(
     Ok(Json(serde_json::json!({
         "ok": false,
         "native": false
+    })))
+}
+
+fn normalize_app_zoom(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let clamped = raw.clamp(0.50, 2.00);
+    Some((clamped * 100.0).round() / 100.0)
+}
+
+pub async fn get_window_zoom(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(host) = state.window_host() {
+        let zoom = normalize_app_zoom(host.get_main_zoom()).unwrap_or(1.0);
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "native": true,
+            "zoom": zoom
+        })));
+    }
+    let zoom = tokio::task::spawn_blocking(move || -> ApiResult<f64> {
+        let cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let stored = cfg
+            .get_setting(pd_storage::SETTING_UI_PREFS)?
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("app_zoom").and_then(|z| z.as_f64()))
+            .and_then(normalize_app_zoom)
+            .unwrap_or(1.0);
+        Ok(stored)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "native": false,
+        "zoom": zoom
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SetWindowZoomRequest {
+    pub zoom: f64,
+}
+
+pub async fn set_window_zoom(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetWindowZoomRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let Some(z) = normalize_app_zoom(req.zoom) else {
+        return Err(ApiError::bad_request(
+            "zoom must be a positive finite number",
+        ));
+    };
+    if let Some(host) = state.window_host() {
+        let actual = tokio::task::spawn_blocking(move || host.set_main_zoom(z))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("set main zoom failed: {e}")))?;
+        let norm = normalize_app_zoom(actual).unwrap_or(z);
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "native": true,
+            "zoom": norm
+        })));
+    }
+    let saved = tokio::task::spawn_blocking(move || -> ApiResult<f64> {
+        let mut cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let mut map: serde_json::Map<String, serde_json::Value> = cfg
+            .get_setting(pd_storage::SETTING_UI_PREFS)?
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if (z - 1.0).abs() < 0.005 {
+            map.remove("app_zoom");
+        } else {
+            map.insert("app_zoom".to_string(), serde_json::json!(z));
+        }
+        let raw = serde_json::to_string(&serde_json::Value::Object(map))?;
+        if raw.len() <= 256 * 1024 {
+            cfg.set_setting(pd_storage::SETTING_UI_PREFS, &raw)?;
+        }
+        Ok(z)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "native": false,
+        "zoom": saved
     })))
 }
 
