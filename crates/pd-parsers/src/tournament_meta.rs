@@ -2163,6 +2163,54 @@ fn parse_leading_place(tok: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&p| p > 0)
 }
 
+/// True when `s` is exactly one amount: optional currency marks around digits that are either
+/// plain or grouped by thousands (`10000`, `10,000`, `1,234,567.80`), with optional decimals.
+fn is_single_money_token(s: &str) -> bool {
+    let mut t = s.trim();
+    for prefix in ["US$", "CA$", "AU$", "NZ$", "R$", "C$"] {
+        if t.len() > prefix.len()
+            && t.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            t = &t[prefix.len()..];
+            break;
+        }
+    }
+    let mark = |c: char| matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽' | ' ' | '\u{00a0}');
+    let t = t.trim_matches(mark);
+    let (int_part, frac) = match t.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (t, None),
+    };
+    if frac.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit())) {
+        return false;
+    }
+    let mut groups = int_part.split(',');
+    let first = groups.next().unwrap_or("");
+    let rest: Vec<&str> = groups.collect();
+    let digits = |g: &str| g.bytes().all(|b| b.is_ascii_digit());
+    if rest.is_empty() {
+        return digits(first) && (!first.is_empty() || frac.is_some());
+    }
+    (1..=3).contains(&first.len())
+        && digits(first)
+        && rest.iter().all(|g| g.len() == 3 && digits(g))
+}
+
+/// Split a placement line remainder (`Hero, $10,000`) into nickname and prize cents at the
+/// leftmost comma after which the whole rest is one amount, so thousands separators in the
+/// prize and commas inside a nickname both survive.
+fn split_placement_name_prize(rhs: &str) -> Option<(&str, u64)> {
+    for (i, _) in rhs.match_indices(',') {
+        let prize_clean = normalize_currency_mojibake(rhs[i + 1..].trim());
+        if is_single_money_token(prize_clean.as_ref()) {
+            if let Some(cents) = parse_money_cents(prize_clean.as_ref()) {
+                return Some((&rhs[..i], cents));
+            }
+        }
+    }
+    None
+}
+
 /// Parse a GGPoker / Spin&Gold tournament summary text block:
 /// `Tournament #326025542, Spin&Gold #4, Hold'em No Limit`
 pub fn parse_gg_tournament_summary(text: &str) -> Option<ParsedTournamentSummary> {
@@ -2262,12 +2310,8 @@ pub fn parse_gg_tournament_summary(text: &str) -> Option<ParsedTournamentSummary
         }
         if let Some((rank_tok, rhs)) = l.split_once(':') {
             if let Some(place) = parse_leading_place(rank_tok) {
-                if let Some((who_raw, prize_raw)) = rhs.rsplit_once(',') {
-                    let who = who_raw.trim().to_string();
-                    let prize_clean = normalize_currency_mojibake(prize_raw.trim());
-                    if let Some(cents) = parse_money_cents(prize_clean.as_ref()) {
-                        placements.push((Some(place), who, cents));
-                    }
+                if let Some((who_raw, cents)) = split_placement_name_prize(rhs) {
+                    placements.push((Some(place), who_raw.trim().to_string(), cents));
                 }
             }
         }
