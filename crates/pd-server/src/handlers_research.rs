@@ -755,18 +755,32 @@ async fn execute_python_research_script(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let latest = db.list_research_runs(None, 50, 0)?;
+        // Page newest-first until a page reaches runs that existed before the script,
+        // so scripts that saved more than one page of runs are reported in full.
+        const PAGE: usize = 50;
         let mut out = Vec::new();
-        for mut r in latest {
-            if r.run_id > prev_max_id {
-                if let Some(ref fld) = norm_target_folder {
-                    if r.folder.is_empty() {
-                        let _ = db.set_research_run_folder(r.run_id, fld);
-                        r.folder = fld.clone();
+        let mut offset = 0;
+        loop {
+            let latest = db.list_research_runs(None, PAGE, offset)?;
+            let page_len = latest.len();
+            let mut reached_old = false;
+            for mut r in latest {
+                if r.run_id > prev_max_id {
+                    if let Some(ref fld) = norm_target_folder {
+                        if r.folder.is_empty() {
+                            let _ = db.set_research_run_folder(r.run_id, fld);
+                            r.folder = fld.clone();
+                        }
                     }
+                    out.push(to_summary(r));
+                } else {
+                    reached_old = true;
                 }
-                out.push(to_summary(r));
             }
+            if reached_old || page_len < PAGE {
+                break;
+            }
+            offset += PAGE;
         }
         Ok(out)
     })
