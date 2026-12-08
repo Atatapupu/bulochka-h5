@@ -408,6 +408,9 @@ struct AutoImportObs {
     warnings: Mutex<Vec<String>>,
     /// Text of the "no hands recognised" warning: the files were read fine, they just held no hands.
     no_hands_msg: Mutex<Option<String>>,
+    /// Warnings about damaged entries of an extracted archive: shown, but the archive stays
+    /// marked seen (its good entries were imported) so it is not extracted again on every poll.
+    entry_failed_msgs: Mutex<Vec<String>>,
 }
 
 impl AutoImportObs {
@@ -420,6 +423,13 @@ impl AutoImportObs {
 
     fn take_no_hands_msg(&self) -> Option<String> {
         self.no_hands_msg.lock().ok().and_then(|mut g| g.take())
+    }
+
+    fn take_entry_failed_msgs(&self) -> Vec<String> {
+        self.entry_failed_msgs
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
     }
 }
 
@@ -438,6 +448,12 @@ impl ImportLiveObserver for AutoImportObs {
     fn on_no_hands_recognised(&self, msg: &str) {
         if let Ok(mut g) = self.no_hands_msg.lock() {
             *g = Some(msg.to_string());
+        }
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.on_warning(msg.to_string());
+        if let Ok(mut g) = self.entry_failed_msgs.lock() {
+            g.push(msg.to_string());
         }
     }
 }
@@ -768,9 +784,11 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                         let warnings = obs.take_warnings();
                         // Read fine but no hands (e.g. summary-only files): not a per-file failure.
                         let no_hands_msg = obs.take_no_hands_msg();
+                        let entry_failed_msgs = obs.take_entry_failed_msgs();
                         let failure_warnings: Vec<&String> = warnings
                             .iter()
                             .filter(|w| no_hands_msg.as_ref() != Some(*w))
+                            .filter(|w| !entry_failed_msgs.contains(*w))
                             .collect();
                         let batch_has_unattributed_warning = !failure_warnings.is_empty()
                             && failure_warnings.iter().any(|w| {

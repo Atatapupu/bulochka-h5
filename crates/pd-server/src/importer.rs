@@ -853,6 +853,9 @@ pub trait ImportLiveObserver: Send + Sync {
     /// Structured companion of the "no hands recognised" warning: the batch was read completely
     /// but held no hands (for example only tournament summaries). Not a read failure.
     fn on_no_hands_recognised(&self, _msg: &str) {}
+    /// An externally extracted archive (.rar, some .7z) lost one entry to damage while its other
+    /// entries were imported. Only observers that surface a status (auto-import) need this.
+    fn on_archive_entry_failed(&self, _msg: &str) {}
     fn on_entry_error(&self, _source: &str, _msg: &str) {}
     fn on_tournament_summary(&self, _summary: ParsedTournamentSummary) {}
 }
@@ -986,6 +989,9 @@ impl ImportLiveObserver for SummaryCollector<'_> {
     }
     fn on_no_hands_recognised(&self, msg: &str) {
         self.inner.on_no_hands_recognised(msg);
+    }
+    fn on_archive_entry_failed(&self, msg: &str) {
+        self.inner.on_archive_entry_failed(msg);
     }
     fn on_entry_error(&self, source: &str, msg: &str) {
         self.inner.on_entry_error(source, msg);
@@ -2356,6 +2362,9 @@ where
                                             &clean_name,
                                             &format!("{name}: entry failed to extract (damaged archive entry)"),
                                         );
+                                        observer.on_archive_entry_failed(&format!(
+                                            "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                                        ));
                                     }
                                     match discover_import_files_cancellable(
                                         &[extracted.path().to_path_buf()],
