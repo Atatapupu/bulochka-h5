@@ -8,7 +8,7 @@ pub mod segment;
 pub use bulochka_cabinet::{
     compute_global_eval_key, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
     BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
-    CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
+    CabinetEvalFilterRow, CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,

@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ExternalLink, GitCompare, Maximize2, MessageSquare, Minimize2, Sparkles, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Download, ExternalLink, GitCompare, Maximize2, MessageSquare, Minimize2, Sparkles, X } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
   BulochkaBadgeRecord,
   BulochkaStatusDto,
   BxDto,
+  ExportModalPreset,
   FcrDto,
   FilterSpec,
   HandListPager,
@@ -56,6 +57,7 @@ interface CellInspectorDrawerProps {
   wide?: boolean;
   onToggleWide?: () => void;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
   onClose: () => void;
@@ -230,6 +232,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   wide = false,
   onToggleWide,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onNotify,
   onClose,
@@ -486,8 +489,8 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   const handUids = useMemo(() => handPreviews.map((h) => h.hand_uid), [handPreviews]);
   const [spotModalOpen, setSpotModalOpen] = useState(false);
 
-  const fetchKnownSpotHandUids = useCallback(
-    async (limit: number, signal?: AbortSignal): Promise<number[]> => {
+  const fetchSpotHandUids = useCallback(
+    async (limit: number, onlyKnownCards: boolean, signal?: AbortSignal): Promise<number[]> => {
       const res = await api.inspectStat(
         {
           popup_id: popupId ?? null,
@@ -504,7 +507,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
           combo_labels: selectedCombos.length > 0 ? selectedCombos : null,
           hand_class_slot: selectedStrengthSlots.length === 1 ? selectedStrengthSlots[0] : null,
           hand_class_slots: selectedStrengthSlots.length > 0 ? selectedStrengthSlots : null,
-          only_with_hole_cards: true,
+          only_with_hole_cards: onlyKnownCards,
           is_facing_bet: activeHist?.is_facing_bet ?? null,
           limit: Math.min(Math.max(limit, 1), 20_000),
           offset: 0,
@@ -538,6 +541,11 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
       selectedStrengthSlots,
       activeHist?.is_facing_bet,
     ]
+  );
+
+  const fetchKnownSpotHandUids = useCallback(
+    (limit: number, signal?: AbortSignal) => fetchSpotHandUids(limit, true, signal),
+    [fetchSpotHandUids]
   );
 
   const loadedOffset = data?.hands.offset ?? 0;
@@ -1430,6 +1438,32 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                     </span>
                     <span>{tr('Только с известными картами', 'Known cards only')}</span>
                   </button>
+                  {onOpenExport && handUids.length > 0 ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost"
+                      data-testid="inspector-export-btn"
+                      onClick={() =>
+                        onOpenExport({
+                          mode: 'spot',
+                          label: subjectLabel ? `${heading} · ${subjectLabel}` : heading,
+                          handUids:
+                            !hasMoreHands && loadedOffset === 0 ? handUids : undefined,
+                          fetchHandUids:
+                            hasMoreHands || loadedOffset > 0
+                              ? () => fetchSpotHandUids(20_000, onlyWithCards)
+                              : undefined,
+                        })
+                      }
+                      title={tr(
+                        'Экспортировать все раздачи этой выборки (.txt / .zip)',
+                        'Export all hands matching this inspector selection (.txt / .zip)'
+                      )}
+                    >
+                      <Download size={11} />
+                      <span>{tr('Экспорт', 'Export')}</span>
+                    </button>
+                  ) : null}
                   {bulochkaStatus?.connected &&
                   isMttNlhFilter &&
                   handUids.length > 0 &&

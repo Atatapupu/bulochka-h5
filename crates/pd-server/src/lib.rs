@@ -6,6 +6,7 @@ pub mod handlers_antifraud;
 pub mod handlers_auto_import;
 pub mod handlers_bulochka;
 pub mod handlers_db;
+pub mod handlers_export;
 pub mod handlers_hands;
 pub mod handlers_players;
 pub mod handlers_popup_catalog;
@@ -20,6 +21,8 @@ pub mod updater;
 mod regress_starter_popup;
 #[cfg(test)]
 mod regress_v5078;
+#[cfg(test)]
+mod regress_v5079;
 
 pub use error::{ApiError, ApiResult};
 pub use state::{
@@ -428,6 +431,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/dialogs/pick-folder", post(handlers_db::dialog_pick_folder))
         .route("/dialogs/pick-files", post(handlers_db::dialog_pick_files))
         .route("/dialogs/save-file", post(handlers_db::dialog_save_file))
+        .route("/dialogs/reveal-path", post(handlers_export::dialog_reveal_path))
         // Portable Config Export / Import (`.pdpack.json`)
         .route("/config/export", post(handlers_db::export_config_pack))
         .route("/config/import", post(handlers_db::import_config_pack))
@@ -591,6 +595,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/hands/starred/raw",
             post(handlers_hands::export_starred_hands_raw),
+        )
+        .route(
+            "/hands/export/preview",
+            post(handlers_export::preview_hands_export),
+        )
+        .route(
+            "/hands/export/start",
+            post(handlers_export::start_hands_export),
+        )
+        .route(
+            "/hands/export/jobs/{job_id}",
+            get(handlers_export::get_hands_export_job),
+        )
+        .route(
+            "/hands/export/jobs/{job_id}/cancel",
+            post(handlers_export::cancel_hands_export_job),
+        )
+        .route(
+            "/hands/export/download",
+            post(handlers_export::download_hands_export),
         )
         .route(
             "/hands/{uid}/star",

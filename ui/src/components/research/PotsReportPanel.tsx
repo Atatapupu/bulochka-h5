@@ -6,6 +6,7 @@ import {
   ChevronRight,
   ChevronUp,
   Columns3,
+  Download,
   FolderPlus,
   Layers,
   PanelLeftClose,
@@ -28,6 +29,7 @@ import type {
   BulochkaBadgeRecord,
   BulochkaStatusDto,
   CustomStatDto,
+  ExportModalPreset,
   FilterSpec,
   FlopPlayersFilter,
   GameFormat,
@@ -312,6 +314,7 @@ interface PotsReportPanelProps {
   onConsumedLoadedPreset?: () => void;
   bulochkaStatus?: BulochkaStatusDto | null;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onOpenHand: OpenHandFn;
   onSavedRun?: (runId: number) => void;
@@ -439,6 +442,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   onConsumedLoadedPreset,
   bulochkaStatus = null,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onOpenHand,
   onSavedRun,
@@ -1060,8 +1064,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     return out;
   }, [handsItems]);
 
-  const fetchKnownPotHandUids = useCallback(
-    async (limit: number, signal?: AbortSignal): Promise<number[]> => {
+  const fetchPotHandUids = useCallback(
+    async (limit: number, onlyKnownCards: boolean, signal?: AbortSignal): Promise<number[]> => {
       const reqBase = lastAppliedReqRef.current ?? buildRequestPayload();
       const targetReq = Math.min(50_000, Math.max(limit, 1));
       const res = await api.queryPotsReportHandUids(
@@ -1070,13 +1074,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           drill: activeDrill?.drill ?? null,
           sort: handsSort,
           limit: targetReq,
-          only_with_hole_cards: true,
+          only_with_hole_cards: onlyKnownCards,
         },
         signal
       );
       return res.hand_uids;
     },
     [buildRequestPayload, activeDrill, handsSort]
+  );
+
+  const fetchKnownPotHandUids = useCallback(
+    (limit: number, signal?: AbortSignal) => fetchPotHandUids(limit, true, signal),
+    [fetchPotHandUids]
   );
 
   const runReport = useCallback(
@@ -4532,6 +4541,30 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     </div>
                   </AnchoredPopover>
                 </div>
+
+                {onOpenExport && handsItems.length > 0 ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs"
+                    data-testid="pots-export-btn"
+                    onClick={() =>
+                      onOpenExport({
+                        mode: 'spot',
+                        label: activeDrill
+                          ? `${activeDrill.label} · ${subjectLabel}`
+                          : tr(`Банки · ${subjectLabel}`, `Pots · ${subjectLabel}`),
+                        fetchHandUids: () => fetchPotHandUids(50_000, false),
+                      })
+                    }
+                    title={tr(
+                      'Экспортировать все раздачи отчёта / спота (.txt / .zip)',
+                      'Export all hands matching this report / drill (.txt / .zip)'
+                    )}
+                  >
+                    <Download size={12} />
+                    {tr('Экспорт', 'Export')}
+                  </button>
+                ) : null}
 
                 {bulochkaStatus?.connected && (onOpenStudySet || onSendHandsToVychitka) && handsItems.length > 0 ? (
                   <button

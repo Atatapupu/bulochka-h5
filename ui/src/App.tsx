@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
+  Download,
   Filter,
   FlaskConical,
   LayoutGrid,
@@ -19,6 +20,7 @@ import type {
   CohortDto,
   CompactJobStatus,
   DatabaseInfo,
+  ExportModalPreset,
   FilterSpec,
   GameFormat,
   GameType,
@@ -36,6 +38,7 @@ import type {
 import { registerEscapeHandler } from './utils/escapeStack';
 import { initAppZoom } from './utils/appZoom';
 import { DateRangeControl } from './components/DateRangeControl';
+import { ExportHandsModal } from './components/hand/ExportHandsModal';
 import { HandViewerModal } from './components/hand/HandViewerModal';
 import { StarredHandsModal } from './components/hand/StarredHandsModal';
 import { ToastStack, type ToastMessage } from './components/Modal';
@@ -54,6 +57,8 @@ import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
 import {
   BUYIN_QUICK_PRESETS,
+  FORMAT_OPTIONS,
+  ROOM_OPTIONS,
   fileBasename,
   fmtInt,
   formatLabel,
@@ -136,42 +141,12 @@ function writeSavedSubjectForDb(dbPath: string, info: ActiveSubjectInfo): void {
   }
 }
 
-const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
-  { id: '888poker', label: '888poker' },
-  { id: 'coinpoker', label: 'CoinPoker' },
-  { id: 'pokerstars', label: 'PokerStars' },
-  { id: 'ggpoker', label: 'GGPoker' },
-  { id: 'wpn', label: 'WPN' },
-  { id: 'winamax', label: 'Winamax' },
-  { id: 'ipoker', label: 'iPoker' },
-  { id: 'wpt', label: 'WPT Global' },
-  { id: 'chico', label: 'Chico' },
-  { id: 'clubgg', label: 'ClubGG' },
-  { id: 'suprema', label: 'Suprema' },
-  { id: 'clawpoker', label: 'ClawPoker' },
-  { id: 'partypoker', label: 'PartyPoker' },
-];
-
 const GAME_OPTIONS: Array<{ id: GameType; label: string }> = [
   { id: 'nlh', label: "NL Hold'em" },
   { id: 'plo4', label: 'PLO4' },
   { id: 'plo5', label: 'PLO5' },
   { id: 'plo6', label: 'PLO6' },
   { id: 'short_deck', label: 'Short Deck' },
-];
-
-const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
-  { id: 'cash', label: 'Кэш' },
-  { id: 'mtt', label: 'MTT' },
-  { id: 'pko', label: 'PKO' },
-  { id: 'mystery_bounty', label: 'Mystery' },
-  { id: 'blast_spin', label: 'BLAST/Spin' },
-  { id: 'sng', label: 'SNG' },
-  { id: 'snap_zoom', label: 'Snap/Zoom' },
-  { id: 'allin_or_fold', label: 'AoF' },
-  { id: 'satellite', label: 'Сателлит' },
-  { id: 'flipout', label: 'Flipout' },
-  { id: 'battle_royale', label: 'Battle Royale' },
 ];
 
 export const App: React.FC = () => {
@@ -182,6 +157,7 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [starredModalOpen, setStarredModalOpen] = useState(false);
+  const [exportModalPreset, setExportModalPreset] = useState<ExportModalPreset | null>(null);
   const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
   const [starredFolders, setStarredFolders] = useState<HandBookmarkFolderDto[]>([]);
   const [starredRev, setStarredRev] = useState(0);
@@ -2322,6 +2298,22 @@ export const App: React.FC = () => {
             <span className="pd-topbar-btn-label">{tr('График', 'Graph')}</span>
           </button>
 
+          <button
+            type="button"
+            className="pd-btn sm"
+            data-testid="topbar-export-btn"
+            disabled={!activeDbPath}
+            onClick={() => setExportModalPreset({ mode: 'db' })}
+            aria-label={tr('Экспорт раздач', 'Export hands')}
+            title={tr(
+              'Экспорт отфильтрованных раздач (.txt / .zip) для выбранного игрока или алиаса',
+              'Export filtered hand histories (.txt / .zip) for selected player or alias'
+            )}
+          >
+            <Download size={13} />
+            <span className="pd-topbar-btn-label">{tr('Экспорт', 'Export')}</span>
+          </button>
+
           <div className="pd-popover-anchor" ref={filterPopoverRef}>
             <button
               type="button"
@@ -2758,6 +2750,7 @@ export const App: React.FC = () => {
               bulochkaStatus={bulochkaStatus}
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenExport={setExportModalPreset}
               onOpenStudySet={openVychitkaStudySet}
               onCatalogChanged={() => {
                 void refreshCatalog();
@@ -2812,6 +2805,7 @@ export const App: React.FC = () => {
                 setPendingVychitkaMode(null);
               }}
               onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenExport={setExportModalPreset}
               onOpenStudySet={openVychitkaStudySet}
               onBulochkaChanged={() => void refreshBulochkaStatus(true)}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -2946,6 +2940,24 @@ export const App: React.FC = () => {
           setStarredModalOpen(false);
           openVychitkaTab(uids, spotLbl);
         }}
+        onNotify={notify}
+      />
+
+      {/* Lean Filtered Hand Export Modal */}
+      <ExportHandsModal
+        open={exportModalPreset != null}
+        onClose={() => setExportModalPreset(null)}
+        preset={exportModalPreset}
+        subject={subjectInfo.spec}
+        subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+        initialDateRange={dateRange}
+        initialRoomFilter={roomFilter}
+        initialGameFilter={gameFilter}
+        initialFormatFilter={formatFilter}
+        initialBuyinMinUsd={buyinMinUsd}
+        initialBuyinMaxUsd={buyinMaxUsd}
+        initialOnlyUnknownBuyin={onlyUnknownBuyin}
+        mttFamilyFormats={mttFamilyFormats.map((gf) => gf.game_format as GameFormat)}
         onNotify={notify}
       />
 

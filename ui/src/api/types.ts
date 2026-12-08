@@ -2876,3 +2876,74 @@ export interface SpinReportRequest {
   filter?: FilterSpec | null;
   max_games_listed?: number;
 }
+
+export type ExportSourceMode = 'db' | 'cabinet' | 'hand_uids';
+export type ExportTextFormat = 'original' | 'pokerstars';
+export type ExportOutputMode = 'single_txt' | 'zip_by_day' | 'zip_chunks';
+
+export interface ExportHandsFilterRequest {
+  source_mode?: ExportSourceMode;
+  subject?: SubjectSpec | null;
+  filter?: FilterSpec | null;
+  hand_uids?: number[] | null;
+  vychitka_zone?: string | null;
+  vychitka_street?: string | null;
+  vychitka_topic?: string | null;
+  vychitka_hero_nick?: string | null;
+  vychitka_only_unreviewed?: boolean;
+  vychitka_only_starred?: boolean;
+  vychitka_player?: string | null;
+  format?: ExportTextFormat;
+  output_mode?: ExportOutputMode;
+  chunk_size?: number;
+  anonymize?: boolean;
+}
+
+export interface ExportHandsStartRequest extends ExportHandsFilterRequest {
+  output_path: string;
+}
+
+export interface ExportHandsPreviewResponse {
+  matched: number;
+  subject_label: string;
+  source_mode: ExportSourceMode;
+  has_vychitka_evals: boolean;
+  recommended_zip: boolean;
+  browser_download_limit: number;
+  warning?: string | null;
+}
+
+export interface ExportJobStatusDto {
+  job_id: string;
+  status: 'running' | 'done' | 'cancelled' | 'error';
+  phase: string;
+  total_matched: number;
+  exported: number;
+  skipped: number;
+  bytes_written: number;
+  files_written: number;
+  output_path: string;
+  elapsed_sec: number;
+  hands_per_sec: number;
+  error?: string | null;
+}
+
+export type ExportModalPreset =
+  | { mode: 'db' }
+  | {
+      mode: 'vychitka';
+      scope: 'cabinet' | 'db';
+      zone: 'all' | '<10%' | '10-20%';
+      street: string;
+      topic: string;
+      heroNick: string;
+      onlyUnreviewed: boolean;
+      onlyStarred: boolean;
+      playerParam?: string;
+    }
+  | {
+      mode: 'spot';
+      label: string;
+      handUids?: number[];
+      fetchHandUids?: () => Promise<number[]>;
+    };

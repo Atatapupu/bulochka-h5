@@ -3,6 +3,37 @@
  * ============================================================================ */
 
 import { getActiveUiLang, type UiLang } from '../i18n';
+import type { GameFormat, Room } from '../api/types';
+
+export const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
+  { id: '888poker', label: '888poker' },
+  { id: 'coinpoker', label: 'CoinPoker' },
+  { id: 'pokerstars', label: 'PokerStars' },
+  { id: 'ggpoker', label: 'GGPoker' },
+  { id: 'wpn', label: 'WPN' },
+  { id: 'winamax', label: 'Winamax' },
+  { id: 'ipoker', label: 'iPoker' },
+  { id: 'wpt', label: 'WPT Global' },
+  { id: 'chico', label: 'Chico' },
+  { id: 'clubgg', label: 'ClubGG' },
+  { id: 'suprema', label: 'Suprema' },
+  { id: 'clawpoker', label: 'ClawPoker' },
+  { id: 'partypoker', label: 'PartyPoker' },
+];
+
+export const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
+  { id: 'cash', label: 'Кэш' },
+  { id: 'mtt', label: 'MTT' },
+  { id: 'pko', label: 'PKO' },
+  { id: 'mystery_bounty', label: 'Mystery' },
+  { id: 'blast_spin', label: 'BLAST/Spin' },
+  { id: 'sng', label: 'SNG' },
+  { id: 'snap_zoom', label: 'Snap/Zoom' },
+  { id: 'allin_or_fold', label: 'AoF' },
+  { id: 'satellite', label: 'Сателлит' },
+  { id: 'flipout', label: 'Flipout' },
+  { id: 'battle_royale', label: 'Battle Royale' },
+];
 
 /** Strips stray NUL bytes from legacy H2N3 XML strings and trims whitespace. */
 export function cleanText(s: string | null | undefined): string {

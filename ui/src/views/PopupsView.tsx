@@ -84,6 +84,7 @@ interface PopupsViewProps {
   bulochkaStatus?: BulochkaStatusDto | null;
   subjectLabel?: string;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: import('../api/types').ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onCatalogChanged?: () => void;
   onSizingChanged?: () => void;
@@ -1506,6 +1507,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   bulochkaStatus,
   subjectLabel,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onCatalogChanged,
   onSizingChanged,
@@ -3755,6 +3757,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 wide={inspectorWide}
                 onToggleWide={toggleInspectorWide}
                 onSendHandsToVychitka={onSendHandsToVychitka}
+                onOpenExport={onOpenExport}
                 onOpenStudySet={onOpenStudySet}
                 onNotify={onNotify}
                 onClose={() => setInspected(null)}

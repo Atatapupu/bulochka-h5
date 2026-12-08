@@ -6,6 +6,7 @@ import {
   Check,
   CheckCircle2,
   ChevronDown,
+  Download,
   ExternalLink,
   Filter,
   Gift,
@@ -24,6 +25,7 @@ import type {
   BulochkaDecisionDto,
   BulochkaStatusDto,
   BulochkaUploadRecord,
+  ExportModalPreset,
   FilterSpec,
   HandDetailResponse,
   SubjectSpec,
@@ -141,6 +143,7 @@ interface BulochkaVychitkaPanelProps {
   onBulochkaChanged: () => void;
   onSubjectsChanged?: () => void;
   onOpenSettings: () => void;
+  onOpenExport?: (preset: ExportModalPreset) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
@@ -166,6 +169,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   onBulochkaChanged,
   onSubjectsChanged,
   onOpenSettings,
+  onOpenExport,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
@@ -1844,6 +1848,33 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           <span className="faint num" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
             {tr('Найдено:', 'Found:')} <b style={{ color: 'var(--text)' }}>{fmtInt(filteredMistakes.length)}</b>
           </span>
+          {onOpenExport ? (
+            <button
+              type="button"
+              className="pd-btn sm"
+              data-testid="vychitka-export-btn"
+              disabled={filteredMistakes.length === 0}
+              onClick={() =>
+                onOpenExport({
+                  mode: 'vychitka',
+                  scope: mistakeScope,
+                  zone: zoneFilter,
+                  street: streetFilter,
+                  topic: topicFilter,
+                  heroNick: mistakeScope === 'cabinet' ? nickFilter : '',
+                  onlyUnreviewed,
+                  onlyStarred,
+                })
+              }
+              title={tr(
+                'Экспортировать раздачи с текущими фильтрами Вычитки (.txt / .zip)',
+                'Export mistakes matching active Vychitka filters (.txt / .zip)'
+              )}
+            >
+              <Download size={12} />
+              {tr('Экспорт', 'Export')}
+            </button>
+          ) : null}
         </div>
       </div>
 

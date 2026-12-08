@@ -89,6 +89,7 @@ interface ResearchViewProps {
   onOpenStudySet?: (setId: string, mode: 'study_all' | 'mistakes') => void;
   onBulochkaChanged?: () => void;
   onOpenSettings?: () => void;
+  onOpenExport?: (preset: import('../api/types').ExportModalPreset) => void;
   onOpenGraph?: () => void;
   onOpenStarterSpinPopup?: () => Promise<void> | void;
   onOpenHand: OpenHandFn;
@@ -150,6 +151,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   onOpenStudySet,
   onBulochkaChanged,
   onOpenSettings,
+  onOpenExport,
   onOpenGraph,
   onOpenStarterSpinPopup,
   onOpenHand,
@@ -1116,6 +1118,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             onConsumedLoadedPreset={() => setLoadedPotsPreset(null)}
             bulochkaStatus={bulochkaStatus}
             onSendHandsToVychitka={onSendHandsToVychitka}
+            onOpenExport={onOpenExport}
             onOpenStudySet={onOpenStudySet}
             onOpenHand={onOpenHand}
             onSavedRun={(runId) => {
@@ -2092,6 +2095,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             onBulochkaChanged={() => onBulochkaChanged?.()}
             onSubjectsChanged={onSubjectsChanged}
             onOpenSettings={() => onOpenSettings?.()}
+            onOpenExport={onOpenExport}
             onNotify={onNotify}
           />
         </div>

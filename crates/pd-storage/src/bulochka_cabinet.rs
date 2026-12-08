@@ -258,6 +258,39 @@ pub struct CabinetMistakeBadgeRow {
     pub has_ask: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CabinetEvalFilterRow {
+    pub dedup_key: u64,
+    pub room_hand_id: String,
+    pub room: String,
+    pub hero_nick: String,
+    pub source_hand_uid: u64,
+}
+
+fn push_eval_zone_sql_cond(
+    conds: &mut Vec<String>,
+    vals: &mut Vec<rusqlite::types::Value>,
+    col_prefix: &str,
+    zone: Option<&str>,
+) {
+    match zone {
+        Some("10") | Some("<10%") => {
+            conds.push(format!("{col_prefix}worst_zone = '<10%'"));
+        }
+        Some("10-20") | Some("10-20%") => {
+            conds.push(format!("{col_prefix}worst_zone = '10-20%'"));
+        }
+        Some("20") | Some("<20%") | Some("mistakes") => {
+            conds.push(format!("{col_prefix}worst_zone IN ('<10%', '10-20%')"));
+        }
+        Some("all") | Some("evaluated") | None => {}
+        Some(other) => {
+            conds.push(format!("{col_prefix}worst_zone = ?{}", vals.len() + 1));
+            vals.push(rusqlite::types::Value::Text(other.to_string()));
+        }
+    }
+}
+
 #[inline]
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -542,22 +575,7 @@ impl BulochkaCabinetStore {
         let mut vals: Vec<rusqlite::types::Value> =
             vec![rusqlite::types::Value::Text(scope_key.to_string())];
 
-        match zone {
-            Some("10") | Some("<10%") => {
-                conds.push("m.worst_zone = '<10%'".to_string());
-            }
-            Some("10-20") | Some("10-20%") => {
-                conds.push("m.worst_zone = '10-20%'".to_string());
-            }
-            Some("20") | Some("<20%") | Some("mistakes") => {
-                conds.push("m.worst_zone IN ('<10%', '10-20%')".to_string());
-            }
-            Some("all") | None => {}
-            Some(other) => {
-                conds.push(format!("m.worst_zone = ?{}", vals.len() + 1));
-                vals.push(rusqlite::types::Value::Text(other.to_string()));
-            }
-        }
+        push_eval_zone_sql_cond(&mut conds, &mut vals, "m.", zone);
         if let Some(t) = topic.filter(|s| !s.trim().is_empty()) {
             conds.push(format!("m.primary_topic = ?{}", vals.len() + 1));
             vals.push(rusqlite::types::Value::Text(t.trim().to_string()));
@@ -617,6 +635,129 @@ impl BulochkaCabinetStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok((total.max(0) as u64, rows))
+    }
+
+    /// Collect lightweight `(dedup_key, room_hand_id, room, hero_nick, source_hand_uid)` descriptors
+    /// from both `global_hand_evals` and (optionally) `cabinet_mistakes` matching Vychitka filters.
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_eval_filter_rows(
+        &self,
+        scope_key: Option<&str>,
+        zone: Option<&str>,
+        topic: Option<&str>,
+        street: Option<&str>,
+        hero_nick: Option<&str>,
+        only_unreviewed: bool,
+        only_starred: bool,
+    ) -> Result<Vec<CabinetEvalFilterRow>> {
+        let mut out = Vec::new();
+        let append_extra = |conds: &mut Vec<String>, vals: &mut Vec<rusqlite::types::Value>| {
+            if let Some(t) = topic.filter(|s| !s.trim().is_empty()) {
+                conds.push(format!("primary_topic = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(t.trim().to_string()));
+            }
+            if let Some(st) = street.filter(|s| !s.trim().is_empty()) {
+                conds.push(format!("primary_street = ?{}", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(st.trim().to_string()));
+            }
+            if let Some(nick) = hero_nick.filter(|s| !s.trim().is_empty()) {
+                conds.push(format!("LOWER(hero_nick) = LOWER(?{})", vals.len() + 1));
+                vals.push(rusqlite::types::Value::Text(nick.trim().to_string()));
+            }
+            if only_unreviewed {
+                conds.push("reviewed = 0".to_string());
+            }
+            if only_starred {
+                conds.push("starred = 1".to_string());
+            }
+        };
+
+        {
+            let mut conds: Vec<String> = Vec::new();
+            let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+            push_eval_zone_sql_cond(&mut conds, &mut vals, "", zone);
+            append_extra(&mut conds, &mut vals);
+            let where_sql = if conds.is_empty() {
+                String::new()
+            } else {
+                format!("WHERE {}", conds.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT dedup_key, room_hand_id, room, hero_nick, source_hand_uid
+                 FROM global_hand_evals
+                 {where_sql}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(CabinetEvalFilterRow {
+                    dedup_key: r.get::<_, i64>(0)? as u64,
+                    room_hand_id: r.get(1)?,
+                    room: r.get(2)?,
+                    hero_nick: r.get(3)?,
+                    source_hand_uid: r.get::<_, i64>(4)?.max(0) as u64,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+
+        if let Some(sk) = scope_key.filter(|s| !s.trim().is_empty()) {
+            let mut conds: Vec<String> = vec!["scope_key = ?1".to_string()];
+            let mut vals: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(sk.to_string())];
+            push_eval_zone_sql_cond(&mut conds, &mut vals, "", zone);
+            append_extra(&mut conds, &mut vals);
+            let where_sql = format!("WHERE {}", conds.join(" AND "));
+            let sql = format!(
+                "SELECT dedup_key, room_hand_id, room, hero_nick
+                 FROM cabinet_mistakes
+                 {where_sql}"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok(CabinetEvalFilterRow {
+                    dedup_key: r.get::<_, i64>(0)? as u64,
+                    room_hand_id: r.get(1)?,
+                    room: r.get(2)?,
+                    hero_nick: r.get(3)?,
+                    source_hand_uid: 0,
+                })
+            })?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// O(1) existence check whether any evaluated hands exist globally or inside `scope_key`.
+    pub fn has_any_evals(&self, scope_key: Option<&str>) -> bool {
+        let has_global = self
+            .conn
+            .query_row("SELECT 1 FROM global_hand_evals LIMIT 1", [], |_| Ok(1i64))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some();
+        if has_global {
+            return true;
+        }
+        if let Some(sk) = scope_key.filter(|s| !s.trim().is_empty()) {
+            return self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM cabinet_mistakes WHERE scope_key = ?1 LIMIT 1",
+                    params![sk],
+                    |_| Ok(1i64),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .is_some();
+        }
+        false
     }
 
     pub fn get_cabinet_mistake(

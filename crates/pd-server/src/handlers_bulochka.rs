@@ -710,7 +710,7 @@ fn cabinet_scope_key(base_url: &str, api_key: &str, player_scope: Option<&str>) 
     format!("{url}|{}|{ps}", &key_hash[..16.min(key_hash.len())])
 }
 
-fn cabinet_scope_key_from_state(
+pub(crate) fn cabinet_scope_key_from_state(
     state: &AppState,
     player_scope: Option<&str>,
 ) -> ApiResult<Option<String>> {
@@ -996,7 +996,7 @@ fn cabinet_ask_to_local_record(
     }
 }
 
-fn bulochka_nick_matches_strict(
+pub(crate) fn bulochka_nick_matches_strict(
     row_nick: &str,
     want_nick: Option<&str>,
     allow_hero_alias: bool,
@@ -1725,7 +1725,7 @@ pub(crate) fn extract_room_hand_id_from_raw(raw_text: &str) -> Option<String> {
     None
 }
 
-fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
+pub(crate) fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
     let r = room_str?.trim().to_ascii_lowercase();
     if r.is_empty() {
         return None;
