@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
   Filter,
@@ -378,6 +378,27 @@ export const App: React.FC = () => {
       unregEsc();
       window.removeEventListener('mousedown', onDown);
     };
+  }, [filtersOpen]);
+
+  // Where the header wraps depends on its content (formats, language, zoom), so a CSS breakpoint
+  // cannot tell whether the right-anchored popover leaves the window: measure it and shift it back in.
+  useLayoutEffect(() => {
+    if (!filtersOpen) return;
+    const fit = () => {
+      const el = filterPopoverRef.current?.querySelector<HTMLElement>('.pd-filter-popover');
+      if (!el) return;
+      el.style.transform = '';
+      const rect = el.getBoundingClientRect();
+      const zoom = el.offsetWidth > 0 ? rect.width / el.offsetWidth : 1;
+      const vw = window.innerWidth;
+      let dx = 0;
+      if (rect.left < 0) dx = 8 - rect.left;
+      else if (rect.right > vw) dx = vw - 8 - rect.right;
+      if (dx !== 0) el.style.transform = `translateX(${dx / zoom}px)`;
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
   }, [filtersOpen]);
 
   // Global Hand Viewer Modal (with full clickable Hand List previews + live on-demand pagination!)
