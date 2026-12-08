@@ -3552,23 +3552,28 @@ fn rewrite_custom_stat_spec_json(
     let Ok(mut val) = serde_json::from_str::<serde_json::Value>(spec_json) else {
         return spec_json.to_string();
     };
+    // A null id (Stat Builder stores `expression.id: null`) stays null so an identical stat
+    // still compares equal to the stored one.
+    let has_id = |o: &serde_json::Map<String, serde_json::Value>, k: &str| {
+        o.get(k).is_some_and(|v| !v.is_null())
+    };
     if let Some(obj) = val.as_object_mut() {
-        if obj.contains_key("id") {
+        if has_id(obj, "id") {
             obj.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
         }
-        if obj.contains_key("stat_id") {
+        if has_id(obj, "stat_id") {
             obj.insert(
                 "stat_id".to_string(),
                 serde_json::Value::String(final_id.to_string()),
             );
         }
         if let Some(plain) = obj.get_mut("plain").and_then(|v| v.as_object_mut()) {
-            if plain.contains_key("id") {
+            if has_id(plain, "id") {
                 plain.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
             }
         }
         if let Some(expr) = obj.get_mut("expression").and_then(|v| v.as_object_mut()) {
-            if expr.contains_key("id") {
+            if has_id(expr, "id") {
                 expr.insert("id".to_string(), serde_json::Value::String(final_id.to_string()));
             }
             if let Some(serde_json::Value::String(f)) = expr.get_mut("formula") {
