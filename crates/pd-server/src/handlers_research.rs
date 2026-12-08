@@ -1953,8 +1953,12 @@ fn mtt_entries_cache_key(
     db_sig: &str,
     subject: &pd_stats::Subject,
     filter: &pd_stats::QueryFilter,
+    min_stage_x: Option<f64>,
+    max_stage_x: Option<f64>,
 ) -> String {
-    serde_json::to_string(&(db_path_str, db_sig, subject, filter)).unwrap_or_default()
+    // The block also depends on the x-Start bounds of the spec (outside `filter`).
+    serde_json::to_string(&(db_path_str, db_sig, subject, filter, min_stage_x, max_stage_x))
+        .unwrap_or_default()
 }
 
 pub async fn compute_pots_report(
@@ -2037,7 +2041,14 @@ pub async fn compute_pots_report(
             let db_sig = db.db_snapshot_sig();
             state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
             let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-            let mtt_key = mtt_entries_cache_key(&db_path_str, &db_sig, &subject, &spec.filter);
+            let mtt_key = mtt_entries_cache_key(
+                &db_path_str,
+                &db_sig,
+                &subject,
+                &spec.filter,
+                spec.min_stage_x,
+                spec.max_stage_x,
+            );
             let cached_mtt = state_cl
                 .mtt_entries_cache
                 .lock()
