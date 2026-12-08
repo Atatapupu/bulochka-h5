@@ -1524,9 +1524,14 @@ pub fn reclassify_raw_header_with_source(
                 existing_fmt,
                 GameFormat::Pko | GameFormat::Satellite | GameFormat::BattleRoyale
             )
+            && source_path.map_or(true, |p| {
+                let p = p.trim().to_ascii_lowercase();
+                [".zip", ".7z", ".rar", ".gz", ".tar"].iter().any(|ext| p.ends_with(ext))
+            })
         {
-            // The header carries no format marker: the stored value came from a file-name
-            // hint at import (backfill may not see that path), so keep it.
+            // The header carries no format marker: the stored value may have come from a file-name
+            // hint that this path hides (no path, or an archive whose entry names import saw), so keep it.
+            // A single plain hand file shows backfill the same name import saw: the header decides.
             new_fmt = existing_fmt;
         }
     }
