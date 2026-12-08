@@ -390,6 +390,9 @@ export const App: React.FC = () => {
       el.style.transform = '';
       const rect = el.getBoundingClientRect();
       const zoom = el.offsetWidth > 0 ? rect.width / el.offsetWidth : 1;
+      // 100dvh is not divided by a CSS zoom on <html>, so the fixed layout needs the zoom to cap its height.
+      if (Math.abs(zoom - 1) > 0.01) el.style.setProperty('--pd-popover-zoom', String(zoom));
+      else el.style.removeProperty('--pd-popover-zoom');
       const vw = window.innerWidth;
       let dx = 0;
       if (rect.left < 0) dx = 8 - rect.left;

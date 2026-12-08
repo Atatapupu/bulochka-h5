@@ -1250,7 +1250,7 @@ button:disabled {
     right: 8px;
     top: 108px;
     width: min(380px, calc(100vw - 16px));
-    max-height: calc(100dvh - 116px);
+    max-height: calc(100dvh / var(--pd-popover-zoom, 1) - 116px);
   }
 }
 
