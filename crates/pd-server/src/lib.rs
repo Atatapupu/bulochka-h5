@@ -18,6 +18,8 @@ pub mod updater;
 
 #[cfg(test)]
 mod regress_starter_popup;
+#[cfg(test)]
+mod regress_auto_import_handless;
 
 pub use error::{ApiError, ApiResult};
 pub use state::{
