@@ -465,12 +465,7 @@ pub fn parse_tournament_buyin_with_context(
 
     // Explicit free / flipout tournaments (`known = true, buyin_cents = 0`)
     // Charity tournaments without explicit currency stay UNKNOWN (SharkScope proves e.g. $5/$12 paid buy-ins)
-    if lo.contains("freeroll")
-        || lo.contains("flipout")
-        || has_cash_drop_outside_tag(&lo)
-        || has_word_ci(&lo, "step 0")
-        || lo.contains("step0")
-    {
+    if has_free_event_marker(&lo) {
         return ParsedBuyin {
             buyin_cents: 0,
             bounty_pool_cents: 0,
@@ -527,8 +522,10 @@ pub fn parse_tournament_buyin_with_context(
         }
         // The title starts with or contains a game word (`Omaha Series $10+$1`): the price
         // after it was cut off above, so look again with only the level / table suffix removed.
+        // A freeroll, flipout, cash drop, step 0 or satellite marker, or a guarantee amount in
+        // front of the price, past the game word keeps the buy-in unknown.
         let full = level_trimmed(norm.as_ref());
-        if full.len() > trimmed.len() {
+        if full.len() > trimmed.len() && !game_word_fallback_blocked(full) {
             let toks: Vec<&str> = full.split_whitespace().collect();
             let cur = resolve_buyin_currency(
                 detect_iso_currency(full),
@@ -558,6 +555,44 @@ pub fn parse_tournament_buyin_with_context(
     }
 
     ParsedBuyin::UNKNOWN
+}
+
+/// `true` when the (lower-case) title names a free event: freeroll, flipout, `Cash Drop` outside
+/// a `[Cash Drops]` tag or `Step 0`.
+fn has_free_event_marker(lo: &str) -> bool {
+    lo.contains("freeroll")
+        || lo.contains("flipout")
+        || has_cash_drop_outside_tag(lo)
+        || has_word_ci(lo, "step 0")
+        || lo.contains("step0")
+}
+
+/// `true` when the game-word fallback must not read an amount from the whole title: it carries a
+/// free event or satellite marker the cut title would have been checked for, or a `Guarantee`
+/// word followed by an amount that is itself followed by another amount (`Guarantee $100,000 $55`).
+fn game_word_fallback_blocked(full: &str) -> bool {
+    let lo = full.to_ascii_lowercase();
+    if has_free_event_marker(&lo) {
+        return true;
+    }
+    let (before_target, has_target) = split_before_satellite_target(full);
+    if has_target && is_satellite_title(&lo, full, before_target) {
+        return true;
+    }
+    let is_amount = |t: &str| {
+        !t.starts_with('+')
+            && !t.starts_with('#')
+            && (t.starts_with(|c: char| c.is_ascii_digit()) || detect_symbol_currency(t).is_some())
+            && t.chars().any(|c| c.is_ascii_digit())
+    };
+    let toks: Vec<&str> = full.split_whitespace().collect();
+    toks.windows(3).any(|w| {
+        matches!(
+            clean_amount_token(w[0]).to_ascii_lowercase().as_str(),
+            "guarantee" | "guaranteed" | "gtd"
+        ) && is_amount(w[1])
+            && is_amount(w[2])
+    })
 }
 
 /// `true` when `cash drop` appears in the (lower-case) title outside a `[Cash Drops]` / `[Cash Drop]` tag:
