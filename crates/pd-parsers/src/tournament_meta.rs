@@ -493,6 +493,19 @@ pub fn parse_tournament_buyin_with_context(
     }
     let toks: Vec<&str> = candidate_slice.split_whitespace().collect();
 
+    // An explicit ISO code the model does not support (`$10+$1 AUD`) follows the amounts: the buy-in
+    // currency is unknown, never the bare `$` (USD).
+    if toks.windows(2).any(|w| {
+        w[0].chars().any(|c| c.is_ascii_digit())
+            && matches!(
+                clean_amount_token(w[1]),
+                "AUD" | "MXN" | "INR" | "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF"
+                    | "RON" | "BGN" | "UAH" | "KZT" | "KRW" | "NZD" | "HKD" | "SGD" | "ZAR"
+            )
+    }) {
+        return ParsedBuyin::UNKNOWN;
+    }
+
     if let Some(mut res) = parse_additive_sequence(&toks, header_cur, allow_bare_numbers) {
         if res.currency == Currency::Chips && default_cur != Currency::Chips {
             res.currency = default_cur;
