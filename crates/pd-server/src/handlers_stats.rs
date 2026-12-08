@@ -2218,7 +2218,10 @@ fn try_stats_by_player_summary_fast_path(
     min_hands: u64,
     only_pids: Option<&std::collections::HashSet<u64>>,
 ) -> Option<Vec<PlayerStatsRowDto>> {
-    if !query_filter.is_unfiltered_for_summary() || db.count_player_summaries().unwrap_or(0) == 0 {
+    if db.is_summary_dirty()
+        || !query_filter.is_unfiltered_for_summary()
+        || db.count_player_summaries().unwrap_or(0) == 0
+    {
         return None;
     }
     let all_supported = resolved_ids.iter().all(|(_, rid)| {

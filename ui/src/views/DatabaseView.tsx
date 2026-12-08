@@ -1083,7 +1083,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     ? tr('Сканирование файлов…', 'Scanning files…')
                     : isImportRunning && visibleJob.phase === 'extracting' && displayedHandsPerSec <= 0
                       ? `${progressPct != null ? `${progressPct}% · ` : ''}${tr('Распаковка…', 'Extracting…')}`
-                      : `${progressPct != null ? `${progressPct}% · ` : ''}${Math.round(displayedHandsPerSec).toLocaleString('ru-RU')} ${tr('рук/с', 'hands/s')}`}
+                      : `${progressPct != null ? `${progressPct}% · ` : ''}${Math.round(displayedHandsPerSec).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')} ${tr('рук/с', 'hands/s')}`}
                 </span>
                 {isImportRunning ? (
                   <button
@@ -1229,7 +1229,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   <span className="num" style={{ marginLeft: 'auto', fontWeight: 700, color: 'var(--accent)', fontSize: 13 }}>
                     {compactProgressPct != null ? `${compactProgressPct}%` : ''}
                     {cj.hands_per_sec > 10
-                      ? `${compactProgressPct != null ? ' · ' : ''}${Math.round(cj.hands_per_sec).toLocaleString('ru-RU')} ${tr('рук/с', 'hands/s')}`
+                      ? `${compactProgressPct != null ? ' · ' : ''}${Math.round(cj.hands_per_sec).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')} ${tr('рук/с', 'hands/s')}`
                       : ''}
                   </span>
                   {cRunning ? (

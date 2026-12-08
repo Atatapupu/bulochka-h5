@@ -16,6 +16,7 @@ interface PlayerGraphModalProps {
   open: boolean;
   onClose: () => void;
   dbKey: string;
+  dbIdentity?: string;
   subjectsRev?: number;
   subject: SubjectSpec;
   subjectLabel: string;
@@ -108,6 +109,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
   open,
   onClose,
   dbKey,
+  dbIdentity,
   subjectsRev = 0,
   subject,
   subjectLabel,
@@ -171,13 +173,24 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
     return () => ro.disconnect();
   }, [open]);
 
+  const stableDb = dbIdentity ?? dbKey;
+  const clearKey = `${stableDb}|${subjectsRev}|${JSON.stringify(subject)}|${JSON.stringify(filter ?? null)}`;
+  const prevFetchScopeRef = useRef<string>('');
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      prevFetchScopeRef.current = '';
+      return;
+    }
     const ac = new AbortController();
-    setData(null);
+    const shouldBlank = prevFetchScopeRef.current !== clearKey;
+    prevFetchScopeRef.current = clearKey;
+    if (shouldBlank) {
+      setData(null);
+      setHoverIdx(null);
+    }
     setLoading(true);
     setError(null);
-    setHoverIdx(null);
     api
       .getPlayerGraph({ subject, filter, max_points: 500 }, ac.signal)
       .then((res) => {
@@ -195,7 +208,7 @@ export const PlayerGraphModal: React.FC<PlayerGraphModalProps> = ({
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [open, dbKey, subjectsRev, subject, filter]);
+  }, [open, dbKey, clearKey, subject, filter]);
 
   const W = boxSize.w;
   const H = boxSize.h;

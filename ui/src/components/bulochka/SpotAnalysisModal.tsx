@@ -79,6 +79,8 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
 }) => {
   const { lang, tr } = useI18n();
   const isRu = lang === 'ru';
+  const trRef = useRef(tr);
+  trRef.current = tr;
 
   const [setName, setSetName] = useState<string>('');
   const [focusStreet, setFocusStreet] = useState<string>('');
@@ -101,6 +103,13 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
   const previewAbortRef = useRef<AbortController | null>(null);
   const mistakesTouchedRef = useRef<boolean>(false);
   const studyTouchedRef = useRef<boolean>(false);
+  const initialHandUidsRef = useRef(initialHandUids);
+  initialHandUidsRef.current = initialHandUids;
+  const totalAvailRef = useRef(totalAvailableHands);
+  totalAvailRef.current = totalAvailableHands;
+  const fetchKnownRef = useRef(fetchKnownHandUids);
+  fetchKnownRef.current = fetchKnownHandUids;
+  const sessionKey = `${rawFocusStreet ?? ''}|${spotTitle}|${statId ?? ''}|${subjectLabel}`;
 
   useEffect(() => {
     if (!open) {
@@ -113,7 +122,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
     const street = inferInitialStreet(rawFocusStreet, spotTitle, statId);
     const hasSubjectInTitle =
       subjectLabel && spotTitle.toLowerCase().includes(subjectLabel.toLowerCase());
-    const cleanTitle = spotTitle.trim() || tr('Разбор спота', 'Spot Analysis');
+    const cleanTitle = spotTitle.trim() || trRef.current('Разбор спота', 'Spot Analysis');
     setSetName(hasSubjectInTitle || !subjectLabel ? cleanTitle : `${cleanTitle} · ${subjectLabel}`);
     setFocusStreet(street);
     setMode('mistakes');
@@ -127,8 +136,10 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
     setPreview(null);
     setPreviewErr(null);
 
-    if (!fetchKnownHandUids) {
-      setHandUids(initialHandUids);
+    const fallbackUids = initialHandUidsRef.current;
+    const fetcher = fetchKnownRef.current;
+    if (!fetcher) {
+      setHandUids(fallbackUids);
       setLoadingHands(false);
       setHandsReady(true);
       return;
@@ -139,19 +150,18 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
     handsAbortRef.current = ac;
     setHandsReady(false);
     setLoadingHands(true);
+    const totalAvail = totalAvailRef.current;
     const fetchTarget =
-      totalAvailableHands != null && totalAvailableHands > 0
-        ? Math.min(50_000, totalAvailableHands)
-        : 20_000;
-    fetchKnownHandUids(fetchTarget, ac.signal)
+      totalAvail != null && totalAvail > 0 ? Math.min(50_000, totalAvail) : 20_000;
+    fetcher(fetchTarget, ac.signal)
       .then((uids) => {
         if (ac.signal.aborted) return;
-        setHandUids(uids.length > 0 ? uids : initialHandUids);
+        setHandUids(uids.length > 0 ? uids : initialHandUidsRef.current);
         setHandsReady(true);
       })
       .catch(() => {
         if (!ac.signal.aborted) {
-          setHandUids(initialHandUids);
+          setHandUids(initialHandUidsRef.current);
           setHandsReady(true);
         }
       })
@@ -160,17 +170,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
       });
 
     return () => ac.abort();
-  }, [
-    open,
-    rawFocusStreet,
-    spotTitle,
-    statId,
-    subjectLabel,
-    totalAvailableHands,
-    fetchKnownHandUids,
-    initialHandUids,
-    tr,
-  ]);
+  }, [open, sessionKey, rawFocusStreet, spotTitle, statId, subjectLabel]);
 
   const activeMaxHands: number | null = mode === 'study_all' ? studyLimit : mistakesLimit;
 

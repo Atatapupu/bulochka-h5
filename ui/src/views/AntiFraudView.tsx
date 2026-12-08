@@ -139,6 +139,7 @@ function countCoveredComponents(c: SimilarityPair['components']): number {
 export interface FieldScreeningPanelProps {
   visible?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   filter: FilterSpec | null;
   onOpenHand: (handUid: number, handList: number[]) => void;
   onInspectSimilarity: (playerId: number, playerName: string) => void;
@@ -148,12 +149,14 @@ export interface FieldScreeningPanelProps {
 export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   visible = true,
   dbKey,
+  dbIdentity,
   filter,
   onOpenHand,
   onInspectSimilarity,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
   const [profiles, setProfiles] = useState<AntiFraudProfileSummary[]>([]);
   const [profilesLoaded, setProfilesLoaded] = useState(false);
   const [profileId, setProfileId] = useState<string>('');
@@ -185,7 +188,14 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const lastLoadedProfilesDbKeyRef = useRef<string>('');
 
   useEffect(() => {
-    if (lastLoadedProfilesDbKeyRef.current !== dbKey) {
+    return () => {
+      runAbortRef.current?.abort();
+      runAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (lastLoadedProfilesDbKeyRef.current !== stableDb) {
       runAbortRef.current?.abort();
       runAbortRef.current = null;
       setRunData(null);
@@ -196,10 +206,10 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       setMarkDraft('review');
       setNoteDraft('');
       setProfilesLoaded(false);
+      lastLoadedProfilesDbKeyRef.current = stableDb;
     }
     if (!visible) return;
-    if (lastLoadedProfilesDbKeyRef.current === dbKey && profilesLoaded) return;
-    lastLoadedProfilesDbKeyRef.current = dbKey;
+    if (profilesLoaded && lastLoadedProfilesDbKeyRef.current === stableDb) return;
     const ac = new AbortController();
     api
       .listAntifraudProfiles(ac.signal)
@@ -225,11 +235,9 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       });
     return () => {
       ac.abort();
-      runAbortRef.current?.abort();
-      runAbortRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dbKey, visible]);
+  }, [stableDb, visible, profilesLoaded]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -969,6 +977,7 @@ function stripPctSign(s: string): string {
 export interface PlayerSimilarityPanelProps {
   visible?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   filter: FilterSpec | null;
   initialPlayerId?: number | null;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
@@ -977,11 +986,13 @@ export interface PlayerSimilarityPanelProps {
 export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   visible = true,
   dbKey,
+  dbIdentity,
   filter,
   initialPlayerId = null,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
   const [mode, setMode] = useState<'pair' | 'scan'>('pair');
   const [players, setPlayers] = useState<PlayerDto[]>([]);
   const [playerAId, setPlayerAId] = useState<string>(initialPlayerId ? String(initialPlayerId) : '');
@@ -1084,10 +1095,17 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     portraitAbortRef.current = null;
     setScanRes(null);
     setSelectedScanPair(null);
+    setPairSim(null);
+    setPairSimMs(null);
+    setPortraitA(null);
+    setPortraitB(null);
     setRunningScan(false);
     setRunningPair(false);
     setLoadingPortraits(false);
     setPlayerQuery('');
+    setPlayerAId(initialPlayerId ? String(initialPlayerId) : '');
+    setPlayerBId('');
+    setScanTargetId('');
     return () => {
       scanAbortRef.current?.abort();
       scanAbortRef.current = null;
@@ -1096,11 +1114,12 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       portraitAbortRef.current?.abort();
       portraitAbortRef.current = null;
     };
-  }, [dbKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stableDb]);
 
   // Live server-side player search across ALL players in DB (no 150-player blind spot!)
   useEffect(() => {
-    if (!visible) return;
+    if (!visible || !stableDb) return;
     const ac = new AbortController();
     const id = window.setTimeout(() => {
       api
@@ -1116,17 +1135,11 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             return [...res.players, ...keep.filter((p) => !seen.has(p.player_id))];
           });
           if (!playerQuery.trim() && res.players.length >= 2) {
-            setPlayerAId((prev) =>
-              prev && res.players.some((p) => String(p.player_id) === prev)
-                ? prev
-                : String(initialPlayerId || res.players[0].player_id)
-            );
+            const firstId = String(initialPlayerId || res.players[0].player_id);
+            setPlayerAId((prev) => prev || firstId);
             setPlayerBId((prev) => {
-              const curA = initialPlayerId ? String(initialPlayerId) : String(res.players[0].player_id);
-              if (prev && prev !== curA && res.players.some((p) => String(p.player_id) === prev)) {
-                return prev;
-              }
-              const other = res.players.find((p) => String(p.player_id) !== curA);
+              if (prev) return prev;
+              const other = res.players.find((p) => String(p.player_id) !== firstId);
               return other ? String(other.player_id) : '';
             });
           }
@@ -1140,7 +1153,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       ac.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dbKey, initialPlayerId, playerQuery, visible]);
+  }, [stableDb, initialPlayerId, playerQuery, visible]);
 
   useEffect(() => {
     if (initialPlayerId) {
@@ -1155,7 +1168,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
   // Auto-compute 6-component pair similarity whenever Player A & B change in Pair mode
   useEffect(() => {
-    if (mode !== 'pair') {
+    if (!visible || !stableDb || mode !== 'pair') {
       pairAbortRef.current?.abort();
       pairAbortRef.current = null;
       setRunningPair(false);
@@ -1205,16 +1218,18 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       ac.abort();
       if (pairAbortRef.current === ac) pairAbortRef.current = null;
     };
-  }, [mode, playerAId, playerBId, filter, dbKey, onNotify]);
+  }, [visible, stableDb, mode, playerAId, playerBId, filter, onNotify]);
 
   // Auto-load portraits for the currently active pair (works in BOTH Pair & Scan modes!)
   useEffect(() => {
-    if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
+    if (!visible || !stableDb || !activeIdA || !activeIdB || activeIdA === activeIdB) {
       portraitAbortRef.current?.abort();
       portraitAbortRef.current = null;
       setLoadingPortraits(false);
-      setPortraitA(null);
-      setPortraitB(null);
+      if (!activeIdA || !activeIdB || activeIdA === activeIdB) {
+        setPortraitA(null);
+        setPortraitB(null);
+      }
       return;
     }
     portraitAbortRef.current?.abort();
@@ -1241,7 +1256,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
       ac.abort();
       if (portraitAbortRef.current === ac) portraitAbortRef.current = null;
     };
-  }, [activeIdA, activeIdB, filter, dbKey]);
+  }, [visible, stableDb, activeIdA, activeIdB, filter]);
 
   const handleScanClones = async () => {
     scanAbortRef.current?.abort();

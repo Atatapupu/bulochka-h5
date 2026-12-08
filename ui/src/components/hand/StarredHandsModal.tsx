@@ -44,6 +44,7 @@ interface StarredHandsModalProps {
   open: boolean;
   onClose: () => void;
   dbKey: string;
+  dbIdentity?: string;
   starredRev: number;
   currentSubject: ActiveSubjectInfo;
   bulochkaConnected?: boolean;
@@ -76,6 +77,7 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
   open,
   onClose,
   dbKey,
+  dbIdentity,
   starredRev,
   currentSubject,
   bulochkaConnected = false,
@@ -89,6 +91,10 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
+  const trRef = useRef(tr);
+  trRef.current = tr;
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
+  const loadedNotesRef = useRef<Record<number, string>>({});
   const [items, setItems] = useState<StarredHandItemDto[]>([]);
   const [folders, setFolders] = useState<HandBookmarkFolderDto[]>([]);
   const [totalAll, setTotalAll] = useState(0);
@@ -121,7 +127,8 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
 
   useEffect(() => {
     setFolderScope('all');
-  }, [dbKey]);
+    loadedNotesRef.current = {};
+  }, [stableDb]);
 
   useEffect(() => {
     if (!open) {
@@ -193,32 +200,47 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
         ) {
           setFolderScope('all');
         }
-        const drafts: Record<number, string> = {};
-        for (const it of res.items) drafts[it.hand_uid] = it.note ?? '';
-        setNoteDrafts(drafts);
+        setNoteDrafts((prev) => {
+          const prevServer = loadedNotesRef.current;
+          const nextServer: Record<number, string> = {};
+          const nextDrafts: Record<number, string> = {};
+          for (const it of res.items) {
+            const srvNote = it.note ?? '';
+            nextServer[it.hand_uid] = srvNote;
+            const curDraft = prev[it.hand_uid];
+            const prevBaseline = prevServer[it.hand_uid];
+            const isDirty = curDraft !== undefined && prevBaseline !== undefined && curDraft !== prevBaseline;
+            nextDrafts[it.hand_uid] = isDirty ? curDraft : srvNote;
+          }
+          loadedNotesRef.current = nextServer;
+          return nextDrafts;
+        });
       })
       .catch((err: unknown) => {
         if (ctrl.signal.aborted) return;
         setError(
           err instanceof Error
             ? err.message
-            : tr('Не удалось загрузить избранные раздачи', 'Failed to load starred hands')
+            : trRef.current('Не удалось загрузить избранные раздачи', 'Failed to load starred hands')
         );
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [open, dbKey, starredRev, folderScope, tr]);
+  }, [open, stableDb, starredRev, folderScope]);
 
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const bareSubjectName = currentSubject.label.replace(/\s*\([^)]*\)\s*$/, '').trim().toLowerCase();
+    const fullSubjectLower = currentSubject.label.trim().toLowerCase();
     const list = items.filter((it) => {
       if (onlyCurrentSubject && currentPlayerSpec) {
         const pidMatch = it.target_player_id === currentPlayerSpec.player_id;
+        const pLower = it.player_name.trim().toLowerCase();
         const nameMatch =
-          Boolean(currentSubject.label) &&
-          it.player_name.toLowerCase() === currentSubject.label.toLowerCase();
+          (Boolean(bareSubjectName) && pLower === bareSubjectName) ||
+          (Boolean(fullSubjectLower) && pLower === fullSubjectLower);
         if (!pidMatch && !nameMatch) return false;
       }
       if (!q) return true;

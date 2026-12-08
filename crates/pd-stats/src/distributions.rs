@@ -1858,9 +1858,32 @@ fn eval_dist_hand(
             state.matrix.unknown_hands += 1;
         }
 
-        let cat_opt = if scratch.saw_river {
+        let (exact_saw_turn, exact_saw_river) = if player.hole_len >= 2 && scratch.saw_flop {
+            if batch.replay_opts.max_street >= 2 || hand.board_lens[0] < 4 {
+                (scratch.saw_turn, scratch.saw_river)
+            } else {
+                let mut fold_st = 0xFFu8;
+                for ev in events {
+                    if ev.street < 4
+                        && ev.actor_seat == player.seat_idx
+                        && ev.action == ActionKind::Fold as u8
+                    {
+                        fold_st = ev.street;
+                        break;
+                    }
+                }
+                (
+                    hand.board_lens[0] >= 4 && fold_st > 1,
+                    hand.board_lens[0] >= 5 && fold_st > 2,
+                )
+            }
+        } else {
+            (scratch.saw_turn, scratch.saw_river)
+        };
+
+        let cat_opt = if exact_saw_river {
             resolve_postflop_category(hand, player, Street::River)
-        } else if scratch.saw_turn {
+        } else if exact_saw_turn {
             resolve_postflop_category(hand, player, Street::Turn)
         } else if scratch.saw_flop {
             resolve_postflop_category(hand, player, Street::Flop)

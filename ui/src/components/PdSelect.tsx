@@ -123,12 +123,28 @@ export function PdSelect<T extends string = string>({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setActiveIdx((i) => (options.length ? (i + 1) % options.length : 0));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         setActiveIdx((i) => (options.length ? (i - 1 + options.length) % options.length : 0));
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setActiveIdx(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setActiveIdx(Math.max(0, options.length - 1));
       } else if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
         const opt = options[activeIdxRef.current];
         if (opt) {
           onChange(opt.value);
@@ -140,13 +156,13 @@ export function PdSelect<T extends string = string>({
     window.addEventListener('mousedown', onDown);
     window.addEventListener('resize', onResize);
     window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       unregEsc();
       window.removeEventListener('mousedown', onDown);
       window.removeEventListener('resize', onResize);
       window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [open, options, onChange]);
 
@@ -173,6 +189,7 @@ export function PdSelect<T extends string = string>({
         onKeyDown={(e) => {
           if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
             e.preventDefault();
+            e.stopPropagation();
             setOpen(true);
           }
         }}

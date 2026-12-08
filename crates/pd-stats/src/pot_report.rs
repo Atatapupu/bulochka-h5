@@ -1145,7 +1145,9 @@ fn analyze_hand(
                 pot += ev.amount;
                 if ev.street == 0 {
                     pf_nonfold_seats_mask |= seat_bit;
-                    if act != ActionKind::AllIn || (ev.flags & ev_flags::IS_AGGRESSIVE) != 0 {
+                    if (act != ActionKind::AllIn || (ev.flags & ev_flags::IS_AGGRESSIVE) != 0)
+                        && (ev.flags & ev_flags::INCOMPLETE_ALLIN) == 0
+                    {
                         pf_raises = pf_raises.saturating_add(1);
                     }
                 }
@@ -2290,6 +2292,7 @@ fn compute_pot_report_inner(
     }
 
     let compiled_filter = spec.filter.compile(subject);
+    let need_dec_stacks = !compiled_filter.decision_stack_filters.is_empty();
     let spot_rt = SpotStatRuntime::compile(
         spec.spot_stat_spec.as_ref(),
         spec.spot_stat_match.as_deref(),
@@ -2604,7 +2607,6 @@ fn compute_pot_report_inner(
                                                     return Err(crate::error::StatsError::Cancelled);
                                                 }
                                             }
-                                            st.scanned += 1;
                                             let events = resolve_hand_events(
                                                 seg,
                                                 hand,
@@ -2613,6 +2615,17 @@ fn compute_pot_report_inner(
                                                 &mut cur_blk,
                                                 &mut ev_buf,
                                             )?;
+                                            if need_dec_stacks
+                                                && !crate::vm::hand_matches_decision_stacks(
+                                                    hand,
+                                                    &rec,
+                                                    events,
+                                                    &compiled_filter,
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            st.scanned += 1;
                                             let a = analyze_hand(
                                                 hand,
                                                 &rec,
@@ -2698,7 +2711,6 @@ fn compute_pot_report_inner(
                                     return Err(crate::error::StatsError::Cancelled);
                                 }
                             }
-                            total.scanned += 1;
                             let events = resolve_hand_events(
                                 seg,
                                 hand,
@@ -2707,6 +2719,17 @@ fn compute_pot_report_inner(
                                 &mut cur_blk,
                                 &mut ev_buf,
                             )?;
+                            if need_dec_stacks
+                                && !crate::vm::hand_matches_decision_stacks(
+                                    hand,
+                                    &rec,
+                                    events,
+                                    &compiled_filter,
+                                )
+                            {
+                                continue;
+                            }
+                            total.scanned += 1;
                             let a = analyze_hand(
                                 hand,
                                 &rec,
@@ -2879,7 +2902,6 @@ fn compute_pot_report_inner(
                                             return Err(crate::error::StatsError::Cancelled);
                                         }
                                     }
-                                    st.scanned += 1;
                                     let events = resolve_hand_events(
                                         seg,
                                         hand,
@@ -2888,6 +2910,17 @@ fn compute_pot_report_inner(
                                         &mut cur_blk,
                                         &mut ev_buf,
                                     )?;
+                                    if need_dec_stacks
+                                        && !crate::vm::hand_matches_decision_stacks(
+                                            hand,
+                                            &rec,
+                                            events,
+                                            &compiled_filter,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    st.scanned += 1;
                                     let a = analyze_hand(
                                         hand,
                                         &rec,
@@ -3022,7 +3055,6 @@ fn compute_pot_report_inner(
                                             break;
                                         }
                                     }
-                                    st.scanned += 1;
                                     let events = match resolve_hand_events(
                                         seg,
                                         hand,
@@ -3037,6 +3069,17 @@ fn compute_pot_report_inner(
                                             break;
                                         }
                                     };
+                                    if need_dec_stacks
+                                        && !crate::vm::hand_matches_decision_stacks(
+                                            hand,
+                                            &rec,
+                                            events,
+                                            &compiled_filter,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    st.scanned += 1;
                                     let a = analyze_hand(
                                         hand,
                                         &rec,
@@ -3119,8 +3162,18 @@ fn compute_pot_report_inner(
                                         continue;
                                     }
                                     if !is_v2 {
-                                        st.scanned += 1;
                                         let events = seg.hand_events(hand);
+                                        if need_dec_stacks
+                                            && !crate::vm::hand_matches_decision_stacks(
+                                                hand,
+                                                &rec,
+                                                events,
+                                                &compiled_filter,
+                                            )
+                                        {
+                                            continue;
+                                        }
+                                        st.scanned += 1;
                                         let a = analyze_hand(
                                             hand,
                                             &rec,
@@ -3525,6 +3578,8 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
     let mut initial_stats = MttEntryStatsAcc::default();
     let mut reentry_stats = MttEntryStatsAcc::default();
     let mut all_stats = MttEntryStatsAcc::default();
+    let mut counted_tournaments_in_window = 0u64;
+    let mut total_bullets_in_window = 0u64;
     let mut tournaments_with_reentry = 0u64;
     let mut total_transitions = 0u64;
     let mut good_transitions = 0u64;
@@ -3599,10 +3654,10 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         let group = &mut stubs[g_start..g_end];
         resolve_same_timestamp_runs(group);
 
-        let mut tourney_in_window = false;
-        let mut had_reentry_in_window = false;
-        let mut cur_bullet_is_reentry = false;
         let first = group[0];
+        let mut had_reentry_in_window = false;
+        let mut reentries_in_group = 0u64;
+        let mut cur_bullet_is_reentry = false;
         let t_key = (first.player_id, first.room_id, first.tournament_hash);
         let tacc = tourney_map.entry(t_key).or_insert_with(|| TourneyAcc {
             player_id: first.player_id,
@@ -3628,7 +3683,6 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         tacc.player_groups += 1;
 
         if first.in_exact_window {
-            tourney_in_window = true;
             let start_bb = first.starting_stack as f64 / first.bb_units as f64;
             initial_entries.push((start_bb, first.timestamp_utc, first.hand_uid));
             all_entries.push((start_bb, first.timestamp_utc, first.hand_uid));
@@ -3657,6 +3711,7 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
                     reentries.push((start_bb, cur.timestamp_utc, cur.hand_uid));
                     all_entries.push((start_bb, cur.timestamp_utc, cur.hand_uid));
                     had_reentry_in_window = true;
+                    reentries_in_group += 1;
                     tacc.reentries += 1;
                     tacc.entries += 1;
                 }
@@ -3669,8 +3724,12 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
                 tacc.add_hand(&cur);
             }
         }
-        if tourney_in_window && had_reentry_in_window {
-            tournaments_with_reentry += 1;
+        if first.in_exact_window || had_reentry_in_window {
+            counted_tournaments_in_window += 1;
+            total_bullets_in_window += 1 + reentries_in_group;
+            if had_reentry_in_window {
+                tournaments_with_reentry += 1;
+            }
         }
 
         g_start = g_end;
@@ -3729,7 +3788,7 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
                 first_ts,
                 last_ts,
                 hands: acc.hands,
-                entries: acc.entries.max(1),
+                entries: acc.entries.max(acc.reentries + 1),
                 reentries: acc.reentries,
                 start_stack_bb: acc.start_stack_bb,
                 max_stack_bb: acc.max_stack_bb.map(round1),
@@ -3755,9 +3814,9 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
         tournaments.truncate(2_000);
     }
 
-    let unique_tournaments = initial_entries.len() as u64;
+    let unique_tournaments = counted_tournaments_in_window;
     let total_reentries = reentries.len() as u64;
-    let total_entries = all_entries.len() as u64;
+    let total_entries = total_bullets_in_window.max(all_entries.len() as u64);
     let (reentry_tourney_pct, reentry_rate_pct, avg_bullets) = if unique_tournaments > 0 {
         let tf = unique_tournaments as f64;
         (
@@ -5309,6 +5368,7 @@ where
     };
 
     let compiled_filter = spec.filter.compile(subject);
+    let need_dec_stacks = !compiled_filter.decision_stack_filters.is_empty();
     let spot_rt = SpotStatRuntime::compile(
         spec.spot_stat_spec.as_ref(),
         spec.spot_stat_match.as_deref(),
@@ -5434,6 +5494,16 @@ where
                         &mut cur_blk,
                         &mut ev_buf,
                     )?;
+                    if need_dec_stacks
+                        && !crate::vm::hand_matches_decision_stacks(
+                            hand,
+                            &rec,
+                            events,
+                            &compiled_filter,
+                        )
+                    {
+                        continue;
+                    }
                     let a = analyze_hand(
                         hand,
                         &rec,
@@ -5668,6 +5738,16 @@ where
                                             break;
                                         }
                                     };
+                                    if need_dec_stacks
+                                        && !crate::vm::hand_matches_decision_stacks(
+                                            hand,
+                                            &rec,
+                                            events,
+                                            &compiled_filter,
+                                        )
+                                    {
+                                        continue;
+                                    }
                                     let a = analyze_hand(
                                         hand,
                                         &rec,
@@ -5761,6 +5841,16 @@ where
                                     }
                                     if !is_v2 {
                                         let events = seg.hand_events(hand);
+                                        if need_dec_stacks
+                                            && !crate::vm::hand_matches_decision_stacks(
+                                                hand,
+                                                &rec,
+                                                events,
+                                                &compiled_filter,
+                                            )
+                                        {
+                                            continue;
+                                        }
                                         let a = analyze_hand(
                                             hand,
                                             &rec,

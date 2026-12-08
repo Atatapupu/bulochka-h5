@@ -151,6 +151,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [busyExport, setBusyExport] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [busyStarter, setBusyStarter] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: 'popup'; item: PopupSummaryDto }
+    | { kind: 'preset'; item: ResearchPresetDto }
+    | { kind: 'custom_stat'; item: CustomStatDto }
+    | null
+  >(null);
+  const [deletingItem, setDeletingItem] = useState(false);
   const [popupConflictPref, setPopupConflictPref] = useState<'ask' | PopupConflictPolicy>(() =>
     getUiPref<'ask' | PopupConflictPolicy>('h2n5:popup-import-conflict-policy', 'ask')
   );
@@ -344,23 +351,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         )
       );
       let tries = 0;
+      let pollBusy = false;
       clearBulPollTimer();
       const timer = window.setInterval(async () => {
-        tries += 1;
-        if (tries > 45) {
-          clearBulPollTimer();
-          return;
-        }
+        if (pollBusy) return;
+        pollBusy = true;
         try {
-          const st = await api.bulochkaStatus(true);
-          if (st.connected) {
+          tries += 1;
+          if (tries > 45) {
             clearBulPollTimer();
-            setBulLocal(st);
-            onBulochkaChanged?.();
-            onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+            return;
           }
-        } catch {
-          // ignore
+          try {
+            const st = await api.bulochkaStatus(true);
+            if (st.connected) {
+              clearBulPollTimer();
+              setBulLocal(st);
+              onBulochkaChanged?.();
+              onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+            }
+          } catch {
+            // ignore
+          }
+        } finally {
+          pollBusy = false;
         }
       }, 2500);
       bulPollTimerRef.current = timer;
@@ -518,8 +532,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify(
         'good',
         tr(
-          `Экспортировано: попапов ${res.popups_count}, алиасов ${res.aliases_count ?? 0}, статов ${res.custom_stats_count}, шаблонов ${res.research_presets_count} (${fmtBytes(res.bytes_written)})`,
-          `Exported: ${res.popups_count} popups, ${res.aliases_count ?? 0} aliases, ${res.custom_stats_count} stats, ${res.research_presets_count} templates (${fmtBytes(res.bytes_written)})`
+          `Экспортировано: попапов ${res.popups_count}, алиасов ${res.aliases_count ?? 0}, статов ${res.custom_stats_count}, шаблонов ${res.research_presets_count} (${fmtBytes(res.bytes_written, lang)})`,
+          `Exported: ${res.popups_count} popups, ${res.aliases_count ?? 0} aliases, ${res.custom_stats_count} stats, ${res.research_presets_count} templates (${fmtBytes(res.bytes_written, lang)})`
         )
       );
     } catch (err: unknown) {
@@ -739,19 +753,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleDeletePopup = async (p: PopupSummaryDto) => {
-    const ok = window.confirm(
-      tr(`Удалить попап «${cleanText(p.name)}»?`, `Delete popup "${cleanText(p.name)}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deletePopup(p.popup_id);
-      await refreshData();
-      onPopupsChanged?.();
-      onNotify('info', tr(`Попап «${cleanText(p.name)}» удалён`, `Deleted popup "${cleanText(p.name)}"`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления попапа', 'Failed to delete popup'));
-    }
+  const handleDeletePopup = (p: PopupSummaryDto) => {
+    setPendingDelete({ kind: 'popup', item: p });
   };
 
   const togglePopupSel = (pid: number) => {
@@ -772,33 +775,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
-  const handleDeletePreset = async (pr: ResearchPresetDto) => {
-    const ok = window.confirm(
-      tr(`Удалить шаблон ресерча «${pr.name}»?`, `Delete research template "${pr.name}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteResearchPreset(pr.preset_id);
-      await refreshData();
-      onPresetsChanged?.();
-      onNotify('info', tr(`Шаблон «${pr.name}» удалён`, `Deleted template "${pr.name}"`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
-    }
+  const handleDeletePreset = (pr: ResearchPresetDto) => {
+    setPendingDelete({ kind: 'preset', item: pr });
   };
 
-  const handleDeleteCustomStat = async (st: CustomStatDto) => {
-    const ok = window.confirm(
-      tr(`Удалить кастомный стат «${st.stat_id}»?`, `Delete custom stat "${st.stat_id}"?`)
-    );
-    if (!ok) return;
+  const handleDeleteCustomStat = (st: CustomStatDto) => {
+    setPendingDelete({ kind: 'custom_stat', item: st });
+  };
+
+  const executePendingDelete = async () => {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setDeletingItem(true);
     try {
-      await api.deleteCustomStat(st.stat_id);
-      await refreshData();
-      onCatalogChanged?.();
-      onNotify('info', tr(`Стат «${st.stat_id}» удалён`, `Deleted stat "${st.stat_id}"`));
+      if (target.kind === 'popup') {
+        await api.deletePopup(target.item.popup_id);
+        await refreshData();
+        onPopupsChanged?.();
+        onNotify(
+          'info',
+          tr(`Попап «${cleanText(target.item.name)}» удалён`, `Deleted popup "${cleanText(target.item.name)}"`)
+        );
+      } else if (target.kind === 'preset') {
+        await api.deleteResearchPreset(target.item.preset_id);
+        await refreshData();
+        onPresetsChanged?.();
+        onNotify('info', tr(`Шаблон «${target.item.name}» удалён`, `Deleted template "${target.item.name}"`));
+      } else {
+        await api.deleteCustomStat(target.item.stat_id);
+        await refreshData();
+        onCatalogChanged?.();
+        onNotify('info', tr(`Стат «${target.item.stat_id}» удалён`, `Deleted stat "${target.item.stat_id}"`));
+      }
+      setPendingDelete(null);
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления стата', 'Failed to delete stat'));
+      const fallback =
+        target.kind === 'popup'
+          ? tr('Ошибка удаления попапа', 'Failed to delete popup')
+          : target.kind === 'preset'
+            ? tr('Ошибка удаления шаблона', 'Failed to delete template')
+            : tr('Ошибка удаления стата', 'Failed to delete stat');
+      onNotify('bad', err instanceof Error ? err.message : fallback);
+    } finally {
+      setDeletingItem(false);
     }
   };
 
@@ -1202,7 +1221,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ) : null}
                   {updDisplay.msi_size_bytes ? (
                     <span className="faint mono" style={{ fontSize: 11.5 }}>
-                      {fmtBytes(updDisplay.msi_size_bytes)}
+                      {fmtBytes(updDisplay.msi_size_bytes, lang)}
                     </span>
                   ) : null}
                 </div>
@@ -1671,6 +1690,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             type="button"
                             className="pd-btn xs ghost icon-only"
+                            disabled={busyExport}
                             title={tr('Экспортировать только этот попап', 'Export only this popup')}
                             onClick={() => void handleExportPack([p.popup_id], popupLabel)}
                           >
@@ -1680,7 +1700,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="button"
                             className="pd-btn xs ghost-danger icon-only"
                             title={tr('Удалить попап', 'Delete popup')}
-                            onClick={() => void handleDeletePopup(p)}
+                            onClick={() => handleDeletePopup(p)}
                           >
                             <Trash2 size={12} />
                           </button>
@@ -1750,6 +1770,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <button
                           type="button"
                           className="pd-btn xs ghost icon-only"
+                          disabled={busyExport}
                           title={tr('Экспортировать только этот шаблон', 'Export only this template')}
                           onClick={() => void handleExportPack(undefined, safeFile, [pr.preset_id])}
                         >
@@ -1759,7 +1780,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="button"
                           className="pd-btn xs ghost-danger icon-only"
                           title={tr('Удалить шаблон', 'Delete template')}
-                          onClick={() => void handleDeletePreset(pr)}
+                          onClick={() => handleDeletePreset(pr)}
                         >
                           <Trash2 size={12} />
                         </button>
@@ -1803,7 +1824,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="pd-btn xs ghost-danger icon-only"
                       style={{ marginLeft: 'auto' }}
                       title={tr('Удалить стат', 'Delete stat')}
-                      onClick={() => void handleDeleteCustomStat(st)}
+                      onClick={() => handleDeleteCustomStat(st)}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -1971,6 +1992,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }}
         onCancel={() => setPendingPackConflict(null)}
       />
+
+      <Modal
+        open={pendingDelete !== null}
+        onClose={() => {
+          if (!deletingItem) setPendingDelete(null);
+        }}
+        title={
+          pendingDelete?.kind === 'popup'
+            ? tr('Удалить попап?', 'Delete Popup?')
+            : pendingDelete?.kind === 'preset'
+              ? tr('Удалить шаблон ресерча?', 'Delete Research Template?')
+              : tr('Удалить кастомный стат?', 'Delete Custom Stat?')
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn ghost"
+              disabled={deletingItem}
+              onClick={() => setPendingDelete(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn danger"
+              disabled={deletingItem}
+              onClick={() => void executePendingDelete()}
+            >
+              {deletingItem ? tr('Удаляю…', 'Deleting…') : tr('Удалить', 'Delete')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {pendingDelete?.kind === 'popup'
+            ? tr(
+                `Удалить попап «${cleanText(pendingDelete.item.name)}»? Это действие нельзя отменить.`,
+                `Delete popup "${cleanText(pendingDelete.item.name)}"? This cannot be undone.`
+              )
+            : pendingDelete?.kind === 'preset'
+              ? tr(
+                  `Удалить шаблон ресерча «${pendingDelete.item.name}»? Это действие нельзя отменить.`,
+                  `Delete research template "${pendingDelete.item.name}"? This cannot be undone.`
+                )
+              : pendingDelete?.kind === 'custom_stat'
+                ? tr(
+                    `Удалить кастомный стат «${pendingDelete.item.stat_id}»? Это действие нельзя отменить.`,
+                    `Delete custom stat "${pendingDelete.item.stat_id}"? This cannot be undone.`
+                  )
+                : null}
+        </p>
+      </Modal>
     </Modal>
   );
 };

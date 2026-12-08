@@ -1,6 +1,7 @@
 use crate::error::{Result, StatsError};
 use crate::query::{
-    canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, Subject,
+    canonical_hero_position, AliasMember, AllInMode, CompiledFilter, QueryFilter, StackBasis,
+    Subject,
 };
 use pd_equity::classify::{
     classify_hand, classify_omaha_made, omaha_draws, unpack_draws, unpack_hand_class,
@@ -5626,15 +5627,16 @@ impl HandScratch {
                     } else {
                         None
                     }
-                } else if (sb_seat as usize) < n_players {
-                    Some(sb_seat as usize)
-                } else if (bb_seat as usize) < n_players {
-                    Some(bb_seat as usize)
                 } else {
                     (0..n_players)
                         .find(|&j| self.seat_positions[j] == Position::Sb as u8)
                         .or_else(|| {
                             (0..n_players).find(|&j| self.seat_positions[j] == Position::Bb as u8)
+                        })
+                        .or_else(|| {
+                            (0..n_players)
+                                .find(|&j| self.seat_positions[j] == Position::Btn as u8)
+                                .map(|btn| (btn + 1) % n_players)
                         })
                 };
                 if let Some(fp) = first_pf {
@@ -6535,14 +6537,21 @@ impl HandScratch {
             }
         }
 
-        // Include preflop/flop/turn all-in runouts where board cards were dealt with zero street events!
+        // Include preflop/flop/turn all-in runouts where board cards were dealt with zero street events,
+        // without fabricating turn/river flags when replay stopped early before those streets!
         if hand.board_lens[0] >= 3 && hero_folded_on_street != 0 {
             self.saw_flop = true;
         }
-        if hand.board_lens[0] >= 4 && hero_folded_on_street > 1 {
+        if (!stopped_early || opts.max_street >= 1)
+            && hand.board_lens[0] >= 4
+            && hero_folded_on_street > 1
+        {
             self.saw_turn = true;
         }
-        if hand.board_lens[0] >= 5 && hero_folded_on_street > 2 {
+        if (!stopped_early || opts.max_street >= 2)
+            && hand.board_lens[0] >= 5
+            && hero_folded_on_street > 2
+        {
             self.saw_river = true;
         }
         if !stopped_early {
@@ -6628,21 +6637,50 @@ fn infer_seat_positions(
     if (bb_seat as usize) < n {
         let bb = bb_seat as usize;
         out[bb] = Position::Bb as u8;
-        let has_sb = (sb_seat as usize) < n && sb_seat != bb_seat;
-        let non_blind_count = if has_sb {
-            out[sb_seat as usize] = Position::Sb as u8;
-            n.saturating_sub(2)
-        } else {
-            n.saturating_sub(1)
+        let expected_2slot = |s: usize| -> u8 {
+            let k = (bb + n - 1 - s) % n;
+            FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8
         };
-        // Walk backwards from SB (or BB if dead SB) assigning BTN, CO, HJ, LJ, UTG+2, UTG+1, UTG
-        let anchor = if has_sb { sb_seat as usize } else { bb };
-        for k in 0..non_blind_count {
-            let s = (anchor + n - 1 - k) % n;
-            if s == bb || (has_sb && s == sb_seat as usize) {
-                continue;
+        let expected_3slot = |s: usize, sb: usize| -> u8 {
+            if s == sb {
+                Position::Sb as u8
+            } else {
+                let k = (sb + n - 1 - s) % n;
+                FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8
             }
-            out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+        };
+        let has_explicit_sb = (sb_seat as usize) < n && sb_seat != bb_seat;
+        let candidate_sb = if has_explicit_sb {
+            sb_seat as usize
+        } else {
+            (bb + n - 1) % n
+        };
+        let legacy_two_slot = !dead_sb
+            && (hero_seat as usize) < n
+            && hero_pos != 0
+            && hero_seat != bb_seat
+            && {
+                let hs = hero_seat as usize;
+                hero_pos != expected_3slot(hs, candidate_sb) && hero_pos == expected_2slot(hs)
+            };
+        if dead_sb || legacy_two_slot {
+            for k in 0..n.saturating_sub(1) {
+                let s = (bb + n - 1 - k) % n;
+                if s == bb {
+                    continue;
+                }
+                out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+            }
+        } else {
+            let sb = candidate_sb;
+            out[sb] = Position::Sb as u8;
+            for k in 0..n.saturating_sub(2) {
+                let s = (sb + n - 1 - k) % n;
+                if s == bb || s == sb {
+                    continue;
+                }
+                out[s] = FROM_BTN[k.min(FROM_BTN.len() - 1)] as u8;
+            }
         }
     } else if (sb_seat as usize) < n {
         // E.g. 888 `posts big blind [0]` (BB all-in on ante -> no PostBb event): derive BB from SB.
@@ -6699,6 +6737,149 @@ fn infer_seat_positions(
     if (hero_seat as usize) < 16 && hero_pos != 0 {
         out[hero_seat as usize] = hero_pos;
     }
+}
+
+/// Evaluate global/query `decision_stack_filters` (`EffStackAtDecision`, `OwnStack`, `EffStackVpiped`,
+/// `PairwisePostflop`, `StartingEffStack`) for a single player hand cleanly with full parity to [`HandScratch`].
+pub fn hand_matches_decision_stacks(
+    hand: &HandRec,
+    player: &PlayerHandRec,
+    events: &[EventV2Rec],
+    filter: &CompiledFilter,
+) -> bool {
+    if filter.decision_stack_filters.is_empty() || hand.bb_units <= 0 {
+        return true;
+    }
+    let inv_bb = 1.0 / (hand.bb_units as f64);
+    let start_own_bb = (player.starting_stack as f64) * inv_bb;
+    if filter
+        .decision_stack_filters
+        .iter()
+        .any(|sf| sf.basis == StackBasis::PairwisePostflop)
+    {
+        let mut scratch = HandScratch::new();
+        scratch.replay_with_opts(
+            hand,
+            player,
+            events,
+            ReplayOpts {
+                line_mask: 0,
+                need_seat_positions: false,
+                need_after_hero_fold: false,
+                max_street: 3,
+            },
+        );
+        return filter.matches_decision_stacks(
+            (scratch.first_dec_own_stack as f64) * inv_bb,
+            (scratch.first_dec_eff_stack as f64) * inv_bb,
+            (scratch.first_dec_eff_vpip as f64) * inv_bb,
+            (scratch.first_dec_pairwise as f64) * inv_bb,
+            start_own_bb,
+            (scratch.starting_eff_stack as f64) * inv_bb,
+        );
+    }
+
+    let hero_seat = player.seat_idx;
+    let saw_flop = (player.preflop_flags & pf_flags::SAW_FLOP) != 0;
+    let n_players = (hand.n_players as usize).min(16);
+    let need_start_eff = filter
+        .decision_stack_filters
+        .iter()
+        .any(|sf| sf.basis == StackBasis::StartingEffStack);
+
+    let mut cur_street: u8 = 0;
+    let mut hero_allin = false;
+    let mut first_dec_recorded = false;
+    let mut first_own: Units = player.starting_stack;
+    let mut first_eff: Units = player.starting_stack;
+    let mut first_vpip: Units = player.starting_stack;
+    let mut seat_initial_known = [false; 16];
+    let mut seat_initial_stack = [0i64; 16];
+
+    for ev in events {
+        let st_u8 = ev.street;
+        if st_u8 == Street::Meta as u8 {
+            continue;
+        }
+        let invalid_legacy_street = st_u8 < 4
+            && (st_u8 < cur_street || (st_u8 > 0 && hand.board_lens[0] < st_u8 + 2));
+        if st_u8 >= 4 || invalid_legacy_street {
+            break;
+        }
+        cur_street = st_u8;
+        let act = ActionKind::from_u8(ev.action);
+        let seat = ev.actor_seat;
+        if seat >= 16 {
+            continue;
+        }
+        let s = seat as usize;
+        if need_start_eff && !seat_initial_known[s] {
+            seat_initial_stack[s] = ev.own_stack_before + ev.actor_invested_before;
+            seat_initial_known[s] = true;
+        }
+        if act.is_post() {
+            if seat == hero_seat
+                && ((ev.flags & ev_flags::STRICT_ALLIN) != 0
+                    || (ev.own_stack_before - ev.amount).max(0) == 0)
+            {
+                hero_allin = true;
+            }
+            continue;
+        }
+        if act == ActionKind::UncalledReturn || !act.is_decision() {
+            continue;
+        }
+        if act == ActionKind::Fold
+            && (ev.flags & ev_flags::SYNTHESIZED_FOLD) != 0
+            && ((seat == hero_seat && hero_allin) || ev.own_stack_before == 0)
+        {
+            continue;
+        }
+        if seat == hero_seat && (st_u8 == 0 || saw_flop) && !first_dec_recorded {
+            first_dec_recorded = true;
+            first_own = ev.own_stack_before;
+            first_eff = ev.eff_stack_at_decision;
+            first_vpip = ev.eff_stack_vpiped;
+            if !need_start_eff {
+                break;
+            }
+        }
+        if seat == hero_seat
+            && ((ev.flags & ev_flags::STRICT_ALLIN) != 0
+                || (ev.own_stack_before - ev.amount).max(0) == 0)
+        {
+            hero_allin = true;
+        }
+    }
+
+    let starting_eff_stack = if need_start_eff {
+        let mut max_other_initial: Units = 0;
+        let mut any_other_initial = false;
+        for j in 0..n_players {
+            if j != hero_seat as usize && seat_initial_known[j] {
+                if !any_other_initial || seat_initial_stack[j] > max_other_initial {
+                    max_other_initial = seat_initial_stack[j];
+                    any_other_initial = true;
+                }
+            }
+        }
+        if any_other_initial {
+            player.starting_stack.min(max_other_initial)
+        } else {
+            player.starting_stack.min(first_eff)
+        }
+    } else {
+        first_eff
+    };
+
+    filter.matches_decision_stacks(
+        (first_own as f64) * inv_bb,
+        (first_eff as f64) * inv_bb,
+        (first_vpip as f64) * inv_bb,
+        (first_eff as f64) * inv_bb,
+        start_own_bb,
+        (starting_eff_stack as f64) * inv_bb,
+    )
 }
 
 /// Read-only view passed to `CompiledPred::eval` and numeric field readers.

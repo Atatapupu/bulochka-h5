@@ -1521,6 +1521,55 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     if ((preset.openerPositions ?? []).length > 0 || (preset.fieldComps ?? []).length > 0) {
       setAdvancedOpen(true);
     }
+    if (subject.kind !== 'all') {
+      const previewSpec = compilePlainSpecFromDraft(
+        {
+          effectiveStatId: 'CUSTOM_PREVIEW',
+          statName: localizedName,
+          scope: preset.scope ?? 'Flop',
+          positions: preset.positions ?? [],
+          villainPositions: [],
+          openerPositions: preset.openerPositions ?? [],
+          aggressorPositions: [],
+          potTypes: preset.potTypes ?? [],
+          ipMode: preset.ipMode ?? 'any',
+          playersMode: 'any',
+          visualSteps: preset.steps ?? [],
+          crossStreet: Boolean(preset.crossStreet),
+          manualLineDsl: '',
+          manualLineStreet: null,
+          lineAnchor: preset.lineAnchor ?? 'Suffix',
+          fieldComps: preset.fieldComps ?? [],
+          actionKinds: preset.actionKinds ?? ['bet'],
+          sizingBasis: 'amount_to_pot',
+          minSizePct: '',
+          maxSizePct: '',
+          sizeRanges: [],
+          onlyAllin: false,
+          excludeAllin: false,
+          isPfa: preset.isPfa ?? 'any',
+          unopened: preset.unopened ?? 'any',
+          openFirstIn: 'any',
+          aggrIsPfa: 'any',
+          heroPrevOnStreet: preset.heroPrevOnStreet ?? 'any',
+          facingAllin: 'any',
+          raiseAvailable: preset.raiseAvailable ?? 'any',
+          raiseNonAllinAvailable: 'any',
+          hasHoleCards: 'any',
+          gameFormat: 'any',
+          boardTextures: [],
+          boardTexturesMode: 'all',
+          excludeBoardTextures: [],
+          handClasses: [],
+          handClassesMode: 'any',
+          excludeHandClasses: [],
+          comboRangesText: '',
+          excludeComboRangesText: '',
+        },
+        'CUSTOM_PREVIEW'
+      );
+      void runPreviewWithSpec('plain', previewSpec, undefined, localizedName);
+    }
   };
 
   const insertFormulaSnippet = (snippet: string) => {

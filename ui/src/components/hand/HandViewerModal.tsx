@@ -496,9 +496,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     setStarNoteDraft(savedBookmark?.note ?? '');
   }, [handUid, savedBookmark?.note]);
 
+  const canBookmark = Boolean(onToggleStar);
+
   const toggleStar = useCallback(() => {
-    if (handUid == null) return;
-    void onToggleStar?.(handUid, targetPlayerId ?? null);
+    if (handUid == null || !onToggleStar) return;
+    void onToggleStar(handUid, targetPlayerId ?? null);
   }, [handUid, targetPlayerId, onToggleStar]);
 
   const commitStarNote = useCallback(
@@ -518,8 +520,16 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     if (handUid == null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(targetEl?.closest?.('[role="combobox"], [role="listbox"], .pd-select-menu'))
+      ) {
+        return;
+      }
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setStepIdx((i) => stepReplayNav(hand, i, -1));
@@ -536,13 +546,14 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         e.preventDefault();
         setMode((m) => (m === 'both' ? 'plain' : m === 'plain' ? 'table' : 'both'));
       } else if (e.key === 'm' || e.key === 'M' || e.key === 'ь' || e.key === 'Ь') {
+        if (!canBookmark) return;
         e.preventDefault();
         toggleStar();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handUid, hand, goPrevHand, goNextHand, toggleStar]);
+  }, [handUid, hand, goPrevHand, goNextHand, toggleStar, canBookmark]);
 
   const showRail = hasList && railOpen;
 
@@ -616,16 +627,18 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
             </div>
           ) : null}
 
-          <button
-            type="button"
-            className={`pd-btn sm ${isStarred ? 'active' : ''}`}
-            data-testid="hv-star-btn"
-            aria-pressed={isStarred}
-            onClick={toggleStar}
-            title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
-          >
-            <Star size={14} fill={isStarred ? 'currentColor' : 'none'} />
-          </button>
+          {canBookmark ? (
+            <button
+              type="button"
+              className={`pd-btn sm ${isStarred ? 'active' : ''}`}
+              data-testid="hv-star-btn"
+              aria-pressed={isStarred}
+              onClick={toggleStar}
+              title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
+            >
+              <Star size={14} fill={isStarred ? 'currentColor' : 'none'} />
+            </button>
+          ) : null}
 
           {mode === 'plain' ? (
             <>
@@ -634,7 +647,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   bb
                 </button>
                 <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
-                  {hand?.currency_symbol || '$'}
+                  {isTournamentFormatKey(hand?.format) ? tr('Фиш', 'Ch') : (hand?.currency_symbol || '$')}
                 </button>
               </div>
               <button
@@ -1025,7 +1038,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   showTableMeta={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
                   showHandActions={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
                   onNotify={onNotify}
-                  canBookmark
+                  canBookmark={canBookmark}
                   handNav={
                     hasList && currentListIndex >= 0
                       ? {

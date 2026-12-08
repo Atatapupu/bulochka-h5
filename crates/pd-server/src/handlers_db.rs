@@ -373,30 +373,30 @@ fn summarize_lightweight_db(
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedDbSummaryEntry {
-    stamp: u64,
-    name: String,
-    path: String,
-    format_version: u32,
-    active_segments: usize,
-    total_hands: u64,
-    tombstoned_hands: u64,
-    total_events: u64,
-    total_player_hands: u64,
-    unique_players: u64,
-    uploads_count: u64,
-    tombstoned_uploads_count: u64,
-    quarantined_hands: u64,
-    card_overlays_live: u64,
-    min_timestamp_utc: Option<i64>,
-    max_timestamp_utc: Option<i64>,
-    disk_bytes: u64,
-    bytes_per_hand: Option<f64>,
-    db_snapshot_sig: String,
-    game_types: Vec<(String, u64)>,
-    game_formats: Vec<(String, u64)>,
+pub(crate) struct PersistedDbSummaryEntry {
+    pub stamp: u64,
+    pub name: String,
+    pub path: String,
+    pub format_version: u32,
+    pub active_segments: usize,
+    pub total_hands: u64,
+    pub tombstoned_hands: u64,
+    pub total_events: u64,
+    pub total_player_hands: u64,
+    pub unique_players: u64,
+    pub uploads_count: u64,
+    pub tombstoned_uploads_count: u64,
+    pub quarantined_hands: u64,
+    pub card_overlays_live: u64,
+    pub min_timestamp_utc: Option<i64>,
+    pub max_timestamp_utc: Option<i64>,
+    pub disk_bytes: u64,
+    pub bytes_per_hand: Option<f64>,
+    pub db_snapshot_sig: String,
+    pub game_types: Vec<(String, u64)>,
+    pub game_formats: Vec<(String, u64)>,
     #[serde(default)]
-    summary_dirty: bool,
+    pub summary_dirty: bool,
 }
 
 fn game_type_static_str(s: &str) -> &'static str {
@@ -413,17 +413,20 @@ fn game_format_static_str(s: &str) -> &'static str {
     match s {
         "mtt" => "mtt",
         "pko" => "pko",
-        "mystery" => "mystery",
-        "spin" => "spin",
+        "mystery_bounty" | "mystery" => "mystery_bounty",
+        "blast_spin" | "blast" | "spin" => "blast_spin",
         "sng" => "sng",
-        "zoom" => "zoom",
-        "aof" => "aof",
+        "snap_zoom" | "snap" | "zoom" => "snap_zoom",
+        "allin_or_fold" | "aof" => "allin_or_fold",
+        "satellite" => "satellite",
+        "flipout" => "flipout",
+        "battle_royale" => "battle_royale",
         _ => "cash",
     }
 }
 
 impl PersistedDbSummaryEntry {
-    fn from_dto(stamp: u64, d: &DatabaseInfoDto) -> Self {
+    pub(crate) fn from_dto(stamp: u64, d: &DatabaseInfoDto) -> Self {
         Self {
             stamp,
             name: d.name.clone(),
@@ -458,7 +461,7 @@ impl PersistedDbSummaryEntry {
         }
     }
 
-    fn to_dto(&self) -> DatabaseInfoDto {
+    pub(crate) fn to_dto(&self) -> DatabaseInfoDto {
         DatabaseInfoDto {
             name: self.name.clone(),
             path: self.path.clone(),

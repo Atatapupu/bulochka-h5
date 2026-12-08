@@ -2812,6 +2812,18 @@ pub fn build_export_hh(
     for ev in &stored.events {
         let act = ActionKind::from_u8(ev.action);
         let st = ev.street;
+        if st == Street::Meta as u8
+            && !matches!(
+                act,
+                ActionKind::UncalledReturn
+                    | ActionKind::Collect
+                    | ActionKind::CashOut
+                    | ActionKind::Show
+                    | ActionKind::Muck
+            )
+        {
+            continue;
+        }
         let nm = seat_name
             .get(&ev.actor_seat)
             .map(String::as_str)
@@ -2820,39 +2832,41 @@ pub fn build_export_hh(
             || (ev.own_stack_before > 0 && ev.amount >= ev.own_stack_before && act.is_decision());
         let ai_suffix = if is_ai { " and is all-in" } else { "" };
 
-        if !act.is_post() && !hole_cards_emitted {
+        if !act.is_post() && act != ActionKind::SplashDrop && st < 4 && !hole_cards_emitted {
             emit_hole_cards(&mut out, &mut hole_cards_emitted);
         }
-        if st >= 1 && !flop_emitted && board_len >= 3 {
-            emit_hole_cards(&mut out, &mut hole_cards_emitted);
-            flop_emitted = true;
-            cur_street_u8 = 1;
-            cur_bet = 0;
-            let _ = writeln!(&mut out, "*** FLOP *** [{}]", fmt_cards_ps(&h.boards[0..3], 3));
+        if st < 4 {
+            if st >= 1 && !flop_emitted && board_len >= 3 {
+                emit_hole_cards(&mut out, &mut hole_cards_emitted);
+                flop_emitted = true;
+                cur_street_u8 = 1;
+                cur_bet = 0;
+                let _ = writeln!(&mut out, "*** FLOP *** [{}]", fmt_cards_ps(&h.boards[0..3], 3));
+            }
+            if st >= 2 && !turn_emitted && board_len >= 4 {
+                turn_emitted = true;
+                cur_street_u8 = 2;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** TURN *** [{}] [{}]",
+                    fmt_cards_ps(&h.boards[0..3], 3),
+                    fmt_cards_ps(&h.boards[3..4], 1)
+                );
+            }
+            if st >= 3 && !river_emitted && board_len >= 5 {
+                river_emitted = true;
+                cur_street_u8 = 3;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** RIVER *** [{}] [{}]",
+                    fmt_cards_ps(&h.boards[0..4], 4),
+                    fmt_cards_ps(&h.boards[4..5], 1)
+                );
+            }
         }
-        if st >= 2 && !turn_emitted && board_len >= 4 {
-            turn_emitted = true;
-            cur_street_u8 = 2;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** TURN *** [{}] [{}]",
-                fmt_cards_ps(&h.boards[0..3], 3),
-                fmt_cards_ps(&h.boards[3..4], 1)
-            );
-        }
-        if st >= 3 && !river_emitted && board_len >= 5 {
-            river_emitted = true;
-            cur_street_u8 = 3;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** RIVER *** [{}] [{}]",
-                fmt_cards_ps(&h.boards[0..4], 4),
-                fmt_cards_ps(&h.boards[4..5], 1)
-            );
-        }
-        if st >= 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
+        if st == 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
             sd_emitted = true;
             let _ = writeln!(&mut out, "*** SHOW DOWN ***");
         }
@@ -2938,7 +2952,8 @@ pub fn build_export_hh(
 
     emit_hole_cards(&mut out, &mut hole_cards_emitted);
     let _ = writeln!(&mut out, "*** SUMMARY ***");
-    let total_pot_units = (total_collected + h.rake_units.max(0) + h.splash_units.max(0)).max(bb_units);
+    let splash_fee_units = (-h.splash_units).max(0);
+    let total_pot_units = (total_collected + h.rake_units.max(0) + splash_fee_units).max(bb_units);
     let _ = writeln!(
         &mut out,
         "Total pot {} | Rake {}",

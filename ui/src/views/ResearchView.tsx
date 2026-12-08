@@ -65,6 +65,7 @@ interface ResearchViewProps {
   subjectReady?: boolean;
   hasActiveDb?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   totalHands?: number;
   agentGuidePath?: string | null;
   presetsRev?: number;
@@ -125,6 +126,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   subjectReady = true,
   hasActiveDb,
   dbKey,
+  dbIdentity,
   totalHands = 0,
   agentGuidePath = null,
   presetsRev = 0,
@@ -312,11 +314,12 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     void loadScriptPresets();
   }, [presetsRev, loadScriptPresets]);
 
-  const dbActive = hasActiveDb ?? Boolean(dbKey && !dbKey.startsWith('none|'));
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
+  const dbActive = hasActiveDb ?? Boolean(stableDb && !stableDb.startsWith('none'));
 
   const loadRuns = useCallback(
     async (selectId?: number) => {
-      const targetDbKey = dbKey;
+      const targetDbKey = stableDb;
       const seq = ++loadRunsSeqRef.current;
       if (!dbActive) {
         setRuns([]);
@@ -347,7 +350,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         onNotify('bad', err instanceof Error ? err.message : trRef.current('Ошибка загрузки ресерчей', 'Failed to load research runs'));
       }
     },
-    [dbActive, dbKey, onNotify]
+    [dbActive, stableDb, onNotify]
   );
 
   const filteredRuns = useMemo(
@@ -398,9 +401,14 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     [kindFilter]
   );
 
+  const prevDbKeyRef = useRef<string>(dbKey);
+  const lastLoadedRunMetaRef = useRef<string>('');
+
+  // Full reset ONLY when active database identity changes (never on auto-import snapshot ticks)
   useEffect(() => {
     scriptAbortRef.current?.abort();
     scriptAbortRef.current = null;
+    lastLoadedRunMetaRef.current = '';
     setRunning(false);
     setRunningPresetId(null);
     setRunningLabel('');
@@ -409,7 +417,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     setSelectedRunId(null);
     setDetail(null);
     void loadRuns();
-  }, [dbKey, loadRuns]);
+  }, [stableDb, loadRuns]);
+
+  // Soft-refresh run list on snapshot bump (auto-import) without killing active scripts or open report
+  useEffect(() => {
+    if (prevDbKeyRef.current === dbKey) return;
+    prevDbKeyRef.current = dbKey;
+    if (!dbActive) return;
+    void loadRuns();
+  }, [dbKey, dbActive, loadRuns]);
 
   const handleRefreshResearchLists = useCallback(async () => {
     setRefreshingRuns(true);
@@ -458,9 +474,21 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
   }, [filteredRuns, selectedRunId]);
 
+  const selectedRunRow =
+    selectedRunId != null ? runs.find((r) => r.run_id === selectedRunId) : undefined;
+  const selectedRunMetaKey = selectedRunRow
+    ? `${stableDb}|${selectedRunRow.run_id}:${selectedRunRow.created_at}`
+    : '';
+
   useEffect(() => {
-    if (selectedRunId == null || runsDbKey !== dbKey || !runs.some((r) => r.run_id === selectedRunId)) {
-      if (selectedRunId == null) setDetail(null);
+    if (selectedRunId == null || runsDbKey !== stableDb || !selectedRunRow) {
+      if (selectedRunId == null) {
+        lastLoadedRunMetaRef.current = '';
+        setDetail(null);
+      }
+      return;
+    }
+    if (lastLoadedRunMetaRef.current === selectedRunMetaKey) {
       return;
     }
     let cancelled = false;
@@ -468,6 +496,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
       .getResearchRun(selectedRunId)
       .then((d) => {
         if (!cancelled) {
+          lastLoadedRunMetaRef.current = selectedRunMetaKey;
           setDetail(d);
         }
       })
@@ -479,7 +508,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [dbKey, runsDbKey, runs, selectedRunId, onNotify]);
+  }, [stableDb, runsDbKey, selectedRunId, selectedRunRow, selectedRunMetaKey, onNotify]);
 
   const handlePickScriptFile = async () => {
     try {
@@ -953,7 +982,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
   const openHandsDirect = (label: string, uids: number[]) => {
     if (uids.length === 0) {
-      onNotify('info', `Для «${label}» не привязаны раздачи`);
+      onNotify('info', tr(`Для «${label}» не привязаны раздачи`, `No hands linked for "${label}"`));
       return;
     }
     onOpenHand(uids[0], uids);
@@ -1064,7 +1093,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           }}
         >
           <PotsReportPanel
+            visible={visible && innerTab === 'pots'}
             dbKey={dbKey}
+            dbIdentity={stableDb}
             subjectReady={subjectReady}
             totalHands={totalHands}
             subject={subject}
@@ -1100,7 +1131,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           }}
         >
           <SpinReportPanel
+            visible={visible && innerTab === 'spins'}
             dbKey={dbKey}
+            dbIdentity={stableDb}
             subjectReady={subjectReady}
             totalHands={totalHands}
             subject={subject}
@@ -1124,7 +1157,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
         }}
       >
         <ResearchCompareMatrix
+          visible={visible && innerTab === 'compare'}
           dbKey={dbKey}
+          dbIdentity={stableDb}
           hasActiveDb={dbActive}
           presetsRev={presetsRev}
           subjectsRev={subjectsRev}
@@ -1991,6 +2026,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             <FieldScreeningPanel
               visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'screening'}
               dbKey={dbKey}
+              dbIdentity={stableDb}
               filter={filter}
               onOpenHand={onOpenHand}
               onInspectSimilarity={(pid) => {
@@ -2012,6 +2048,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             <PlayerSimilarityPanel
               visible={visible && innerTab === 'antifraud' && antiFraudSubTab === 'similarity'}
               dbKey={dbKey}
+              dbIdentity={stableDb}
               filter={filter}
               initialPlayerId={simSeedPlayerId}
               onNotify={onNotify}
@@ -2029,7 +2066,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           }}
         >
           <BulochkaVychitkaPanel
+            visible={visible && innerTab === 'vychitka'}
             dbKey={dbKey}
+            dbIdentity={stableDb}
             totalHands={totalHands}
             subject={subject}
             subjectLabel={subjectLabel}

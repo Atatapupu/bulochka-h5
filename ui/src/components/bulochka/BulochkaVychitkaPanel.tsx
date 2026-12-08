@@ -33,7 +33,6 @@ import type {
 import { useI18n } from '../../i18n';
 import { feltVariantForFormat, fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
 import { formatBadgeShort } from '../../utils/handText';
-import { registerEscapeHandler } from '../../utils/escapeStack';
 import { AnchoredPopover } from '../AnchoredPopover';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
@@ -125,7 +124,9 @@ function zoneRank(z: string): number {
 }
 
 interface BulochkaVychitkaPanelProps {
+  visible?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   totalHands?: number;
   subject: SubjectSpec;
   subjectLabel: string;
@@ -148,7 +149,9 @@ function mistakeKey(m: VychitkaMistakeCardDto): string {
 }
 
 export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
+  visible = true,
   dbKey,
+  dbIdentity,
   totalHands: _totalHands = 0,
   subject,
   subjectLabel,
@@ -234,7 +237,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   const [onlyStarred, setOnlyStarred] = useState<boolean>(false);
   const [sortMode, setSortMode] = useState<VychitkaSortMode>('date_desc');
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
-  const topicPopoverRef = useRef<HTMLDivElement | null>(null);
+  const topicBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Embedded table replayer + BulochkaHandPanel for selected mistake
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -253,25 +256,12 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   const cohortId = subject.kind === 'cohort' ? subject.cohort_id : null;
   const hasPendingSpot = Boolean(pendingHandUids && pendingHandUids.length > 0);
 
-  // Close topic popover on outside click / Escape (History uses AnchoredPopover portal)
   useEffect(() => {
-    if (!topicMenuOpen) return;
-    const onDown = (e: MouseEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-      if (topicPopoverRef.current && !topicPopoverRef.current.contains(target)) {
-        setTopicMenuOpen(false);
-      }
-    };
-    const unregEsc = registerEscapeHandler(() => {
+    if (!visible) {
       setTopicMenuOpen(false);
-    });
-    window.addEventListener('mousedown', onDown);
-    return () => {
-      unregEsc();
-      window.removeEventListener('mousedown', onDown);
-    };
-  }, [topicMenuOpen]);
+      setHistoryOpen(false);
+    }
+  }, [visible]);
 
   // 1. Preview scan (ONLY runs when DB / subject / filter / pending spot changes — NEVER on filter tab clicks!)
   const loadPreview = useCallback(
@@ -320,10 +310,16 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     [dbKey]
   );
 
+  const stableDb = dbIdentity ?? dbKey;
+  const scopedMistakesDb = mistakeScope === 'cabinet' ? '' : dbKey;
+  const scopedHeroPid = mistakeScope === 'cabinet' ? undefined : heroPid;
+  const scopedAliasId = mistakeScope === 'cabinet' ? undefined : aliasId;
+  const scopedCohortId = mistakeScope === 'cabinet' ? undefined : cohortId;
+
   // 3. Load ALL locally cached mistakes ONCE (global cabinet OR DB+subject scoped; 0 ms RAM filtering after!)
   const loadAllMistakes = useCallback(
     async (signal?: AbortSignal) => {
-      if (mistakeScope === 'db' && !dbKey) {
+      if (mistakeScope === 'db' && !scopedMistakesDb) {
         setAllMistakes([]);
         return;
       }
@@ -341,9 +337,9 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               }
             : {
                 scope: 'db',
-                hero_player_id: heroPid,
-                alias_id: aliasId,
-                cohort_id: cohortId,
+                hero_player_id: scopedHeroPid,
+                alias_id: scopedAliasId,
+                cohort_id: scopedCohortId,
                 zone: '20',
                 only_unreviewed: false,
                 only_starred: false,
@@ -363,26 +359,29 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
         if (!signal?.aborted) setLoadingMistakes(false);
       }
     },
-    [mistakeScope, dbKey, heroPid, aliasId, cohortId, connected, bulochkaStatus?.key_last4]
+    [mistakeScope, scopedMistakesDb, scopedHeroPid, scopedAliasId, scopedCohortId, connected, bulochkaStatus?.key_last4]
   );
 
   useEffect(() => {
+    if (!visible) return;
     const ac = new AbortController();
     void loadPreview(ac.signal);
     return () => ac.abort();
-  }, [loadPreview]);
+  }, [visible, loadPreview]);
 
   useEffect(() => {
+    if (!visible) return;
     const ac = new AbortController();
     void loadUploads(ac.signal);
     return () => ac.abort();
-  }, [loadUploads]);
+  }, [visible, loadUploads]);
 
   useEffect(() => {
+    if (!visible) return;
     const ac = new AbortController();
     void loadAllMistakes(ac.signal);
     return () => ac.abort();
-  }, [loadAllMistakes]);
+  }, [visible, loadAllMistakes]);
 
   useEffect(() => {
     if (connected) {
@@ -509,12 +508,16 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     [connected, dbKey, loadAllMistakes, loadPreview, loadUploads, onBulochkaChanged, onNotify, onSubjectsChanged, tr]
   );
 
+  const handleSyncCabinetRef = useRef(handleSyncCabinet);
+  handleSyncCabinetRef.current = handleSyncCabinet;
+
   // Load cached cabinet state & trigger 1 automatic incremental sync regardless of open DB size!
   useEffect(() => {
     if (!connected) {
       setCabinetState(null);
       return;
     }
+    if (!visible) return;
     const key = bulochkaStatus?.key_last4 || 'connected';
     let cancelled = false;
     api
@@ -526,7 +529,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
         const stale = !res.cabinet || !res.cabinet.last_synced_at || nowSec - res.cabinet.last_synced_at > 900;
         if (stale && autoSyncedKeyRef.current !== key) {
           autoSyncedKeyRef.current = key;
-          void handleSyncCabinet({ force: false, silent: true });
+          void handleSyncCabinetRef.current({ force: false, silent: true });
         }
       })
       .catch(() => {
@@ -535,7 +538,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [connected, bulochkaStatus?.key_last4, handleSyncCabinet]);
+  }, [visible, connected, bulochkaStatus?.key_last4]);
 
   useEffect(() => {
     setNickFilter('');
@@ -985,27 +988,34 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
         window.clearInterval(browserPollRef.current);
       }
       let tries = 0;
+      let pollBusy = false;
       browserPollRef.current = window.setInterval(async () => {
-        tries += 1;
-        if (tries > 45) {
-          if (browserPollRef.current != null) {
-            window.clearInterval(browserPollRef.current);
-            browserPollRef.current = null;
-          }
-          return;
-        }
+        if (pollBusy) return;
+        pollBusy = true;
         try {
-          const st = await api.bulochkaStatus(true);
-          if (st.connected) {
+          tries += 1;
+          if (tries > 45) {
             if (browserPollRef.current != null) {
               window.clearInterval(browserPollRef.current);
               browserPollRef.current = null;
             }
-            onBulochkaChanged();
-            onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+            return;
           }
-        } catch {
-          // ignore
+          try {
+            const st = await api.bulochkaStatus(true);
+            if (st.connected) {
+              if (browserPollRef.current != null) {
+                window.clearInterval(browserPollRef.current);
+                browserPollRef.current = null;
+              }
+              onBulochkaChanged();
+              onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+            }
+          } catch {
+            // ignore
+          }
+        } finally {
+          pollBusy = false;
         }
       }, 2500);
     } catch (err: unknown) {
@@ -1527,6 +1537,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       {workspaceMode === 'study' ? (
         <BulochkaStudySpotsPane
           dbKey={dbKey}
+          dbIdentity={stableDb}
           subject={subject}
           bulochkaStatus={bulochkaStatus}
           pendingStudySetId={pendingStudySetId}
@@ -1657,8 +1668,9 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
           ) : null}
 
           {/* 3. Grouped 2-Column Topics Popover (all 16 topics cleanly aggregated into ONE button!) */}
-          <div className="pd-popover-anchor" ref={topicPopoverRef}>
+          <div className="pd-popover-anchor">
             <button
+              ref={topicBtnRef}
               type="button"
               className={`pd-btn sm ${topicFilter ? 'active' : 'ghost'}`}
               aria-expanded={topicMenuOpen}
@@ -1694,8 +1706,14 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               )}
             </button>
 
-            {topicMenuOpen ? (
-              <div className="vy-topics-popover">
+            <AnchoredPopover
+              open={topicMenuOpen}
+              anchorRef={topicBtnRef}
+              onClose={() => setTopicMenuOpen(false)}
+              align="left"
+              className="vy-topics-popover"
+              ariaLabel={tr('Покерные темы (16 спотов)', 'Poker Topics (16 spots)')}
+            >
                 <div className="vy-popover-head">
                   <b>{tr('Покерные темы (16 спотов)', 'Poker Topics (16 spots)')}</b>
                   <button
@@ -1765,8 +1783,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                     </div>
                   </div>
                 )}
-              </div>
-            ) : null}
+            </AnchoredPopover>
           </div>
 
           {/* 4. Compact status toggles */}

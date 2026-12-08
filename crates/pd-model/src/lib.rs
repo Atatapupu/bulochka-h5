@@ -1406,4 +1406,124 @@ mod tests {
         assert!(free_c.hand_rec.buyin_is_known());
         assert_eq!(free_c.hand_rec.buyin_usd_cents(), 0);
     }
+
+    #[test]
+    fn v5077_incomplete_preflop_allin_keeps_pfa_and_three_bet_accurate() {
+        let mut bs = BoardSet::EMPTY;
+        bs.set_board(
+            0,
+            &[
+                Card::parse("Ah").unwrap(),
+                Card::parse("Kd").unwrap(),
+                Card::parse("2c").unwrap(),
+            ],
+        );
+        // Seat 1 (BTN): 100bb, Seat 2 (SB): 2.5bb, Seat 3 (BB): 100bb
+        // BTN opens 2bb -> SB shoves 2.5bb (incomplete raise +0.5bb < 1bb!) -> BB calls 2.5bb
+        // Flop: BB checks, BTN cbets, BB folds -> BTN must keep PFA/CBET_FLOP and SB must NOT get THREE_BET!
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "inc_pf_3bet".into(),
+            tournament_id: Some("9001".into()),
+            table_name: "T".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Mtt,
+            currency: Currency::Chips,
+            table_max: 6,
+            button_seat: 1,
+            timestamp_utc: 1_750_000_000,
+            sb_units: 5_000,
+            bb_units: 10_000,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 1_000,
+            bounty_pool_cents: 0,
+            tournament_level: 1,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: Currency::Usd,
+            buyin_known: true,
+            fixed_short_bb: false,
+            seats: vec![
+                RawSeat {
+                    seat_no: 1,
+                    player_name: "BtnOpener".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("As Ks"),
+                    is_hero: true,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 2,
+                    player_name: "SbShort".into(),
+                    starting_stack: 25_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::parse_tokens("Qc Jc"),
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: true,
+                    mucked_hand: false,
+                },
+                RawSeat {
+                    seat_no: 3,
+                    player_name: "BbCaller".into(),
+                    starting_stack: 1_000_000,
+                    bounty: 0,
+                    hole_cards: HoleCards::EMPTY,
+                    is_hero: false,
+                    is_sitting_out: false,
+                    showed_hand: false,
+                    mucked_hand: false,
+                },
+            ],
+            events: vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                RawEvent {
+                    is_raise_to: true,
+                    ..RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 20_000)
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::AllIn,
+                    amount: 20_000,
+                    is_raise_to: false,
+                    is_allin_marked: true,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Call, 5_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::Bet, 30_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 30_000),
+                RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 75_000),
+            ],
+            boards: bs,
+            raw_text: "inc_pf_3bet".into(),
+        };
+        let ch = canonicalize_and_verify(raw, 10, 1).unwrap();
+        let sb = &ch.players[1].rec;
+        let bb_p = &ch.players[2].rec;
+        let btn = &ch.players[0].rec;
+        assert_eq!(sb.preflop_flags & pf_flags::THREE_BET, 0, "short shove must not set THREE_BET");
+        assert_ne!(sb.preflop_flags & pf_flags::THREE_BET_OPP, 0);
+        assert_ne!(bb_p.preflop_flags & pf_flags::THREE_BET_OPP, 0);
+        assert_eq!(bb_p.preflop_flags & pf_flags::FOUR_BET_OPP, 0);
+        assert_ne!(btn.preflop_flags & pf_flags::CBET_FLOP_OPP, 0);
+        assert_ne!(btn.preflop_flags & pf_flags::CBET_FLOP, 0);
+    }
 }

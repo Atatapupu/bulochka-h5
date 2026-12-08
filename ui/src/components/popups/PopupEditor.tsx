@@ -344,19 +344,32 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     };
   }, [savedPopupId, statSearch]);
 
+  const lastCoalesceRef = useRef<{ key: string; ts: number } | null>(null);
+
   const commitDraft = useCallback(
-    (updater: RawPopupLayout | ((prev: RawPopupLayout) => RawPopupLayout)) => {
+    (
+      updater: RawPopupLayout | ((prev: RawPopupLayout) => RawPopupLayout),
+      coalesceKey?: string
+    ) => {
       const prevHist = historyRef.current;
       const curIdx = historyIdxRef.current;
       const cur = prevHist[curIdx] ?? prevHist[prevHist.length - 1] ?? initialLayout;
       const nextRaw = typeof updater === 'function' ? updater(cur) : updater;
-      const sliced = prevHist.slice(0, curIdx + 1);
+      const now = Date.now();
+      const canCoalesce =
+        Boolean(coalesceKey) &&
+        lastCoalesceRef.current?.key === coalesceKey &&
+        now - lastCoalesceRef.current!.ts < 800 &&
+        curIdx === prevHist.length - 1 &&
+        prevHist.length > 1;
+      const sliced = canCoalesce ? prevHist.slice(0, curIdx) : prevHist.slice(0, curIdx + 1);
       const appended = [...sliced, nextRaw];
       const trimmed =
         appended.length > MAX_UNDO_STEPS
           ? appended.slice(appended.length - MAX_UNDO_STEPS)
           : appended;
       const nextIdx = trimmed.length - 1;
+      lastCoalesceRef.current = coalesceKey ? { key: coalesceKey, ts: now } : null;
       historyRef.current = trimmed;
       historyIdxRef.current = nextIdx;
       setHistory(trimmed);
@@ -370,12 +383,14 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   const canRedo = historyIdx < history.length - 1;
 
   const handleUndo = useCallback(() => {
+    lastCoalesceRef.current = null;
     const nextIdx = Math.max(0, historyIdxRef.current - 1);
     historyIdxRef.current = nextIdx;
     setHistoryIdx(nextIdx);
   }, []);
 
   const handleRedo = useCallback(() => {
+    lastCoalesceRef.current = null;
     const nextIdx = Math.min(historyRef.current.length - 1, historyIdxRef.current + 1);
     historyIdxRef.current = nextIdx;
     setHistoryIdx(nextIdx);
@@ -438,20 +453,21 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
   );
 
   const updateActivePage = useCallback(
-    (fn: (page: RawPopupPage) => RawPopupPage) => {
+    (fn: (page: RawPopupPage) => RawPopupPage, coalesceKey?: string) => {
       commitDraft((prev) => {
         const idx = Math.min(activePageIdx, Math.max(0, prev.pages.length - 1));
         const nextPages = prev.pages.map((p, i) => (i === idx ? fn(p) : p));
         return { ...prev, pages: nextPages };
-      });
+      }, coalesceKey);
     },
     [activePageIdx, commitDraft]
   );
 
   const updateSelectedCell = useCallback(
-    (fn: (existing: RawPopupCell | null) => RawPopupCell | null) => {
-      updateActivePage((page) =>
-        upsertCellAt(page, effectivePanelIdx, activeCellRow, activeCellCol, fn)
+    (fn: (existing: RawPopupCell | null) => RawPopupCell | null, coalesceKey?: string) => {
+      updateActivePage(
+        (page) => upsertCellAt(page, effectivePanelIdx, activeCellRow, activeCellCol, fn),
+        coalesceKey
       );
     },
     [updateActivePage, effectivePanelIdx, activeCellRow, activeCellCol]
@@ -598,7 +614,9 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     if (!visible) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (statModal.open) return;
+      if (document.querySelector('.pd-modal-backdrop')) return;
       const target = e.target as HTMLElement | null;
+      if (target?.closest?.('[role="combobox"], [role="listbox"], .pd-select-menu')) return;
       const tag = target?.tagName ?? '';
       const inInput =
         tag === 'INPUT' ||
@@ -655,8 +673,14 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
       if (delta[e.key]) {
         e.preventDefault();
         const [dr, dc] = delta[e.key];
-        const nextRow = Math.max(0, Math.min(dims.rows - 1, selectedCoord.row + dr));
-        const nextCol = Math.max(0, Math.min(dims.cols - 1, selectedCoord.col + dc));
+        const base = e.shiftKey
+          ? {
+              row: Math.min(selFocus.row, Math.max(0, dims.rows - 1)),
+              col: Math.min(selFocus.col, Math.max(0, dims.cols - 1)),
+            }
+          : selectedCoord;
+        const nextRow = Math.max(0, Math.min(dims.rows - 1, base.row + dr));
+        const nextCol = Math.max(0, Math.min(dims.cols - 1, base.col + dc));
         if (e.shiftKey) {
           setSelFocus({ row: nextRow, col: nextCol });
         } else {
@@ -680,6 +704,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
     activeCellCol,
     dims,
     selectedCoord,
+    selFocus,
     onNotify,
     tr,
   ]);
@@ -900,7 +925,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
             type="text"
             className="pd-input pop-editor-name-input"
             value={draft.name}
-            onChange={(e) => commitDraft((prev) => ({ ...prev, name: e.target.value }))}
+            onChange={(e) => commitDraft((prev) => ({ ...prev, name: e.target.value }), 'popup-name')}
             placeholder={tr('Название попапа...', 'Popup name...')}
             aria-label={tr('Название попапа', 'Popup name')}
           />
@@ -1093,11 +1118,14 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                 value={activePage.title}
                 onChange={(e) => {
                   const val = e.target.value;
-                  updateActivePage((p) => ({
-                    ...p,
-                    title: val,
-                    path: p.path === p.title || !p.path.trim() ? val : p.path,
-                  }));
+                  updateActivePage(
+                    (p) => ({
+                      ...p,
+                      title: val,
+                      path: p.path === p.title || !p.path.trim() ? val : p.path,
+                    }),
+                    `page-title:${safePageIdx}`
+                  );
                 }}
               />
             </label>
@@ -1109,7 +1137,7 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                 value={activePage.path}
                 onChange={(e) => {
                   const val = e.target.value;
-                  updateActivePage((p) => ({ ...p, path: val }));
+                  updateActivePage((p) => ({ ...p, path: val }), `page-path:${safePageIdx}`);
                 }}
               />
             </label>
@@ -1424,10 +1452,12 @@ export const PopupEditor: React.FC<PopupEditorProps> = ({
                   value={selectedCell.content.text}
                   onChange={(e) => {
                     const text = e.target.value;
-                    updateSelectedCell((prev) =>
-                      prev && prev.content.kind === 'text'
-                        ? { ...prev, content: { ...prev.content, text } }
-                        : prev
+                    updateSelectedCell(
+                      (prev) =>
+                        prev && prev.content.kind === 'text'
+                          ? { ...prev, content: { ...prev.content, text } }
+                          : prev,
+                      `cell-text:${effectivePanelIdx}:${activeCellRow}:${activeCellCol}`
                     );
                   }}
                 />

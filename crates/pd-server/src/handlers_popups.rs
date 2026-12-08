@@ -2822,7 +2822,7 @@ fn build_eval_cell_from_result(
 }
 
 fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
-    if db.count_player_summaries().unwrap_or(0) > 0 {
+    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
         Some(db.get_player_summary(pid).ok().flatten().map_or(0, |s| s.hands))
     } else if db.tombstoned_uploads().is_empty() {
         Some(db.player_hand_count(pid))

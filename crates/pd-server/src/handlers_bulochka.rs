@@ -14,7 +14,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use pd_model::{
     compute_hand_dedup_key, ev_flags, hand_flags, parse_units, pf_flags, units_to_f64, ActionKind,
-    Card, Currency, GameFormat, GameType, HandRec, Position, Room,
+    Card, Currency, GameFormat, GameType, HandRec, Position, Room, Street,
 };
 use pd_stats::Subject;
 use pd_storage::{
@@ -2698,6 +2698,18 @@ where
     for ev in &stored.events {
         let act = ActionKind::from_u8(ev.action);
         let st = ev.street;
+        if st == Street::Meta as u8
+            && !matches!(
+                act,
+                ActionKind::UncalledReturn
+                    | ActionKind::Collect
+                    | ActionKind::CashOut
+                    | ActionKind::Show
+                    | ActionKind::Muck
+            )
+        {
+            continue;
+        }
         let nm = seat_name
             .get(&ev.actor_seat)
             .map(String::as_str)
@@ -2706,43 +2718,45 @@ where
             || (ev.own_stack_before > 0 && ev.amount >= ev.own_stack_before && act.is_decision());
         let ai_suffix = if is_ai { " and is all-in" } else { "" };
 
-        if !act.is_post() && !hole_cards_emitted {
+        if !act.is_post() && act != ActionKind::SplashDrop && st < 4 && !hole_cards_emitted {
             emit_hole_cards(&mut out, &mut hole_cards_emitted);
         }
-        if st >= 1 && !flop_emitted && board_len >= 3 {
-            emit_hole_cards(&mut out, &mut hole_cards_emitted);
-            flop_emitted = true;
-            cur_street_u8 = 1;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** FLOP *** [{}]",
-                fmt_cards_vec(&h.boards[0..3], 3)
-            );
+        if st < 4 {
+            if st >= 1 && !flop_emitted && board_len >= 3 {
+                emit_hole_cards(&mut out, &mut hole_cards_emitted);
+                flop_emitted = true;
+                cur_street_u8 = 1;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** FLOP *** [{}]",
+                    fmt_cards_vec(&h.boards[0..3], 3)
+                );
+            }
+            if st >= 2 && !turn_emitted && board_len >= 4 {
+                turn_emitted = true;
+                cur_street_u8 = 2;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** TURN *** [{}] [{}]",
+                    fmt_cards_vec(&h.boards[0..3], 3),
+                    fmt_cards_vec(&h.boards[3..4], 1)
+                );
+            }
+            if st >= 3 && !river_emitted && board_len >= 5 {
+                river_emitted = true;
+                cur_street_u8 = 3;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** RIVER *** [{}] [{}]",
+                    fmt_cards_vec(&h.boards[0..4], 4),
+                    fmt_cards_vec(&h.boards[4..5], 1)
+                );
+            }
         }
-        if st >= 2 && !turn_emitted && board_len >= 4 {
-            turn_emitted = true;
-            cur_street_u8 = 2;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** TURN *** [{}] [{}]",
-                fmt_cards_vec(&h.boards[0..3], 3),
-                fmt_cards_vec(&h.boards[3..4], 1)
-            );
-        }
-        if st >= 3 && !river_emitted && board_len >= 5 {
-            river_emitted = true;
-            cur_street_u8 = 3;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** RIVER *** [{}] [{}]",
-                fmt_cards_vec(&h.boards[0..4], 4),
-                fmt_cards_vec(&h.boards[4..5], 1)
-            );
-        }
-        if st >= 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
+        if st == 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
             sd_emitted = true;
             let _ = writeln!(&mut out, "*** SHOW DOWN ***");
         }
@@ -2823,7 +2837,7 @@ where
             ActionKind::Muck => {
                 let _ = writeln!(&mut out, "{nm}: mucks hand");
             }
-            ActionKind::Collect => {
+            ActionKind::Collect | ActionKind::CashOut => {
                 total_collected += ev.amount.max(0);
                 *winners_by_seat.entry(ev.actor_seat).or_insert(0) += ev.amount.max(0);
                 let _ = writeln!(
@@ -2838,10 +2852,12 @@ where
 
     emit_hole_cards(&mut out, &mut hole_cards_emitted);
     let _ = writeln!(&mut out, "*** SUMMARY ***");
+    let splash_fee_units = (-h.splash_units).max(0);
+    let total_pot_units = (total_collected + h.rake_units.max(0) + splash_fee_units).max(h.bb_units);
     let _ = writeln!(
         &mut out,
         "Total pot {} | Rake {}",
-        fmt_chips_ps(total_collected.max(h.bb_units)),
+        fmt_chips_ps(total_pot_units),
         fmt_chips_ps(h.rake_units.max(0))
     );
     if board_len >= 3 {
@@ -4802,6 +4818,10 @@ fn scan_vychitka_candidates(
     let mut cab_candidate_uids: Vec<(u64, u64)> = Vec::new();
     let mut seen_uid: HashSet<u64> = HashSet::new();
 
+    let compiled_qf = qf
+        .as_ref()
+        .map(|f| f.compile(&pd_stats::Subject::AllPlayers));
+
     if hero_pids.len() == 1 && req.hand_uids.is_empty() {
         let pid = hero_pids[0];
         struct SegVychitkaAcc {
@@ -4835,17 +4855,16 @@ fn scan_vychitka_candidates(
                     cab_day_unsent_candidates: Vec::new(),
                 },
                 |acc, h, p, with_events| {
-                    if let Some(ref f) = qf {
-                        if !f.rooms.is_empty() && !f.rooms.contains(&Room::from_u8(h.room_id)) {
+                    if let Some(ref cf) = compiled_qf {
+                        if !cf.matches_hand(h, p) {
                             return;
                         }
-                        if let Some(min_ts) = f.min_timestamp_utc {
-                            if h.timestamp_utc < min_ts {
-                                return;
-                            }
-                        }
-                        if let Some(max_ts) = f.max_timestamp_utc {
-                            if h.timestamp_utc > max_ts {
+                        if !cf.decision_stack_filters.is_empty() {
+                            let mut stack_ok = true;
+                            with_events(&mut |events| {
+                                stack_ok = pd_stats::hand_matches_decision_stacks(h, p, events, cf);
+                            });
+                            if !stack_ok {
                                 return;
                             }
                         }
@@ -5010,17 +5029,16 @@ fn scan_vychitka_candidates(
                     is_cancelled,
                     Vec::new,
                     |acc, h, p, with_events| {
-                        if let Some(ref f) = qf {
-                            if !f.rooms.is_empty() && !f.rooms.contains(&Room::from_u8(h.room_id)) {
+                        if let Some(ref cf) = compiled_qf {
+                            if !cf.matches_hand(h, p) {
                                 return;
                             }
-                            if let Some(min_ts) = f.min_timestamp_utc {
-                                if h.timestamp_utc < min_ts {
-                                    return;
-                                }
-                            }
-                            if let Some(max_ts) = f.max_timestamp_utc {
-                                if h.timestamp_utc > max_ts {
+                            if !cf.decision_stack_filters.is_empty() {
+                                let mut stack_ok = true;
+                                with_events(&mut |events| {
+                                    stack_ok = pd_stats::hand_matches_decision_stacks(h, p, events, cf);
+                                });
+                                if !stack_ok {
                                     return;
                                 }
                             }

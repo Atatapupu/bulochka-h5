@@ -17,7 +17,9 @@ import { useI18n } from '../../i18n';
 import { fmtDateCompact, fmtInt, fmtNum, fmtPct, fmtSigned, roomLabel } from '../../utils/format';
 
 interface SpinReportPanelProps {
+  visible?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   subjectReady?: boolean;
   totalHands?: number;
   subject: SubjectSpec;
@@ -55,6 +57,7 @@ function fmtPrizeCell(cents: number | null | undefined, sym: string): string {
 }
 
 export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
+  visible = true,
   dbKey,
   subjectReady = true,
   subject,
@@ -83,6 +86,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
         setData(null);
         return;
       }
+      if (!visible) return;
       const seq = ++seqRef.current;
       setLoading(true);
       setError(null);
@@ -110,7 +114,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
         }
       }
     },
-    [dbKey, subjectReady, subject, filter]
+    [visible, dbKey, subjectReady, subject, filter]
   );
 
   useEffect(() => {
@@ -388,7 +392,16 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                   <div className="spin-phase-metrics">
                     <div>
                       <small className="dim">{tr('cEV / турнир', 'cEV / game')}</small>
-                      <b style={{ color: (item.split.cev_per_game ?? 0) >= 0 ? 'var(--hero)' : 'var(--a-allin)' }}>
+                      <b
+                        style={{
+                          color:
+                            item.split.cev_per_game == null
+                              ? 'var(--faint)'
+                              : item.split.cev_per_game >= 0
+                                ? 'var(--hero)'
+                                : 'var(--a-allin)',
+                        }}
+                      >
                         {fmtChipsSigned(item.split.cev_per_game, 1)}
                       </b>
                     </div>

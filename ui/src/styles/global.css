@@ -1267,6 +1267,8 @@ button:disabled {
     right: 8px;
     top: 108px;
     width: auto;
+    max-height: calc(100dvh - 118px);
+    overflow-y: auto;
   }
 }
 

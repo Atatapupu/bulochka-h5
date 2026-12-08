@@ -737,6 +737,15 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const browserPollRef = useRef<number | null>(null);
   const activeHandUidRef = useRef<number>(hand.hand_uid);
   activeHandUidRef.current = hand.hand_uid;
+  const evalReqRef = useRef<number>(0);
+  const askReqRef = useRef<number>(0);
+
+  useEffect(() => {
+    evalReqRef.current += 1;
+    askReqRef.current += 1;
+    setEvaluating(false);
+    setAsking(false);
+  }, [hand.hand_uid, cabinetHandId, studyEvalKey, targetPlayerId, aliasId]);
 
   useEffect(() => {
     return () => {
@@ -883,13 +892,17 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         window.clearInterval(browserPollRef.current);
       }
       let tries = 0;
+      let pollBusy = false;
       browserPollRef.current = window.setInterval(async () => {
+        if (pollBusy) return;
+        pollBusy = true;
         tries += 1;
         if (tries > 45) {
           if (browserPollRef.current != null) {
             window.clearInterval(browserPollRef.current);
             browserPollRef.current = null;
           }
+          pollBusy = false;
           return;
         }
         try {
@@ -904,6 +917,8 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           }
         } catch {
           // ignore
+        } finally {
+          pollBusy = false;
         }
       }, 2500);
     } catch (err: unknown) {
@@ -934,6 +949,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const handleEvaluate = async (force = false) => {
     if (cabinetHandId?.trim() || studyEvalKey?.trim()) return;
     const reqUid = hand.hand_uid;
+    const reqToken = ++evalReqRef.current;
     setEvaluating(true);
     try {
       const res = await api.bulochkaEvaluateHand(reqUid, {
@@ -941,7 +957,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         alias_id: aliasId,
         force,
       });
-      if (activeHandUidRef.current !== reqUid) return;
+      if (evalReqRef.current !== reqToken || activeHandUidRef.current !== reqUid) return;
       const normalizedEval = normalizeEvalPayload(res.eval) ?? res.eval;
       setHandState((prev) =>
         prev
@@ -980,11 +996,11 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         );
       }
     } catch (err: unknown) {
-      if (activeHandUidRef.current === reqUid) {
+      if (evalReqRef.current === reqToken && activeHandUidRef.current === reqUid) {
         onNotify?.('bad', err instanceof Error ? err.message : tr('Ошибка разбора моделей', 'Model evaluation failed'));
       }
     } finally {
-      if (activeHandUidRef.current === reqUid) {
+      if (evalReqRef.current === reqToken) {
         setEvaluating(false);
       }
     }
@@ -994,6 +1010,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     const q = (customText ?? question).trim();
     if (threadId && !q) return;
     const reqUid = hand.hand_uid;
+    const reqToken = ++askReqRef.current;
     setAsking(true);
     try {
       const cabId = cabinetHandId?.trim() || null;
@@ -1027,7 +1044,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               thread_id: threadId ?? null,
               focus_dec_index: activeDec?.hero_dec_index ?? null,
             });
-      if (activeHandUidRef.current !== reqUid) return;
+      if (askReqRef.current !== reqToken || activeHandUidRef.current !== reqUid) return;
       setHandState((prev) =>
         prev ? { ...prev, asks: [...prev.asks, rec] } : prev
       );
@@ -1035,11 +1052,11 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       else setQuestion('');
       onNotify?.('info', tr('Вопрос отправлен Булочке — ответ придёт сюда автоматически', 'Sent to Bulochka — answer will appear here'));
     } catch (err: unknown) {
-      if (activeHandUidRef.current === reqUid) {
+      if (askReqRef.current === reqToken && activeHandUidRef.current === reqUid) {
         onNotify?.('bad', err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka'));
       }
     } finally {
-      if (activeHandUidRef.current === reqUid) {
+      if (askReqRef.current === reqToken) {
         setAsking(false);
       }
     }

@@ -286,11 +286,11 @@ export const App: React.FC = () => {
   trRef.current = tr;
 
   // Active subject (Player / Alias / Cohort / All) — defaults to last selected per DB or top-hands player (NEVER Pool!)
-  const [subjectInfo, setSubjectInfoState] = useState<ActiveSubjectInfo>({
+  const [subjectInfo, setSubjectInfoState] = useState<ActiveSubjectInfo>(() => ({
     spec: { kind: 'all' },
-    label: 'Вся база',
-    kindLabel: 'Пул',
-  });
+    label: tr('Вся база', 'All Hands'),
+    kindLabel: tr('Пул', 'Pool'),
+  }));
   const [subjectReady, setSubjectReady] = useState(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
@@ -569,9 +569,8 @@ export const App: React.FC = () => {
         }
       } else if (cur.spec.kind === 'player') {
         const pid = cur.spec.player_id;
-        const bareName = cur.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
-        if (bareName) {
-          const qRes = await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }));
+        if (Number.isFinite(pid)) {
+          const qRes = await api.listPlayers({ player_id: pid, limit: 1 }).catch(() => ({ players: [], total: 0 }));
           if (refreshSubjectsSeqRef.current !== seq) return;
           const pl = qRes.players.find((p) => p.player_id === pid);
           if (pl) {
@@ -1013,7 +1012,7 @@ export const App: React.FC = () => {
               const refreshed: ActiveSubjectInfo = {
                 spec: { kind: 'alias', alias_id: al.alias_id },
                 label: al.name,
-                kindLabel: 'Алиас',
+                kindLabel: trRef.current('Алиас', 'Alias'),
                 hands: al.total_hands,
               };
               setSubjectInfoState(refreshed);
@@ -1027,16 +1026,15 @@ export const App: React.FC = () => {
               setSubjectInfoState({
                 spec: { kind: 'cohort', cohort_id: co.cohort_id },
                 label: co.name,
-                kindLabel: 'Когорта',
+                kindLabel: trRef.current('Когорта', 'Cohort'),
               });
               return;
             }
           }
           if (savedSpec.kind === 'player') {
             const pid = savedSpec.player_id;
-            const bareName = saved.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
-            const qRes = bareName
-              ? await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }))
+            const qRes = Number.isFinite(pid)
+              ? await api.listPlayers({ player_id: pid, limit: 1 }).catch(() => ({ players: [], total: 0 }))
               : { players: [], total: 0 };
             if (cancelled) return;
             const pl = qRes.players.find((p) => p.player_id === pid);
@@ -1044,7 +1042,7 @@ export const App: React.FC = () => {
               const refreshed: ActiveSubjectInfo = {
                 spec: { kind: 'player', player_id: pl.player_id },
                 label: `${pl.name} (${roomLabel(pl.room)})`,
-                kindLabel: 'Игрок',
+                kindLabel: trRef.current('Игрок', 'Player'),
                 hands: pl.hands,
               };
               setSubjectInfoState(refreshed);
@@ -1060,7 +1058,7 @@ export const App: React.FC = () => {
           const topInfo: ActiveSubjectInfo = {
             spec: { kind: 'player', player_id: top.player_id },
             label: `${top.name} (${roomLabel(top.room)})`,
-            kindLabel: 'Игрок',
+            kindLabel: trRef.current('Игрок', 'Player'),
             hands: top.hands,
           };
           setSubjectInfoState(topInfo);
@@ -1068,8 +1066,8 @@ export const App: React.FC = () => {
         } else {
           setSubjectInfoState({
             spec: { kind: 'all' },
-            label: 'Вся база',
-            kindLabel: 'Пул',
+            label: trRef.current('Вся база', 'All Hands'),
+            kindLabel: trRef.current('Пул', 'Pool'),
           });
         }
       } finally {
@@ -1637,9 +1635,12 @@ export const App: React.FC = () => {
     };
   }, [activeDbPath]);
 
-  // Only poll auto-import every 15s while auto-import is actually enabled
+  // Only poll auto-import every 15s while auto-import is actually enabled (paused on Database tab where AutoImportCard polls every 8s)
   useEffect(() => {
-    if (!activeDbPath || !autoImportEnabled) return;
+    if (!activeDbPath || !autoImportEnabled || nav === 'database') {
+      autoImportRevRef.current = null;
+      return;
+    }
     let cancelled = false;
     const poll = async () => {
       try {
@@ -1681,13 +1682,15 @@ export const App: React.FC = () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeDbPath, autoImportEnabled, refreshDatabases, refreshSubjects, notify, tr]);
+  }, [activeDbPath, autoImportEnabled, nav, refreshDatabases, refreshSubjects, notify, tr]);
 
-  const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : 'none';
-  const dbKey = `${activeDbPath ?? 'none'}:${activeDb?.db_snapshot_sig ?? '0'}`;
+  const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : '';
+  const dbKey = activeDbPath ? `${activeDbPath}:${activeDb?.db_snapshot_sig ?? '0'}` : '';
 
   // Persist Starred Hands per active `.pddb` in `meta.sqlite::hand_bookmarks` & folders
+  const starredSeqRef = useRef(0);
   const refreshStarredIds = useCallback(async () => {
+    const seq = ++starredSeqRef.current;
     if (!activeDbPath) {
       setStarredMap(new Map());
       setStarredFolders([]);
@@ -1695,6 +1698,7 @@ export const App: React.FC = () => {
     }
     try {
       const res = await api.listStarredHandIds();
+      if (starredSeqRef.current !== seq) return;
       const m = new Map<number, HandBookmarkDto>();
       for (const item of res.items) m.set(item.hand_uid, item);
       setStarredMap(m);
@@ -1705,6 +1709,7 @@ export const App: React.FC = () => {
   }, [activeDbPath]);
 
   useEffect(() => {
+    starredSeqRef.current += 1;
     setStarredMap(new Map());
     setStarredFolders([]);
     void refreshStarredIds();
@@ -2286,6 +2291,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`pd-btn sm ${graphOpen ? 'active' : ''}`}
+            disabled={!activeDbPath}
             onClick={() => setGraphOpen(true)}
             aria-label={tr('График результатов', 'Results graph')}
             title={tr('Открыть график результатов выбранного игрока (Net / All-in EV / SD / Non-SD)', 'Open player results graph (Net / All-in EV / SD / Non-SD)')}
@@ -2760,6 +2766,7 @@ export const App: React.FC = () => {
               subjectReady={subjectReady}
               hasActiveDb={Boolean(activeDbPath)}
               dbKey={dbKey}
+              dbIdentity={dbIdentity}
               totalHands={activeDb?.total_hands ?? 0}
               agentGuidePath={agentGuidePath}
               subjectsRev={subjectsRev}
@@ -2843,9 +2850,10 @@ export const App: React.FC = () => {
         open={graphOpen}
         onClose={() => setGraphOpen(false)}
         dbKey={dbKey}
+        dbIdentity={dbIdentity}
         subjectsRev={subjectsRev}
         subject={subjectInfo.spec}
-        subjectLabel={subjectInfo.label}
+        subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
         filter={activeFilter}
         isSpinScope={isSpinScope}
         onPickSubject={() => setSubjectPickerOpen(true)}
@@ -2896,6 +2904,7 @@ export const App: React.FC = () => {
         open={starredModalOpen}
         onClose={() => setStarredModalOpen(false)}
         dbKey={dbKey}
+        dbIdentity={dbIdentity}
         starredRev={starredRev}
         currentSubject={subjectInfo}
         bulochkaConnected={Boolean(bulochkaStatus?.connected)}
@@ -2924,8 +2933,13 @@ export const App: React.FC = () => {
         activeDbPath={activeDbPath}
         targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
         aliasId={
-          viewerHand?.aliasId ??
-          (subjectInfo.spec.kind === 'alias' ? subjectInfo.spec.alias_id : null)
+          viewerHand?.aliasId !== undefined
+            ? viewerHand.aliasId
+            : viewerHand?.targetPlayerId != null
+              ? null
+              : subjectInfo.spec.kind === 'alias'
+                ? subjectInfo.spec.alias_id
+                : null
         }
         handList={viewerHand?.list ?? []}
         handPreviews={viewerHand?.previews}

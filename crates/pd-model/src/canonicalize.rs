@@ -908,15 +908,19 @@ pub fn canonicalize_and_verify(
                     flags |= ev_flags::IS_AGGRESSIVE;
 
                     if current_street == Street::Preflop {
-                        preflop_raise_count = preflop_raise_count.saturating_add(1);
-                        pfa_seat = idx as u8;
                         pf_bits[idx] |= pf_flags::PFR;
-                        if preflop_raise_count == 1 && !preflop_limp_seen {
-                            pf_bits[idx] |= pf_flags::RFI;
-                        } else if preflop_raise_count == 2 {
-                            pf_bits[idx] |= pf_flags::THREE_BET;
-                        } else if preflop_raise_count == 3 {
-                            pf_bits[idx] |= pf_flags::FOUR_BET;
+                        if is_full_raise {
+                            preflop_raise_count = preflop_raise_count.saturating_add(1);
+                            pfa_seat = idx as u8;
+                            if preflop_raise_count == 1 && !preflop_limp_seen {
+                                pf_bits[idx] |= pf_flags::RFI;
+                            } else if preflop_raise_count == 2 {
+                                pf_bits[idx] |= pf_flags::THREE_BET;
+                            } else if preflop_raise_count == 3 {
+                                pf_bits[idx] |= pf_flags::FOUR_BET;
+                            }
+                        } else if preflop_raise_count == 0 {
+                            preflop_limp_seen = true;
                         }
                     } else if current_street == Street::Flop && is_full_raise {
                         flop_full_bet_count = flop_full_bet_count.saturating_add(1);

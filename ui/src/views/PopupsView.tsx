@@ -2453,7 +2453,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     [pageCanvas, frameOuterW, frameOuterH, zoomMode]
   );
 
+  const isEditing = Boolean(editorState);
+
   useLayoutEffect(() => {
+    if (isEditing) return;
     const scroller = canvasScrollRef.current;
     if (!scroller || !pageCanvas) return;
     let rafId = 0;
@@ -2500,11 +2503,12 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       window.clearTimeout(settleTimer);
       sheetFrameRef.current?.classList.remove('is-resizing');
     };
-  }, [pageCanvas, applySheetScale]);
+  }, [pageCanvas, applySheetScale, isEditing]);
 
   // Intercept Ctrl+Wheel over the popup canvas and Ctrl +/-/0 on Popups view so zooming
   // scales ONLY the popup sheet and NEVER shrinks the whole WebView2 app / Hands Inspector!
   useEffect(() => {
+    if (isEditing) return;
     const scroller = canvasScrollRef.current;
     if (!scroller) return;
     const onWheel = (e: WheelEvent) => {
@@ -2514,7 +2518,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     };
     scroller.addEventListener('wheel', onWheel, { passive: false });
     return () => scroller.removeEventListener('wheel', onWheel);
-  }, [stepPopupZoom, activePageId]);
+  }, [stepPopupZoom, activePageId, isEditing]);
 
   useEffect(() => {
     if (!visible || importOpen || statBuilderOpen || Boolean(editorState)) return;

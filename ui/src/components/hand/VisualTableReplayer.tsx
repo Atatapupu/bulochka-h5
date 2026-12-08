@@ -863,7 +863,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             <div
               className="tbl-dealer"
               style={{ left: `${dealerCoord.dx}%`, top: `${dealerCoord.dy}%` }}
-              title="Кнопка дилера (BTN)"
+              title={tr('Кнопка дилера (BTN)', 'Dealer button (BTN)')}
             >
               D
             </div>

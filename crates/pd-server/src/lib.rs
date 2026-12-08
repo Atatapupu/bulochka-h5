@@ -16344,4 +16344,568 @@ Total pot $4.00 | Rake $0
 
         h2.abort();
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v5077_server_audit_regressions() {
+        use pd_model::{ActionKind, Currency, GameFormat, GameType, Room, Street};
+        use pd_storage::Database;
+
+        let tmp = TempDir::new("pd_server_v5077_audit");
+        let db_path = tmp.0.join("audit.pddb");
+        let cfg_path = tmp.0.join("cfg.sqlite");
+
+        // 1. PersistedDbSummaryEntry preserves all 11 GameFormat variants across serialization
+        {
+            let all_formats = [
+                GameFormat::Cash,
+                GameFormat::Mtt,
+                GameFormat::Pko,
+                GameFormat::MysteryBounty,
+                GameFormat::BlastSpin,
+                GameFormat::Sng,
+                GameFormat::SnapZoom,
+                GameFormat::AllInOrFold,
+                GameFormat::Satellite,
+                GameFormat::Flipout,
+                GameFormat::BattleRoyale,
+            ];
+            let entry = handlers_db::PersistedDbSummaryEntry {
+                stamp: 123,
+                name: "audit".to_string(),
+                path: db_path.display().to_string(),
+                format_version: 2,
+                active_segments: 1,
+                total_hands: 11,
+                tombstoned_hands: 0,
+                total_events: 50,
+                total_player_hands: 33,
+                unique_players: 3,
+                uploads_count: 1,
+                tombstoned_uploads_count: 0,
+                quarantined_hands: 0,
+                card_overlays_live: 0,
+                min_timestamp_utc: Some(1000),
+                max_timestamp_utc: Some(2000),
+                disk_bytes: 4096,
+                bytes_per_hand: Some(372.0),
+                db_snapshot_sig: "1".to_string(),
+                game_types: vec![("nlh".to_string(), 11)],
+                game_formats: all_formats
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| (dto::game_format_str(f).to_string(), (i + 1) as u64))
+                    .collect(),
+                summary_dirty: false,
+            };
+            let rt_dto = entry.to_dto();
+            for (i, &f) in all_formats.iter().enumerate() {
+                assert_eq!(rt_dto.game_formats[i].game_format, dto::game_format_str(f));
+            }
+        }
+
+        // 2. Build DB with 30 prefixed players (`PrefixHero00..29`), Splash/CashOut/Meta hand, and varied stacks/levels
+        let bb = 10_000;
+        let mut raw_hands: Vec<pd_model::CanonicalHand> = Vec::new();
+        {
+            let mut db = Database::open_or_create(&db_path).unwrap();
+            // Hand 1: MTT PKO $25 level 5, 15bb stack, CashOut + Splash fee + Street::Meta Show
+            let mut raw_meta = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: "META_CASHOUT_1".into(),
+                tournament_id: Some("777001".into()),
+                table_name: "T_Meta".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Pko,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_750_000_000,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 2_500,
+                bounty_pool_cents: 0,
+                tournament_level: 5,
+                rake_units: 4_000,
+                splash_fee_units: 2_000,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                fixed_short_bb: false,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "MetaHero".into(),
+                        starting_stack: 15 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::parse_tokens("As Ks"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "MetaVillain".into(),
+                        starting_stack: 15 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::parse_tokens("Qh Qd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                    pd_model::RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::SplashDrop,
+                        amount: 0,
+                        is_raise_to: false,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: true,
+                    },
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 145_000),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Call, 140_000),
+                    pd_model::RawEvent::simple(1, Street::Showdown, ActionKind::CashOut, 294_000),
+                ],
+                boards: {
+                    let mut bs = pd_model::BoardSet::EMPTY;
+                    bs.set_board(
+                        0,
+                        &[
+                            pd_model::Card::parse("2c").unwrap(),
+                            pd_model::Card::parse("5d").unwrap(),
+                            pd_model::Card::parse("9h").unwrap(),
+                            pd_model::Card::parse("Jc").unwrap(),
+                            pd_model::Card::parse("4s").unwrap(),
+                        ],
+                    );
+                    bs
+                },
+                raw_text: String::new(),
+            };
+            let _ = &mut raw_meta;
+            let mut ch1 = pd_model::canonicalize_and_verify(raw_meta, 1, 1).unwrap();
+            // Inject Street::Meta observer / chat note at start to test exporter resilience
+            ch1.events.insert(
+                0,
+                pd_model::EventV2Rec {
+                    actor_seat: 0xFF,
+                    street: Street::Meta as u8,
+                    action: ActionKind::Check as u8,
+                    action_num_on_street: 0,
+                    active_players_with_chips: 2,
+                    players_in_pot: 2,
+                    aggressor_seat: 0xFF,
+                    board_idx: 0,
+                    flags: 0,
+                    time_ms: 0,
+                    amount: 0,
+                    total_street_bet: 0,
+                    effective_amount: 0,
+                    pot_before: 0,
+                    street_initial_pot: 0,
+                    prev_bet_increment: 0,
+                    own_stack_before: 0,
+                    eff_stack_at_decision: 0,
+                    eff_stack_vpiped: 0,
+                    actor_invested_before: 0,
+                },
+            );
+            raw_hands.push(ch1);
+
+            // Hand 2: 60bb eff, $5 buyin, level 1, BTN
+            let mut raw2 = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: "STACK_60BB".into(),
+                tournament_id: Some("777002".into()),
+                table_name: "T_Deep".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Mtt,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_750_001_000,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 500,
+                bounty_pool_cents: 0,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                fixed_short_bb: false,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "MetaHero".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::parse_tokens("Ac Qc"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "DeepSb".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 3,
+                        player_name: "DeepBb".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    pd_model::RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    pd_model::RawEvent {
+                        is_raise_to: true,
+                        ..pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 25_000)
+                    },
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                    pd_model::RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                    pd_model::RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 25_000),
+                ],
+                boards: pd_model::BoardSet::EMPTY,
+                raw_text: String::new(),
+            };
+            let _ = &mut raw2;
+            let mut ch2 = pd_model::canonicalize_and_verify(raw2, 2, 1).unwrap();
+            ch2.events.insert(
+                0,
+                pd_model::EventV2Rec {
+                    actor_seat: 0xFF,
+                    street: Street::Meta as u8,
+                    action: ActionKind::Check as u8,
+                    action_num_on_street: 0,
+                    active_players_with_chips: 3,
+                    players_in_pot: 3,
+                    aggressor_seat: 0xFF,
+                    board_idx: 0,
+                    flags: 0,
+                    time_ms: 0,
+                    amount: 0,
+                    total_street_bet: 0,
+                    effective_amount: 0,
+                    pot_before: 0,
+                    street_initial_pot: 0,
+                    prev_bet_increment: 0,
+                    own_stack_before: 0,
+                    eff_stack_at_decision: 0,
+                    eff_stack_vpiped: 0,
+                    actor_invested_before: 0,
+                },
+            );
+            raw_hands.push(ch2);
+
+            // 30 prefixed players (PrefixHero00..29) so q="PrefixHero"&limit=25 would miss PrefixHero29!
+            let mut batch = Vec::new();
+            for i in 0..30usize {
+                let name = format!("PrefixHero{i:02}");
+                let mut r_p = pd_model::RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: format!("PREF_{i}"),
+                    tournament_id: None,
+                    table_name: "T_Pref".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 2,
+                    button_seat: 1,
+                    timestamp_utc: 1_750_002_000 + i as i64,
+                    sb_units: 5_000,
+                    bb_units: bb,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    tournament_level: 0,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: None,
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    buyin_currency: Currency::Usd,
+                    buyin_known: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        pd_model::RawSeat {
+                            seat_no: 1,
+                            player_name: name,
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: pd_model::HoleCards::parse_tokens("Ah Kd"),
+                            is_hero: true,
+                            is_sitting_out: false,
+                            showed_hand: false,
+                            mucked_hand: false,
+                        },
+                        pd_model::RawSeat {
+                            seat_no: 2,
+                            player_name: "StaticBot".into(),
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: pd_model::HoleCards::EMPTY,
+                            is_hero: false,
+                            is_sitting_out: false,
+                            showed_hand: false,
+                            mucked_hand: false,
+                        },
+                    ],
+                    events: vec![
+                        pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                        pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                        pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                        pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                        pd_model::RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 10_000),
+                    ],
+                    boards: pd_model::BoardSet::EMPTY,
+                    raw_text: String::new(),
+                };
+                let _ = &mut r_p;
+                batch.push(pd_model::canonicalize_and_verify(r_p, 10 + i as u64, 1).unwrap());
+            }
+            raw_hands.extend(batch);
+            db.ingest_hands("v5077_audit.txt", raw_hands, vec![]).unwrap();
+        }
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: Some(db_path.clone()),
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, cfg_path).unwrap();
+        let state_ref = state.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let pl_meta = http_request(addr, "GET", "/api/players?q=MetaHero", None).await;
+        let meta_pid = pl_meta.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 3. Direct GET /api/players?player_id=... for 30th prefixed player
+        let pl29_list = http_request(addr, "GET", "/api/players?q=PrefixHero29&limit=5", None).await;
+        let pid29 = pl29_list.json()["players"][0]["player_id"].as_u64().unwrap();
+        let direct = http_request(addr, "GET", &format!("/api/players?player_id={pid29}"), None).await;
+        assert_eq!(direct.status, 200);
+        assert_eq!(direct.json()["total"], 1);
+        assert_eq!(direct.json()["players"][0]["name"], "PrefixHero29");
+
+        // 4. player_graph (pool + single player) respects eff_stack_at_decision & min_tournament_level
+        let pg_single = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid },
+                "filter": {
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 20.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(pg_single.status, 200);
+        assert_eq!(pg_single.json()["total_hands"], 1);
+
+        let pg_pool = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "filter": {
+                    "min_level": 5,
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 20.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(pg_pool.status, 200);
+        assert_eq!(pg_pool.json()["total_hands"], 1);
+
+        // 5. Synthesized PokerStars HH exporter (`Street::Meta`, `SplashDrop`, CashOut, Rake, Splash fee sign)
+        let exp = http_request(addr, "GET", "/api/hands/1", None).await;
+        assert_eq!(exp.status, 200);
+        let hh_text = exp.json()["export_hh"].as_str().unwrap().to_string();
+        let hc_pos = hh_text.find("*** HOLE CARDS ***").expect("hole cards header");
+        let sb_pos = hh_text.find("posts small blind").expect("sb post");
+        assert!(sb_pos < hc_pos, "SplashDrop/Meta must not emit HOLE CARDS before blinds:\n{hh_text}");
+        let pre_allin_pos = hh_text.find("is all-in").expect("preflop allin line");
+        assert!(
+            !hh_text[..pre_allin_pos].contains("*** FLOP ***"),
+            "Street::Meta must not prematurely emit FLOP:\n{hh_text}"
+        );
+        assert!(hh_text.contains("Board [2c 5d 9h Jc 4s]"), "Summary board missing:\n{hh_text}");
+        assert!(hh_text.contains("collected"), "CashOut must emit collected:\n{hh_text}");
+        assert!(
+            hh_text.contains("Total pot 30 | Rake 0.4"),
+            "Total pot (294k + 4k + 2k = 300k units = 30 chips) & Rake (4k units = 0.4 chips) must match:\n{hh_text}"
+        );
+        // Round-trip parse with pd_parsers::parse_hand_auto
+        let parsed_rt = pd_parsers::parse_hand_auto(&hh_text);
+        assert!(parsed_rt.is_ok(), "exported HH must parse cleanly: {:?}\n{hh_text}", parsed_rt.err());
+
+        // Also check Bulochka internal exporter (`format_hand_as_ps_tournament_utc_with_names`) on supported MTT hand #2 with Street::Meta
+        {
+            let (_p, db_arc) = state_ref.active_db().unwrap();
+            let db = db_arc.read().unwrap();
+            let stored = db.get_hand_by_uid(2).unwrap().unwrap();
+            let (_, _, bul_hh) = handlers_bulochka::format_hand_as_ps_tournament_utc_with_names(
+                &stored,
+                meta_pid,
+                |pid| db.player_name_owned(pid).map(|(_, n)| n),
+            )
+            .unwrap();
+            let b_hc = bul_hh.find("*** HOLE CARDS ***").unwrap();
+            let b_sb = bul_hh.find("posts small blind").unwrap();
+            assert!(b_sb < b_hc);
+            assert!(
+                bul_hh.contains("Total pot 2.5 | Rake 0"),
+                "Bulochka HH Total pot/Rake:\n{bul_hh}"
+            );
+            let b_parsed = pd_parsers::parse_hand_auto(&bul_hh);
+            assert!(b_parsed.is_ok(), "Bulochka HH must parse cleanly: {:?}\n{bul_hh}", b_parsed.err());
+        }
+
+        // 6. Vychitka preview applies buyin, position, and stack filters
+        let vy_all = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid }
+            })),
+        )
+        .await;
+        assert_eq!(vy_all.json()["eligible_mtt_nlh"], 1);
+
+        let vy_matching = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid },
+                "filter": {
+                    "min_buyin_cents": 400,
+                    "max_buyin_cents": 600,
+                    "positions": ["BTN"],
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 50.0, "max_bb": 70.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(vy_matching.json()["eligible_mtt_nlh"], 1);
+
+        let vy_filtered = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid },
+                "filter": {
+                    "min_buyin_cents": 2000,
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 20.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(vy_filtered.json()["eligible_mtt_nlh"], 0);
+
+        // 7. Dirty summary flag bypasses O(1) summaries
+        {
+            let (_p, db_arc) = state_ref.active_db().unwrap();
+            let mut db = db_arc.write().unwrap();
+            db.debug_force_summary_dirty_delta(meta_pid, 99_999).unwrap();
+            assert!(db.is_summary_dirty(), "summary_dirty flag must be set");
+        }
+
+        let sb = http_request(
+            addr,
+            "POST",
+            "/api/stats/by-player",
+            Some(&serde_json::json!({ "stat_ids": ["HANDS"], "min_hands": 1, "limit": 50 })),
+        )
+        .await;
+        assert_eq!(sb.status, 200);
+        let meta_row = sb.json()["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["player_id"].as_u64() == Some(meta_pid))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            meta_row["stats"]["HANDS"]["opps"], 2,
+            "dirty summary must bypass stale 99999 summary row in stats_by_player"
+        );
+
+        let hd = http_request(
+            addr,
+            "GET",
+            &format!("/api/hands/1?target_player_id={meta_pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(hd.status, 200);
+        let hero_badge_hands = hd.json()["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["player_id"].as_u64() == Some(meta_pid))
+            .and_then(|p| p["live_stats"]["hands"].as_u64())
+            .unwrap();
+        assert_eq!(
+            hero_badge_hands, 2,
+            "dirty summary must bypass stale 99999 summary row in quick_stats"
+        );
+
+        srv.abort();
+    }
 }

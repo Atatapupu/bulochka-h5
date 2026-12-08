@@ -337,7 +337,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                         onSelect({
                           spec: { kind: 'player', player_id: p.player_id },
                           label: `${p.name} (${roomLabel(p.room)})`,
-                          kindLabel: 'Игрок',
+                          kindLabel: tr('Игрок', 'Player'),
                           hands: p.hands,
                         });
                         onClose();
@@ -557,7 +557,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
             onSelect({
               spec: { kind: 'alias', alias_id: saved.alias_id },
               label: saved.name,
-              kindLabel: 'Алиас',
+              kindLabel: tr('Алиас', 'Alias'),
               hands: saved.total_hands,
             });
             onClose();

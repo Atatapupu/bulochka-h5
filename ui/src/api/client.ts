@@ -435,6 +435,7 @@ export const api = {
   /* 3. Players, Aliases & Cohorts */
   listPlayers: (
     opts?: {
+      player_id?: number;
       q?: string;
       room?: string;
       limit?: number;

@@ -1234,6 +1234,19 @@ impl Database {
         self.manifest.summary_dirty || self.summary_dirty_on_open
     }
 
+    #[doc(hidden)]
+    pub fn debug_force_summary_dirty_delta(&mut self, player_id: u64, hands_delta: i64) -> Result<()> {
+        self.meta.apply_player_summary_deltas(&[(
+            player_id,
+            PlayerSummaryDelta {
+                hands: hands_delta,
+                ..Default::default()
+            },
+        )])?;
+        self.manifest.summary_dirty = true;
+        Ok(())
+    }
+
     pub fn manifest(&self) -> &DbManifest {
         &self.manifest
     }
@@ -3750,23 +3763,23 @@ impl Database {
         }
         self.manifest = next_manifest;
 
-        // `manifest.json` now references the compacted segments; never clean them up on dedup swap error.
-        let (overlays_kept, overlays_purged) = self.dedup.commit_compacted_stage(staged_dedup)?;
-        self.manifest.compaction_dedup_pending = false;
-        self.manifest.compaction_remove_masks = false;
-        self.manifest.updated_at = now_unix_secs();
-        self.save_manifest()?;
-
+        // `manifest.json` now references the compacted segments; swap live readers immediately and
+        // release old Windows mmap handles before finalizing dedup indices or cleaning old dirs.
         let new_readers = std::mem::take(&mut batch.new_readers);
         let mut new_idx_map = HashMap::with_capacity(new_readers.len());
         for (idx, r) in new_readers.iter().enumerate() {
             new_idx_map.insert(r.segment_id(), idx);
         }
-        // Dropping `old_segments` here releases all Windows file mapping handles before callers delete `old_dirs`!
         let old_segments = std::mem::replace(&mut self.segments, new_readers);
         self.segment_idx_by_id = new_idx_map;
         drop(old_segments);
         self.invalidate_disk_bytes_cache();
+
+        let (overlays_kept, overlays_purged) = self.dedup.commit_compacted_stage(staged_dedup)?;
+        self.manifest.compaction_dedup_pending = false;
+        self.manifest.compaction_remove_masks = false;
+        self.manifest.updated_at = now_unix_secs();
+        self.save_manifest()?;
 
         let report = CompactionReport {
             segments_before: plan.segments_before,
@@ -4120,18 +4133,27 @@ impl Database {
             let removed = self.segments.remove(seg_idx);
             drop(removed);
 
-            let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
-                .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
+            let rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
+                .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
             if let Err(err) = rename_res {
                 // Best-effort recovery of original segment reader before returning error.
                 if let Ok(orig) = SegmentReader::open(&seg_dir) {
                     self.segments.insert(seg_idx, orig);
+                } else {
+                    self.rebuild_segment_idx_map();
                 }
                 return Err(err.into());
             }
 
-            let reopened = SegmentReader::open(&seg_dir)?;
+            let reopened = match SegmentReader::open(&seg_dir) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.rebuild_segment_idx_map();
+                    return Err(err);
+                }
+            };
             self.segments.insert(seg_idx, reopened);
+            self.rebuild_segment_idx_map();
             report.segments_written += 1;
             report.hands_updated = report.hands_updated.saturating_add(updated_len);
         }
@@ -4289,16 +4311,25 @@ impl Database {
             let removed = self.segments.remove(seg_idx);
             drop(removed);
 
-            let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
-                .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
+            let rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
+                .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
             if let Err(err) = rename_res {
                 if let Ok(orig) = SegmentReader::open(&seg_dir) {
                     self.segments.insert(seg_idx, orig);
+                } else {
+                    self.rebuild_segment_idx_map();
                 }
                 return Err(err.into());
             }
-            let reopened = SegmentReader::open(&seg_dir)?;
+            let reopened = match SegmentReader::open(&seg_dir) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.rebuild_segment_idx_map();
+                    return Err(err);
+                }
+            };
             self.segments.insert(seg_idx, reopened);
+            self.rebuild_segment_idx_map();
             any_seg_written = true;
             total_hands_updated += updated_len;
         }
@@ -4314,6 +4345,28 @@ impl Database {
     }
 
     #[inline]
+    fn rebuild_segment_idx_map(&mut self) {
+        self.segment_idx_by_id.clear();
+        for (idx, seg) in self.segments.iter().enumerate() {
+            self.segment_idx_by_id.insert(seg.segment_id(), idx);
+        }
+    }
+
+    /// Rename a segment file with short retries for transient Windows antivirus/indexer locks.
+    fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+        let mut last_err: Option<std::io::Error> = None;
+        for delay_ms in [0u64, 15, 30, 60] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+
     /// Fast cached/estimated on-disk database byte size (O(1) for huge 100M+ hand DBs,
     /// avoiding 60,000+ `stat` syscalls before starting an import).
     pub fn fast_disk_bytes(&self) -> u64 {
@@ -8715,5 +8768,61 @@ mod tests {
             db.get_tournament_summaries_map().unwrap().get(&(Room::GGPoker as u8, th)).unwrap().hero_prize_cents,
             Some(40000)
         );
+    }
+
+    #[test]
+    fn v5077_segment_idx_map_stays_synced_on_removal_and_compaction() {
+        let dir = TempDbDir::new("pd_storage_v5077_seg_idx");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "H_SEG1",
+            1_796_600_100,
+            "Hero1",
+            "As Kd",
+            "Villain1",
+            "Qc Jh",
+            "Villain2",
+            "",
+            "Hand #H_SEG1".to_string(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "H_SEG2",
+            1_796_600_200,
+            "Hero2",
+            "Ac Kc",
+            "Villain3",
+            "Qs Jd",
+            "Villain4",
+            "",
+            "Hand #H_SEG2".to_string(),
+        );
+        let rep1 = db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+        let rep2 = db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap();
+        let uid2 = rep2.first_hand_uid.unwrap();
+        assert_eq!(db.segments().len(), 2);
+        let seg1_id = db.segments()[0].segment_id();
+        let seg2_id = db.segments()[1].segment_id();
+        assert_eq!(db.segment_by_id(seg1_id).unwrap().segment_id(), seg1_id);
+        assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
+
+        // Simulate missing segment reader recovery path + rebuild_segment_idx_map
+        let removed = db.segments.remove(0);
+        drop(removed);
+        db.rebuild_segment_idx_map();
+        assert!(db.segment_by_id(seg1_id).is_none());
+        assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
+        drop(db);
+
+        // Clean reopen + tombstone upload 1 + compact -> verifies compaction swap preserves index map
+        let mut db2 = Database::open_or_create(&dir.0).unwrap();
+        db2.rollback_upload(rep1.upload_id).unwrap();
+        let comp = db2.compact_segments().unwrap();
+        assert_eq!(comp.hands_kept, 1);
+        for (idx, s) in db2.segments().iter().enumerate() {
+            assert_eq!(db2.segment_idx_by_id.get(&s.segment_id()).copied(), Some(idx));
+        }
+        assert!(db2.get_hand_by_uid(uid2).unwrap().is_some());
     }
 }

@@ -108,7 +108,14 @@ export function hydrateUiPrefsFromServer(serverPrefs: Record<string, unknown> | 
   let changed = false;
   for (const [k, v] of Object.entries(serverPrefs)) {
     if (dirtyKeys.has(k)) continue;
-    if (v === undefined || v === null) continue;
+    if (v === undefined || v === null) {
+      if (memPrefs.has(k) || readLocalRaw(k).found) {
+        memPrefs.delete(k);
+        writeLocalRaw(k, null);
+        changed = true;
+      }
+      continue;
+    }
     const prev = memPrefs.get(k);
     if (JSON.stringify(prev) !== JSON.stringify(v)) {
       memPrefs.set(k, v);
@@ -126,6 +133,34 @@ export function hydrateUiPrefsFromServer(serverPrefs: Record<string, unknown> | 
       }
     }
   }
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', (e) => {
+    if (e.storageArea !== window.localStorage || !e.key || !e.key.startsWith(LOCAL_PREFIX)) return;
+    const prefKey = e.key.slice(LOCAL_PREFIX.length);
+    if (e.newValue == null) {
+      if (!memPrefs.has(prefKey)) return;
+      memPrefs.delete(prefKey);
+    } else {
+      try {
+        const parsed = JSON.parse(e.newValue);
+        if (memPrefs.has(prefKey) && JSON.stringify(memPrefs.get(prefKey)) === JSON.stringify(parsed)) {
+          return;
+        }
+        memPrefs.set(prefKey, parsed);
+      } catch {
+        return;
+      }
+    }
+    for (const fn of listeners) {
+      try {
+        fn();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  });
 }
 
 export function isUiPrefsHydrated(): boolean {

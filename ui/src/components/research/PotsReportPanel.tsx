@@ -298,7 +298,9 @@ interface ActiveDrill {
 }
 
 interface PotsReportPanelProps {
+  visible?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   subjectReady?: boolean;
   totalHands?: number;
   subject: SubjectSpec;
@@ -420,7 +422,9 @@ function edgeBoundsForIndex(edges: number[], idx: number): { min_bb: number | nu
 }
 
 export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
+  visible = true,
   dbKey,
+  dbIdentity,
   subjectReady = true,
   totalHands = 0,
   subject,
@@ -554,6 +558,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [spotJsonError, setSpotJsonError] = useState<string | null>(null);
   const [customPlainStats, setCustomPlainStats] = useState<CustomStatDto[]>([]);
   const [spotSaving, setSpotSaving] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: 'spot'; spot: ResearchPresetDto }
+    | { kind: 'folder'; folderPath: string }
+    | null
+  >(null);
+  const [deletingSpotItem, setDeletingSpotItem] = useState(false);
 
   // Report aggregate state
   const [loading, setLoading] = useState(false);
@@ -1118,12 +1128,28 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const runReportRef = useRef(runReport);
   runReportRef.current = runReport;
 
-  const autoKey = `${dbKey}|${JSON.stringify(subject)}|${JSON.stringify(filter ?? null)}`;
+  const stableDb = dbIdentity ?? dbKey;
+  const scopeFilterKey = `${JSON.stringify(subject)}|${JSON.stringify(filter ?? null)}`;
+  const hardKey = `${stableDb}|${scopeFilterKey}`;
+  const autoKey = `${dbKey}|${scopeFilterKey}`;
+  const lastHardKeyRef = useRef<string>('');
   const lastAutoKeyRef = useRef<string>('');
   useEffect(() => {
-    if (!dbKey || !subjectReady) return;
+    if (!dbKey) {
+      lastAutoKeyRef.current = '';
+      lastHardKeyRef.current = '';
+      return;
+    }
+    if (!visible || !subjectReady) return;
+    if (loadedPreset) {
+      lastAutoKeyRef.current = autoKey;
+      lastHardKeyRef.current = hardKey;
+      return;
+    }
     if (lastAutoKeyRef.current === autoKey) return;
+    const hardChanged = lastHardKeyRef.current !== hardKey;
     lastAutoKeyRef.current = autoKey;
+    lastHardKeyRef.current = hardKey;
     abortAllRequests();
     if (isHugeAllPlayers) {
       setLoading(false);
@@ -1131,14 +1157,18 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       setHandsLoadingMore(false);
       setResult(null);
       setResultScopeKey('');
+      setActiveDrill(null);
       setHandsItems([]);
       setHandsRawOffset(0);
       setHandsTotal(0);
       setHandsHasMore(false);
       return;
     }
-    void runReportRef.current();
-  }, [autoKey, dbKey, subjectReady, isHugeAllPlayers, abortAllRequests]);
+    if (hardChanged) {
+      setActiveDrill(null);
+    }
+    void runReportRef.current(undefined, undefined, !hardChanged);
+  }, [visible, autoKey, hardKey, dbKey, subjectReady, isHugeAllPlayers, loadedPreset, abortAllRequests]);
 
   // Abort in-flight requests strictly on unmount
   useEffect(() => {
@@ -1300,12 +1330,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
 
   // Load saved `pots_report` template from sidebar
   useEffect(() => {
-    if (!loadedPreset) return;
+    if (!visible || !loadedPreset) return;
     const reqPayload = applySavedFilterParams(loadedPreset.params ?? {});
     onConsumedLoadedPreset?.();
     void runReportRef.current(reqPayload);
     onNotify('info', tr(`Применён шаблон «${loadedPreset.name}»`, `Loaded template "${loadedPreset.name}"`));
-  }, [loadedPreset, applySavedFilterParams, onConsumedLoadedPreset, onNotify, tr]);
+  }, [visible, loadedPreset, applySavedFilterParams, onConsumedLoadedPreset, onNotify, tr]);
 
   const handleApplySavedSpot = useCallback(
     (spot: ResearchPresetDto) => {
@@ -2268,7 +2298,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     onRenameFolder={(oldPath) =>
                       setSpotFolderEditor({ mode: 'rename', oldPath, value: oldPath })
                     }
-                    onDeleteFolder={(folderPath) => void handleDeleteSpotFolder(folderPath)}
+                    onDeleteFolder={(folderPath) => setPendingDelete({ kind: 'folder', folderPath })}
                     onDropItemToFolder={(id, folder) => void handleDropSpotToFolder(id, folder)}
                     renderItem={({ spot }) => {
                       const isActive = activeSpotId === spot.preset_id;
@@ -2321,7 +2351,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                               aria-label={tr('Удалить', 'Delete')}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void handleDeleteSpot(spot);
+                                setPendingDelete({ kind: 'spot', spot });
                               }}
                             >
                               <Trash2 size={11} />
@@ -4965,6 +4995,68 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         }}
         onNotify={onNotify}
       />
+
+      <Modal
+        open={pendingDelete !== null}
+        onClose={() => {
+          if (!deletingSpotItem) setPendingDelete(null);
+        }}
+        title={
+          pendingDelete?.kind === 'folder'
+            ? tr('Удалить папку спотов?', 'Delete Spot Folder?')
+            : tr('Удалить спот?', 'Delete Spot?')
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn ghost"
+              disabled={deletingSpotItem}
+              onClick={() => setPendingDelete(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn danger"
+              disabled={deletingSpotItem}
+              onClick={() => {
+                if (!pendingDelete) return;
+                const target = pendingDelete;
+                setDeletingSpotItem(true);
+                void (async () => {
+                  try {
+                    if (target.kind === 'spot') {
+                      await handleDeleteSpot(target.spot);
+                    } else {
+                      await handleDeleteSpotFolder(target.folderPath);
+                    }
+                    setPendingDelete(null);
+                  } finally {
+                    setDeletingSpotItem(false);
+                  }
+                })();
+              }}
+            >
+              {deletingSpotItem ? tr('Удаляю…', 'Deleting…') : tr('Удалить', 'Delete')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {pendingDelete?.kind === 'folder'
+            ? tr(
+                `Удалить папку «${pendingDelete.folderPath}»? Споты из неё будут перенесены уровнем выше.`,
+                `Delete folder "${pendingDelete.folderPath}"? Its spots will be moved up one level.`
+              )
+            : pendingDelete?.kind === 'spot'
+              ? tr(
+                  `Удалить сохранённый спот «${pendingDelete.spot.name}»? Это действие нельзя отменить.`,
+                  `Delete saved spot "${pendingDelete.spot.name}"? This cannot be undone.`
+                )
+              : null}
+        </p>
+      </Modal>
     </div>
   );
 };

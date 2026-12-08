@@ -148,7 +148,9 @@ function stripPct(display?: string): string {
 }
 
 interface ResearchCompareMatrixProps {
+  visible?: boolean;
   dbKey: string;
+  dbIdentity?: string;
   hasActiveDb?: boolean;
   subjectsRev?: number;
   presetsRev?: number;
@@ -166,7 +168,9 @@ interface ResearchCompareMatrixProps {
 }
 
 export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
+  visible = true,
   dbKey,
+  dbIdentity,
   hasActiveDb,
   subjectsRev = 0,
   presetsRev = 0,
@@ -183,7 +187,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   onNotify,
 }) => {
   const { tr } = useI18n();
-  const dbActive = hasActiveDb ?? Boolean(dbKey && !dbKey.startsWith('none|'));
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
+  const dbActive = hasActiveDb ?? Boolean(stableDb && !stableDb.startsWith('none'));
   const [players, setPlayers] = useState<PlayerDto[]>([]);
   const [totalPlayersInDb, setTotalPlayersInDb] = useState(0);
   const [playerSearchTotal, setPlayerSearchTotal] = useState(0);
@@ -240,6 +245,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     cellKey: string;
     statId: string;
     statTitle: string;
+    subjectLabel: string;
     popupId: number | null;
     subject: SubjectSpec;
     filter: FilterSpec | null;
@@ -264,13 +270,13 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
   // Single top-layer Escape closes open Cell Inspector Drawer
   useEffect(() => {
-    if (!inspectedCell) return;
+    if (!visible || !inspectedCell) return;
     return registerEscapeHandler(() => setInspectedCell(null));
-  }, [inspectedCell]);
+  }, [visible, inspectedCell]);
 
   // Close "+ Добавить" popover on outside click or single top-layer Escape
   useEffect(() => {
-    if (!addOpen) return;
+    if (!visible || !addOpen) return;
     const onDown = (e: MouseEvent) => {
       if ((e.target as HTMLElement | null)?.closest('.pd-select-menu')) return;
       if (addPopoverRef.current && !addPopoverRef.current.contains(e.target as Node)) {
@@ -283,11 +289,11 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       document.removeEventListener('mousedown', onDown);
       unregEsc();
     };
-  }, [addOpen]);
+  }, [visible, addOpen]);
 
   // Close "Save Template" popover on outside click or Escape
   useEffect(() => {
-    if (!saveTplOpen) return;
+    if (!visible || !saveTplOpen) return;
     const onDown = (e: MouseEvent) => {
       if (saveTplPopoverRef.current && !saveTplPopoverRef.current.contains(e.target as Node)) {
         setSaveTplOpen(false);
@@ -299,7 +305,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       document.removeEventListener('mousedown', onDown);
       unregEsc();
     };
-  }, [saveTplOpen]);
+  }, [visible, saveTplOpen]);
 
   // Load shared Compare Matrix templates from config.sqlite (independent of active DB!)
   const loadMatrixPresets = useCallback(async () => {
@@ -393,7 +399,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [dbKey, dbActive]);
+  }, [stableDb, dbActive]);
 
   const loadMorePlayersAbortRef = useRef<AbortController | null>(null);
 
@@ -889,7 +895,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       subjectId: string,
       statId: string,
       cell: ResearchCompareCellDto | undefined,
-      label: string
+      label: string,
+      subjLabel?: string
     ) => {
       if (!cell || cell.opps <= 0) {
         onNotify(
@@ -922,10 +929,15 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       const popupIdForStat = evaluatedStatPopupsRef.current[statId] ?? null;
       const initialHandSet: HandSet = cell.actions > 0 ? 'action' : 'opportunity';
       const cellKey = `${subjectId}:${statId}`;
+      const resolvedSubjectLabel =
+        subjLabel?.trim() ||
+        subjects.find((s) => s.id === subjectId)?.label ||
+        label;
       setInspectedCell({
         cellKey,
         statId,
         statTitle: label,
+        subjectLabel: resolvedSubjectLabel,
         popupId: popupIdForStat,
         subject: subjectSpec,
         filter: useFilter,
@@ -1910,7 +1922,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                               ? `${row.label} · ${dispSubj}: ${cell.display}${!isRef && delta != null ? ` (Δ ${fmtSigned(delta, 1)})` : ''} · ${cell.actions}/${cell.opps} · EV ${fmtSignedBb(cell.ev_from_node_bb_mean, 2)}`
                               : `${row.label} · ${dispSubj}: ${tr('нет выборки', 'no sample')}`
                           }
-                          onClick={() => handleCellClick(sid, row.stat_id, cell, `${row.label} · ${dispSubj}`)}
+                          onClick={() => handleCellClick(sid, row.stat_id, cell, `${row.label} · ${dispSubj}`, dispSubj)}
                         >
                           <div className="cmp-cell-main">
                             <span className={cell?.value == null ? 'no-data' : 'cmp-cell-val'}>
@@ -2000,7 +2012,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                                 ? `${dispSubj} · ${row.label}: ${cell.display}${!isRef && delta != null ? ` (Δ ${fmtSigned(delta, 1)})` : ''} · ${cell.actions}/${cell.opps} · EV ${fmtSignedBb(cell.ev_from_node_bb_mean, 2)}`
                                 : `${dispSubj} · ${row.label}: ${tr('нет выборки', 'no sample')}`
                             }
-                            onClick={() => handleCellClick(sid, row.stat_id, cell, `${dispSubj} · ${row.label}`)}
+                            onClick={() => handleCellClick(sid, row.stat_id, cell, `${dispSubj} · ${row.label}`, dispSubj)}
                           >
                             <div className="cmp-cell-main">
                               <span className={cell?.value == null ? 'no-data' : 'cmp-cell-val'}>
@@ -2031,7 +2043,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       </section>
 
       {/* Full Slide-Over Cell Inspector Overlay (sizings, 13x13, strength, Action/Miss/All, unlimited hand pagination!) */}
-      {inspectedCell ? (
+      {visible && inspectedCell ? (
         <>
           <div
             className="pop-inspector-backdrop"
@@ -2050,7 +2062,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
               rawStatId={inspectedCell.statId}
               initialHandSet={inspectedCell.initialHandSet}
               subject={inspectedCell.subject}
-              subjectLabel={inspectedCell.statTitle.split(' · ')[0] || ''}
+              subjectLabel={inspectedCell.subjectLabel}
               filter={inspectedCell.filter}
               catalog={externalCatalog && externalCatalog.length > 0 ? externalCatalog : catalog}
               bulochkaStatus={bulochkaStatus}
@@ -2067,7 +2079,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       <AliasEditorModal
         open={aliasEditorOpen}
         onClose={() => setAliasEditorOpen(false)}
-        dbKey={dbKey}
+        dbKey={stableDb}
+        dbIdentity={stableDb}
         allowSelectOnSave
         selectButtonLabel={tr('Создать и добавить', 'Create & Add')}
         onNotify={onNotify}

@@ -83,7 +83,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
       } else if (hasTarget ? s.is_target : s.is_hero) {
         map.set(s.player_name, 'Hero');
       } else {
-        map.set(s.player_name, `${s.position || `Игрок ${idx + 1}`}`);
+        map.set(s.player_name, `${s.position || tr(`Игрок ${idx + 1}`, `Player ${idx + 1}`)}`);
       }
     });
     return map;

@@ -3,7 +3,8 @@ import { AlertTriangle, ChevronLeft, ChevronRight, Eye, EyeOff, Pin, PinOff } fr
 import { api } from '../../api/client';
 import type { HandDetailResponse } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { cleanPath, fileBasename } from '../../utils/format';
+import { initAppZoom } from '../../utils/appZoom';
+import { cleanPath, fileBasename, isTournamentFormatKey } from '../../utils/format';
 import { hydrateUiPrefsFromServer } from '../../utils/uiPrefs';
 import type { HandViewerMode } from './HandViewerModal';
 import { PlainHandCard } from './PlainHandCard';
@@ -247,6 +248,10 @@ export const DetachedHandWindow: React.FC = () => {
     }
   }, [handUid]);
 
+  const trRef = useRef(tr);
+  trRef.current = tr;
+  useEffect(() => initAppZoom(), []);
+
   useEffect(() => {
     if (handUid == null) {
       setHand(null);
@@ -264,13 +269,13 @@ export const DetachedHandWindow: React.FC = () => {
       })
       .catch((err: unknown) => {
         if (ac.signal.aborted) return;
-        setError(err instanceof Error ? err.message : tr('Не удалось загрузить раздачу', 'Failed to load hand'));
+        setError(err instanceof Error ? err.message : trRef.current('Не удалось загрузить раздачу', 'Failed to load hand'));
       })
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [handUid, initial.targetPlayerId, tr]);
+  }, [handUid, initial.targetPlayerId]);
 
   const idx = handUid != null ? initial.handList.indexOf(handUid) : -1;
   const hasList = initial.handList.length > 1;
@@ -402,7 +407,7 @@ export const DetachedHandWindow: React.FC = () => {
                   bb
                 </button>
                 <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
-                  {hand?.currency_symbol || '$'}
+                  {isTournamentFormatKey(hand?.format) ? tr('Фиш', 'Ch') : (hand?.currency_symbol || '$')}
                 </button>
               </div>
               <button

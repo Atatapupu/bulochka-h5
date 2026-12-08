@@ -643,9 +643,6 @@
 /* Structured 2-column Topics popover & History popover */
 .vy-topics-popover,
 .vy-history-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  z-index: 60;
   border-radius: var(--r-md);
   background: var(--surface-popover);
   border: 1px solid var(--line-3);
@@ -656,12 +653,10 @@
 }
 
 .vy-topics-popover {
-  left: 0;
   width: min(500px, calc(100vw - 28px));
 }
 
 .vy-history-popover {
-  right: 0;
   width: min(400px, calc(100vw - 28px));
 }
 

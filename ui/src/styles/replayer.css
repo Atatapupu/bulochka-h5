@@ -279,16 +279,16 @@
 
 .dh-bar {
   flex: none;
-  height: 36px;
-  padding: 0 7px;
+  min-height: 36px;
+  padding: 3px 7px;
   background: var(--surface-sub);
   border-bottom: 1px solid var(--line-2);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 4px 6px;
   user-select: none;
-  overflow: hidden;
 }
 
 .dh-bar-left,
@@ -296,9 +296,10 @@
 .dh-nav-pair {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
-  flex-shrink: 0;
+  max-width: 100%;
 }
 
 .dh-body {
