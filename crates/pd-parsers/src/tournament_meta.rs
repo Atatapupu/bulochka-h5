@@ -1519,6 +1519,15 @@ pub fn reclassify_raw_header_with_source(
             )
         {
             new_fmt = existing_fmt;
+        } else if new_fmt == GameFormat::Mtt
+            && matches!(
+                existing_fmt,
+                GameFormat::Pko | GameFormat::Satellite | GameFormat::BattleRoyale
+            )
+        {
+            // The header carries no format marker: the stored value came from a file-name
+            // hint at import (backfill may not see that path), so keep it.
+            new_fmt = existing_fmt;
         }
     }
 
