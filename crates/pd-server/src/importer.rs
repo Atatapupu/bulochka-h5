@@ -850,6 +850,9 @@ pub trait ImportLiveObserver: Send + Sync {
     fn on_file_started(&self, file_label: &str);
     fn on_file_finished(&self, files_done: u64);
     fn on_warning(&self, msg: String);
+    /// Structured companion of the "no hands recognised" warning: the batch was read completely
+    /// but held no hands (for example only tournament summaries). Not a read failure.
+    fn on_no_hands_recognised(&self, _msg: &str) {}
     fn on_entry_error(&self, _source: &str, _msg: &str) {}
     fn on_tournament_summary(&self, _summary: ParsedTournamentSummary) {}
 }
@@ -980,6 +983,9 @@ impl ImportLiveObserver for SummaryCollector<'_> {
     }
     fn on_warning(&self, msg: String) {
         self.inner.on_warning(msg);
+    }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        self.inner.on_no_hands_recognised(msg);
     }
     fn on_entry_error(&self, source: &str, msg: &str) {
         self.inner.on_entry_error(source, msg);
@@ -2594,9 +2600,11 @@ where
             .and_then(|n| n.to_str())
             .unwrap_or("file");
         let size_kb = (bytes_total + 1023) / 1024;
-        observer.on_warning(format!(
+        let msg = format!(
             "В {files_total} непустых файлах ({size_kb} КБ, например «{first_name}») не распознано ни одной раздачи: формат истории рук не поддерживается либо файлы не содержат раздач (например, summary турнира)."
-        ));
+        );
+        observer.on_warning(msg.clone());
+        observer.on_no_hands_recognised(&msg);
     }
     let rooms_vec = fd_rooms
         .lock()

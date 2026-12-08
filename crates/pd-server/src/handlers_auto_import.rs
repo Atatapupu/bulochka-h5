@@ -406,6 +406,8 @@ fn collect_changed_files(
 #[derive(Default)]
 struct AutoImportObs {
     warnings: Mutex<Vec<String>>,
+    /// Text of the "no hands recognised" warning: the files were read fine, they just held no hands.
+    no_hands_msg: Mutex<Option<String>>,
 }
 
 impl AutoImportObs {
@@ -414,6 +416,10 @@ impl AutoImportObs {
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default()
+    }
+
+    fn take_no_hands_msg(&self) -> Option<String> {
+        self.no_hands_msg.lock().ok().and_then(|mut g| g.take())
     }
 }
 
@@ -427,6 +433,11 @@ impl ImportLiveObserver for AutoImportObs {
             if g.len() < 128 {
                 g.push(msg);
             }
+        }
+    }
+    fn on_no_hands_recognised(&self, msg: &str) {
+        if let Ok(mut g) = self.no_hands_msg.lock() {
+            *g = Some(msg.to_string());
         }
     }
 }
@@ -755,8 +766,14 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                 match finish_res {
                     Ok(receipt) => {
                         let warnings = obs.take_warnings();
-                        let batch_has_unattributed_warning = !warnings.is_empty()
-                            && warnings.iter().any(|w| {
+                        // Read fine but no hands (e.g. summary-only files): not a per-file failure.
+                        let no_hands_msg = obs.take_no_hands_msg();
+                        let failure_warnings: Vec<&String> = warnings
+                            .iter()
+                            .filter(|w| no_hands_msg.as_ref() != Some(*w))
+                            .collect();
+                        let batch_has_unattributed_warning = !failure_warnings.is_empty()
+                            && failure_warnings.iter().any(|w| {
                                 !changed.iter().any(|f| {
                                     f.path
                                         .file_name()
@@ -783,7 +800,8 @@ pub fn run_auto_import_cycle(state: &Arc<AppState>, force_immediate: bool) -> Cy
                                     .file_name()
                                     .and_then(|n| n.to_str())
                                     .is_some_and(|fnm| {
-                                        !fnm.is_empty() && warnings.iter().any(|w| w.contains(fnm))
+                                        !fnm.is_empty()
+                                            && failure_warnings.iter().any(|w| w.contains(fnm))
                                     });
                                 if file_warned {
                                     continue;
