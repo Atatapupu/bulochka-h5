@@ -95,7 +95,7 @@ export const PlainHandCard: React.FC<PlainHandCardProps> = ({
   const chipCurrency = isTournament ? 'chips' : hand.currency;
   const bountySym =
     hand.currency && hand.currency !== 'chips'
-      ? hand.currency_symbol || currencySymbol(hand.currency) || '$'
+      ? hand.currency_symbol || currencySymbol(hand.currency) || (hand.currency === 'other' ? '' : '$')
       : hand.currency_symbol && !/^(chips|t|)$/i.test(hand.currency_symbol.trim())
         ? hand.currency_symbol
         : '$';

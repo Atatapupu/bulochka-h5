@@ -647,7 +647,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   bb
                 </button>
                 <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
-                  {isTournamentFormatKey(hand?.format) ? tr('Фиш', 'Ch') : (hand?.currency_symbol || '$')}
+                  {isTournamentFormatKey(hand?.format)
+                    ? tr('Фиш', 'Ch')
+                    : hand?.currency === 'other'
+                      ? tr('Деньги', 'Cash')
+                      : hand?.currency_symbol || '$'}
                 </button>
               </div>
               <button

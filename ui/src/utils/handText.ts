@@ -115,7 +115,7 @@ export function buildHandContextMeta(
     if (isTournament) {
       return Number.isInteger(val) ? fmtInt(val, lang) : String(val);
     }
-    const sym = hand.currency_symbol || currencySymbol(hand.currency) || '$';
+    const sym = hand.currency_symbol || currencySymbol(hand.currency) || (hand.currency === 'other' ? '' : '$');
     return `${sym}${Number.isInteger(val) ? val : val.toFixed(2)}`;
   };
   const blindsBase = `${fmtBlind(hand.sb)}/${fmtBlind(hand.bb)}`;

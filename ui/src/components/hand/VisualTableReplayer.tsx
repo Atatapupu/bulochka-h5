@@ -528,7 +528,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
   const chipCurrency = isTournament ? 'chips' : hand.currency;
   const bountySym =
     hand.currency && hand.currency !== 'chips'
-      ? hand.currency_symbol || currencySymbol(hand.currency) || '$'
+      ? hand.currency_symbol || currencySymbol(hand.currency) || (hand.currency === 'other' ? '' : '$')
       : hand.currency_symbol && !/^(chips|t|)$/i.test(hand.currency_symbol.trim())
         ? hand.currency_symbol
         : '$';
@@ -646,7 +646,11 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
               aria-pressed={unitMode === 'cash'}
               onClick={() => onUnitModeChange('cash')}
             >
-              {isTournament ? tr('Фиш', 'Ch') : hand.currency_symbol || '$'}
+              {isTournament
+                ? tr('Фиш', 'Ch')
+                : hand.currency === 'other'
+                  ? tr('Деньги', 'Cash')
+                  : hand.currency_symbol || '$'}
             </button>
             <button
               type="button"

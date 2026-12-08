@@ -85,6 +85,7 @@ export function currencySymbol(currency?: string | null): string {
     case 'rub':
       return '₽';
     case 'chips':
+    case 'other':
       return '';
     default:
       return '$';
@@ -96,7 +97,7 @@ export function fmtMoney(v: number | null | undefined, currency = 'usd', lang: U
   const sym = currencySymbol(currency);
   const abs = Math.abs(v);
   const sign = v < 0 ? '−' : '';
-  if (!sym) {
+  if (!sym && currency.toLowerCase() !== 'other') {
     return `${sign}${Math.round(abs).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')}`;
   }
   const formatted = abs >= 1000 ? abs.toFixed(0) : abs >= 100 ? abs.toFixed(1) : abs.toFixed(2);
@@ -116,7 +117,7 @@ export function fmtBuyin(
   }
   const amt = (buyinCents ?? 0) / 100;
   const cur = (buyinCurrency || 'usd').toLowerCase();
-  const sym = currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
+  const sym = cur === 'other' ? '' : currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
   const fmtAmt = (v: number) =>
     v >= 1000 ? v.toFixed(0) : Number.isInteger(v) ? String(v) : v.toFixed(2);
   const nativeStr = `${sym}${fmtAmt(amt)}`;
