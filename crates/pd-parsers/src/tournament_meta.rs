@@ -490,14 +490,7 @@ pub fn parse_tournament_buyin_with_context(
 
     // An explicit ISO code the model does not support (`$10+$1 AUD`) follows the amounts: the buy-in
     // currency is unknown, never the bare `$` (USD).
-    if toks.windows(2).any(|w| {
-        w[0].chars().any(|c| c.is_ascii_digit())
-            && matches!(
-                clean_amount_token(w[1]),
-                "AUD" | "MXN" | "INR" | "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF"
-                    | "RON" | "BGN" | "UAH" | "KZT" | "KRW" | "NZD" | "HKD" | "SGD" | "ZAR"
-            )
-    }) {
+    if has_unsupported_iso_after_amount(&toks) {
         return ParsedBuyin::UNKNOWN;
     }
 
@@ -527,6 +520,10 @@ pub fn parse_tournament_buyin_with_context(
         let full = level_trimmed(norm.as_ref());
         if full.len() > trimmed.len() && !game_word_fallback_blocked(full) {
             let toks: Vec<&str> = full.split_whitespace().collect();
+            if has_unsupported_iso_after_amount(&toks) {
+                return ParsedBuyin::UNKNOWN;
+            }
+            let toks = without_guarantee_amounts(&toks);
             let cur = resolve_buyin_currency(
                 detect_iso_currency(full),
                 detect_symbol_currency(full),
@@ -567,6 +564,48 @@ fn has_free_event_marker(lo: &str) -> bool {
         || lo.contains("step0")
 }
 
+/// `true` when a number is followed by an ISO code the model does not support (`$10+$1 AUD`).
+fn has_unsupported_iso_after_amount(toks: &[&str]) -> bool {
+    toks.windows(2).any(|w| {
+        w[0].chars().any(|c| c.is_ascii_digit())
+            && matches!(
+                clean_amount_token(w[1]),
+                "AUD" | "MXN" | "INR" | "SEK" | "NOK" | "DKK" | "PLN" | "CHF" | "CZK" | "HUF"
+                    | "RON" | "BGN" | "UAH" | "KZT" | "KRW" | "NZD" | "HKD" | "SGD" | "ZAR"
+            )
+    })
+}
+
+fn is_amount_token(t: &str) -> bool {
+    !t.starts_with('+')
+        && !t.starts_with('#')
+        && (t.starts_with(|c: char| c.is_ascii_digit()) || detect_symbol_currency(t).is_some())
+        && t.chars().any(|c| c.is_ascii_digit())
+}
+
+/// The tokens of a title without the amount that follows a `Guarantee` / `Guaranteed` / `Gtd` /
+/// `Prize Pool` word: that amount is the prize pool, never the buy-in. The one exception is a
+/// larger amount right before the word (`$100,000 Guarantee $55`): the price comes after it.
+fn without_guarantee_amounts<'a>(toks: &[&'a str]) -> Vec<&'a str> {
+    let word = |i: usize| clean_amount_token(toks[i]).to_ascii_lowercase();
+    let units = |i: usize| parse_units(clean_amount_token(toks[i]));
+    (0..toks.len())
+        .filter(|&i| {
+            let prize_word = i >= 1
+                && (matches!(word(i - 1).as_str(), "guarantee" | "guaranteed" | "gtd" | "prizepool")
+                    || (i >= 2 && word(i - 2) == "prize" && word(i - 1) == "pool"));
+            if !prize_word || !is_amount_token(toks[i]) {
+                return true;
+            }
+            let word_at = if word(i - 1) == "pool" { i - 2 } else { i - 1 };
+            word_at >= 1
+                && is_amount_token(toks[word_at - 1])
+                && matches!((units(word_at - 1), units(i)), (Some(a), Some(b)) if a > b)
+        })
+        .map(|i| toks[i])
+        .collect()
+}
+
 /// `true` when the game-word fallback must not read an amount from the whole title: it carries a
 /// free event or satellite marker the cut title would have been checked for, or a `Guarantee`
 /// word followed by an amount that is itself followed by another amount (`Guarantee $100,000 $55`).
@@ -579,19 +618,13 @@ fn game_word_fallback_blocked(full: &str) -> bool {
     if has_target && is_satellite_title(&lo, full, before_target) {
         return true;
     }
-    let is_amount = |t: &str| {
-        !t.starts_with('+')
-            && !t.starts_with('#')
-            && (t.starts_with(|c: char| c.is_ascii_digit()) || detect_symbol_currency(t).is_some())
-            && t.chars().any(|c| c.is_ascii_digit())
-    };
     let toks: Vec<&str> = full.split_whitespace().collect();
     toks.windows(3).any(|w| {
         matches!(
             clean_amount_token(w[0]).to_ascii_lowercase().as_str(),
             "guarantee" | "guaranteed" | "gtd"
-        ) && is_amount(w[1])
-            && is_amount(w[2])
+        ) && is_amount_token(w[1])
+            && is_amount_token(w[2])
     })
 }
 
