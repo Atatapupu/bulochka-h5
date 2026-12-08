@@ -231,3 +231,85 @@ fn game_word_fallback_still_reads_paid_buyin() {
     let p = parse_tournament_buyin("Omaha Sunday $100,000 Guarantee $55");
     assert_eq!((p.buyin_cents, p.known), (5500, true));
 }
+
+// A guarantee or prize pool amount after a game word is never the buy-in: the title is unknown,
+// or the real price when it is named next to it.
+#[test]
+fn game_word_guarantee_amount_is_never_the_buyin() {
+    // (title, the guarantee or prize pool amount in cents, the real price allowed besides unknown)
+    let cases: [(&str, i32, Option<i32>); 7] = [
+        ("Omaha Guarantee $100,000", 10_000_000, None),
+        ("Omaha Sunday Million Guarantee $100,000", 10_000_000, None),
+        ("Omaha Series $10 Gtd $5,000", 500_000, Some(1000)),
+        ("Omaha Series $55 Guarantee $100,000", 10_000_000, Some(5500)),
+        ("Omaha Series $11 Guarantee $50,000 Rebuy $11", 5_000_000, Some(1100)),
+        ("Omaha Prize Pool $50,000 $55", 5_000_000, Some(5500)),
+        ("Omaha Series $10+$1 Guarantee $50,000", 5_000_000, Some(1100)),
+    ];
+    let mut bad = Vec::new();
+    for (t, guarantee, price) in cases {
+        for full in [t.to_string(), format!("{t} Pot Limit Omaha")] {
+            let r = hand(&full, None);
+            let unknown = (r.1, r.2) == (0, false);
+            let price_ok = price.is_some_and(|p| (r.1, r.2) == (p, true));
+            if r.1 == guarantee || !(unknown || price_ok) {
+                bad.push(format!("{full}: {r:?}"));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// A title with a guarantee word and a price: a known amount is the price, never the guarantee.
+#[test]
+fn game_word_guarantee_and_price_never_reads_the_guarantee() {
+    let mut bad = Vec::new();
+    for (t, price, guarantee) in [
+        ("Omaha Series Guarantee $5,000 $10+$1", 1100, 500_000),
+        ("Omaha Sunday Guarantee $100,000 $50+$5", 5500, 10_000_000),
+        ("Omaha Series $10+$1 Guarantee $50,000 $5", 1100, 5_000_000),
+        ("Omaha Sunday Guarantee $100,000 $55", 5500, 10_000_000),
+    ] {
+        let r = hand(t, None);
+        let ok = (r.1, r.2) == (0, false) || (r.1, r.2) == (price, true);
+        if r.1 == guarantee || !ok {
+            bad.push(format!("{t}: {r:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// An unsupported ISO currency code after the amounts keeps the buy-in unknown in the game-word
+// fallback as it does for a title without a game word.
+#[test]
+fn game_word_fallback_unsupported_currency_is_unknown() {
+    let mut bad = Vec::new();
+    for t in [
+        "Omaha Series $10+$1 AUD",
+        "Hold'em Series $10+$1 AUD",
+        "Omaha Series $11 AUD",
+    ] {
+        let r = hand(t, None);
+        if (r.1, r.2) != (0, false) {
+            bad.push(format!("{t}: {r:?}"));
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// Guards: supported currency codes and the price after a larger guarantee keep their reading.
+#[test]
+fn game_word_fallback_keeps_supported_currency_and_price_after_guarantee() {
+    let r = hand("Omaha Series $10+$1 CAD", None);
+    assert_eq!((r.1, r.2), (1100, true));
+    for t in [
+        "Omaha Sunday $100,000 Guarantee $55",
+        "Omaha Sunday $100,000 Gtd $55",
+    ] {
+        let r = hand(t, None);
+        assert_eq!((r.1, r.2), (5500, true), "{t}");
+    }
+    // No game word before the price: the read stays the one of the cut-free path.
+    let r = hand("Sunday $100,000 Guarantee $55", None);
+    assert_eq!((r.1, r.2), (5500, true));
+}
