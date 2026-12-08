@@ -1701,7 +1701,20 @@ fn process_extracted_archive_files(
                 .unwrap_or("")
                 .to_ascii_lowercase();
             if is_external_archive_name(&lower) {
-                match extract_external_archive_to_dir(p, extract_base_dir, Some(cancel.as_ref())) {
+                let nested_res =
+                    extract_external_archive_to_dir(p, extract_base_dir, Some(cancel.as_ref()));
+                if let Ok(nested) = &nested_res {
+                    for name in nested.failed_entries() {
+                        observer.on_entry_error(
+                            &p.display().to_string(),
+                            &format!("{name}: entry failed to extract (damaged archive entry)"),
+                        );
+                        observer.on_archive_entry_failed(&format!(
+                            "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                        ));
+                    }
+                }
+                match nested_res {
                     Ok(nested) => match discover_import_files_cancellable(
                         &[nested.path().to_path_buf()],
                         Some(cancel.as_ref()),
@@ -1824,11 +1837,23 @@ fn process_extracted_archive_files(
                             .unwrap_or("")
                             .to_ascii_lowercase();
                         if is_external_archive_name(&lower) {
-                            match extract_external_archive_to_dir(
+                            let nested_res = extract_external_archive_to_dir(
                                 p,
                                 extract_base_dir,
                                 Some(cancel.as_ref()),
-                            ) {
+                            );
+                            if let Ok(nested) = &nested_res {
+                                for name in nested.failed_entries() {
+                                    observer.on_entry_error(
+                                        &p.display().to_string(),
+                                        &format!("{name}: entry failed to extract (damaged archive entry)"),
+                                    );
+                                    observer.on_archive_entry_failed(&format!(
+                                        "Ошибка в записи архива {name}: entry failed to extract (damaged archive entry)"
+                                    ));
+                                }
+                            }
+                            match nested_res {
                                 Ok(nested) => match discover_import_files_cancellable(
                                     &[nested.path().to_path_buf()],
                                     Some(cancel.as_ref()),
