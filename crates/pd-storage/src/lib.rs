@@ -3516,7 +3516,19 @@ impl Database {
         let seg_has_raw = seg.has_raw_text();
         let hp_idx = seg.hand_players_index();
         let players_buf = if hp_idx.is_some() {
-            Some(seg.read_all_player_hands_ephemeral()?)
+            let buf = seg.read_all_player_hands_ephemeral()?;
+            // Like unreadable event blocks, unreadable player blocks must abort compaction, not drop rows.
+            if buf.len() != hdr.n_player_hands as usize {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().join("player_blocks.idx"),
+                    detail: format!(
+                        "segment header promises {} player-hand rows, {} could be read",
+                        hdr.n_player_hands,
+                        buf.len()
+                    ),
+                });
+            }
+            Some(buf)
         } else {
             None
         };
