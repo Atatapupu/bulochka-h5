@@ -93,3 +93,65 @@ fn startdate_without_readable_date_stays_quarantined() {
         assert_eq!(ts(bad), None, "{bad:?}");
     }
 }
+
+// PIW-101 round 3: a multibyte whitespace between date and time reads as a plain blank (no panic).
+#[test]
+fn multibyte_whitespace_separator_is_read_like_a_blank() {
+    for s in [
+        "10-18-2026\u{a0}17:39:06",
+        "18/10/2026\u{a0}17:39:06",
+        "10-18-2026\u{2003}17:39:06",
+    ] {
+        let got = std::panic::catch_unwind(|| ts(s));
+        assert_eq!(got.ok(), Some(Some(1_792_345_146)), "{s:?}");
+    }
+}
+
+// PIW-101 round 3: odd startdates never panic the parser, whatever they decode to.
+#[test]
+fn odd_startdates_never_panic() {
+    let inputs = [
+        "10-18-2026\u{a0}17:39:06",
+        "18/10/2026\u{a0}17:39:06",
+        "10-18-2026\u{2003}17:39:06",
+        "\u{a0}10-18-2026 17:39:06",
+        "\u{2003}2026-10-18T17:39:06",
+        "é10-18-2026",
+        "10-18-2026é",
+        "10-18-éé",
+        "éé-18-2026",
+        "10-éé-2026",
+        "é0-18-2026",
+        "2026-10-18\u{a0}",
+        "2026-10-18T\u{a0}17:39:06",
+        "2026-10-18Té17:39:06",
+        "2026-10-18T17:39:06é",
+        "2026-10-18T17:39:06Zé",
+        "2026-10-18T17:39:06+é",
+        "2026-10-18T17:39:06+é:00",
+        "2026-10-18T17:39:06+0é",
+        "2026-10-18T17:39:06+02:0é",
+        "2026-10-18T17:39:06+\u{a0}",
+        "2026-10-18T17:39:06\u{a0}",
+        "2026-10-18T17:39:06\u{2003}+02:00",
+        "2026-10-18T17:39:06+02:00\u{a0}",
+        "2026-10-18T17:39:06+02:00é",
+        "2026-10-18T17:39:06+😀",
+        "😀",
+        "😀-😀-😀",
+        "10-18-2026 😀",
+        "T",
+        "-",
+        "+",
+        "é",
+        "2026-10-18T",
+        "2026-10-18T+",
+        "2026-10-18T17:39:06+",
+        "2026-10-18T17:39:06+é",
+        "",
+    ];
+    for s in inputs {
+        let res = std::panic::catch_unwind(|| ts(s));
+        assert!(res.is_ok(), "panicked on {s:?}");
+    }
+}
