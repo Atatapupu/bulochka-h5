@@ -121,6 +121,7 @@ pub enum Room {
     ClubGG = 10,
     Suprema = 11,
     ClawPoker = 12,
+    PartyPoker = 13,
 }
 
 impl Room {
@@ -139,6 +140,7 @@ impl Room {
             Self::ClubGG => "clubgg",
             Self::Suprema => "suprema",
             Self::ClawPoker => "clawpoker",
+            Self::PartyPoker => "partypoker",
         }
     }
 
@@ -156,6 +158,7 @@ impl Room {
             10 => Self::ClubGG,
             11 => Self::Suprema,
             12 => Self::ClawPoker,
+            13 => Self::PartyPoker,
             _ => Self::Unknown,
         }
     }

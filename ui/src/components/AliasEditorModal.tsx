@@ -21,6 +21,7 @@ export const ALIAS_ROOM_OPTIONS = [
   { value: 'wpt', label: 'WPT Global' },
   { value: 'suprema', label: 'Suprema' },
   { value: 'clawpoker', label: 'ClawPoker' },
+  { value: 'partypoker', label: 'PartyPoker' },
 ];
 
 interface DraftMember {

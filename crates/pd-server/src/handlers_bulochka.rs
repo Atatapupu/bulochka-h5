@@ -1614,7 +1614,7 @@ fn mirror_parsed_mistakes_to_global_cabinet(
     Ok((nicks, cab_total))
 }
 
-const ALL_ROOMS: [Room; 13] = [
+const ALL_ROOMS: [Room; 14] = [
     Room::PokerStars,
     Room::GGPoker,
     Room::CoinPoker,
@@ -1627,6 +1627,7 @@ const ALL_ROOMS: [Room; 13] = [
     Room::WptGlobal,
     Room::Suprema,
     Room::ClawPoker,
+    Room::PartyPoker,
     Room::Unknown,
 ];
 
@@ -1753,6 +1754,8 @@ fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
         Some(Room::Suprema)
     } else if r.contains("claw") {
         Some(Room::ClawPoker)
+    } else if r.contains("party") || r.contains("bwin") {
+        Some(Room::PartyPoker)
     } else {
         None
     }

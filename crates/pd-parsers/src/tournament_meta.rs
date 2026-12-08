@@ -569,6 +569,7 @@ pub fn detect_tournament_format_canonical(
         || lo.contains("expresso")
         || lo.contains("twister")
         || lo.contains("jackpot sng")
+        || lo.contains("sng jackpot")
         || lo.contains("jackpot poker")
         || lo.contains("blitz jackpot")
         || lo.contains("partypoker spins")

@@ -15,6 +15,7 @@ export type Room =
   | 'clubgg'
   | 'suprema'
   | 'clawpoker'
+  | 'partypoker'
   | 'unknown';
 
 export type GameType = 'nlh' | 'plo4' | 'plo5' | 'plo6' | 'short_deck';

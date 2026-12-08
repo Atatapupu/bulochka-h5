@@ -149,6 +149,7 @@ const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
   { id: 'clubgg', label: 'ClubGG' },
   { id: 'suprema', label: 'Suprema' },
   { id: 'clawpoker', label: 'ClawPoker' },
+  { id: 'partypoker', label: 'PartyPoker' },
 ];
 
 const GAME_OPTIONS: Array<{ id: GameType; label: string }> = [

@@ -446,7 +446,7 @@ pub fn canonicalize_and_verify(
             };
             if saw_bit != 0 {
                 for i in 0..n {
-                    if !folded[i] {
+                    if !folded[i] && !sitting_out[i] {
                         pf_bits[i] |= saw_bit;
                     }
                 }
@@ -520,7 +520,7 @@ pub fn canonicalize_and_verify(
         // Actor's total available behind + already committed on street
         let actor_total_available = own_stack_before + invested_street[idx];
         for j in 0..n {
-            if !folded[j] {
+            if !folded[j] && !sitting_out[j] {
                 players_in_pot += 1;
                 let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                 if rem_j > 0 {
@@ -542,7 +542,7 @@ pub fn canonicalize_and_verify(
         }
         // Remaining stack-based effective stack at decision = min(own_stack_before, max_other_available_vs_actor_bet)
         let max_other_stack = (0..n)
-            .filter(|&j| j != idx && !folded[j])
+            .filter(|&j| j != idx && !folded[j] && !sitting_out[j])
             .map(|j| {
                 let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                 (rem_j + invested_street[j] - invested_street[idx]).max(0)
@@ -552,7 +552,7 @@ pub fn canonicalize_and_verify(
         let eff_stack_at_decision = own_stack_before.min(max_other_stack);
         let eff_stack_vpiped = if has_vpiped_other {
             let max_vpip_stack = (0..n)
-                .filter(|&j| j != idx && !folded[j] && vpiped[j])
+                .filter(|&j| j != idx && !folded[j] && !sitting_out[j] && vpiped[j])
                 .map(|j| {
                     let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                     (rem_j + invested_street[j] - invested_street[idx]).max(0)
@@ -581,6 +581,7 @@ pub fn canonicalize_and_verify(
         }
 
         if ev.action.is_decision() {
+            sitting_out[idx] = false;
             if folded[idx] {
                 return Err(QuarantineReason::InvalidAction(format!(
                     "seat {} acted after folding on {:?}",
@@ -845,7 +846,7 @@ pub fn canonicalize_and_verify(
 
                 // Effective bet amount capped by maximum opponent total available behind
                 let max_other_behind_total = (0..n)
-                    .filter(|&j| j != idx && !folded[j])
+                    .filter(|&j| j != idx && !folded[j] && !sitting_out[j])
                     .map(|j| {
                         let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                         rem_j + invested_street[j]

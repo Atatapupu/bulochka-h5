@@ -31,6 +31,9 @@ impl RoomParser for P888Parser {
     }
 
     fn can_parse(&self, raw_hand: &str) -> bool {
+        if raw_hand.contains("Hand History For Game ") {
+            return false;
+        }
         let mut lines = raw_hand.lines().take(3);
         while let Some(l) = lines.next() {
             let t = l.trim_start_matches('\u{FEFF}').trim_start();
@@ -38,9 +41,15 @@ impl RoomParser for P888Parser {
                 || t.starts_with("***** 888poker")
                 || t.starts_with("***** Cassava")
                 || t.starts_with("***** 888.com")
-                || (t.starts_with("*****") && t.contains("Hand History for Game "))
             {
                 return true;
+            }
+            if t.starts_with("*****") && t.contains("Hand History for Game ") {
+                // Distinguish 888's short `***** Hand History for Game <id> *****` from any legacy
+                // lowercase PartyPoker exports (`Tourney ...` / `NL Texas` / `** Dealing down cards **`).
+                return !raw_hand.contains("** Dealing down cards **")
+                    && !raw_hand.contains("Tourney Texas")
+                    && !raw_hand.contains("NL Texas");
             }
         }
         false
@@ -88,6 +97,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     // Track per-seat state for uncalled bet calculation, short-BB repair, and sitting-out pruning
     let mut rem_stacks: Vec<Units> = Vec::new();
     let mut street_bet: Vec<Units> = Vec::new();
+    let mut ante_put: Vec<Units> = Vec::new();
     let mut total_put: Vec<Units> = Vec::new();
     let mut total_returned: Units = 0;
     let mut total_collected: Units = 0;
@@ -180,6 +190,14 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     &mut total_returned,
                     &mut events,
                 );
+                emit_uncalled_ante_if_allin(
+                    &seats,
+                    &street_bet,
+                    &mut ante_put,
+                    &mut rem_stacks,
+                    &mut total_returned,
+                    &mut events,
+                );
                 in_summary = true;
             } else if let Some((st, cards)) = parse_888_street_line(line) {
                 // Flush uncalled bet on previous street before transitioning
@@ -191,6 +209,16 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     &mut total_returned,
                     &mut events,
                 );
+                if st == Street::Flop {
+                    emit_uncalled_ante_if_allin(
+                        &seats,
+                        &street_bet,
+                        &mut ante_put,
+                        &mut rem_stacks,
+                        &mut total_returned,
+                        &mut events,
+                    );
+                }
                 street_bet.fill(0);
                 street_prog.apply_street_board(0, st, &cards, &mut boards)?;
                 current_street = st;
@@ -269,6 +297,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 if let Some(seat) = parse_888_seat_line(line) {
                     rem_stacks.push(seat.starting_stack.max(0));
                     street_bet.push(0);
+                    ante_put.push(0);
                     total_put.push(0);
                     seat_active_in_hand.push(false);
                     seat_folded.push(false);
@@ -288,6 +317,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     Post888::Ante => {
                         let add = a1.min(rem_stacks[idx]);
                         rem_stacks[idx] -= add;
+                        ante_put[idx] += add;
                         total_put[idx] += add;
                         max_ante_posted = max_ante_posted.max(add);
                         ante_units = ante_units.max(add);
@@ -734,6 +764,53 @@ fn emit_uncalled_if_any(
             ));
         }
     }
+}
+
+fn emit_uncalled_ante_if_allin(
+    seats: &[RawSeat],
+    street_bet: &[Units],
+    ante_put: &mut [Units],
+    rem_stacks: &mut [Units],
+    total_returned: &mut Units,
+    events: &mut Vec<RawEvent>,
+) {
+    if ante_put.is_empty() || !street_bet.iter().all(|&b| b == 0) {
+        return;
+    }
+    let has_ante_allin = ante_put
+        .iter()
+        .enumerate()
+        .any(|(i, &a)| a > 0 && rem_stacks[i] == 0);
+    if !has_ante_allin {
+        ante_put.fill(0);
+        return;
+    }
+    let mut max1: Units = 0;
+    let mut max2: Units = 0;
+    let mut leader: Option<usize> = None;
+    for (i, &a) in ante_put.iter().enumerate() {
+        if a > max1 {
+            max2 = max1;
+            max1 = a;
+            leader = Some(i);
+        } else if a > max2 {
+            max2 = a;
+        }
+    }
+    let excess = max1 - max2;
+    if excess > 0 {
+        if let Some(i) = leader {
+            rem_stacks[i] += excess;
+            *total_returned += excess;
+            events.push(RawEvent::simple(
+                seats[i].seat_no,
+                Street::Preflop,
+                ActionKind::UncalledReturn,
+                excess,
+            ));
+        }
+    }
+    ante_put.fill(0);
 }
 
 fn parse_888_stakes_line(line: &str) -> Option<(Units, Units, GameType, Currency, bool, i64)> {

@@ -109,6 +109,7 @@ pub fn parse_room(s: &str) -> ApiResult<Room> {
         "clubgg" => Ok(Room::ClubGG),
         "suprema" | "supremapoker" => Ok(Room::Suprema),
         "clawpoker" | "claw" => Ok(Room::ClawPoker),
+        "party" | "partypoker" | "partypoker.com" | "bwin" => Ok(Room::PartyPoker),
         "unknown" => Ok(Room::Unknown),
         other => Err(ApiError::bad_request(format!("unknown room '{other}'"))),
     }
@@ -118,6 +119,7 @@ pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
     match h2n_room_id {
         9 => Room::Winamax,
         10 => Room::PokerStars,
+        11 => Room::PartyPoker,
         13 => Room::IPoker,
         14 => Room::Poker888,
         15 | 62 => Room::Wpn,

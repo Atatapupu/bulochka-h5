@@ -2903,6 +2903,12 @@ fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, Strin
             }
         }
         if raw_line.starts_with("*****") {
+            if let Some(idx) = raw_line.find("Hand History For Game ") {
+                let id = extract_id_token(&raw_line[idx + "Hand History For Game ".len()..]);
+                if !id.is_empty() {
+                    return Some(("partypoker", id.to_owned()));
+                }
+            }
             if let Some(idx) = raw_line.find("Hand History for Game ") {
                 let id = extract_id_token(&raw_line[idx + "Hand History for Game ".len()..]);
                 if !id.is_empty() {

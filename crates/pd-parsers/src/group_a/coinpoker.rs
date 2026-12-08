@@ -45,6 +45,26 @@ impl RoomParser for CoinPokerParser {
         if first.starts_with("CoinPoker Hand #") {
             return true;
         }
+        if let Some(after_h) = first.strip_prefix("Hand #") {
+            let after_digits = after_h.trim_start_matches(|c: char| c.is_ascii_digit());
+            if after_digits.len() < after_h.len() && after_digits.starts_with(": ") {
+                let mut iter = raw_hand
+                    .lines()
+                    .skip(1)
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty());
+                if iter.next().is_some_and(|l2| l2.starts_with("Tournament '"))
+                    || ((after_digits.contains(": NLH ") || after_digits.contains(": PLO"))
+                        && after_digits.contains('(')
+                        && (raw_hand.contains('₮')
+                            || raw_hand.contains("ALLIN ")
+                            || raw_hand.contains("RETURN ")
+                            || raw_hand.contains("Tournament '")))
+                {
+                    return true;
+                }
+            }
+        }
         if first.starts_with("PokerStars Hand #") {
             if first.contains('₮') {
                 return true;
@@ -261,6 +281,7 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
     }
 
     let n = seats.len();
+    let orig_sitting_out: Vec<bool> = seats.iter().map(|s| s.is_sitting_out).collect();
     let mut seat_active = [false; 16];
     let mut seat_folded = [false; 16];
     let mut posted_sb_ev: [Option<(usize, Units)>; 16] = [None; 16];
@@ -274,6 +295,7 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
     let mut total_put: [Units; 16] = [0; 16];
     let mut total_returned: Units = 0;
     let mut total_collected: Units = 0;
+    let mut summary_collects: Vec<(usize, Units)> = Vec::new();
     let mut had_allin = false;
 
     let mut events: Vec<RawEvent> = Vec::new();
@@ -331,7 +353,7 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                 }
                 continue;
             }
-            // Populate hole cards from summary if not already known
+            // Populate hole cards & optional summary collects from `*** SUMMARY ***`
             if l.starts_with("Seat ") {
                 if let Some((sidx, hc, showed, mucked)) = parse_summary_seat_cards(l, &seats) {
                     if !hc.is_empty() {
@@ -343,6 +365,9 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
                     if mucked {
                         seats[sidx].mucked_hand = true;
                     }
+                }
+                if let Some((sidx, amt)) = parse_summary_seat_won(l, &seats) {
+                    summary_collects.push((sidx, amt));
                 }
             }
             continue;
@@ -854,30 +879,32 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
             if let Some(rest) = tail.strip_prefix("collected ") {
                 if let Some(amt) = parse_leading_units(rest) {
                     seat_active[sidx] = true;
-                    total_collected += amt;
-                    let is_side_pot = contains_ascii_ci(rest, b"side pot");
-                    let bidx = if contains_ascii_ci(rest, b"board 3")
-                        || (!is_side_pot && contains_ascii_ci(rest, b"pot-3"))
-                    {
-                        2
-                    } else if contains_ascii_ci(rest, b"board 2")
-                        || (!is_side_pot && contains_ascii_ci(rest, b"pot-2"))
-                    {
-                        1
-                    } else {
-                        showdown_board_idx
-                    };
-                    events.push(RawEvent {
-                        actor_seat: seat_no,
-                        street: Street::Showdown,
-                        action: ActionKind::Collect,
-                        amount: amt,
-                        is_raise_to: false,
-                        is_allin_marked: false,
-                        board_idx: bidx,
-                        time_ms: 0,
-                        synthesized: false,
-                    });
+                    if amt > 0 {
+                        total_collected += amt;
+                        let is_side_pot = contains_ascii_ci(rest, b"side pot");
+                        let bidx = if contains_ascii_ci(rest, b"board 3")
+                            || (!is_side_pot && contains_ascii_ci(rest, b"pot-3"))
+                        {
+                            2
+                        } else if contains_ascii_ci(rest, b"board 2")
+                            || (!is_side_pot && contains_ascii_ci(rest, b"pot-2"))
+                        {
+                            1
+                        } else {
+                            showdown_board_idx
+                        };
+                        events.push(RawEvent {
+                            actor_seat: seat_no,
+                            street: Street::Showdown,
+                            action: ActionKind::Collect,
+                            amount: amt,
+                            is_raise_to: false,
+                            is_allin_marked: false,
+                            board_idx: bidx,
+                            time_ms: 0,
+                            synthesized: false,
+                        });
+                    }
                 }
                 continue;
             }
@@ -908,11 +935,37 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
         }
     }
 
+    // Summary collect fallback: CPR/CoinPoker converters sometimes write `collected 0` or omit body
+    // `collected` lines while recording accurate `collected (X)` / `won (X)` in `*** SUMMARY ***`.
+    // Only apply when total body collects == 0, no cashouts, and Summary sum reconciles with net pot.
+    let sum_put_in: Units = total_put[..n].iter().sum();
+    if total_collected == 0 && cashouts.is_empty() && !summary_collects.is_empty() {
+        let expected_pot =
+            (sum_put_in - total_returned - rake_units - splash_fee_units - jackpot_units).max(0);
+        let summary_sum: Units = summary_collects.iter().map(|&(_, a)| a).sum();
+        if summary_sum > 0 && (expected_pot - summary_sum).abs() <= 150 {
+            for (sidx, amt) in summary_collects {
+                seat_active[sidx] = true;
+                total_collected += amt;
+                events.push(RawEvent {
+                    actor_seat: seats[sidx].seat_no,
+                    street: Street::Showdown,
+                    action: ActionKind::Collect,
+                    amount: amt,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+            }
+        }
+    }
+
     // Reconcile SPLASH dropped & Cashout with strict chip conservation:
     // - In CoinPoker Cash, `SPLASH dropped` is paid to the winner outside `collected`, so
     //   `total_put_in - total_returned - total_collected - rake - splash_fee == 0`.
     //   If a variant includes splash inside `collected`, `splash_dropped_units = splash_dropped_seen`.
-    let sum_put_in: Units = total_put[..n].iter().sum();
     let base_net_pot = sum_put_in - total_returned;
     let pot_after_fees = base_net_pot - rake_units - splash_fee_units - jackpot_units;
 
@@ -980,13 +1033,27 @@ fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReaso
         }
     }
 
-    // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected).
+    // Keep only seats that actually participated (posted, acted, dealt, showed/mucked, returned, or collected),
+    // while preserving `is_sitting_out` for ante-only sitting-out players with zero voluntary/blind actions.
     let active_seats: Vec<RawSeat> = seats
         .into_iter()
         .enumerate()
         .filter(|&(i, _)| seat_active[i])
-        .map(|(_, mut s)| {
-            s.is_sitting_out = false;
+        .map(|(i, mut s)| {
+            let had_non_ante = events.iter().any(|e| {
+                e.actor_seat == s.seat_no
+                    && !matches!(
+                        e.action,
+                        ActionKind::PostAnte
+                            | ActionKind::Collect
+                            | ActionKind::CashOut
+                            | ActionKind::SplashDrop
+                            | ActionKind::ObserverEnter
+                            | ActionKind::ObserverSitDown
+                            | ActionKind::ObserverBuyin
+                    )
+            });
+            s.is_sitting_out = orig_sitting_out[i] && !had_non_ante;
             s
         })
         .collect();
@@ -1110,6 +1177,28 @@ fn parse_summary_seat_cards(line: &str, seats: &[RawSeat]) -> Option<(usize, Hol
     }
     if tail.contains(" mucked") {
         return Some((sidx, HoleCards::EMPTY, false, true));
+    }
+    None
+}
+
+fn parse_summary_seat_won(line: &str, seats: &[RawSeat]) -> Option<(usize, Units)> {
+    let rest = line.strip_prefix("Seat ")?;
+    let colon = rest.find(": ")?;
+    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let sidx = seats.iter().position(|s| s.seat_no == seat_no)?;
+    let tail = &rest[colon + 2..];
+    let after_nick = tail
+        .strip_prefix(seats[sidx].player_name.as_str())
+        .unwrap_or(tail);
+    for marker in [" collected (", " won ("] {
+        if let Some(pos) = after_nick.find(marker) {
+            let inside = &after_nick[pos + marker.len()..];
+            if let Some(amt) = parse_leading_units(inside) {
+                if amt > 0 {
+                    return Some((sidx, amt));
+                }
+            }
+        }
     }
     None
 }

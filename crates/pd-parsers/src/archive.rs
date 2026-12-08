@@ -557,8 +557,11 @@ fn detect_text_boundary_hint(
         }
     }
     if line.starts_with("*****") {
-        if let Some(idx) = line.find("Hand History for Game ") {
-            let after = &line[idx + "Hand History for Game ".len()..];
+        if let Some(idx) = line
+            .find("Hand History For Game ")
+            .or_else(|| line.find("Hand History for Game "))
+        {
+            let after = &line[idx + "Hand History For Game ".len()..];
             let id = after.split_whitespace().next();
             return Some((BoundaryKind::P888Banner, id));
         }
@@ -619,15 +622,24 @@ fn detect_text_boundary_hint(
             }
         }
         b'H' => {
-            // WPN Cash legacy (`Hand #<digits> - Holdem...` / `Omaha...`)
+            // WPN Cash legacy (`Hand #<digits> - Holdem...`) & CoinPoker native (`Hand #<digits>: NLH/PLO (...)`)
             if let Some(rest) = line.strip_prefix("Hand #") {
                 let after_digits = rest.trim_start_matches(|c: char| c.is_ascii_digit());
                 if after_digits.len() < rest.len()
-                    && after_digits.starts_with(" - ")
-                    && (after_digits.contains("Holdem")
-                        || after_digits.contains("Hold'em")
-                        || after_digits.contains("Omaha")
-                        || after_digits.contains("Limit"))
+                    && ((after_digits.starts_with(" - ")
+                        && (after_digits.contains("Holdem")
+                            || after_digits.contains("Hold'em")
+                            || after_digits.contains("Omaha")
+                            || after_digits.contains("Limit")))
+                        || (after_digits.starts_with(": ")
+                            && (after_digits.starts_with(": NLH (")
+                                || after_digits.starts_with(": PLO (")
+                                || after_digits.starts_with(": PLO4 (")
+                                || after_digits.starts_with(": PLO5 (")
+                                || after_digits.starts_with(": PLO6 (")
+                                || after_digits.starts_with(": PLO 4 (")
+                                || after_digits.starts_with(": PLO 5 (")
+                                || after_digits.starts_with(": PLO 6 ("))))
                 {
                     return Some((BoundaryKind::Standard, None));
                 }
@@ -864,6 +876,7 @@ fn find_embedded_hand_boundary_with_hash(
                 if bytes[idx - 1] != b'*'
                     && (bytes[idx..].starts_with(b"***** 888poker")
                         || bytes[idx..].starts_with(b"***** Cassava")
+                        || line[idx..].contains("Hand History For Game ")
                         || line[idx..].contains("Hand History for Game "))
                     && !is_inside_chat_quote(&line[..idx])
                     && detect_text_boundary(&line[idx..]).is_some()

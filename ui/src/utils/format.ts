@@ -197,6 +197,7 @@ export function roomLabel(room: string): string {
     clubgg: 'ClubGG',
     suprema: 'Suprema',
     clawpoker: 'ClawPoker',
+    partypoker: 'PartyPoker',
     unknown: getActiveUiLang() === 'en' ? 'Other' : 'Другой',
   };
   return map[key] ?? room;

@@ -331,9 +331,14 @@ pub(crate) fn contains_plo_word(lower: &str) -> bool {
 /// Detect `GameType` from header text.
 pub fn detect_game_type(header: &str) -> GameType {
     let lower = header.to_ascii_lowercase();
-    if lower.contains("plo6") || lower.contains("6 card omaha") || lower.contains("6-card omaha") {
+    if lower.contains("plo6")
+        || lower.contains("plo 6")
+        || lower.contains("6 card omaha")
+        || lower.contains("6-card omaha")
+    {
         GameType::Plo6
     } else if lower.contains("plo5")
+        || lower.contains("plo 5")
         || lower.contains("5 card omaha")
         || lower.contains("5-card omaha")
     {
