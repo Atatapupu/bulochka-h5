@@ -2137,6 +2137,7 @@ pub async fn player_graph(
                 uid: u64,
                 room_id: u8,
                 tournament_hash: u64,
+                is_tourney: bool,
                 currency: u8,
                 seats: u32,
                 net_bb: f64,
@@ -2279,7 +2280,7 @@ pub async fn player_graph(
                 cum_nsd_cash += d.nsd_cash;
                 cum_rake_cash += d.rake_cash;
                 cum_splash_cash += d.splash_cash;
-                if d.tournament_hash != 0 {
+                if d.is_tourney {
                     chips_hands += 1;
                     cum_net_chips += d.net_cash;
                     cum_ev_chips += d.ev_cash;
@@ -2470,6 +2471,9 @@ pub async fn player_graph(
                         uid: h.hand_uid,
                         room_id: h.room_id,
                         tournament_hash: seg.tournament_hash(hidx as u32),
+                        // Segments written before the hash sidecar existed have hash 0: fall back to the stored format.
+                        is_tourney: seg.tournament_hash(hidx as u32) != 0
+                            || pd_model::GameFormat::from_u8(h.format).is_tournament(),
                         currency: h.currency,
                         seats: a.seats,
                         net_bb: a.net_bb,
@@ -2734,7 +2738,7 @@ pub async fn player_graph(
                     ev_cash,
                     rake_cash,
                     splash_cash,
-                    is_tourney: thash != 0,
+                    is_tourney: thash != 0 || pd_model::GameFormat::from_u8(hand.format).is_tournament(),
                 });
             };
             {
