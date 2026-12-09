@@ -374,16 +374,23 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return map;
   }, [hand, bulHandState?.eval]);
 
-  const isMttNlhWithCards = Boolean(
+  const isBulochkaNlhWithCards = Boolean(
     hand &&
       hand.game_type === 'nlh' &&
       !hand.flags.is_rit &&
       !hand.flags.is_two_boards &&
+      !hand.flags.is_straddle &&
+      !hand.flags.is_bomb_pot &&
       (hand.format === 'mtt' ||
         hand.format === 'pko' ||
         hand.format === 'mystery_bounty' ||
         hand.format === 'sng' ||
-        hand.format === 'blast_spin') &&
+        hand.format === 'blast_spin' ||
+        ((hand.format === 'cash' || hand.format === 'cash_hu' || hand.format === 'snap_zoom') &&
+          hand.ante <= 0 &&
+          hand.straddle <= 0 &&
+          (hand.n_players || hand.seats.length) >= 2 &&
+          (hand.n_players || hand.seats.length) <= 6)) &&
       hand.seats.some((s) => s.hole_cards.length >= 2)
   );
   const bulConnected = Boolean(bulochkaStatus?.connected);
@@ -392,7 +399,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const showPromoFooterBtn =
     !bulConnected &&
     !hasBulCache &&
-    isMttNlhWithCards &&
+    isBulochkaNlhWithCards &&
     (bulochkaStatus?.show_promo_without_key ?? true);
   const worstZoneDot = bulHandState?.eval_meta?.worst_zone
     ? zoneCssClass(bulHandState.eval_meta.worst_zone)

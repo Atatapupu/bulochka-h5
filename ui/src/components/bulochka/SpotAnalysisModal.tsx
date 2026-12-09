@@ -596,7 +596,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
                   {tr('С картами:', 'Loaded w/ cards:')} <b>{fmtInt(preview.total_input_hands)}</b>
                 </span>
                 <span>
-                  {tr('Подходят MTT NLH:', 'Eligible MTT NLH:')}{' '}
+                  {tr('Подходят NLH:', 'Eligible NLH:')}{' '}
                   <b>{fmtInt(preview.mistakes_eligible_hands ?? preview.eligible_hands)}</b>
                 </span>
                 {preview.skipped_no_cards > 0 ? (
@@ -606,7 +606,7 @@ export const SpotAnalysisModal: React.FC<SpotAnalysisModalProps> = ({
                 ) : null}
                 {preview.skipped_non_mtt_or_plo > 0 ? (
                   <span className="faint">
-                    {tr(`не MTT NLH: ${fmtInt(preview.skipped_non_mtt_or_plo)}`, `non-MTT NLH: ${fmtInt(preview.skipped_non_mtt_or_plo)}`)}
+                    {tr(`неподх. (анте/7-9max/PLO): ${fmtInt(preview.skipped_non_mtt_or_plo)}`, `unsupported (ante/7-9max/PLO): ${fmtInt(preview.skipped_non_mtt_or_plo)}`)}
                   </span>
                 ) : null}
                 {preview.skipped_rit > 0 ? (

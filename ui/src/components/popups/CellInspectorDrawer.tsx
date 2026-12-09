@@ -681,7 +681,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
     const gt = filter?.game_types ?? [];
     if (gt.length > 0 && !gt.includes('nlh')) return false;
     const fm = filter?.game_formats ?? [];
-    if (fm.length > 0 && fm.every((x) => x === 'cash' || x === 'snap_zoom' || x === 'allin_or_fold')) {
+    if (fm.length > 0 && fm.every((x) => x === 'allin_or_fold' || x === 'flipout')) {
       return false;
     }
     return true;

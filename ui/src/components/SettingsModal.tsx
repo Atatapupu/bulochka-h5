@@ -1367,8 +1367,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           <div className="faint" style={{ fontSize: 12, lineHeight: 1.45 }}>
             {tr(
-              'Вычитка турнирных раздач и разбор с Булочкой.',
-              'Tournament leak review and Bulochka AI analysis.'
+              'Вычитка NLH-раздач (MTT и без-анте кеш 2–6max) и разбор с Булочкой.',
+              'NLH leak review (MTT & no-ante Cash 2–6max) and Bulochka AI analysis.'
             )}
           </div>
 
@@ -1494,8 +1494,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(e) => void handleBulPrefs({ show_promo_without_key: e.target.checked })}
                   />
                   {tr(
-                    'Показывать кнопку Bulochka.gg на турнирных раздачах без ключа',
-                    'Show Bulochka.gg button on tournament hands before connecting'
+                    'Показывать кнопку Bulochka.gg на подходящих NLH-раздачах без ключа',
+                    'Show Bulochka.gg button on eligible NLH hands before connecting'
                   )}
                 </label>
                 <a

@@ -251,6 +251,7 @@ export function formatLabel(fmt: string, lang: UiLang = getActiveUiLang()): stri
   const map: Record<string, string> = {
     all_mtt: en ? 'MTT (All)' : 'MTT (все)',
     cash: en ? 'Cash' : 'Кэш',
+    cash_hu: en ? 'Cash HU' : 'Кэш HU',
     mtt: 'Freezeout',
     pko: 'PKO',
     mystery_bounty: 'Mystery',
@@ -320,7 +321,7 @@ export function streetLabelRu(street: string, lang: UiLang = getActiveUiLang()):
 
 export function isCashFormatKey(fmt?: string | null): boolean {
   const f = (fmt || '').toLowerCase();
-  return f === 'cash' || f === 'snap_zoom' || f === 'allin_or_fold';
+  return f === 'cash' || f === 'cash_hu' || f === 'snap_zoom' || f === 'allin_or_fold';
 }
 
 export interface BuyinQuickPreset {

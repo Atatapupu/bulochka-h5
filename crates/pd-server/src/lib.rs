@@ -3287,6 +3287,29 @@ Total pot $2.50 | Rake $0.00
 Seat 1: HeroMtt (button) collected ($2.50)
 Seat 2: VilSB (small blind) folded before Flop
 Seat 3: VilBB (big blind) folded before Flop
+
+PokerStars Hand #8800001003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/11/20 14:10:00 ET
+Table 'CashAnteOnly' 6-max Seat #1 is the button
+Seat 1: HeroMtt ($100.00 in chips)
+Seat 2: VilSB ($100.00 in chips)
+Seat 3: VilBB ($100.00 in chips)
+HeroMtt: posts the ante $0.10
+VilSB: posts the ante $0.10
+VilBB: posts the ante $0.10
+VilSB: posts small blind $0.50
+VilBB: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to HeroMtt [Qh Qd]
+HeroMtt: raises $1.50 to $2.50
+VilSB: folds
+VilBB: folds
+Uncalled bet ($1.50) returned to HeroMtt
+HeroMtt collected $2.80 from pot
+*** SUMMARY ***
+Total pot $2.80 | Rake $0.00
+Seat 1: HeroMtt (button) collected ($2.80)
+Seat 2: VilSB (small blind) folded before Flop
+Seat 3: VilBB (big blind) folded before Flop
 ";
         fs::write(&hh_file, sample_mtt_and_cash).unwrap();
 
@@ -3318,7 +3341,7 @@ Seat 3: VilBB (big blind) folded before Flop
         )
         .await;
         assert_eq!(imp_res.status, 200);
-        assert_eq!(imp_res.json()["hands_inserted"], 2);
+        assert_eq!(imp_res.json()["hands_inserted"], 3);
         let mtt_uid = imp_res.json()["first_hand_uid"].as_u64().unwrap();
 
         let pl = http_request(addr, "GET", "/api/players?q=HeroMtt", None).await.json();
@@ -3431,7 +3454,7 @@ Seat 3: VilBB (big blind) folded before Flop
             .unwrap()
             .contains("Контбет 33%"));
 
-        // 5. Vychitka preview (filters Cash out!), start upload, sync mistakes, anti-double-charge check & badges
+        // 5. Vychitka preview (accepts MTT + no-ante Cash 6-max, filters Cash w/ ante out!), start upload, sync mistakes, anti-double-charge check & badges
         let prev1 = http_request(
             addr,
             "POST",
@@ -3443,9 +3466,11 @@ Seat 3: VilBB (big blind) folded before Flop
         .await;
         assert_eq!(prev1.status, 200);
         let p1 = prev1.json();
-        assert_eq!(p1["eligible_mtt_nlh"], 1);
+        assert_eq!(p1["eligible_mtt_nlh"], 2);
+        assert_eq!(p1["eligible_mtt_hands"], 1);
+        assert_eq!(p1["eligible_cash_hands"], 1);
         assert_eq!(p1["skipped_non_mtt_or_plo"], 1);
-        assert_eq!(p1["new_to_send"], 1);
+        assert_eq!(p1["new_to_send"], 2);
         assert_eq!(p1["already_sent"], 0);
 
         let start = http_request(
@@ -3454,14 +3479,14 @@ Seat 3: VilBB (big blind) folded before Flop
             "/api/bulochka/vychitka/start",
             Some(&serde_json::json!({
                 "subject": { "kind": "player", "player_id": hero_pid },
-                "upload_name": "Test MTT"
+                "upload_name": "Test MTT + Cash"
             })),
         )
         .await;
         assert_eq!(start.status, 200);
-        assert_eq!(start.json()["hands_sent_total"], 1);
+        assert_eq!(start.json()["hands_sent_total"], 2);
 
-        // Second preview MUST report already_sent=1, new_to_send=0 (zero double-charging!)
+        // Second preview MUST report already_sent=2, new_to_send=0 (zero double-charging!)
         let prev2 = http_request(
             addr,
             "POST",
@@ -3472,7 +3497,7 @@ Seat 3: VilBB (big blind) folded before Flop
         )
         .await;
         assert_eq!(prev2.status, 200);
-        assert_eq!(prev2.json()["already_sent"], 1);
+        assert_eq!(prev2.json()["already_sent"], 2);
         assert_eq!(prev2.json()["new_to_send"], 0);
 
         let sync = http_request(addr, "POST", "/api/bulochka/vychitka/sync/up_mock_1", None).await;
@@ -3481,7 +3506,7 @@ Seat 3: VilBB (big blind) folded before Flop
 
         let mistakes = http_request(addr, "GET", "/api/bulochka/vychitka/mistakes?zone=all", None).await;
         assert_eq!(mistakes.status, 200);
-        assert_eq!(mistakes.json()["items"].as_array().unwrap().len(), 1);
+        assert_eq!(mistakes.json()["items"].as_array().unwrap().len(), 2);
         assert_eq!(mistakes.json()["items"][0]["primary_topic"], "RvBB");
 
         let mark = http_request(
@@ -17560,6 +17585,9 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
             hand_id: "8899001122".into(),
             source: "vychitka".into(),
             model_ver: 0,
+            game_format: None,
+            stakes: None,
+            models_order: Vec::new(),
             remote_room: Some("PokerStars".into()),
             tournament_id: Some("771122".into()),
             tournament_name: Some("Bounty Test".into()),

@@ -8,6 +8,7 @@ import {
   fmtInt,
   formatLabel,
   gameTypeLabel,
+  isCashFormatKey,
   isTournamentFormatKey,
   roomLabel,
 } from './format';
@@ -61,7 +62,7 @@ export function formatBadgeShort(format: string | null | undefined, lang: 'ru' |
   if (f === 'sng') return 'SNG';
   if (f === 'satellite') return lang === 'en' ? 'Satellite' : 'Сателлит';
   if (f === 'flipout') return 'Flipout';
-  if (f === 'cash' || f === 'snap_zoom' || f === 'allin_or_fold') {
+  if (f === 'cash' || f === 'cash_hu' || f === 'snap_zoom' || f === 'allin_or_fold') {
     return formatLabel(f, lang);
   }
   return format ? formatLabel(format, lang) : '';
@@ -106,10 +107,13 @@ export function buildHandContextMeta(
   hand: HandDetailResponse,
   lang: 'ru' | 'en'
 ): HandContextMeta {
-  const isTournament = isTournamentFormatKey(hand.format);
-  const feltVariant = feltVariantForFormat(hand.format);
-  const formatBadge = formatBadgeShort(hand.format, lang);
-  const formatTooltip = isTournament ? feltLegendHint(hand.format, lang) : formatBadge;
+  const effFormat =
+    hand.format === 'cash' && hand.seats.length === 2 ? 'cash_hu' : hand.format;
+  const isCash = isCashFormatKey(effFormat);
+  const isTournament = !isCash && isTournamentFormatKey(effFormat);
+  const feltVariant = feltVariantForFormat(effFormat);
+  const formatBadge = formatBadgeShort(effFormat, lang);
+  const formatTooltip = isTournament ? feltLegendHint(effFormat, lang) : formatBadge;
 
   const fmtBlind = (val: number) => {
     if (isTournament) {
@@ -125,7 +129,7 @@ export function buildHandContextMeta(
       ? `${blindsBase} (${lang === 'en' ? 'ante' : 'анте'} ${fmtBlind(hand.ante)})`
       : blindsBase;
 
-  const buyinFallback = hand.buyin_known
+  const buyinFallback = isTournament && hand.buyin_known
     ? fmtBuyin(
         hand.buyin_cents,
         hand.buyin_currency,
@@ -134,9 +138,10 @@ export function buildHandContextMeta(
         lang
       )
     : '';
-  const buyinExpr = hand.tournament_buyin_raw?.trim() || buyinFallback;
-  const titleTrimmed = hand.tournament_title?.trim() || '';
-  const tidTrimmed = hand.tournament_id?.trim() || '';
+  const buyinExpr = isTournament ? hand.tournament_buyin_raw?.trim() || buyinFallback : '';
+  const titleTrimmed = isTournament ? hand.tournament_title?.trim() || '' : '';
+  const rawTid = isTournament ? hand.tournament_id?.trim() || '' : '';
+  const tidTrimmed = rawTid === '0' ? '' : rawTid;
 
   let primaryTitle = '';
   let buyinSuffix = '';

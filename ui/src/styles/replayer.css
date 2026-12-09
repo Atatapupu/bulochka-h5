@@ -797,6 +797,24 @@
   background: var(--felt-mystery-1);
 }
 
+.tbl-fmt-badge[data-felt="cash"],
+.vy-fmt-tag[data-felt="cash"] {
+  background: rgba(96, 165, 250, 0.14);
+  border-color: rgba(96, 165, 250, 0.36);
+  color: #8cc2ff;
+}
+
+:root[data-theme="light"] .tbl-fmt-badge[data-felt="cash"],
+:root[data-theme="light"] .vy-fmt-tag[data-felt="cash"] {
+  background: rgba(37, 99, 235, 0.1);
+  border-color: rgba(37, 99, 235, 0.3);
+  color: #1d4ed8;
+}
+
+.tbl-fmt-badge[data-felt="cash"] .tbl-fmt-dot {
+  background: #60a5fa;
+}
+
 .tbl-context-title {
   font-size: 12.5px;
   font-weight: 700;

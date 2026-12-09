@@ -22,6 +22,7 @@ export type GameType = 'nlh' | 'plo4' | 'plo5' | 'plo6' | 'short_deck';
 
 export type GameFormat =
   | 'cash'
+  | 'cash_hu'
   | 'mtt'
   | 'pko'
   | 'mystery_bounty'
@@ -2282,6 +2283,9 @@ export interface BulochkaEvalPayload {
   hand_id: string;
   source: 'evaluate' | 'vychitka' | string;
   model_ver?: number;
+  game_format?: string | null;
+  stakes?: string | null;
+  models_order?: string[];
   size_lo: number[];
   size_hi: number[];
   remote_room?: string | null;
@@ -2324,6 +2328,8 @@ export interface BulochkaHandAskRecord {
 
 export interface HandEligibilityDto {
   is_mtt_nlh: boolean;
+  is_supported_nlh?: boolean;
+  game_format?: string | null;
   has_hero_cards: boolean;
   has_hero_decisions: boolean;
   hero_player_id: number | null;
@@ -2369,6 +2375,8 @@ export interface VychitkaPreviewResponse {
   hero_nick: string | null;
   total_scanned: number;
   eligible_mtt_nlh: number;
+  eligible_mtt_hands?: number;
+  eligible_cash_hands?: number;
   already_sent: number;
   already_in_cabinet?: number;
   new_to_send: number;
@@ -2470,6 +2478,8 @@ export interface VychitkaMistakeCardDto {
   starred: boolean;
   has_ask?: boolean;
   format?: string | null;
+  game_format?: string | null;
+  stakes?: string | null;
   tournament_label?: string | null;
   eval: BulochkaEvalPayload;
 }
@@ -2632,6 +2642,9 @@ export interface StudySetHandItemDto {
   reviewed: boolean;
   starred: boolean;
   has_ask?: boolean;
+  format?: string | null;
+  game_format?: string | null;
+  stakes?: string | null;
   eval: BulochkaEvalPayload | null;
 }
 

@@ -860,7 +860,23 @@ function computeDecisionSizingCtx(
   return { isRaise, isPotPct, potBb, toCallBb, selfPutBb, minRaiseBb, effBb };
 }
 
-/** Reusable 3-model stacked probability bars + Vychitka-canonical 5-bucket sizing table (smallest -> largest) */
+/** Reusable model stacked probability bars + Vychitka-canonical 5-bucket sizing table (smallest -> largest) */
+function orderDecisionModels(
+  decision: BulochkaDecisionDto,
+  modelsOrder?: string[]
+): BulochkaDecisionDto {
+  if (!modelsOrder || modelsOrder.length === 0 || decision.models.length <= 1) {
+    return decision;
+  }
+  const rank = new Map(modelsOrder.map((m, idx) => [m, idx]));
+  const sorted = [...decision.models].sort((a, b) => {
+    const ra = rank.get(a.model) ?? 999;
+    const rb = rank.get(b.model) ?? 999;
+    return ra - rb;
+  });
+  return { ...decision, models: sorted };
+}
+
 export const ModelBarsBlock: React.FC<{
   decision: BulochkaDecisionDto;
   sizeLo?: number[];
@@ -881,6 +897,7 @@ export const ModelBarsBlock: React.FC<{
   const consProbs = decision.models.map((m) => modelProbForAction(m, consInfo.primary));
   const minP = consProbs.length ? Math.round(Math.min(...consProbs) * 100) : 0;
   const maxP = consProbs.length ? Math.round(Math.max(...consProbs) * 100) : 0;
+  const singleModel = decision.models.length === 1 ? decision.models[0] : null;
 
   const szCtx = useMemo(
     () => computeDecisionSizingCtx(hand, decision, heroStepMap),
@@ -1048,7 +1065,15 @@ export const ModelBarsBlock: React.FC<{
         <div>
           <span className="faint">{tr('Ты:', 'You:')} </span>
           <b>{bulochkaContextualActionLabel(decision.hero_action, decision.to_call_bb, lang)}</b>
-          {consDisp.isSplit && consDisp.topPair ? (
+          {singleModel ? (
+            <>
+              <span className="faint">
+                {' '}· {lang === 'en' ? `Model ${singleModel.model} prefers` : `Модель ${singleModel.model} за`}{' '}
+              </span>
+              <b style={{ color: 'var(--accent)' }}>{consDisp.label}</b>{' '}
+              <span className="dim">({maxP}%)</span>
+            </>
+          ) : consDisp.isSplit && consDisp.topPair ? (
             <>
               <span className="faint"> · {tr('Модели:', 'Models:')} </span>
               <b style={{ color: 'var(--accent)' }}>{consDisp.label}</b>{' '}
@@ -1620,6 +1645,8 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               hand_uid: reqUid,
               eligibility: {
                 is_mtt_nlh: true,
+                is_supported_nlh: true,
+                game_format: normalizedEval.game_format ?? null,
                 has_hero_cards: true,
                 has_hero_decisions: true,
                 hero_player_id: targetPlayerId ?? null,
@@ -1763,6 +1790,20 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const asks: BulochkaHandAskRecord[] = handState?.asks ?? [];
   const lastThreadId = asks.length > 0 ? asks[asks.length - 1].thread_id : '';
   const activeDecision = evalData?.decisions[selectedDecIdx] ?? evalData?.decisions[0] ?? null;
+  const orderedDecision = useMemo(
+    () => (activeDecision ? orderDecisionModels(activeDecision, evalData?.models_order) : null),
+    [activeDecision, evalData?.models_order]
+  );
+  const evalGameFormat = (
+    evalData?.game_format ||
+    activeDecision?.tournament_type ||
+    elig?.game_format ||
+    ''
+  ).toLowerCase();
+  const isCashEval = evalGameFormat === 'cash' || evalGameFormat === 'cash_hu';
+  const cashBadgeLabel = isCashEval
+    ? `${evalGameFormat === 'cash_hu' ? tr('Кэш HU', 'Cash HU') : tr('Кэш', 'Cash')}${evalData?.stakes ? ` ${evalData.stakes}` : ''}`
+    : '';
 
   // Disconnected & no local cached eval/asks -> tasteful native showcase
   if (!connected && !evalData && asks.length === 0) {
@@ -1778,8 +1819,8 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           </div>
           <div style={{ fontSize: 13, fontWeight: 700, lineHeight: 1.35 }}>
             {tr(
-              'Сверьте ход с 3 MTT-моделями и спросите Булочку прямо здесь',
-              'Compare your line against 3 MTT models & ask Bulochka right here'
+              'Сверьте ход с моделями (MTT и без-анте кеш 2–6max) и спросите Булочку',
+              'Compare your line against models (MTT & no-ante cash 2–6max) & ask Bulochka'
             )}
           </div>
           <div className="dim" style={{ fontSize: 12, lineHeight: 1.45 }}>
@@ -1894,16 +1935,33 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       ? tr(`1 из ${fmtInt(acc.eval_left)} разборов`, `1 of ${fmtInt(acc.eval_left)} evals`)
       : `${acc?.limits.evaluate_price_hands ?? 20} ${tr('разд.', 'hands')}`;
 
+  const evalModelCount = orderedDecision?.models.length ?? 0;
+  const probCardTitle =
+    evalModelCount === 1
+      ? lang === 'en'
+        ? `Model ${orderedDecision!.models[0].model} probabilities`
+        : `Вероятности модели ${orderedDecision!.models[0].model}`
+      : evalModelCount > 1
+        ? lang === 'en'
+          ? `${evalModelCount}-Model Probabilities`
+          : `Вероятности ${evalModelCount} моделей`
+        : tr('Вероятности моделей', 'Model Probabilities');
+
   return (
     <div className="bul-panel">
-      {/* 1. 3-Model V7 Probabilities Card */}
+      {/* 1. Dynamic Model Probabilities Card (1..N models: MTT, Cash 3–6max, Cash HU) */}
       <div className="bul-card">
         <div className="bul-card-head">
           <span className="bul-card-title">
             <Sparkles size={13} style={{ color: 'var(--accent)' }} />
-            {tr('Вероятности 3 моделей', '3-Model Probabilities')}
+            {probCardTitle}
           </span>
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+            {cashBadgeLabel ? (
+              <span className="vy-fmt-tag" data-felt="cash">
+                {cashBadgeLabel}
+              </span>
+            ) : null}
             {handState?.eval_meta ? (
               <>
                 <button
@@ -1982,7 +2040,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
             ) : null}
 
             <ModelBarsBlock
-              decision={activeDecision}
+              decision={orderedDecision ?? activeDecision}
               sizeLo={evalData.size_lo}
               sizeHi={evalData.size_hi}
               hand={hand}

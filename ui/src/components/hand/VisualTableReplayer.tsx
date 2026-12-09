@@ -25,6 +25,7 @@ import {
   fmtPct,
   fmtSignedBb,
   formatPositionLabel,
+  isCashFormatKey,
   isTournamentFormatKey,
   ruPlural,
   streetLabelRu,
@@ -565,7 +566,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
             {contextMeta.formatBadge ? (
               <span
                 className="tbl-fmt-badge"
-                data-felt={feltVariant}
+                data-felt={isCashFormatKey(hand.format) ? 'cash' : feltVariant}
                 data-testid="tbl-fmt-badge"
                 title={contextMeta.formatTooltip}
               >
