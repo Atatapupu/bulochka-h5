@@ -631,11 +631,20 @@ fn infer_payload_game_format(ev: &BulochkaEvalPayload) -> Option<&'static str> {
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
     {
-        return Some(if ev.decisions.iter().any(|d| d.models.len() == 1 && d.models[0].model == "Kruassan") {
-            "cash_hu"
-        } else {
-            "cash"
-        });
+        let is_hu_model = |m: &str| {
+            m.eq_ignore_ascii_case("Scalpel")
+                || m.eq_ignore_ascii_case("Katana")
+                || m.eq_ignore_ascii_case("Kruassan")
+        };
+        return Some(
+            if ev.decisions.iter().any(|d| {
+                !d.models.is_empty() && d.models.iter().all(|m| is_hu_model(&m.model))
+            }) {
+                "cash_hu"
+            } else {
+                "cash"
+            },
+        );
     }
     None
 }
@@ -18210,7 +18219,7 @@ Seat 2: OppHU (big blind) showed [Ks Kd] and lost with a pair of Kings";
             "hand_id": "2500001001",
             "game_format": "cash",
             "stakes": "$0.50/$1",
-            "models_order": ["Karavai", "Korzh", "Krendel"],
+            "models_order": ["Arbiter", "Gambit", "Verdict"],
             "tournament_type": "cash",
             "bounty": false,
             "tournament": { "id": "0", "name": "Cash $0.50/$1", "buyin": "$0.50/$1" },
@@ -18224,15 +18233,15 @@ Seat 2: OppHU (big blind) showed [Ks Kd] and lost with a pair of Kings";
             "nick": "HeroCash",
             "model_ver": 91,
             "models": [
-                { "model": "Karavai", "fold": 0.04, "check": 0.0, "call": 0.16, "raise": 0.80, "allin": 0.0 },
-                { "model": "Korzh", "fold": 0.05, "check": 0.0, "call": 0.15, "raise": 0.80, "allin": 0.0 },
-                { "model": "Krendel", "fold": 0.03, "check": 0.0, "call": 0.17, "raise": 0.80, "allin": 0.0 }
+                { "model": "Arbiter", "fold": 0.04, "check": 0.0, "call": 0.16, "raise": 0.80, "allin": 0.0 },
+                { "model": "Gambit", "fold": 0.05, "check": 0.0, "call": 0.15, "raise": 0.80, "allin": 0.0 },
+                { "model": "Verdict", "fold": 0.03, "check": 0.0, "call": 0.17, "raise": 0.80, "allin": 0.0 }
             ]
         });
         let p6 = parse_mistake_item_to_eval(&item_cash6, &[], &[]).expect("parse cash6");
         assert_eq!(p6.payload.game_format.as_deref(), Some("cash"));
         assert_eq!(p6.payload.stakes.as_deref(), Some("$0.50/$1"));
-        assert_eq!(p6.payload.models_order, vec!["Karavai", "Korzh", "Krendel"]);
+        assert_eq!(p6.payload.models_order, vec!["Arbiter", "Gambit", "Verdict"]);
         assert!(p6.payload.tournament_id.is_none());
         assert!(p6.payload.tournament_name.is_none());
         assert!(p6.payload.tournament_buyin.is_none());
@@ -18241,7 +18250,7 @@ Seat 2: OppHU (big blind) showed [Ks Kd] and lost with a pair of Kings";
             "hand_id": "2500002002",
             "game_format": "cash_hu",
             "stakes": "$5/$10",
-            "models_order": ["Kruassan"],
+            "models_order": ["Scalpel"],
             "tournament_type": "cash_hu",
             "bounty": false,
             "tournament": { "id": "0" },
@@ -18255,23 +18264,52 @@ Seat 2: OppHU (big blind) showed [Ks Kd] and lost with a pair of Kings";
             "nick": "HeroHU",
             "model_ver": 91,
             "models": [
-                { "model": "Kruassan", "fold": 0.04, "check": 0.0, "call": 0.16, "raise": 0.80, "allin": 0.0 }
+                { "model": "Scalpel", "fold": 0.04, "check": 0.0, "call": 0.16, "raise": 0.80, "allin": 0.0 }
             ]
         });
         let phu = parse_mistake_item_to_eval(&item_hu, &[], &[]).expect("parse cash hu");
         assert_eq!(phu.payload.game_format.as_deref(), Some("cash_hu"));
         assert_eq!(phu.payload.stakes.as_deref(), Some("$5/$10"));
-        assert_eq!(phu.payload.models_order, vec!["Kruassan"]);
+        assert_eq!(phu.payload.models_order, vec!["Scalpel"]);
         assert!(phu.payload.tournament_id.is_none());
+
+        // Fallback format inference (Scalpel / Katana / legacy Kruassan -> cash_hu; 3-6max -> cash)
+        let mk_fallback_ev = |names: &[&str]| {
+            let mut ev = phu.payload.clone();
+            ev.game_format = None;
+            ev.stakes = Some("$5/$10".to_string());
+            ev.models_order = names.iter().map(|s| (*s).to_string()).collect();
+            if let Some(d) = ev.decisions.first_mut() {
+                d.tournament_type = None;
+                d.models = names
+                    .iter()
+                    .map(|name| BulochkaModelVoteDto {
+                        model: (*name).to_string(),
+                        fold: 0.04,
+                        check: 0.0,
+                        call: 0.16,
+                        raise: 0.80,
+                        allin: 0.0,
+                        raise_size_pot: None,
+                        bins: None,
+                    })
+                    .collect();
+            }
+            ev
+        };
+        assert_eq!(infer_payload_game_format(&mk_fallback_ev(&["Scalpel"])), Some("cash_hu"));
+        assert_eq!(infer_payload_game_format(&mk_fallback_ev(&["Scalpel", "Katana"])), Some("cash_hu"));
+        assert_eq!(infer_payload_game_format(&mk_fallback_ev(&["Kruassan"])), Some("cash_hu"));
+        assert_eq!(infer_payload_game_format(&mk_fallback_ev(&["Arbiter", "Gambit", "Verdict"])), Some("cash"));
 
         // 2. Single-model Ask prompt + default Cash prompt
         let ru_hu = build_ask_prompt("", "ru", Some(&phu.payload), Some(0), "PokerStars Hand #2500002002: Hold'em No Limit ($5/$10 USD)", false).unwrap();
-        assert!(ru_hu.contains("Модель Kruassan за рейз (80%)"), "ru_hu={ru_hu}");
+        assert!(ru_hu.contains("Модель Scalpel за рейз (80%)"), "ru_hu={ru_hu}");
         assert!(ru_hu.contains("Разбери эту кеш-раздачу:"), "ru_hu={ru_hu}");
         assert!(!ru_hu.contains("Все три модели"), "ru_hu={ru_hu}");
 
         let en_hu = build_ask_prompt("", "en", Some(&phu.payload), Some(0), "PokerStars Hand #2500002002: Hold'em No Limit ($5/$10 USD)", false).unwrap();
-        assert!(en_hu.contains("Model Kruassan prefers raise (80%)"), "en_hu={en_hu}");
+        assert!(en_hu.contains("Model Scalpel prefers raise (80%)"), "en_hu={en_hu}");
         assert!(en_hu.contains("Analyze this cash hand,"), "en_hu={en_hu}");
         assert_eq!(
             clean_cloud_ask_display_prompt("Вычитка: preflop, мой ход — fold.\nРазбери эту кеш-раздачу: где ключевое решение?\n\nPokerStars Hand #2500002002"),
@@ -18345,7 +18383,7 @@ Seat 2: OppHU (big blind) folded before Flop";
                             "model_ver": 91,
                             "game_format": "cash_hu",
                             "stakes": "$5/$10",
-                            "models_order": ["Kruassan"],
+                            "models_order": ["Scalpel"],
                             "charged": 1,
                             "hands_left": 99,
                             "size_lo": [20.0],
@@ -18363,7 +18401,7 @@ Seat 2: OppHU (big blind) folded before Flop";
                                 "tournament_type": "cash_hu",
                                 "bounty": false,
                                 "models": [
-                                    { "model": "Kruassan", "fold": 0.01, "check": 0.0, "call": 0.03, "raise": 0.96, "allin": 0.0 }
+                                    { "model": "Scalpel", "fold": 0.01, "check": 0.0, "call": 0.03, "raise": 0.96, "allin": 0.0 }
                                 ]
                             }]
                         })),
@@ -18399,7 +18437,7 @@ Seat 2: OppHU (big blind) folded before Flop";
         assert!(!hh_sent.contains("Tournament #"), "hh_sent={hh_sent}");
         assert_eq!(eval_resp.eval.game_format.as_deref(), Some("cash_hu"));
         assert_eq!(eval_resp.eval.stakes.as_deref(), Some("$5/$10"));
-        assert_eq!(eval_resp.eval.models_order, vec!["Kruassan"]);
+        assert_eq!(eval_resp.eval.models_order, vec!["Scalpel"]);
 
         // 5. Vychitka preview counts MTT + Cash together and exposes eligible_mtt_hands & eligible_cash_hands
         let sel = VychitkaSelectionRequest {
