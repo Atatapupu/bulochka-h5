@@ -314,6 +314,44 @@ try {
         }
     }
     Write-Host "MSI_FILE_COUNT=$($fileNames.Count)"
+
+    $seqRows = Invoke-MsiQuery $db "SELECT Action, Sequence FROM InstallExecuteSequence WHERE Action='InstallFiles' OR Action='RemoveExistingProducts'"
+    $seqMap = @{}
+    foreach ($r in $seqRows) {
+        $seqMap[[string]$r[0]] = [int]$r[1]
+    }
+    if (-not $seqMap.ContainsKey("InstallFiles") -or -not $seqMap.ContainsKey("RemoveExistingProducts")) {
+        throw "MSI InstallExecuteSequence missing InstallFiles or RemoveExistingProducts"
+    }
+    if ($seqMap["RemoveExistingProducts"] -le $seqMap["InstallFiles"]) {
+        throw "MSI RemoveExistingProducts ($($seqMap['RemoveExistingProducts'])) must run AFTER InstallFiles ($($seqMap['InstallFiles'])) (Schedule='afterInstallExecute')"
+    }
+    Write-Host "MSI_UPGRADE_SCHEDULE=afterInstallExecute ($($seqMap['RemoveExistingProducts']) > $($seqMap['InstallFiles']))"
+
+    $dlgState = $db.GetType().InvokeMember("TablePersistent", "GetProperty", $null, $db, ([object[]]@("Dialog")))
+    if ($dlgState -ne 1) {
+        throw "MSI Dialog table is missing (expected zero-DLL Maintenance/RM UI)"
+    }
+    $dlgNames = @()
+    foreach ($r in (Invoke-MsiQuery $db "SELECT Dialog FROM Dialog")) {
+        $dlgNames += [string]$r[0]
+    }
+    foreach ($reqDlg in @("MaintenanceDlg", "ProgressDlg", "CancelDlg", "MsiRMFilesInUse", "FilesInUse", "ExitDialog", "FatalError", "UserExit", "ErrorDlg")) {
+        if ($dlgNames -notcontains $reqDlg) {
+            throw "Required UI dialog '$reqDlg' missing from MSI Dialog table"
+        }
+    }
+    $evtRows = Invoke-MsiQuery $db "SELECT Control_, Event, Argument FROM ControlEvent WHERE Dialog_='MaintenanceDlg'"
+    $hasMode = $false
+    $hasReinstall = $false
+    foreach ($r in $evtRows) {
+        if ([string]$r[0] -eq "RepairButton" -and [string]$r[1] -eq "[REINSTALLMODE]" -and [string]$r[2] -eq "amus") { $hasMode = $true }
+        if ([string]$r[0] -eq "RepairButton" -and [string]$r[1] -eq "[REINSTALL]" -and [string]$r[2] -eq "ALL") { $hasReinstall = $true }
+    }
+    if (-not ($hasMode -and $hasReinstall)) {
+        throw "MaintenanceDlg.RepairButton missing [REINSTALLMODE]=amus / [REINSTALL]=ALL events"
+    }
+    Write-Host "MSI_UI_DIALOGS_OK=True"
 } finally {
     if ($null -ne $db) {
         [Runtime.InteropServices.Marshal]::ReleaseComObject($db) | Out-Null

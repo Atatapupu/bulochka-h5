@@ -509,6 +509,10 @@ pub trait DesktopWindowHost: Send + Sync {
     fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
         Ok(zoom)
     }
+    /// Requests the desktop host to gracefully close after an in-app update installer launches.
+    fn request_graceful_exit(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Live progress & error state for an asynchronous background `.pddb` open (e.g. 270M-hand DBs on startup).

@@ -293,7 +293,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onUpdateStatusChanged?.(st);
       onNotify(
         'info',
-        tr('Запущен установщик .msi. Закройте Bulochka-h5 во время установки, если мастер попросит.', 'Launched .msi installer wizard.')
+        tr(
+          'Запущен установщик .msi — Bulochka-h5 сейчас закроется для чистого обновления.',
+          'Launched .msi installer — Bulochka-h5 is closing for a clean update.'
+        )
       );
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось запустить установщик', 'Failed to launch installer'));

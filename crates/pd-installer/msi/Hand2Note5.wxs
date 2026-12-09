@@ -14,6 +14,7 @@
         Keywords="Bulochka-h5,Poker,Analytics,Installer" />
 
     <MajorUpgrade
+        Schedule="afterInstallExecute"
         DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
@@ -115,5 +116,161 @@
             KeyPath="yes" />
       </Component>
     </Feature>
+
+    <!-- Zero-DLL declarative MSI UI (Maintenance Repair/Uninstall, Restart Manager Files-in-Use, Progress, Exit) -->
+    <UI Id="BulochkaSetupUI">
+      <Property Id="DefaultUIFont" Value="DlgFont8" />
+      <Property Id="ErrorDialog" Value="ErrorDlg" />
+      <Property Id="WixUIRMOption" Value="UseRM" />
+
+      <TextStyle Id="DlgFont8" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="DlgTitleFont" FaceName="Segoe UI" Size="11" Bold="yes" />
+
+      <RadioButtonGroup Property="WixUIRMOption">
+        <RadioButton Value="UseRM" X="0" Y="0" Width="320" Height="16" Text="Automatically close applications and attempt to restart them after setup is complete." />
+        <RadioButton Value="DontUseRM" X="0" Y="20" Width="320" Height="16" Text="Do not close applications. (A reboot will be required.)" />
+      </RadioButtonGroup>
+
+      <Dialog Id="MaintenanceDlg" Width="370" Height="210" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] [ProductVersion] Setup" />
+        <Control Id="Description" Type="Text" X="18" Y="44" Width="334" Height="42" Transparent="yes" NoPrefix="yes" Text="[ProductName] is already installed on your computer. Your poker databases, popups, and settings will be preserved." />
+        <Control Id="RepairNote" Type="Text" X="18" Y="92" Width="334" Height="32" Transparent="yes" NoPrefix="yes" Text="Choose Repair to reinstall all application files and shortcuts, or Uninstall to remove only program binaries." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="168" Width="370" Height="1" />
+        <Control Id="RepairButton" Type="PushButton" X="132" Y="180" Width="72" Height="18" Default="yes" Text="Repair">
+          <Publish Property="REINSTALLMODE" Value="amus" Order="1" />
+          <Publish Property="REINSTALL" Value="ALL" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="RemoveButton" Type="PushButton" X="212" Y="180" Width="72" Height="18" Text="Uninstall">
+          <Publish Property="REMOVE" Value="ALL" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="CancelButton" Type="PushButton" X="292" Y="180" Width="62" Height="18" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ProgressDlg" Width="370" Height="180" Title="[ProductName] Setup" Modeless="yes">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Installing [ProductName] [ProductVersion]" />
+        <Control Id="SubTitle" Type="Text" X="18" Y="42" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="Please wait while Setup updates program files and shortcuts..." />
+        <Control Id="ActionText" Type="Text" X="18" Y="74" Width="334" Height="16" Transparent="yes" NoPrefix="yes" Text="Preparing...">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+        <Control Id="ProgressBar" Type="ProgressBar" X="18" Y="94" Width="334" Height="14" ProgressBlocks="yes" Text="Progress">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="138" Width="370" Height="1" />
+        <Control Id="CancelButton" Type="PushButton" X="292" Y="150" Width="62" Height="18" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="CancelDlg" Width="280" Height="110" Title="[ProductName] Setup">
+        <Control Id="Text" Type="Text" X="18" Y="18" Width="244" Height="36" Transparent="yes" NoPrefix="yes" Text="Are you sure you want to cancel [ProductName] setup?" />
+        <Control Id="Yes" Type="PushButton" X="146" Y="76" Width="56" Height="18" Text="Yes">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="No" Type="PushButton" X="210" Y="76" Width="56" Height="18" Default="yes" Cancel="yes" Text="No">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="MsiRMFilesInUse" Width="370" Height="250" Title="[ProductName] Setup" KeepModeless="yes">
+        <Control Id="Title" Type="Text" X="18" Y="14" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Files in Use" />
+        <Control Id="Text" Type="Text" X="18" Y="38" Width="334" Height="28" Transparent="yes" NoPrefix="yes" Text="The following applications are using files that need to be updated by this setup:" />
+        <Control Id="List" Type="ListBox" X="18" Y="70" Width="334" Height="92" Property="FileInUseProcess" TabSkip="no" />
+        <Control Id="ShutdownOption" Type="RadioButtonGroup" X="18" Y="168" Width="334" Height="42" Property="WixUIRMOption" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="212" Width="370" Height="1" />
+        <Control Id="OK" Type="PushButton" X="226" Y="224" Width="62" Height="18" Default="yes" Text="OK">
+          <Publish Event="RMShutdownAndRestart" Value="0" Condition="WixUIRMOption~=&quot;UseRM&quot;" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="294" Y="224" Width="62" Height="18" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="FilesInUse" Width="370" Height="230" Title="[ProductName] Setup" KeepModeless="yes">
+        <Control Id="Title" Type="Text" X="18" Y="14" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}Files in Use" />
+        <Control Id="Text" Type="Text" X="18" Y="38" Width="334" Height="28" Transparent="yes" NoPrefix="yes" Text="Please close the following applications before continuing Setup:" />
+        <Control Id="List" Type="ListBox" X="18" Y="70" Width="334" Height="110" Property="FileInUseProcess" TabSkip="no" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="192" Width="370" Height="1" />
+        <Control Id="Retry" Type="PushButton" X="158" Y="204" Width="62" Height="18" Default="yes" Text="Retry">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Ignore" Type="PushButton" X="226" Y="204" Width="62" Height="18" Text="Ignore">
+          <Publish Event="EndDialog" Value="Ignore" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="294" Y="204" Width="62" Height="18" Cancel="yes" Text="Exit">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ErrorDlg" Width="280" Height="120" Title="[ProductName] Setup" ErrorDialog="yes">
+        <Control Id="ErrorText" Type="Text" X="16" Y="16" Width="248" Height="56" Transparent="yes" NoPrefix="yes" TabSkip="no" Text="Setup error." />
+        <Control Id="Y" Type="PushButton" X="100" Y="86" Width="56" Height="18" Text="Yes">
+          <Publish Event="EndDialog" Value="ErrorYes" />
+        </Control>
+        <Control Id="N" Type="PushButton" X="100" Y="86" Width="56" Height="18" Text="No">
+          <Publish Event="EndDialog" Value="ErrorNo" />
+        </Control>
+        <Control Id="O" Type="PushButton" X="100" Y="86" Width="56" Height="18" Text="OK">
+          <Publish Event="EndDialog" Value="ErrorOk" />
+        </Control>
+        <Control Id="C" Type="PushButton" X="100" Y="86" Width="56" Height="18" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="ErrorCancel" />
+        </Control>
+        <Control Id="R" Type="PushButton" X="100" Y="86" Width="56" Height="18" Text="Retry">
+          <Publish Event="EndDialog" Value="ErrorRetry" />
+        </Control>
+        <Control Id="I" Type="PushButton" X="100" Y="86" Width="56" Height="18" Text="Ignore">
+          <Publish Event="EndDialog" Value="ErrorIgnore" />
+        </Control>
+        <Control Id="A" Type="PushButton" X="100" Y="86" Width="56" Height="18" Text="Abort">
+          <Publish Event="EndDialog" Value="ErrorAbort" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="ExitDialog" Width="370" Height="180" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] [ProductVersion] Setup Complete" />
+        <Control Id="Description" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] has been installed or updated cleanly. Click Finish to close Setup." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="138" Width="370" Height="1" />
+        <Control Id="Finish" Type="PushButton" X="292" Y="150" Width="62" Height="18" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="FatalError" Width="370" Height="180" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] Setup Ended Prematurely" />
+        <Control Id="Description" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] setup ended prematurely because of an error. Your system has not been modified." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="138" Width="370" Height="1" />
+        <Control Id="Finish" Type="PushButton" X="292" Y="150" Width="62" Height="18" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="UserExit" Width="370" Height="180" Title="[ProductName] Setup">
+        <Control Id="Title" Type="Text" X="18" Y="16" Width="334" Height="20" Transparent="yes" NoPrefix="yes" Text="{\DlgTitleFont}[ProductName] Setup Interrupted" />
+        <Control Id="Description" Type="Text" X="18" Y="48" Width="334" Height="56" Transparent="yes" NoPrefix="yes" Text="[ProductName] setup was cancelled. Your databases and existing installation were left untouched." />
+        <Control Id="BottomLine" Type="Line" X="0" Y="138" Width="370" Height="1" />
+        <Control Id="Finish" Type="PushButton" X="292" Y="150" Width="62" Height="18" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="FatalError" OnExit="error" />
+        <Show Dialog="UserExit" OnExit="cancel" />
+        <Show Dialog="ExitDialog" OnExit="success" />
+        <Show Dialog="MaintenanceDlg" Before="ProgressDlg" Condition="Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH" />
+        <Show Dialog="ProgressDlg" Before="ExecuteAction" />
+      </InstallUISequence>
+
+      <AdminUISequence>
+        <Show Dialog="FatalError" OnExit="error" />
+        <Show Dialog="UserExit" OnExit="cancel" />
+        <Show Dialog="ExitDialog" OnExit="success" />
+      </AdminUISequence>
+    </UI>
   </Package>
 </Wix>

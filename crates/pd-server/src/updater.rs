@@ -716,6 +716,20 @@ pub async fn download_update(
     Ok(Json(build_status_dto(&state, &guard)))
 }
 
+/// Schedules a short delayed desktop exit so HTTP 200 flushes cleanly before `Bulochka-h5.exe`
+/// shuts down and releases its executable lock for Windows Installer (`msiexec.exe`).
+pub(crate) fn schedule_desktop_exit_for_update(state: &Arc<AppState>, delay: Duration) {
+    let Some(host) = state.window_host() else {
+        return;
+    };
+    tokio::spawn(async move {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let _ = host.request_graceful_exit();
+    });
+}
+
 pub async fn launch_installer(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<UpdateStatusDto>> {
@@ -758,6 +772,7 @@ pub async fn launch_installer(
             .arg(&msi_path)
             .spawn()
             .map_err(|e| ApiError::internal(format!("failed to launch msiexec.exe: {e}")))?;
+        schedule_desktop_exit_for_update(&state, Duration::from_millis(350));
     }
     #[cfg(not(windows))]
     {
@@ -960,5 +975,68 @@ mod tests {
             let derived = hex_lower(&Sha256::digest(vk.as_bytes())[..4]);
             assert_eq!(*key_id, derived, "pinned key_id mismatch");
         }
+    }
+
+    #[tokio::test]
+    async fn schedule_desktop_exit_for_update_calls_host_and_skips_headless() {
+        use crate::state::{DesktopWindowHost, OpenHandWindowRequest};
+        use crate::ServerConfig;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ExitHost {
+            calls: Arc<AtomicUsize>,
+            notify: Arc<tokio::sync::Notify>,
+        }
+
+        impl DesktopWindowHost for ExitHost {
+            fn open_hand_window(&self, _req: OpenHandWindowRequest) -> Result<u64, String> {
+                Err("unused".to_string())
+            }
+            fn set_window_always_on_top(&self, _window_id: u64, _on_top: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize_window(
+                &self,
+                _window_id: u64,
+                _width: u32,
+                _height: u32,
+                _mode: Option<String>,
+                _auto_fit: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn request_graceful_exit(&self) -> Result<(), String> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.notify.notify_one();
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("pd_updater_exit_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let state = Arc::new(
+            AppState::new_with_config_path(ServerConfig::default(), dir.join("config.sqlite"))
+                .unwrap(),
+        );
+        // Headless server mode without DesktopWindowHost is a clean no-op
+        schedule_desktop_exit_for_update(&state, Duration::from_millis(1));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        state.set_window_host(Arc::new(ExitHost {
+            calls: Arc::clone(&calls),
+            notify: Arc::clone(&notify),
+        }));
+
+        schedule_desktop_exit_for_update(&state, Duration::from_millis(20));
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .expect("graceful desktop exit should fire promptly");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

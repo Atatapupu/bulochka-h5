@@ -445,6 +445,7 @@ enum DesktopCommand {
     ServerStopped {
         reason: String,
     },
+    RequestGracefulExit,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -506,6 +507,12 @@ impl DesktopWindowHost for TaoWindowHost {
             .map_err(|_| "desktop event loop closed".to_string())?;
         Ok(norm)
     }
+
+    fn request_graceful_exit(&self) -> Result<(), String> {
+        self.proxy
+            .send_event(DesktopCommand::RequestGracefulExit)
+            .map_err(|_| "desktop event loop closed".to_string())
+    }
 }
 
 struct DetachedWindowEntry {
@@ -527,6 +534,28 @@ struct PendingDetachedOpen {
     child_url: String,
     initial_zoom: f64,
     window: Window,
+}
+
+fn begin_graceful_exit(
+    settings_path: &Path,
+    saved_popout_sizes: &HashMap<String, SavedWindowSize>,
+    popout_sizes_dirty: &mut bool,
+    window: &Window,
+    detached_windows: &RefCell<HashMap<WindowId, DetachedWindowEntry>>,
+    control_flow: &mut ControlFlow,
+) {
+    win32::mark_shutdown_requested();
+    if *popout_sizes_dirty {
+        save_popout_sizes(settings_path, saved_popout_sizes);
+        *popout_sizes_dirty = false;
+    }
+    window.set_visible(false);
+    for entry in detached_windows.borrow().values() {
+        entry.window.set_visible(false);
+    }
+    // Do NOT drop WebView2 controllers inside event handlers (COM `Close()` pumps Win32
+    // messages and would re-enter `tao` if `WM_ENDSESSION` arrives mid-teardown).
+    *control_flow = ControlFlow::Exit;
 }
 
 #[cfg(windows)]
@@ -1465,6 +1494,18 @@ fn run() -> Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
             }
+            Event::UserEvent(DesktopCommand::RequestGracefulExit) => {
+                if !win32::is_shutdown_requested() {
+                    begin_graceful_exit(
+                        &settings_path,
+                        &saved_popout_sizes,
+                        &mut popout_sizes_dirty,
+                        &window,
+                        &detached_windows,
+                        control_flow,
+                    );
+                }
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::ScaleFactorChanged { .. },
@@ -1528,18 +1569,14 @@ fn run() -> Result<()> {
                     }
                     return;
                 }
-                win32::mark_shutdown_requested();
-                if popout_sizes_dirty {
-                    save_popout_sizes(&settings_path, &saved_popout_sizes);
-                    popout_sizes_dirty = false;
-                }
-                window.set_visible(false);
-                for entry in detached_windows.borrow().values() {
-                    entry.window.set_visible(false);
-                }
-                // Do NOT drop WebView2 controllers inside `CloseRequested` (COM `Close()` pumps Win32
-                // messages and would re-enter `tao` if `WM_ENDSESSION` arrives mid-teardown).
-                *control_flow = ControlFlow::Exit;
+                begin_graceful_exit(
+                    &settings_path,
+                    &saved_popout_sizes,
+                    &mut popout_sizes_dirty,
+                    &window,
+                    &detached_windows,
+                    control_flow,
+                );
             }
             Event::LoopDestroyed => {
                 win32::mark_shutdown_requested();
@@ -1967,5 +2004,45 @@ mod tests {
         assert!(local_storage_dir.join("keep.ldb").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn tao_window_host_dispatches_request_graceful_exit() {
+        let mut builder = EventLoopBuilder::<DesktopCommand>::with_user_event();
+        #[cfg(windows)]
+        {
+            builder.with_any_thread(true);
+        }
+        let mut event_loop = builder.build();
+        let host = TaoWindowHost {
+            proxy: event_loop.create_proxy(),
+            next_id: AtomicU64::new(1),
+            live_main_zoom_bits: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
+        };
+        host.request_graceful_exit()
+            .expect("TaoWindowHost::request_graceful_exit should send event");
+
+        let mut saw_exit = false;
+        let mut ticks = 0u32;
+        event_loop.run_return(|ev, _, control_flow| {
+            *control_flow = ControlFlow::Wait;
+            match ev {
+                Event::UserEvent(DesktopCommand::RequestGracefulExit) => {
+                    saw_exit = true;
+                    *control_flow = ControlFlow::Exit;
+                }
+                Event::MainEventsCleared => {
+                    ticks += 1;
+                    if ticks > 20 {
+                        *control_flow = ControlFlow::Exit;
+                    }
+                }
+                _ => {}
+            }
+        });
+        assert!(
+            saw_exit,
+            "EventLoop should receive DesktopCommand::RequestGracefulExit"
+        );
     }
 }
