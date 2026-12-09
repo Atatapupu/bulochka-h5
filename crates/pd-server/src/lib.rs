@@ -3391,7 +3391,7 @@ Seat 3: VilBB (big blind) folded before Flop
 
         // Canonical PokerStars UTC HH check (even with store_raw_text=false!)
         let sent_hh = last_hh_sent.lock().unwrap().clone();
-        assert!(sent_hh.contains("Hold'em No Limit") && sent_hh.contains("UTC]"));
+        assert!(sent_hh.contains("Hold'em No Limit") && sent_hh.contains(" UTC"));
         assert!(sent_hh.contains("Dealt to HeroMtt [As Kd]"));
         assert!(sent_hh.contains("*** SUMMARY ***"));
 

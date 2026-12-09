@@ -44,6 +44,107 @@ pub const DEFAULT_BULOCHKA_BASE_URL: &str = "https://bulochka.gg";
 const DEFAULT_ASK_MODEL: &str = "neon";
 const DEFAULT_ASK_EFFORT: &str = "high";
 const MAX_UPLOAD_CHUNK_HANDS: usize = 45_000;
+const BULOCHKA_EST_ZIP_BYTES_PER_HAND: usize = 128;
+const BULOCHKA_EST_TXT_BYTES_PER_HAND: usize = 1205;
+const BULOCHKA_MAX_UPLOAD_EST_HANDS: usize = 100_000;
+const MAX_PLAIN_TXT_UPLOAD_BYTES: usize = 120 * 1024 * 1024;
+const BULK_UPLOAD_PUT_TIMEOUT: Duration = Duration::from_secs(180);
+
+struct PreparedUploadChunk {
+    txt_bytes: Vec<u8>,
+    zip_bytes: Vec<u8>,
+    sent_entries: Vec<(u64, u64, String)>,
+    upload_name: String,
+}
+
+#[inline]
+fn bulochka_est_hands(bytes: usize, is_zip: bool) -> usize {
+    if bytes == 0 {
+        return 0;
+    }
+    let div = if is_zip {
+        BULOCHKA_EST_ZIP_BYTES_PER_HAND
+    } else {
+        BULOCHKA_EST_TXT_BYTES_PER_HAND
+    };
+    bytes.div_ceil(div)
+}
+
+#[inline]
+fn should_prefer_plain_txt(
+    txt_len: usize,
+    zip_len: usize,
+    remaining_budget: Option<u64>,
+) -> bool {
+    if txt_len == 0 || txt_len > MAX_PLAIN_TXT_UPLOAD_BYTES {
+        return false;
+    }
+    let est_txt = bulochka_est_hands(txt_len, false);
+    let est_zip = bulochka_est_hands(zip_len, true);
+    est_txt < est_zip
+        && (est_zip > BULOCHKA_MAX_UPLOAD_EST_HANDS
+            || remaining_budget.is_some_and(|left| est_zip as u64 > left))
+}
+
+#[inline]
+fn extract_ps_tournament_key(hh: &str) -> u64 {
+    let first_line = hh.lines().next().unwrap_or("");
+    let Some(after) = first_line.split("Tournament #").nth(1) else {
+        return 0;
+    };
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().unwrap_or(0)
+}
+
+fn extract_uint_after(text: &str, prefix: &str) -> Option<u64> {
+    let idx = text.find(prefix)?;
+    let tail = &text[idx + prefix.len()..];
+    let mut digits = String::new();
+    let mut started = false;
+    for ch in tail.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            started = true;
+        } else if matches!(ch, ' ' | '\u{00a0}' | '\u{202f}') {
+            if started {
+                // Allow thousand separators only when immediately followed by another digit.
+                continue;
+            }
+        } else if ch == ',' || ch == '.' {
+            if !started {
+                return None;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u64>().ok()
+    }
+}
+
+fn format_size_estimate_quota_error(raw_msg: &str, actual_hands: usize) -> Option<String> {
+    if !raw_msg.contains("оценка по размеру") || actual_hands == 0 {
+        return None;
+    }
+    let need = extract_uint_after(raw_msg, "около ")?;
+    let left = extract_uint_after(raw_msg, "осталось ")?;
+    let held = extract_uint_after(raw_msg, "из них около ").unwrap_or(0);
+    let available = left.saturating_sub(held);
+    if need == 0 || available == 0 || actual_hands as u64 > available || need <= available {
+        return None;
+    }
+    let safe = ((actual_hands as u128 * available as u128) / need as u128)
+        .saturating_sub(25)
+        .max(1)
+        .min(actual_hands.saturating_sub(1).max(1) as u128) as usize;
+    Some(format!(
+        "Bulochka-h5 отобрала ровно {actual_hands} раздач, но сервер bulochka.gg предварительно оценил размер файла как ~{need} раздач при доступном остатке {available} (реальное списание идёт строго по числу разобранных рук). Отправьте {safe} раздач сейчас и оставшиеся сразу следом."
+    ))
+}
 const DEFAULT_EVAL_MIN_AGE_MINUTES: u64 = 0;
 const GLOBAL_STUDY_ASK_SCOPE: &str = "global_study";
 
@@ -2569,7 +2670,7 @@ pub(crate) fn ps_export_hand_id(raw_id: Option<&str>, hand_uid: u64) -> String {
 }
 
 /// Renders any canonical `StoredHand` as a clean, valid PokerStars Tournament NLH hand history
-/// with strict UTC timestamp (`[YYYY/MM/DD HH:MM:SS UTC]`), single `Dealt to <hero>`, and
+/// with strict UTC timestamp (`YYYY/MM/DD HH:MM:SS UTC`), single `Dealt to <hero>`, and
 /// `*** SUMMARY ***` — accepted 1:1 by both `av-run.mjs` and `POST /api/v1/hands/evaluate`.
 pub fn format_hand_as_ps_tournament_utc(
     db: &Database,
@@ -2707,7 +2808,7 @@ where
     use std::fmt::Write as _;
     let _ = writeln!(
         &mut out,
-        "PokerStars Hand #{ps_hand_id}: Tournament #{tour_id}, {buyin_clause}Hold'em No Limit - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
+        "PokerStars Hand #{ps_hand_id}: Tournament #{tour_id}, {buyin_clause}Hold'em No Limit - Level {lvl} ({}/{}) - {ts_utc}",
         fmt_chips_ps(h.sb_units.max(1)),
         fmt_chips_ps(h.bb_units.max(1)),
     );
@@ -2747,7 +2848,7 @@ where
     let mut cur_bet: i64 = 0;
     let mut total_collected: i64 = 0;
     let mut winners_by_seat: HashMap<u8, i64> = HashMap::new();
-    let mut folded_street: HashMap<u8, u8> = HashMap::new();
+    let mut folded_seats: HashSet<u8> = HashSet::new();
     let mut showed_seats: HashSet<u8> = HashSet::new();
 
     let hero_cards_str = fmt_cards_vec(&hero_rec.hole_cards, 2);
@@ -2849,7 +2950,7 @@ where
                 }
             }
             ActionKind::Fold => {
-                folded_street.insert(ev.actor_seat, st);
+                folded_seats.insert(ev.actor_seat);
                 let _ = writeln!(&mut out, "{nm}: folds");
             }
             ActionKind::Check => {
@@ -2956,18 +3057,9 @@ where
                     fmt_chips_ps(won)
                 );
             }
-        } else if let Some(&fst) = folded_street.get(&p.seat_idx) {
-            let where_s = match fst {
-                0 => "before Flop",
-                1 => "on the Flop",
-                2 => "on the Turn",
-                _ => "on the River",
-            };
-            let _ = writeln!(
-                &mut out,
-                "Seat {}: {nm}{role} folded {where_s}",
-                p.seat_no.max(1)
-            );
+        } else if folded_seats.contains(&p.seat_idx) {
+            // Omit redundant `Seat N: ... folded ...` summary lines to keep batch uploads compact;
+            // every fold is already present in the action lines above.
         } else if showed_seats.contains(&p.seat_idx) && p.hole_len >= 2 {
             let _ = writeln!(
                 &mut out,
@@ -5561,8 +5653,8 @@ async fn execute_vychitka_upload(
     let db_scan = db_arc.clone();
     let state_scan = state.clone();
     let req_cl = req;
-    let (preview, chunks_zips) = tokio::task::spawn_blocking(
-        move || -> ApiResult<(VychitkaPreviewResponse, Vec<(Vec<u8>, Vec<(u64, u64, String)>, String)>)> {
+    let (preview, prepared_chunks) = tokio::task::spawn_blocking(
+        move || -> ApiResult<(VychitkaPreviewResponse, Vec<PreparedUploadChunk>)> {
             let db = db_scan
                 .read()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -5583,31 +5675,43 @@ async fn execute_vychitka_upload(
 
             let mut out_chunks = Vec::new();
             for (ci, chunk) in chosen.chunks(MAX_UPLOAD_CHUNK_HANDS).enumerate() {
-                let mut text_buf = String::with_capacity(chunk.len() * 900);
-                let mut sent_entries: Vec<(u64, u64, String)> = Vec::with_capacity(chunk.len());
+                let mut formatted_items: Vec<(u64, String, (u64, u64, String))> =
+                    Vec::with_capacity(chunk.len());
                 for &(uid, pid) in chunk {
                     if let Ok(Some(stored)) = db.get_hand_by_uid(uid) {
                         if let Some((ps_id, _nick, hh)) =
                             format_hand_as_ps_tournament_utc(&db, &stored, pid)
                         {
-                            text_buf.push_str(&hh);
-                            text_buf.push_str("\n\n");
-                            sent_entries.push((uid, pid, ps_id));
+                            let tkey = extract_ps_tournament_key(&hh);
+                            formatted_items.push((tkey, hh, (uid, pid, ps_id)));
                         }
                     }
                 }
-                if sent_entries.is_empty() {
+                if formatted_items.is_empty() {
                     continue;
                 }
+                // Group same-tournament hands together so Deflate's 32 KB window compresses much better
+                // while preserving chronological/segment order within each tournament.
+                formatted_items.sort_by_key(|item| item.0);
+                let mut text_buf = String::with_capacity(formatted_items.len() * 1150);
+                let mut sent_entries: Vec<(u64, u64, String)> =
+                    Vec::with_capacity(formatted_items.len());
+                for (_, hh, entry) in formatted_items {
+                    text_buf.push_str(&hh);
+                    text_buf.push_str("\n\n");
+                    sent_entries.push(entry);
+                }
+                let txt_bytes = text_buf.into_bytes();
                 let mut zip_cur = Cursor::new(Vec::new());
                 {
                     let mut zw = ZipWriter::new(&mut zip_cur);
                     let opts = SimpleFileOptions::default()
-                        .compression_method(zip::CompressionMethod::Deflated);
+                        .compression_method(zip::CompressionMethod::Deflated)
+                        .compression_level(Some(9));
                     let inner_name = format!("h2n5_part_{}.txt", ci + 1);
                     zw.start_file(inner_name, opts)
                         .map_err(|e| ApiError::internal(format!("zip start failed: {e}")))?;
-                    zw.write_all(text_buf.as_bytes())
+                    zw.write_all(&txt_bytes)
                         .map_err(|e| ApiError::internal(format!("zip write failed: {e}")))?;
                     zw.finish()
                         .map_err(|e| ApiError::internal(format!("zip finish failed: {e}")))?;
@@ -5617,7 +5721,12 @@ async fn execute_vychitka_upload(
                 } else {
                     base_name.clone()
                 };
-                out_chunks.push((zip_cur.into_inner(), sent_entries, cname));
+                out_chunks.push(PreparedUploadChunk {
+                    txt_bytes,
+                    zip_bytes: zip_cur.into_inner(),
+                    sent_entries,
+                    upload_name: cname,
+                });
             }
             Ok((preview, out_chunks))
         },
@@ -5625,7 +5734,7 @@ async fn execute_vychitka_upload(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    if chunks_zips.is_empty() {
+    if prepared_chunks.is_empty() {
         return Err(ApiError::bad_request("Не удалось сформировать валидные MTT NLH раздачи для отправки"));
     }
 
@@ -5635,32 +5744,90 @@ async fn execute_vychitka_upload(
     let mut created_uploads = Vec::new();
     let mut total_sent = 0u64;
     let mut sent_pairs_all: Vec<(u64, u64)> = Vec::new();
+    let mut remaining_est_budget: Option<u64> = state
+        .bulochka_account_cache
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref().and_then(|a| a.hands_left));
 
-    for (idx, (zip_bytes, sent_entries, upload_name)) in chunks_zips.into_iter().enumerate() {
-        let fname = format!("h2n5_vychitka_{}_{}.zip", now_unix_secs(), idx + 1);
-        let url_req = serde_json::json!({
-            "files": [{ "name": fname, "size": zip_bytes.len() }],
-        });
-        let upload_url_endpoint = match &coach_player_q {
-            Some(pq) => format!("{}/api/v1/uploads/url?{pq}", local.base_url),
-            None => format!("{}/api/v1/uploads/url", local.base_url),
+    let upload_url_endpoint = match &coach_player_q {
+        Some(pq) => format!("{}/api/v1/uploads/url?{pq}", local.base_url),
+        None => format!("{}/api/v1/uploads/url", local.base_url),
+    };
+
+    for (idx, chunk) in prepared_chunks.into_iter().enumerate() {
+        let ts_now = now_unix_secs();
+        let zip_name = format!("h2n5_vychitka_{ts_now}_{}.zip", idx + 1);
+        let txt_name = format!("h2n5_vychitka_{ts_now}_{}.txt", idx + 1);
+        let mut use_txt = should_prefer_plain_txt(
+            chunk.txt_bytes.len(),
+            chunk.zip_bytes.len(),
+            remaining_est_budget,
+        );
+        let req_payload = |as_txt: bool| -> serde_json::Value {
+            if as_txt {
+                serde_json::json!({ "files": [{ "name": &txt_name, "size": chunk.txt_bytes.len() }] })
+            } else {
+                serde_json::json!({ "files": [{ "name": &zip_name, "size": chunk.zip_bytes.len() }] })
+            }
         };
-        let r1 = state
+
+        let r_init = state
             .bulochka_http
             .post(&upload_url_endpoint)
             .header("Authorization", format!("Bearer {api_key}"))
-            .json(&url_req)
+            .json(&req_payload(use_txt))
             .send()
             .await
             .map_err(|e| ApiError::internal(format!("bulochka.gg /uploads/url error: {e}")))?;
-        let s1 = r1.status().as_u16();
-        if s1 >= 400 {
-            let b = r1.text().await.unwrap_or_default();
-            return Err(ApiError::bad_request(
-                extract_api_error_message(&b)
-                    .unwrap_or_else(|| format!("Ошибка создания загрузки ({s1}): {b}")),
-            ));
+        let mut s1 = r_init.status().as_u16();
+        let mut b1 = String::new();
+        let mut ok_resp: Option<reqwest::Response> = if s1 < 400 {
+            Some(r_init)
+        } else {
+            b1 = r_init.text().await.unwrap_or_default();
+            None
+        };
+
+        // Reactive fallback when upstream pre-check (`estHands` 128 B/hand for zip vs 1205 B/hand
+        // for txt) rejects `.zip` while `.txt` estimates strictly fewer hands.
+        if !use_txt
+            && (s1 == 402 || s1 == 413)
+            && chunk.txt_bytes.len() <= MAX_PLAIN_TXT_UPLOAD_BYTES
+            && bulochka_est_hands(chunk.txt_bytes.len(), false)
+                < bulochka_est_hands(chunk.zip_bytes.len(), true)
+        {
+            if let Ok(r_retry) = state
+                .bulochka_http
+                .post(&upload_url_endpoint)
+                .header("Authorization", format!("Bearer {api_key}"))
+                .json(&req_payload(true))
+                .send()
+                .await
+            {
+                let sr = r_retry.status().as_u16();
+                if sr < 400 {
+                    use_txt = true;
+                    ok_resp = Some(r_retry);
+                    s1 = sr;
+                    b1.clear();
+                } else {
+                    s1 = sr;
+                    b1 = r_retry.text().await.unwrap_or_default();
+                }
+            }
         }
+
+        let Some(r1) = ok_resp else {
+            let msg = extract_api_error_message(&b1)
+                .unwrap_or_else(|| format!("Ошибка создания загрузки ({s1}): {b1}"));
+            let final_msg = if s1 == 402 {
+                format_size_estimate_quota_error(&msg, chunk.sent_entries.len()).unwrap_or(msg)
+            } else {
+                msg
+            };
+            return Err(ApiError::bad_request(final_msg));
+        };
         let j1: serde_json::Value = r1
             .json()
             .await
@@ -5679,14 +5846,24 @@ async fn execute_vychitka_upload(
             .ok_or_else(|| ApiError::internal("missing signed upload_url"))?
             .to_string();
 
+        let (payload_bytes, content_type) = if use_txt {
+            (chunk.txt_bytes, "text/plain; charset=utf-8")
+        } else {
+            (chunk.zip_bytes, "application/zip")
+        };
+        let uploaded_len = payload_bytes.len();
+        let sent_entries = chunk.sent_entries;
+        let upload_name = chunk.upload_name;
+
         let r_put = state
             .bulochka_http
             .put(&upload_url)
-            .header("Content-Type", "application/zip")
-            .body(zip_bytes)
+            .timeout(BULK_UPLOAD_PUT_TIMEOUT)
+            .header("Content-Type", content_type)
+            .body(payload_bytes)
             .send()
             .await
-            .map_err(|e| ApiError::internal(format!("failed PUT zip to storage: {e}")))?;
+            .map_err(|e| ApiError::internal(format!("failed PUT upload to storage: {e}")))?;
         if !r_put.status().is_success() {
             return Err(ApiError::internal(format!(
                 "Storage PUT returned {}",
@@ -5711,6 +5888,10 @@ async fn execute_vychitka_upload(
                 extract_api_error_message(&b)
                     .unwrap_or_else(|| format!("Ошибка запуска Вычитки: {b}")),
             ));
+        }
+        if let Some(ref mut left) = remaining_est_budget {
+            let used_est = bulochka_est_hands(uploaded_len, !use_txt) as u64;
+            *left = left.saturating_sub(used_est);
         }
 
         let count_u64 = sent_entries.len() as u64;
@@ -13612,5 +13793,411 @@ Seat 2: VillainSeat (big blind) showed [Js Qd] and lost";
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5082_compact_ps_summary_keeps_valid_structure_and_omits_folded_summary() {
+        let dir = std::env::temp_dir().join(format!("pd_v5082_compact_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("test.pddb");
+        let mut db = Database::open_or_create(&db_dir).unwrap();
+
+        let raw_sd_and_muck = "\
+PokerStars Hand #99100001: Tournament #88100001, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:00:00 UTC [2026/12/01 12:00:00 UTC]
+Table '88100001 1' 6-max Seat #1 is the button
+Seat 1: BtnFold (5000 in chips)
+Seat 2: SbFold (5000 in chips)
+Seat 3: HeroWin (5000 in chips)
+Seat 4: MuckLose (5000 in chips)
+BtnFold: posts the ante 10
+SbFold: posts the ante 10
+HeroWin: posts the ante 10
+MuckLose: posts the ante 10
+SbFold: posts small blind 50
+HeroWin: posts big blind 100
+*** HOLE CARDS ***
+Dealt to HeroWin [As Kd]
+MuckLose: calls 100
+BtnFold: folds
+SbFold: folds
+HeroWin: raises 200 to 300
+MuckLose: calls 200
+*** FLOP *** [Ah 7c 2d]
+HeroWin: bets 250
+MuckLose: calls 250
+*** TURN *** [Ah 7c 2d] [9s]
+HeroWin: checks
+MuckLose: checks
+*** RIVER *** [Ah 7c 2d 9s] [4h]
+HeroWin: bets 500
+MuckLose: calls 500
+*** SHOW DOWN ***
+HeroWin: shows [As Kd] (a pair of Aces)
+MuckLose: mucks hand
+HeroWin collected 2190 from pot
+*** SUMMARY ***
+Total pot 2190 | Rake 0
+Board [Ah 7c 2d 9s 4h]
+Seat 1: BtnFold (button) folded before Flop (didn't bet)
+Seat 2: SbFold (small blind) folded before Flop
+Seat 3: HeroWin (big blind) showed [As Kd] and won (2190)
+Seat 4: MuckLose mucked [Qh Jh]
+
+PokerStars Hand #99100002: Tournament #88100001, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/12/01 12:02:00 UTC
+Table '88100001 1' 6-max Seat #1 is the button
+Seat 1: BtnFold (5000 in chips)
+Seat 2: SbFold (5000 in chips)
+Seat 3: HeroWin (5000 in chips)
+Seat 4: ShowLoser (5000 in chips)
+SbFold: posts small blind 50
+HeroWin: posts big blind 100
+*** HOLE CARDS ***
+Dealt to HeroWin [Qs Qh]
+ShowLoser: raises 200 to 300
+BtnFold: folds
+SbFold: folds
+HeroWin: raises 4700 to 5000 and is all-in
+ShowLoser: calls 4700 and is all-in
+*** FLOP *** [2c 5d 8h]
+*** TURN *** [2c 5d 8h] [Js]
+*** RIVER *** [2c 5d 8h Js] [Ac]
+*** SHOW DOWN ***
+HeroWin: shows [Qs Qh] (a pair of Queens)
+ShowLoser: shows [Jc Kd] (a pair of Jacks)
+HeroWin collected 10050 from pot
+*** SUMMARY ***
+Total pot 10050 | Rake 0
+Board [2c 5d 8h Js Ac]
+";
+        let mut canon = Vec::new();
+        for (i, chunk) in raw_sd_and_muck.trim().split("\n\n").enumerate() {
+            let parsed = pd_parsers::parse_hand_auto(chunk).unwrap();
+            canon.push(pd_model::canonicalize_and_verify(parsed, i as u64 + 1, 1).unwrap());
+        }
+        db.ingest_hands("compact.txt", canon, vec![]).unwrap();
+        let pid = db.resolve_player_id(Room::PokerStars, "HeroWin").unwrap().unwrap();
+
+        let h1 = db.get_hand_by_uid(1).unwrap().unwrap();
+        let (_, _, hh1) = format_hand_as_ps_tournament_utc(&db, &h1, pid).unwrap();
+        let first_line1 = hh1.lines().next().unwrap();
+        assert!(first_line1.ends_with(" UTC"), "expected single trailing UTC without brackets: {first_line1}");
+        assert!(!first_line1.contains('['), "duplicate [UTC] timestamp must be omitted: {first_line1}");
+        assert!(hh1.contains("*** SUMMARY ***"));
+        assert!(hh1.contains("Total pot 2190 | Rake 0"));
+        assert!(hh1.contains("Board [Ah 7c 2d 9s 4h]"));
+        assert!(hh1.contains("Seat 3: HeroWin (big blind) showed [As Kd] and won (2190)"));
+        assert!(hh1.contains("Seat 4: MuckLose mucked"), "real showdown mucker must stay in summary:\n{hh1}");
+        assert!(!hh1.contains("folded before Flop"), "folded summary line must be omitted:\n{hh1}");
+        assert!(!hh1.contains("BtnFold mucked"), "folded player must NEVER be labeled mucked:\n{hh1}");
+        assert!(!hh1.contains("SbFold mucked"), "folded player must NEVER be labeled mucked:\n{hh1}");
+
+        let h2 = db.get_hand_by_uid(2).unwrap().unwrap();
+        let (_, _, hh2) = format_hand_as_ps_tournament_utc(&db, &h2, pid).unwrap();
+        assert!(hh2.contains("Seat 3: HeroWin (big blind) showed [Qs Qh] and won (10050)"), "got:\n{hh2}");
+        assert!(
+            hh2.contains("Seat 4: ShowLoser showed [Jc Kd] and lost")
+                || hh2.contains("Seat 4: ShowLoser showed [Kd Jc] and lost"),
+            "got:\n{hh2}"
+        );
+        assert!(!hh2.contains("folded before Flop"), "got:\n{hh2}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    async fn run_mock_bulochka_upload_quota_scenario(tag: &str, with_cached_balance: bool) {
+        use axum::extract::State as AxumState;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post, put};
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        const HAND_COUNT: usize = 400;
+
+        #[derive(Clone)]
+        struct MockSrvState {
+            base_url: String,
+            url_calls: Arc<AtomicUsize>,
+            last_url_names: Arc<std::sync::Mutex<Vec<String>>>,
+            last_put_content_type: Arc<std::sync::Mutex<String>>,
+            last_put_body: Arc<std::sync::Mutex<Vec<u8>>>,
+            start_calls: Arc<AtomicUsize>,
+        }
+
+        let srv_state = MockSrvState {
+            base_url: String::new(),
+            url_calls: Arc::new(AtomicUsize::new(0)),
+            last_url_names: Arc::new(std::sync::Mutex::new(Vec::new())),
+            last_put_content_type: Arc::new(std::sync::Mutex::new(String::new())),
+            last_put_body: Arc::new(std::sync::Mutex::new(Vec::new())),
+            start_calls: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let mut srv_state = srv_state;
+        srv_state.base_url = base_url.clone();
+        let url_calls_obs = srv_state.url_calls.clone();
+        let url_names_obs = srv_state.last_url_names.clone();
+        let put_ct_obs = srv_state.last_put_content_type.clone();
+        let put_body_obs = srv_state.last_put_body.clone();
+        let start_calls_obs = srv_state.start_calls.clone();
+
+        let app = Router::new()
+            .route("/api/v1/cabinet", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/api/v1/uploads/url",
+                post(
+                    |AxumState(ms): AxumState<MockSrvState>,
+                     axum::Json(payload): axum::Json<serde_json::Value>| async move {
+                        ms.url_calls.fetch_add(1, Ordering::SeqCst);
+                        let f0 = payload["files"][0].clone();
+                        let name = f0["name"].as_str().unwrap_or("").to_string();
+                        let size = f0["size"].as_u64().unwrap_or(0) as usize;
+                        ms.last_url_names.lock().unwrap().push(name.clone());
+                        let is_zip = name.ends_with(".zip");
+                        let est = size.div_ceil(if is_zip { 128 } else { 1205 });
+                        if est > HAND_COUNT {
+                            return (
+                                StatusCode::PAYMENT_REQUIRED,
+                                axum::Json(serde_json::json!({
+                                    "error": {
+                                        "code": "no_hands",
+                                        "message": format!("Не хватает раздач: в этой загрузке около {est} (оценка по размеру), осталось {HAND_COUNT}.")
+                                    }
+                                })),
+                            )
+                                .into_response();
+                        }
+                        axum::Json(serde_json::json!({
+                            "id": "up_quota_ok",
+                            "files": [{
+                                "name": name,
+                                "upload_url": format!("{}/put/up_quota_ok", ms.base_url)
+                            }]
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .route(
+                "/put/{id}",
+                put(
+                    |AxumState(ms): AxumState<MockSrvState>,
+                     headers: axum::http::HeaderMap,
+                     body: axum::body::Bytes| async move {
+                        let ct = headers
+                            .get(axum::http::header::CONTENT_TYPE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        *ms.last_put_content_type.lock().unwrap() = ct;
+                        *ms.last_put_body.lock().unwrap() = body.to_vec();
+                        StatusCode::OK
+                    },
+                ),
+            )
+            .route(
+                "/api/v1/uploads/{id}/start",
+                post(|AxumState(ms): AxumState<MockSrvState>| async move {
+                    ms.start_calls.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(serde_json::json!({ "id": "up_quota_ok", "status": "queued" }))
+                }),
+            )
+            .with_state(srv_state);
+
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!("pd_v5082_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db_dir = dir.join("test.pddb");
+        let mut db = Database::open_or_create(&db_dir).unwrap();
+
+        // Build 400 valid 9-max MTT NLH hands with 8 unique 14-char base62 villain tokens per hand
+        // so Deflate-9 stays strictly > 128 B/hand while compact `.txt` stays <= 1205 B/hand.
+        const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        let mut lcg: u64 = 0x5DEECE66D;
+        let mut next_tok = |prefix: &str| -> String {
+            let mut out = String::from(prefix);
+            for _ in 0..14 {
+                lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let ch = ALPHA[((lcg >> 24) as usize) % ALPHA.len()] as char;
+                out.push(ch);
+            }
+            out
+        };
+        let mut canon = Vec::with_capacity(HAND_COUNT);
+        let ranks = ["As Kd", "Ah Kc", "Qs Qd", "Jh Js", "Ac Th", "Ks Qd", "Ts 9s", "8c 8d"];
+        for i in 0..HAND_COUNT {
+            let hid = 900_000_000u64 + i as u64;
+            let tid = 700_000_000u64 + (i as u64);
+            let ts = format!(
+                "2026/12/01 {:02}:{:02}:{:02}",
+                (i / 60) % 24,
+                i % 60,
+                (i * 7) % 60
+            );
+            let v1 = next_tok("A");
+            let v2 = next_tok("B");
+            let v3 = next_tok("C");
+            let v4 = next_tok("D");
+            let v5 = next_tok("E");
+            let v6 = next_tok("F");
+            let v7 = next_tok("G");
+            let v8 = next_tok("H");
+            let cards = ranks[i % ranks.len()];
+            let hh = format!(
+                "PokerStars Hand #{hid}: Tournament #{tid}, $10+$1 USD Hold'em No Limit - Level III (25/50) - {ts} UTC
+Table '{tid} 1' 9-max Seat #1 is the button
+Seat 1: QuotaHero ({} in chips)
+Seat 2: {v1} ({} in chips)
+Seat 3: {v2} ({} in chips)
+Seat 4: {v3} ({} in chips)
+Seat 5: {v4} ({} in chips)
+Seat 6: {v5} ({} in chips)
+Seat 7: {v6} ({} in chips)
+Seat 8: {v7} ({} in chips)
+Seat 9: {v8} ({} in chips)
+{v1}: posts small blind 25
+{v2}: posts big blind 50
+*** HOLE CARDS ***
+Dealt to QuotaHero [{cards}]
+{v3}: folds
+{v4}: folds
+{v5}: folds
+{v6}: folds
+{v7}: folds
+{v8}: folds
+QuotaHero: raises 75 to 125
+{v1}: folds
+{v2}: folds
+Uncalled bet (75) returned to QuotaHero
+QuotaHero collected 125 from pot
+*** SUMMARY ***
+Total pot 125 | Rake 0
+",
+                5000 + i * 3,
+                4200 + i * 5,
+                3100 + i * 7,
+                6100 + i * 11,
+                2900 + i * 13,
+                7400 + i * 17,
+                3700 + i * 19,
+                5300 + i * 23,
+                6800 + i * 29
+            );
+            let parsed = pd_parsers::parse_hand_auto(&hh).unwrap();
+            canon.push(pd_model::canonicalize_and_verify(parsed, i as u64 + 1, 1).unwrap());
+        }
+        db.ingest_hands("quota.txt", canon, vec![]).unwrap();
+        let hero_pid = db.resolve_player_id(Room::PokerStars, "QuotaHero").unwrap().unwrap();
+        drop(db);
+
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("cfg.sqlite")).unwrap();
+        {
+            let mut store = state.global_config.lock().unwrap();
+            let _ = store.set_setting(SETTING_BULOCHKA_API_KEY, "vyk_test_quota_key_0123456789abcdef");
+            let _ = store.set_setting(SETTING_BULOCHKA_BASE_URL, &base_url);
+        }
+        if with_cached_balance {
+            *state.bulochka_account_cache.lock().unwrap() = Some(BulochkaAccountDto {
+                hands_left: Some(HAND_COUNT as u64),
+                hands_held: 0,
+                eval_left: Some(0),
+                credits_balance: Some(0),
+                credits_held: 0,
+                coach_mode: false,
+                plan: None,
+                trial: None,
+                ask_models: vec![],
+                limits: BulochkaLimitsDto::default(),
+                supports_me_endpoint: true,
+            });
+        }
+        let (_p, db_arc) = state.set_active_db(&db_dir).unwrap();
+
+        let (resp, _, _) = execute_vychitka_upload(
+            &state,
+            &db_arc,
+            &db_dir,
+            VychitkaSelectionRequest {
+                subject: crate::dto::SubjectSpec::Player { player_id: hero_pid },
+                filter: None,
+                hand_uids: Vec::new(),
+                include_already_sent: false,
+                max_hands: Some(HAND_COUNT),
+                upload_name: Some("Quota Check".into()),
+                coach_player_name: None,
+            },
+        )
+        .await
+        .expect("upload with .txt budget optimization must succeed");
+
+        assert_eq!(resp.hands_sent_total, HAND_COUNT as u64);
+        assert_eq!(start_calls_obs.load(Ordering::SeqCst), 1);
+
+        let names = url_names_obs.lock().unwrap().clone();
+        if with_cached_balance {
+            assert_eq!(url_calls_obs.load(Ordering::SeqCst), 1, "cached balance must select .txt proactively on first shot: {names:?}");
+            assert!(names[0].ends_with(".txt"), "expected .txt request, got {names:?}");
+        } else {
+            assert_eq!(url_calls_obs.load(Ordering::SeqCst), 2, "uncached upload must hit .zip 402 once then retry .txt: {names:?}");
+            assert!(names[0].ends_with(".zip"));
+            assert!(names[1].ends_with(".txt"));
+        }
+        assert_eq!(put_ct_obs.lock().unwrap().as_str(), "text/plain; charset=utf-8");
+        let put_text = String::from_utf8(put_body_obs.lock().unwrap().clone()).expect("UTF-8 txt payload");
+        assert_eq!(put_text.matches("*** SUMMARY ***").count(), HAND_COUNT);
+        assert!(put_text.len().div_ceil(1205) <= HAND_COUNT);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5082_upload_proactively_uses_txt_when_zip_estimate_exceeds_cached_balance() {
+        run_mock_bulochka_upload_quota_scenario("proactive_txt", true).await;
+    }
+
+    #[tokio::test]
+    async fn v5082_upload_retries_with_txt_on_402_size_estimate_without_cache() {
+        run_mock_bulochka_upload_quota_scenario("retry_txt", false).await;
+    }
+
+    #[test]
+    fn v5082_size_estimate_quota_error_reports_exact_count_and_safe_limit() {
+        assert_eq!(bulochka_est_hands(128 * 12006, true), 12006);
+        assert_eq!(bulochka_est_hands(1205 * 8500, false), 8500);
+        assert!(should_prefer_plain_txt(10_500_000, 1_536_768, Some(10_000)));
+        assert!(!should_prefer_plain_txt(1_500_000, 160_000, Some(10_000)));
+        assert!(should_prefer_plain_txt(100_000_000, 13_000_000, None));
+
+        let msg1 = "Не хватает раздач: в этой загрузке около 12006 (оценка по размеру), осталось 10000.";
+        let formatted1 = format_size_estimate_quota_error(msg1, 10_000).expect("must explain size estimate mismatch");
+        assert!(formatted1.contains("ровно 10000"), "got: {formatted1}");
+        assert!(formatted1.contains("~12006"), "got: {formatted1}");
+        assert!(formatted1.contains("остатке 10000"), "got: {formatted1}");
+        assert!(formatted1.contains("Отправьте 8304"), "got: {formatted1}");
+
+        let msg2 = "Не хватает раздач: в этой загрузке около 12006 (оценка по размеру), осталось 10000, из них около 500 заняты загрузками в очереди.";
+        let formatted2 = format_size_estimate_quota_error(msg2, 9_400).expect("must account for queued held hands");
+        assert!(formatted2.contains("остатке 9500"), "got: {formatted2}");
+        assert!(formatted2.contains("Отправьте 7412"), "got: {formatted2}");
+
+        // When user's selected count truly exceeds available quota, keep raw server message.
+        assert!(format_size_estimate_quota_error(msg1, 10_500).is_none());
+        // When estimated need doesn't exceed available, nothing to rewrite.
+        let msg3 = "Не хватает раздач: в этой загрузке около 9500 (оценка по размеру), осталось 10000.";
+        assert!(format_size_estimate_quota_error(msg3, 9_500).is_none());
     }
 }
