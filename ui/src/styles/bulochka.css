@@ -439,7 +439,7 @@
 }
 
 .bul-ask-md {
-  font-size: 12.5px;
+  font-size: var(--bul-ask-font, 12.5px);
   line-height: 1.55;
   color: var(--text);
   word-break: break-word;
@@ -465,17 +465,253 @@
 
 .bul-ask-md h3,
 .bul-ask-md h4 {
-  margin: 8px 0 4px;
-  font-size: 12.5px;
+  margin: 9px 0 4px;
+  font-size: 1.05em;
   color: var(--accent);
 }
 
 .bul-ask-md code {
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 0.9em;
   padding: 1px 4px;
   border-radius: 4px;
   background: var(--panel-2);
+}
+
+.bul-ask-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+}
+
+.bul-ask-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.92em;
+  font-variant-numeric: tabular-nums;
+}
+
+.bul-ask-table th,
+.bul-ask-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.bul-ask-table th {
+  font-weight: 650;
+  color: var(--dim);
+  background: var(--panel-2);
+  white-space: nowrap;
+}
+
+.bul-ask-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.bul-ask-head-tools {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.bul-ask-font-ctrl {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-sm);
+  background: var(--panel);
+  overflow: hidden;
+}
+
+.bul-ask-font-btn {
+  padding: 2px 6px !important;
+  height: 22px !important;
+  font-size: 11px !important;
+  border-radius: 0 !important;
+}
+
+.bul-ask-font-val {
+  padding: 0 5px;
+  font-size: 10.5px;
+  color: var(--dim);
+  min-width: 24px;
+  text-align: center;
+}
+
+.bul-ask-composer {
+  display: grid;
+  gap: 6px;
+}
+
+.bul-ask-followup-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bul-ask-textarea {
+  width: 100%;
+  min-height: 44px;
+  height: auto;
+  padding: 7px 9px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  resize: none;
+  overflow-y: auto;
+  font-family: inherit;
+}
+
+.bul-ask-send-btn {
+  flex: none;
+  height: 34px;
+  align-self: flex-end;
+}
+
+.bul-hand-summary {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.bul-hand-summary-meta {
+  font-size: 11px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.bul-has-ask-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--accent-bg);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+/* Portal Expanded Ask Bulochka Modal */
+.bul-ask-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: var(--backdrop);
+  display: grid;
+  place-items: center;
+  padding: 14px;
+}
+
+.bul-ask-modal {
+  width: min(940px, 92vw);
+  height: min(86vh, 880px);
+  max-width: calc(100vw - 16px);
+  max-height: calc(100dvh - 16px);
+  background: var(--panel);
+  border: 1px solid var(--line-2);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-lg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.bul-ask-modal-head {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel-2);
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex: none;
+}
+
+.bul-ask-modal-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: grid;
+  align-content: start;
+  gap: 10px;
+}
+
+.bul-ask-modal-foot {
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  display: grid;
+  gap: 8px;
+  flex: none;
+}
+
+/* Detached Native Ask Bulochka Window */
+.bul-detached-ask {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+  min-height: 0;
+  width: 100%;
+  background: var(--panel);
+  color: var(--text);
+  overflow: hidden;
+  font-variant-numeric: tabular-nums;
+}
+
+.bul-detached-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 14px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  flex: none;
+}
+
+.bul-detached-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bul-detached-empty {
+  margin: auto;
+  text-align: center;
+  max-width: 440px;
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 20px;
+}
+
+.bul-detached-foot {
+  padding: 10px 14px 12px;
+  background: var(--panel-2);
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 8px;
+  flex: none;
 }
 
 .bul-suit-h {
@@ -1564,5 +1800,27 @@
   .bul-study-filters .pd-select {
     max-width: 100%;
     min-width: 0 !important;
+  }
+}
+
+@media (max-width: 560px) {
+  .bul-ask-modal-backdrop {
+    padding: 6px;
+  }
+  .bul-ask-modal {
+    width: 100%;
+    height: 94dvh;
+  }
+  .bul-ask-modal-head,
+  .bul-ask-modal-body,
+  .bul-ask-modal-foot,
+  .bul-detached-head,
+  .bul-detached-body,
+  .bul-detached-foot {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .bul-hand-summary-meta {
+    max-width: 200px;
   }
 }

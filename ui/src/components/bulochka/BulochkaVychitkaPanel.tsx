@@ -12,6 +12,7 @@ import {
   Gift,
   History,
   KeyRound,
+  MessageSquare,
   RefreshCw,
   Send,
   Sparkles,
@@ -2042,6 +2043,14 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                           </span>
                         ) : null}
                         {dateShort ? <span className="num">{dateShort}</span> : null}
+                        {m.has_ask ? (
+                          <span
+                            className="bul-has-ask-pill"
+                            title={tr('Есть ответ Булочки', 'Has Bulochka answer')}
+                          >
+                            <MessageSquare size={10} />
+                          </span>
+                        ) : null}
                         {m.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
                         {m.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
                       </span>

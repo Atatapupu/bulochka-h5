@@ -585,6 +585,10 @@ pub struct AppState {
     pub legacy_study_dbs_migrated: AtomicBool,
     /// Blocking mutex serializing one-time legacy study sets migration so concurrent callers wait until it finishes.
     pub legacy_study_migrate_mu: Mutex<()>,
+    /// Normalized `db_key`s whose `bulochka_hand_asks` have been verified/migrated to `bulochka_cabinet`.
+    pub legacy_ask_migrated_keys: Mutex<HashSet<String>>,
+    /// Blocking mutex serializing per-DB `bulochka_hand_asks` migration.
+    pub legacy_ask_migrate_mu: Mutex<()>,
     /// Single-flight guard for silent background `bulochka.gg` `raw_text` backfill.
     pub bulochka_backfill_running: AtomicBool,
     /// Background auto-import watch-folders runtime status & scan lock.
@@ -691,6 +695,8 @@ impl AppState {
             bulochka_cabinet: Mutex::new(cabinet_store),
             legacy_study_dbs_migrated: AtomicBool::new(false),
             legacy_study_migrate_mu: Mutex::new(()),
+            legacy_ask_migrated_keys: Mutex::new(HashSet::new()),
+            legacy_ask_migrate_mu: Mutex::new(()),
             bulochka_backfill_running: AtomicBool::new(false),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),

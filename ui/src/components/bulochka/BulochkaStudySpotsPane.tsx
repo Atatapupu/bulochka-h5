@@ -5,6 +5,7 @@ import {
   Cloud,
   Compass,
   FolderPlus,
+  MessageSquare,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
@@ -1046,6 +1047,14 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                         )}
                         <span className="faint" style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <span className="num">{fmtDateCompact(it.timestamp_utc)}</span>
+                          {it.has_ask ? (
+                            <span
+                              className="bul-has-ask-pill"
+                              title={tr('Есть ответ Булочки', 'Has Bulochka answer')}
+                            >
+                              <MessageSquare size={10} />
+                            </span>
+                          ) : null}
                           {it.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
                           {it.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
                         </span>

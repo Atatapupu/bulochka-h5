@@ -880,6 +880,29 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  openBulochkaAskWindow: (payload: {
+    src?: 'local' | 'cabinet' | 'study';
+    hand_uid?: number | null;
+    target_player_id?: number | null;
+    alias_id?: number | null;
+    cabinet_hand_id?: string | null;
+    study_eval_key?: string | null;
+    focus_dec_index?: number | null;
+    db_path?: string | null;
+    title?: string | null;
+  }) =>
+    requestJson<{
+      ok: boolean;
+      native: boolean;
+      window_id: number | null;
+      query: string;
+      width: number;
+      height: number;
+    }>('/api/windows/bulochka-ask', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   getWindowZoom: () =>
     requestJson<{ ok: boolean; native: boolean; zoom: number }>('/api/windows/zoom'),
 

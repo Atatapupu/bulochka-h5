@@ -2884,4 +2884,92 @@ mod tests {
         assert!(nh_opp.contains("SawFlop") && nh_opp.contains("NFlop") && nh_opp.contains("FlopInitialPotBb") && nh_opp.contains("LineMatch"), "no-hero opp missing prior/details: {nh_opp}");
         assert!(nh_act.contains("cross_street: true"), "no-hero act must bind Opp(1) cross-street: {nh_act}");
     }
+
+    #[test]
+    fn v5083_compile_h2n_all_fold_to_bb_variants_and_guards() {
+        let mk_walk_filter = |id: i32, name: &str, left: Option<f64>, right: Option<f64>, hero_pos_mask: f64, opp_pos_mask: u32, extra_param: Option<ActionParam>| FilterEntity {
+            header: MultiEntityHeader { id, name: name.into(), ..Default::default() },
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: left.map(|l| StreetDetails {
+                    initial_players_count: Some(RangeF64 { left: Some(l), right }),
+                    initial_pot: Some(RangeF64 { left: Some(0.0), right: None }),
+                }),
+                branches: vec![ActionRow {
+                    actions: vec![ActionInFilter {
+                        action_type: H2nActionType::Fold,
+                        is_players_action: false,
+                        positions_mask: Some(opp_pos_mask),
+                        params: {
+                            let mut ps = vec![
+                                ActionParam { id: 0, name: Some("IsFirstNonFoldActionOnStreet".into()), value: 1.0 },
+                                ActionParam { id: 3, name: Some("IsFirstPlayersActionOnStreet".into()), value: 1.0 },
+                                ActionParam { id: 4, name: Some("IsLastPlayersActionOnStreet".into()), value: 1.0 },
+                            ];
+                            if let Some(ep) = extra_param {
+                                ps.push(ep);
+                            }
+                            ps
+                        },
+                        ..Default::default()
+                    }],
+                }],
+            }],
+            hand_options: {
+                let mut ho = Vec::new();
+                if let Some(l) = left {
+                    ho.push(HandOptionParam { id: 7, name: Some("PlayersInHandLeft".into()), value: l, decoded_positions: Vec::new() });
+                }
+                if let Some(r) = right {
+                    ho.push(HandOptionParam { id: 8, name: Some("PlayersInHandRight".into()), value: r, decoded_positions: Vec::new() });
+                }
+                ho.push(HandOptionParam { id: 17, name: Some("PlayersPosition".into()), value: hero_pos_mask, decoded_positions: Vec::new() });
+                ho
+            },
+            ..Default::default()
+        };
+
+        // 1) All_Fold_ToBB (3-9max), 5-6max, and 7-9max compile act == Pred::Walk and preserve NPlayers/HeroPos opp!
+        let c_all = compile_h2n_filter(&mk_walk_filter(-2126733503, "All_Fold_ToBB", None, Some(9.0), 1.0, 2, None));
+        assert_eq!(c_all.def.scope, pd_stats::StatScope::Hand);
+        assert_eq!(c_all.def.act, pd_stats::Pred::Walk);
+        let opp_all = format!("{:?}", c_all.def.opp);
+        assert!(opp_all.contains("NPlayers") && opp_all.contains("9.0") && opp_all.contains("HeroPosIn(4)"), "unexpected 3-9max opp: {opp_all}");
+
+        let c_56 = compile_h2n_filter(&mk_walk_filter(884568070, "All_Fold_ToBB_5-6max", Some(5.0), Some(6.0), 1.0, 2, None));
+        assert_eq!(c_56.def.scope, pd_stats::StatScope::Hand);
+        assert_eq!(c_56.def.act, pd_stats::Pred::Walk);
+        let opp_56 = format!("{:?}", c_56.def.opp);
+        assert!(opp_56.contains("5.0") && opp_56.contains("6.0") && opp_56.contains("HeroPosIn(4)"), "unexpected 5-6max opp: {opp_56}");
+
+        let c_79 = compile_h2n_filter(&mk_walk_filter(705663364, "All_Fold_ToBB_7-9max", Some(7.0), Some(9.0), 1.0, 2, None));
+        assert_eq!(c_79.def.scope, pd_stats::StatScope::Hand);
+        assert_eq!(c_79.def.act, pd_stats::Pred::Walk);
+        let opp_79 = format!("{:?}", c_79.def.opp);
+        assert!(opp_79.contains("7.0") && opp_79.contains("9.0") && opp_79.contains("HeroPosIn(4)"), "unexpected 7-9max opp: {opp_79}");
+
+        // 2) Negative guards: Hero != strictly BB, Opp != strictly SB, or extra param must NOT rewrite to Pred::Walk!
+        let c_bad_hero = compile_h2n_filter(&mk_walk_filter(9101, "BadHeroSb", None, Some(9.0), 2.0, 2, None));
+        assert_ne!(c_bad_hero.def.act, pd_stats::Pred::Walk);
+        assert!(format!("{:?}", c_bad_hero.def.act).contains("first_on_street: true"));
+
+        let c_bad_hero_multi = compile_h2n_filter(&mk_walk_filter(9102, "BadHeroMulti", None, Some(9.0), 3.0, 2, None));
+        assert_ne!(c_bad_hero_multi.def.act, pd_stats::Pred::Walk);
+
+        let c_bad_opp = compile_h2n_filter(&mk_walk_filter(9103, "BadOppBtn", None, Some(9.0), 1.0, 4, None));
+        assert_ne!(c_bad_opp.def.act, pd_stats::Pred::Walk);
+        assert!(format!("{:?}", c_bad_opp.def.act).contains("first_on_street: true"));
+
+        let c_extra_p = compile_h2n_filter(&mk_walk_filter(
+            9104,
+            "ExtraStackParam",
+            None,
+            Some(9.0),
+            1.0,
+            2,
+            Some(ActionParam { id: 20, name: Some("StacksizeInBBLeft".into()), value: 15.0 }),
+        ));
+        assert_ne!(c_extra_p.def.act, pd_stats::Pred::Walk);
+        assert!(format!("{:?}", c_extra_p.def.act).contains("first_on_street: true"));
+    }
 }

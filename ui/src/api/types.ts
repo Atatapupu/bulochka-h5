@@ -2464,6 +2464,7 @@ export interface VychitkaMistakeCardDto {
   pot_bb: number;
   reviewed: boolean;
   starred: boolean;
+  has_ask?: boolean;
   format?: string | null;
   tournament_label?: string | null;
   eval: BulochkaEvalPayload;
@@ -2626,6 +2627,7 @@ export interface StudySetHandItemDto {
   pot_bb: number;
   reviewed: boolean;
   starred: boolean;
+  has_ask?: boolean;
   eval: BulochkaEvalPayload | null;
 }
 

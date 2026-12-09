@@ -8210,4 +8210,289 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v5083_fold_step_first_on_street_vm_semantics() {
+        let dir = temp_db_dir("v5083_fold_first_on_st");
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+        let sb = 5_000;
+        let ante = 1_500;
+        let seats_6m = || {
+            vec![
+                seat(1, "VillBtn", 100 * bb, ""),
+                seat(2, "VillSb", 100 * bb, ""),
+                seat(3, "Hero", 100 * bb, "As Ks"),
+                seat(4, "VillLj", 100 * bb, ""),
+                seat(5, "VillHj", 100 * bb, ""),
+                seat(6, "VillCo", 100 * bb, ""),
+            ]
+        };
+
+        // 1) Pure BB walk (all opponents fold preflop before BB acts -> SB fold is first non-fold on street)
+        let h_walk = mk_hand(
+            "v5083_walk",
+            1_750_000_001,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            seats_6m(),
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Collect, bb),
+            ],
+            "",
+            0,
+        );
+        // 2) Open raise -> SB fold (must NOT match Fold + first_on_street=true!)
+        let h_open_sb_fold = mk_hand(
+            "v5083_open_sb_fold",
+            1_750_000_002,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            seats_6m(),
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(6, Street::Preflop, 25_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(6, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 55_000),
+            ],
+            "2h 7d 9c",
+            0,
+        );
+        // 3) Limp -> SB fold (must NOT match Fold + first_on_street=true!)
+        let h_limp_sb_fold = mk_hand(
+            "v5083_limp_sb_fold",
+            1_750_000_003,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            seats_6m(),
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Call, bb),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(6, Street::Flop, ActionKind::Check, 0),
+                RawEvent::simple(3, Street::Showdown, ActionKind::Collect, 25_000),
+            ],
+            "2h 7d 9c",
+            0,
+        );
+        // 4) SB limp -> BB check (must NOT match SB Fold!)
+        let h_sb_limp_bb_check = mk_hand(
+            "v5083_sb_limp_bb_check",
+            1_750_000_004,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            seats_6m(),
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Call, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Check, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::Bet, 10_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Flop, ActionKind::UncalledReturn, 10_000),
+                RawEvent::simple(2, Street::Flop, ActionKind::Collect, 20_000),
+            ],
+            "2h 7d 9c",
+            0,
+        );
+        // 5) SB raise -> BB fold (must NOT match SB Fold!)
+        let h_sb_raise_bb_fold = mk_hand(
+            "v5083_sb_raise_bb_fold",
+            1_750_000_005,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            seats_6m(),
+            vec![
+                RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, ante),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, ante),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, ante),
+                RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, ante),
+                RawEvent::simple(5, Street::Preflop, ActionKind::PostAnte, ante),
+                RawEvent::simple(6, Street::Preflop, ActionKind::PostAnte, ante),
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(2, Street::Preflop, 30_000),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 20_000),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Collect, 20_000 + 6 * ante),
+            ],
+            "",
+            0,
+        );
+
+        // 6) Flop open-fold (no prior non-fold on flop) vs flop fold after bet (`h_sb_limp_bb_check` has flop Bet then Fold)
+        let h_flop_open_fold = mk_hand(
+            "v5083_flop_open_fold",
+            1_750_000_006,
+            Room::PokerStars,
+            GameFormat::Mtt,
+            bb,
+            seats_6m(),
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, sb),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(5, Street::Preflop, ActionKind::Fold, 0),
+                raise_ev(6, Street::Preflop, 25_000),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Call, 15_000),
+                RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                RawEvent::simple(6, Street::Flop, ActionKind::Collect, 55_000),
+            ],
+            "2h 7d 9c",
+            0,
+        );
+
+        db.ingest_hands(
+            "v5083_fold_first.txt",
+            vec![
+                h_walk,
+                h_open_sb_fold,
+                h_limp_sb_fold,
+                h_sb_limp_bb_check,
+                h_sb_raise_bb_fold,
+                h_flop_open_fold,
+            ],
+            vec![],
+        )
+        .unwrap();
+        let pid = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+
+        let mut sb_fold_first = LineStep::simple(LineActor::AnyOpp, LineAction::Fold);
+        sb_fold_first.street = Some(Street::Preflop);
+        sb_fold_first.position_mask = Some(pos_bit(Position::Sb));
+        sb_fold_first.first_for_actor = true;
+        sb_fold_first.last_for_actor = true;
+        sb_fold_first.first_on_street = true;
+
+        let mut hero_flop_fold_first = LineStep::simple(LineActor::Hero, LineAction::Fold);
+        hero_flop_fold_first.street = Some(Street::Flop);
+        hero_flop_fold_first.first_on_street = true;
+
+        let mut opp_open_first = LineStep::simple(LineActor::AnyOpp, LineAction::Raise);
+        opp_open_first.street = Some(Street::Preflop);
+        opp_open_first.first_on_street = true;
+
+        let mut opp_any_first = LineStep::simple(LineActor::AnyOpp, LineAction::Any);
+        opp_any_first.street = Some(Street::Preflop);
+        opp_any_first.first_on_street = true;
+
+        let mut reg = StatRegistry::new();
+        reg.register_plain(PlainStatDef::freq(
+            "TEST_SB_FOLD_FIRST",
+            StatScope::Hand,
+            Pred::HeroPosIn(pos_bit(Position::Bb)),
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::Contiguous,
+                steps: vec![sb_fold_first],
+            }),
+            "TEST_SB_FOLD_FIRST",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "TEST_HERO_FLOP_FOLD_FIRST",
+            StatScope::Hand,
+            Pred::SawFlop,
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Flop),
+                cross_street: false,
+                anchor: LineAnchor::Contiguous,
+                steps: vec![hero_flop_fold_first],
+            }),
+            "TEST_HERO_FLOP_FOLD_FIRST",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "TEST_OPP_RAISE_FIRST",
+            StatScope::Hand,
+            Pred::HeroPosIn(pos_bit(Position::Bb)),
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::Contiguous,
+                steps: vec![opp_open_first],
+            }),
+            "TEST_OPP_RAISE_FIRST",
+        ));
+        reg.register_plain(PlainStatDef::freq(
+            "TEST_OPP_ANY_FIRST",
+            StatScope::Hand,
+            Pred::HeroPosIn(pos_bit(Position::Bb)),
+            Pred::LineMatch(LinePattern {
+                street: Some(Street::Preflop),
+                cross_street: false,
+                anchor: LineAnchor::Contiguous,
+                steps: vec![opp_any_first],
+            }),
+            "TEST_OPP_ANY_FIRST",
+        ));
+
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(pid),
+            &QueryFilter::new(),
+            &[
+                "TEST_SB_FOLD_FIRST",
+                "TEST_HERO_FLOP_FOLD_FIRST",
+                "TEST_OPP_RAISE_FIRST",
+                "TEST_OPP_ANY_FIRST",
+            ],
+        )
+        .unwrap();
+
+        let s_fold = res.get("TEST_SB_FOLD_FIRST").unwrap();
+        assert_eq!(s_fold.opps, 6);
+        assert_eq!(s_fold.actions, 1, "only pure walk must match Opp(SB) Fold + first_on_street");
+
+        let s_flop_fold = res.get("TEST_HERO_FLOP_FOLD_FIRST").unwrap();
+        assert_eq!(s_flop_fold.opps, 4);
+        assert_eq!(
+            s_flop_fold.actions, 1,
+            "flop open-fold must match first_on_street while fold-after-bet must not"
+        );
+
+        let s_raise = res.get("TEST_OPP_RAISE_FIRST").unwrap();
+        assert_eq!(s_raise.actions, 3, "open-raises (2 CO + 1 SB) unchanged");
+
+        let s_any = res.get("TEST_OPP_ANY_FIRST").unwrap();
+        assert_eq!(s_any.actions, 5, "LineAction::Any must still ignore Fold tokens");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

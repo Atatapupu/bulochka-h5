@@ -2431,6 +2431,152 @@ pub async fn open_popup_window(
     }))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub struct OpenBulochkaAskWindowApiRequest {
+    pub src: Option<String>,
+    pub hand_uid: Option<u64>,
+    pub target_player_id: Option<u64>,
+    pub alias_id: Option<i64>,
+    pub cabinet_hand_id: Option<String>,
+    pub study_eval_key: Option<String>,
+    pub focus_dec_index: Option<i32>,
+    pub db_path: Option<String>,
+    pub title: Option<String>,
+}
+
+pub async fn open_bulochka_ask_window(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<OpenBulochkaAskWindowApiRequest>,
+) -> ApiResult<Json<OpenHandWindowApiResponse>> {
+    let raw_src = req.src.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cab_id = req
+        .cabinet_hand_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let study_key = req
+        .study_eval_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let src = match raw_src {
+        Some("cabinet") => "cabinet",
+        Some("study") => "study",
+        Some("local") => "local",
+        Some(other) => {
+            return Err(ApiError::bad_request(format!(
+                "unsupported bulochka ask window src: {other}"
+            )));
+        }
+        None if cab_id.is_some() => "cabinet",
+        None if study_key.is_some() => "study",
+        None => "local",
+    };
+
+    let mut q = format!("popout=bulochka-ask&src={src}");
+    match src {
+        "cabinet" => {
+            let id = cab_id.ok_or_else(|| {
+                ApiError::bad_request("cabinet_hand_id is required when src=cabinet")
+            })?;
+            q.push_str("&cab_id=");
+            q.push_str(&url_encode_win_param(id));
+            if let Some(uid) = req.hand_uid.filter(|&u| u > 0) {
+                q.push_str(&format!("&hand_uid={uid}"));
+            }
+        }
+        "study" => {
+            let key = study_key.ok_or_else(|| {
+                ApiError::bad_request("study_eval_key is required when src=study")
+            })?;
+            q.push_str("&eval_key=");
+            q.push_str(&url_encode_win_param(key));
+            if let Some(uid) = req.hand_uid.filter(|&u| u > 0) {
+                q.push_str(&format!("&hand_uid={uid}"));
+            }
+        }
+        _ => {
+            let uid = req.hand_uid.filter(|&u| u > 0).ok_or_else(|| {
+                ApiError::bad_request("positive hand_uid is required when src=local")
+            })?;
+            q.push_str(&format!("&hand_uid={uid}"));
+        }
+    }
+
+    if let Some(pid) = req.target_player_id.filter(|&p| p > 0) {
+        q.push_str(&format!("&target={pid}"));
+    }
+    if let Some(aid) = req.alias_id.filter(|&a| a > 0) {
+        q.push_str(&format!("&alias={aid}"));
+    }
+    if let Some(fd) = req.focus_dec_index.filter(|&d| d >= 0) {
+        q.push_str(&format!("&focus_dec={fd}"));
+    }
+
+    let resolved_db_path = req
+        .db_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            state
+                .active_db()
+                .ok()
+                .map(|(p, _)| crate::dto::strip_windows_unc_prefix_str(&p.display().to_string()))
+        });
+    if let Some(ref dp) = resolved_db_path {
+        q.push_str("&db_path=");
+        q.push_str(&url_encode_win_param(dp));
+    }
+
+    let (width, height, min_width, min_height) = (780u32, 820u32, 480u32, 420u32);
+    let title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| "Bulochka-h5 · Спросить Булочку".to_string());
+
+    if let Some(host) = state.window_host() {
+        let req_host = crate::state::OpenHandWindowRequest {
+            url_query: q.clone(),
+            title,
+            mode: "bulochka_ask".to_string(),
+            width,
+            height,
+            min_width,
+            min_height,
+        };
+        let win_id = tokio::task::spawn_blocking(move || host.open_hand_window(req_host))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
+            .map_err(|e| {
+                ApiError::internal(format!("failed to open bulochka ask window: {e}"))
+            })?;
+        return Ok(Json(OpenHandWindowApiResponse {
+            ok: true,
+            native: true,
+            window_id: Some(win_id),
+            query: q,
+            width,
+            height,
+        }));
+    }
+
+    Ok(Json(OpenHandWindowApiResponse {
+        ok: true,
+        native: false,
+        window_id: None,
+        query: q,
+        width,
+        height,
+    }))
+}
+
 #[derive(Deserialize)]
 pub struct PinWindowRequest {
     pub always_on_top: bool,

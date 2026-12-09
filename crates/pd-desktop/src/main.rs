@@ -714,6 +714,7 @@ fn mode_min_inner_size(mode: &str) -> (f64, f64) {
         "table" => (520.0, 460.0),
         "both" => (760.0, 480.0),
         "popup" => (680.0, 480.0),
+        "bulochka_ask" => (480.0, 420.0),
         _ => (380.0, 400.0),
     }
 }
@@ -1898,6 +1899,7 @@ mod tests {
     #[test]
     fn popup_mode_min_size_and_port_isolated_desktop_paths() {
         assert_eq!(mode_min_inner_size("popup"), (680.0, 480.0));
+        assert_eq!(mode_min_inner_size("bulochka_ask"), (480.0, 420.0));
 
         let tmp = std::env::temp_dir().join(format!("pd_desktop_env_paths_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);

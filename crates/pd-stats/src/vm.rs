@@ -6220,7 +6220,7 @@ impl HandScratch {
                 if seat_nth[s] == 0 {
                     tflags |= TOK_FIRST_FOR_ACTOR;
                 }
-                if act != ActionKind::Fold && !street_has_nonfold {
+                if !street_has_nonfold {
                     tflags |= TOK_FIRST_ON_STREET;
                 }
                 if had_raise_on_street {

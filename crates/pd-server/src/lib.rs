@@ -751,6 +751,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/windows/hand", post(handlers_hands::open_hand_window))
         .route("/windows/popup", post(handlers_hands::open_popup_window))
         .route(
+            "/windows/bulochka-ask",
+            post(handlers_hands::open_bulochka_ask_window),
+        )
+        .route(
             "/windows/zoom",
             get(handlers_hands::get_window_zoom).post(handlers_hands::set_window_zoom),
         )
@@ -16938,5 +16942,1149 @@ Total pot $4.00 | Rake $0
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn v5083_eva_all_fold_to_bb_e2e_walks_dead_sb_and_negatives() {
+        use pd_h2n::{
+            ActionInFilter, ActionParam, ActionRow, CompiledPopupBundle, ExpressionStatEntity,
+            FilterEntity, H2nActionType, H2nStreet, HandOptionParam, ImportedCell,
+            ImportedCellKind, ImportedPage, ImportedPopup, MultiEntityHeader, RangeF64,
+            ResolvedCellStyle, StatisticalExpression, StreetDetails, StreetFilter,
+        };
+        use pd_model::{canonicalize_and_verify, Room};
+        use pd_parsers::archive::split_hands_str;
+        use pd_parsers::parse_hand_auto;
+        use pd_stats::{
+            compute_cell_distribution, CellDistributionRequest, QueryFilter, StatEngine,
+            StatRegistry, Subject,
+        };
+        use pd_storage::Database;
+        use std::collections::BTreeMap;
+
+        let tmp = TempDir::new("v5083_eva_walk_e2e");
+        let db_dir = tmp.0.join("eva_walks.pddb");
+        let mut db = Database::open_or_create(&db_dir).unwrap();
+
+        // Anonymized structural mirrors of all 6 walk formats + 2max/4max/BB-ante walks + negatives
+        let raw_feed = r#"<session sessioncode="910001"><general><gametype>Holdem NL 400/800</gametype><currency>USD</currency><tablename>T1</tablename><tablesize>7</tablesize></general>
+<game gamecode="910094295">
+  <general><startdate>2026-12-08 15:23:37</startdate><smallblind>400</smallblind><bigblind>800</bigblind><ante>120</ante>
+  <players>
+    <player addon="0" bet="120" chips="100,000" dealer="1" name="WalkP1" rebuy="0" reg_code="" seat="1" win="0"/>
+    <player addon="0" bet="520" chips="100,000" dealer="0" name="WalkP2" rebuy="0" reg_code="" seat="3" win="0"/>
+    <player addon="0" bet="920" chips="107,220" dealer="0" name="WalkHero" rebuy="0" reg_code="1" seat="6" win="1,520"/>
+    <player addon="0" bet="120" chips="71,403" dealer="0" name="WalkP3" rebuy="0" reg_code="" seat="8" win="0"/>
+    <player addon="0" bet="120" chips="132,726" dealer="0" name="WalkP4" rebuy="0" reg_code="" seat="9" win="0"/>
+    <player addon="0" bet="120" chips="38,573" dealer="0" name="WalkP5" rebuy="0" reg_code="" seat="10" win="0"/>
+  </players></general>
+  <round no="0">
+    <action no="1" player="WalkP2" sum="120" type="15"/><action no="2" player="WalkHero" sum="120" type="15"/>
+    <action no="3" player="WalkP3" sum="120" type="15"/><action no="4" player="WalkP4" sum="120" type="15"/>
+    <action no="5" player="WalkP5" sum="120" type="15"/><action no="6" player="WalkP1" sum="120" type="15"/>
+    <action no="7" player="WalkP2" sum="400" type="1"/><action no="8" player="WalkHero" sum="800" type="2"/>
+  </round>
+  <round no="1">
+    <cards player="WalkHero" type="Pocket">D6 C9</cards>
+    <action no="9" player="WalkP3" sum="0" type="0"/><action no="10" player="WalkP4" sum="0" type="0"/>
+    <action no="11" player="WalkP5" sum="0" type="0"/><action no="12" player="WalkP1" sum="0" type="0"/>
+    <action no="13" player="WalkP2" sum="0" type="0"/>
+  </round>
+</game>
+<game gamecode="910100129">
+  <general><startdate>2026-12-08 22:05:20</startdate><smallblind>4,000</smallblind><bigblind>8,000</bigblind><ante>800</ante>
+  <players>
+    <player addon="0" bet="800" chips="98,500" dealer="0" name="WalkP3" rebuy="0" reg_code="" seat="1" win="0"/>
+    <player addon="0" bet="800" chips="99,200" dealer="0" name="WalkP4" rebuy="0" reg_code="" seat="2" win="0"/>
+    <player addon="0" bet="800" chips="276,288" dealer="0" name="WalkP5" rebuy="0" reg_code="" seat="4" win="0"/>
+    <player addon="0" bet="800" chips="193,222" dealer="1" name="WalkBtn" rebuy="0" reg_code="" seat="5" win="0"/>
+    <player addon="0" bet="8,800" chips="1,389,785" dealer="0" name="WalkHero" rebuy="0" reg_code="1" seat="7" win="5,600"/>
+    <player addon="0" bet="800" chips="687,627" dealer="0" name="WalkP6" rebuy="0" reg_code="" seat="9" win="0"/>
+    <player addon="0" bet="800" chips="224,190" dealer="0" name="WalkP7" rebuy="0" reg_code="" seat="10" win="0"/>
+  </players></general>
+  <round no="0">
+    <action no="1" player="WalkHero" sum="800" type="15"/><action no="2" player="WalkP6" sum="800" type="15"/>
+    <action no="3" player="WalkP7" sum="800" type="15"/><action no="4" player="WalkP3" sum="800" type="15"/>
+    <action no="5" player="WalkP4" sum="800" type="15"/><action no="6" player="WalkP5" sum="800" type="15"/>
+    <action no="7" player="WalkBtn" sum="800" type="15"/><action no="8" player="WalkHero" sum="8,000" type="2"/>
+  </round>
+  <round no="1">
+    <cards player="WalkHero" type="Pocket">C5 D9</cards>
+    <action no="9" player="WalkP6" sum="0" type="0"/><action no="10" player="WalkP7" sum="0" type="0"/>
+    <action no="11" player="WalkP3" sum="0" type="0"/><action no="12" player="WalkP4" sum="0" type="0"/>
+    <action no="13" player="WalkP5" sum="0" type="0"/><action no="14" player="WalkBtn" sum="0" type="0"/>
+  </round>
+</game>
+<game gamecode="910100126">
+  <general><startdate>2026-12-08 22:03:08</startdate><smallblind>3,500</smallblind><bigblind>7,000</bigblind><ante>700</ante>
+  <players>
+    <player addon="0" bet="4,200" chips="248,300" dealer="0" name="WalkSb" rebuy="0" reg_code="" seat="2" win="0"/>
+    <player addon="0" bet="7,700" chips="273,588" dealer="0" name="WalkHero" rebuy="0" reg_code="1" seat="4" win="11,900"/>
+    <player addon="0" bet="700" chips="206,422" dealer="0" name="WalkP3" rebuy="0" reg_code="" seat="5" win="0"/>
+    <player addon="0" bet="700" chips="205,882" dealer="0" name="WalkP4" rebuy="0" reg_code="" seat="6" win="0"/>
+    <player addon="0" bet="700" chips="1,282,698" dealer="0" name="WalkP5" rebuy="0" reg_code="" seat="7" win="0"/>
+    <player addon="0" bet="700" chips="689,827" dealer="0" name="WalkP6" rebuy="0" reg_code="" seat="9" win="0"/>
+    <player addon="0" bet="700" chips="106,195" dealer="1" name="WalkBtn" rebuy="0" reg_code="" seat="10" win="0"/>
+  </players></general>
+  <round no="0">
+    <action no="1" player="WalkSb" sum="700" type="15"/><action no="2" player="WalkHero" sum="700" type="15"/>
+    <action no="3" player="WalkP3" sum="700" type="15"/><action no="4" player="WalkP4" sum="700" type="15"/>
+    <action no="5" player="WalkP5" sum="700" type="15"/><action no="6" player="WalkP6" sum="700" type="15"/>
+    <action no="7" player="WalkBtn" sum="700" type="15"/>
+    <action no="8" player="WalkSb" sum="3,500" type="1"/><action no="9" player="WalkHero" sum="7,000" type="2"/>
+  </round>
+  <round no="1">
+    <cards player="WalkHero" type="Pocket">SA CA</cards>
+    <action no="10" player="WalkP3" sum="0" type="0"/><action no="11" player="WalkP4" sum="0" type="0"/>
+    <action no="12" player="WalkP5" sum="0" type="0"/><action no="13" player="WalkP6" sum="0" type="0"/>
+    <action no="14" player="WalkBtn" sum="0" type="0"/><action no="15" player="WalkSb" sum="0" type="0"/>
+  </round>
+</game>
+</session>
+
+PokerStars Hand #9200111705: Tournament #9201, Bounty Hunters Special $15 Hold'em No Limit - Level I (50/100) - 2026/12/08 11:34:14
+Table 'GG 23' 7-max Seat #6 is the button
+Seat 2: WalkHero (9,740 in chips)
+Seat 3: WalkP3 (10,545 in chips)
+Seat 4: WalkP4 (10,497 in chips)
+Seat 5: WalkP5 (9,845 in chips)
+Seat 6: WalkBtn (9,593 in chips)
+Seat 7: WalkSb (9,840 in chips)
+WalkSb: posts the ante 15
+WalkBtn: posts the ante 15
+WalkP4: posts the ante 15
+WalkP3: posts the ante 15
+WalkHero: posts the ante 15
+WalkP5: posts the ante 15
+WalkSb: posts small blind 50
+WalkHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to WalkHero [2h 4d]
+WalkP3: folds
+WalkP4: folds
+WalkP5: folds
+WalkBtn: folds
+WalkSb: folds
+Uncalled bet (50) returned to WalkHero
+*** SHOWDOWN ***
+WalkHero collected 190 from pot
+*** SUMMARY ***
+Total pot 190 | Rake 0 | Jackpot 0 | Bingo 0 | Fortune 0 | Tax 0
+Seat 2: WalkHero (big blind) collected (190)
+Seat 3: WalkP3 folded before Flop
+Seat 4: WalkP4 folded before Flop
+Seat 5: WalkP5 folded before Flop
+Seat 6: WalkBtn (button) folded before Flop
+Seat 7: WalkSb (small blind) folded before Flop
+
+PokerStars Hand #9200111616: Tournament #9202, Asia $25 Hold'em No Limit - Level II (30/60) - 2026/12/08 11:17:33
+Table 'GG 28' 8-max Seat #4 is the button
+Seat 1: WalkP3 (10,794 in chips)
+Seat 2: WalkP4 (30,856 in chips)
+Seat 4: WalkBtn (9,896 in chips)
+Seat 6: WalkSb (10,521 in chips)
+Seat 7: WalkHero (8,521 in chips)
+Seat 8: WalkP5 (9,979 in chips)
+WalkSb: posts the ante 7
+WalkHero: posts the ante 7
+WalkP3: posts the ante 7
+WalkP4: posts the ante 7
+WalkBtn: posts the ante 7
+WalkP5: posts the ante 7
+WalkSb: posts small blind 30
+WalkHero: posts big blind 60
+*** HOLE CARDS ***
+Dealt to WalkHero [As 6s]
+WalkP5: folds
+WalkP3: folds
+WalkP4: folds
+WalkBtn: folds
+WalkSb: folds
+Uncalled bet (30) returned to WalkHero
+*** SHOWDOWN ***
+WalkHero collected 102 from pot
+*** SUMMARY ***
+Total pot 102 | Rake 0 | Jackpot 0 | Bingo 0 | Fortune 0 | Tax 0
+Seat 1: WalkP3 folded before Flop
+Seat 2: WalkP4 folded before Flop
+Seat 4: WalkBtn (button) folded before Flop
+Seat 6: WalkSb (small blind) folded before Flop
+Seat 7: WalkHero (big blind) collected (102)
+Seat 8: WalkP5 folded before Flop
+
+PokerStars Hand #9200111999: Tournament #9203, Mega $10 Hold'em No Limit - Level III (50/100) - 2026/12/08 12:00:00
+Table '7-max BB Ante' 7-max Seat #6 is the button
+Seat 1: WalkP3 (10,000 in chips)
+Seat 2: WalkP4 (10,000 in chips)
+Seat 4: WalkP5 (10,000 in chips)
+Seat 5: WalkP6 (10,000 in chips)
+Seat 6: WalkBtn (10,000 in chips)
+Seat 7: WalkSb (10,000 in chips)
+Seat 8: WalkHero (10,000 in chips)
+WalkSb: posts small blind 50
+WalkHero: posts big blind 100
+WalkHero: posts the ante 100
+*** HOLE CARDS ***
+Dealt to WalkHero [Ks Kd]
+WalkP3: folds
+WalkP4: folds
+WalkP5: folds
+WalkP6: folds
+WalkBtn: folds
+WalkSb: folds
+Uncalled bet (50) returned to WalkHero
+*** SHOWDOWN ***
+WalkHero collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+Seat 8: WalkHero (big blind) collected (200)
+
+PokerStars Hand #9200200001: Tournament #9204, Hold'em No Limit - Level II (50/100) - 2026/12/08 12:10:00
+Table 'Neg Open' 6-max Seat #1 is the button
+Seat 1: WalkBtn (10,000 in chips)
+Seat 2: WalkSb (10,000 in chips)
+Seat 3: WalkHero (10,000 in chips)
+Seat 4: WalkP3 (10,000 in chips)
+Seat 5: WalkP4 (10,000 in chips)
+Seat 6: WalkP5 (10,000 in chips)
+WalkSb: posts small blind 50
+WalkHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to WalkHero [Qh Qd]
+WalkP3: raises 150 to 250
+WalkP4: folds
+WalkP5: folds
+WalkBtn: folds
+WalkSb: folds
+WalkHero: folds
+Uncalled bet (150) returned to WalkP3
+*** SHOWDOWN ***
+WalkP3 collected 250 from pot
+*** SUMMARY ***
+Total pot 250 | Rake 0
+Seat 4: WalkP3 collected (250)
+
+PokerStars Hand #9200200002: Tournament #9204, Hold'em No Limit - Level II (50/100) - 2026/12/08 12:11:00
+Table 'Neg Limp' 6-max Seat #1 is the button
+Seat 1: WalkBtn (10,000 in chips)
+Seat 2: WalkSb (10,000 in chips)
+Seat 3: WalkHero (10,000 in chips)
+Seat 4: WalkP3 (10,000 in chips)
+Seat 5: WalkP4 (10,000 in chips)
+Seat 6: WalkP5 (10,000 in chips)
+WalkSb: posts small blind 50
+WalkHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to WalkHero [7h 7c]
+WalkP3: folds
+WalkP4: calls 100
+WalkP5: folds
+WalkBtn: folds
+WalkSb: folds
+WalkHero: checks
+*** FLOP *** [2c 5d 9h]
+WalkHero: checks
+WalkP4: checks
+*** SHOWDOWN ***
+WalkP4: shows [Kc Td] (high card King)
+WalkHero: shows [7h 7c] (a pair of Sevens)
+WalkHero collected 250 from pot
+*** SUMMARY ***
+Total pot 250 | Rake 0
+Seat 3: WalkHero (big blind) won (250)
+
+PokerStars Hand #9200200003: Tournament #9204, Hold'em No Limit - Level II (50/100) - 2026/12/08 12:12:00
+Table 'Neg SbRaiseBbFold' 6-max Seat #1 is the button
+Seat 1: WalkBtn (10,000 in chips)
+Seat 2: WalkSb (10,000 in chips)
+Seat 3: WalkHero (10,000 in chips)
+Seat 4: WalkP3 (10,000 in chips)
+Seat 5: WalkP4 (10,000 in chips)
+Seat 6: WalkP5 (10,000 in chips)
+WalkSb: posts small blind 50
+WalkHero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to WalkHero [3c 8d]
+WalkP3: folds
+WalkP4: folds
+WalkP5: folds
+WalkBtn: folds
+WalkSb: raises 200 to 300
+WalkHero: folds
+Uncalled bet (200) returned to WalkSb
+*** SHOWDOWN ***
+WalkSb collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+Seat 2: WalkSb (small blind) collected (200)
+
+PokerStars Hand #9200200004: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/08 12:13:00
+Table 'Neg StraddleCash' 6-max Seat #1 is the button
+Seat 1: WalkBtn (100 in chips)
+Seat 2: WalkSb (100 in chips)
+Seat 3: WalkHero (100 in chips)
+Seat 4: WalkP3 (100 in chips)
+Seat 5: WalkP4 (100 in chips)
+Seat 6: WalkP5 (100 in chips)
+WalkSb: posts small blind $0.50
+WalkHero: posts big blind $1.00
+WalkP3: posts straddle $2.00
+*** HOLE CARDS ***
+Dealt to WalkHero [Ac Jd]
+WalkP4: folds
+WalkP5: folds
+WalkBtn: folds
+WalkSb: folds
+WalkHero: raises $4.00 to $6.00
+WalkP3: folds
+Uncalled bet ($4.00) returned to WalkHero
+*** SHOWDOWN ***
+WalkHero collected $4.50 from pot
+*** SUMMARY ***
+Total pot $4.50 | Rake $0.00
+Seat 3: WalkHero (big blind) collected ($4.50)
+
+PokerStars Hand #9200200005: Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/08 12:14:00
+Table 'Neg SbAllinPost' 3-max Seat #1 is the button
+Seat 1: WalkBtn (100 in chips)
+Seat 2: WalkSb (0.50 in chips)
+Seat 3: WalkHero (100 in chips)
+WalkSb: posts small blind $0.50 and is all-in
+WalkHero: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to WalkHero [Kd 4s]
+WalkBtn: folds
+Uncalled bet ($0.50) returned to WalkHero
+*** FLOP *** [2s 7c Jd]
+*** TURN *** [2s 7c Jd] [9h]
+*** RIVER *** [2s 7c Jd 9h] [Ac]
+*** SHOW DOWN ***
+WalkSb: shows [Ah 5c] (a pair of Aces)
+WalkHero: shows [Kd 4s] (high card Ace)
+WalkSb collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00
+Seat 2: WalkSb (small blind) won ($1.00)
+"#;
+
+        let (xml_feed, ps_feed) = raw_feed
+            .split_once("</session>")
+            .map(|(pre, post)| (format!("{pre}</session>"), post))
+            .unwrap();
+        let mut chunks = split_hands_str(&xml_feed);
+        chunks.extend(split_hands_str(ps_feed));
+        assert_eq!(chunks.len(), 11, "split_hands_str should extract all 11 test hands");
+        let mut canon = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let r = parse_hand_auto(chunk).unwrap_or_else(|e| panic!("hand #{i} parse error: {e:?}\n{chunk}"));
+            let mut ch = canonicalize_and_verify(r, (i + 1) as u64, 1)
+                .unwrap_or_else(|e| panic!("hand #{i} verify error: {e:?}\n{chunk}"));
+            pd_equity::classify::enrich_hand(&mut ch);
+            canon.push(ch);
+        }
+        db.ingest_hands("v5083_walks.txt", canon, vec![]).unwrap();
+
+        let mk_walk_filter = |id: i32, name: &str, left: Option<f64>, right: Option<f64>| FilterEntity {
+            header: MultiEntityHeader { id, name: name.into(), ..Default::default() },
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: left.map(|l| StreetDetails {
+                    initial_players_count: Some(RangeF64 { left: Some(l), right }),
+                    initial_pot: Some(RangeF64 { left: Some(0.0), right: None }),
+                }),
+                branches: vec![ActionRow {
+                    actions: vec![ActionInFilter {
+                        action_type: H2nActionType::Fold,
+                        is_players_action: false,
+                        positions_mask: Some(2), // SB
+                        params: vec![
+                            ActionParam { id: 0, name: Some("IsFirstNonFoldActionOnStreet".into()), value: 1.0 },
+                            ActionParam { id: 3, name: Some("IsFirstPlayersActionOnStreet".into()), value: 1.0 },
+                            ActionParam { id: 4, name: Some("IsLastPlayersActionOnStreet".into()), value: 1.0 },
+                        ],
+                        ..Default::default()
+                    }],
+                }],
+            }],
+            hand_options: {
+                let mut ho = Vec::new();
+                if let Some(l) = left {
+                    ho.push(HandOptionParam { id: 7, name: Some("PlayersInHandLeft".into()), value: l, decoded_positions: Vec::new() });
+                }
+                if let Some(r) = right {
+                    ho.push(HandOptionParam { id: 8, name: Some("PlayersInHandRight".into()), value: r, decoded_positions: Vec::new() });
+                }
+                ho.push(HandOptionParam { id: 17, name: Some("PlayersPosition".into()), value: 1.0, decoded_positions: Vec::new() });
+                ho
+            },
+            ..Default::default()
+        };
+
+        let mk_hero_pre_act = |id: i32, name: &str, act: H2nActionType| FilterEntity {
+            header: MultiEntityHeader { id, name: name.into(), ..Default::default() },
+            streets: vec![StreetFilter {
+                street: H2nStreet::Pre,
+                details: None,
+                branches: vec![ActionRow {
+                    actions: vec![ActionInFilter {
+                        action_type: act,
+                        is_players_action: true,
+                        positions_mask: Some(1),
+                        params: vec![ActionParam { id: 3, name: Some("IsFirstPlayersActionOnStreet".into()), value: 1.0 }],
+                        ..Default::default()
+                    }],
+                }],
+            }],
+            hand_options: vec![HandOptionParam { id: 17, name: Some("PlayersPosition".into()), value: 1.0, decoded_positions: Vec::new() }],
+            ..Default::default()
+        };
+
+        let mk_all_bb = || FilterEntity {
+            header: MultiEntityHeader { id: 1977423805, name: "All_Hands_BB_TOT".into(), ..Default::default() },
+            hand_options: vec![HandOptionParam { id: 17, name: Some("PlayersPosition".into()), value: 1.0, decoded_positions: Vec::new() }],
+            ..Default::default()
+        };
+
+        let filters = BTreeMap::from([
+            (-2126733503, mk_walk_filter(-2126733503, "All_Fold_ToBB", None, Some(9.0))),
+            (884568070, mk_walk_filter(884568070, "All_Fold_ToBB_5-6max", Some(5.0), Some(6.0))),
+            (705663364, mk_walk_filter(705663364, "All_Fold_ToBB_7-9max", Some(7.0), Some(9.0))),
+            (621198750, mk_hero_pre_act(621198750, "Raise_BB_TOT", H2nActionType::Raise)),
+            (1730688634, mk_hero_pre_act(1730688634, "Call_BB_TOT", H2nActionType::Call)),
+            (304822203, mk_hero_pre_act(304822203, "Check_BB_TOT", H2nActionType::Check)),
+            (-414847692, mk_hero_pre_act(-414847692, "PreflopFold_BB_TOT", H2nActionType::Fold)),
+            (1977423805, mk_all_bb()),
+        ]);
+
+        let mk_expr = |id: i32, name: &str, formula: &str| ExpressionStatEntity {
+            header: MultiEntityHeader { id, name: name.into(), ..Default::default() },
+            expression: StatisticalExpression {
+                formula: formula.into(),
+                filter_ids: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let expressions = BTreeMap::from([
+            (598294451, mk_expr(598294451, "C_All_Folded_toBB_Perfect", "cases(-2126733503)")),
+            (-612956558, mk_expr(-612956558, "EV_All_Folded_toBB_Perfect", "AmountWon(-2126733503)/cases(-2126733503)*100")),
+            (-1146440004, mk_expr(-1146440004, "C_All_Folded_toBB_Perfect_5-6max", "cases(884568070)")),
+            (-597228700, mk_expr(-597228700, "EV_All_Folded_toBB_Perfect_5-6max", "AmountWon(884568070)/cases(884568070)*100")),
+            (196079713, mk_expr(196079713, "C_All_Folded_toBB_Perfect_7-9max", "cases(705663364)")),
+            (-2024498202, mk_expr(-2024498202, "EV_All_Folded_toBB_Perfect_7-9max", "AmountWon(705663364)/cases(705663364)*100")),
+            (1960455081, mk_expr(1960455081, "EV_BB_TOT", "(AmountWon(-414847692)/cases(-414847692)*100)*(cases(-414847692)/cases(1977423805)) + (AmountWon(-2126733503)/cases(-2126733503)*100)*(cases(-2126733503)/cases(1977423805))")),
+        ]);
+
+        let popup = ImportedPopup {
+            name: "EVA_Walk_Test".into(),
+            pages: vec![ImportedPage {
+                id: "p1".into(),
+                title: "EVa".into(),
+                rows: 1,
+                cols: 2,
+                panels: Vec::new(),
+                cells: vec![
+                    ImportedCell {
+                        panel_idx: 0, row: 0, col: 0, row_span: 1, col_span: 1, label: None,
+                        content: ImportedCellKind::FilterStat {
+                            filter_id: -2126733503, filter_name: Some("All_Fold_ToBB".into()),
+                            resolved: true,
+                        },
+                        style: ResolvedCellStyle::default(),
+                        color_ranges_dependency_id: None,
+                        assigned_popup_id: None,
+                        display_options: None,
+                    },
+                    ImportedCell {
+                        panel_idx: 0, row: 0, col: 1, row_span: 1, col_span: 1, label: None,
+                        content: ImportedCellKind::ExpressionStat {
+                            expression_id: 1960455081, expression_name: Some("EV_BB_TOT".into()),
+                            formula: Some("(AmountWon(-414847692)/cases(-414847692)*100)*(cases(-414847692)/cases(1977423805)) + (AmountWon(-2126733503)/cases(-2126733503)*100)*(cases(-2126733503)/cases(1977423805))".into()),
+                            dependency_filter_ids: vec![-414847692, -2126733503, 1977423805],
+                            resolved: true,
+                        },
+                        style: ResolvedCellStyle::default(),
+                        color_ranges_dependency_id: None,
+                        assigned_popup_id: None,
+                        display_options: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            filters,
+            expressions,
+            ..Default::default()
+        };
+
+        let bundle: CompiledPopupBundle = pd_h2n::compile_h2n_popup(&popup);
+        let mut reg = StatRegistry::new();
+        reg.merge_from(&bundle.registry);
+
+        let stat_ids = vec![
+            "h2n_f_-2126733503",
+            "h2n_f_884568070",
+            "h2n_f_705663364",
+            "h2n_e_598294451",
+            "h2n_e_-612956558",
+            "h2n_e_-1146440004",
+            "h2n_e_-597228700",
+            "h2n_e_196079713",
+            "h2n_e_-2024498202",
+            "h2n_e_1960455081",
+        ];
+
+        let qf = QueryFilter::new();
+        let res_pool = StatEngine::compute(&db, &reg, &Subject::AllPlayers, &qf, &stat_ids).unwrap();
+        let hero_pids: Vec<u64> = [Room::IPoker, Room::PokerStars, Room::GGPoker]
+            .into_iter()
+            .filter_map(|r| db.resolve_player_id(r, "WalkHero").unwrap())
+            .collect();
+        assert_eq!(hero_pids.len(), 3, "WalkHero must exist across IPoker, PokerStars, and GGPoker");
+        let hero_subj = Subject::Cohort {
+            name: Some("WalkHero".into()),
+            player_ids: hero_pids,
+        };
+        let res_hero = StatEngine::compute(&db, &reg, &hero_subj, &qf, &stat_ids).unwrap();
+
+        for (label, res) in [("pool", &res_pool), ("hero", &res_hero)] {
+            let f_all = res.get("h2n_f_-2126733503").unwrap();
+            let f_56 = res.get("h2n_f_884568070").unwrap();
+            let f_79 = res.get("h2n_f_705663364").unwrap();
+            assert_eq!(f_all.actions, 6, "{label}: 3-9max must match 6 walks (incl dead-SB 910100129 & BB-ante 9200111999) and reject straddle/sb-allin/negatives");
+            assert_eq!(f_56.actions, 3, "{label}: 5-6max must match 3 walks (910094295, 9200111705, 9200111616)");
+            assert_eq!(f_79.actions, 3, "{label}: 7-9max must match 3 walks (910100129, 910100126, 9200111999)");
+
+            // Exact BB net sum:
+            // 5-6max: 1.25 + 1.25 + 1.0833333333333333 = 3.5833333333333335
+            // 7-9max: 0.60 + 1.10 + 0.50 = 2.20
+            // 3-9max: 5.783333333333333
+            let ev_56 = res.get("h2n_e_-597228700").unwrap().value.expect("5-6max walk EV finite");
+            assert!((ev_56 - (3.5833333333333335 / 3.0 * 100.0)).abs() < 1e-4, "{label} ev_56={ev_56}");
+            let ev_79 = res.get("h2n_e_-2024498202").unwrap().value.expect("7-9max walk EV finite");
+            assert!((ev_79 - (2.20 / 3.0 * 100.0)).abs() < 1e-4, "{label} ev_79={ev_79}");
+            let ev_all = res.get("h2n_e_-612956558").unwrap().value.expect("3-9max walk EV finite");
+            assert!((ev_all - (5.783333333333333 / 6.0 * 100.0)).abs() < 1e-4, "{label} ev_all={ev_all}");
+            let bb_tot = res.get("h2n_e_1960455081").unwrap().value.expect("dependent EV_BB_TOT must be finite, not None");
+            assert!(bb_tot.is_finite(), "{label} bb_tot={bb_tot}");
+        }
+
+        // Verify drilldown / cell inspection finds the exact 6 walk hands
+        let dist = compute_cell_distribution(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            "h2n_f_-2126733503",
+            &CellDistributionRequest::default(),
+        )
+        .unwrap();
+        assert_eq!(dist.stat.actions, 6, "cell distribution must return all 6 walk actions");
+    }
+
+    #[tokio::test]
+    async fn v5083_unified_ask_memory_cross_silo_migration_and_cloud_sync() {
+        use axum::extract::Path as AxumPath;
+        use axum::extract::{Query, State};
+        use axum::Json;
+        use handlers_bulochka::{
+            cabinet_scope_key, get_cabinet_hand_state, get_hand_badges, get_hand_bulochka_state,
+            get_study_hand_state, get_study_set_detail, list_vychitka_mistakes,
+            sync_cloud_asks_best_effort, BadgesRequest, BulochkaDecisionDto, BulochkaEvalPayload,
+            CabinetHandQuery, HandBulochkaQuery, ListMistakesQuery, StudySetDetailQuery,
+            DEFAULT_BULOCHKA_BASE_URL,
+        };
+        use pd_model::Room;
+        use pd_storage::{
+            compute_global_eval_key, BulochkaCabinetMistakeRecord, BulochkaGlobalEvalRecord,
+            BulochkaGlobalStudySetHandRecord, BulochkaHandAskRecord, BulochkaStudySetRecord,
+            SETTING_BULOCHKA_API_KEY,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = TempDir::new("v5083_unified_asks");
+        let db_a_path = tmp.0.join("db_a.pddb");
+        let db_b_path = tmp.0.join("db_b.pddb");
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let api_key = "vyk_v5083_unified_ask_test_key_0123456";
+        {
+            let mut gcfg = state.global_config.lock().unwrap();
+            gcfg.set_setting(SETTING_BULOCHKA_API_KEY, api_key).unwrap();
+            gcfg.push_recent_db(&db_a_path.display().to_string(), 16)
+                .unwrap();
+        }
+
+        let ps_hh = "\
+PokerStars Hand #8899001122: Tournament #771122, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/12/01 12:00:00 UTC
+Table '771122 1' 6-max Seat #1 is the button
+Seat 1: HeroCross (10000 in chips)
+Seat 2: VillainCross (10000 in chips)
+HeroCross: posts small blind 100
+VillainCross: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroCross [Ah Kh]
+HeroCross: raises 300 to 500
+VillainCross: calls 300
+*** FLOP *** [As 8d 3c]
+VillainCross: checks
+HeroCross: checks
+*** TURN *** [As 8d 3c] [Td]
+VillainCross: checks
+HeroCross: checks
+*** RIVER *** [As 8d 3c Td] [2h]
+VillainCross: checks
+HeroCross: checks
+*** SHOW DOWN ***
+VillainCross: shows [Js Qd] (high card Ace)
+HeroCross: shows [Ah Kh] (a pair of Aces)
+HeroCross collected 1000 from pot
+*** SUMMARY ***
+Total pot 1000 | Rake 0
+Board [As 8d 3c Td 2h]
+Seat 1: HeroCross (button) (small blind) showed [Ah Kh] and won (1000)
+Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
+
+        // 1. Create DB A and seed an OLD-STYLE per-DB ask row ONLY in DB A (`bulochka_hand_asks`), NOT in `bulochka_cabinet`
+        let hand_dedup;
+        let eval_payload = BulochkaEvalPayload {
+            hand_id: "8899001122".into(),
+            source: "vychitka".into(),
+            remote_room: Some("PokerStars".into()),
+            tournament_id: Some("771122".into()),
+            tournament_name: Some("Bounty Test".into()),
+            tournament_buyin: Some("$11".into()),
+            size_lo: vec![33.0],
+            size_hi: vec![50.0],
+            flag_key: None,
+            flag_keys: Vec::new(),
+            month: Some("2026-12".into()),
+            decisions: vec![BulochkaDecisionDto {
+                street: "flop".into(),
+                pot_bb: 5.0,
+                to_call_bb: 0.0,
+                hero_action: "check".into(),
+                models_consensus: "bet".into(),
+                zone: "<10%".into(),
+                hero_dec_index: Some(1),
+                hero_action_prob_avg: Some(0.06),
+                topic: Some("CBet Flop".into()),
+                decision: None,
+                tournament_type: None,
+                bounty: None,
+                models: Vec::new(),
+            }],
+        };
+        let eval_json = serde_json::to_string(&eval_payload).unwrap();
+        {
+            let mut db_a = pd_storage::Database::open_or_create(&db_a_path).unwrap();
+            let (canon_a, q_a) = crate::importer::process_hand_chunk(vec![ps_hh.into()], true, 1);
+            let recpt_a = db_a.ingest_hands("seed_a", canon_a, q_a).unwrap();
+            let uid_a = recpt_a.first_hand_uid.unwrap();
+            let stored_a = db_a.get_hand_by_uid(uid_a).unwrap().unwrap();
+            hand_dedup = stored_a.hand.dedup_key;
+            assert_ne!(hand_dedup, 0);
+            let hero_a_pid = db_a
+                .resolve_player_id(Room::PokerStars, "HeroCross")
+                .unwrap()
+                .unwrap();
+            db_a.upsert_bulochka_hand_ask(&BulochkaHandAskRecord {
+                ask_id: "ask_legacy_dba".into(),
+                hand_uid: uid_a,
+                hero_player_id: hero_a_pid,
+                thread_id: "thr_legacy_1".into(),
+                model: "neon".into(),
+                effort: "high".into(),
+                prompt_text: "Cbet flop size?".into(),
+                status: "done".into(),
+                answer_md: "Bet 33% range on As 8d 3c.".into(),
+                answered_by: "Булочка".into(),
+                price_credits: 1,
+                error_text: "".into(),
+                created_at: 1_796_000_050,
+                updated_at: 1_796_000_060,
+            })
+            .unwrap();
+        }
+
+        // 2. Seed Study Set + Study Hand + Cabinet Mistake referencing the same hand (NO asks in cabinet_asks yet!)
+        let eval_key = compute_global_eval_key(
+            hand_dedup,
+            "8899001122",
+            "HeroCross",
+            "db_a",
+            1,
+            1,
+        );
+        let scope_key = cabinet_scope_key(DEFAULT_BULOCHKA_BASE_URL, api_key, None);
+        {
+            let mut store = state.bulochka_cabinet.lock().unwrap();
+            store
+                .upsert_global_hand_eval(&BulochkaGlobalEvalRecord {
+                    eval_key: eval_key.clone(),
+                    dedup_key: hand_dedup,
+                    room_hand_id: "8899001122".into(),
+                    room: "PokerStars".into(),
+                    hero_nick: "HeroCross".into(),
+                    position: "SB".into(),
+                    hole_cards: "Ah Kh".into(),
+                    board_cards: "As 8d 3c Td 2h".into(),
+                    timestamp_utc: 1_796_000_000,
+                    net_bb: 2.5,
+                    source: "evaluate".into(),
+                    worst_zone: "<10%".into(),
+                    primary_topic: "CBet Flop".into(),
+                    primary_street: "flop".into(),
+                    hero_dec_index: 1,
+                    min_hero_prob: 0.06,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: eval_json.clone(),
+                    raw_text: ps_hh.into(),
+                    source_db_path: db_a_path.display().to_string(),
+                    source_hand_uid: 1,
+                    source_hero_pid: 1,
+                    updated_at: 1_796_000_010,
+                })
+                .unwrap();
+            store
+                .upsert_global_study_set(
+                    &BulochkaStudySetRecord {
+                        set_id: "set_unified_1".into(),
+                        name: "Unified Set".into(),
+                        mode: "study_all".into(),
+                        subject_label: "HeroCross".into(),
+                        hero_player_id: 1,
+                        alias_id: None,
+                        focus_street: "flop".into(),
+                        stat_id: "CBET_FLOP".into(),
+                        remote_upload_id: "".into(),
+                        status: "done".into(),
+                        total_hands: 1,
+                        done_hands: 1,
+                        cached_hands: 1,
+                        failed_hands: 0,
+                        charged_hands: 0,
+                        error_text: "".into(),
+                        created_at: 1_796_000_001,
+                        updated_at: 1_796_000_010,
+                    },
+                    "db_a",
+                )
+                .unwrap();
+            store
+                .replace_global_study_set_hands(
+                    "set_unified_1",
+                    &[BulochkaGlobalStudySetHandRecord {
+                        set_id: "set_unified_1".into(),
+                        ord: 0,
+                        eval_key: eval_key.clone(),
+                        hand_uid: 1,
+                        hero_player_id: 1,
+                        dedup_key: hand_dedup,
+                        room_hand_id: "8899001122".into(),
+                        room: "PokerStars".into(),
+                        hero_nick: "HeroCross".into(),
+                        position: "SB".into(),
+                        hole_cards: "Ah Kh".into(),
+                        board_cards: "As 8d 3c Td 2h".into(),
+                        timestamp_utc: 1_796_000_000,
+                        net_bb: 2.5,
+                        raw_text: ps_hh.into(),
+                        status: "done".into(),
+                        error_text: "".into(),
+                    }],
+                )
+                .unwrap();
+            store
+                .upsert_cabinet_mistakes(&[BulochkaCabinetMistakeRecord {
+                    scope_key: scope_key.clone(),
+                    remote_hand_id: "cab_m_1".into(),
+                    room_hand_id: "8899001122".into(),
+                    room: "PokerStars".into(),
+                    hero_nick: "HeroCross".into(),
+                    position: "SB".into(),
+                    hole_cards: "Ah Kh".into(),
+                    board_cards: "As 8d 3c Td 2h".into(),
+                    timestamp_utc: 1_796_000_000,
+                    net_bb: 2.5,
+                    worst_zone: "<10%".into(),
+                    primary_topic: "CBet Flop".into(),
+                    primary_street: "flop".into(),
+                    hero_dec_index: 1,
+                    min_hero_prob: 0.06,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: eval_json,
+                    raw_text: ps_hh.into(),
+                    dedup_key: hand_dedup,
+                    updated_at: 1_796_000_010,
+                }])
+                .unwrap();
+        }
+
+        // 3. Open fresh DB B as active DB (DB B has ZERO local asks or evals!)
+        let (_pb, db_b_arc) = state.open_or_create_db(&db_b_path, true, true).unwrap();
+        let (canon_b, q_b) = crate::importer::process_hand_chunk(vec![ps_hh.into()], true, 1);
+        let uid_b = {
+            let mut db_b = db_b_arc.write().unwrap();
+            db_b.ingest_hands("seed_b", canon_b, q_b)
+                .unwrap()
+                .first_hand_uid
+                .unwrap()
+        };
+        let (hero_b_pid, villain_b_pid) = {
+            let db_b = db_b_arc.read().unwrap();
+            (
+                db_b.resolve_player_id(Room::PokerStars, "HeroCross").unwrap().unwrap(),
+                db_b.resolve_player_id(Room::PokerStars, "VillainCross").unwrap().unwrap(),
+            )
+        };
+
+        // 4. Auto-migration exposes DB A's legacy ask in DB B, Study Hand, Cabinet Mistake, & all badge lists!
+        let Json(st_b_hero) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid_b),
+            Query(HandBulochkaQuery { target_player_id: Some(hero_b_pid), alias_id: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st_b_hero.asks.iter().map(|a| a.ask_id.as_str()).collect::<Vec<_>>(),
+            vec!["ask_legacy_dba"]
+        );
+
+        let Json(st_b_villain) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid_b),
+            Query(HandBulochkaQuery { target_player_id: Some(villain_b_pid), alias_id: None }),
+        )
+        .await
+        .unwrap();
+        assert!(st_b_villain.asks.is_empty(), "Villain must NEVER see HeroCross ask");
+
+        let Json(st_study) = get_study_hand_state(
+            State(state.clone()),
+            AxumPath(eval_key.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_study.asks.len(), 1);
+        assert_eq!(st_study.asks[0].ask_id, "ask_legacy_dba");
+
+        let Json(st_cab) = get_cabinet_hand_state(
+            State(state.clone()),
+            AxumPath("cab_m_1".into()),
+            Query(CabinetHandQuery { player: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st_cab.asks.len(), 1);
+        assert_eq!(st_cab.asks[0].ask_id, "ask_legacy_dba");
+
+        let Json(badges_hero) = get_hand_badges(
+            State(state.clone()),
+            Json(BadgesRequest { hand_uids: vec![uid_b], hero_player_id: Some(hero_b_pid), alias_id: None }),
+        )
+        .await
+        .unwrap();
+        assert!(badges_hero.badges.get(&uid_b).is_some_and(|b| b.has_ask));
+
+        let Json(badges_vill) = get_hand_badges(
+            State(state.clone()),
+            Json(BadgesRequest { hand_uids: vec![uid_b], hero_player_id: Some(villain_b_pid), alias_id: None }),
+        )
+        .await
+        .unwrap();
+        assert!(badges_vill.badges.get(&uid_b).is_none_or(|b| !b.has_ask));
+
+        let Json(set_detail) = get_study_set_detail(
+            State(state.clone()),
+            AxumPath("set_unified_1".into()),
+            Query(StudySetDetailQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(set_detail.items.len(), 1);
+        assert!(set_detail.items[0].has_ask);
+
+        let Json(cab_mistakes) = list_vychitka_mistakes(
+            State(state.clone()),
+            Query(ListMistakesQuery {
+                scope: Some("cabinet".into()),
+                hero_player_id: None,
+                hero_nick: None,
+                alias_id: None,
+                cohort_id: None,
+                player: None,
+                zone: Some("all".into()),
+                topic: None,
+                street: None,
+                only_unreviewed: false,
+                only_starred: false,
+                limit: Some(50),
+                offset: Some(0),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cab_mistakes.items.len(), 1);
+        assert!(cab_mistakes.items[0].has_ask);
+
+        // 5. Mock Cloud `/api/v1/ask` + `/api/v1/ask/{id}` recovery with reverse-ordered follow-up thread inheritance
+        let detail_hits = Arc::new(AtomicUsize::new(0));
+        let detail_hits_srv = detail_hits.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let dh = detail_hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req_head = String::from_utf8_lossy(&buf[..n]);
+                    let path = req_head
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let body = if path.starts_with("/api/v1/ask?") {
+                        // Return follow-up FIRST (newer ts) and root hand ask SECOND to verify chronological sorting!
+                        serde_json::json!({
+                            "questions": [
+                                {
+                                    "id": "cloud_follow_2",
+                                    "thread": "thr_cloud_99",
+                                    "asked_at": 1796000200,
+                                    "question": "What about turn barrel sizing?",
+                                    "answered": true
+                                },
+                                {
+                                    "id": "cloud_root_1",
+                                    "thread": "thr_cloud_99",
+                                    "asked_at": 1796000100,
+                                    "question": "Разбери эту турнирную раздачу: где ключевое решение, кто прав и почему?\n\nPokerStars Hand #8899001122: Tournament #771122, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/12/01 12:00:00 UTC\nDealt to HeroCross [Ah Kh]",
+                                    "answered": true
+                                }
+                            ],
+                            "more": false
+                        })
+                        .to_string()
+                    } else if path == "/api/v1/ask/cloud_root_1" {
+                        dh.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({
+                            "id": "cloud_root_1",
+                            "thread": "thr_cloud_99",
+                            "status": "done",
+                            "answer": "Small cbet works well.",
+                            "answered_by": "Неоновая"
+                        })
+                        .to_string()
+                    } else if path == "/api/v1/ask/cloud_follow_2" {
+                        dh.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({
+                            "id": "cloud_follow_2",
+                            "thread": "thr_cloud_99",
+                            "status": "done",
+                            "answer": "Use 66% on turn.",
+                            "answered_by": "Неоновая"
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"questions":[],"more":false}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mock_base = format!("http://{addr}");
+        let synced_1 = sync_cloud_asks_best_effort(&state, &mock_base, api_key).await;
+        assert_eq!(synced_1, 2);
+        assert_eq!(detail_hits.load(Ordering::Relaxed), 2);
+
+        // Verify all 3 asks appear in chronological order on DB B replayer + Study Hand + Cabinet Mistake!
+        let Json(st_after) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid_b),
+            Query(HandBulochkaQuery { target_player_id: Some(hero_b_pid), alias_id: None }),
+        )
+        .await
+        .unwrap();
+        let ask_ids: Vec<&str> = st_after.asks.iter().map(|a| a.ask_id.as_str()).collect();
+        assert_eq!(ask_ids, vec!["ask_legacy_dba", "cloud_root_1", "cloud_follow_2"]);
+        assert_eq!(st_after.asks[1].prompt_text, "Разобрать раздачу с Булочкой");
+        assert_eq!(st_after.asks[2].prompt_text, "What about turn barrel sizing?");
+        assert_eq!(st_after.asks[2].answer_md, "Use 66% on turn.");
+
+        // Second cloud sync skips terminal local asks with zero extra detail fetches!
+        let synced_2 = sync_cloud_asks_best_effort(&state, &mock_base, api_key).await;
+        assert_eq!(synced_2, 0);
+        assert_eq!(detail_hits.load(Ordering::Relaxed), 2);
+
+        mock_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn v5083_open_bulochka_ask_window_route() {
+        use crate::state::{DesktopWindowHost, OpenHandWindowRequest};
+        use std::sync::Mutex;
+
+        struct MockAskWindowHost {
+            opened: Mutex<Vec<OpenHandWindowRequest>>,
+        }
+        impl DesktopWindowHost for MockAskWindowHost {
+            fn open_hand_window(&self, req: OpenHandWindowRequest) -> Result<u64, String> {
+                self.opened.lock().unwrap().push(req);
+                Ok(99)
+            }
+            fn set_window_always_on_top(&self, _window_id: u64, _on_top: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize_window(
+                &self,
+                _window_id: u64,
+                _width: u32,
+                _height: u32,
+                _mode: Option<String>,
+                _auto_fit: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_main_zoom(&self) -> f64 {
+                1.0
+            }
+            fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+                Ok(zoom)
+            }
+        }
+
+        let tmp = TempDir::new("v5083_ask_win_route");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Non-native browser fallback for local hand
+        let res_local = http_request(
+            addr,
+            "POST",
+            "/api/windows/bulochka-ask",
+            Some(&serde_json::json!({
+                "src": "local",
+                "hand_uid": 12345,
+                "target_player_id": 7,
+                "focus_dec_index": 2
+            })),
+        )
+        .await;
+        assert_eq!(res_local.status, 200);
+        let jl = res_local.json();
+        assert_eq!(jl["ok"], true);
+        assert_eq!(jl["native"], false);
+        assert!(jl["window_id"].is_null());
+        assert_eq!(jl["width"], 780);
+        assert_eq!(jl["height"], 820);
+        let ql = jl["query"].as_str().unwrap();
+        assert!(ql.contains("popout=bulochka-ask"), "query={ql}");
+        assert!(ql.contains("src=local"), "query={ql}");
+        assert!(ql.contains("hand_uid=12345"), "query={ql}");
+        assert!(ql.contains("target=7"), "query={ql}");
+        assert!(ql.contains("focus_dec=2"), "query={ql}");
+
+        // 2. Missing identifier -> 400
+        let res_bad = http_request(
+            addr,
+            "POST",
+            "/api/windows/bulochka-ask",
+            Some(&serde_json::json!({ "src": "local" })),
+        )
+        .await;
+        assert_eq!(res_bad.status, 400);
+        let res_bad_cab = http_request(
+            addr,
+            "POST",
+            "/api/windows/bulochka-ask",
+            Some(&serde_json::json!({ "src": "cabinet", "cabinet_hand_id": "  " })),
+        )
+        .await;
+        assert_eq!(res_bad_cab.status, 400);
+
+        // 3. Native desktop host dispatch for cabinet and study sources
+        let mock_host = Arc::new(MockAskWindowHost {
+            opened: Mutex::new(Vec::new()),
+        });
+        state.set_window_host(mock_host.clone());
+
+        let res_cab = http_request(
+            addr,
+            "POST",
+            "/api/windows/bulochka-ask",
+            Some(&serde_json::json!({
+                "cabinet_hand_id": "cab_42/a",
+                "title": "Bulochka Ask Test"
+            })),
+        )
+        .await;
+        assert_eq!(res_cab.status, 200);
+        let jc = res_cab.json();
+        assert_eq!(jc["native"], true);
+        assert_eq!(jc["window_id"], 99);
+        let qc = jc["query"].as_str().unwrap();
+        assert!(qc.contains("src=cabinet"), "query={qc}");
+        assert!(qc.contains("cab_id=cab_42%2Fa"), "query={qc}");
+
+        let res_study = http_request(
+            addr,
+            "POST",
+            "/api/windows/bulochka-ask",
+            Some(&serde_json::json!({
+                "src": "study",
+                "study_eval_key": "evk:abc+1"
+            })),
+        )
+        .await;
+        assert_eq!(res_study.status, 200);
+        let js = res_study.json();
+        let qs = js["query"].as_str().unwrap();
+        assert!(qs.contains("src=study"), "query={qs}");
+        assert!(qs.contains("eval_key=evk%3Aabc%2B1"), "query={qs}");
+
+        {
+            let opened = mock_host.opened.lock().unwrap();
+            assert_eq!(opened.len(), 2);
+            assert_eq!(opened[0].mode, "bulochka_ask");
+            assert_eq!(opened[0].width, 780);
+            assert_eq!(opened[0].height, 820);
+            assert_eq!(opened[0].min_width, 480);
+            assert_eq!(opened[0].min_height, 420);
+            assert_eq!(opened[0].title, "Bulochka Ask Test");
+            assert_eq!(opened[1].mode, "bulochka_ask");
+        }
+
+        srv_handle.abort();
     }
 }

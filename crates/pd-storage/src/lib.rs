@@ -6,9 +6,10 @@ pub mod meta;
 pub mod segment;
 
 pub use bulochka_cabinet::{
-    compute_global_eval_key, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
-    BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
-    CabinetEvalFilterRow, CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
+    compute_global_eval_key, normalize_room_hand_id_for_link, AskPresenceSet,
+    BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord, BulochkaCabinetStore,
+    BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord, CabinetEvalFilterRow,
+    CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
@@ -28,8 +29,9 @@ pub use dedup::{
 };
 pub use error::{Result, StorageError};
 pub use meta::{
-    quarantine_fingerprint, read_legacy_study_data_from_inactive_db,
-    read_player_names_from_inactive_db, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
+    quarantine_fingerprint, read_legacy_asks_from_inactive_db,
+    read_legacy_study_data_from_inactive_db, read_player_names_from_inactive_db, AliasRecord,
+    BulochkaBadgeRecord, BulochkaHandAskRecord,
     BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
     BulochkaUploadRecord, CohortRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
     LegacyStudyDbPayload, MetaStore, PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta,
@@ -5295,6 +5297,10 @@ impl Database {
             charged_hands,
             error_text,
         )
+    }
+
+    pub fn list_all_bulochka_hand_asks(&self, limit: usize) -> Result<Vec<BulochkaHandAskRecord>> {
+        self.meta.list_all_bulochka_hand_asks(limit)
     }
 }
 

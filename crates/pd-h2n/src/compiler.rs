@@ -2057,6 +2057,67 @@ fn compile_single_street_branch(
     (simplify_and(opp_parts), simplify_and(act_parts))
 }
 
+/// Detects the canonical H2N3 "All folded to BB" walk idiom:
+/// `Hero = BB` (strictly BB in `hand_options` `p17`) + single preflop branch with a single
+/// opponent `Fold` from `SB` (`p0: IsFirstNonFoldActionOnStreet`, optional `p3`/`p4`, no
+/// sizing/stack/straddle/slot/stat_range constraints) and no prior or trailing streets.
+/// Compiling its action predicate to `Pred::Walk` (`pf_flags::BB_WALK`):
+/// - matches dead-SB walks (where PokerDesk keeps `BTN` as `BTN` and no seat has `Position::Sb`),
+/// - rejects straddle pots where HJ..SB fold and BB still faces the straddle,
+/// - rejects cash live extra-blind posters / incomplete HHs where >=2 seats remain non-folded,
+/// - avoids enabling fold-token emission (`opts.line_mask |= 1<<6`) for the entire EVA popup.
+fn is_h2n_bb_walk_filter(
+    filter: &FilterEntity,
+    prior_blocks: &[&StreetFilter],
+    trailing_detail_blocks: &[&StreetFilter],
+    target_block: &StreetFilter,
+    target_street: Street,
+) -> bool {
+    if target_street != Street::Preflop
+        || !prior_blocks.is_empty()
+        || !trailing_detail_blocks.is_empty()
+    {
+        return false;
+    }
+    let mut hero_pos_mask: Option<u16> = None;
+    for opt in &filter.hand_options {
+        if opt.id == 17 && opt.value.is_finite() && opt.value >= 0.0 {
+            let pd_mask = h2n_pos_mask_to_pd_mask(opt.value as u32);
+            hero_pos_mask = Some(match hero_pos_mask {
+                Some(prev) => prev & pd_mask,
+                None => pd_mask,
+            });
+        }
+    }
+    if hero_pos_mask != Some(pos_bit(Position::Bb)) {
+        return false;
+    }
+    let mut non_empty = target_block.branches.iter().filter(|b| !b.actions.is_empty());
+    let Some(br) = non_empty.next() else {
+        return false;
+    };
+    if non_empty.next().is_some() || br.actions.len() != 1 {
+        return false;
+    }
+    let a = &br.actions[0];
+    if a.is_players_action
+        || a.action_type != H2nActionType::Fold
+        || a.player_id.is_some_and(|id| id > 0)
+        || !a.stat_ranges.is_empty()
+    {
+        return false;
+    }
+    if a.positions_mask.map(h2n_pos_mask_to_pd_mask) != Some(pos_bit(Position::Sb)) {
+        return false;
+    }
+    let has_p0 = a.params.iter().any(|p| p.id == 0 && p.value.is_finite());
+    let only_walk_params = a
+        .params
+        .iter()
+        .all(|p| matches!(p.id, 0 | 3 | 4) && p.value.is_finite());
+    has_p0 && only_walk_params
+}
+
 /// Compiles a decoded H2N3 `FilterEntity` into an executable `pd_stats::PlainStatDef`.
 pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
     let stat_id = h2n_filter_stat_id(filter.header.id);
@@ -2307,6 +2368,15 @@ pub fn compile_h2n_filter(filter: &FilterEntity) -> CompiledH2nFilter {
         };
         (opp_or, act_or)
     };
+    if is_h2n_bb_walk_filter(
+        filter,
+        prior_blocks,
+        trailing_detail_blocks,
+        target_block,
+        target_street,
+    ) {
+        combined_act = Pred::Walk;
+    }
     if !trailing_preds.is_empty() {
         let mut full_act = vec![combined_act];
         full_act.extend(trailing_preds);

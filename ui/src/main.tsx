@@ -13,16 +13,20 @@ import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DetachedHandWindow } from './components/hand/DetachedHandWindow';
 import { DetachedPopupWindow } from './components/popups/DetachedPopupWindow';
+import { DetachedBulochkaAskWindow } from './components/bulochka/DetachedBulochkaAskWindow';
 
 const popoutMode =
   typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('popout') : null;
 const isDetachedHand = popoutMode === 'hand';
 const isDetachedPopup = popoutMode === 'popup';
+const isDetachedBulochkaAsk = popoutMode === 'bulochka-ask';
 const rootScopeLabel = isDetachedHand
   ? 'Hand Window'
   : isDetachedPopup
     ? 'Popup Window'
-    : 'Main Workspace';
+    : isDetachedBulochkaAsk
+      ? 'Bulochka Ask Window'
+      : 'Main Workspace';
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
@@ -34,6 +38,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
               <DetachedHandWindow />
             ) : isDetachedPopup ? (
               <DetachedPopupWindow />
+            ) : isDetachedBulochkaAsk ? (
+              <DetachedBulochkaAskWindow />
             ) : (
               <App />
             )}

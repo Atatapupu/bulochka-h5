@@ -1,18 +1,22 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   ExternalLink,
   Gift,
   KeyRound,
   Lock,
+  Maximize2,
   MessageSquare,
   RefreshCw,
   Send,
   Sparkles,
   Star,
+  X,
 } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
+  BulochkaAskModelDto,
   BulochkaDecisionDto,
   BulochkaEvalPayload,
   BulochkaHandAskRecord,
@@ -20,9 +24,24 @@ import type {
   BulochkaModelVoteDto,
   BulochkaStatusDto,
   HandDetailResponse,
+  HandSeatDto,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { fmtInt } from '../../utils/format';
+import { registerEscapeHandler } from '../../utils/escapeStack';
+import { fmtInt, formatPositionLabel } from '../../utils/format';
+import { CardRow } from '../CardTile';
+import {
+  BULOCHKA_ASK_FONT_MAX,
+  BULOCHKA_ASK_FONT_MIN,
+  type ActiveBulochkaHandTarget,
+  type BulochkaHandSummarySnapshot,
+  broadcastActiveBulochkaHand,
+  broadcastBulochkaAskUpdated,
+  bulochkaHandTargetKey,
+  detachBulochkaAskToWindow,
+  subscribeBulochkaAskSync,
+  useBulochkaAskFontPx,
+} from './bulochkaAskSync';
 import {
   DEFAULT_BULOCHKA_MODELS,
   RETIRED_BULOCHKA_MODELS,
@@ -128,7 +147,30 @@ function renderInlineWithSuits(text: string): React.ReactNode[] {
   });
 }
 
-export const BulochkaMarkdown: React.FC<{ text: string }> = ({ text }) => {
+function parsePipeCells(raw: string): string[] {
+  const stripped = raw.trim().replace(/^\|/, '').replace(/\|$/, '');
+  return stripped.split('|').map((c) => c.trim());
+}
+
+function parseGfmSeparator(raw: string): Array<'left' | 'center' | 'right'> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.includes('|')) return null;
+  const cells = parsePipeCells(trimmed);
+  if (cells.length === 0) return null;
+  const aligns: Array<'left' | 'center' | 'right'> = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(':') && cell.endsWith(':')) aligns.push('center');
+    else if (cell.endsWith(':')) aligns.push('right');
+    else aligns.push('left');
+  }
+  return aligns;
+}
+
+export const BulochkaMarkdown: React.FC<{ text: string; fontPx?: number }> = ({
+  text,
+  fontPx,
+}) => {
   const blocks = useMemo(() => {
     const lines = text.replace(/\r\n/g, '\n').split('\n');
     const out: React.ReactNode[] = [];
@@ -152,14 +194,73 @@ export const BulochkaMarkdown: React.FC<{ text: string }> = ({ text }) => {
       listItems = [];
     };
 
-    lines.forEach((raw, i) => {
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
       const line = raw.trim();
       if (!line) {
         flushPara(`p-${i}`);
         flushList(`l-${i}`);
-        return;
+        continue;
       }
-      if (line.startsWith('### ')) {
+
+      if (i + 1 < lines.length && line.includes('|')) {
+        const header = parsePipeCells(line);
+        const aligns = parseGfmSeparator(lines[i + 1]);
+        if (aligns && header.length >= 1 && header.length === aligns.length) {
+          flushPara(`p-${i}`);
+          flushList(`l-${i}`);
+          const bodyRows: string[][] = [];
+          let j = i + 2;
+          while (j < lines.length) {
+            const rowTrim = lines[j].trim();
+            if (!rowTrim || !rowTrim.includes('|')) break;
+            bodyRows.push(parsePipeCells(rowTrim));
+            j += 1;
+          }
+          out.push(
+            <div key={`tbl-${i}`} className="bul-ask-table-wrap">
+              <table className="bul-ask-table">
+                <thead>
+                  <tr>
+                    {header.map((cell, ci) => (
+                      <th
+                        key={ci}
+                        style={aligns[ci] !== 'left' ? { textAlign: aligns[ci] } : undefined}
+                      >
+                        {renderInlineWithSuits(cell)}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                {bodyRows.length > 0 ? (
+                  <tbody>
+                    {bodyRows.map((row, ri) => (
+                      <tr key={ri}>
+                        {header.map((_, ci) => (
+                          <td
+                            key={ci}
+                            style={aligns[ci] !== 'left' ? { textAlign: aligns[ci] } : undefined}
+                          >
+                            {renderInlineWithSuits(row[ci] ?? '')}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                ) : null}
+              </table>
+            </div>
+          );
+          i = j - 1;
+          continue;
+        }
+      }
+
+      if (line.startsWith('#### ')) {
+        flushPara(`p-${i}`);
+        flushList(`l-${i}`);
+        out.push(<h4 key={`h-${i}`}>{renderInlineWithSuits(line.slice(5))}</h4>);
+      } else if (line.startsWith('### ')) {
         flushPara(`p-${i}`);
         flushList(`l-${i}`);
         out.push(<h4 key={`h-${i}`}>{renderInlineWithSuits(line.slice(4))}</h4>);
@@ -167,6 +268,10 @@ export const BulochkaMarkdown: React.FC<{ text: string }> = ({ text }) => {
         flushPara(`p-${i}`);
         flushList(`l-${i}`);
         out.push(<h3 key={`h-${i}`}>{renderInlineWithSuits(line.slice(3))}</h3>);
+      } else if (line.startsWith('# ')) {
+        flushPara(`p-${i}`);
+        flushList(`l-${i}`);
+        out.push(<h3 key={`h-${i}`}>{renderInlineWithSuits(line.slice(2))}</h3>);
       } else if (/^[-*•]\s+/.test(line)) {
         flushPara(`p-${i}`);
         listItems.push(line.replace(/^[-*•]\s+/, ''));
@@ -177,13 +282,321 @@ export const BulochkaMarkdown: React.FC<{ text: string }> = ({ text }) => {
         flushList(`l-${i}`);
         para.push(line);
       }
-    });
+    }
     flushPara('p-end');
     flushList('l-end');
     return out;
   }, [text]);
 
-  return <div className="bul-ask-md">{blocks}</div>;
+  const mdStyle =
+    fontPx != null ? ({ '--bul-ask-font': `${fontPx}px` } as React.CSSProperties) : undefined;
+  return (
+    <div className="bul-ask-md" style={mdStyle}>
+      {blocks}
+    </div>
+  );
+};
+
+export const BulochkaFontControls: React.FC<{
+  fontPx: number;
+  onChange: (next: number | ((cur: number) => number)) => void;
+}> = ({ fontPx, onChange }) => {
+  const { tr } = useI18n();
+  return (
+    <div className="bul-ask-font-ctrl" role="group" aria-label={tr('Размер шрифта', 'Font size')}>
+      <button
+        type="button"
+        className="pd-btn xs ghost bul-ask-font-btn"
+        disabled={fontPx <= BULOCHKA_ASK_FONT_MIN}
+        onClick={() => onChange((p) => p - 1)}
+        title={tr('Уменьшить шрифт', 'Decrease font size')}
+      >
+        A−
+      </button>
+      <span className="bul-ask-font-val mono" title={`${fontPx}px`}>
+        {fontPx}
+      </span>
+      <button
+        type="button"
+        className="pd-btn xs ghost bul-ask-font-btn"
+        disabled={fontPx >= BULOCHKA_ASK_FONT_MAX}
+        onClick={() => onChange((p) => p + 1)}
+        title={tr('Увеличить шрифт', 'Increase font size')}
+      >
+        A+
+      </button>
+    </div>
+  );
+};
+
+export const BulochkaAutoTextarea: React.FC<{
+  value: string;
+  onChange: (value: string) => void;
+  onSubmit: () => void;
+  placeholder: string;
+  disabled?: boolean;
+  maxHeightPx?: number;
+  className?: string;
+  ariaLabel?: string;
+}> = ({
+  value,
+  onChange,
+  onSubmit,
+  placeholder,
+  disabled = false,
+  maxHeightPx = 150,
+  className = '',
+  ariaLabel,
+}) => {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextH = Math.min(maxHeightPx, Math.max(44, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+  }, [value, maxHeightPx]);
+
+  return (
+    <textarea
+      ref={ref}
+      rows={2}
+      className={`pd-input bul-ask-textarea ${className}`}
+      style={{ maxHeight: maxHeightPx }}
+      value={value}
+      disabled={disabled}
+      placeholder={placeholder}
+      aria-label={ariaLabel ?? placeholder}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+          e.preventDefault();
+          if (!disabled) onSubmit();
+        }
+      }}
+    />
+  );
+};
+
+export const BulochkaHandSummaryStrip: React.FC<{
+  hand?: HandDetailResponse | null;
+  focusSeat?: HandSeatDto | null;
+  fallbackSummary?: BulochkaHandSummarySnapshot | null;
+}> = ({ hand, focusSeat, fallbackSummary }) => {
+  const { tr } = useI18n();
+  const seat =
+    focusSeat ??
+    hand?.seats.find((s) => s.is_target) ??
+    hand?.seats.find((s) => s.is_hero) ??
+    hand?.seats.find((s) => s.hole_cards.length >= 2) ??
+    null;
+  const holeCards =
+    seat?.hole_cards && seat.hole_cards.length > 0
+      ? seat.hole_cards
+      : (fallbackSummary?.holeCards ?? []);
+  const boardCards =
+    hand?.boards?.[0] && hand.boards[0].length > 0
+      ? hand.boards[0]
+      : (fallbackSummary?.boardCards ?? []);
+  const position = seat?.position || fallbackSummary?.position || '';
+  const heroName = seat?.player_name || fallbackSummary?.heroName || '';
+  const tourLabel =
+    hand?.tournament_title ||
+    fallbackSummary?.tournamentTitle ||
+    (hand?.room || fallbackSummary?.room || '');
+  const handRef = hand?.room_hand_id || fallbackSummary?.roomHandId || '';
+
+  return (
+    <div className="bul-hand-summary">
+      {holeCards.length > 0 ? <CardRow cards={holeCards} width={20} flat tight /> : null}
+      {position ? (
+        <span className="pd-badge" style={{ fontSize: 10 }}>
+          {formatPositionLabel(position)}
+        </span>
+      ) : null}
+      {boardCards.length > 0 ? (
+        <CardRow cards={boardCards.slice(0, 5)} width={16} flat tight />
+      ) : (
+        <span className="faint" style={{ fontSize: 11 }}>
+          {tr('Префлоп', 'Preflop')}
+        </span>
+      )}
+      {heroName ? <span className="dim" style={{ fontSize: 11.5 }}>{heroName}</span> : null}
+      {tourLabel || handRef ? (
+        <span
+          className="faint bul-hand-summary-meta"
+          title={[tourLabel, handRef ? `#${handRef}` : ''].filter(Boolean).join(' · ')}
+        >
+          {[tourLabel, handRef ? `#${handRef}` : ''].filter(Boolean).join(' · ')}
+        </span>
+      ) : null}
+    </div>
+  );
+};
+
+export const BulochkaModelPillsRow: React.FC<{
+  modelsList: BulochkaAskModelDto[];
+  askModel: string;
+  onSelectModel: (id: string) => void;
+  trialAllowed: Set<string> | null;
+  lang: 'ru' | 'en';
+}> = ({ modelsList, askModel, onSelectModel, trialAllowed, lang }) => {
+  const { tr } = useI18n();
+  return (
+    <div className="bul-model-pills">
+      {modelsList.map((m) => {
+        const locked = Boolean(trialAllowed && !trialAllowed.has(m.id));
+        const active = askModel === m.id;
+        const lbl = getBulochkaModelButtonLabel(m, lang);
+        return (
+          <button
+            key={m.id}
+            type="button"
+            disabled={locked}
+            className={`bul-dec-chip bul-model-pill ${active ? 'active' : ''}`}
+            style={locked ? { opacity: 0.48, cursor: 'not-allowed' } : undefined}
+            onClick={() => onSelectModel(m.id)}
+            title={
+              locked
+                ? tr('Доступно на платном тарифе bulochka.gg', 'Available on paid bulochka.gg plans')
+                : getBulochkaModelTooltip(m, lang)
+            }
+          >
+            {locked ? <Lock size={10} /> : null}
+            <span>{lbl}</span>
+            <span className="faint" style={{ fontSize: 10 }}>
+              {m.credits} {tr('кр.', 'cr.')}
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+};
+
+export const BulochkaAskThreadList: React.FC<{
+  asks: BulochkaHandAskRecord[];
+  fontPx: number;
+}> = ({ asks, fontPx }) => {
+  const { tr } = useI18n();
+  if (asks.length === 0) return null;
+  return (
+    <div className="bul-ask-list">
+      {asks.map((a) => (
+        <div key={a.ask_id} className="bul-ask-item">
+          <div className="bul-ask-q">
+            <b style={{ color: 'var(--text)' }}>{tr('Вопрос:', 'Q:')}</b> {a.prompt_text}
+          </div>
+          {a.status === 'running' ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: 'var(--accent)' }}>
+              <span className="pop-eval-dot" />
+              <span>{tr('Булочка разбирает раздачу…', 'Bulochka is analyzing the hand…')}</span>
+            </div>
+          ) : a.status === 'error' ? (
+            <div style={{ fontSize: 12, color: 'var(--a-allin)' }}>
+              {a.error_text || tr('Ошибка при получении ответа', 'Failed to get answer')}
+            </div>
+          ) : (
+            <>
+              <BulochkaMarkdown text={a.answer_md} fontPx={fontPx} />
+              {a.answered_by ? (
+                <div className="faint" style={{ fontSize: 10.5, textAlign: 'right' }}>
+                  {a.answered_by}
+                </div>
+              ) : null}
+            </>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+};
+
+export const BulochkaAskComposer: React.FC<{
+  asksCount: number;
+  lastThreadId: string;
+  question: string;
+  onQuestionChange: (v: string) => void;
+  followupText: string;
+  onFollowupChange: (v: string) => void;
+  asking: boolean;
+  connected: boolean;
+  canAsk: boolean;
+  creditsCost: number;
+  onSubmit: (threadId: string | null, customText?: string) => void;
+  maxHeightPx?: number;
+}> = ({
+  asksCount,
+  lastThreadId,
+  question,
+  onQuestionChange,
+  followupText,
+  onFollowupChange,
+  asking,
+  connected,
+  canAsk,
+  creditsCost,
+  onSubmit,
+  maxHeightPx = 150,
+}) => {
+  const { tr } = useI18n();
+  if (asksCount === 0) {
+    return (
+      <div className="bul-ask-composer">
+        <BulochkaAutoTextarea
+          value={question}
+          onChange={onQuestionChange}
+          onSubmit={() => {
+            if (!asking && connected && canAsk) onSubmit(null);
+          }}
+          maxHeightPx={maxHeightPx}
+          placeholder={tr(
+            'Уточнение (необязательно): например, «а если опп — нит?»',
+            'Optional note: e.g. "what if villain is a nit?"'
+          )}
+        />
+        <button
+          type="button"
+          className="pd-btn sm gold"
+          disabled={asking || !connected || !canAsk}
+          onClick={() => onSubmit(null)}
+          style={{ justifyContent: 'center' }}
+        >
+          <Send size={12} />
+          {asking
+            ? tr('Отправка…', 'Sending…')
+            : tr(`Спросить Булочку (${creditsCost} кр.)`, `Ask Bulochka (${creditsCost} cr.)`)}
+        </button>
+      </div>
+    );
+  }
+  if (!lastThreadId) return null;
+  return (
+    <div className="bul-ask-followup-row">
+      <div style={{ flex: '1 1 0', minWidth: 0 }}>
+        <BulochkaAutoTextarea
+          value={followupText}
+          onChange={onFollowupChange}
+          onSubmit={() => {
+            if (followupText.trim() && !asking && connected) {
+              onSubmit(lastThreadId, followupText);
+            }
+          }}
+          maxHeightPx={maxHeightPx}
+          placeholder={tr('Уточнить в этой ветке… (Enter — отправить)', 'Ask a follow-up… (Enter to send)')}
+        />
+      </div>
+      <button
+        type="button"
+        className="pd-btn sm gold bul-ask-send-btn"
+        disabled={asking || !followupText.trim() || !connected}
+        onClick={() => onSubmit(lastThreadId, followupText)}
+        title={tr('Отправить уточнение', 'Send follow-up')}
+      >
+        <Send size={13} />
+      </button>
+    </div>
+  );
 };
 
 const VY_SIZE_GROUPS = [
@@ -715,10 +1128,13 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
+  const instanceId = useId();
   const [handState, setHandState] = useState<BulochkaHandStateResponse | null>(null);
   const [loadingState, setLoadingState] = useState(false);
   const [evaluating, setEvaluating] = useState(false);
   const [selectedDecIdx, setSelectedDecIdx] = useState<number>(0);
+  const [fontPx, setFontPx] = useBulochkaAskFontPx();
+  const [expandedAskOpen, setExpandedAskOpen] = useState(false);
 
   // Ask Bulochka state
   const [askModel, setAskModel] = useState<string>(() =>
@@ -763,12 +1179,20 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   }, [bulochkaStatus?.ask_model]);
 
   const heroStepMap = useMemo(() => buildHeroDecisionStepMap(hand), [hand]);
+  const focusSeat = useMemo(
+    () =>
+      hand.seats.find((s) => s.is_target) ??
+      hand.seats.find((s) => s.is_hero) ??
+      hand.seats.find((s) => s.hole_cards.length >= 2) ??
+      null,
+    [hand.seats]
+  );
 
   const loadHandState = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, silent = false) => {
       const cabId = cabinetHandId?.trim() || null;
       const studyKey = studyEvalKey?.trim() || null;
-      setLoadingState(true);
+      if (!silent) setLoadingState(true);
       try {
         const res = cabId
           ? await api.bulochkaCabinetHandState(cabId, signal)
@@ -788,16 +1212,77 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           setSelectedDecIdx(0);
         }
       } catch {
-        if (!signal?.aborted) {
+        if (!signal?.aborted && !silent) {
           setHandState(null);
           onHandStateLoaded?.(null);
         }
       } finally {
-        if (!signal?.aborted) setLoadingState(false);
+        if (!signal?.aborted && !silent) setLoadingState(false);
       }
     },
     [hand.hand_uid, cabinetHandId, studyEvalKey, targetPlayerId, aliasId, onHandStateLoaded]
   );
+
+  const handTarget = useMemo<ActiveBulochkaHandTarget>(() => {
+    const cabId = cabinetHandId?.trim() || null;
+    const studyKey = studyEvalKey?.trim() || null;
+    const src: 'local' | 'cabinet' | 'study' = cabId ? 'cabinet' : studyKey ? 'study' : 'local';
+    const dec = handState?.eval?.decisions[selectedDecIdx] ?? handState?.eval?.decisions[0] ?? null;
+    return {
+      src,
+      handUid: hand.hand_uid,
+      targetPlayerId: targetPlayerId ?? focusSeat?.player_id ?? null,
+      aliasId: aliasId ?? null,
+      cabinetHandId: cabId,
+      studyEvalKey: studyKey,
+      focusDecIndex: dec?.hero_dec_index ?? null,
+      summary: {
+        room: hand.room,
+        tournamentTitle: hand.tournament_title ?? null,
+        roomHandId: hand.room_hand_id ?? null,
+        heroName: focusSeat?.player_name ?? null,
+        position: focusSeat?.position ?? null,
+        holeCards: focusSeat?.hole_cards ?? null,
+        boardCards: hand.boards[0] ?? null,
+      },
+    };
+  }, [
+    hand.hand_uid,
+    hand.room,
+    hand.tournament_title,
+    hand.room_hand_id,
+    hand.boards,
+    focusSeat,
+    targetPlayerId,
+    aliasId,
+    cabinetHandId,
+    studyEvalKey,
+    handState?.eval?.decisions,
+    selectedDecIdx,
+  ]);
+  const handTargetKey = useMemo(() => bulochkaHandTargetKey(handTarget), [handTarget]);
+
+  useEffect(() => {
+    broadcastActiveBulochkaHand(handTarget);
+  }, [handTarget]);
+
+  useEffect(() => {
+    return subscribeBulochkaAskSync((ev) => {
+      if (
+        ev.type === 'ask-updated' &&
+        handTargetKey &&
+        ev.handKey === handTargetKey &&
+        ev.sourceId !== instanceId
+      ) {
+        void loadHandState(undefined, true);
+      }
+    });
+  }, [handTargetKey, instanceId, loadHandState]);
+
+  useEffect(() => {
+    if (!expandedAskOpen) return;
+    return registerEscapeHandler(() => setExpandedAskOpen(false));
+  }, [expandedAskOpen]);
 
   useEffect(() => {
     const ac = new AbortController();
@@ -841,6 +1326,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               : prev
           );
           if (updated.status !== 'running') {
+            broadcastBulochkaAskUpdated(handTargetKey, instanceId);
             onBulochkaChanged?.();
           }
         } catch {
@@ -856,7 +1342,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       cancelled = true;
       if (pollTimerRef.current != null) window.clearTimeout(pollTimerRef.current);
     };
-  }, [runningAskKey, onBulochkaChanged]);
+  }, [runningAskKey, handTargetKey, instanceId, onBulochkaChanged]);
 
   const handleConnectInline = async () => {
     const k = inlineKey.trim();
@@ -1050,6 +1536,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       );
       if (threadId) setFollowupText('');
       else setQuestion('');
+      broadcastBulochkaAskUpdated(handTargetKey, instanceId);
       onNotify?.('info', tr('Вопрос отправлен Булочке — ответ придёт сюда автоматически', 'Sent to Bulochka — answer will appear here'));
     } catch (err: unknown) {
       if (askReqRef.current === reqToken && activeHandUidRef.current === reqUid) {
@@ -1109,8 +1596,8 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const lastThreadId = asks.length > 0 ? asks[asks.length - 1].thread_id : '';
   const activeDecision = evalData?.decisions[selectedDecIdx] ?? evalData?.decisions[0] ?? null;
 
-  // Disconnected & no local cached eval -> tasteful native showcase
-  if (!connected && !evalData) {
+  // Disconnected & no local cached eval/asks -> tasteful native showcase
+  if (!connected && !evalData && asks.length === 0) {
     return (
       <div className="bul-panel">
         <div className="bul-card gold">
@@ -1394,26 +1881,58 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
             <MessageSquare size={13} style={{ color: 'var(--accent)' }} />
             {tr('Спросить Булочку', 'Ask Bulochka')}
           </span>
-          {acc?.credits_balance != null ? (
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <span className="faint" style={{ fontSize: 11.5 }}>
-                {tr('Кредиты:', 'Credits:')}{' '}
-                <b style={{ color: acc.credits_balance <= 0 ? 'var(--a-allin)' : 'var(--text)' }}>
-                  {fmtInt(acc.credits_balance)}
-                </b>
-              </span>
-              {acc.credits_balance <= 0 ? (
-                <button
-                  type="button"
-                  className="pd-btn xs gold"
-                  onClick={() => openBulochkaTopup('credits')}
-                >
-                  <ExternalLink size={10} />
-                  {tr('Докупить', 'Top up')}
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          <div className="bul-ask-head-tools">
+            <BulochkaFontControls fontPx={fontPx} onChange={setFontPx} />
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              onClick={() => setExpandedAskOpen(true)}
+              title={tr('Развернуть переписку шире', 'Expand conversation')}
+            >
+              <Maximize2 size={11} />
+              <span>{tr('Развернуть', 'Expand')}</span>
+            </button>
+            <button
+              type="button"
+              className="pd-btn xs ghost"
+              onClick={() =>
+                void detachBulochkaAskToWindow({
+                  src: handTarget.src,
+                  handUid: handTarget.handUid,
+                  targetPlayerId: handTarget.targetPlayerId,
+                  aliasId: handTarget.aliasId,
+                  cabinetHandId: handTarget.cabinetHandId,
+                  studyEvalKey: handTarget.studyEvalKey,
+                  focusDecIndex: handTarget.focusDecIndex,
+                  onNotify,
+                })
+              }
+              title={tr('Вынести «Спросить Булочку» в отдельное окно', 'Open Ask Bulochka in detached window')}
+            >
+              <ExternalLink size={11} />
+              <span>{tr('Окно', 'Window')}</span>
+            </button>
+            {acc?.credits_balance != null ? (
+              <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                <span className="faint" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                  {tr('Кредиты:', 'Credits:')}{' '}
+                  <b style={{ color: acc.credits_balance <= 0 ? 'var(--a-allin)' : 'var(--text)' }}>
+                    {fmtInt(acc.credits_balance)}
+                  </b>
+                </span>
+                {acc.credits_balance <= 0 ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs gold"
+                    onClick={() => openBulochkaTopup('credits')}
+                  >
+                    <ExternalLink size={10} />
+                    {tr('Докупить', 'Top up')}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
         </div>
 
         {/* Reward Ladder status for Trial accounts */}
@@ -1471,124 +1990,142 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
         ) : null}
 
         {/* All available Bulochka models */}
-        <div className="bul-model-pills">
-          {modelsList.map((m) => {
-            const locked = Boolean(trialAllowed && !trialAllowed.has(m.id));
-            const active = askModel === m.id;
-            const lbl = getBulochkaModelButtonLabel(m, lang);
-            return (
-              <button
-                key={m.id}
-                type="button"
-                disabled={locked}
-                className={`bul-dec-chip bul-model-pill ${active ? 'active' : ''}`}
-                style={locked ? { opacity: 0.48, cursor: 'not-allowed' } : undefined}
-                onClick={() => setAskModel(m.id)}
-                title={
-                  locked
-                    ? tr('Доступно на платном тарифе bulochka.gg', 'Available on paid bulochka.gg plans')
-                    : getBulochkaModelTooltip(m, lang)
-                }
-              >
-                {locked ? <Lock size={10} /> : null}
-                <span>{lbl}</span>
-                <span className="faint" style={{ fontSize: 10 }}>
-                  {m.credits} {tr('кр.', 'cr.')}
-                </span>
-              </button>
-            );
-          })}
-        </div>
+        <BulochkaModelPillsRow
+          modelsList={modelsList}
+          askModel={askModel}
+          onSelectModel={setAskModel}
+          trialAllowed={trialAllowed}
+          lang={lang}
+        />
 
         {/* Existing Ask Bulochka thread */}
-        {asks.length > 0 ? (
-          <div className="bul-ask-list">
-            {asks.map((a) => (
-              <div key={a.ask_id} className="bul-ask-item">
-                <div className="bul-ask-q">
-                  <b style={{ color: 'var(--text)' }}>{tr('Вопрос:', 'Q:')}</b> {a.prompt_text}
-                </div>
-                {a.status === 'running' ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 12, color: 'var(--accent)' }}>
-                    <span className="pop-eval-dot" />
-                    <span>{tr('Булочка разбирает раздачу…', 'Bulochka is analyzing the hand…')}</span>
-                  </div>
-                ) : a.status === 'error' ? (
-                  <div style={{ fontSize: 12, color: 'var(--a-allin)' }}>
-                    {a.error_text || tr('Ошибка при получении ответа', 'Failed to get answer')}
-                  </div>
-                ) : (
-                  <>
-                    <BulochkaMarkdown text={a.answer_md} />
-                    {a.answered_by ? (
-                      <div className="faint" style={{ fontSize: 10.5, textAlign: 'right' }}>
-                        {a.answered_by}
-                      </div>
-                    ) : null}
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
-        ) : null}
+        <BulochkaAskThreadList asks={asks} fontPx={fontPx} />
 
         {/* Ask / Follow-up form */}
-        {asks.length === 0 ? (
-          <div style={{ display: 'grid', gap: 6 }}>
-            <input
-              className="pd-input"
-              style={{ fontSize: 12 }}
-              value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !asking) void handleAsk(null);
-              }}
-              placeholder={tr(
-                'Уточнение (необязательно): например, «а если опп — нит?»',
-                'Optional note: e.g. "what if villain is a nit?"'
-              )}
-            />
-            <button
-              type="button"
-              className="pd-btn sm gold"
-              disabled={asking || !connected || (elig != null && !elig.can_ask)}
-              onClick={() => void handleAsk(null)}
-              style={{ justifyContent: 'center' }}
-            >
-              <Send size={12} />
-              {asking
-                ? tr('Отправка…', 'Sending…')
-                : tr(
-                    `Спросить Булочку (${selectedModelObj.credits} кр.)`,
-                    `Ask Bulochka (${selectedModelObj.credits} cr.)`
-                  )}
-            </button>
-          </div>
-        ) : lastThreadId ? (
-          <div style={{ display: 'flex', gap: 5 }}>
-            <input
-              className="pd-input"
-              style={{ flex: '1 1 0', fontSize: 12 }}
-              value={followupText}
-              onChange={(e) => setFollowupText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && followupText.trim() && !asking) {
-                  void handleAsk(lastThreadId, followupText);
-                }
-              }}
-              placeholder={tr('Уточнить в этой ветке…', 'Ask a follow-up in this thread…')}
-            />
-            <button
-              type="button"
-              className="pd-btn sm gold"
-              disabled={asking || !followupText.trim() || !connected}
-              onClick={() => void handleAsk(lastThreadId, followupText)}
-            >
-              <Send size={12} />
-            </button>
-          </div>
-        ) : null}
+        <BulochkaAskComposer
+          asksCount={asks.length}
+          lastThreadId={lastThreadId}
+          question={question}
+          onQuestionChange={setQuestion}
+          followupText={followupText}
+          onFollowupChange={setFollowupText}
+          asking={asking}
+          connected={connected}
+          canAsk={elig == null || elig.can_ask}
+          creditsCost={selectedModelObj.credits}
+          onSubmit={(tid, text) => void handleAsk(tid, text)}
+          maxHeightPx={150}
+        />
       </div>
+
+      {expandedAskOpen
+        ? createPortal(
+            <div
+              className="bul-ask-modal-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-label={tr('Спросить Булочку', 'Ask Bulochka')}
+              onClick={(e) => {
+                if (e.target === e.currentTarget) setExpandedAskOpen(false);
+              }}
+            >
+              <div className="bul-ask-modal" onClick={(e) => e.stopPropagation()}>
+                <div className="bul-ask-modal-head">
+                  <div style={{ display: 'grid', gap: 5, minWidth: 0, flex: '1 1 280px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="bul-card-title" style={{ fontSize: 14 }}>
+                        <MessageSquare size={15} style={{ color: 'var(--accent)' }} />
+                        {tr('Спросить Булочку', 'Ask Bulochka')}
+                      </span>
+                      {acc?.credits_balance != null ? (
+                        <span className="faint" style={{ fontSize: 12 }}>
+                          {tr('Кредиты:', 'Credits:')}{' '}
+                          <b style={{ color: acc.credits_balance <= 0 ? 'var(--a-allin)' : 'var(--text)' }}>
+                            {fmtInt(acc.credits_balance)}
+                          </b>
+                        </span>
+                      ) : null}
+                    </div>
+                    <BulochkaHandSummaryStrip
+                      hand={hand}
+                      focusSeat={focusSeat}
+                      fallbackSummary={handTarget.summary}
+                    />
+                  </div>
+                  <div className="bul-ask-head-tools">
+                    <BulochkaFontControls fontPx={fontPx} onChange={setFontPx} />
+                    <button
+                      type="button"
+                      className="pd-btn sm ghost"
+                      onClick={() => {
+                        setExpandedAskOpen(false);
+                        void detachBulochkaAskToWindow({
+                          src: handTarget.src,
+                          handUid: handTarget.handUid,
+                          targetPlayerId: handTarget.targetPlayerId,
+                          aliasId: handTarget.aliasId,
+                          cabinetHandId: handTarget.cabinetHandId,
+                          studyEvalKey: handTarget.studyEvalKey,
+                          focusDecIndex: handTarget.focusDecIndex,
+                          onNotify,
+                        });
+                      }}
+                    >
+                      <ExternalLink size={12} />
+                      <span>{tr('В отдельное окно', 'Open in window')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pd-btn sm ghost icon-only"
+                      onClick={() => setExpandedAskOpen(false)}
+                      aria-label={tr('Закрыть', 'Close')}
+                    >
+                      <X size={16} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="bul-ask-modal-body">
+                  {asks.length > 0 ? (
+                    <BulochkaAskThreadList asks={asks} fontPx={fontPx} />
+                  ) : (
+                    <div className="dim" style={{ fontSize: Math.max(12, fontPx - 1), lineHeight: 1.5 }}>
+                      {tr(
+                        'Задайте вопрос по текущей раздаче — таблицы, сайзинги и детали удобно читать здесь или в отдельном окне.',
+                        'Ask a question about this hand — tables, sizing plans, and follow-ups expand cleanly here or in a detached window.'
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bul-ask-modal-foot">
+                  <BulochkaModelPillsRow
+                    modelsList={modelsList}
+                    askModel={askModel}
+                    onSelectModel={setAskModel}
+                    trialAllowed={trialAllowed}
+                    lang={lang}
+                  />
+                  <BulochkaAskComposer
+                    asksCount={asks.length}
+                    lastThreadId={lastThreadId}
+                    question={question}
+                    onQuestionChange={setQuestion}
+                    followupText={followupText}
+                    onFollowupChange={setFollowupText}
+                    asking={asking}
+                    connected={connected}
+                    canAsk={elig == null || elig.can_ask}
+                    creditsCost={selectedModelObj.credits}
+                    onSubmit={(tid, text) => void handleAsk(tid, text)}
+                    maxHeightPx={190}
+                  />
+                </div>
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
     </div>
   );
 };

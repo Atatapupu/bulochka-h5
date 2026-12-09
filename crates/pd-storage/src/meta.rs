@@ -4228,6 +4228,22 @@ impl MetaStore {
         Ok(row)
     }
 
+    pub fn list_all_bulochka_hand_asks(&self, limit: usize) -> Result<Vec<BulochkaHandAskRecord>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT ask_id, hand_uid, hero_player_id, thread_id, model, effort,
+                    prompt_text, status, answer_md, answered_by, price_credits,
+                    error_text, created_at, updated_at
+             FROM bulochka_hand_asks
+             ORDER BY created_at ASC, ask_id ASC
+             LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit.max(1) as i64], map_bulochka_ask_row)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn upsert_bulochka_study_set(&self, rec: &BulochkaStudySetRecord) -> Result<()> {
         if !self.has_bulochka_study_tables {
             return Ok(());
@@ -4854,6 +4870,42 @@ pub fn read_legacy_study_data_from_inactive_db(
         evals,
         player_names,
     }))
+}
+
+/// Read all `bulochka_hand_asks` rows from another database's `meta.sqlite` (strictly read-only).
+pub fn read_legacy_asks_from_inactive_db(
+    db_path: impl AsRef<Path>,
+) -> Result<Vec<BulochkaHandAskRecord>> {
+    let meta_path = db_path.as_ref().join("meta.sqlite");
+    if !meta_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(&meta_path, flags)?;
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(2_000));
+    let has_asks: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='bulochka_hand_asks'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some();
+    if !has_asks {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT ask_id, hand_uid, hero_player_id, thread_id, model, effort,
+                prompt_text, status, answer_md, answered_by, price_credits,
+                error_text, created_at, updated_at
+         FROM bulochka_hand_asks
+         ORDER BY created_at ASC, ask_id ASC
+         LIMIT 10000",
+    )?;
+    let rows = stmt
+        .query_map([], map_bulochka_ask_row)?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
 }
 
 /// Read `player_id -> name` from an inactive database's `meta.sqlite::players` (strictly read-only).
