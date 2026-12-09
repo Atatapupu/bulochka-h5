@@ -14,7 +14,7 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use pd_model::{
     compute_hand_dedup_key, ev_flags, hand_flags, parse_units, pf_flags, units_to_f64, ActionKind,
-    Card, Currency, GameFormat, GameType, HandRec, Position, Room, Street,
+    Card, Currency, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room, Street, Units,
 };
 use pd_stats::{canonical_table_position, Subject};
 use pd_storage::{
@@ -22,7 +22,7 @@ use pd_storage::{
     read_legacy_asks_from_inactive_db, read_legacy_study_data_from_inactive_db,
     read_player_names_from_inactive_db, AskPresenceSet, BulochkaBadgeRecord,
     BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord, BulochkaHandAskRecord,
-    BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
+    BulochkaHandEvalRecord, BulochkaLocalBadgeRow, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
     BulochkaUploadRecord, CabinetMistakeBadgeRow, Database, GlobalEvalBadgeRow, StoredHand,
     SETTING_BULOCHKA_API_KEY, SETTING_BULOCHKA_ASK_EFFORT, SETTING_BULOCHKA_ASK_MODEL,
     SETTING_BULOCHKA_BASE_URL, SETTING_BULOCHKA_INSTALL_ID, SETTING_BULOCHKA_SHOW_PROMO,
@@ -42,11 +42,12 @@ use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
 pub const DEFAULT_BULOCHKA_BASE_URL: &str = "https://bulochka.gg";
+pub(crate) const TARGET_BULOCHKA_MODEL_VER: u32 = 91;
 const DEFAULT_ASK_MODEL: &str = "neon";
 const DEFAULT_ASK_EFFORT: &str = "high";
 const MAX_UPLOAD_CHUNK_HANDS: usize = 45_000;
-const BULOCHKA_EST_ZIP_BYTES_PER_HAND: usize = 128;
-const BULOCHKA_EST_TXT_BYTES_PER_HAND: usize = 1205;
+const BULOCHKA_EST_ZIP_BYTES_PER_HAND: usize = 200;
+const BULOCHKA_EST_TXT_BYTES_PER_HAND: usize = 1600;
 const BULOCHKA_MAX_UPLOAD_EST_HANDS: usize = 100_000;
 const MAX_PLAIN_TXT_UPLOAD_BYTES: usize = 120 * 1024 * 1024;
 const BULK_UPLOAD_PUT_TIMEOUT: Duration = Duration::from_secs(180);
@@ -63,12 +64,12 @@ fn bulochka_est_hands(bytes: usize, is_zip: bool) -> usize {
     if bytes == 0 {
         return 0;
     }
-    let div = if is_zip {
-        BULOCHKA_EST_ZIP_BYTES_PER_HAND
+    if is_zip {
+        let payload = bytes.saturating_sub(256).max(1);
+        payload.div_ceil(BULOCHKA_EST_ZIP_BYTES_PER_HAND).max(1)
     } else {
-        BULOCHKA_EST_TXT_BYTES_PER_HAND
-    };
-    bytes.div_ceil(div)
+        bytes.div_ceil(BULOCHKA_EST_TXT_BYTES_PER_HAND).max(1)
+    }
 }
 
 #[inline]
@@ -544,6 +545,10 @@ pub struct BulochkaDecisionDto {
     pub tournament_type: Option<String>,
     #[serde(default)]
     pub bounty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agree: Option<bool>,
+    #[serde(default, alias = "allinEff", skip_serializing_if = "Option::is_none")]
+    pub allin_eff: Option<bool>,
     pub models: Vec<BulochkaModelVoteDto>,
 }
 
@@ -551,6 +556,8 @@ pub struct BulochkaDecisionDto {
 pub struct BulochkaEvalPayload {
     pub hand_id: String,
     pub source: String,
+    #[serde(default)]
+    pub model_ver: u32,
     #[serde(default)]
     pub flag_key: Option<String>,
     #[serde(default)]
@@ -570,6 +577,93 @@ pub struct BulochkaEvalPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tournament_buyin: Option<String>,
     pub decisions: Vec<BulochkaDecisionDto>,
+}
+
+fn extract_payload_model_ver(payload_json: &str) -> u32 {
+    #[derive(Deserialize)]
+    struct VerOnly {
+        #[serde(default)]
+        model_ver: u32,
+    }
+    serde_json::from_str::<VerOnly>(payload_json).map_or(0, |v| v.model_ver)
+}
+
+fn eval_candidate_beats_current(
+    cand_source: &str,
+    cand_ver: u32,
+    cand_updated: i64,
+    cur_source: &str,
+    cur_ver: u32,
+    cur_updated: i64,
+) -> bool {
+    let cand_is_eval = cand_source == "evaluate";
+    let cur_is_eval = cur_source == "evaluate";
+    if cand_is_eval != cur_is_eval {
+        return cand_is_eval;
+    }
+    if cand_ver != cur_ver {
+        return cand_ver > cur_ver;
+    }
+    cand_updated > cur_updated
+}
+
+#[inline]
+fn normalize_eval_action_key(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "fold" => "fold",
+        "check" => "check",
+        "call" => "call",
+        "raise" | "bet" | "raise/bet" | "bet/raise" => "raise",
+        "allin" | "all-in" | "all_in" => "allin",
+        _ => "check",
+    }
+}
+
+pub(crate) fn compute_decision_consensus_rust(
+    d: &BulochkaDecisionDto,
+) -> (bool, String, Vec<(String, String, f64)>) {
+    if d.models.is_empty() {
+        return (
+            d.agree == Some(false),
+            normalize_eval_action_key(&d.models_consensus).to_string(),
+            Vec::new(),
+        );
+    }
+    let actions = ["fold", "check", "call", "raise", "allin"];
+    let mut tops: Vec<(String, String, f64)> = Vec::with_capacity(d.models.len());
+    let mut counts: [usize; 5] = [0; 5];
+    let mut sums: [f64; 5] = [0.0; 5];
+    for m in &d.models {
+        let probs = [m.fold, m.check, m.call, m.raise, m.allin];
+        sums[0] += m.fold;
+        sums[1] += m.check;
+        sums[2] += m.call;
+        sums[3] += m.raise;
+        sums[4] += m.allin;
+        let mut best_i = 0usize;
+        let mut best_p = probs[0];
+        for i in 1..5 {
+            if probs[i] > best_p {
+                best_p = probs[i];
+                best_i = i;
+            }
+        }
+        counts[best_i] += 1;
+        tops.push((m.model.clone(), actions[best_i].to_string(), best_p));
+    }
+    let unique_count = counts.iter().filter(|&&c| c > 0).count();
+    let is_split = d.agree == Some(false) || unique_count > 1;
+    let majority_idx = counts.iter().position(|&c| c >= 2);
+    let cons_idx = majority_idx.unwrap_or_else(|| {
+        let mut bi = 0usize;
+        for i in 1..5 {
+            if sums[i] > sums[bi] {
+                bi = i;
+            }
+        }
+        bi
+    });
+    (is_split, actions[cons_idx].to_string(), tops)
 }
 
 const DB_SETTING_BULOCHKA_CABINET_STATE: &str = "bulochka_cabinet_state";
@@ -2093,7 +2187,7 @@ fn build_cabinet_mistake_record(
     })
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct CabinetPrunePlan {
     emptied_months: HashSet<String>,
     fetched_month_ids: HashMap<String, HashSet<String>>,
@@ -2198,7 +2292,16 @@ pub(crate) fn extract_room_hand_id_from_raw(raw_text: &str) -> Option<String> {
         }
     };
 
-    for line in raw_text.lines().filter(|l| !l.trim().is_empty()).take(15) {
+    let line_limit = if raw_text
+        .trim_start_matches('\u{feff}')
+        .trim_start()
+        .starts_with('<')
+    {
+        120
+    } else {
+        15
+    };
+    for line in raw_text.lines().filter(|l| !l.trim().is_empty()).take(line_limit) {
         let l = line.trim().trim_start_matches('\u{feff}');
         let l_low = l.to_ascii_lowercase();
 
@@ -3688,7 +3791,9 @@ pub async fn get_hand_bulochka_state(
                 local_asks,
             )
         };
-        if eval_meta.is_none() && dedup_key != 0 {
+        let local_only_eval = eval_meta.clone();
+        let mut best_global_hit: Option<BulochkaGlobalEvalRecord> = None;
+        if dedup_key != 0 {
             if let Ok(store) = state_cl.bulochka_cabinet.lock() {
                 // Exact same nick and source ranking as get_hand_badges so badge and modal state match.
                 let best_global = store
@@ -3706,15 +3811,31 @@ pub async fn get_hand_bulochka_state(
                     .min_by_key(|(tier, r)| (u8::from(r.source != "evaluate"), *tier))
                     .map(|(_, r)| r);
                 if let Some(g) = best_global {
-                    eval_meta = Some(global_eval_to_local_record(
-                        &g,
-                        hand_uid,
-                        eligibility.hero_player_id.unwrap_or(0),
-                    ));
+                    best_global_hit = Some(g.clone());
+                    let g_ver = extract_payload_model_ver(&g.payload_json);
+                    let replace = match eval_meta.as_ref() {
+                        None => true,
+                        Some(cur) => eval_candidate_beats_current(
+                            &g.source,
+                            g_ver,
+                            g.updated_at,
+                            &cur.source,
+                            extract_payload_model_ver(&cur.payload_json),
+                            cur.updated_at,
+                        ),
+                    };
+                    if replace {
+                        eval_meta = Some(global_eval_to_local_record(
+                            &g,
+                            hand_uid,
+                            eligibility.hero_player_id.unwrap_or(0),
+                        ));
+                    }
                 }
             }
         }
         let mut matched_cabinet_remote_id: Option<(String, String)> = None;
+        let mut synced_cab_state_opt: Option<BulochkaCabinetState> = None;
         if let Some(scope_key) = cabinet_scope_key_from_state(&state_cl, None).ok().flatten() {
             let mut room_hand_ids: Vec<String> = Vec::new();
             if let Some(ref rid) = raw_room_hand_id {
@@ -3724,8 +3845,13 @@ pub async fn get_hand_bulochka_state(
                     room_hand_ids.push(stripped.to_string());
                 }
             }
-            if !candidate_dedups.is_empty() || !room_hand_ids.is_empty() {
-                if let Ok(store) = state_cl.bulochka_cabinet.lock() {
+            if let Ok(store) = state_cl.bulochka_cabinet.lock() {
+                synced_cab_state_opt = store
+                    .get_cabinet_state_json(&scope_key)
+                    .ok()
+                    .flatten()
+                    .and_then(|j| serde_json::from_str::<BulochkaCabinetState>(&j).ok());
+                if !candidate_dedups.is_empty() || !room_hand_ids.is_empty() {
                     if let Ok(Some(cab)) = store.find_cabinet_mistake_for_local_hand(
                         &scope_key,
                         &candidate_dedups,
@@ -3735,7 +3861,19 @@ pub async fn get_hand_bulochka_state(
                     ) {
                         matched_cabinet_remote_id =
                             Some((scope_key.clone(), cab.remote_hand_id.clone()));
-                        if eval_meta.is_none() {
+                        let cab_ver = extract_payload_model_ver(&cab.payload_json);
+                        let replace = match eval_meta.as_ref() {
+                            None => true,
+                            Some(cur) => eval_candidate_beats_current(
+                                "vychitka",
+                                cab_ver,
+                                cab.updated_at,
+                                &cur.source,
+                                extract_payload_model_ver(&cur.payload_json),
+                                cur.updated_at,
+                            ),
+                        };
+                        if replace {
                             eval_meta = Some(cabinet_mistake_to_local_record(
                                 &cab,
                                 hand_uid,
@@ -3743,6 +3881,34 @@ pub async fn get_hand_bulochka_state(
                             ));
                         }
                     }
+                }
+            }
+        }
+        // If local DB still holds an old V7 `vychitka` flag that was cleared by a newer synced cabinet
+        // (e.g. V9.1 removed a borderline flag), hide the orphaned stale flag from the replayer.
+        if matched_cabinet_remote_id.is_none()
+            && best_global_hit.is_none()
+            && local_only_eval.as_ref().is_some_and(|e| e.source != "evaluate")
+            && eval_meta.as_ref().is_some_and(|e| e.source != "evaluate")
+        {
+            if let (Some(cab_st), Some(local_rec)) = (synced_cab_state_opt.as_ref(), local_only_eval.as_ref()) {
+                let hero_pid = local_rec.hero_player_id;
+                let hnick_lc = eligibility
+                    .hero_nick
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                let owner_match = (hero_pid > 0 && cab_st.matched_hero_pids.contains(&hero_pid))
+                    || (!hnick_lc.is_empty()
+                        && cab_st
+                            .matched_hero_nicks
+                            .iter()
+                            .any(|n| n.trim().eq_ignore_ascii_case(&hnick_lc)));
+                if cab_st.supports_cabinet_api
+                    && cab_st.last_synced_at > local_rec.updated_at
+                    && owner_match
+                {
+                    eval_meta = None;
                 }
             }
         }
@@ -3823,6 +3989,165 @@ impl From<ApiError> for EvalHandFailure {
     }
 }
 
+fn units_to_positive_chips(u: Units) -> Option<u64> {
+    if u <= 0 {
+        return None;
+    }
+    let chips = ((u as u64).saturating_add(5_000)) / 10_000;
+    if chips > 0 && chips <= 1_000_000_000 {
+        Some(chips)
+    } else {
+        None
+    }
+}
+
+fn consensus_round_stack_chips(players: &[PlayerHandRec]) -> Option<u64> {
+    let mut counts: HashMap<u64, usize> = HashMap::with_capacity(players.len());
+    for p in players {
+        if let Some(c) = units_to_positive_chips(p.starting_stack) {
+            if c >= 500 && c % 100 == 0 {
+                *counts.entry(c).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|&(_, cnt)| cnt >= 2)
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+        .map(|(stack, _)| stack)
+}
+
+/// Fast CSR-only lookup of a tournament's starting stack (in whole chips) for `koStructBB = s0 / bb`
+/// in V9.1 `/api/v1/hands/evaluate`. Returns `None` unless confident (never sends junk guesses).
+fn infer_tournament_starting_stack_chips(
+    db: &Database,
+    stored: &StoredHand,
+    hero_pid: u64,
+) -> Option<u64> {
+    if !GameFormat::from_u8(stored.hand.format).is_tournament() {
+        return None;
+    }
+    let room = Room::from_u8(stored.hand.room_id);
+    let room_id = stored.hand.room_id;
+    let tour_hash = db
+        .segment_by_id(stored.segment_id)
+        .map(|seg| seg.tournament_hash(stored.local_idx))
+        .filter(|&th| th != 0)
+        .or_else(|| {
+            pd_parsers::tournament_meta::extract_tournament_id_from_raw(room, &stored.raw_text)
+                .map(|tid| pd_model::compute_tournament_hash(room, &tid))
+        })
+        .unwrap_or(0);
+
+    if tour_hash != 0 && hero_pid > 0 {
+        let tombstoned = db.tombstoned_uploads();
+        let has_tombstones = !tombstoned.is_empty();
+        let room_bit = if room_id < 32 { 1u32 << room_id } else { 0 };
+        let stored_ts = stored.hand.timestamp_utc;
+        let members = [(hero_pid, None, (stored_ts > 0).then_some(stored_ts))];
+        let mut earliest: Option<(i64, u64, Units)> = None;
+
+        for seg in db.segments() {
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                continue;
+            }
+            if hdr.n_hands == 0 || !seg.has_tournament_hashes() {
+                continue;
+            }
+            if room_bit != 0 && hdr.room_mask != 0 && (hdr.room_mask & room_bit) == 0 {
+                continue;
+            }
+            if stored_ts > 0 && hdr.min_timestamp_utc > stored_ts {
+                continue;
+            }
+            if seg.player_csr_entry(hero_pid).is_none() {
+                continue;
+            }
+            let hands = seg.hands();
+            let Ok(recs) = seg.read_multi_player_hands_ephemeral_cancellable(
+                &members,
+                0,
+                false,
+                None,
+                |raw_rec, _, _| {
+                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                        return false;
+                    }
+                    let Some(h) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        return false;
+                    };
+                    if has_tombstones && tombstoned.contains(&h.upload_id) {
+                        return false;
+                    }
+                    h.room_id == room_id
+                        && seg.tournament_hash(raw_rec.hand_local_idx) == tour_hash
+                        && (stored_ts <= 0 || h.timestamp_utc <= stored_ts)
+                },
+            ) else {
+                continue;
+            };
+            for r in recs {
+                if let Some(h) = hands.get(r.hand_local_idx as usize) {
+                    let replace = match earliest {
+                        None => true,
+                        Some((best_ts, best_uid, _)) => (h.timestamp_utc, h.hand_uid) < (best_ts, best_uid),
+                    };
+                    if replace {
+                        earliest = Some((h.timestamp_utc, h.hand_uid, r.starting_stack));
+                    }
+                }
+            }
+        }
+
+        if let Some((_, early_uid, early_hero_stack)) = earliest {
+            if early_uid == stored.hand.hand_uid {
+                if let Some(s) = consensus_round_stack_chips(&stored.players) {
+                    return Some(s);
+                }
+                if stored.hand.tournament_level <= 2 {
+                    if let Some(c) = units_to_positive_chips(early_hero_stack) {
+                        if c >= 1_000 && c % 500 == 0 {
+                            return Some(c);
+                        }
+                    }
+                }
+            } else if let Ok(Some((early_hand, early_players))) =
+                db.get_hand_summary_by_uid(early_uid)
+            {
+                if let Some(s) = consensus_round_stack_chips(&early_players) {
+                    return Some(s);
+                }
+                let early_blinds = early_hand.tournament_level <= 2
+                    || (stored.hand.bb_units > 0 && early_hand.bb_units <= stored.hand.bb_units / 2);
+                if early_blinds {
+                    if let Some(c) = units_to_positive_chips(early_hero_stack) {
+                        if c >= 1_000 && c % 500 == 0 {
+                            return Some(c);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if stored.hand.tournament_level <= 1 {
+        if let Some(s) = consensus_round_stack_chips(&stored.players) {
+            return Some(s);
+        }
+        if hero_pid > 0 {
+            if let Some(hp) = stored.players.iter().find(|p| p.player_id == hero_pid) {
+                if let Some(c) = units_to_positive_chips(hp.starting_stack) {
+                    if c >= 1_000 && c % 500 == 0 {
+                        return Some(c);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) async fn evaluate_hand_remote_and_save(
     state: &Arc<AppState>,
     db_arc: &Arc<std::sync::RwLock<Database>>,
@@ -3858,6 +4183,8 @@ pub(crate) async fn evaluate_hand_remote_and_save(
             Option<BulochkaEvalPayload>,
             Option<BulochkaHandEvalRecord>,
             Option<ExistingEvalCarry>,
+            Option<BulochkaEvalPayload>,
+            Option<u64>,
             u64,
             String,
             String,
@@ -3879,6 +4206,7 @@ pub(crate) async fn evaluate_hand_remote_and_save(
             );
             let elig = compute_hand_eligibility(&db, &stored, effective_pid, min_age);
             let hero_pid = elig.hero_player_id.unwrap_or(0);
+            let starting_stack_chips = infer_tournament_starting_stack_chips(&db, &stored, hero_pid);
             let mut snap = build_hand_snapshot_from_stored(
                 &stored,
                 hero_pid,
@@ -3889,6 +4217,7 @@ pub(crate) async fn evaluate_hand_remote_and_save(
                 |pid| db.player_name_owned(pid).map(|(_, n)| n.to_string()),
             );
             let mut carry: Option<ExistingEvalCarry> = None;
+            let mut stale_fallback: Option<BulochkaEvalPayload> = None;
             if let Some(existing) = db.get_bulochka_hand_eval(hand_uid, Some(hero_pid))? {
                 if let Ok(parsed) =
                     serde_json::from_str::<BulochkaEvalPayload>(&existing.payload_json)
@@ -3905,16 +4234,21 @@ pub(crate) async fn evaluate_hand_remote_and_save(
                         );
                     }
                     if !force && existing.source == "evaluate" {
-                        return Ok((
-                            Some(parsed),
-                            Some(existing),
-                            None,
-                            hero_pid,
-                            String::new(),
-                            String::new(),
-                            String::new(),
-                            snap,
-                        ));
+                        if parsed.model_ver >= TARGET_BULOCHKA_MODEL_VER {
+                            return Ok((
+                                Some(parsed),
+                                Some(existing),
+                                None,
+                                None,
+                                starting_stack_chips,
+                                hero_pid,
+                                String::new(),
+                                String::new(),
+                                String::new(),
+                                snap,
+                            ));
+                        }
+                        stale_fallback = Some(parsed.clone());
                     }
                     carry = Some(ExistingEvalCarry {
                         flag_key: parsed.flag_key,
@@ -3926,6 +4260,20 @@ pub(crate) async fn evaluate_hand_remote_and_save(
                 }
             }
             if !elig.can_evaluate {
+                if let Some(fb) = stale_fallback.take() {
+                    return Ok((
+                        Some(fb),
+                        None,
+                        None,
+                        None,
+                        starting_stack_chips,
+                        hero_pid,
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        snap,
+                    ));
+                }
                 return Err(ApiError::bad_request(
                     elig.reason
                         .unwrap_or_else(|| "Раздача не подходит для оценки моделями".to_string()),
@@ -3954,14 +4302,36 @@ pub(crate) async fn evaluate_hand_remote_and_save(
                 hand_uid,
                 hero_pid,
             );
-            Ok((None, None, carry, hero_pid, ps_id, hero_nick, hh, snap))
+            Ok((
+                None,
+                None,
+                carry,
+                stale_fallback,
+                starting_stack_chips,
+                hero_pid,
+                ps_id,
+                hero_nick,
+                hh,
+                snap,
+            ))
         },
     )
     .await
     .map_err(|e| EvalHandFailure::from(ApiError::internal(format!("join error: {e}"))))?
     .map_err(EvalHandFailure::from)?;
 
-    let (cached_eval, cached_local_rec, carry, hero_pid, ps_id, hero_nick, hh, mut snap) = prep;
+    let (
+        cached_eval,
+        cached_local_rec,
+        mut carry,
+        mut stale_fallback,
+        starting_stack_chips,
+        hero_pid,
+        ps_id,
+        hero_nick,
+        hh,
+        mut snap,
+    ) = prep;
     if let Some(mut ev) = cached_eval {
         if let Some(local_rec) = cached_local_rec {
             if let Ok(store) = state.bulochka_cabinet.lock() {
@@ -4006,28 +4376,42 @@ pub(crate) async fn evaluate_hand_remote_and_save(
         if let Some(g_rec) = global_hit {
             if let Ok(mut ev) = serde_json::from_str::<BulochkaEvalPayload>(&g_rec.payload_json) {
                 normalize_and_sort_eval_decisions(&mut ev.decisions);
-                let mirror_local = global_eval_to_local_record(&g_rec, hand_uid, hero_pid);
-                let db_m = db_arc.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    if let Ok(db) = db_m.read() {
-                        if !db.is_read_only() {
-                            let _ = db.upsert_bulochka_hand_eval(&mirror_local);
+                if ev.model_ver >= TARGET_BULOCHKA_MODEL_VER {
+                    let mirror_local = global_eval_to_local_record(&g_rec, hand_uid, hero_pid);
+                    let db_m = db_arc.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(db) = db_m.read() {
+                            if !db.is_read_only() {
+                                let _ = db.upsert_bulochka_hand_eval(&mirror_local);
+                            }
                         }
-                    }
-                })
-                .await;
-                let hl = state
-                    .bulochka_account_cache
-                    .lock()
-                    .ok()
-                    .and_then(|c| c.as_ref().and_then(|a| a.hands_left));
-                return Ok(EvaluateHandResponse {
-                    hand_uid,
-                    cached_locally: true,
-                    charged: 0,
-                    hands_left: hl,
-                    eval: ev,
-                });
+                    })
+                    .await;
+                    let hl = state
+                        .bulochka_account_cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.as_ref().and_then(|a| a.hands_left));
+                    return Ok(EvaluateHandResponse {
+                        hand_uid,
+                        cached_locally: true,
+                        charged: 0,
+                        hands_left: hl,
+                        eval: ev,
+                    });
+                }
+                if carry.is_none() {
+                    carry = Some(ExistingEvalCarry {
+                        flag_key: ev.flag_key.clone(),
+                        flag_keys: ev.flag_keys.clone(),
+                        month: ev.month.clone(),
+                        reviewed: g_rec.reviewed,
+                        starred: g_rec.starred,
+                    });
+                }
+                if stale_fallback.is_none() {
+                    stale_fallback = Some(ev);
+                }
             }
         }
     }
@@ -4043,14 +4427,39 @@ pub(crate) async fn evaluate_hand_remote_and_save(
         let room_trunc: String = clean_room.chars().take(32).collect();
         eval_req_body["room"] = serde_json::Value::String(room_trunc);
     }
-    let resp = state
+    if let Some(s0) = starting_stack_chips {
+        eval_req_body["starting_stack"] = serde_json::json!(s0);
+    }
+    let resp = match state
         .bulochka_http
         .post(&url)
         .header("Authorization", format!("Bearer {api_key}"))
         .json(&eval_req_body)
         .send()
         .await
-        .map_err(|e| EvalHandFailure::from(ApiError::internal(format!("bulochka.gg недоступен: {e}"))))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(mut fb) = stale_fallback.take() {
+                normalize_and_sort_eval_decisions(&mut fb.decisions);
+                let hl = state
+                    .bulochka_account_cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().and_then(|a| a.hands_left));
+                return Ok(EvaluateHandResponse {
+                    hand_uid,
+                    cached_locally: true,
+                    charged: 0,
+                    hands_left: hl,
+                    eval: fb,
+                });
+            }
+            return Err(EvalHandFailure::from(ApiError::internal(format!(
+                "bulochka.gg недоступен: {e}"
+            ))));
+        }
+    };
 
     let status = resp.status().as_u16();
     if status == 404 {
@@ -4080,7 +4489,41 @@ pub(crate) async fn evaluate_hand_remote_and_save(
             quota_exhausted: false,
         });
     }
+    if status >= 500 {
+        if let Some(mut fb) = stale_fallback.take() {
+            normalize_and_sort_eval_decisions(&mut fb.decisions);
+            let hl = state
+                .bulochka_account_cache
+                .lock()
+                .ok()
+                .and_then(|c| c.as_ref().and_then(|a| a.hands_left));
+            return Ok(EvaluateHandResponse {
+                hand_uid,
+                cached_locally: true,
+                charged: 0,
+                hands_left: hl,
+                eval: fb,
+            });
+        }
+    }
     if status >= 400 {
+        if !force && status == 402 {
+            if let Some(mut fb) = stale_fallback.take() {
+                normalize_and_sort_eval_decisions(&mut fb.decisions);
+                let hl = state
+                    .bulochka_account_cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().and_then(|a| a.hands_left));
+                return Ok(EvaluateHandResponse {
+                    hand_uid,
+                    cached_locally: true,
+                    charged: 0,
+                    hands_left: hl,
+                    eval: fb,
+                });
+            }
+        }
         let body = resp.text().await.unwrap_or_default();
         let friendly = extract_api_error_message(&body)
             .unwrap_or_else(|| format!("Ошибка bulochka.gg ({status}): {body}"));
@@ -4140,6 +4583,11 @@ pub(crate) async fn evaluate_hand_remote_and_save(
             .map(String::from)
             .unwrap_or(ps_id),
         source: "evaluate".to_string(),
+        model_ver: v
+            .get("model_ver")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(TARGET_BULOCHKA_MODEL_VER),
         flag_key: prev_flag_key,
         flag_keys: prev_flag_keys,
         month: prev_month,
@@ -4373,31 +4821,106 @@ fn build_ask_prompt(
             .or_else(|| ev.decisions.iter().find(|d| d.zone == "10-20%"))
             .or_else(|| ev.decisions.last());
         if let Some(d) = focus {
+            let (is_split, cons_act, per_model_tops) = compute_decision_consensus_rust(d);
             let model_names: Vec<&str> = d.models.iter().map(|m| m.model.as_str()).collect();
-            let cons_probs: Vec<f64> = d
-                .models
-                .iter()
-                .map(|m| match d.models_consensus.as_str() {
-                    "fold" => m.fold,
-                    "check" => m.check,
-                    "call" => m.call,
-                    "raise" | "bet" => m.raise,
-                    "allin" => m.allin,
-                    _ => 0.0,
-                })
-                .collect();
-            let min_p = cons_probs.iter().copied().fold(f64::INFINITY, f64::min);
-            let max_p = cons_probs.iter().copied().fold(0.0f64, f64::max);
-            if min_p.is_finite() {
-                prompt.push_str(&format!(
-                    "Вычитка: {}, мой ход — {}. Модели ({}) за {}, частота {:.0}–{:.0} %.\n",
-                    d.street,
-                    d.hero_action,
-                    model_names.join(", "),
-                    d.models_consensus,
-                    min_p * 100.0,
-                    max_p * 100.0
-                ));
+            let norm_hero = normalize_eval_action_key(&d.hero_action);
+            let action_word_ru = |a: &str| -> &'static str {
+                match a {
+                    "fold" => "пас",
+                    "check" => "чек",
+                    "call" => "колл",
+                    "raise" | "bet" => {
+                        if d.to_call_bb > 1e-6 {
+                            "рейз"
+                        } else {
+                            "ставка"
+                        }
+                    }
+                    "allin" => "олл-ин",
+                    _ => "ход",
+                }
+            };
+            let action_word_en = |a: &str| -> &'static str {
+                match a {
+                    "fold" => "fold",
+                    "check" => "check",
+                    "call" => "call",
+                    "raise" | "bet" => {
+                        if d.to_call_bb > 1e-6 {
+                            "raise"
+                        } else {
+                            "bet"
+                        }
+                    }
+                    "allin" => "all-in",
+                    _ => "action",
+                }
+            };
+            let models_against = d.zone != "ok"
+                || per_model_tops.iter().all(|(_, top, _)| top != norm_hero);
+            if is_split && !per_model_tops.is_empty() {
+                let details: Vec<String> = per_model_tops
+                    .iter()
+                    .map(|(nm, top, p)| {
+                        let w = if lang == "en" {
+                            action_word_en(top)
+                        } else {
+                            action_word_ru(top)
+                        };
+                        format!("{nm}: {w} {:.0} %", p * 100.0)
+                    })
+                    .collect();
+                if lang == "en" {
+                    let prefix = if models_against {
+                        "All three models are against this move"
+                    } else {
+                        "Models split across actions"
+                    };
+                    prompt.push_str(&format!(
+                        "Vychitka: {}, my action — {}. {prefix} ({}).\n",
+                        d.street,
+                        action_word_en(&d.hero_action),
+                        details.join(", "),
+                    ));
+                } else {
+                    let prefix = if models_against {
+                        "Все три модели против этого хода"
+                    } else {
+                        "Модели разделились"
+                    };
+                    prompt.push_str(&format!(
+                        "Вычитка: {}, мой ход — {}. {prefix} ({}).\n",
+                        d.street,
+                        action_word_ru(&d.hero_action),
+                        details.join(", "),
+                    ));
+                }
+            } else {
+                let cons_probs: Vec<f64> = d
+                    .models
+                    .iter()
+                    .map(|m| match cons_act.as_str() {
+                        "fold" => m.fold,
+                        "check" => m.check,
+                        "call" => m.call,
+                        "raise" | "bet" => m.raise,
+                        "allin" => m.allin,
+                        _ => 0.0,
+                    })
+                    .collect();
+                let min_p = cons_probs.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_p = cons_probs.iter().copied().fold(0.0f64, f64::max);
+                if min_p.is_finite() {
+                    prompt.push_str(&format!(
+                        "Вычитка: {}, мой ход — {}. Модели ({}) за {}, частота {:.0}–{:.0} %.\n",
+                        d.street,
+                        d.hero_action,
+                        model_names.join(", "),
+                        cons_act,
+                        min_p * 100.0,
+                        max_p * 100.0
+                    ));
+                }
             }
         }
     }
@@ -7021,9 +7544,9 @@ fn persist_remote_mistakes_into_db(
     by_hid: &HashMap<String, ParsedRemoteMistake>,
     fallback_hero_pid: u64,
     remote_source_id: &str,
-) -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>)> {
+) -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>, Vec<u64>)> {
     if by_hid.is_empty() {
-        return Ok((0, Vec::new(), Vec::new()));
+        return Ok((0, Vec::new(), Vec::new(), Vec::new()));
     }
     let mut all_keys: HashSet<u64> = HashSet::with_capacity(by_hid.len() * 3);
     let mut keys_per_hid: HashMap<&str, Vec<u64>> = HashMap::with_capacity(by_hid.len());
@@ -7084,6 +7607,7 @@ fn persist_remote_mistakes_into_db(
     let mut unmatched: Vec<String> = Vec::new();
     let mut sent_entries: Vec<(u64, u64, String)> = Vec::new();
     let mut matched_heroes: HashMap<u64, String> = HashMap::new();
+    let mut matched_uids: Vec<u64> = Vec::new();
 
     for (hid, item) in by_hid {
         let mut hit: Option<(u64, u64)> = None;
@@ -7128,6 +7652,7 @@ fn persist_remote_mistakes_into_db(
             ev_rec.reviewed = item.done;
             ev_rec.starred = item.starred;
             db.upsert_bulochka_hand_eval_with_flags(&ev_rec, remote_source_id == "cabinet")?;
+            matched_uids.push(uid);
             sent_entries.push((uid, hero_pid, hid.clone()));
             if hero_pid > 0 {
                 let nick = item
@@ -7155,7 +7680,7 @@ fn persist_remote_mistakes_into_db(
 
     let mut matched_pairs: Vec<(u64, String)> = matched_heroes.into_iter().collect();
     matched_pairs.sort_by_key(|(pid, _)| *pid);
-    Ok((matched, unmatched, matched_pairs))
+    Ok((matched, unmatched, matched_pairs, matched_uids))
 }
 
 fn clean_bulochka_buyin_str(raw: Option<&str>) -> Option<String> {
@@ -7434,6 +7959,16 @@ fn parse_mistake_item_to_eval(
             .and_then(|x| x.as_str()),
     );
 
+    let agree = item.get("agree").and_then(|x| x.as_bool());
+    let allin_eff = item
+        .get("allin_eff")
+        .or_else(|| item.get("allinEff"))
+        .and_then(|x| x.as_bool());
+    let model_ver = item
+        .get("model_ver")
+        .and_then(|x| x.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(0);
     let models: Vec<BulochkaModelVoteDto> = item
         .get("models")
         .and_then(|x| serde_json::from_value(x.clone()).ok())
@@ -7452,6 +7987,8 @@ fn parse_mistake_item_to_eval(
         decision,
         tournament_type,
         bounty,
+        agree,
+        allin_eff,
         models,
     }];
 
@@ -7478,6 +8015,11 @@ fn parse_mistake_item_to_eval(
                 decision: None,
                 tournament_type: None,
                 bounty: None,
+                agree: od.get("agree").and_then(|x| x.as_bool()),
+                allin_eff: od
+                    .get("allin_eff")
+                    .or_else(|| od.get("allinEff"))
+                    .and_then(|x| x.as_bool()),
                 models: om,
             });
         }
@@ -7495,6 +8037,7 @@ fn parse_mistake_item_to_eval(
         payload: BulochkaEvalPayload {
             hand_id: hid,
             source: "vychitka".to_string(),
+            model_ver,
             flag_key,
             flag_keys,
             month,
@@ -8103,6 +8646,7 @@ pub async fn sync_vychitka_cabinet(
     let state_cab = state.clone();
     let sk_cab = scope_key.clone();
     let by_hid_cab = by_hid.clone();
+    let prune_plan_cab = prune_plan.clone();
     let active_db_cab = active_db.as_ref().map(|(_, arc)| arc.clone());
     let (cab_nicks, cab_total_mistakes) = tokio::task::spawn_blocking(
         move || -> ApiResult<(Vec<String>, u64)> {
@@ -8114,7 +8658,7 @@ pub async fn sync_vychitka_cabinet(
                         &by_hid_cab,
                         Some(&db),
                         0,
-                        &prune_plan,
+                        &prune_plan_cab,
                     );
                 }
             }
@@ -8124,7 +8668,7 @@ pub async fn sync_vychitka_cabinet(
                 &by_hid_cab,
                 None,
                 0,
-                &prune_plan,
+                &prune_plan_cab,
             )
         },
     )
@@ -8137,17 +8681,19 @@ pub async fn sync_vychitka_cabinet(
     let mut unmatched_hids: Vec<String> = Vec::new();
     let mut pairs_p1: Vec<(u64, String)> = Vec::new();
     let mut pairs_p2: Vec<(u64, String)> = Vec::new();
+    let mut matched_uids_p1: Vec<u64> = Vec::new();
+    let mut matched_uids_p2: Vec<u64> = Vec::new();
 
     if let Some((ref db_path, ref db_arc)) = active_db {
         let db_m1 = db_arc.clone();
         let by_hid_p1 = by_hid.clone();
-        let (m1, u1, p1) = tokio::task::spawn_blocking(
-            move || -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>)> {
+        let (m1, u1, p1, uids1) = tokio::task::spawn_blocking(
+            move || -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>, Vec<u64>)> {
                 let db = db_m1
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
                 if db.is_read_only() {
-                    return Ok((0, Vec::new(), Vec::new()));
+                    return Ok((0, Vec::new(), Vec::new(), Vec::new()));
                 }
                 persist_remote_mistakes_into_db(&db, &by_hid_p1, 0, "cabinet")
             },
@@ -8157,6 +8703,7 @@ pub async fn sync_vychitka_cabinet(
         mistakes_matched_local = m1;
         unmatched_hids = u1;
         pairs_p1 = p1;
+        matched_uids_p1 = uids1;
 
         // Pass 2: Optionally auto-import missing mistake hands from `hand_history` into personal/empty DBs
         // (skipped automatically on giant >1M-hand field mining DBs unless explicitly requested).
@@ -8180,14 +8727,14 @@ pub async fn sync_vychitka_cabinet(
                 let db_imp = db_arc.clone();
                 let state_imp = state.clone();
                 let db_path_imp = db_path.clone();
-                let (inserted_cnt, matched_after, still_unmatched, p2_heroes) =
+                let (inserted_cnt, matched_after, still_unmatched, p2_heroes, uids2) =
                     tokio::task::spawn_blocking(
-                        move || -> ApiResult<(u64, u64, Vec<String>, Vec<(u64, String)>)> {
+                        move || -> ApiResult<(u64, u64, Vec<String>, Vec<(u64, String)>, Vec<u64>)> {
                             let (canonical, quarantined) =
                                 crate::importer::process_hand_chunk(raw_to_import, true, 2);
                             if canonical.is_empty() && quarantined.is_empty() {
                                 let rem: Vec<String> = remaining_map.keys().cloned().collect();
-                                return Ok((0, 0, rem, Vec::new()));
+                                return Ok((0, 0, rem, Vec::new(), Vec::new()));
                             }
                             let receipt = {
                                 let mut db = db_imp
@@ -8208,13 +8755,13 @@ pub async fn sync_vychitka_cabinet(
                             let db = db_imp
                                 .read()
                                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                            let (m2, u2, h2) = persist_remote_mistakes_into_db(
+                            let (m2, u2, h2, uids2) = persist_remote_mistakes_into_db(
                                 &db,
                                 &remaining_map,
                                 0,
                                 "cabinet",
                             )?;
-                            Ok((receipt.hands_inserted, m2, u2, h2))
+                            Ok((receipt.hands_inserted, m2, u2, h2, uids2))
                         },
                     )
                     .await
@@ -8222,6 +8769,7 @@ pub async fn sync_vychitka_cabinet(
                 hands_imported = inserted_cnt;
                 mistakes_matched_local += matched_after;
                 pairs_p2 = p2_heroes;
+                matched_uids_p2 = uids2;
                 // Rebuild unmatched list = those without raw_text + those still unmatched after import
                 let still_set: HashSet<String> = still_unmatched.into_iter().collect();
                 unmatched_hids.retain(|hid| {
@@ -8238,6 +8786,61 @@ pub async fn sync_vychitka_cabinet(
                     }
                 }
             }
+        }
+        let synced_months_prune: Vec<String> = prune_plan
+            .fetched_month_ids
+            .keys()
+            .chain(prune_plan.emptied_months.iter())
+            .cloned()
+            .collect();
+        let full_prune_active_db = force_refetch && !any_month_failed && has_months_array;
+        if !synced_months_prune.is_empty() || full_prune_active_db {
+            let db_pr = db_arc.clone();
+            let keep_uids: HashSet<u64> = matched_uids_p1
+                .iter()
+                .chain(matched_uids_p2.iter())
+                .copied()
+                .collect();
+            let mut prune_pids: HashSet<u64> = prev_state.matched_hero_pids.iter().copied().collect();
+            for &(pid, _) in pairs_p1.iter().chain(pairs_p2.iter()) {
+                if pid > 0 {
+                    prune_pids.insert(pid);
+                }
+            }
+            let prune_nicks: Vec<String> = prev_state
+                .matched_hero_nicks
+                .iter()
+                .chain(pairs_p1.iter().map(|(_, n)| n))
+                .chain(pairs_p2.iter().map(|(_, n)| n))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let _ = tokio::task::spawn_blocking(move || -> ApiResult<()> {
+                let db = db_pr
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                if db.is_read_only() {
+                    return Ok(());
+                }
+                for nk in &prune_nicks {
+                    for r in ALL_ROOMS {
+                        if let Ok(Some(pid)) = db.resolve_player_id(r, nk) {
+                            prune_pids.insert(pid);
+                        }
+                    }
+                }
+                let pid_vec: Vec<u64> = prune_pids.into_iter().collect();
+                if !pid_vec.is_empty() {
+                    let _ = db.prune_stale_cabinet_hand_evals(
+                        &synced_months_prune,
+                        &pid_vec,
+                        &keep_uids,
+                        full_prune_active_db,
+                    );
+                }
+                Ok(())
+            })
+            .await;
         }
     }
 
@@ -8545,11 +9148,16 @@ pub async fn list_vychitka_mistakes(
                 } else {
                     rec.updated_at
                 };
+                let head_take = if rec.raw_text.trim_start().starts_with('<') {
+                    40
+                } else {
+                    14
+                };
                 let head: String = rec
                     .raw_text
                     .lines()
                     .filter(|l| !l.trim().is_empty())
-                    .take(14)
+                    .take(head_take)
                     .collect::<Vec<_>>()
                     .join("\n");
                 let room_parsed = parse_remote_room(
@@ -9399,10 +10007,13 @@ pub async fn get_hand_badges(
             } else {
                 req.hero_player_id.map(|pid| vec![pid])
             };
-            let rows = db.get_bulochka_badges_for_hands_players(&capped_uids, hero_pids_filter.as_deref())?;
+            let rows = db.get_bulochka_badges_with_meta_for_hands_players(&capped_uids, hero_pids_filter.as_deref())?;
+            let mut local_meta_by_uid: HashMap<u64, BulochkaLocalBadgeRow> =
+                HashMap::with_capacity(capped_uids.len().min(500));
             let mut map = HashMap::with_capacity(capped_uids.len().min(500));
-            for b in rows {
-                map.insert(b.hand_uid, b);
+            for r in rows {
+                map.insert(r.badge.hand_uid, r.badge.clone());
+                local_meta_by_uid.insert(r.badge.hand_uid, r);
             }
 
             let mut nick_cache: HashMap<u64, Option<String>> = HashMap::new();
@@ -9413,19 +10024,34 @@ pub async fn get_hand_badges(
                     .clone()
             };
 
-            let mut map_meta: Vec<(u64, u64, u64, Option<String>)> = Vec::new();
+            let mut map_meta: Vec<(u64, u64, u64, Option<String>, bool, String, i64, u32)> = Vec::new();
             let mut missing: Vec<(u64, u64, u64, Option<String>, bool)> = Vec::new();
             for &uid in &capped_uids {
-                if let Some(existing) = map.get(&uid) {
-                    if !existing.has_ask {
-                        if let Ok(Some((hand, _))) = db.get_hand_summary_by_uid(uid) {
-                            let hn = if existing.hero_player_id > 0 {
-                                resolve_nick(existing.hero_player_id)
-                            } else {
-                                None
-                            };
-                            map_meta.push((uid, existing.hero_player_id, hand.dedup_key, hn));
-                        }
+                if let Some(existing) = local_meta_by_uid.get(&uid) {
+                    if let Ok(Some((hand, players))) = db.get_hand_summary_by_uid(uid) {
+                        let hn = if existing.badge.hero_player_id > 0 {
+                            resolve_nick(existing.badge.hero_player_id)
+                        } else {
+                            None
+                        };
+                        let allow_alias = (existing.badge.hero_player_id > 0
+                            && players.iter().any(|p| {
+                                p.player_id == existing.badge.hero_player_id
+                                    && (p.preflop_flags & pf_flags::IS_HERO) != 0
+                            }))
+                            || hn
+                                .as_deref()
+                                .is_some_and(|n| n.trim().eq_ignore_ascii_case("Hero"));
+                        map_meta.push((
+                            uid,
+                            existing.badge.hero_player_id,
+                            hand.dedup_key,
+                            hn,
+                            allow_alias,
+                            existing.source.clone(),
+                            existing.updated_at,
+                            existing.model_ver,
+                        ));
                     }
                     continue;
                 }
@@ -9466,35 +10092,49 @@ pub async fn get_hand_badges(
         };
 
         if !ask_presence.is_empty() {
-            for (uid, hero_pid, dk, want_nick) in map_meta {
+            for (uid, hero_pid, dk, want_nick, _, _, _, _) in &map_meta {
+                if map.get(uid).is_some_and(|b| b.has_ask) {
+                    continue;
+                }
                 let ek = compute_global_eval_key(
-                    dk,
+                    *dk,
                     "",
                     want_nick.as_deref().unwrap_or(""),
                     &db_key,
-                    uid,
-                    hero_pid,
+                    *uid,
+                    *hero_pid,
                 );
                 if ask_presence.matches_hand_for_hero(
                     None,
                     Some(&ek),
-                    &[dk],
+                    &[*dk],
                     None,
                     want_nick.as_deref(),
                 ) {
-                    if let Some(b) = map.get_mut(&uid) {
+                    if let Some(b) = map.get_mut(uid) {
                         b.has_ask = true;
                     }
                 }
             }
         }
 
-        if !missing.is_empty() {
+        if !missing.is_empty() || !map_meta.is_empty() {
             let scope_key_opt = cabinet_scope_key_from_state(&state_cl, None).ok().flatten();
-            let dedup_keys: Vec<u64> = missing.iter().map(|(_, _, dk, _, _)| *dk).collect();
-            let (global_by_dedup, cab_by_dedup): (
+            let mut dedup_keys: Vec<u64> = Vec::with_capacity(missing.len() + map_meta.len());
+            for (_, _, dk, _, _) in &missing {
+                if *dk != 0 {
+                    dedup_keys.push(*dk);
+                }
+            }
+            for (_, _, dk, _, _, _, _, _) in &map_meta {
+                if *dk != 0 {
+                    dedup_keys.push(*dk);
+                }
+            }
+            let (global_by_dedup, cab_by_dedup, cab_state_opt): (
                 HashMap<u64, Vec<GlobalEvalBadgeRow>>,
                 HashMap<u64, Vec<CabinetMistakeBadgeRow>>,
+                Option<BulochkaCabinetState>,
             ) = if let Ok(store) = state_cl.bulochka_cabinet.lock() {
                 let g = store
                     .list_global_eval_badges_by_dedups(&dedup_keys)
@@ -9506,19 +10146,33 @@ pub async fn get_hand_badges(
                 } else {
                     HashMap::new()
                 };
-                (g, c)
+                let cs = scope_key_opt
+                    .as_deref()
+                    .and_then(|sk| store.get_cabinet_state_json(sk).ok().flatten())
+                    .and_then(|j| serde_json::from_str::<BulochkaCabinetState>(&j).ok());
+                (g, c, cs)
             } else {
-                (HashMap::new(), HashMap::new())
+                (HashMap::new(), HashMap::new(), None)
             };
 
-            for (uid, hero_pid, dk, want_nick, allow_alias) in missing {
+            for (uid, hero_pid, dk, want_nick, allow_alias, local_src, local_upd, local_ver) in map_meta {
+                if local_src.is_empty() {
+                    continue;
+                }
                 let best_global = global_by_dedup.get(&dk).and_then(|rows| {
                     rows.iter()
                         .filter_map(|r| {
                             bulochka_nick_matches_strict(&r.hero_nick, want_nick.as_deref(), allow_alias)
                                 .map(|tier| (tier, r))
                         })
-                        .min_by_key(|(tier, r)| (u8::from(r.source != "evaluate"), *tier))
+                        .min_by_key(|(tier, r)| {
+                            (
+                                u8::from(r.model_ver < TARGET_BULOCHKA_MODEL_VER),
+                                u8::from(r.source != "evaluate"),
+                                *tier,
+                                std::cmp::Reverse(r.updated_at),
+                            )
+                        })
                         .map(|(_, r)| r)
                 });
                 let best_cab = cab_by_dedup.get(&dk).and_then(|rows| {
@@ -9527,7 +10181,118 @@ pub async fn get_hand_badges(
                             bulochka_nick_matches_strict(&r.hero_nick, want_nick.as_deref(), allow_alias)
                                 .map(|tier| (tier, r))
                         })
-                        .min_by_key(|(tier, _)| *tier)
+                        .min_by_key(|(tier, r)| {
+                            (
+                                u8::from(r.model_ver < TARGET_BULOCHKA_MODEL_VER),
+                                *tier,
+                                std::cmp::Reverse(r.updated_at),
+                            )
+                        })
+                        .map(|(_, r)| r)
+                });
+
+                let global_beats = best_global.is_some_and(|g| {
+                    eval_candidate_beats_current(
+                        &g.source,
+                        g.model_ver,
+                        g.updated_at,
+                        &local_src,
+                        local_ver,
+                        local_upd,
+                    )
+                });
+                let cab_beats = best_cab.is_some_and(|c| {
+                    !global_beats
+                        && eval_candidate_beats_current(
+                            "vychitka",
+                            c.model_ver,
+                            c.updated_at,
+                            &local_src,
+                            local_ver,
+                            local_upd,
+                        )
+                });
+
+                if global_beats {
+                    if let (Some(g), Some(b)) = (best_global, map.get_mut(&uid)) {
+                        b.worst_zone = g.worst_zone.clone();
+                        b.primary_topic = g.primary_topic.clone();
+                        b.primary_street = g.primary_street.clone();
+                        b.hero_dec_index = g.hero_dec_index;
+                        b.min_hero_prob = g.min_hero_prob;
+                        b.reviewed = g.reviewed;
+                        b.starred = g.starred;
+                    }
+                } else if cab_beats {
+                    if let (Some(c), Some(b)) = (best_cab, map.get_mut(&uid)) {
+                        b.worst_zone = c.worst_zone.clone();
+                        b.primary_topic = c.primary_topic.clone();
+                        b.primary_street = c.primary_street.clone();
+                        b.hero_dec_index = c.hero_dec_index;
+                        b.min_hero_prob = c.min_hero_prob;
+                        b.reviewed = c.reviewed;
+                        b.starred = c.starred;
+                        b.has_ask |= c.has_ask;
+                    }
+                } else if local_src != "evaluate" && best_global.is_none() && best_cab.is_none() {
+                    if let Some(ref cab_st) = cab_state_opt {
+                        let owner_match = (hero_pid > 0 && cab_st.matched_hero_pids.contains(&hero_pid))
+                            || want_nick.as_deref().is_some_and(|wn| {
+                                cab_st
+                                    .matched_hero_nicks
+                                    .iter()
+                                    .any(|n| n.trim().eq_ignore_ascii_case(wn.trim()))
+                            });
+                        if cab_st.supports_cabinet_api && cab_st.last_synced_at > local_upd && owner_match {
+                            let keep_ask = map.get(&uid).is_some_and(|b| b.has_ask);
+                            if keep_ask {
+                                if let Some(b) = map.get_mut(&uid) {
+                                    b.worst_zone = "ask".to_string();
+                                    b.primary_topic.clear();
+                                    b.primary_street.clear();
+                                    b.hero_dec_index = 0;
+                                    b.min_hero_prob = 1.0;
+                                    b.reviewed = false;
+                                    b.starred = false;
+                                }
+                            } else {
+                                map.remove(&uid);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (uid, hero_pid, dk, want_nick, allow_alias) in missing {
+                let best_global = global_by_dedup.get(&dk).and_then(|rows| {
+                    rows.iter()
+                        .filter_map(|r| {
+                            bulochka_nick_matches_strict(&r.hero_nick, want_nick.as_deref(), allow_alias)
+                                .map(|tier| (tier, r))
+                        })
+                        .min_by_key(|(tier, r)| {
+                            (
+                                u8::from(r.model_ver < TARGET_BULOCHKA_MODEL_VER),
+                                u8::from(r.source != "evaluate"),
+                                *tier,
+                                std::cmp::Reverse(r.updated_at),
+                            )
+                        })
+                        .map(|(_, r)| r)
+                });
+                let best_cab = cab_by_dedup.get(&dk).and_then(|rows| {
+                    rows.iter()
+                        .filter_map(|r| {
+                            bulochka_nick_matches_strict(&r.hero_nick, want_nick.as_deref(), allow_alias)
+                                .map(|tier| (tier, r))
+                        })
+                        .min_by_key(|(tier, r)| {
+                            (
+                                u8::from(r.model_ver < TARGET_BULOCHKA_MODEL_VER),
+                                *tier,
+                                std::cmp::Reverse(r.updated_at),
+                            )
+                        })
                         .map(|(_, r)| r)
                 });
                 let ek = compute_global_eval_key(
@@ -12426,8 +13191,9 @@ fn parse_eval_page_into_cabinet(
     evals_arr: &[serde_json::Value],
     backfill_out: &mut Vec<CloudEvalBackfillCandidate>,
     seen_backfill_pks: &mut HashSet<String>,
-) -> ApiResult<u64> {
+) -> ApiResult<(u64, Vec<(BulochkaGlobalEvalRecord, bool)>)> {
     let mut synced = 0u64;
+    let mut local_mirrors: Vec<(BulochkaGlobalEvalRecord, bool)> = Vec::new();
     let store = state
         .bulochka_cabinet
         .lock()
@@ -12632,6 +13398,11 @@ fn parse_eval_page_into_cabinet(
             .unwrap_or_default();
         normalize_and_sort_eval_decisions(&mut decisions);
 
+        let item_model_ver = item
+            .get("model_ver")
+            .and_then(|x| x.as_u64())
+            .map(|n| n as u32)
+            .unwrap_or(0);
         let ex_payload = existing
             .as_ref()
             .and_then(|ex| serde_json::from_str::<BulochkaEvalPayload>(&ex.payload_json).ok());
@@ -12642,6 +13413,11 @@ fn parse_eval_page_into_cabinet(
                 pay_key.to_string()
             },
             source: "evaluate".to_string(),
+            model_ver: if item_model_ver > 0 {
+                item_model_ver
+            } else {
+                ex_payload.as_ref().map_or(0, |p| p.model_ver)
+            },
             flag_key: ex_payload.as_ref().and_then(|p| p.flag_key.clone()),
             flag_keys: ex_payload
                 .as_ref()
@@ -12767,8 +13543,9 @@ fn parse_eval_page_into_cabinet(
             source_hero_pid: existing.as_ref().map_or(0, |e| e.source_hero_pid),
             updated_at: updated_secs,
         };
+        let overwrite_flags = prev_remote_ms > 0 && updated_at_ms > prev_remote_ms;
         store.upsert_global_hand_eval(&global_rec)?;
-        if prev_remote_ms > 0 && updated_at_ms > prev_remote_ms {
+        if overwrite_flags {
             let _ = store.mark_global_hand_eval(&eval_key, Some(reviewed), Some(starred));
         }
         let _ = store.set_global_eval_pay_key(&eval_key, pay_key, updated_at_ms);
@@ -12779,16 +13556,17 @@ fn parse_eval_page_into_cabinet(
         {
             backfill_out.push(CloudEvalBackfillCandidate {
                 eval_key,
-                hero_nick: global_rec.hero_nick,
-                room: global_rec.room,
+                hero_nick: global_rec.hero_nick.clone(),
+                room: global_rec.room.clone(),
                 raw_text: final_raw,
                 source_hand_uid: global_rec.source_hand_uid,
                 source_hero_pid: global_rec.source_hero_pid,
             });
         }
+        local_mirrors.push((global_rec, overwrite_flags));
         synced += 1;
     }
-    Ok(synced)
+    Ok((synced, local_mirrors))
 }
 
 async fn push_study_set_to_cloud(
@@ -12954,12 +13732,13 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
         evals_since_ms,
         evals_last_remote_ms,
         local_evals_count,
+        evals_migrated_v91,
         sets_since_ms,
         sets_last_remote_ms,
         local_sets_count,
         pending_deletes,
     ) = tokio::task::spawn_blocking(
-        move || -> ApiResult<(i64, i64, usize, i64, i64, usize, Vec<String>)> {
+        move || -> ApiResult<(i64, i64, usize, bool, i64, i64, usize, Vec<String>)> {
             ensure_all_known_study_dbs_migrated(&st_init);
             let store = st_init
                 .bulochka_cabinet
@@ -12974,6 +13753,9 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             let le_cnt = store.list_global_single_eval_hands(None, 5)?.len();
+            let mig91 = store
+                .get_cloud_sync_value(&cs_init, "evals_model_ver_migrated")?
+                .is_some_and(|v| v == "91");
             let ss = store
                 .get_cloud_sync_value(&cs_init, "study_sets_since_ms")?
                 .and_then(|s| s.parse::<i64>().ok())
@@ -12984,7 +13766,7 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
                 .unwrap_or(0);
             let ls_cnt = store.list_global_study_sets(5)?.len();
             let pd_list = store.list_pending_study_set_deletes()?;
-            Ok((es, elr, le_cnt, ss, slr, ls_cnt, pd_list))
+            Ok((es, elr, le_cnt, mig91, ss, slr, ls_cnt, pd_list))
         },
     )
     .await
@@ -13047,8 +13829,10 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
         }
     }
 
-    // 1. Pull `/api/v1/cabinet/evals`
-    let skip_evals = !force
+    // 1. Pull `/api/v1/cabinet/evals` (run one-time full pull until `evals_model_ver_migrated=91`
+    // so all V7->V9.1 recalculated cloud evals refresh inside global and open `.pddb` caches).
+    let force_evals = force || !evals_migrated_v91;
+    let skip_evals = !force_evals
         && evals_since_ms > 0
         && hints
             .and_then(|h| h.evals_updated_at_ms)
@@ -13061,10 +13845,10 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
     if !skip_evals {
         let mut cursor: Option<String> = None;
         let mut evals_all_ok = true;
-        let mut max_updated_ms = evals_since_ms;
+        let mut max_updated_ms = if force_evals { 0 } else { evals_since_ms };
         for _page in 0..200 {
             let mut url = format!("{base_url}/api/v1/cabinet/evals?limit=50&include_raw=1&include_payload=1");
-            if !force && evals_since_ms > 0 {
+            if !force_evals && evals_since_ms > 0 {
                 url.push_str(&format!("&since={evals_since_ms}"));
             }
             if let Some(ref c) = cursor {
@@ -13112,16 +13896,118 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
                 .unwrap_or_default();
             if !evals_arr.is_empty() {
                 let st_p = state.clone();
+                let db_p = active_db.cloned();
                 let mut bf_batch = Vec::new();
                 let mut seen_batch = std::mem::take(&mut seen_backfill_pks);
                 let (cnt, new_bf, new_seen) = tokio::task::spawn_blocking(
                     move || -> ApiResult<(u64, Vec<CloudEvalBackfillCandidate>, HashSet<String>)> {
-                        let c = parse_eval_page_into_cabinet(
+                        let (c, local_mirrors) = parse_eval_page_into_cabinet(
                             &st_p,
                             &evals_arr,
                             &mut bf_batch,
                             &mut seen_batch,
                         )?;
+                        if let Some((ref db_path_ref, ref db_arc_ref)) = db_p {
+                            if !local_mirrors.is_empty() {
+                                let active_key = normalize_study_db_path_key(db_path_ref);
+                                if let Ok(db) = db_arc_ref.read() {
+                                    if !db.is_read_only() {
+                                        let dedup_keys: HashSet<u64> = local_mirrors
+                                            .iter()
+                                            .filter_map(|(g, _)| (g.dedup_key != 0).then_some(g.dedup_key))
+                                            .collect();
+                                        let mut cand_pids: Vec<u64> = Vec::new();
+                                        if !dedup_keys.is_empty() {
+                                            let mut seen_nicks: HashSet<String> = HashSet::new();
+                                            for (g, _) in &local_mirrors {
+                                                let hn = g.hero_nick.trim();
+                                                if !hn.is_empty() && seen_nicks.insert(hn.to_ascii_lowercase()) {
+                                                    for r in ALL_ROOMS {
+                                                        if let Ok(Some(pid)) = db.resolve_player_id(r, hn) {
+                                                            cand_pids.push(pid);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            for r in ALL_ROOMS {
+                                                if let Ok(Some(pid)) = db.resolve_player_id(r, "Hero") {
+                                                    cand_pids.push(pid);
+                                                }
+                                            }
+                                            cand_pids.sort_unstable();
+                                            cand_pids.dedup();
+                                        }
+                                        let mut dk_to_uid = if !cand_pids.is_empty() && !dedup_keys.is_empty() {
+                                            db.lookup_hand_uids_by_dedup_keys_for_players(&cand_pids, &dedup_keys)
+                                        } else {
+                                            HashMap::new()
+                                        };
+                                        if db.fast_live_hand_count() <= 2_000_000 && !dedup_keys.is_empty() {
+                                            let missing_dks: HashSet<u64> = dedup_keys
+                                                .iter()
+                                                .copied()
+                                                .filter(|dk| !dk_to_uid.contains_key(dk))
+                                                .collect();
+                                            if !missing_dks.is_empty() {
+                                                dk_to_uid.extend(db.lookup_hand_uids_by_dedup_keys(&missing_dks));
+                                            }
+                                        }
+                                        for (g, overwrite_flags) in local_mirrors {
+                                            let hit = if g.source_db_path == active_key
+                                                && g.source_hand_uid > 0
+                                                && db.get_hand_summary_by_uid(g.source_hand_uid).ok().flatten().is_some()
+                                            {
+                                                let pid = if g.source_hero_pid > 0 {
+                                                    g.source_hero_pid
+                                                } else {
+                                                    resolve_hero_pid_in_hand(
+                                                        &db,
+                                                        g.source_hand_uid,
+                                                        (!g.hero_nick.trim().is_empty()).then_some(g.hero_nick.as_str()),
+                                                        0,
+                                                    )
+                                                };
+                                                Some((g.source_hand_uid, pid))
+                                            } else if let Some(&uid) = (g.dedup_key != 0)
+                                                .then(|| dk_to_uid.get(&g.dedup_key))
+                                                .flatten()
+                                            {
+                                                let pid = resolve_hero_pid_in_hand(
+                                                    &db,
+                                                    uid,
+                                                    (!g.hero_nick.trim().is_empty()).then_some(g.hero_nick.as_str()),
+                                                    0,
+                                                );
+                                                Some((uid, pid))
+                                            } else {
+                                                None
+                                            };
+                                            if let Some((uid, pid)) = hit {
+                                                let should_write = match db.get_bulochka_hand_eval(uid, Some(pid)).ok().flatten() {
+                                                    None => true,
+                                                    Some(cur) => {
+                                                        let g_ver = extract_payload_model_ver(&g.payload_json);
+                                                        let c_ver = extract_payload_model_ver(&cur.payload_json);
+                                                        eval_candidate_beats_current(
+                                                            &g.source,
+                                                            g_ver,
+                                                            g.updated_at,
+                                                            &cur.source,
+                                                            c_ver,
+                                                            cur.updated_at,
+                                                        ) || (g.source == cur.source && g_ver >= c_ver && g.updated_at == cur.updated_at)
+                                                    }
+                                                };
+                                                if should_write {
+                                                    let lrec = global_eval_to_local_record(&g, uid, pid);
+                                                    let _ = db.upsert_bulochka_hand_eval_with_flags(&lrec, overwrite_flags);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Ok((c, bf_batch, seen_batch))
                     },
                 )
@@ -13146,7 +14032,7 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
             }
             cursor = next_c;
         }
-        if evals_all_ok && max_updated_ms > 0 {
+        if evals_all_ok {
             let st_save = state.clone();
             let cs_save = cloud_scope.clone();
             let new_last_rm = hints
@@ -13157,14 +14043,21 @@ pub(crate) async fn sync_cloud_evals_and_study_sets(
                 if let Ok(store) = st_save.bulochka_cabinet.lock() {
                     let _ = store.set_cloud_sync_value(
                         &cs_save,
-                        "evals_since_ms",
-                        &max_updated_ms.to_string(),
+                        "evals_model_ver_migrated",
+                        "91",
                     );
-                    let _ = store.set_cloud_sync_value(
-                        &cs_save,
-                        "evals_last_remote_updated_at_ms",
-                        &new_last_rm.to_string(),
-                    );
+                    if max_updated_ms > 0 {
+                        let _ = store.set_cloud_sync_value(
+                            &cs_save,
+                            "evals_since_ms",
+                            &max_updated_ms.to_string(),
+                        );
+                        let _ = store.set_cloud_sync_value(
+                            &cs_save,
+                            "evals_last_remote_updated_at_ms",
+                            &new_last_rm.to_string(),
+                        );
+                    }
                 }
             })
             .await;
@@ -14296,6 +15189,8 @@ mod tests {
             decision: None,
             tournament_type: None,
             bounty: None,
+            agree: None,
+            allin_eff: None,
             models: Vec::new(),
         }
     }
@@ -14824,6 +15719,7 @@ Seat 2: VillainSeat (big blind) showed [Js Qd] and lost";
         let eval_payload = BulochkaEvalPayload {
             hand_id: "8811223344".into(),
             source: "vychitka".into(),
+            model_ver: 0,
             remote_room: Some("GGPoker".into()),
             tournament_id: None,
             tournament_name: Some("Bounty Hunters".into()),
@@ -14846,6 +15742,8 @@ Seat 2: VillainSeat (big blind) showed [Js Qd] and lost";
                 decision: None,
                 tournament_type: Some("pko".into()),
                 bounty: None,
+                agree: None,
+                allin_eff: None,
                 models: Vec::new(),
             }],
         };
@@ -15254,13 +16152,13 @@ Board [2c 5d 8h Js Ac]
         let db_dir = dir.join("test.pddb");
         let mut db = Database::open_or_create(&db_dir).unwrap();
 
-        // Build 400 valid 9-max MTT NLH hands with 8 unique 14-char base62 villain tokens per hand
-        // so Deflate-9 stays strictly > 128 B/hand while compact `.txt` stays <= 1205 B/hand.
+        // Build 400 valid 9-max MTT NLH hands with 8 unique 22-char base62 villain tokens per hand
+        // so Deflate-9 stays strictly > 200 B/hand while compact `.txt` stays <= 1600 B/hand.
         const ALPHA: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         let mut lcg: u64 = 0x5DEECE66D;
         let mut next_tok = |prefix: &str| -> String {
             let mut out = String::from(prefix);
-            for _ in 0..14 {
+            for _ in 0..22 {
                 lcg = lcg.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 let ch = ALPHA[((lcg >> 24) as usize) % ALPHA.len()] as char;
                 out.push(ch);
@@ -15396,7 +16294,7 @@ Total pot 125 | Rake 0
         assert_eq!(put_ct_obs.lock().unwrap().as_str(), "text/plain; charset=utf-8");
         let put_text = String::from_utf8(put_body_obs.lock().unwrap().clone()).expect("UTF-8 txt payload");
         assert_eq!(put_text.matches("*** SUMMARY ***").count(), HAND_COUNT);
-        assert!(put_text.len().div_ceil(1205) <= HAND_COUNT);
+        assert!(put_text.len().div_ceil(BULOCHKA_EST_TXT_BYTES_PER_HAND) <= HAND_COUNT);
 
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -15414,11 +16312,12 @@ Total pot 125 | Rake 0
 
     #[test]
     fn v5082_size_estimate_quota_error_reports_exact_count_and_safe_limit() {
-        assert_eq!(bulochka_est_hands(128 * 12006, true), 12006);
-        assert_eq!(bulochka_est_hands(1205 * 8500, false), 8500);
-        assert!(should_prefer_plain_txt(10_500_000, 1_536_768, Some(10_000)));
+        assert_eq!(bulochka_est_hands(200 * 12006 + 256, true), 12006);
+        assert_eq!(bulochka_est_hands(1600 * 8500, false), 8500);
+        assert_eq!(bulochka_est_hands(1_537_000, true), 7684);
+        assert!(should_prefer_plain_txt(12_000_000, 2_200_000, Some(10_000)));
         assert!(!should_prefer_plain_txt(1_500_000, 160_000, Some(10_000)));
-        assert!(should_prefer_plain_txt(100_000_000, 13_000_000, None));
+        assert!(should_prefer_plain_txt(100_000_000, 21_000_000, None));
 
         let msg1 = "Не хватает раздач: в этой загрузке около 12006 (оценка по размеру), осталось 10000.";
         let formatted1 = format_size_estimate_quota_error(msg1, 10_000).expect("must explain size estimate mismatch");
@@ -15437,5 +16336,868 @@ Total pot 125 | Rake 0
         // When estimated need doesn't exceed available, nothing to rewrite.
         let msg3 = "Не хватает раздач: в этой загрузке около 9500 (оценка по размеру), осталось 10000.";
         assert!(format_size_estimate_quota_error(msg3, 9_500).is_none());
+    }
+
+    #[tokio::test]
+    async fn v5085_ipoker_xml_long_header_room_id_and_tourney_title_buyin() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5085_ipoker_hdr_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_dir = dir.join("test.pddb");
+        let (_p, db_arc) = state.open_or_create_db(&db_dir, true, true).unwrap();
+
+        let xml_mtt = r#"<?xml version="1.0" encoding="utf-8"?>
+<session sessioncode="77112233">
+  <general>
+    <client_version>26.1.0</client_version>
+    <mode>real</mode>
+    <gametype>Holdem NL</gametype>
+    <tablename>Main Event $55</tablename>
+    <tournamentcurrency>USD</tournamentcurrency>
+    <tournamentname>Main Event $55</tournamentname>
+    <tournamentcode>55667788</tournamentcode>
+    <place>0</place>
+    <buyin>$50+$5</buyin>
+    <totalbuyin>$55</totalbuyin>
+    <ipoints>0</ipoints>
+    <win>0</win>
+    <status>0</status>
+    <smallblind>100</smallblind>
+    <bigblind>200</bigblind>
+    <ante>25</ante>
+    <startdate>2026-12-01 18:00:00</startdate>
+    <currency>USD</currency>
+    <nickname>IpokerHero</nickname>
+    <bets>0</bets>
+    <wins>0</wins>
+    <chipsin>10000</chipsin>
+    <chipsout>10000</chipsout>
+    <extra_line_1>a</extra_line_1>
+    <extra_line_2>b</extra_line_2>
+    <extra_line_3>c</extra_line_3>
+    <extra_line_4>d</extra_line_4>
+    <extra_line_5>e</extra_line_5>
+    <extra_line_6>f</extra_line_6>
+    <extra_line_7>g</extra_line_7>
+    <extra_line_8>h</extra_line_8>
+    <extra_line_9>i</extra_line_9>
+    <extra_line_10>j</extra_line_10>
+    <extra_line_11>k</extra_line_11>
+    <extra_line_12>l</extra_line_12>
+    <extra_line_13>m</extra_line_13>
+    <extra_line_14>n</extra_line_14>
+  </general>
+  <game gamecode="9988776655">
+    <general>
+      <startdate>2026-12-01 18:05:00</startdate>
+      <players>
+        <player seat="1" name="IpokerHero" chips="10000" dealer="1" win="0" bet="200" rebuy="0" addon="0" />
+        <player seat="2" name="IpokerVil" chips="10000" dealer="0" win="350" bet="150" rebuy="0" addon="0" />
+      </players>
+    </general>
+    <round no="0">
+      <action no="1" player="IpokerHero" type="15" sum="25" />
+      <action no="2" player="IpokerVil" type="15" sum="25" />
+      <action no="3" player="IpokerHero" type="1" sum="100" />
+      <action no="4" player="IpokerVil" type="2" sum="200" />
+    </round>
+    <round no="1">
+      <cards type="Pocket" player="IpokerHero">HA SK</cards>
+      <cards type="Pocket" player="IpokerVil">X X</cards>
+      <action no="5" player="IpokerHero" type="0" sum="0" />
+    </round>
+  </game>
+</session>"#;
+
+        let (canon, quarantined) = crate::importer::process_hand_chunk(vec![xml_mtt.into()], true, 1);
+        assert!(quarantined.is_empty(), "expected clean import: {quarantined:?}");
+        let receipt = db_arc.write().unwrap().ingest_hands("ipoker_long.xml", canon, quarantined).unwrap();
+        let hand_uid = receipt.first_hand_uid.expect("first_hand_uid");
+        {
+            let db = db_arc.read().unwrap();
+            let stored = db.get_hand_by_uid(hand_uid).unwrap().expect("stored hand");
+            assert!(stored.raw_text.contains("<tournamentname>Main Event $55</tournamentname>"));
+            assert_eq!(
+                extract_room_hand_id_from_raw(&stored.raw_text).as_deref(),
+                Some("9988776655")
+            );
+        }
+
+        let Json(detail) = crate::handlers_hands::get_hand(
+            State(state.clone()),
+            AxumPath(hand_uid),
+            Query(crate::handlers_hands::GetHandQuery { target_player_id: None }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detail.room, "ipoker");
+        assert_eq!(detail.format, "mtt");
+        assert_eq!(detail.room_hand_id.as_deref(), Some("9988776655"));
+        assert_eq!(detail.tournament_id.as_deref(), Some("55667788"));
+        assert_eq!(detail.tournament_title.as_deref(), Some("Main Event $55"));
+        assert!(
+            detail.tournament_buyin_raw.is_some(),
+            "expected non-empty tournament_buyin_raw, got None"
+        );
+
+        let bare_mtt = r#"<game gamecode="9988776699">
+  <general>
+    <startdate>2026-12-01 18:10:00</startdate>
+    <smallblind>100</smallblind>
+    <bigblind>200</bigblind>
+    <ante>25</ante>
+    <players>
+      <player seat="1" name="BareHero" chips="10000" dealer="1" win="0" bet="200" rebuy="0" addon="0" />
+      <player seat="2" name="BareVil" chips="10000" dealer="0" win="350" bet="150" rebuy="0" addon="0" />
+    </players>
+  </general>
+  <round no="0">
+    <action no="1" player="BareHero" type="15" sum="25" />
+    <action no="2" player="BareVil" type="15" sum="25" />
+    <action no="3" player="BareHero" type="1" sum="100" />
+    <action no="4" player="BareVil" type="2" sum="200" />
+  </round>
+  <round no="1">
+    <cards type="Pocket" player="BareHero">HA DK</cards>
+    <cards type="Pocket" player="BareVil">X X</cards>
+    <action no="5" player="BareHero" type="0" sum="0" />
+  </round>
+</game>"#;
+        let parsed_bare = pd_parsers::parse_hand_auto(bare_mtt).unwrap();
+        assert_eq!(parsed_bare.format, pd_model::GameFormat::Mtt);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5085_v91_global_and_cabinet_eval_override_stale_v7_in_state_and_badges() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5085_v91_ov_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let api_key = "vyk_v5085_override_0123456789abcdef";
+        {
+            let mut gcfg = state.global_config.lock().unwrap();
+            gcfg.set_setting(SETTING_BULOCHKA_API_KEY, api_key).unwrap();
+        }
+        let scope_key = cabinet_scope_key(DEFAULT_BULOCHKA_BASE_URL, api_key, None);
+        let db_path = dir.join("ov.pddb");
+        let (_p, db_arc) = state.open_or_create_db(&db_path, true, true).unwrap();
+
+        let mk_hand = |hid: u64, cards: &str| -> String {
+            format!(
+                "PokerStars Hand #{hid}: Tournament #776611, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/15 14:00:00 UTC
+Table '776611 1' 6-max Seat #1 is the button
+Seat 1: HeroOv (20000 in chips)
+Seat 2: VilOv (20000 in chips)
+HeroOv: posts small blind 100
+VilOv: posts big blind 200
+*** HOLE CARDS ***
+Dealt to HeroOv [{cards}]
+HeroOv: folds
+Uncalled bet (100) returned to VilOv
+VilOv collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0"
+            )
+        };
+        let (canon, q) = crate::importer::process_hand_chunk(
+            vec![mk_hand(91001, "Ah Kd"), mk_hand(91002, "Qc Qd")],
+            true,
+            1,
+        );
+        let receipt = db_arc.write().unwrap().ingest_hands("ov.txt", canon, q).unwrap();
+        let uid1 = receipt.first_hand_uid.unwrap();
+        let uid2 = uid1 + 1;
+        let (hero_pid, dedup1, dedup2) = {
+            let db = db_arc.read().unwrap();
+            let pid = db.resolve_player_id(Room::PokerStars, "HeroOv").unwrap().unwrap();
+            let h1 = db.get_hand_by_uid(uid1).unwrap().unwrap();
+            let h2 = db.get_hand_by_uid(uid2).unwrap().unwrap();
+            (pid, h1.hand.dedup_key, h2.hand.dedup_key)
+        };
+
+        let make_payload = |hid: &str, src: &str, ver: u32, zone: &str, topic: &str, agree: Option<bool>| {
+            BulochkaEvalPayload {
+                hand_id: hid.into(),
+                source: src.into(),
+                model_ver: ver,
+                flag_key: None,
+                flag_keys: Vec::new(),
+                month: Some("2026-11".into()),
+                size_lo: vec![31.0],
+                size_hi: vec![44.0],
+                remote_room: Some("PokerStars".into()),
+                tournament_id: Some("776611".into()),
+                tournament_name: None,
+                tournament_buyin: None,
+                decisions: vec![BulochkaDecisionDto {
+                    street: "preflop".into(),
+                    pot_bb: 1.5,
+                    to_call_bb: 0.5,
+                    hero_action: "fold".into(),
+                    models_consensus: if zone == "ok" { "fold".into() } else { "raise".into() },
+                    zone: zone.into(),
+                    hero_dec_index: Some(0),
+                    hero_action_prob_avg: Some(if zone == "ok" { 0.85 } else { 0.04 }),
+                    topic: Some(topic.into()),
+                    decision: None,
+                    tournament_type: Some("mtt".into()),
+                    bounty: Some(false),
+                    agree,
+                    allin_eff: Some(ver >= TARGET_BULOCHKA_MODEL_VER),
+                    models: Vec::new(),
+                }],
+            }
+        };
+
+        // Hand 1: local `.pddb` has newer timestamp `updated_at = 5000`, but stale V7 (`model_ver = 7`);
+        // global store has older timestamp `updated_at = 2000`, but V9.1 (`model_ver = 91`, zone = "ok").
+        let v7_p1 = make_payload("91001", "vychitka", 7, "<10%", "OldV7", None);
+        let v91_p1 = make_payload("91001", "evaluate", 91, "ok", "NewV91", Some(true));
+        {
+            let mut rec1 = build_eval_record(uid1, hero_pid, &v7_p1).unwrap();
+            rec1.updated_at = 5000;
+            let mut rec2 = build_eval_record(uid2, hero_pid, &make_payload("91002", "vychitka", 7, "<10%", "OldCabV7", None)).unwrap();
+            rec2.updated_at = 5000;
+            let db = db_arc.read().unwrap();
+            db.upsert_bulochka_hand_eval(&rec1).unwrap();
+            db.upsert_bulochka_hand_eval(&rec2).unwrap();
+        }
+        {
+            let mut store = state.bulochka_cabinet.lock().unwrap();
+            store
+                .upsert_global_hand_eval(&BulochkaGlobalEvalRecord {
+                    eval_key: format!("ek_v91_{dedup1}"),
+                    dedup_key: dedup1,
+                    room_hand_id: "91001".into(),
+                    room: "PokerStars".into(),
+                    hero_nick: "HeroOv".into(),
+                    position: "SB".into(),
+                    hole_cards: "Ah Kd".into(),
+                    board_cards: String::new(),
+                    timestamp_utc: 1_794_751_200,
+                    net_bb: -0.5,
+                    source: "evaluate".into(),
+                    worst_zone: "ok".into(),
+                    primary_topic: "NewV91".into(),
+                    primary_street: "preflop".into(),
+                    hero_dec_index: 0,
+                    min_hero_prob: 0.85,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: serde_json::to_string(&v91_p1).unwrap(),
+                    raw_text: String::new(),
+                    source_db_path: String::new(),
+                    source_hand_uid: uid1,
+                    source_hero_pid: hero_pid,
+                    updated_at: 2000,
+                })
+                .unwrap();
+
+            let v91_cab = make_payload("91002", "vychitka", 91, "10-20%", "CabV91", Some(false));
+            store
+                .upsert_cabinet_mistakes(&[BulochkaCabinetMistakeRecord {
+                    scope_key: scope_key.clone(),
+                    remote_hand_id: "91002".into(),
+                    room_hand_id: "91002".into(),
+                    room: "PokerStars".into(),
+                    hero_nick: "HeroOv".into(),
+                    position: "SB".into(),
+                    hole_cards: "Qc Qd".into(),
+                    board_cards: String::new(),
+                    timestamp_utc: 1_794_751_200,
+                    net_bb: -0.5,
+                    worst_zone: "10-20%".into(),
+                    primary_topic: "CabV91".into(),
+                    primary_street: "preflop".into(),
+                    hero_dec_index: 0,
+                    min_hero_prob: 0.14,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: serde_json::to_string(&v91_cab).unwrap(),
+                    raw_text: String::new(),
+                    dedup_key: dedup2,
+                    updated_at: 2000,
+                }])
+                .unwrap();
+        }
+
+        let Json(st1) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid1),
+            Query(HandBulochkaQuery {
+                target_player_id: Some(hero_pid),
+                alias_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st1.eval_meta.as_ref().map(|m| m.primary_topic.as_str()), Some("NewV91"));
+        assert_eq!(st1.eval_meta.as_ref().map(|m| m.worst_zone.as_str()), Some("ok"));
+        assert_eq!(st1.eval.as_ref().map(|e| e.model_ver), Some(91));
+
+        let Json(st2) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid2),
+            Query(HandBulochkaQuery {
+                target_player_id: Some(hero_pid),
+                alias_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st2.eval_meta.as_ref().map(|m| m.primary_topic.as_str()), Some("CabV91"));
+        assert_eq!(st2.eval.as_ref().map(|e| e.model_ver), Some(91));
+
+        let Json(badges) = get_hand_badges(
+            State(state.clone()),
+            Json(BadgesRequest {
+                hand_uids: vec![uid1, uid2],
+                hero_player_id: Some(hero_pid),
+                alias_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let b1 = badges.badges.get(&uid1).expect("badge 1");
+        assert_eq!(b1.worst_zone, "ok");
+        assert_eq!(b1.primary_topic, "NewV91");
+        let b2 = badges.badges.get(&uid2).expect("badge 2");
+        assert_eq!(b2.worst_zone, "10-20%");
+        assert_eq!(b2.primary_topic, "CabV91");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5085_sync_cabinet_prunes_removed_v7_flag_and_hides_in_state() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let app = Router::new()
+            .route(
+                "/api/v1/cabinet",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "role": "street",
+                        "target": "PruneHero",
+                        "label": "PruneHero",
+                        "months": [
+                            { "month": "2026-11", "count_10": 0, "count_20": 0, "version_10": "", "version_20": "" }
+                        ],
+                        "evals_count": 0,
+                        "study_sets_count": 0
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/cabinet/evals",
+                get(|| async { axum::Json(serde_json::json!({ "items": [], "next_cursor": null })) }),
+            )
+            .route(
+                "/api/v1/cabinet/study-sets",
+                get(|| async { axum::Json(serde_json::json!({ "items": [] })) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5085_prune_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let api_key = "vyk_v5085_prune_0123456789abcdef";
+        {
+            let mut gcfg = state.global_config.lock().unwrap();
+            gcfg.set_setting(SETTING_BULOCHKA_API_KEY, api_key).unwrap();
+            gcfg.set_setting(SETTING_BULOCHKA_BASE_URL, &base_url).unwrap();
+        }
+        let db_dir = dir.join("prune.pddb");
+        let (_p, db_arc) = state.open_or_create_db(&db_dir, true, true).unwrap();
+        let hh = |hid: u64, c: &str| {
+            format!(
+                "PokerStars Hand #{hid}: Tournament #445566, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/20 12:00:00 UTC
+Table '445566 1' 6-max Seat #1 is the button
+Seat 1: PruneHero (20000 in chips)
+Seat 2: PruneVil (20000 in chips)
+PruneHero: posts small blind 100
+PruneVil: posts big blind 200
+*** HOLE CARDS ***
+Dealt to PruneHero [{c}]
+PruneHero: folds
+Uncalled bet (100) returned to PruneVil
+PruneVil collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0"
+            )
+        };
+        let (canon, q) = crate::importer::process_hand_chunk(vec![hh(92001, "As Kd"), hh(92002, "Ks Qd")], true, 1);
+        let receipt = db_arc.write().unwrap().ingest_hands("prune.txt", canon, q).unwrap();
+        let uid1 = receipt.first_hand_uid.unwrap();
+        let uid2 = uid1 + 1;
+        let hero_pid = db_arc
+            .read()
+            .unwrap()
+            .resolve_player_id(Room::PokerStars, "PruneHero")
+            .unwrap()
+            .unwrap();
+
+        let v7_payload = BulochkaEvalPayload {
+            hand_id: "92001".into(),
+            source: "vychitka".into(),
+            model_ver: 0,
+            flag_key: None,
+            flag_keys: Vec::new(),
+            month: Some("2026-11".into()),
+            size_lo: Vec::new(),
+            size_hi: Vec::new(),
+            remote_room: Some("PokerStars".into()),
+            tournament_id: Some("445566".into()),
+            tournament_name: None,
+            tournament_buyin: None,
+            decisions: vec![BulochkaDecisionDto {
+                street: "preflop".into(),
+                pot_bb: 1.5,
+                to_call_bb: 0.5,
+                hero_action: "fold".into(),
+                models_consensus: "raise".into(),
+                zone: "<10%".into(),
+                hero_dec_index: Some(0),
+                hero_action_prob_avg: Some(0.03),
+                topic: Some("OldV7Flag".into()),
+                decision: None,
+                tournament_type: Some("mtt".into()),
+                bounty: Some(false),
+                agree: None,
+                allin_eff: None,
+                models: Vec::new(),
+            }],
+        };
+        let mut r1 = build_eval_record(uid1, hero_pid, &v7_payload).unwrap();
+        r1.updated_at = 1000;
+        db_arc.read().unwrap().upsert_bulochka_hand_eval(&r1).unwrap();
+
+        // Seed global cabinet state so `sync_vychitka_cabinet` detects emptied month 2026-11
+        let scope_key = cabinet_scope_key(&base_url, api_key, None);
+        {
+            let store = state.bulochka_cabinet.lock().unwrap();
+            let mut prev = BulochkaCabinetState::default();
+            prev.supports_cabinet_api = true;
+            prev.month_versions.insert("2026-11".into(), "1:v7|0:".into());
+            prev.matched_hero_pids.push(hero_pid);
+            prev.matched_hero_nicks.push("PruneHero".into());
+            let _ = store.save_cabinet_state_json(&scope_key, &serde_json::to_string(&prev).unwrap());
+        }
+
+        let _ = sync_vychitka_cabinet(
+            State(state.clone()),
+            Json(SyncCabinetRequest::default()),
+        )
+        .await
+        .unwrap();
+
+        // Stale V7 row on uid1 was deleted from `.pddb` by `prune_stale_cabinet_hand_evals`
+        assert!(db_arc.read().unwrap().get_bulochka_hand_eval(uid1, Some(hero_pid)).unwrap().is_none());
+        let Json(st1) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid1),
+            Query(HandBulochkaQuery {
+                target_player_id: Some(hero_pid),
+                alias_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(st1.eval.is_none());
+        assert!(st1.eval_meta.is_none());
+
+        // Even if an orphaned V7 `.pddb` flag remains directly in `.pddb` with older `updated_at`,
+        // `get_hand_bulochka_state` hides it when synced cabinet is newer and has no match.
+        let mut r2 = build_eval_record(uid2, hero_pid, &v7_payload).unwrap();
+        r2.updated_at = 1000;
+        db_arc.read().unwrap().upsert_bulochka_hand_eval(&r2).unwrap();
+        let Json(st2) = get_hand_bulochka_state(
+            State(state.clone()),
+            AxumPath(uid2),
+            Query(HandBulochkaQuery {
+                target_player_id: Some(hero_pid),
+                alias_id: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(st2.eval.is_none(), "orphaned V7 flag must be hidden after newer cabinet sync");
+        assert!(st2.eval_meta.is_none());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5085_evaluate_upgrades_v7_sends_starting_stack_and_5xx_falls_back() {
+        use axum::extract::State as AxumState;
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        #[derive(Clone)]
+        struct EvalSrv {
+            return_500: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+            last_req: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        }
+        let srv_state = EvalSrv {
+            return_500: Arc::new(AtomicBool::new(true)),
+            calls: Arc::new(AtomicUsize::new(0)),
+            last_req: Arc::new(std::sync::Mutex::new(None)),
+        };
+        let app = Router::new()
+            .route(
+                "/api/v1/hands/evaluate",
+                post(
+                    |AxumState(st): AxumState<EvalSrv>, axum::Json(body): axum::Json<serde_json::Value>| async move {
+                        st.calls.fetch_add(1, Ordering::SeqCst);
+                        *st.last_req.lock().unwrap() = Some(body);
+                        if st.return_500.load(Ordering::SeqCst) {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "upstream oops").into_response();
+                        }
+                        axum::Json(serde_json::json!({
+                            "hand_id": "93002",
+                            "model_ver": 91,
+                            "charged": 1,
+                            "hands_left": 99,
+                            "eval_left": 10,
+                            "size_lo": [0.25, 0.45],
+                            "size_hi": [0.38, 0.65],
+                            "decisions": [{
+                                "street": "flop",
+                                "pot_bb": 5.5,
+                                "to_call_bb": 0.0,
+                                "hero_action": "check",
+                                "models_consensus": "raise",
+                                "zone": "ok",
+                                "hero_dec_index": 0,
+                                "hero_action_prob_avg": 0.32,
+                                "topic": "CBet",
+                                "tournament_type": "mtt",
+                                "bounty": false,
+                                "agree": false,
+                                "allinEff": true,
+                                "models": [
+                                    { "model": "Glum", "fold": 0.0, "check": 0.45, "call": 0.0, "raise": 0.40, "allin": 0.15, "bins": null },
+                                    { "model": "Arkadij-2y", "fold": 0.0, "check": 0.25, "call": 0.0, "raise": 0.55, "allin": 0.20, "bins": null },
+                                    { "model": "TylerRM", "fold": 0.0, "check": 0.25, "call": 0.0, "raise": 0.50, "allin": 0.25, "bins": null }
+                                ]
+                            }]
+                        }))
+                        .into_response()
+                    },
+                ),
+            )
+            .with_state(srv_state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5085_eval_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = crate::ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let api_key = "vyk_v5085_eval_0123456789abcdef";
+        {
+            let mut gcfg = state.global_config.lock().unwrap();
+            gcfg.set_setting(SETTING_BULOCHKA_API_KEY, api_key).unwrap();
+            gcfg.set_setting(SETTING_BULOCHKA_BASE_URL, &base_url).unwrap();
+        }
+        let db_dir = dir.join("eval.pddb");
+        let (_p, db_arc) = state.open_or_create_db(&db_dir, true, true).unwrap();
+
+        let h1_l1 = "\
+PokerStars Hand #93001: Tournament #887766, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/25 18:00:00 UTC
+Table '887766 1' 6-max Seat #1 is the button
+Seat 1: EvalHero (20000 in chips)
+Seat 2: EvalVil (20000 in chips)
+EvalHero: posts small blind 100
+EvalVil: posts big blind 200
+*** HOLE CARDS ***
+Dealt to EvalHero [As Kh]
+EvalHero: folds
+Uncalled bet (100) returned to EvalVil
+EvalVil collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0";
+        let h2_l8 = "\
+PokerStars Hand #93002: Tournament #887766, $10+$1 USD Hold'em No Limit - Level VIII (500/1000) - 2026/11/25 19:00:00 UTC
+Table '887766 1' 6-max Seat #1 is the button
+Seat 1: EvalHero (14500 in chips)
+Seat 2: EvalVil (25500 in chips)
+EvalHero: posts small blind 500
+EvalVil: posts big blind 1000
+*** HOLE CARDS ***
+Dealt to EvalHero [Ah Qc]
+EvalHero: raises 1200 to 2200
+EvalVil: calls 1200
+*** FLOP *** [Js 7d 2c]
+EvalVil: checks
+EvalHero: checks
+*** TURN *** [Js 7d 2c] [9s]
+EvalVil: checks
+EvalHero: checks
+*** RIVER *** [Js 7d 2c 9s] [4h]
+EvalVil: checks
+EvalHero: checks
+*** SHOW DOWN ***
+EvalVil: shows [Kd 8d] (high card King)
+EvalHero: shows [Ah Qc] (high card Ace)
+EvalHero collected 4400 from pot
+*** SUMMARY ***
+Total pot 4400 | Rake 0";
+        let (canon, q) = crate::importer::process_hand_chunk(vec![h1_l1.into(), h2_l8.into()], true, 1);
+        let receipt = db_arc.write().unwrap().ingest_hands("eval.txt", canon, q).unwrap();
+        let uid2 = receipt.first_hand_uid.unwrap() + 1;
+        let hero_pid = db_arc
+            .read()
+            .unwrap()
+            .resolve_player_id(Room::PokerStars, "EvalHero")
+            .unwrap()
+            .unwrap();
+
+        // Seed fresh (`evaluated_at = now`) V7 `evaluate` record in `.pddb`.
+        let v7_eval = BulochkaEvalPayload {
+            hand_id: "93002".into(),
+            source: "evaluate".into(),
+            model_ver: 7,
+            flag_key: None,
+            flag_keys: Vec::new(),
+            month: None,
+            size_lo: Vec::new(),
+            size_hi: Vec::new(),
+            remote_room: Some("PokerStars".into()),
+            tournament_id: Some("887766".into()),
+            tournament_name: None,
+            tournament_buyin: None,
+            decisions: vec![BulochkaDecisionDto {
+                street: "flop".into(),
+                pot_bb: 5.5,
+                to_call_bb: 0.0,
+                hero_action: "check".into(),
+                models_consensus: "raise".into(),
+                zone: "ok".into(),
+                hero_dec_index: Some(0),
+                hero_action_prob_avg: Some(0.30),
+                topic: Some("OldV7Eval".into()),
+                decision: None,
+                tournament_type: Some("mtt".into()),
+                bounty: Some(false),
+                agree: None,
+                allin_eff: None,
+                models: Vec::new(),
+            }],
+        };
+        let rec_v7 = build_eval_record(uid2, hero_pid, &v7_eval).unwrap();
+        db_arc.read().unwrap().upsert_bulochka_hand_eval(&rec_v7).unwrap();
+
+        // 1. Even with `force=false` and recent `evaluated_at`, V7 triggers upgrade -> sends starting_stack=20000 -> HTTP 500 falls back cleanly
+        let Ok(fb) = evaluate_hand_remote_and_save(
+            &state,
+            &db_arc,
+            &base_url,
+            api_key,
+            uid2,
+            Some(hero_pid),
+            None,
+            false,
+        )
+        .await
+        else {
+            panic!("5xx must fall back to stale V7");
+        };
+        assert!(fb.cached_locally);
+        assert_eq!(fb.charged, 0);
+        assert_eq!(fb.eval.model_ver, 7);
+        assert_eq!(srv_state.calls.load(Ordering::SeqCst), 1);
+        let req1 = srv_state.last_req.lock().unwrap().clone().unwrap();
+        assert_eq!(req1["starting_stack"].as_u64(), Some(20_000));
+
+        // 2. When server returns 200 V9.1, local cache upgrades cleanly and preserves `agree` + `allin_eff`
+        srv_state.return_500.store(false, Ordering::SeqCst);
+        let Ok(up) = evaluate_hand_remote_and_save(
+            &state,
+            &db_arc,
+            &base_url,
+            api_key,
+            uid2,
+            Some(hero_pid),
+            None,
+            false,
+        )
+        .await
+        else {
+            panic!("V9.1 upgrade succeeds");
+        };
+        assert!(!up.cached_locally);
+        assert_eq!(up.charged, 1);
+        assert_eq!(up.eval.model_ver, 91);
+        assert_eq!(up.eval.decisions[0].agree, Some(false));
+        assert_eq!(up.eval.decisions[0].allin_eff, Some(true));
+        assert_eq!(srv_state.calls.load(Ordering::SeqCst), 2);
+
+        // 3. Repeat call with `force=false` now serves V9.1 from local cache without hitting HTTP
+        let Ok(cached) = evaluate_hand_remote_and_save(
+            &state,
+            &db_arc,
+            &base_url,
+            api_key,
+            uid2,
+            Some(hero_pid),
+            None,
+            false,
+        )
+        .await
+        else {
+            panic!("V9.1 cached response");
+        };
+        assert!(cached.cached_locally);
+        assert_eq!(cached.eval.model_ver, 91);
+        assert_eq!(srv_state.calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5085_est_hands_200_1600_and_ask_split_consensus_prompt() {
+        assert_eq!(bulochka_est_hands(200 * 1000 + 256, true), 1000);
+        assert_eq!(bulochka_est_hands(200 * 1000 + 257, true), 1001);
+        assert_eq!(bulochka_est_hands(1600 * 1000, false), 1000);
+        assert_eq!(bulochka_est_hands(1600 * 1000 + 1, false), 1001);
+
+        let split_eval = BulochkaEvalPayload {
+            hand_id: "94001".into(),
+            source: "vychitka".into(),
+            model_ver: 91,
+            flag_key: None,
+            flag_keys: Vec::new(),
+            month: None,
+            size_lo: Vec::new(),
+            size_hi: Vec::new(),
+            remote_room: None,
+            tournament_id: None,
+            tournament_name: None,
+            tournament_buyin: None,
+            decisions: vec![BulochkaDecisionDto {
+                street: "flop".into(),
+                pot_bb: 8.0,
+                to_call_bb: 2.5,
+                hero_action: "fold".into(),
+                models_consensus: "allin".into(),
+                zone: "<10%".into(),
+                hero_dec_index: Some(0),
+                hero_action_prob_avg: Some(0.03),
+                topic: Some("vs CBet".into()),
+                decision: None,
+                tournament_type: Some("mtt".into()),
+                bounty: Some(false),
+                agree: Some(false),
+                allin_eff: Some(true),
+                models: vec![
+                    BulochkaModelVoteDto {
+                        model: "Glum".into(),
+                        fold: 0.05,
+                        check: 0.0,
+                        call: 0.10,
+                        raise: 0.65,
+                        allin: 0.20,
+                        raise_size_pot: None,
+                        bins: None,
+                    },
+                    BulochkaModelVoteDto {
+                        model: "Arkadij-2y".into(),
+                        fold: 0.04,
+                        check: 0.0,
+                        call: 0.06,
+                        raise: 0.20,
+                        allin: 0.70,
+                        raise_size_pot: None,
+                        bins: None,
+                    },
+                    BulochkaModelVoteDto {
+                        model: "TylerRM".into(),
+                        fold: 0.02,
+                        check: 0.0,
+                        call: 0.10,
+                        raise: 0.20,
+                        allin: 0.68,
+                        raise_size_pot: None,
+                        bins: None,
+                    },
+                ],
+            }],
+        };
+
+        let ru = build_ask_prompt("почему тут не пас?", "ru", Some(&split_eval), Some(0), "RAW_HH", false).unwrap();
+        assert!(ru.contains("Все три модели против этого хода"), "ru={ru}");
+        assert!(ru.contains("Glum: рейз 65 %"), "ru={ru}");
+        assert!(ru.contains("Arkadij-2y: олл-ин 70 %"), "ru={ru}");
+        assert!(ru.contains("TylerRM: олл-ин 68 %"), "ru={ru}");
+
+        let en = build_ask_prompt("why not fold?", "en", Some(&split_eval), Some(0), "RAW_HH", false).unwrap();
+        assert!(en.contains("All three models are against this move"), "en={en}");
+        assert!(en.contains("Glum: raise 65 %"), "en={en}");
+        assert!(en.contains("Arkadij-2y: all-in 70 %"), "en={en}");
+        assert!(en.contains("TylerRM: all-in 68 %"), "en={en}");
     }
 }

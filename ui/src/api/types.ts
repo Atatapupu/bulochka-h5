@@ -175,6 +175,7 @@ export interface DatabaseInfo {
   game_types?: GameTypeCountDto[];
   game_formats?: GameFormatCountDto[];
   summary_dirty?: boolean;
+  needs_formats_backfill?: boolean;
 }
 
 export interface SizingBucketsConfig {
@@ -2272,12 +2273,15 @@ export interface BulochkaDecisionDto {
   decision: string | null;
   tournament_type: string | null;
   bounty: boolean | null;
+  agree?: boolean | null;
+  allin_eff?: boolean | null;
   models: BulochkaModelVoteDto[];
 }
 
 export interface BulochkaEvalPayload {
   hand_id: string;
   source: 'evaluate' | 'vychitka' | string;
+  model_ver?: number;
   size_lo: number[];
   size_hi: number[];
   remote_room?: string | null;

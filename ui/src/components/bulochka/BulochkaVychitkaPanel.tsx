@@ -47,7 +47,9 @@ import {
   ModelBarsBlock,
   buildHeroDecisionStepMap,
   bulochkaActionLabel,
+  bulochkaConsensusDisplay,
   bulochkaStreetLabel,
+  findDecisionForCard,
   zoneCssClass,
 } from './BulochkaHandPanel';
 import { BulochkaLimitBar, BulochkaQuotaNotice } from './BulochkaQuotaBar';
@@ -2010,7 +2012,15 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                         <span className="faint">{bulochkaStreetLabel(m.primary_street, lang)}:</span>{' '}
                         <b>{bulochkaActionLabel(m.hero_action, lang)}</b>
                         <span className="faint"> → </span>
-                        <b style={{ color: 'var(--accent)' }}>{bulochkaActionLabel(m.models_consensus, lang)}</b>
+                        <b style={{ color: 'var(--accent)' }}>
+                          {
+                            bulochkaConsensusDisplay(
+                              findDecisionForCard(m.eval, m.hero_dec_index, m.primary_street),
+                              m.models_consensus,
+                              lang
+                            ).label
+                          }
+                        </b>
                       </span>
                       <span
                         className="num"

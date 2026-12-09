@@ -7058,6 +7058,7 @@ Total pot 125 | Rake 0";
         let eval1_payload = serde_json::json!({
             "hand_id": "9400001001",
             "source": "evaluate",
+            "model_ver": 91,
             "size_lo": [0.0, 0.308, 0.444, 0.767, 1.104],
             "size_hi": [0.308, 0.444, 0.767, 1.104, 9.99],
             "decisions": [
@@ -7080,6 +7081,7 @@ Total pot 125 | Rake 0";
         let eval2_payload = serde_json::json!({
             "hand_id": "9400001002",
             "source": "evaluate",
+            "model_ver": 91,
             "decisions": [
                 {
                     "street": "preflop",
@@ -16431,6 +16433,8 @@ Total pot $4.00 | Rake $0
                     .map(|(i, &f)| (dto::game_format_str(f).to_string(), (i + 1) as u64))
                     .collect(),
                 summary_dirty: false,
+                needs_formats_backfill: false,
+                schema_v: handlers_db::DB_SUMMARY_CACHE_SCHEMA_V,
             };
             let rt_dto = entry.to_dto();
             for (i, &f) in all_formats.iter().enumerate() {
@@ -17555,6 +17559,7 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         let eval_payload = BulochkaEvalPayload {
             hand_id: "8899001122".into(),
             source: "vychitka".into(),
+            model_ver: 0,
             remote_room: Some("PokerStars".into()),
             tournament_id: Some("771122".into()),
             tournament_name: Some("Bounty Test".into()),
@@ -17577,6 +17582,8 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
                 decision: None,
                 tournament_type: None,
                 bounty: None,
+                agree: None,
+                allin_eff: None,
                 models: Vec::new(),
             }],
         };

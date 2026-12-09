@@ -29,7 +29,9 @@ import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
   bulochkaActionLabel,
+  bulochkaConsensusDisplay,
   bulochkaStreetLabel,
+  findDecisionForCard,
   zoneCssClass,
 } from './BulochkaHandPanel';
 
@@ -1009,7 +1011,17 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                             <b>{bulochkaActionLabel(it.focus_hero_action, lang)}</b>
                             <span className="faint"> → </span>
                             <b style={{ color: 'var(--accent)' }}>
-                              {bulochkaActionLabel(it.focus_models_consensus, lang)}
+                              {
+                                bulochkaConsensusDisplay(
+                                  findDecisionForCard(
+                                    it.eval,
+                                    it.focus_dec_index,
+                                    (it.focus_street_matched && curSet?.focus_street) || it.primary_street
+                                  ),
+                                  it.focus_models_consensus,
+                                  lang
+                                ).label
+                              }
                             </b>
                           </span>
                           <span

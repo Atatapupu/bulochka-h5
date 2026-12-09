@@ -3487,6 +3487,14 @@ pub struct BulochkaBadgeRecord {
     pub has_ask: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BulochkaLocalBadgeRow {
+    pub badge: BulochkaBadgeRecord,
+    pub source: String,
+    pub updated_at: i64,
+    pub model_ver: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BulochkaStudySetRecord {
     pub set_id: String,
@@ -4058,6 +4066,96 @@ impl MetaStore {
         Ok(n > 0)
     }
 
+    /// Prune stale `source != 'evaluate'` cabinet Vychitka eval rows in this `.pddb` when synced
+    /// months are refreshed (e.g. V7 -> V9.1 model upgrades remove resolved flags). Never touches `'evaluate'`.
+    pub fn prune_stale_cabinet_hand_evals(
+        &self,
+        months: &[String],
+        hero_pids: &[u64],
+        keep_hand_uids: &HashSet<u64>,
+        full_prune: bool,
+    ) -> Result<usize> {
+        if !full_prune && months.is_empty() {
+            return Ok(0);
+        }
+        if hero_pids.is_empty() && full_prune {
+            return Ok(0);
+        }
+        #[derive(Deserialize)]
+        struct MonthOnly {
+            #[serde(default)]
+            month: Option<String>,
+        }
+        let month_set: HashSet<&str> = months
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut conn = self.conn();
+        let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+        let mut where_sql = String::from("source != 'evaluate'");
+        if !hero_pids.is_empty() {
+            let phs: Vec<String> = hero_pids
+                .iter()
+                .map(|&pid| {
+                    vals.push(rusqlite::types::Value::Integer(pid as i64));
+                    format!("?{}", vals.len())
+                })
+                .collect();
+            where_sql.push_str(&format!(" AND hero_player_id IN ({})", phs.join(",")));
+        }
+        let sql = format!(
+            "SELECT hand_uid, hero_player_id, payload_json
+             FROM bulochka_hand_evals
+             WHERE {where_sql}"
+        );
+        let to_delete: Vec<(i64, i64)> = {
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut del = Vec::new();
+            for row_res in rows {
+                let (uid_i64, pid_i64, payload_json) = row_res?;
+                let uid = uid_i64.max(0) as u64;
+                if keep_hand_uids.contains(&uid) {
+                    continue;
+                }
+                if full_prune {
+                    del.push((uid_i64, pid_i64));
+                } else if let Ok(parsed) = serde_json::from_str::<MonthOnly>(&payload_json) {
+                    if parsed
+                        .month
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|m| month_set.contains(m))
+                    {
+                        del.push((uid_i64, pid_i64));
+                    }
+                }
+            }
+            del
+        };
+        if to_delete.is_empty() {
+            return Ok(0);
+        }
+        let tx = conn.transaction()?;
+        {
+            let mut del_stmt = tx.prepare(
+                "DELETE FROM bulochka_hand_evals WHERE hand_uid = ?1 AND hero_player_id = ?2",
+            )?;
+            for &(uid_i64, pid_i64) in &to_delete {
+                del_stmt.execute(params![uid_i64, pid_i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(to_delete.len())
+    }
+
     pub fn get_bulochka_badges_for_hands(
         &self,
         hand_uids: &[u64],
@@ -4075,6 +4173,18 @@ impl MetaStore {
         hand_uids: &[u64],
         hero_player_ids: Option<&[u64]>,
     ) -> Result<Vec<BulochkaBadgeRecord>> {
+        Ok(self
+            .get_bulochka_badges_with_meta_for_hands_players(hand_uids, hero_player_ids)?
+            .into_iter()
+            .map(|r| r.badge)
+            .collect())
+    }
+
+    pub fn get_bulochka_badges_with_meta_for_hands_players(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<Vec<BulochkaLocalBadgeRow>> {
         if hand_uids.is_empty() {
             return Ok(Vec::new());
         }
@@ -4106,30 +4216,42 @@ impl MetaStore {
         let sql = format!(
             "SELECT e.hand_uid, e.hero_player_id, e.worst_zone, e.primary_topic,
                     e.primary_street, e.hero_dec_index, e.min_hero_prob, e.reviewed, e.starred,
-                    EXISTS(SELECT 1 FROM bulochka_hand_asks a WHERE a.hand_uid = e.hand_uid AND a.status = 'done') AS has_ask
+                    EXISTS(SELECT 1 FROM bulochka_hand_asks a WHERE a.hand_uid = e.hand_uid AND a.status = 'done') AS has_ask,
+                    e.source, e.updated_at, e.payload_json
              FROM bulochka_hand_evals e
              WHERE e.hand_uid IN ({placeholders}){hero_clause}"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                Ok(BulochkaBadgeRecord {
-                    hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
-                    hero_player_id: r.get::<_, i64>(1)?.max(0) as u64,
-                    worst_zone: r.get(2)?,
-                    primary_topic: r.get(3)?,
-                    primary_street: r.get(4)?,
-                    hero_dec_index: r.get::<_, i64>(5)?.max(0) as u32,
-                    min_hero_prob: r.get(6)?,
-                    reviewed: r.get::<_, i64>(7)? != 0,
-                    starred: r.get::<_, i64>(8)? != 0,
-                    has_ask: r.get::<_, i64>(9)? != 0,
+                let model_ver = r
+                    .get_ref(12)
+                    .ok()
+                    .and_then(|v| v.as_str().ok())
+                    .map(crate::bulochka_cabinet::extract_json_model_ver)
+                    .unwrap_or(0);
+                Ok(BulochkaLocalBadgeRow {
+                    badge: BulochkaBadgeRecord {
+                        hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
+                        hero_player_id: r.get::<_, i64>(1)?.max(0) as u64,
+                        worst_zone: r.get(2)?,
+                        primary_topic: r.get(3)?,
+                        primary_street: r.get(4)?,
+                        hero_dec_index: r.get::<_, i64>(5)?.max(0) as u32,
+                        min_hero_prob: r.get(6)?,
+                        reviewed: r.get::<_, i64>(7)? != 0,
+                        starred: r.get::<_, i64>(8)? != 0,
+                        has_ask: r.get::<_, i64>(9)? != 0,
+                    },
+                    source: r.get(10)?,
+                    updated_at: r.get(11)?,
+                    model_ver,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         // Also include hands that only have a completed Bulochka Ask thread (even without model eval).
-        let have: HashSet<u64> = rows.iter().map(|b| b.hand_uid).collect();
+        let have: HashSet<u64> = rows.iter().map(|b| b.badge.hand_uid).collect();
         let ask_sql = format!(
             "SELECT DISTINCT hand_uid, hero_player_id FROM bulochka_hand_asks
              WHERE hand_uid IN ({placeholders}) AND status = 'done'"
@@ -4143,17 +4265,22 @@ impl MetaStore {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for (uid, pid) in ask_rows {
             if !have.contains(&uid) {
-                rows.push(BulochkaBadgeRecord {
-                    hand_uid: uid,
-                    hero_player_id: pid,
-                    worst_zone: "ask".to_string(),
-                    primary_topic: String::new(),
-                    primary_street: String::new(),
-                    hero_dec_index: 0,
-                    min_hero_prob: 1.0,
-                    reviewed: false,
-                    starred: false,
-                    has_ask: true,
+                rows.push(BulochkaLocalBadgeRow {
+                    badge: BulochkaBadgeRecord {
+                        hand_uid: uid,
+                        hero_player_id: pid,
+                        worst_zone: "ask".to_string(),
+                        primary_topic: String::new(),
+                        primary_street: String::new(),
+                        hero_dec_index: 0,
+                        min_hero_prob: 1.0,
+                        reviewed: false,
+                        starred: false,
+                        has_ask: true,
+                    },
+                    source: String::new(),
+                    updated_at: 0,
+                    model_ver: 0,
                 });
             }
         }

@@ -95,6 +95,116 @@ export function bulochkaActionLabel(action: string, lang: 'ru' | 'en'): string {
   return action;
 }
 
+const BULOCHKA_ACTIONS = ['fold', 'check', 'call', 'raise', 'allin'] as const;
+
+export function bulochkaContextualActionLabel(
+  action: string,
+  toCallBb: number | null | undefined,
+  lang: 'ru' | 'en'
+): string {
+  const k = action.toLowerCase();
+  if ((k === 'raise' || k === 'bet') && toCallBb != null) {
+    if (toCallBb > 1e-6) return lang === 'en' ? 'Raise' : 'Рейз';
+    return lang === 'en' ? 'Bet' : 'Ставка';
+  }
+  return bulochkaActionLabel(action, lang);
+}
+
+export function computeDecisionConsensus(decision: BulochkaDecisionDto): {
+  isSplit: boolean;
+  topPair: [string, string] | null;
+  primary: string;
+} {
+  const models = decision.models ?? [];
+  if (models.length === 0) {
+    return {
+      isSplit: decision.agree === false,
+      topPair: null,
+      primary: decision.models_consensus,
+    };
+  }
+  const counts = new Map<string, number>();
+  const sums = new Map<string, number>();
+  for (const act of BULOCHKA_ACTIONS) {
+    sums.set(
+      act,
+      models.reduce((acc, m) => acc + modelProbForAction(m, act), 0)
+    );
+  }
+  for (const m of models) {
+    let bestAct: string = BULOCHKA_ACTIONS[0];
+    let bestVal = -1;
+    for (const act of BULOCHKA_ACTIONS) {
+      const v = modelProbForAction(m, act);
+      if (v > bestVal) {
+        bestVal = v;
+        bestAct = act;
+      }
+    }
+    counts.set(bestAct, (counts.get(bestAct) ?? 0) + 1);
+  }
+  const ordered = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (sums.get(b[0]) ?? 0) - (sums.get(a[0]) ?? 0))
+    .map(([act]) => act);
+  const isSplit = decision.agree === false || ordered.length > 1;
+  const topPair: [string, string] | null =
+    ordered.length > 1 ? [ordered[0], ordered[1]] : null;
+  return {
+    isSplit,
+    topPair,
+    primary: ordered[0] ?? decision.models_consensus,
+  };
+}
+
+export function bulochkaConsensusDisplay(
+  decision: BulochkaDecisionDto | null | undefined,
+  fallbackConsensus: string,
+  lang: 'ru' | 'en'
+): { label: string; isSplit: boolean; topPair: [string, string] | null } {
+  if (!decision) {
+    return {
+      label: bulochkaActionLabel(fallbackConsensus, lang),
+      isSplit: false,
+      topPair: null,
+    };
+  }
+  const info = computeDecisionConsensus(decision);
+  if (info.isSplit && info.topPair) {
+    return {
+      label: `${bulochkaContextualActionLabel(info.topPair[0], decision.to_call_bb, lang)} / ${bulochkaContextualActionLabel(info.topPair[1], decision.to_call_bb, lang)}`,
+      isSplit: true,
+      topPair: info.topPair,
+    };
+  }
+  return {
+    label: bulochkaContextualActionLabel(info.primary, decision.to_call_bb, lang),
+    isSplit: info.isSplit,
+    topPair: null,
+  };
+}
+
+export function findDecisionForCard(
+  evalPayload: BulochkaEvalPayload | null | undefined,
+  decIdx?: number,
+  street?: string
+): BulochkaDecisionDto | null {
+  const decs = evalPayload?.decisions;
+  if (!decs || decs.length === 0) return null;
+  if (decIdx != null) {
+    const exact = decs.find((d) => d.hero_dec_index === decIdx);
+    if (exact) return exact;
+  }
+  const zoneOrder = (z: string) => (z === '<10%' ? 0 : z === '10-20%' ? 1 : 2);
+  if (street) {
+    const normStreet = street.toLowerCase();
+    const onStreet = decs.filter((d) => (d.street || '').toLowerCase() === normStreet);
+    if (onStreet.length > 0) {
+      return [...onStreet].sort((a, b) => zoneOrder(a.zone) - zoneOrder(b.zone))[0];
+    }
+  }
+  return [...decs].sort((a, b) => zoneOrder(a.zone) - zoneOrder(b.zone))[0];
+}
+
 export function bulochkaStreetLabel(street: string, lang: 'ru' | 'en'): string {
   const k = street.toLowerCase();
   if (lang === 'en') {
@@ -760,7 +870,15 @@ export const ModelBarsBlock: React.FC<{
   lang: 'ru' | 'en';
 }> = ({ decision, sizeLo = [], sizeHi = [], hand, heroStepMap, lang }) => {
   const { tr } = useI18n();
-  const consProbs = decision.models.map((m) => modelProbForAction(m, decision.models_consensus));
+  const consInfo = useMemo(() => computeDecisionConsensus(decision), [decision]);
+  const consDisp = useMemo(
+    () => bulochkaConsensusDisplay(decision, decision.models_consensus, lang),
+    [decision, lang]
+  );
+  const heroProbs = decision.models.map((m) => modelProbForAction(m, decision.hero_action));
+  const minHeroP = heroProbs.length ? Math.round(Math.min(...heroProbs) * 100) : 0;
+  const maxHeroP = heroProbs.length ? Math.round(Math.max(...heroProbs) * 100) : 0;
+  const consProbs = decision.models.map((m) => modelProbForAction(m, consInfo.primary));
   const minP = consProbs.length ? Math.round(Math.min(...consProbs) * 100) : 0;
   const maxP = consProbs.length ? Math.round(Math.max(...consProbs) * 100) : 0;
 
@@ -770,7 +888,8 @@ export const ModelBarsBlock: React.FC<{
   );
 
   // Vychitka-canonical 5 sizing buckets strictly ordered smallest -> largest,
-  // normalized across raise/bet bins only (`bins.slice(3, -1)` — NEVER mixes Check/Call/Fold!).
+  // showing absolute share (%) across the whole decision (`bins.slice(3, -1)`),
+  // skipping bins absorbed into all-in when `allin_eff` is set and adding an `All-in` bottom row.
   const sizingTable = useMemo(() => {
     const n = Math.min(sizeLo.length, sizeHi.length);
     if (n === 0) return null;
@@ -791,6 +910,11 @@ export const ModelBarsBlock: React.FC<{
         ? Math.max(szCtx.minRaiseBb, szCtx.selfPutBb + szCtx.toCallBb + f * (szCtx.potBb + szCtx.toCallBb))
         : f * szCtx.potBb;
     const toBb = (f: number) => Math.min(toRawBb(f), szCtx.effBb);
+    const skipAllinEffBin = (midVal: number) =>
+      Boolean(decision.allin_eff) &&
+      Number.isFinite(szCtx.effBb) &&
+      szCtx.potBb > 1e-6 &&
+      toRawBb(midVal) >= szCtx.effBb - 1 - 1e-9;
 
     // Clip groups above effective stack (exact `sizeCols` rule from Vychitka)
     let cutIdx = VY_SIZE_GROUPS.length - 1;
@@ -812,29 +936,37 @@ export const ModelBarsBlock: React.FC<{
       mids[i] = Math.sqrt(Math.max(sizeLo[i], 1e-3) * Math.max(sizeHi[i], 1e-3));
     }
 
-    // For each model, compute conditional share (%) in each of the ordered buckets
-    const modelBuckets: number[][] = perModelRaiseBins.map((r) => {
-      const tot = r.reduce((a, b) => a + b, 0);
-      return cols.map((col) => {
-        if (tot <= 0) return 0;
+    // Absolute share (%) across the whole decision (`sizeBucketsAbs` parity)
+    const modelBuckets: number[][] = perModelRaiseBins.map((r) =>
+      cols.map((col) => {
         let sum = 0;
         for (let i = 0; i < r.length; i++) {
-          if (mids[i] >= col.lo && mids[i] < col.hi) sum += r[i];
+          const midVal = mids[i];
+          if (midVal >= col.lo && midVal < col.hi) {
+            if (skipAllinEffBin(midVal)) continue;
+            sum += r[i];
+          }
         }
-        return (sum / tot) * 100;
-      });
-    });
+        return sum * 100;
+      })
+    );
 
-    const modelPeakIdx = modelBuckets.map((bk) => {
+    const showAllin = decision.models.some((m) => (m.allin || 0) >= 0.005);
+    const allinVals = decision.models.map((m) => (m.allin || 0) * 100);
+    const perModelAllRows: number[][] = decision.models.map((_, mi) =>
+      showAllin ? [...modelBuckets[mi], allinVals[mi]] : modelBuckets[mi]
+    );
+
+    const modelPeakIdx = perModelAllRows.map((vals) => {
       let bestIdx = -1;
       let bestVal = 0;
-      bk.forEach((v, idx) => {
+      vals.forEach((v, idx) => {
         if (v > bestVal) {
           bestVal = v;
           bestIdx = idx;
         }
       });
-      return bestVal >= 1 ? bestIdx : -1;
+      return bestVal >= 0.5 ? bestIdx : -1;
     });
 
     const showBb = !szCtx.isPotPct && szCtx.potBb > 1e-6;
@@ -879,18 +1011,28 @@ export const ModelBarsBlock: React.FC<{
       };
     });
 
-    const title = szCtx.isRaise
-      ? showBb
-        ? tr('Если рейзит — до скольких', 'If raising — raise to')
-        : tr('Если рейзит — размер (% банка)', 'If raising — size (% pot)')
-      : szCtx.isPotPct
-        ? tr('Если ставит — размер (% банка)', 'If betting — size (% pot)')
-        : showBb
-          ? tr('Если ставит — какой размер', 'If betting — bet size')
-          : tr('Если ставит — размер (% банка)', 'If betting — size (% pot)');
+    const aiRow = showAllin
+      ? {
+          name: tr('Олл-ин', 'All-in'),
+          sub:
+            Number.isFinite(szCtx.effBb) && szCtx.effBb > 0
+              ? !showBb && szCtx.potBb > 1e-6
+                ? `${Math.round((szCtx.effBb / szCtx.potBb) * 100)}%`
+                : `${fmtBbCompact(szCtx.effBb)} bb`
+              : '',
+          vals: allinVals,
+          isPeak: modelPeakIdx.map((pIdx) => pIdx === cols.length),
+        }
+      : null;
 
-    return { title, rows };
-  }, [decision.models, decision.street, sizeLo, sizeHi, szCtx, lang, tr]);
+    const title = szCtx.isRaise
+      ? tr('Рейзы по размеру', 'Raise sizing')
+      : szCtx.isPotPct
+        ? tr('Ставки по размеру, % банка', 'Bet sizing, % of pot')
+        : tr('Ставки по размеру', 'Bet sizing');
+
+    return { title, rows, aiRow };
+  }, [decision.models, decision.street, decision.allin_eff, sizeLo, sizeHi, szCtx, lang, tr]);
 
   const segmentsFor = (m: BulochkaModelVoteDto) => [
     { key: 'fold', label: tr('Пас', 'Fold'), pct: m.fold * 100 },
@@ -905,14 +1047,25 @@ export const ModelBarsBlock: React.FC<{
       <div className="bul-verdict">
         <div>
           <span className="faint">{tr('Ты:', 'You:')} </span>
-          <b>{bulochkaActionLabel(decision.hero_action, lang)}</b>
-          <span className="faint"> · {tr('Модели за', 'Models prefer')} </span>
-          <b style={{ color: 'var(--accent)' }}>
-            {bulochkaActionLabel(decision.models_consensus, lang)}
-          </b>{' '}
-          <span className="dim">
-            ({minP === maxP ? `${maxP}%` : `${minP}–${maxP}%`})
-          </span>
+          <b>{bulochkaContextualActionLabel(decision.hero_action, decision.to_call_bb, lang)}</b>
+          {consDisp.isSplit && consDisp.topPair ? (
+            <>
+              <span className="faint"> · {tr('Модели:', 'Models:')} </span>
+              <b style={{ color: 'var(--accent)' }}>{consDisp.label}</b>{' '}
+              <span className="dim">
+                ({tr('твой', 'yours')}{' '}
+                {minHeroP === maxHeroP ? `${maxHeroP}%` : `${minHeroP}–${maxHeroP}%`})
+              </span>
+            </>
+          ) : (
+            <>
+              <span className="faint"> · {tr('Модели за', 'Models prefer')} </span>
+              <b style={{ color: 'var(--accent)' }}>{consDisp.label}</b>{' '}
+              <span className="dim">
+                ({minP === maxP ? `${maxP}%` : `${minP}–${maxP}%`})
+              </span>
+            </>
+          )}
         </div>
         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
           {decision.topic ? <span className="pd-badge">{decision.topic}</span> : null}
@@ -994,6 +1147,21 @@ export const ModelBarsBlock: React.FC<{
                   ))}
                 </tr>
               ))}
+              {sizingTable.aiRow ? (
+                <tr className="bul-szt-ai-row">
+                  <td>
+                    <span className="bul-szt-ai-name">{sizingTable.aiRow.name}</span>
+                    {sizingTable.aiRow.sub ? (
+                      <span className="bul-szt-range">{sizingTable.aiRow.sub}</span>
+                    ) : null}
+                  </td>
+                  {sizingTable.aiRow.vals.map((v, mi) => (
+                    <td key={mi} className={sizingTable.aiRow?.isPeak[mi] ? 'bul-szt-cell-peak-ai' : undefined}>
+                      {v >= 0.5 ? `${Math.round(v)}%` : '·'}
+                    </td>
+                  ))}
+                </tr>
+              ) : null}
             </tbody>
           </table>
         </div>

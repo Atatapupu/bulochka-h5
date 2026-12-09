@@ -377,6 +377,20 @@
   font-weight: 700;
 }
 
+.bul-szt-cell-peak-ai {
+  color: var(--a-allin);
+  font-weight: 700;
+}
+
+.bul-szt-ai-row td {
+  border-top: 1px solid var(--line-strong, var(--line));
+}
+
+.bul-szt-ai-name {
+  color: var(--a-allin);
+  font-weight: 600;
+}
+
 .bul-szt-name {
   color: var(--text);
   font-weight: 550;

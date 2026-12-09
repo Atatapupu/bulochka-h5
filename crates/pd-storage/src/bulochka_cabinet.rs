@@ -335,6 +335,8 @@ pub struct GlobalEvalBadgeRow {
     pub min_hero_prob: f64,
     pub reviewed: bool,
     pub starred: bool,
+    pub updated_at: i64,
+    pub model_ver: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -350,6 +352,28 @@ pub struct CabinetMistakeBadgeRow {
     pub reviewed: bool,
     pub starred: bool,
     pub has_ask: bool,
+    pub updated_at: i64,
+    pub model_ver: u32,
+}
+
+pub(crate) fn extract_json_model_ver(json: &str) -> u32 {
+    let bytes = json.as_bytes();
+    let needle = b"\"model_ver\"";
+    let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) else {
+        return 0;
+    };
+    let mut i = pos + needle.len();
+    while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b':') {
+        i += 1;
+    }
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == start {
+        return 0;
+    }
+    json[start..i].parse::<u32>().unwrap_or(0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1210,7 +1234,8 @@ impl BulochkaCabinetStore {
                         WHERE a.scope_key = m.scope_key
                           AND a.remote_hand_id = m.remote_hand_id
                           AND a.status = 'done'
-                    ) AS has_ask
+                    ) AS has_ask,
+                    m.updated_at, m.payload_json
              FROM cabinet_mistakes m
              WHERE m.scope_key = ?1 AND m.dedup_key IN ({})
              ORDER BY m.updated_at DESC",
@@ -1219,6 +1244,12 @@ impl BulochkaCabinetStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                let model_ver = r
+                    .get_ref(12)
+                    .ok()
+                    .and_then(|v| v.as_str().ok())
+                    .map(extract_json_model_ver)
+                    .unwrap_or(0);
                 Ok(CabinetMistakeBadgeRow {
                     dedup_key: r.get::<_, i64>(0)? as u64,
                     remote_hand_id: r.get(1)?,
@@ -1231,6 +1262,8 @@ impl BulochkaCabinetStore {
                     reviewed: r.get::<_, i64>(8)? != 0,
                     starred: r.get::<_, i64>(9)? != 0,
                     has_ask: r.get::<_, i64>(10)? != 0,
+                    updated_at: r.get(11)?,
+                    model_ver,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1906,7 +1939,8 @@ impl BulochkaCabinetStore {
             .collect();
         let sql = format!(
             "SELECT dedup_key, hero_nick, source, worst_zone, primary_topic,
-                    primary_street, hero_dec_index, min_hero_prob, reviewed, starred
+                    primary_street, hero_dec_index, min_hero_prob, reviewed, starred,
+                    updated_at, payload_json
              FROM global_hand_evals
              WHERE dedup_key IN ({})
              ORDER BY (source = 'evaluate') DESC, updated_at DESC",
@@ -1915,6 +1949,12 @@ impl BulochkaCabinetStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
+                let model_ver = r
+                    .get_ref(11)
+                    .ok()
+                    .and_then(|v| v.as_str().ok())
+                    .map(extract_json_model_ver)
+                    .unwrap_or(0);
                 Ok(GlobalEvalBadgeRow {
                     dedup_key: r.get::<_, i64>(0)? as u64,
                     hero_nick: r.get(1)?,
@@ -1926,6 +1966,8 @@ impl BulochkaCabinetStore {
                     min_hero_prob: r.get(7)?,
                     reviewed: r.get::<_, i64>(8)? != 0,
                     starred: r.get::<_, i64>(9)? != 0,
+                    updated_at: r.get(10)?,
+                    model_ver,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;

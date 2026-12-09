@@ -1367,7 +1367,12 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     : null;
               const optimalSegments = Math.max(1, Math.ceil(db.total_hands / 500_000));
               const needsCompaction =
-                db.tombstoned_hands > 0 || db.active_segments > optimalSegments + 1;
+                db.tombstoned_hands > 0 ||
+                (db.active_segments >= 12 &&
+                  (db.active_segments >= optimalSegments * 2 ||
+                    db.active_segments >= optimalSegments + 20));
+              const needsFormatsBackfill =
+                Boolean(db.needs_formats_backfill) && db.total_hands > 0;
               const compactBtnLabel =
                 db.tombstoned_hands > 0
                   ? tr(`Компакция (−${fmtInt(db.tombstoned_hands)} отк.)`, `Compact (−${fmtInt(db.tombstoned_hands)} purged)`)
@@ -1454,7 +1459,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                       </button>
                     </div>
                   ) : null}
-                  {!db.is_active || needsCompaction || (db.is_active && db.total_hands > 0) ? (
+                  {!db.is_active || needsCompaction || (db.is_active && needsFormatsBackfill) ? (
                     <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2, justifyContent: 'space-between', alignItems: 'center' }}>
                       {!db.is_active ? (
                         <>
@@ -1503,7 +1508,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                                   : compactBtnLabel}
                             </button>
                           ) : null}
-                          {db.total_hands > 0 ? (
+                          {needsFormatsBackfill ? (
                             <button
                               type="button"
                               className="pd-btn sm"

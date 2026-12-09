@@ -154,6 +154,7 @@ pub struct DatabaseInfoDto {
     pub game_types: Vec<GameTypeCountDto>,
     pub game_formats: Vec<GameFormatCountDto>,
     pub summary_dirty: bool,
+    pub needs_formats_backfill: bool,
 }
 
 fn count_db_game_types_and_formats(
@@ -285,6 +286,7 @@ fn summarize_db(db: &Database, path: &Path, is_active: bool) -> ApiResult<Databa
         game_types,
         game_formats,
         summary_dirty: db.is_summary_dirty(),
+        needs_formats_backfill: db.needs_formats_buyins_backfill(),
     })
 }
 
@@ -369,8 +371,11 @@ fn summarize_lightweight_db(
         game_types,
         game_formats,
         summary_dirty: lw.summary_dirty,
+        needs_formats_backfill: lw.needs_formats_backfill,
     }
 }
+
+pub(crate) const DB_SUMMARY_CACHE_SCHEMA_V: u32 = 2;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PersistedDbSummaryEntry {
@@ -397,6 +402,10 @@ pub(crate) struct PersistedDbSummaryEntry {
     pub game_formats: Vec<(String, u64)>,
     #[serde(default)]
     pub summary_dirty: bool,
+    #[serde(default)]
+    pub needs_formats_backfill: bool,
+    #[serde(default)]
+    pub schema_v: u32,
 }
 
 fn game_type_static_str(s: &str) -> &'static str {
@@ -458,6 +467,8 @@ impl PersistedDbSummaryEntry {
                 .map(|f| (f.game_format.to_string(), f.count))
                 .collect(),
             summary_dirty: d.summary_dirty,
+            needs_formats_backfill: d.needs_formats_backfill,
+            schema_v: DB_SUMMARY_CACHE_SCHEMA_V,
         }
     }
 
@@ -499,6 +510,7 @@ impl PersistedDbSummaryEntry {
                 })
                 .collect(),
             summary_dirty: self.summary_dirty,
+            needs_formats_backfill: self.needs_formats_backfill,
         }
     }
 }
@@ -558,9 +570,11 @@ pub async fn list_databases(
             let key = db_path_key(&p);
             let stamp = db_dir_stamp(&p);
             if persisted_cache.get(&key).is_none_or(|e| {
-                e.stamp != stamp
+                e.schema_v != DB_SUMMARY_CACHE_SCHEMA_V
+                    || e.stamp != stamp
                     || e.total_hands != dto.total_hands
                     || e.summary_dirty != dto.summary_dirty
+                    || e.needs_formats_backfill != dto.needs_formats_backfill
             }) {
                 persisted_cache.insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
                 persisted_dirty = true;
@@ -586,7 +600,10 @@ pub async fn list_databases(
                 by_key.insert(key, dto);
                 continue;
             }
-            if let Some(entry) = persisted_cache.get(&key).filter(|e| e.stamp == stamp) {
+            if let Some(entry) = persisted_cache
+                .get(&key)
+                .filter(|e| e.schema_v == DB_SUMMARY_CACHE_SCHEMA_V && e.stamp == stamp)
+            {
                 let dto = entry.to_dto();
                 state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
                 by_key.insert(key, dto);
@@ -4274,5 +4291,99 @@ mod tests_v5078 {
         let val: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(val["stat_id"], "s_two");
         assert!(val["expression"]["id"].is_null(), "null expression.id must stay null: {val}");
+    }
+}
+
+#[cfg(test)]
+mod tests_v5085 {
+    use super::{backfill_formats_buyins, list_databases};
+    use crate::state::{AppState, ServerConfig};
+    use axum::extract::State;
+    use axum::Json;
+    use pd_storage::DbManifest;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn v5085_backfill_formats_buyins_clears_needs_flag_in_list_databases() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5085_srv_bf_{}_{}",
+            std::process::id(),
+            ts
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let db_dir = dir.join("legacy_tourney.pddb");
+        {
+            let (_p, db_arc) = state.open_or_create_db(&db_dir, true, true).unwrap();
+            let mtt_hh = "\
+PokerStars Hand #950001: Tournament #112233, $10+$1 USD Hold'em No Limit - Level I (100/200) - 2026/11/20 12:00:00 UTC
+Table '112233 1' 6-max Seat #1 is the button
+Seat 1: BfHero (20000 in chips)
+Seat 2: BfVil (20000 in chips)
+BfHero: posts small blind 100
+BfVil: posts big blind 200
+*** HOLE CARDS ***
+Dealt to BfHero [As Kd]
+BfHero: folds
+Uncalled bet (100) returned to BfVil
+BfVil collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0";
+            let (canon, q) = crate::importer::process_hand_chunk(vec![mtt_hh.into()], true, 1);
+            db_arc.write().unwrap().ingest_hands("bf.txt", canon, q).unwrap();
+        }
+
+        // Reopen with legacy manifest (`header_backfill_version = 0`)
+        let cfg_reload = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let manifest_path = db_dir.join("manifest.json");
+        let mut legacy_m: DbManifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        legacy_m.header_backfill_version = 0;
+        std::fs::write(&manifest_path, serde_json::to_string_pretty(&legacy_m).unwrap()).unwrap();
+
+        let state2 =
+            AppState::new_with_config_path(cfg_reload, dir.join("config.sqlite")).unwrap();
+        let _ = state2.open_or_create_db(&db_dir, true, false).unwrap();
+
+        let Json(before) = list_databases(State(state2.clone())).await.unwrap();
+        let cur_before = before
+            .databases
+            .iter()
+            .find(|d| d.is_active)
+            .expect("active db before backfill");
+        assert!(cur_before.needs_formats_backfill, "legacy tournament DB must show backfill flag");
+
+        let Json(res) = backfill_formats_buyins(State(state2.clone())).await.unwrap();
+        assert!(res.ok);
+
+        let Json(after) = list_databases(State(state2.clone())).await.unwrap();
+        let cur_after = after
+            .databases
+            .iter()
+            .find(|d| d.is_active)
+            .expect("active db after backfill");
+        assert!(!cur_after.needs_formats_backfill, "backfill flag must clear after backfill runs");
+
+        let _ = Arc::strong_count(&state2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
