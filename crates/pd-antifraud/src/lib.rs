@@ -1535,5 +1535,51 @@ mod tests {
         assert_eq!(pool_rep.tournaments_count, 3);
         assert_eq!(pool_rep.cev_per_game, None);
         assert!(!pool_rep.stack_brackets.is_empty());
+
+        // SPN-104: 4-max spin hands populate `four_way` without polluting `three_way`
+        assert_eq!(rep.four_way.hands, 0);
+        assert_eq!(pool_rep.four_way.hands, 0);
+        let h_gg_4max = mk_spin(
+            "SG4001",
+            "GG400",
+            Room::GGPoker,
+            1_750_000_300,
+            vec![
+                seat_p(1, "VillBtn", 500, false, ""),
+                seat_p(2, "VillSb", 500, false, ""),
+                seat_p(3, "VillBb", 500, false, ""),
+                seat_p(4, "HeroSpin", 500, true, "As Ks"),
+            ],
+            vec![
+                RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+                RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                raise_ev(4, Street::Preflop, bb * 2),
+                RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                RawEvent::simple(4, Street::Preflop, ActionKind::UncalledReturn, bb),
+                RawEvent::simple(4, Street::Preflop, ActionKind::Collect, (bb * 5) / 2),
+            ],
+            5000,
+            Currency::Usd,
+        );
+        db.ingest_hands("spin_4max_test", vec![h_gg_4max], Vec::new()).unwrap();
+        let rep4 = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(hero_id),
+            "HeroSpin".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(rep4.four_way.hands, 1);
+        assert_eq!(rep4.three_way.hands, 2);
+        assert_eq!(rep4.hu.hands, 1);
+        assert!(
+            rep4.stack_brackets.iter().any(|r| r.table_state == "4max" && r.position == "CO" && r.opps == 1),
+            "expected 4max CO bracket row, got: {:?}",
+            rep4.stack_brackets
+        );
     }
 }

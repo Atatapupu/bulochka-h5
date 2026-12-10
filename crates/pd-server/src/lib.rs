@@ -3893,6 +3893,7 @@ Seat 3: DecoyThree (big blind) folded before Flop
 
             // Shut down Session 1 completely (simulates closing Hand2Note 5 window!)
             srv_handle.abort();
+            let _ = srv_handle.await;
         }
 
         // --- SESSION 2 (FULL RESTART on SAME config.sqlite!): verify alias, last_subject, cross-DB & multi-room Vychitka! ---
@@ -4078,6 +4079,7 @@ Seat 3: DecoyThree (big blind) folded before Flop
             assert_eq!(exp.json()["aliases_count"], 1);
 
             srv_handle.abort();
+            let _ = srv_handle.await;
         }
 
         // --- SESSION 3: Fresh machine (`config_fresh.sqlite`) imports `.pdpack.json` -> alias transfers intact! ---
@@ -4123,6 +4125,7 @@ Seat 3: DecoyThree (big blind) folded before Flop
             assert_eq!(restored["aliases"][0]["total_hands"], 2);
 
             srv_handle.abort();
+            let _ = srv_handle.await;
         }
 
         mock_handle.abort();
@@ -13795,7 +13798,7 @@ Total pot 200 | Rake 0
             seed_db.ingest_hands("legacy_seed", vec![ch], vec![]).unwrap();
         }
 
-        let (addr, _srv_handle) = spawn_test_server(None, cfg_path).await;
+        let (addr, srv_handle) = spawn_test_server(None, cfg_path.clone()).await;
         let open_db = http_request(
             addr,
             "POST",
@@ -13943,7 +13946,10 @@ Seat 3: VillBB (big blind) folded on the River
         let cands = crate::handlers_bulochka::candidate_dedup_keys_for_remote_hand(Some("GGPoker"), "6731547244");
         assert!(cands.contains(&pd_model::compute_hand_dedup_key(pd_model::Room::GGPoker, "TM6731547244")));
 
-        // Verify failed zero-charge upload auto-releases hands in get_bulochka_sent_hand_uids + delete_bulochka_sent_hands_for_upload
+        // Shut down server briefly so CLI/direct DB write is not blocked by active `.write.lock` (FFI-103),
+        // then verify failed zero-charge upload auto-releases hands in get_bulochka_sent_hand_uids + delete_bulochka_sent_hands_for_upload
+        srv_handle.abort();
+        let _ = srv_handle.await;
         {
             let rw = pd_storage::Database::open_or_create(&db_dir).unwrap();
             rw.upsert_bulochka_upload(&pd_storage::BulochkaUploadRecord {
@@ -13968,6 +13974,20 @@ Seat 3: VillBB (big blind) folded on the River
             assert!(!sent.contains(&uids[1]), "errored zero-charge upload must not lock hands");
             assert_eq!(rw.delete_bulochka_sent_hands_for_upload("err_up_1").unwrap(), 1);
         }
+
+        let (addr, srv_handle2) = spawn_test_server(None, cfg_path).await;
+        let reopen_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_dir.display().to_string(),
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(reopen_db.status, 200);
 
         // Verify legacy 2-page starter popup auto-upgrades to clean 2-page Starter Demo (48 core stats, no legacy overlaps)
         let pops = http_request(addr, "GET", "/api/popups", None).await;
@@ -14009,6 +14029,8 @@ Seat 3: VillBB (big blind) folded on the River
         let upd = http_request(addr, "PUT", &format!("/api/popups/{starter_id}"), Some(&upd_payload)).await;
         assert_eq!(upd.status, 200);
         assert_eq!(upd.json()["popup"]["source"], "custom");
+        srv_handle2.abort();
+        let _ = srv_handle2.await;
     }
 
     #[tokio::test]
@@ -14961,7 +14983,7 @@ Total pot 100 | Rake 0
         };
 
         {
-            let (addr, _srv) = spawn_test_server(None, cfg_path.clone()).await;
+            let (addr, srv) = spawn_test_server(None, cfg_path.clone()).await;
             let open_db = http_request(
                 addr,
                 "POST",
@@ -15064,11 +15086,13 @@ Total pot 100 | Rake 0
             assert_eq!(rj["count"], 1);
             assert_eq!(rj["missing"], 0);
             assert!(rj["text"].as_str().unwrap().contains("TM770001"));
+            srv.abort();
+            let _ = srv.await;
         }
 
         // Reopen fresh server against the exact same .pddb -> verify persistence across restart
         {
-            let (addr2, _srv2) = spawn_test_server(None, cfg_path).await;
+            let (addr2, srv2) = spawn_test_server(None, cfg_path).await;
             let open_db2 = http_request(
                 addr2,
                 "POST",
@@ -15102,6 +15126,8 @@ Total pot 100 | Rake 0
             assert_eq!(clr.status, 200);
             assert_eq!(clr.json()["removed"], 1);
             assert_eq!(clr.json()["total_starred"], 0);
+            srv2.abort();
+            let _ = srv2.await;
         }
     }
 
@@ -15168,7 +15194,7 @@ Total pot 100 | Rake 0
         };
 
         let fid1: i64 = {
-            let (addr, _srv) = spawn_test_server(None, cfg_path.clone()).await;
+            let (addr, srv) = spawn_test_server(None, cfg_path.clone()).await;
             assert_eq!(
                 http_request(
                     addr,
@@ -15298,12 +15324,14 @@ Total pot 100 | Rake 0
             .await;
             assert_eq!(ren.status, 200);
             assert_eq!(ren.json()["folder"]["name"], "Ривер блефы");
+            srv.abort();
+            let _ = srv.await;
             f1_id
         };
 
         // Reopen server -> folders & assignments persist; deleting folder keeps BOTH bookmarks in Unfiled
         {
-            let (addr2, _srv2) = spawn_test_server(None, cfg_path).await;
+            let (addr2, srv2) = spawn_test_server(None, cfg_path).await;
             assert_eq!(
                 http_request(
                     addr2,
@@ -15343,6 +15371,8 @@ Total pot 100 | Rake 0
             let after = http_request(addr2, "GET", "/api/hands/starred?unfiled=true", None).await;
             assert_eq!(after.status, 200);
             assert_eq!(after.json()["total"], 2);
+            srv2.abort();
+            let _ = srv2.await;
         }
     }
 

@@ -683,6 +683,8 @@ pub struct Database {
     live_counts: RwLock<Option<CachedLiveCounts>>,
     /// Preserves `manifest.summary_dirty` across incremental uploads on >1M-hand DBs until full rebuild.
     summary_dirty_on_open: bool,
+    /// Exclusive OS advisory lock held for the lifetime of writable `.pddb` handles (FFI-103).
+    _write_lock: Option<fs::File>,
 }
 
 // Compile-time guarantee that `Database` can live inside `Arc<RwLock<Database>>` for 100% concurrent reads!
@@ -899,15 +901,34 @@ impl Database {
         let dedup_path = root.join("dedup.idx");
         let overlay_path = root.join("card_overlay.log");
 
-        if !read_only {
+        let _write_lock = if !read_only {
             fs::create_dir_all(&segments_dir)?;
             fs::create_dir_all(&quarantine_dir)?;
-        } else if !manifest_path.exists() {
-            return Err(StorageError::NotFound(format!(
-                "database manifest not found at {}",
-                manifest_path.display()
-            )));
-        }
+            let lock_path = root.join(".write.lock");
+            let lock_file = fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .open(&lock_path)?;
+            match lock_file.try_lock() {
+                Ok(()) => Some(lock_file),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(StorageError::Busy(format!(
+                        "database '{}' is already open for writing by another process — close Bulochka-h5 or switch active DB before writing",
+                        root.display()
+                    )));
+                }
+                Err(fs::TryLockError::Error(err)) => return Err(StorageError::Io(err)),
+            }
+        } else {
+            if !manifest_path.exists() {
+                return Err(StorageError::NotFound(format!(
+                    "database manifest not found at {}",
+                    manifest_path.display()
+                )));
+            }
+            None
+        };
 
         let mut manifest = if manifest_path.exists() {
             let text = fs::read_to_string(&manifest_path)?;
@@ -1058,6 +1079,7 @@ impl Database {
             cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
             live_counts: RwLock::new(None),
             summary_dirty_on_open,
+            _write_lock,
         };
 
         // Auto-backfill `player_summary` when opening an older v1 DB or recovering from an interrupted import.

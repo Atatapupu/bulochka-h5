@@ -76,7 +76,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [subView, setSubView] = useState<SpinSubView>('multipliers');
-  const [stackTableFilter, setStackTableFilter] = useState<'all' | '3max' | 'hu'>('all');
+  const [stackTableFilter, setStackTableFilter] = useState<'all' | '4max' | '3max' | 'hu'>('all');
   const [openingPopup, setOpeningPopup] = useState(false);
   const seqRef = useRef(0);
 
@@ -144,6 +144,35 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
     if (key === 'unknown') return tr('Неизв.', 'Unknown');
     return fallback;
   };
+
+  const hasFourWay = Boolean(
+    data &&
+      ((data.four_way && data.four_way.hands > 0) ||
+        data.stack_brackets.some((r) => r.table_state === '4max'))
+  );
+
+  useEffect(() => {
+    if (stackTableFilter === '4max' && data && !hasFourWay) {
+      setStackTableFilter('all');
+    }
+  }, [stackTableFilter, data, hasFourWay]);
+
+  const phaseCards = useMemo(() => {
+    if (!data) return [];
+    const cards: { key: string; title: string; split: SpinAnalyticsReport['three_way'] }[] = [];
+    if (data.four_way && data.four_way.hands > 0) {
+      cards.push({
+        key: '4way',
+        title: tr('Фаза 4-max (4 игрока)', '4-Max Phase (4 players)'),
+        split: data.four_way,
+      });
+    }
+    cards.push(
+      { key: '3way', title: tr('Фаза 3-max (3 игрока)', '3-Max Phase (3 players)'), split: data.three_way },
+      { key: 'hu', title: tr('Фаза HU (2 игрока)', 'HU Phase (2 players)'), split: data.hu }
+    );
+    return cards;
+  }, [data, tr]);
 
   const filteredBrackets = useMemo<SpinStackBracketRow[]>(() => {
     if (!data) return [];
@@ -376,12 +405,12 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
               </div>
             </section>
 
-            {/* 3-max vs HU Split Cards */}
-            <section className="spin-phase-grid" aria-label={tr('Разбивка 3-max и HU', '3-max vs HU Split')}>
-              {[
-                { key: '3way', title: tr('Фаза 3-max (3 игрока)', '3-Max Phase (3 players)'), split: data.three_way },
-                { key: 'hu', title: tr('Фаза HU (2 игрока)', 'HU Phase (2 players)'), split: data.hu },
-              ].map((item) => (
+            {/* 4-max (when present) vs 3-max vs HU Split Cards */}
+            <section
+              className={phaseCards.length >= 3 ? 'spin-phase-grid spin-phase-grid-3' : 'spin-phase-grid'}
+              aria-label={tr('Разбивка 3-max и HU', '3-max vs HU Split')}
+            >
+              {phaseCards.map((item) => (
                 <div key={item.key} className="pd-card spin-phase-card">
                   <div className="spin-phase-head">
                     <span style={{ fontWeight: 700, fontSize: 13 }}>{item.title}</span>
@@ -473,6 +502,15 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                     >
                       {tr('Все', 'All')}
                     </button>
+                    {hasFourWay ? (
+                      <button
+                        type="button"
+                        aria-pressed={stackTableFilter === '4max'}
+                        onClick={() => setStackTableFilter('4max')}
+                      >
+                        4-max
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       aria-pressed={stackTableFilter === '3max'}
@@ -674,7 +712,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                           >
                             <td>
                               <span className="pd-badge" style={{ marginRight: 6 }}>
-                                {row.table_state === '3max' ? '3-max' : 'HU'}
+                                {row.table_state === '4max' ? '4-max' : row.table_state === '3max' ? '3-max' : 'HU'}
                               </span>
                               <b>{row.position}</b>
                             </td>

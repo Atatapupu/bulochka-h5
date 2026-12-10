@@ -2882,6 +2882,7 @@ export interface SpinAnalyticsReport {
   cev_std_dev: number | null;
   cev_min: number | null;
   cev_max: number | null;
+  four_way?: SpinPhaseSplit;
   three_way: SpinPhaseSplit;
   hu: SpinPhaseSplit;
   financial: SpinFinancialSummary;

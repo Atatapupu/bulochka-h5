@@ -4345,6 +4345,7 @@ Total pot 200 | Rake 0";
             let (canon, q) = crate::importer::process_hand_chunk(vec![mtt_hh.into()], true, 1);
             db_arc.write().unwrap().ingest_hands("bf.txt", canon, q).unwrap();
         }
+        drop(state);
 
         // Reopen with legacy manifest (`header_backfill_version = 0`)
         let cfg_reload = ServerConfig {

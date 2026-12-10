@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -5714,8 +5714,9 @@ pub async fn ask_bulochka_for_hand(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     // Background poller so answer finishes & persists in BOTH local & global stores even if user switches hands!
-    let st_bg = state.clone();
-    let db_bg = db_arc.clone();
+    // Hold `Weak` across sleeps so switching/evicting DBs or server shutdown releases `.write.lock` immediately.
+    let st_weak: Weak<AppState> = Arc::downgrade(&state);
+    let db_weak: Weak<std::sync::RwLock<Database>> = Arc::downgrade(&db_arc);
     let base_bg = local.base_url.clone();
     let key_bg = api_key.clone();
     let mut bg_rec = rec.clone();
@@ -5724,6 +5725,9 @@ pub async fn ask_bulochka_for_hand(
         let poll_url = format!("{base_bg}/api/v1/ask/{ask_id}");
         for _ in 0..360 {
             tokio::time::sleep(Duration::from_secs(4)).await;
+            let Some(st_bg) = st_weak.upgrade() else {
+                break;
+            };
             let Ok(r) = st_bg
                 .bulochka_http
                 .get(&poll_url)
@@ -5749,11 +5753,13 @@ pub async fn ask_bulochka_for_hand(
             bg_cab.updated_at = bg_rec.updated_at;
             let to_save = bg_rec.clone();
             let cab_to_save = bg_cab.clone();
-            let db_w = db_bg.clone();
-            let st_w = st_bg.clone();
+            let db_w_weak = db_weak.clone();
+            let st_w = st_bg;
             let _ = tokio::task::spawn_blocking(move || {
-                if let Ok(db) = db_w.read() {
-                    let _ = db.upsert_bulochka_hand_ask(&to_save);
+                if let Some(db_w) = db_w_weak.upgrade() {
+                    if let Ok(db) = db_w.read() {
+                        let _ = db.upsert_bulochka_hand_ask(&to_save);
+                    }
                 }
                 if let Ok(store) = st_w.bulochka_cabinet.lock() {
                     let _ = store.upsert_cabinet_ask(&cab_to_save);
@@ -7555,10 +7561,10 @@ async fn execute_vychitka_upload(
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-        // Spawn quiet background tracker for this upload!
+        // Spawn quiet background tracker for this upload (Weak refs avoid pinning evicted DBs / `.write.lock`)!
         spawn_upload_poller(
-            state.clone(),
-            db_arc.clone(),
+            Arc::downgrade(state),
+            Arc::downgrade(db_arc),
             local.base_url.clone(),
             api_key.clone(),
             remote_id,
@@ -7588,8 +7594,8 @@ pub async fn start_vychitka_upload(
 }
 
 fn spawn_upload_poller(
-    state: Arc<AppState>,
-    db_arc: Arc<std::sync::RwLock<Database>>,
+    state_weak: Weak<AppState>,
+    db_weak: Weak<std::sync::RwLock<Database>>,
     base_url: String,
     api_key: String,
     remote_id: String,
@@ -7605,6 +7611,9 @@ fn spawn_upload_poller(
                 30
             };
             tokio::time::sleep(Duration::from_secs(wait_s)).await;
+            let (Some(state), Some(db_arc)) = (state_weak.upgrade(), db_weak.upgrade()) else {
+                break;
+            };
             match sync_single_upload_inner(
                 &state,
                 &db_arc,
@@ -9298,13 +9307,12 @@ pub async fn sync_vychitka_cabinet(
     let mut unmatched_hids: Vec<String> = Vec::new();
     let mut pairs_p1: Vec<(u64, String)> = Vec::new();
     let mut pairs_p2: Vec<(u64, String)> = Vec::new();
-    let mut matched_uids_p1: Vec<u64> = Vec::new();
     let mut matched_uids_p2: Vec<u64> = Vec::new();
 
     if let Some((ref db_path, ref db_arc)) = active_db {
         let db_m1 = db_arc.clone();
         let by_hid_p1 = by_hid.clone();
-        let (m1, u1, p1, uids1) = tokio::task::spawn_blocking(
+        let (m1, u1, p1, matched_uids_p1) = tokio::task::spawn_blocking(
             move || -> ApiResult<(u64, Vec<String>, Vec<(u64, String)>, Vec<u64>)> {
                 let db = db_m1
                     .read()
@@ -9320,7 +9328,6 @@ pub async fn sync_vychitka_cabinet(
         mistakes_matched_local = m1;
         unmatched_hids = u1;
         pairs_p1 = p1;
-        matched_uids_p1 = uids1;
 
         // Pass 2: Optionally auto-import missing mistake hands from `hand_history` into personal/empty DBs
         // (skipped automatically on giant >1M-hand field mining DBs unless explicitly requested).

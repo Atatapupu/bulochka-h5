@@ -187,6 +187,13 @@ fn classify_spot(n_players: u8, pos: Position) -> Option<(&'static str, &'static
             Position::Bb => Some(("3max", "BB", "3max_BB")),
             _ => None,
         },
+        4 => match pos {
+            Position::Co | Position::Utg => Some(("4max", "CO", "4max_CO")),
+            Position::Btn => Some(("4max", "BTN", "4max_BTN")),
+            Position::Sb => Some(("4max", "SB", "4max_SB")),
+            Position::Bb => Some(("4max", "BB", "4max_BB")),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -493,7 +500,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     if db.is_upload_tombstoned(hand.upload_id) {
                         continue;
                     }
-                    if !(hand.n_players == 2 || hand.n_players == 3) {
+                    if !(2..=4).contains(&hand.n_players) {
                         continue;
                     }
                     if cfg.only_blast_spin_format
@@ -693,7 +700,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
 // Subject-Aware Spins Analytics Report (`cEV`, 3-way vs HU, Multipliers, $ ROI)
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpinPhaseSplit {
     pub hands: u64,
     pub net_chips: f64,
@@ -804,6 +811,8 @@ pub struct SpinAnalyticsReport {
     pub cev_std_dev: Option<f64>,
     pub cev_min: Option<f64>,
     pub cev_max: Option<f64>,
+    #[serde(default)]
+    pub four_way: SpinPhaseSplit,
     pub three_way: SpinPhaseSplit,
     pub hu: SpinPhaseSplit,
     pub financial: SpinFinancialSummary,
@@ -920,6 +929,11 @@ struct SpinRawHandSample {
 #[derive(Default)]
 struct SpinAnalyticsSegAcc {
     total_hands: u64,
+    four_way_hands: u64,
+    four_way_net_units: i128,
+    four_way_ev_units: i128,
+    four_way_net_bb: f64,
+    four_way_ev_bb: f64,
     three_way_hands: u64,
     three_way_net_units: i128,
     three_way_ev_units: i128,
@@ -1077,7 +1091,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                     acc.total_net_bb += net_bb;
                     acc.total_ev_bb += ev_bb;
 
-                    if hand.n_players >= 3 {
+                    if hand.n_players >= 4 {
+                        acc.four_way_hands += 1;
+                        acc.four_way_net_units += rec.net_units as i128;
+                        acc.four_way_ev_units += rec.ev_net_units as i128;
+                        acc.four_way_net_bb += net_bb;
+                        acc.four_way_ev_bb += ev_bb;
+                    } else if hand.n_players == 3 {
                         acc.three_way_hands += 1;
                         acc.three_way_net_units += rec.net_units as i128;
                         acc.three_way_ev_units += rec.ev_net_units as i128;
@@ -1236,6 +1256,11 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
     })?;
 
     let mut total_hands = 0u64;
+    let mut four_way_hands = 0u64;
+    let mut four_way_net_units = 0i128;
+    let mut four_way_ev_units = 0i128;
+    let mut four_way_net_bb = 0.0f64;
+    let mut four_way_ev_bb = 0.0f64;
     let mut three_way_hands = 0u64;
     let mut three_way_net_units = 0i128;
     let mut three_way_ev_units = 0i128;
@@ -1257,6 +1282,11 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
 
     for p in partials {
         total_hands += p.total_hands;
+        four_way_hands += p.four_way_hands;
+        four_way_net_units += p.four_way_net_units;
+        four_way_ev_units += p.four_way_ev_units;
+        four_way_net_bb += p.four_way_net_bb;
+        four_way_ev_bb += p.four_way_ev_bb;
         three_way_hands += p.three_way_hands;
         three_way_net_units += p.three_way_net_units;
         three_way_ev_units += p.three_way_ev_units;
@@ -1600,6 +1630,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         }
     };
 
+    let four_way = make_phase(
+        four_way_hands,
+        four_way_net_units,
+        four_way_ev_units,
+        four_way_net_bb,
+        four_way_ev_bb,
+    );
     let three_way = make_phase(
         three_way_hands,
         three_way_net_units,
@@ -1761,12 +1798,17 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
     let by_multiplier: Vec<SpinMultiplierRow> = mult_items.into_iter().map(|(_, r)| r).collect();
 
     let pos_rank = |t: &str, p: &str| -> (u8, u8) {
-        let to = if t == "3max" { 0 } else { 1 };
+        let to = match t {
+            "4max" => 0,
+            "3max" => 1,
+            _ => 2,
+        };
         let po = match p {
-            "BTN" => 0,
-            "SB" => 1,
-            "BB" => 2,
-            _ => 3,
+            "CO" => 0,
+            "BTN" => 1,
+            "SB" => 2,
+            "BB" => 3,
+            _ => 4,
         };
         (to, po)
     };
@@ -1834,6 +1876,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         cev_std_dev: if !is_pool_mode { ev_stats.std_dev } else { None },
         cev_min: if !is_pool_mode { ev_stats.min } else { None },
         cev_max: if !is_pool_mode { ev_stats.max } else { None },
+        four_way,
         three_way,
         hu,
         financial,

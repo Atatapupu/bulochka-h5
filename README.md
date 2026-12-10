@@ -11,6 +11,7 @@ Independent open-source, strictly local, offline poker analytics engine, stat co
 - Read **[`docs/AGENT-RESEARCH-AND-STATS-GUIDE.md`](docs/AGENT-RESEARCH-AND-STATS-GUIDE.md)** first — it covers creating custom stats/popups via UI (`Popup Editor` & `Stat Builder`), Python SDK, and HTTP API, plus exact `query` / `filter` schemas, research report payloads, and custom Anti-Fraud profiles.
 - **Installed MSI bundle (`%LOCALAPPDATA%\Programs\Bulochka-h5\`):** ships `Bulochka-h5.exe`, `pokerdesk.dll`, `bindings/python/pokerdesk.py`, and `docs/AGENT-RESEARCH-AND-STATS-GUIDE.md` ready for offline Python SDK scripts and local HTTP automation (install **Python 3.10+** if running custom `.py` research scripts; no separate CLI binary required).
 - **Source builds (`cargo build --release -p pd-cli`):** also produce `target/release/pokerdesk.exe` for headless batch import/stats CLI commands.
+- **Contributors:** see **[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)** for reproducible local Rust/TypeScript source documentation (`scripts/docs.ps1`), verification commands, and the fork → branch → pull request workflow.
 
 ---
 
