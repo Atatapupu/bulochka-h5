@@ -70,7 +70,8 @@ impl RoomParser for CoinPokerParser {
                 return true;
             }
             if let Some(t) = extract_table_name_fast(raw_hand) {
-                return t.starts_with("CPR_");
+                return t.starts_with("CPR_")
+                    || is_converted_coinpoker_tournament(raw_hand, first, t);
             }
         }
         false
@@ -79,6 +80,61 @@ impl RoomParser for CoinPokerParser {
     fn parse_hand(&self, raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         parse_coinpoker_hand(raw_hand)
     }
+}
+
+fn is_converted_coinpoker_tournament(raw_hand: &str, first: &str, table_name: &str) -> bool {
+    let Some(after_tournament) = first.split_once("Tournament #").map(|(_, rest)| rest) else {
+        return false;
+    };
+    let tournament_id = after_tournament
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    if tournament_id.is_empty()
+        || !tournament_id.bytes().all(|b| b.is_ascii_digit())
+        || table_name != tournament_id
+    {
+        return false;
+    }
+
+    let mut has_hex_seat = false;
+    let mut has_gg_marker = false;
+    for line in raw_hand.lines() {
+        if line.starts_with("*** HOLE CARDS ***") {
+            break;
+        }
+        if !has_hex_seat {
+            if let Some(rest) = line.strip_prefix("Seat ") {
+                if let Some((_, after_seat)) = rest.split_once(": ") {
+                    let name = after_seat.split(" (").next().unwrap_or("");
+                    has_hex_seat = name.len() == 8 && name.bytes().all(|b| b.is_ascii_hexdigit());
+                }
+            }
+        }
+        if !has_gg_marker {
+            has_gg_marker = line.match_indices("_GG").any(|(pos, _)| {
+                line[pos + 3..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| matches!(c, ' ' | ':' | '\r'))
+            });
+        }
+        if has_hex_seat && has_gg_marker {
+            break;
+        }
+    }
+
+    let summary = raw_hand.rfind("*** SUMMARY ***").map(|pos| &raw_hand[pos..]);
+    let has_gg_footer = summary.is_some_and(|tail| {
+        tail.contains("| Jackpot ")
+            && tail.contains("| Bingo ")
+            && tail.contains("| Fortune ")
+            && tail.contains("| Tax ")
+    });
+    let has_complete_summary = summary.is_some_and(|tail| {
+        tail.contains("Total pot ") && tail.contains("| Rake ")
+    });
+    (has_hex_seat && has_gg_footer && has_complete_summary) || !has_gg_marker
 }
 
 struct HeaderInfo {
