@@ -5,7 +5,7 @@ use pd_model::{QuarantineReason, RawParsedHand, Room};
 /// WPT Global parser (Cash + MTT).
 ///
 /// Detects explicit WPT headers (`WPT ... Hand #`, headers containing `WPT` like `WPT Passport`)
-/// and `Table 'WPT_...'` / `Table 'PKNG_...'` table names even when the header says
+/// and `Table 'WPT_...'` / `Table 'WPTG_...'` / `Table 'PKNG_...'` table names even when the header says
 /// `PokerStars Hand #` or `Poker Hand #`.
 pub struct WptParser;
 
@@ -27,8 +27,11 @@ impl RoomParser for WptParser {
         {
             return true;
         }
-        // `Table 'WPT_...'` (MTT / H2N3) or `Table 'PKNG_...'` (WPT Global Cash `WPT ALL.txt`)
-        if table_has_prefix(trimmed, "WPT_") || table_has_prefix(trimmed, "PKNG_") {
+        // `WPT_` / `WPTG_` (MTT / H2N exports) or `PKNG_` (WPT Global Cash)
+        if table_has_prefix(trimmed, "WPT_")
+            || table_has_prefix(trimmed, "WPTG_")
+            || table_has_prefix(trimmed, "PKNG_")
+        {
             return true;
         }
         // PS-like header mentioning `WPT` in tournament/room title (only if not another room's table prefix)

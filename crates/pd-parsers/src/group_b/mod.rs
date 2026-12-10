@@ -822,6 +822,10 @@ Total pot 100 | Rake 0
                 Room::WptGlobal,
             ),
             (
+                "PokerStars Hand #17404353142628430002: Tournament #262843, $110 GOLD USD Hold'em No Limit - Level II (50/100) - 2025/02/24 22:15:14 UTC\nTable 'WPTG_262843 1' 8-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::WptGlobal,
+            ),
+            (
                 "PokerStars Hand #1279731528641986560: Hold'em No Limit (¥25/¥50 CNY) - 2026/05/27 20:44:20 UTC\nTable 'PKNG_USD_1279615337250770944' 8-max Seat #1 is the button\nSeat 1: A (¥5000 in chips)\nSeat 2: B (¥5000 in chips)\nA: posts small blind ¥25\nB: posts big blind ¥50\n*** HOLE CARDS ***\nA: folds\nUncalled bet (¥25) returned to B\nB collected ¥50 from pot\n*** SUMMARY ***\nTotal pot ¥50 | Rake ¥0\n",
                 Room::WptGlobal,
             ),
