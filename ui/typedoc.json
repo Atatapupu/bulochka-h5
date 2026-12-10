@@ -1,0 +1,23 @@
+{
+  "$schema": "https://typedoc.org/schema.json",
+  "entryPoints": ["src"],
+  "entryPointStrategy": "expand",
+  "out": "../target/docs/ui",
+  "tsconfig": "tsconfig.json",
+  "name": "Bulochka-h5 UI",
+  "readme": "none",
+  "includeVersion": true,
+  "excludeExternals": true,
+  "excludePrivate": true,
+  "excludeProtected": true,
+  "excludeInternal": true,
+  "externalSymbolLinkMappings": {
+    "@types/react": {
+      "React.NewLifecycle.getSnapshotBeforeUpdate": "#"
+    }
+  },
+  "validation": {
+    "invalidLink": true,
+    "notExported": false
+  }
+}
