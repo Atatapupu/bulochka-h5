@@ -3,6 +3,7 @@ pub mod clubgg;
 pub mod common;
 pub mod ipoker;
 pub mod partypoker;
+pub mod pppoker;
 pub mod suprema;
 pub mod winamax;
 pub mod wpn;
@@ -22,6 +23,7 @@ pub fn parsers() -> Vec<Box<dyn RoomParser>> {
         Box::new(wpt::WptParser),
         Box::new(chico::ChicoParser),
         Box::new(partypoker::PartyPokerParser),
+        Box::new(pppoker::PPPokerParser),
         Box::new(suprema::SupremaAndH2n4Parser),
     ]
 }
@@ -848,6 +850,10 @@ Total pot 100 | Rake 0
             (
                 "PokerStars Hand #1005: Tournament #55, $50 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'SPMA_55 1' 6-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
                 Room::Suprema,
+            ),
+            (
+                "PokerStars Hand #1006: Tournament #55, $2 USD Hold'em No Limit - Level I (50/100) - 2026/01/01 10:00:00 UTC\nTable 'PPP_55 0' 8-max Seat #1 is the button\nSeat 1: A (1000 in chips)\nSeat 2: B (1000 in chips)\nA: posts small blind 50\nB: posts big blind 100\n*** HOLE CARDS ***\nA: folds\nUncalled bet (50) returned to B\nB collected 100 from pot\n*** SUMMARY ***\nTotal pot 100 | Rake 0\n",
+                Room::PPPoker,
             ),
         ];
         for (i, &(raw, expected)) in cases.iter().enumerate() {

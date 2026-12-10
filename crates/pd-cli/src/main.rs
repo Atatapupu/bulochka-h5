@@ -322,6 +322,7 @@ fn parse_room_opt(raw: Option<&str>) -> Result<Option<Room>> {
         "suprema" => Room::Suprema,
         "clawpoker" | "claw" => Room::ClawPoker,
         "party" | "partypoker" | "bwin" => Room::PartyPoker,
+        "pppoker" | "ppp" => Room::PPPoker,
         other => bail!("unknown room '{other}'"),
     };
     Ok(Some(r))

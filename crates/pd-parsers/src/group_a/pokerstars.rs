@@ -1,7 +1,7 @@
 //! PokerStars (+ Zoom Cash/MTT + Home Games + PKO + RIT + Cashout), Betfair, and ClawPoker parser.
 //!
 //! Carefully yields foreign `PokerStars Hand #`-formatted room exports (`GG `, `CPR_`, `WPN_`,
-//! `IP_`, `CHC_`, `BON `, `WPT_`, `PKNG_`, `CGG_`, `SPMA_`, `PBRS_`, and GG `| Jackpot`/`Bingo`)
+//! `IP_`, `CHC_`, `BON `, `WPT_`, `WPTG_`, `PKNG_`, `CGG_`, `SPMA_`, `PPP_`, `PBRS_`, and GG `| Jackpot`/`Bingo`)
 //! to their dedicated room parsers in `group_a` and `group_b`.
 
 use pd_model::{

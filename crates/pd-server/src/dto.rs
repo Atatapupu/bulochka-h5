@@ -110,6 +110,7 @@ pub fn parse_room(s: &str) -> ApiResult<Room> {
         "suprema" | "supremapoker" => Ok(Room::Suprema),
         "clawpoker" | "claw" => Ok(Room::ClawPoker),
         "party" | "partypoker" | "partypoker.com" | "bwin" => Ok(Room::PartyPoker),
+        "pppoker" | "ppp" => Ok(Room::PPPoker),
         "unknown" => Ok(Room::Unknown),
         other => Err(ApiError::bad_request(format!("unknown room '{other}'"))),
     }
@@ -128,6 +129,7 @@ pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
         89 => Room::Suprema,
         91 => Room::ClubGG,
         96 => Room::CoinPoker,
+        60 => Room::PPPoker,
         101 => Room::WptGlobal,
         _ => Room::Unknown,
     }
@@ -692,5 +694,13 @@ mod tests {
     fn betfair_is_an_api_alias_for_pokerstars() {
         assert!(matches!(parse_room("betfair"), Ok(Room::PokerStars)));
         assert!(matches!(parse_room("PokerStars"), Ok(Room::PokerStars)));
+    }
+
+    #[test]
+    fn pppoker_has_canonical_api_and_h2n_identities() {
+        assert!(matches!(parse_room("pppoker"), Ok(Room::PPPoker)));
+        assert!(matches!(parse_room("ppp"), Ok(Room::PPPoker)));
+        assert_eq!(h2n_room_id_to_room(60), Room::PPPoker);
+        assert_eq!(Room::from_u8(Room::PPPoker as u8), Room::PPPoker);
     }
 }
