@@ -1024,6 +1024,7 @@ export const api = {
       room_id: number;
       tournament_hash: string;
       limit?: number;
+      tail?: boolean;
     },
     signal?: AbortSignal
   ) =>

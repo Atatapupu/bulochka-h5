@@ -1890,8 +1890,13 @@ mod tests {
         );
         assert!(!env.runtime_info_path.exists());
 
-        win32::mark_shutdown_requested();
-        assert!(win32::is_shutdown_requested());
+        {
+            let _guard = win32::SHUTDOWN_FLAG_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            win32::mark_shutdown_requested();
+            assert!(win32::is_shutdown_requested());
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

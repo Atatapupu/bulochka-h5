@@ -126,20 +126,15 @@ pub fn aggregate_all_player_quick_stats_cancellable(
         return Err(ApiError::cancelled("player quick stats scan cancelled"));
     }
     // Fast O(P) indexed read from incremental `meta.sqlite::player_summary` (< 5 ms even on 90M hands!)
-    if let Ok(page) = db.query_player_summaries(&PlayerSummaryQuery {
-        room_id: None,
-        name_contains: None,
-        min_hands: None,
-        sort_by: "hands",
-        limit: 500_000,
-        offset: 0,
-    }) {
-        if !page.rows.is_empty() {
-            let mut map = HashMap::with_capacity(page.rows.len());
-            for row in page.rows {
-                map.insert(row.player_id, PlayerQuickStats::from(row.summary));
+    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
+        if let Ok(rows) = db.list_all_player_summaries_raw() {
+            if !rows.is_empty() {
+                let mut map = HashMap::with_capacity(rows.len());
+                for row in rows {
+                    map.insert(row.player_id, PlayerQuickStats::from(row));
+                }
+                return Ok(map);
             }
-            return Ok(map);
         }
     }
 
@@ -535,15 +530,9 @@ pub async fn list_players(
             });
         }
 
-        let marks: HashMap<(u8, String), (String, String)> = db
-            .list_player_marks(room_filter)?
-            .into_iter()
-            .map(|m| ((m.room_id, m.player_name), (m.mark, m.note)))
-            .collect();
-
         // Primary O(log P) path: read directly from incremental `meta.sqlite::player_summary` (< 5 ms on 90M hands!)
         let summary_count = db.count_player_summaries()?;
-        if summary_count > 0 || db.fast_live_hand_count() == 0 {
+        if !db.is_summary_dirty() && (summary_count > 0 || db.fast_live_hand_count() == 0) {
             let page = db.query_player_summaries(&PlayerSummaryQuery {
                 room_id: room_filter.map(|r| r as u8),
                 name_contains: query_needle.as_deref(),
@@ -552,6 +541,16 @@ pub async fn list_players(
                 limit,
                 offset,
             })?;
+            let page_pairs: Vec<(u8, String)> = page
+                .rows
+                .iter()
+                .map(|row| (row.room_id, row.name.clone()))
+                .collect();
+            let marks: HashMap<(u8, String), (String, String)> = db
+                .get_player_marks_for_players(&page_pairs)?
+                .into_iter()
+                .map(|m| ((m.room_id, m.player_name), (m.mark, m.note)))
+                .collect();
             let players: Vec<PlayerListItemDto> = page
                 .rows
                 .into_iter()
@@ -599,10 +598,6 @@ pub async fn list_players(
                 }
             }
             let st = quick.get(&p.player_id).copied().unwrap_or_default();
-            let (mark, note) = marks
-                .get(&(p.room_id, p.name.clone()))
-                .map(|(m, n)| (Some(m.clone()), n.clone()))
-                .unwrap_or((None, String::new()));
             let room = Room::from_u8(p.room_id);
             items.push(PlayerListItemDto {
                 player_id: p.player_id,
@@ -616,8 +611,8 @@ pub async fn list_players(
                 ev_bb: st.ev_bb,
                 bb_per_100: st.bb_per_100(),
                 ev_bb_per_100: st.ev_bb_per_100(),
-                mark,
-                note,
+                mark: None,
+                note: String::new(),
             });
         }
 
@@ -641,7 +636,22 @@ pub async fn list_players(
         }
 
         let total = items.len();
-        let page: Vec<PlayerListItemDto> = items.into_iter().skip(offset).take(limit).collect();
+        let mut page: Vec<PlayerListItemDto> = items.into_iter().skip(offset).take(limit).collect();
+        let page_pairs: Vec<(u8, String)> = page
+            .iter()
+            .map(|p| (p.room_id, p.name.clone()))
+            .collect();
+        let marks: HashMap<(u8, String), (String, String)> = db
+            .get_player_marks_for_players(&page_pairs)?
+            .into_iter()
+            .map(|m| ((m.room_id, m.player_name), (m.mark, m.note)))
+            .collect();
+        for p in &mut page {
+            if let Some((m, n)) = marks.get(&(p.room_id, p.name.clone())) {
+                p.mark = Some(m.clone());
+                p.note = n.clone();
+            }
+        }
 
         Ok(ListPlayersResponse {
             total,
@@ -700,6 +710,98 @@ fn member_hands_in_db(db: &Database, pid: u64, has_summary_rows: bool, allow_sca
         return count;
     }
     0
+}
+
+fn prewarm_alias_member_caches(
+    db: &Database,
+    pairs: &[(u8, String)],
+    extra_pids: &[u64],
+    has_summary_rows: bool,
+    pid_cache: &mut HashMap<(u8, String), Option<u64>>,
+    hands_cache: &mut HashMap<u64, u64>,
+) -> ApiResult<()> {
+    let mut missing_pairs: Vec<(u8, String)> = Vec::new();
+    for (rid, raw_name) in pairs {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = (*rid, trimmed.to_ascii_lowercase());
+        if !pid_cache.contains_key(&key) {
+            missing_pairs.push((*rid, trimmed.to_string()));
+        }
+    }
+    if !missing_pairs.is_empty() {
+        let resolved = db.resolve_players_batch(&missing_pairs)?;
+        for (rid, trimmed) in missing_pairs {
+            let key = (rid, trimmed.to_ascii_lowercase());
+            let pid_opt = resolved.get(&key).copied();
+            pid_cache.insert(key, pid_opt);
+        }
+    }
+    if has_summary_rows {
+        let mut need_pids: Vec<u64> = Vec::new();
+        for pid_opt in pid_cache.values() {
+            if let Some(pid) = *pid_opt {
+                if !hands_cache.contains_key(&pid) {
+                    need_pids.push(pid);
+                }
+            }
+        }
+        for &pid in extra_pids {
+            if pid > 0 && !hands_cache.contains_key(&pid) {
+                need_pids.push(pid);
+            }
+        }
+        if !need_pids.is_empty() {
+            let summaries = db.get_player_summaries_batch(&need_pids)?;
+            for pid in need_pids {
+                let h = summaries.get(&pid).map_or(0, |s| s.hands);
+                hands_cache.insert(pid, h);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_alias_record_pairs(
+    recs: &[AliasRecord],
+) -> (Vec<(u8, String)>, Vec<u64>) {
+    let mut pairs = Vec::new();
+    let mut extra_pids = Vec::new();
+    for rec in recs {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&rec.members_json) else {
+            continue;
+        };
+        let Some(arr) = val.as_array() else {
+            continue;
+        };
+        for item in arr {
+            if let Some(pid) = item.as_u64() {
+                if pid > 0 {
+                    extra_pids.push(pid);
+                }
+            } else if let Some(obj) = item.as_object() {
+                let rid_opt = obj.get("room_id").and_then(|v| v.as_u64()).map(|v| v as u8);
+                let pname = obj
+                    .get("player_name")
+                    .or_else(|| obj.get("name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let (Some(rid), Some(n)) = (rid_opt, pname) {
+                    if Room::from_u8(rid) != Room::Unknown {
+                        pairs.push((rid, n.to_string()));
+                    }
+                } else if let Some(pid) = obj.get("player_id").and_then(|v| v.as_u64()) {
+                    if pid > 0 {
+                        extra_pids.push(pid);
+                    }
+                }
+            }
+        }
+    }
+    (pairs, extra_pids)
 }
 
 fn member_hands_in_db_cached(
@@ -794,7 +896,7 @@ fn alias_record_to_dto_cached(
                         let pid = if let (Some(rid), Some(n)) = (rid_opt, pname.as_deref()) {
                             let room = Room::from_u8(rid);
                             if room != Room::Unknown {
-                                let cache_key = (rid, n.to_string());
+                                let cache_key = (rid, n.trim().to_ascii_lowercase());
                                 if let Some(&cached_pid) = pid_cache.get(&cache_key) {
                                     cached_pid
                                 } else {
@@ -887,26 +989,6 @@ fn alias_record_to_dto_cached(
     }
 }
 
-fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto {
-    let (has_summary_rows, allow_scan_fallback) = match db_opt {
-        Some(db) => {
-            let cnt = db.count_player_summaries().unwrap_or(0);
-            (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
-        }
-        None => (false, false),
-    };
-    let mut pid_cache = HashMap::new();
-    let mut hands_cache = HashMap::new();
-    alias_record_to_dto_cached(
-        db_opt,
-        rec,
-        has_summary_rows,
-        allow_scan_fallback,
-        &mut pid_cache,
-        &mut hands_cache,
-    )
-}
-
 #[derive(Serialize)]
 pub struct ListAliasesResponse {
     pub aliases: Vec<AliasDto>,
@@ -947,6 +1029,17 @@ pub async fn list_aliases(
         };
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
         let mut hands_cache: HashMap<u64, u64> = HashMap::new();
+        if let Some(db) = db_opt {
+            let (pairs, extra_pids) = collect_alias_record_pairs(&recs);
+            prewarm_alias_member_caches(
+                db,
+                &pairs,
+                &extra_pids,
+                has_summary_rows,
+                &mut pid_cache,
+                &mut hands_cache,
+            )?;
+        }
         let mut out: Vec<AliasDto> = recs
             .into_iter()
             .map(|r| {
@@ -1010,23 +1103,58 @@ pub async fn upsert_alias(
             None => None,
         };
         let db_opt = db_guard.as_deref();
+        let (has_summary_rows, allow_scan_fallback) = match db_opt {
+            Some(db) => {
+                let cnt = db.count_player_summaries().unwrap_or(0);
+                (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
+            }
+            None => (false, false),
+        };
+        let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
+        let mut hands_cache: HashMap<u64, u64> = HashMap::new();
 
-        // Normalize members JSON so global aliases always carry portable `(room_id, room, name)`
-        // and resolve cleanly across ALL databases & restarts!
-        let mut serialized_members = Vec::with_capacity(req.members.len());
+        let mut normalized_inputs = Vec::with_capacity(req.members.len());
+        let mut resolve_pairs: Vec<(u8, String)> = Vec::new();
+        let mut known_pids: Vec<u64> = Vec::new();
         for m in req.members {
             let room_enum = match (&m.room, m.room_id) {
                 (Some(rs), _) if !rs.trim().is_empty() => Some(parse_room(rs)?),
                 (_, Some(rid)) => Some(Room::from_u8(rid)),
                 _ => None,
             };
-            let mut pid = m.player_id;
+            let pname = m.player_name.filter(|s| !s.trim().is_empty());
+            if let (Some(r), Some(n)) = (room_enum, &pname) {
+                if r != Room::Unknown {
+                    resolve_pairs.push((r as u8, n.clone()));
+                }
+            } else if let Some(p) = m.player_id {
+                if p > 0 {
+                    known_pids.push(p);
+                }
+            }
+            normalized_inputs.push((m.player_id, room_enum, pname, m.min_timestamp_utc, m.max_timestamp_utc));
+        }
+        if let Some(db) = db_opt {
+            prewarm_alias_member_caches(
+                db,
+                &resolve_pairs,
+                &known_pids,
+                has_summary_rows,
+                &mut pid_cache,
+                &mut hands_cache,
+            )?;
+        }
+
+        // Normalize members JSON so global aliases always carry portable `(room_id, room, name)`
+        // and resolve cleanly across ALL databases & restarts!
+        let mut serialized_members = Vec::with_capacity(normalized_inputs.len());
+        for (mut pid, room_enum, mut pname, min_ts, max_ts) in normalized_inputs {
             let mut room_id = room_enum.map(|r| r as u8);
-            let mut pname = m.player_name.filter(|s| !s.trim().is_empty());
             if let Some(db) = db_opt {
                 if let (Some(r), Some(n)) = (room_enum, &pname) {
                     if r != Room::Unknown {
-                        pid = db.resolve_player_id(r, n)?;
+                        let key = (r as u8, n.trim().to_ascii_lowercase());
+                        pid = pid_cache.get(&key).copied().flatten();
                     }
                 } else if let Some(p) = pid {
                     if let Some((r, n)) = db.player_name_owned(p) {
@@ -1041,8 +1169,8 @@ pub async fn upsert_alias(
                 "room": room_id.map(|id| Room::from_u8(id).as_str()),
                 "name": pname,
                 "player_name": pname,
-                "min_timestamp_utc": m.min_timestamp_utc,
-                "max_timestamp_utc": m.max_timestamp_utc,
+                "min_timestamp_utc": min_ts,
+                "max_timestamp_utc": max_ts,
             }));
         }
         let members_json = serde_json::to_string(&serialized_members)?;
@@ -1068,7 +1196,14 @@ pub async fn upsert_alias(
             }
         };
         state_cl.invalidate_eval_caches_only();
-        Ok(alias_record_to_dto(db_opt, rec))
+        Ok(alias_record_to_dto_cached(
+            db_opt,
+            rec,
+            has_summary_rows,
+            allow_scan_fallback,
+            &mut pid_cache,
+            &mut hands_cache,
+        ))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1488,29 +1623,57 @@ pub async fn import_h2n_aliases(
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<ImportH2nAliasesResponse> {
         let (_, entries, _) = scan_h2n3_aliases_dir(&cfg_path)?;
         let consolidated = consolidate_h2n_alias_entries(&entries);
-        let db_guard = match active_opt {
-            Some((_, ref db_arc)) => Some(
-                db_arc
-                    .read()
-                    .map_err(|_| ApiError::internal("db lock poisoned"))?,
-            ),
-            None => None,
-        };
-        let db_opt = db_guard.as_deref();
         let mut pid_cache: HashMap<(u8, String), Option<u64>> = HashMap::new();
+        let mut hands_cache: HashMap<u64, u64> = HashMap::new();
 
-        let mut imported = 0usize;
-        let mut skipped = 0usize;
-        let mut total_member_links = 0usize;
-        let mut saved_recs = Vec::new();
+        let (has_summary_rows, allow_scan_fallback, batch_items, skipped, total_member_links) = {
+            let db_guard = match active_opt {
+                Some((_, ref db_arc)) => Some(
+                    db_arc
+                        .read()
+                        .map_err(|_| ApiError::internal("db lock poisoned"))?,
+                ),
+                None => None,
+            };
+            let db_opt = db_guard.as_deref();
+            let (has_summary_rows, allow_scan_fallback) = match db_opt {
+                Some(db) => {
+                    let cnt = db.count_player_summaries().unwrap_or(0);
+                    (cnt > 0, cnt == 0 && db.fast_live_hand_count() <= 50_000)
+                }
+                None => (false, false),
+            };
+            if let Some(db) = db_opt {
+                let mut pairs: Vec<(u8, String)> = Vec::new();
+                for al in &consolidated {
+                    let name = al.name.trim();
+                    if name.is_empty()
+                        || (!filter_names.is_empty()
+                            && !filter_names.contains(&name.to_ascii_lowercase()))
+                    {
+                        continue;
+                    }
+                    for p in &al.players {
+                        let room = h2n_room_id_to_room(p.room_id);
+                        if room != Room::Unknown {
+                            pairs.push((room as u8, p.nickname.clone()));
+                        }
+                    }
+                }
+                prewarm_alias_member_caches(
+                    db,
+                    &pairs,
+                    &[],
+                    has_summary_rows,
+                    &mut pid_cache,
+                    &mut hands_cache,
+                )?;
+            }
 
-        {
-            let mut cfg = state_cl
-                .global_config
-                .lock()
-                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-
-            for al in consolidated {
+            let mut skipped = 0usize;
+            let mut total_member_links = 0usize;
+            let mut batch_items: Vec<(String, String, Option<String>)> = Vec::new();
+            for al in &consolidated {
                 let name = al.name.trim();
                 if name.is_empty() {
                     skipped += 1;
@@ -1523,18 +1686,11 @@ pub async fn import_h2n_aliases(
                 let mut members = Vec::with_capacity(al.players.len());
                 for p in &al.players {
                     let room = h2n_room_id_to_room(p.room_id);
-                    let pid = match db_opt {
-                        Some(db) if room != Room::Unknown => {
-                            let key = (room as u8, p.nickname.to_ascii_lowercase());
-                            if let Some(&cached) = pid_cache.get(&key) {
-                                cached
-                            } else {
-                                let resolved = db.resolve_player_id(room, &p.nickname)?;
-                                pid_cache.insert(key, resolved);
-                                resolved
-                            }
-                        }
-                        _ => None,
+                    let pid = if db_opt.is_some() && room != Room::Unknown {
+                        let key = (room as u8, p.nickname.trim().to_ascii_lowercase());
+                        pid_cache.get(&key).copied().flatten()
+                    } else {
+                        None
                     };
                     if let Some(p_id) = pid {
                         if !seen_pids_in_alias.insert(p_id) {
@@ -1554,18 +1710,46 @@ pub async fn import_h2n_aliases(
                     }));
                 }
                 let members_json = serde_json::to_string(&members)?;
-                let rec = cfg.upsert_alias(name, &members_json)?;
-                imported += 1;
-                saved_recs.push(rec);
+                batch_items.push((name.to_string(), members_json, None));
             }
-        }
+            (has_summary_rows, allow_scan_fallback, batch_items, skipped, total_member_links)
+        };
+
+        let saved_recs = if batch_items.is_empty() {
+            Vec::new()
+        } else {
+            let mut cfg = state_cl
+                .global_config
+                .lock()
+                .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+            cfg.upsert_aliases_batch(&batch_items)?
+        };
+        let imported = saved_recs.len();
 
         if imported > 0 {
             state_cl.invalidate_eval_caches_only();
         }
+        let db_guard = match active_opt {
+            Some((_, ref db_arc)) => Some(
+                db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?,
+            ),
+            None => None,
+        };
+        let db_opt = db_guard.as_deref();
         let out_aliases: Vec<AliasDto> = saved_recs
             .into_iter()
-            .map(|r| alias_record_to_dto(db_opt, r))
+            .map(|r| {
+                alias_record_to_dto_cached(
+                    db_opt,
+                    r,
+                    has_summary_rows,
+                    allow_scan_fallback,
+                    &mut pid_cache,
+                    &mut hands_cache,
+                )
+            })
             .collect();
 
         Ok(ImportH2nAliasesResponse {

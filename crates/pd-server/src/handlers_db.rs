@@ -4,7 +4,7 @@ use crate::importer::{
     clamp_import_threads, dir_size_bytes, stream_process_paths_with_dedup_in_dir, ChunkFlushStats,
     DbImportTmpGuard, ImportJobStatusDto, ImportLiveObserver,
 };
-use crate::state::{ActiveImportGuard, AppState, SETTING_ANTIFRAUD_PROFILES_DIR};
+use crate::state::{AppState, SETTING_ANTIFRAUD_PROFILES_DIR};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_model::{GameFormat, GameType};
@@ -155,6 +155,8 @@ pub struct DatabaseInfoDto {
     pub game_formats: Vec<GameFormatCountDto>,
     pub summary_dirty: bool,
     pub needs_formats_backfill: bool,
+    #[serde(default)]
+    pub summary_loading: bool,
 }
 
 fn count_db_game_types_and_formats(
@@ -287,6 +289,7 @@ fn summarize_db(db: &Database, path: &Path, is_active: bool) -> ApiResult<Databa
         game_formats,
         summary_dirty: db.is_summary_dirty(),
         needs_formats_backfill: db.needs_formats_buyins_backfill(),
+        summary_loading: false,
     })
 }
 
@@ -377,6 +380,7 @@ fn summarize_lightweight_db(
         game_formats,
         summary_dirty: lw.summary_dirty,
         needs_formats_backfill: lw.needs_formats_backfill,
+        summary_loading: false,
     }
 }
 
@@ -516,6 +520,7 @@ impl PersistedDbSummaryEntry {
                 .collect(),
             summary_dirty: self.summary_dirty,
             needs_formats_backfill: self.needs_formats_backfill,
+            summary_loading: false,
         }
     }
 }
@@ -532,12 +537,28 @@ fn load_persisted_db_summaries(
         .unwrap_or_default()
 }
 
-fn save_persisted_db_summaries(
+fn patch_persisted_db_summaries(
     state: &AppState,
-    map: &std::collections::HashMap<String, PersistedDbSummaryEntry>,
+    upserts: &[(String, PersistedDbSummaryEntry)],
+    removals: &[String],
 ) {
-    if let Ok(json) = serde_json::to_string(map) {
-        if let Ok(mut cfg) = state.global_config.lock() {
+    if upserts.is_empty() && removals.is_empty() {
+        return;
+    }
+    if let Ok(mut cfg) = state.global_config.lock() {
+        let mut map: std::collections::HashMap<String, PersistedDbSummaryEntry> = cfg
+            .get_setting(SETTING_DB_SUMMARIES_CACHE)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for k in removals {
+            map.remove(k);
+        }
+        for (k, v) in upserts {
+            map.insert(k.clone(), v.clone());
+        }
+        if let Ok(json) = serde_json::to_string(&map) {
             let _ = cfg.set_setting(SETTING_DB_SUMMARIES_CACHE, &json);
         }
     }
@@ -545,9 +566,11 @@ fn save_persisted_db_summaries(
 
 const INSTANT_SUMMARY_MAX_SEGMENTS: usize = 8;
 
-fn make_manifest_stub_dto(p: &Path, meta: &pd_storage::ManifestQuickMeta) -> DatabaseInfoDto {
-    let needs_backfill =
-        meta.header_backfill_version < pd_storage::CURRENT_HEADER_BACKFILL_VERSION;
+fn make_manifest_stub_dto(
+    p: &Path,
+    meta: &pd_storage::ManifestQuickMeta,
+    summary_loading: bool,
+) -> DatabaseInfoDto {
     DatabaseInfoDto {
         name: db_display_name(p),
         path: strip_windows_unc_prefix_str(&p.display().to_string()),
@@ -571,38 +594,97 @@ fn make_manifest_stub_dto(p: &Path, meta: &pd_storage::ManifestQuickMeta) -> Dat
         game_types: Vec::new(),
         game_formats: Vec::new(),
         summary_dirty: meta.summary_dirty,
-        needs_formats_backfill: needs_backfill,
+        needs_formats_backfill: false,
+        summary_loading,
+    }
+}
+
+struct InactiveRefreshItemGuard {
+    state: Arc<AppState>,
+    path: PathBuf,
+}
+
+impl Drop for InactiveRefreshItemGuard {
+    fn drop(&mut self) {
+        if let Ok(mut cur) = self.state.inactive_db_refresh_current.lock() {
+            if cur
+                .as_deref()
+                .is_some_and(|c| AppState::same_db_path(c, &self.path))
+            {
+                *cur = None;
+            }
+        }
+        let still_queued = self
+            .state
+            .inactive_db_refresh_queue
+            .lock()
+            .ok()
+            .is_some_and(|q| q.iter().any(|p| AppState::same_db_path(p, &self.path)));
+        if !still_queued {
+            if let Ok(mut set) = self.state.inactive_db_refreshing.lock() {
+                set.retain(|k| !AppState::same_db_path(k, &self.path));
+            }
+        }
     }
 }
 
 fn spawn_inactive_db_summary_refresh(state: Arc<AppState>, items: Vec<(PathBuf, u64)>) {
-    if items.is_empty() || state.auto_import.shutdown.load(Ordering::Relaxed) {
+    if items.is_empty()
+        || state.auto_import.shutdown.load(Ordering::Relaxed)
+        || state.inactive_db_refresh_cancel.load(Ordering::Acquire)
+    {
         return;
     }
-    let mut queued: Vec<(PathBuf, ActiveImportGuard)> = Vec::new();
-    {
-        let Ok(mut set) = state.inactive_db_refreshing.lock() else {
+
+    let need_spawn = {
+        let Ok(mut q) = state.inactive_db_refresh_queue.lock() else {
             return;
         };
+        let mut cur_opt = state
+            .inactive_db_refresh_current
+            .lock()
+            .ok()
+            .and_then(|c| c.clone());
+        let mut set = match state.inactive_db_refreshing.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut enqueued_any = false;
         for (p, _stamp) in items {
             let norm = AppState::normalize_db_path(&p);
-            if set.iter().any(|q| AppState::same_db_path(q, &norm)) {
-                continue;
-            }
-            if queued
-                .iter()
-                .any(|(q, _)| AppState::same_db_path(q, &norm))
+            if state.is_db_deleting_public(&norm)
+                || state.is_db_already_open(&norm)
+                || !norm.join("manifest.json").is_file()
             {
                 continue;
             }
+            if cur_opt
+                .as_deref()
+                .is_some_and(|c| AppState::same_db_path(c, &norm))
+            {
+                continue;
+            }
+            if q.iter().any(|existing| AppState::same_db_path(existing, &norm)) {
+                continue;
+            }
+            if set.iter().any(|existing| AppState::same_db_path(existing, &norm)) {
+                continue;
+            }
             set.insert(norm.clone());
-            queued.push((
-                norm.clone(),
-                ActiveImportGuard::new(Arc::clone(&state.inactive_db_refreshing), norm),
-            ));
+            q.push_back(norm);
+            enqueued_any = true;
         }
-    }
-    if queued.is_empty() {
+        let _ = cur_opt.take();
+        if !enqueued_any {
+            false
+        } else {
+            !state
+                .inactive_db_refresh_worker_running
+                .swap(true, Ordering::AcqRel)
+        }
+    };
+
+    if !need_spawn {
         return;
     }
 
@@ -613,38 +695,117 @@ fn spawn_inactive_db_summary_refresh(state: Arc<AppState>, items: Vec<(PathBuf, 
             }
         }
     }
+
     let state_bg = Arc::clone(&state);
-    if let Ok(jh) = std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("h2n5-db-meta".to_string())
-        .spawn(move || {
-            for (p, _guard) in queued {
-                if state_bg.auto_import.shutdown.load(Ordering::Relaxed) {
-                    break;
+        .spawn(move || loop {
+            if state_bg.auto_import.shutdown.load(Ordering::Relaxed)
+                || state_bg.inactive_db_refresh_cancel.load(Ordering::Acquire)
+            {
+                if let Ok(mut q) = state_bg.inactive_db_refresh_queue.lock() {
+                    let drained: Vec<PathBuf> = q.drain(..).collect();
+                    if let Ok(mut set) = state_bg.inactive_db_refreshing.lock() {
+                        for p in &drained {
+                            set.retain(|k| !AppState::same_db_path(k, p));
+                        }
+                    }
+                    state_bg
+                        .inactive_db_refresh_worker_running
+                        .store(false, Ordering::Release);
                 }
-                if state_bg.is_db_deleting_public(&p) || state_bg.is_db_already_open(&p) {
-                    continue;
-                }
-                let Ok(lw) = Database::read_lightweight_summary(&p) else {
-                    continue;
-                };
-                if state_bg.auto_import.shutdown.load(Ordering::Relaxed)
-                    || state_bg.is_db_deleting_public(&p)
-                    || state_bg.is_db_already_open(&p)
-                {
-                    continue;
-                }
-                let stamp = db_dir_stamp(&p);
-                let dto = summarize_lightweight_db(lw, &p, false);
-                state_bg.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
-                let key = db_path_key(&p);
-                let mut map = load_persisted_db_summaries(&state_bg);
-                map.insert(key, PersistedDbSummaryEntry::from_dto(stamp, &dto));
-                save_persisted_db_summaries(&state_bg, &map);
+                break;
             }
-        })
-    {
-        if let Ok(mut slot) = state.inactive_db_refresh_thread.lock() {
-            *slot = Some(jh);
+
+            let next_p = {
+                let Ok(mut q) = state_bg.inactive_db_refresh_queue.lock() else {
+                    state_bg
+                        .inactive_db_refresh_worker_running
+                        .store(false, Ordering::Release);
+                    break;
+                };
+                match q.pop_front() {
+                    Some(p) => {
+                        if let Ok(mut cur) = state_bg.inactive_db_refresh_current.lock() {
+                            *cur = Some(p.clone());
+                        }
+                        p
+                    }
+                    None => {
+                        if let Ok(mut cur) = state_bg.inactive_db_refresh_current.lock() {
+                            *cur = None;
+                        }
+                        state_bg
+                            .inactive_db_refresh_worker_running
+                            .store(false, Ordering::Release);
+                        break;
+                    }
+                }
+            };
+
+            let _item_guard = InactiveRefreshItemGuard {
+                state: Arc::clone(&state_bg),
+                path: next_p.clone(),
+            };
+
+            if state_bg.is_db_deleting_public(&next_p)
+                || state_bg.is_db_already_open(&next_p)
+                || !next_p.join("manifest.json").is_file()
+            {
+                continue;
+            }
+
+            let stamp_before = db_dir_stamp(&next_p);
+            if state_bg.is_inactive_db_failed_cached(&next_p, stamp_before) {
+                continue;
+            }
+
+            let lw = match Database::read_lightweight_summary(&next_p) {
+                Ok(v) => v,
+                Err(_) => {
+                    state_bg.record_inactive_db_failed(&next_p, stamp_before);
+                    continue;
+                }
+            };
+
+            if state_bg.auto_import.shutdown.load(Ordering::Relaxed)
+                || state_bg.inactive_db_refresh_cancel.load(Ordering::Acquire)
+                || state_bg.is_db_deleting_public(&next_p)
+                || state_bg.is_db_already_open(&next_p)
+                || !next_p.join("manifest.json").is_file()
+            {
+                continue;
+            }
+
+            // TOCTOU guard: if the DB changed on disk while segments were being summarized,
+            // do NOT cache an outdated summary under the new directory stamp!
+            let stamp_after = db_dir_stamp(&next_p);
+            if stamp_after != stamp_before {
+                continue;
+            }
+
+            state_bg.clear_inactive_db_failed(&next_p);
+            let dto = summarize_lightweight_db(lw, &next_p, false);
+            state_bg.cache_inactive_db_summary(next_p.clone(), stamp_before, dto.clone());
+            let key = db_path_key(&next_p);
+            let entry = PersistedDbSummaryEntry::from_dto(stamp_before, &dto);
+            patch_persisted_db_summaries(&state_bg, &[(key, entry)], &[]);
+        }) {
+        Ok(jh) => {
+            if let Ok(mut slot) = state.inactive_db_refresh_thread.lock() {
+                *slot = Some(jh);
+            }
+        }
+        Err(_) => {
+            state
+                .inactive_db_refresh_worker_running
+                .store(false, Ordering::Release);
+            if let Ok(mut q) = state.inactive_db_refresh_queue.lock() {
+                q.clear();
+            }
+            if let Ok(mut set) = state.inactive_db_refreshing.lock() {
+                set.clear();
+            }
         }
     }
 }
@@ -671,8 +832,8 @@ pub async fn list_databases(
         tokio::task::spawn_blocking(move || -> ApiResult<(Vec<DatabaseInfoDto>, Vec<(PathBuf, u64)>)> {
             let mut by_key: std::collections::HashMap<String, DatabaseInfoDto> =
                 std::collections::HashMap::new();
-            let mut persisted_cache = load_persisted_db_summaries(&state_cl);
-            let mut persisted_dirty = false;
+            let persisted_cache = load_persisted_db_summaries(&state_cl);
+            let mut persisted_upserts: Vec<(String, PersistedDbSummaryEntry)> = Vec::new();
             let mut stale_for_bg_refresh: Vec<(PathBuf, u64)> = Vec::new();
 
             // 1. Live open databases in memory
@@ -691,9 +852,8 @@ pub async fn list_databases(
                         || e.summary_dirty != dto.summary_dirty
                         || e.needs_formats_backfill != dto.needs_formats_backfill
                 }) {
-                    persisted_cache
-                        .insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
-                    persisted_dirty = true;
+                    persisted_upserts
+                        .push((key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto)));
                 }
                 by_key.insert(key, dto);
             }
@@ -704,6 +864,9 @@ pub async fn list_databases(
             for p in &saved_recents {
                 let key = db_path_key(p);
                 if by_key.contains_key(&key) {
+                    continue;
+                }
+                if !p.join("manifest.json").is_file() {
                     continue;
                 }
                 let stamp = db_dir_stamp(p);
@@ -734,50 +897,67 @@ pub async fn list_databases(
                             {
                                 dto.needs_formats_backfill = false;
                                 state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
-                                persisted_cache.insert(
+                                persisted_upserts.push((
                                     key.clone(),
                                     PersistedDbSummaryEntry::from_dto(stamp, &dto),
-                                );
-                                persisted_dirty = true;
+                                ));
                                 by_key.insert(key, dto);
                                 continue;
                             }
                         }
                     }
                     by_key.insert(key, dto);
-                    stale_for_bg_refresh.push((p.clone(), stamp));
+                    if !state_cl.is_inactive_db_failed_cached(p, stamp) {
+                        stale_for_bg_refresh.push((p.clone(), stamp));
+                    }
                     continue;
                 }
                 if let Ok(meta) = Database::peek_manifest_meta(p) {
                     if meta.active_segments <= INSTANT_SUMMARY_MAX_SEGMENTS {
-                        if let Ok(lw) = Database::read_lightweight_summary(p) {
-                            let fresh_stamp = db_dir_stamp(p);
-                            let dto = summarize_lightweight_db(lw, p, false);
-                            state_cl.cache_inactive_db_summary(p.clone(), fresh_stamp, dto.clone());
-                            persisted_cache.insert(
-                                key.clone(),
-                                PersistedDbSummaryEntry::from_dto(fresh_stamp, &dto),
-                            );
-                            persisted_dirty = true;
-                            by_key.insert(key, dto);
+                        let stamp_before = db_dir_stamp(p);
+                        if !state_cl.is_inactive_db_failed_cached(p, stamp_before) {
+                            match Database::read_lightweight_summary(p) {
+                                Ok(lw) => {
+                                    let fresh_stamp = db_dir_stamp(p);
+                                    let dto = summarize_lightweight_db(lw, p, false);
+                                    if fresh_stamp == stamp_before {
+                                        state_cl.cache_inactive_db_summary(
+                                            p.clone(),
+                                            fresh_stamp,
+                                            dto.clone(),
+                                        );
+                                        persisted_upserts.push((
+                                            key.clone(),
+                                            PersistedDbSummaryEntry::from_dto(fresh_stamp, &dto),
+                                        ));
+                                    }
+                                    by_key.insert(key, dto);
+                                }
+                                Err(_) => {
+                                    state_cl.record_inactive_db_failed(p, stamp_before);
+                                    by_key.insert(key, make_manifest_stub_dto(p, &meta, false));
+                                }
+                            }
+                        } else {
+                            by_key.insert(key, make_manifest_stub_dto(p, &meta, false));
                         }
+                    } else if state_cl.is_inactive_db_failed_cached(p, stamp) {
+                        by_key.insert(key, make_manifest_stub_dto(p, &meta, false));
                     } else {
-                        let stub = make_manifest_stub_dto(p, &meta);
-                        by_key.insert(key, stub);
+                        by_key.insert(key, make_manifest_stub_dto(p, &meta, true));
                         stale_for_bg_refresh.push((p.clone(), stamp));
                     }
                 }
             }
 
-            // Keep persistent summary cache tidy (prune entries no longer in active/recent list)
-            let prev_len = persisted_cache.len();
-            persisted_cache.retain(|k, _| by_key.contains_key(k));
-            if persisted_cache.len() != prev_len {
-                persisted_dirty = true;
-            }
-            if persisted_dirty {
-                save_persisted_db_summaries(&state_cl, &persisted_cache);
-            }
+            // Atomically patch only changed/removed keys in `config.sqlite::db_summaries_cache`
+            // so concurrent `h2n5-db-meta` updates are never clobbered.
+            let persisted_removals: Vec<String> = persisted_cache
+                .keys()
+                .filter(|k| !by_key.contains_key(*k))
+                .cloned()
+                .collect();
+            patch_persisted_db_summaries(&state_cl, &persisted_upserts, &persisted_removals);
 
             // 3. Deterministic order: active DB first, then saved recent order, then any remaining open DBs
             let mut out = Vec::with_capacity(by_key.len());
@@ -799,14 +979,15 @@ pub async fn list_databases(
         .await
         .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    if !stale_for_bg_refresh.is_empty() {
+    let has_stale = !stale_for_bg_refresh.is_empty();
+    if has_stale {
         spawn_inactive_db_summary_refresh(state.clone(), stale_for_bg_refresh);
     }
 
     Ok(Json(ListDatabasesResponse {
         active_path: active_str,
         databases,
-        summaries_refreshing: state.is_inactive_db_refresh_active(),
+        summaries_refreshing: has_stale || state.is_inactive_db_refresh_active(),
     }))
 }
 
@@ -978,17 +1159,26 @@ pub async fn backfill_formats_buyins(
 
     let (h_rep, t_rep) = tokio::task::spawn_blocking(
         move || -> ApiResult<(pd_storage::HeaderBackfillReport, pd_storage::TournamentBackfillReport)> {
+            // Phase 1: decompress & scan `raw_blocks.zst` under shared read lock so read endpoints stay responsive.
+            let prepared = {
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.scan_header_backfill_deltas(
+                    pd_parsers::tournament_meta::reclassify_raw_header_with_source,
+                )?
+            };
+            // Phase 2: brief write lock to swap modified segment headers & backfill tournament hashes.
             let mut db = db_arc
                 .write()
                 .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let h_rep = db.backfill_hand_headers_with_source(
-                pd_parsers::tournament_meta::reclassify_raw_header_with_source,
-            )?;
+            let h_rep = db.commit_header_backfill(prepared)?;
             let t_rep = db.backfill_tournament_hashes()?;
             let stored_sums = db.list_tournament_summaries()?;
             if !stored_sums.is_empty() {
                 let _ = db.apply_tournament_summaries_to_segments(&stored_sums)?;
             }
+            let _ = db.checkpoint_meta_passive();
             state_cl.update_cached_db_meta(
                 &db_path_cl,
                 db.fast_live_hand_count(),
@@ -2269,17 +2459,27 @@ pub async fn compact_database(
     let (db_path, db_arc) = state.active_db()?;
     let _mutation_guard = state.try_acquire_import_lock(&db_path)?;
     let state_cl = state.clone();
+    let db_path_str = strip_windows_unc_prefix_str(&db_path.display().to_string());
+    let db_path_ic = db_path.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<CompactResponse> {
         let t0 = Instant::now();
-        let mut db = db_arc
-            .write()
-            .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let r = db.compact_segments()?;
-        state_cl.update_cached_db_meta(
-            &db_path,
-            db.fast_live_hand_count(),
-            Some(db.db_snapshot_sig()),
-        );
+        let r = {
+            let mut db = db_arc
+                .write()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let r = db.compact_segments()?;
+            let _ = db.checkpoint_meta_passive();
+            state_cl.update_cached_db_meta(
+                &db_path,
+                db.fast_live_hand_count(),
+                Some(db.db_snapshot_sig()),
+            );
+            r
+        };
+        state_cl.invalidate_db_caches(&db_path_str);
+        if let Ok(mut ic) = state_cl.inactive_db_cache.lock() {
+            ic.remove(&db_path_ic);
+        }
         Ok(CompactResponse {
             segments_before: r.segments_before,
             segments_after: r.segments_after,
@@ -2331,11 +2531,13 @@ pub async fn start_compact_job(
         let db_arc_cl = Arc::clone(&db_arc);
         let db_path_cl = db_path.clone();
         tokio::task::spawn_blocking(move || -> ApiResult<(pd_storage::CompactionPlan, u64)> {
-            let db = db_arc_cl
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let plan = db.begin_compaction_plan()?;
-            let disk = dir_size_bytes(&db_path_cl);
+            let plan = {
+                let db = db_arc_cl
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.begin_compaction_plan()?
+            };
+            let disk = pd_storage::estimate_dir_disk_bytes_fast_for_path(&db_path_cl);
             Ok((plan, disk))
         })
         .await
@@ -2489,6 +2691,7 @@ pub async fn start_compact_job(
             };
             let res = db.commit_compaction(&plan, batch);
             if res.is_ok() {
+                let _ = db.checkpoint_meta_passive();
                 state_bg.update_cached_db_meta(
                     &db_path_bg,
                     db.fast_live_hand_count(),
@@ -2497,6 +2700,14 @@ pub async fn start_compact_job(
             }
             res
         };
+        if commit_res.is_ok() {
+            state_bg.invalidate_db_caches(&strip_windows_unc_prefix_str(
+                &db_path_bg.display().to_string(),
+            ));
+            if let Ok(mut ic) = state_bg.inactive_db_cache.lock() {
+                ic.remove(&db_path_bg);
+            }
+        }
 
         let (report, old_dirs) = match commit_res {
             Ok(v) => v,
@@ -2530,7 +2741,7 @@ pub async fn start_compact_job(
             }
         }
 
-        let disk_after = dir_size_bytes(&db_path_bg);
+        let disk_after = pd_storage::estimate_dir_disk_bytes_fast_for_path(&db_path_bg);
         let elapsed = job_bg.started_at.elapsed().as_secs_f64();
         let hps = if elapsed > 0.001 {
             plan.hands_total as f64 / elapsed
@@ -4554,7 +4765,7 @@ Total pot 200 | Rake 0";
 mod tests_v5090 {
     use super::{
         db_dir_stamp, db_path_key, list_databases, load_persisted_db_summaries,
-        save_persisted_db_summaries,
+        patch_persisted_db_summaries,
     };
     use crate::state::{ActiveImportGuard, AppState, ServerConfig};
     use axum::extract::State;
@@ -4632,11 +4843,11 @@ Total pot 2 | Rake 0";
         {
             let state2 = AppState::new_with_config_path(cfg.clone(), cfg_path.clone()).unwrap();
             let mut cache = load_persisted_db_summaries(&state2);
-            let entry = cache.get_mut(&key_inactive).expect("inactive entry must exist");
+            let mut entry = cache.remove(&key_inactive).expect("inactive entry must exist");
             entry.schema_v = 0;
             entry.needs_formats_backfill = true;
             assert_eq!(entry.stamp, db_dir_stamp(&norm_inactive));
-            save_persisted_db_summaries(&state2, &cache);
+            patch_persisted_db_summaries(&state2, &[(key_inactive.clone(), entry)], &[]);
 
             // Verify `header_backfill_version == CURRENT` on disk without touching manifest.json mtime,
             // so same-stamp schema_v upgrade finishes in-place in < 5ms!
@@ -4657,10 +4868,10 @@ Total pot 2 | Rake 0";
 
             // Now force stale `stamp` (simulates DB changed externally on disk) -> instant stale return + bg refresh
             let mut cache2 = load_persisted_db_summaries(&state2);
-            let e2 = cache2.get_mut(&key_inactive).unwrap();
+            let mut e2 = cache2.remove(&key_inactive).unwrap();
             e2.stamp ^= 0x1234_5678;
             e2.total_hands = 999;
-            save_persisted_db_summaries(&state2, &cache2);
+            patch_persisted_db_summaries(&state2, &[(key_inactive.clone(), e2)], &[]);
             state2.signal_shutdown();
         }
 

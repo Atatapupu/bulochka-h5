@@ -634,6 +634,32 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
                 | "brl"
                 | "rub"
                 | "usdt"
+                | "usdc"
+                | "chp"
+                | "try"
+                | "php"
+                | "mxn"
+                | "nzd"
+                | "huf"
+                | "ron"
+                | "uah"
+                | "kr"
+                | "bgn"
+                | "hrk"
+                | "rsd"
+                | "ars"
+                | "clp"
+                | "cop"
+                | "pen"
+                | "thb"
+                | "vnd"
+                | "myr"
+                | "sgd"
+                | "hkd"
+                | "twd"
+                | "zar"
+                | "ils"
+                | "aed"
                 | "sek"
                 | "czk"
                 | "aud"
@@ -653,6 +679,7 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
                 | "gc"
         );
         let has_cur_amt = (t.starts_with(['$', '€', '£', '¥', '₮', '₽'])
+            || t.ends_with(['$', '€', '£', '¥', '₮', '₽'])
             || tl.starts_with("us$")
             || tl.starts_with("c$")
             || tl.starts_with("r$"))

@@ -471,6 +471,7 @@ pub struct ActiveImportGuard {
     path: PathBuf,
 }
 
+#[cfg(test)]
 impl ActiveImportGuard {
     pub(crate) fn new(set: Arc<Mutex<HashSet<PathBuf>>>, path: PathBuf) -> Self {
         Self { set, path }
@@ -581,6 +582,16 @@ pub struct AppState {
     pub inactive_db_cache: Mutex<HashMap<PathBuf, (u64, crate::handlers_db::DatabaseInfoDto)>>,
     /// Canonical paths of inactive `.pddb` databases currently queued or refreshing summaries in background.
     pub inactive_db_refreshing: Arc<Mutex<HashSet<PathBuf>>>,
+    /// FIFO queue of canonical paths waiting for the single `h2n5-db-meta` worker.
+    pub inactive_db_refresh_queue: Mutex<VecDeque<PathBuf>>,
+    /// Canonical path currently being inspected inside `h2n5-db-meta`.
+    pub inactive_db_refresh_current: Mutex<Option<PathBuf>>,
+    /// Cooperative shutdown flag for `h2n5-db-meta`.
+    pub inactive_db_refresh_cancel: Arc<AtomicBool>,
+    /// True while a single `h2n5-db-meta` worker thread is live/draining the queue.
+    pub inactive_db_refresh_worker_running: AtomicBool,
+    /// Negative cache `(stamp, failed_at)` for inactive DBs whose lightweight summary failed.
+    pub inactive_db_failed: Mutex<HashMap<PathBuf, (u64, Instant)>>,
     /// JoinHandle for the active background `h2n5-db-meta` thread.
     pub inactive_db_refresh_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Optional native desktop window host for spawning detached floating OS windows.
@@ -697,6 +708,11 @@ impl AppState {
             pots_report_gen: AtomicU64::new(0),
             inactive_db_cache: Mutex::new(HashMap::new()),
             inactive_db_refreshing: Arc::new(Mutex::new(HashSet::new())),
+            inactive_db_refresh_queue: Mutex::new(VecDeque::new()),
+            inactive_db_refresh_current: Mutex::new(None),
+            inactive_db_refresh_cancel: Arc::new(AtomicBool::new(false)),
+            inactive_db_refresh_worker_running: AtomicBool::new(false),
+            inactive_db_failed: Mutex::new(HashMap::new()),
             inactive_db_refresh_thread: Mutex::new(None),
             window_host: RwLock::new(None),
             bulochka_http: reqwest::Client::builder()
@@ -840,10 +856,40 @@ impl AppState {
     }
 
     pub fn is_inactive_db_refresh_active(&self) -> bool {
-        self.inactive_db_refreshing
-            .lock()
-            .ok()
-            .is_some_and(|g| !g.is_empty())
+        self.inactive_db_refresh_worker_running
+            .load(Ordering::Acquire)
+            || self
+                .inactive_db_refreshing
+                .lock()
+                .ok()
+                .is_some_and(|g| !g.is_empty())
+    }
+
+    pub fn is_inactive_db_failed_cached(&self, path: &Path, stamp: u64) -> bool {
+        let norm = Self::normalize_db_path(path);
+        if let Ok(mut map) = self.inactive_db_failed.lock() {
+            if let Some(&(st, at)) = map.get(&norm) {
+                if st == stamp && at.elapsed() < Duration::from_secs(120) {
+                    return true;
+                }
+                map.remove(&norm);
+            }
+        }
+        false
+    }
+
+    pub fn record_inactive_db_failed(&self, path: &Path, stamp: u64) {
+        let norm = Self::normalize_db_path(path);
+        if let Ok(mut map) = self.inactive_db_failed.lock() {
+            map.insert(norm, (stamp, Instant::now()));
+        }
+    }
+
+    pub fn clear_inactive_db_failed(&self, path: &Path) {
+        let norm = Self::normalize_db_path(path);
+        if let Ok(mut map) = self.inactive_db_failed.lock() {
+            map.retain(|k, _| !Self::same_db_path(k, &norm));
+        }
     }
 
     pub(crate) fn is_db_already_open(&self, path: &Path) -> bool {
@@ -922,6 +968,17 @@ impl AppState {
             }
         }
         let norm = Self::normalize_db_path(path);
+        if is_manual && activate {
+            let cancel_other = self
+                .opening_db
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|st| !Self::same_db_path(&st.path, &norm)))
+                .unwrap_or(false);
+            if cancel_other {
+                self.cancel_background_open_db();
+            }
+        }
         // Lock ordering: `deleting_dbs` -> `opening_db_paths`.
         let _open_guard = {
             let del = self
@@ -1003,6 +1060,7 @@ impl AppState {
         if let Ok(mut c) = self.inactive_db_cache.lock() {
             c.remove(&canonical_norm);
         }
+        self.clear_inactive_db_failed(&canonical_norm);
         let (final_arc, is_active_after_insert) = {
             // Lock ordering: `deleting_dbs` -> `db_mgr`.
             let del = self
@@ -1024,6 +1082,23 @@ impl AppState {
                 .db_mgr
                 .write()
                 .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+            if !is_manual
+                && !activate
+                && mgr
+                    .active_path
+                    .as_ref()
+                    .is_some_and(|a| !Self::same_db_path(a, &canonical_norm))
+            {
+                if let Some(ref p) = progress {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+                drop(mgr);
+                drop(del);
+                drop(arc_db);
+                return Err(ApiError::cancelled(
+                    "background database open superseded by active database switch",
+                ));
+            }
             let chosen = if let Some(existing) = mgr.databases.get(&canonical_norm).cloned() {
                 existing
             } else {
@@ -1061,6 +1136,8 @@ impl AppState {
     /// Signals cooperative shutdown across background workers, DB open, studies, imports, and compactions.
     pub fn signal_shutdown(&self) {
         self.auto_import.shutdown.store(true, Ordering::Relaxed);
+        self.inactive_db_refresh_cancel
+            .store(true, Ordering::Release);
         self.cancel_background_open_db();
         if let Ok(map) = self.active_study_cancels.lock() {
             for flag in map.values() {
@@ -1075,6 +1152,18 @@ impl AppState {
     /// Cancels any active background database open and joins its worker thread up to `timeout`.
     pub fn cancel_and_join_background_open_db(&self, timeout: Duration) {
         self.cancel_background_open_db();
+        self.inactive_db_refresh_cancel
+            .store(true, Ordering::Release);
+        if let Ok(mut q) = self.inactive_db_refresh_queue.lock() {
+            let drained: Vec<PathBuf> = q.drain(..).collect();
+            if !drained.is_empty() {
+                if let Ok(mut r) = self.inactive_db_refreshing.lock() {
+                    for p in &drained {
+                        r.remove(p);
+                    }
+                }
+            }
+        }
         let handle = self
             .opening_db_thread
             .lock()
@@ -1095,6 +1184,10 @@ impl AppState {
             .ok()
             .and_then(|mut g| g.take());
         if let Some(h) = meta_handle {
+            let deadline = Instant::now() + timeout.min(Duration::from_millis(1500));
+            while !h.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(15));
+            }
             if h.is_finished() {
                 let _ = h.join();
             }
@@ -1317,6 +1410,41 @@ impl AppState {
             }
         };
 
+        // 1. Dequeue target from background `h2n5-db-meta` refresh and briefly wait if it is
+        //    currently reading this exact DB's `meta.sqlite` (prevents Windows Sharing Violation).
+        if let Ok(mut q) = self.inactive_db_refresh_queue.lock() {
+            q.retain(|p| !same_path(p));
+        }
+        let is_cur = self
+            .inactive_db_refresh_current
+            .lock()
+            .ok()
+            .is_some_and(|c| c.as_deref().is_some_and(same_path));
+        if !is_cur {
+            if let Ok(mut r) = self.inactive_db_refreshing.lock() {
+                r.retain(|k| !same_path(k));
+            }
+        }
+        {
+            let wait_deadline = Instant::now() + Duration::from_millis(2000);
+            loop {
+                let busy_cur = self
+                    .inactive_db_refresh_current
+                    .lock()
+                    .ok()
+                    .is_some_and(|c| c.as_deref().is_some_and(same_path));
+                if !busy_cur {
+                    break;
+                }
+                if Instant::now() >= wait_deadline {
+                    return Err(ApiError::conflict(
+                        "База данных сейчас индексируется — повторите удаление через секунду.",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
         // 2. Validate that the target is a genuine `.pddb` folder (if it still exists on disk)
         let exists_on_disk = norm.exists();
         if exists_on_disk {
@@ -1476,12 +1604,16 @@ impl AppState {
         }
 
         // 5. Purge caches & persisted recent_dbs / last_db_path ONLY after disk deletion succeeded!
+        if let Ok(mut q) = self.inactive_db_refresh_queue.lock() {
+            q.retain(|k| !same_path(k));
+        }
         if let Ok(mut r) = self.inactive_db_refreshing.lock() {
             r.retain(|k| !same_path(k));
         }
         if let Ok(mut c) = self.inactive_db_cache.lock() {
             c.retain(|k, _| !same_path(k));
         }
+        self.clear_inactive_db_failed(&norm);
         if let Ok(mut c) = self.cached_db_hands.lock() {
             c.retain(|k, _| !same_path(k));
         }
@@ -1497,6 +1629,23 @@ impl AppState {
             if let Ok(Some(last)) = cfg.get_setting(pd_storage::SETTING_LAST_DB_PATH) {
                 if same_path(Path::new(&last)) {
                     let _ = cfg.set_setting(pd_storage::SETTING_LAST_DB_PATH, "");
+                }
+            }
+            if let Ok(Some(raw_cache)) =
+                cfg.get_setting(pd_storage::SETTING_DB_SUMMARIES_CACHE)
+            {
+                if let Ok(mut map) =
+                    serde_json::from_str::<std::collections::HashMap<String, serde_json::Value>>(
+                        &raw_cache,
+                    )
+                {
+                    let prev_len = map.len();
+                    map.retain(|k, _| !same_path(Path::new(k)));
+                    if map.len() != prev_len {
+                        if let Ok(json) = serde_json::to_string(&map) {
+                            let _ = cfg.set_setting(pd_storage::SETTING_DB_SUMMARIES_CACHE, &json);
+                        }
+                    }
                 }
             }
         }

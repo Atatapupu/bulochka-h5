@@ -1583,6 +1583,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         room_id: row.room_id,
         tournament_hash: row.tournament_hash,
         limit: 2000,
+        tail: mode === 'late',
       });
       if (!res.hands.length) {
         onNotify('info', tr('В турнире не найдено раздач', 'No hands found in tournament'));

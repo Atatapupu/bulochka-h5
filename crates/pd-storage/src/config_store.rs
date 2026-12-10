@@ -1243,6 +1243,74 @@ impl GlobalConfigStore {
         self.upsert_alias_with_folder(name, members_json, None)
     }
 
+    pub fn upsert_aliases_batch(
+        &mut self,
+        items: &[(String, String, Option<String>)],
+    ) -> Result<Vec<AliasRecord>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = now_unix_secs();
+        for (_, _, fld) in items {
+            if let Some(nf) = fld
+                .as_deref()
+                .map(normalize_folder_path)
+                .filter(|s| !s.is_empty())
+            {
+                let _ = self.create_alias_folder(&nf);
+            }
+        }
+        let has_folder = self.has_alias_folder_col;
+        let folder_expr = if has_folder { "folder" } else { "'' AS folder" };
+        let sel_sql = format!(
+            "SELECT alias_id, name, members_json, folder_val, created_at FROM (
+                 SELECT alias_id, name, members_json, {folder_expr} AS folder_val, created_at
+                 FROM aliases WHERE name = ?1
+             )"
+        );
+
+        let tx = self.conn.transaction()?;
+        let mut out = Vec::with_capacity(items.len());
+        {
+            let mut stmt_with_folder = if has_folder {
+                Some(tx.prepare_cached(
+                    "INSERT INTO aliases (name, members_json, folder, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(name) DO UPDATE SET
+                         members_json = excluded.members_json,
+                         folder = excluded.folder,
+                         updated_at = excluded.updated_at",
+                )?)
+            } else {
+                None
+            };
+            let mut stmt_no_folder = tx.prepare_cached(
+                "INSERT INTO aliases (name, members_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(name) DO UPDATE SET
+                     members_json = excluded.members_json,
+                     updated_at = excluded.updated_at",
+            )?;
+            let mut stmt_sel = tx.prepare_cached(&sel_sql)?;
+
+            for (name, members_json, folder) in items {
+                let norm_folder = folder.as_deref().map(normalize_folder_path);
+                if let (Some(stmt), Some(nf)) = (stmt_with_folder.as_mut(), norm_folder.as_ref()) {
+                    stmt.execute(params![name, members_json, nf, now, now])?;
+                } else {
+                    stmt_no_folder.execute(params![name, members_json, now, now])?;
+                }
+                let rec = stmt_sel
+                    .query_row(params![name], map_alias_row)
+                    .optional()?
+                    .ok_or_else(|| StorageError::NotFound(format!("alias '{name}'")))?;
+                out.push(rec);
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn upsert_alias_with_folder(
         &mut self,
         name: &str,

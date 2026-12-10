@@ -76,7 +76,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [subView, setSubView] = useState<SpinSubView>('multipliers');
-  const [stackTableFilter, setStackTableFilter] = useState<'all' | '4max' | '3max' | 'hu'>('all');
+  const [stackTableFilter, setStackTableFilter] = useState<'all' | '5-6max' | '4max' | '3max' | 'hu'>('all');
   const [openingPopup, setOpeningPopup] = useState(false);
   const seqRef = useRef(0);
 
@@ -145,6 +145,12 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
     return fallback;
   };
 
+  const hasFiveSixWay = Boolean(
+    data &&
+      ((data.five_six_way && data.five_six_way.hands > 0) ||
+        data.stack_brackets.some((r) => r.table_state === '5-6max'))
+  );
+
   const hasFourWay = Boolean(
     data &&
       ((data.four_way && data.four_way.hands > 0) ||
@@ -152,14 +158,23 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
   );
 
   useEffect(() => {
-    if (stackTableFilter === '4max' && data && !hasFourWay) {
+    if (stackTableFilter === '5-6max' && data && !hasFiveSixWay) {
+      setStackTableFilter('all');
+    } else if (stackTableFilter === '4max' && data && !hasFourWay) {
       setStackTableFilter('all');
     }
-  }, [stackTableFilter, data, hasFourWay]);
+  }, [stackTableFilter, data, hasFiveSixWay, hasFourWay]);
 
   const phaseCards = useMemo(() => {
     if (!data) return [];
     const cards: { key: string; title: string; split: SpinAnalyticsReport['three_way'] }[] = [];
+    if (data.five_six_way && data.five_six_way.hands > 0) {
+      cards.push({
+        key: '5-6way',
+        title: tr('Фаза 5–6-max (5–6 игроков)', '5–6-Max Phase (5–6 players)'),
+        split: data.five_six_way,
+      });
+    }
     if (data.four_way && data.four_way.hands > 0) {
       cards.push({
         key: '4way',
@@ -502,6 +517,15 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                     >
                       {tr('Все', 'All')}
                     </button>
+                    {hasFiveSixWay ? (
+                      <button
+                        type="button"
+                        aria-pressed={stackTableFilter === '5-6max'}
+                        onClick={() => setStackTableFilter('5-6max')}
+                      >
+                        5-6max
+                      </button>
+                    ) : null}
                     {hasFourWay ? (
                       <button
                         type="button"
@@ -712,7 +736,13 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                           >
                             <td>
                               <span className="pd-badge" style={{ marginRight: 6 }}>
-                                {row.table_state === '4max' ? '4-max' : row.table_state === '3max' ? '3-max' : 'HU'}
+                                {row.table_state === '5-6max'
+                                  ? '5-6max'
+                                  : row.table_state === '4max'
+                                    ? '4-max'
+                                    : row.table_state === '3max'
+                                      ? '3-max'
+                                      : 'HU'}
                               </span>
                               <b>{row.position}</b>
                             </td>

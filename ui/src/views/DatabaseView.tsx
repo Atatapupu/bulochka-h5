@@ -1375,20 +1375,23 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
           <div className="db-grid" style={{ flex: 'none' }}>
             {databases.map((db) => {
               const displayPath = cleanPath(db.path);
-              const bytesPerHand =
-                db.bytes_per_hand != null
+              const isSummaryLoading = Boolean(db.summary_loading);
+              const bytesPerHand = isSummaryLoading
+                ? null
+                : db.bytes_per_hand != null
                   ? db.bytes_per_hand
                   : db.total_hands > 0
                     ? db.disk_bytes / db.total_hands
                     : null;
               const optimalSegments = Math.max(1, Math.ceil(db.total_hands / 500_000));
               const needsCompaction =
-                db.tombstoned_hands > 0 ||
-                (db.active_segments >= 12 &&
-                  (db.active_segments >= optimalSegments * 2 ||
-                    db.active_segments >= optimalSegments + 20));
+                !isSummaryLoading &&
+                (db.tombstoned_hands > 0 ||
+                  (db.active_segments >= 12 &&
+                    (db.active_segments >= optimalSegments * 2 ||
+                      db.active_segments >= optimalSegments + 20)));
               const needsFormatsBackfill =
-                Boolean(db.needs_formats_backfill) && db.total_hands > 0;
+                !isSummaryLoading && Boolean(db.needs_formats_backfill) && db.total_hands > 0;
               const compactBtnLabel =
                 db.tombstoned_hands > 0
                   ? tr(`Компакция (−${fmtInt(db.tombstoned_hands)} отк.)`, `Compact (−${fmtInt(db.tombstoned_hands)} purged)`)
@@ -1415,12 +1418,12 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                     {displayPath}
                   </div>
                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px 12px', fontSize: 12.5 }}>
-                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Рук:', 'Hands:')} <b>{fmtInt(db.total_hands)}</b></span>
-                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Игроков:', 'Players:')} <b>{fmtInt(db.unique_players)}</b></span>
-                    <span style={{ whiteSpace: 'nowrap' }}>{tr('На диске:', 'On disk:')} <b>{fmtBytes(db.disk_bytes, lang)}</b></span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Рук:', 'Hands:')} <b>{isSummaryLoading ? '…' : fmtInt(db.total_hands)}</b></span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{tr('Игроков:', 'Players:')} <b>{isSummaryLoading ? '…' : fmtInt(db.unique_players)}</b></span>
+                    <span style={{ whiteSpace: 'nowrap' }}>{tr('На диске:', 'On disk:')} <b>{isSummaryLoading ? '…' : fmtBytes(db.disk_bytes, lang)}</b></span>
                     <span style={{ whiteSpace: 'nowrap' }}>
                       {tr('Плотность:', 'Density:')}{' '}
-                      <b>{bytesPerHand != null ? `${fmtInt(bytesPerHand)} ${tr('Б/руку', 'B/hand')}` : '--'}</b>
+                      <b>{isSummaryLoading ? '…' : bytesPerHand != null ? `${fmtInt(bytesPerHand)} ${tr('Б/руку', 'B/hand')}` : '--'}</b>
                     </span>
                     {db.active_segments > 1 ? (
                       <span style={{ whiteSpace: 'nowrap' }}>{tr('Сегментов:', 'Segments:')} <b>{fmtInt(db.active_segments)}</b></span>

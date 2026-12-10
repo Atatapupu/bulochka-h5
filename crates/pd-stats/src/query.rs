@@ -139,6 +139,29 @@ impl Subject {
         let arr = val.as_array().ok_or_else(|| {
             StatsError::InvalidQuery(format!("alias '{}' members_json must be an array", rec.name))
         })?;
+        let mut pairs: Vec<(u8, String)> = Vec::new();
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                if let (Some(rid), Some(name)) = (
+                    obj.get("room_id").and_then(|v| v.as_u64()),
+                    obj.get("name")
+                        .or_else(|| obj.get("player_name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    let room = Room::from_u8(rid as u8);
+                    if room != Room::Unknown {
+                        pairs.push((room as u8, name.to_string()));
+                    }
+                }
+            }
+        }
+        let pid_map = if pairs.is_empty() {
+            std::collections::HashMap::new()
+        } else {
+            db.resolve_players_batch(&pairs)?
+        };
         let mut members = Vec::with_capacity(arr.len());
         for item in arr {
             if let Some(pid) = item.as_u64() {
@@ -160,9 +183,15 @@ impl Subject {
                     obj.get("name")
                         .or_else(|| obj.get("player_name"))
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty()),
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty()),
                 ) {
-                    Some(db.resolve_player_id(Room::from_u8(rid as u8), name)?)
+                    let room = Room::from_u8(rid as u8);
+                    if room != Room::Unknown {
+                        Some(pid_map.get(&(room as u8, name.to_ascii_lowercase())).copied())
+                    } else {
+                        Some(None)
+                    }
                 } else {
                     None
                 };

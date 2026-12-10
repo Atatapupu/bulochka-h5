@@ -294,3 +294,36 @@ fn v5080_imp103_encrypted_zip_entry_reports_password_protected() {
         "expected normalized 'archive is password protected' message, got {errs:?}"
     );
 }
+
+#[test]
+fn v5092_psp105_extended_currencies_and_suffix_cap() {
+    for (idx, (paren, sb_exp, bb_exp, pre)) in [
+        ("0.50€/1.00€ - 20€ Cap - EUR", 5_000i64, 10_000i64, ("0.50€", "1.00€", "20€")),
+        ("1/2 CHP", 10_000, 20_000, ("1", "2", "100")),
+        ("5/10 USDC", 50_000, 100_000, ("5", "10", "500")),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let hh = format!(
+            "PokerStars Hand #99900{idx}:  Hold'em No Limit ({paren}) - 2026/05/01 12:00:00 UTC\n\
+             Table 'ExtCur{idx}' 6-max Seat #1 is the button\n\
+             Seat 1: Hero ({} in chips)\n\
+             Seat 2: Opp ({} in chips)\n\
+             Hero: posts small blind {}\n\
+             Opp: posts big blind {}\n\
+             *** HOLE CARDS ***\n\
+             Dealt to Hero [As Ah]\n\
+             Hero: folds\n\
+             Uncalled bet ({}) returned to Opp\n\
+             Opp collected {} from pot\n\
+             *** SUMMARY ***\n\
+             Total pot {} | Rake 0\n",
+            pre.2, pre.2, pre.0, pre.1, pre.0, pre.1, pre.1
+        );
+        let parsed = parse_hand_auto(&hh)
+            .unwrap_or_else(|e| panic!("failed to parse header ({paren}): {e:?}"));
+        assert_eq!(parsed.sb_units, *sb_exp, "sb mismatch for {paren}");
+        assert_eq!(parsed.bb_units, *bb_exp, "bb mismatch for {paren}");
+    }
+}

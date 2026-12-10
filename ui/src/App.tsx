@@ -456,6 +456,8 @@ export const App: React.FC = () => {
 
   const bgSummaryRefreshTimerRef = useRef<number | null>(null);
   const bgSummaryRefreshCountRef = useRef(0);
+  const bgSummaryFailCountRef = useRef(0);
+  const refreshSeqRef = useRef(0);
   const bgSummaryMountedRef = useRef(true);
 
   const runRefreshDatabases = useCallback(async (silentBgPoll: boolean) => {
@@ -463,20 +465,23 @@ export const App: React.FC = () => {
       window.clearTimeout(bgSummaryRefreshTimerRef.current);
       bgSummaryRefreshTimerRef.current = null;
     }
+    const seq = ++refreshSeqRef.current;
     if (!silentBgPoll) {
       bgSummaryRefreshCountRef.current = 0;
+      bgSummaryFailCountRef.current = 0;
     }
     const maxAttempts = silentBgPoll ? 1 : 4;
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         const res = await api.listDatabases();
-        if (!bgSummaryMountedRef.current) return;
+        if (!bgSummaryMountedRef.current || seq !== refreshSeqRef.current) return;
+        bgSummaryFailCountRef.current = 0;
         setDatabases(res.databases);
         setActiveDbPath(res.active_path);
         setDbLoadError(null);
         setDbLoaded(true);
-        if (res.summaries_refreshing && bgSummaryRefreshCountRef.current < 20) {
+        if (res.summaries_refreshing && bgSummaryRefreshCountRef.current < 60) {
           bgSummaryRefreshCountRef.current += 1;
           bgSummaryRefreshTimerRef.current = window.setTimeout(() => {
             bgSummaryRefreshTimerRef.current = null;
@@ -495,7 +500,21 @@ export const App: React.FC = () => {
         }
       }
     }
-    if (silentBgPoll || !bgSummaryMountedRef.current) return;
+    if (!bgSummaryMountedRef.current || seq !== refreshSeqRef.current) return;
+    if (silentBgPoll) {
+      bgSummaryFailCountRef.current += 1;
+      if (bgSummaryFailCountRef.current <= 3 && bgSummaryRefreshCountRef.current < 60) {
+        bgSummaryRefreshCountRef.current += 1;
+        const delayMs = 2500 * bgSummaryFailCountRef.current;
+        bgSummaryRefreshTimerRef.current = window.setTimeout(() => {
+          bgSummaryRefreshTimerRef.current = null;
+          if (bgSummaryMountedRef.current) {
+            void runRefreshDatabases(true);
+          }
+        }, delayMs);
+      }
+      return;
+    }
     setDbLoadError(
       lastErr instanceof Error
         ? lastErr.message
@@ -2087,7 +2106,9 @@ export const App: React.FC = () => {
                     { value: '__opening__', label: openingProgressText },
                     ...databases.map((db) => ({
                       value: db.path,
-                      label: `${db.name} (${fmtInt(db.total_hands)})`,
+                      label: db.summary_loading
+                        ? `${db.name} (…)`
+                        : `${db.name} (${fmtInt(db.total_hands)})`,
                     })),
                   ]
                 : !dbLoaded
@@ -2102,7 +2123,9 @@ export const App: React.FC = () => {
                             : []),
                           ...databases.map((db) => ({
                             value: db.path,
-                            label: `${db.name} (${fmtInt(db.total_hands)})`,
+                            label: db.summary_loading
+                              ? `${db.name} (…)`
+                              : `${db.name} (${fmtInt(db.total_hands)})`,
                           })),
                         ];
               return (

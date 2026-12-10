@@ -672,6 +672,7 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
 
     let rfi_rows = [
         ("RFI Total", "RFI"),
+        ("EP (10m)", "RFI_EP_10M"),
         ("EP1 (9m)", "RFI_EP1"),
         ("EP2 (8m)", "RFI_EP2"),
         ("MP (7m)", "RFI_MP"),
@@ -784,7 +785,7 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
                 title: "Overview & Preflop".to_string(),
                 path: "Overview & Preflop".to_string(),
                 tab_id: 1,
-                rows: 11,
+                rows: 12,
                 cols: 11,
                 background: None,
                 theme: None,
@@ -2834,6 +2835,114 @@ fn build_eval_cell_from_result(
     }
 }
 
+const MAX_O1_SUBJECT_PIDS: usize = 256;
+
+#[inline]
+fn fnv1a64_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= b as u64;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+}
+
+#[derive(Serialize)]
+enum CompactSubjectCacheKey<'a> {
+    SinglePlayer(u64),
+    AliasList {
+        name: &'a str,
+        members: &'a [pd_stats::AliasMember],
+    },
+    AliasHash {
+        name: &'a str,
+        count: usize,
+        hash: u64,
+    },
+    CohortHash {
+        name: Option<&'a str>,
+        count: usize,
+        hash: u64,
+    },
+    AllPlayers,
+    RoomFilter(&'a [pd_model::Room]),
+}
+
+fn compact_subject_cache_key(subject: &pd_stats::Subject) -> CompactSubjectCacheKey<'_> {
+    match subject {
+        pd_stats::Subject::SinglePlayer(pid) => CompactSubjectCacheKey::SinglePlayer(*pid),
+        pd_stats::Subject::Alias { name, members } => {
+            if members.len() <= 64 {
+                CompactSubjectCacheKey::AliasList { name, members }
+            } else {
+                let mut h: u64 = 0xcbf29ce484222325;
+                fnv1a64_bytes(&mut h, &(members.len() as u64).to_le_bytes());
+                for m in members {
+                    fnv1a64_bytes(&mut h, &m.player_id.to_le_bytes());
+                    fnv1a64_bytes(
+                        &mut h,
+                        &[m.min_timestamp_utc.is_some() as u8],
+                    );
+                    fnv1a64_bytes(
+                        &mut h,
+                        &m.min_timestamp_utc.unwrap_or(0).to_le_bytes(),
+                    );
+                    fnv1a64_bytes(
+                        &mut h,
+                        &[m.max_timestamp_utc.is_some() as u8],
+                    );
+                    fnv1a64_bytes(
+                        &mut h,
+                        &m.max_timestamp_utc.unwrap_or(0).to_le_bytes(),
+                    );
+                }
+                CompactSubjectCacheKey::AliasHash {
+                    name,
+                    count: members.len(),
+                    hash: h,
+                }
+            }
+        }
+        pd_stats::Subject::Cohort { name, player_ids } => {
+            let mut h: u64 = 0xcbf29ce484222325;
+            fnv1a64_bytes(&mut h, &(player_ids.len() as u64).to_le_bytes());
+            for &pid in player_ids {
+                fnv1a64_bytes(&mut h, &pid.to_le_bytes());
+            }
+            CompactSubjectCacheKey::CohortHash {
+                name: name.as_deref(),
+                count: player_ids.len(),
+                hash: h,
+            }
+        }
+        pd_stats::Subject::AllPlayers => CompactSubjectCacheKey::AllPlayers,
+        pd_stats::Subject::RoomFilter(rooms) => CompactSubjectCacheKey::RoomFilter(rooms),
+    }
+}
+
+fn sum_player_hands_o1_batch(db: &pd_storage::Database, unique_pids: &[u64]) -> Option<u64> {
+    if unique_pids.is_empty() {
+        return Some(0);
+    }
+    if unique_pids.len() > MAX_O1_SUBJECT_PIDS {
+        return None;
+    }
+    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
+        let map = db.get_player_summaries_batch(unique_pids).ok()?;
+        let sum = unique_pids
+            .iter()
+            .map(|pid| map.get(pid).map_or(0, |s| s.hands))
+            .fold(0u64, |acc, h| acc.saturating_add(h));
+        Some(sum)
+    } else if db.tombstoned_uploads().is_empty() {
+        let sum = unique_pids
+            .iter()
+            .map(|&pid| db.player_hand_count(pid))
+            .fold(0u64, |acc, h| acc.saturating_add(h));
+        Some(sum)
+    } else {
+        None
+    }
+}
+
 fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
     if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
         Some(db.get_player_summary(pid).ok().flatten().map_or(0, |s| s.hands))
@@ -2857,24 +2966,30 @@ fn exact_subject_hands_o1(db: &pd_storage::Database, subject: &pd_stats::Subject
             {
                 return None;
             }
-            let mut seen = HashSet::new();
-            let mut sum = 0u64;
+            let mut seen = HashSet::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
+            let mut unique_pids = Vec::with_capacity(members.len().min(MAX_O1_SUBJECT_PIDS));
             for m in members {
                 if seen.insert(m.player_id) {
-                    sum = sum.saturating_add(exact_player_hands_o1(db, m.player_id)?);
+                    if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
+                        return None;
+                    }
+                    unique_pids.push(m.player_id);
                 }
             }
-            Some(sum)
+            sum_player_hands_o1_batch(db, &unique_pids)
         }
         pd_stats::Subject::Cohort { player_ids, .. } => {
-            let mut seen = HashSet::new();
-            let mut sum = 0u64;
+            let mut seen = HashSet::with_capacity(player_ids.len().min(MAX_O1_SUBJECT_PIDS));
+            let mut unique_pids = Vec::with_capacity(player_ids.len().min(MAX_O1_SUBJECT_PIDS));
             for &pid in player_ids {
                 if seen.insert(pid) {
-                    sum = sum.saturating_add(exact_player_hands_o1(db, pid)?);
+                    if unique_pids.len() >= MAX_O1_SUBJECT_PIDS {
+                        return None;
+                    }
+                    unique_pids.push(pid);
                 }
             }
-            Some(sum)
+            sum_player_hands_o1_batch(db, &unique_pids)
         }
         pd_stats::Subject::AllPlayers => Some(db.fast_live_hand_count()),
         pd_stats::Subject::RoomFilter(_) => None,
@@ -3024,14 +3139,15 @@ pub async fn evaluate_popup(
         let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
         let clean_label = strip_nul(&subject_label);
 
-        // Build collision-free JSON tuple cache key over DB snapshot, popup version, resolved subject, filter & pages.
+        // Build collision-free compact JSON tuple cache key over DB snapshot, popup version, subject digest, filter & pages.
+        let compact_subj = compact_subject_cache_key(&subject);
         let cache_key = serde_json::to_string(&(
             &db_path_str,
             &db_sig,
             popup_id,
             cached.updated_at,
             &sorted_pages,
-            &subject,
+            &compact_subj,
             &qf,
         ))
         .unwrap_or_default();
@@ -3265,4 +3381,143 @@ pub async fn export_popup_xlsx_post(
 ) -> ApiResult<Response> {
     let req = body.map(|Json(r)| r).unwrap_or_default();
     do_export_popup_xlsx(state, popup_id, req.subject, req.filter).await
+}
+
+#[cfg(test)]
+mod tests_v5092 {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards,
+        RawEvent, RawParsedHand, RawSeat, Room, Street,
+    };
+    use pd_stats::Subject;
+    use pd_storage::Database;
+
+    #[test]
+    fn v5092_compact_cohort_cache_key_and_o1_threshold() {
+        let ids_a: Vec<u64> = (1..=200_000).collect();
+        let mut ids_b = ids_a.clone();
+        ids_b[199_999] = 999_999;
+
+        let subj_a = Subject::Cohort {
+            name: Some("BigA".into()),
+            player_ids: ids_a,
+        };
+        let subj_b = Subject::Cohort {
+            name: Some("BigA".into()),
+            player_ids: ids_b,
+        };
+
+        let key_a = serde_json::to_string(&compact_subject_cache_key(&subj_a)).unwrap();
+        let key_b = serde_json::to_string(&compact_subject_cache_key(&subj_b)).unwrap();
+        assert_ne!(key_a, key_b, "1-player delta must change 64-bit FNV-1a cohort key");
+        assert!(
+            key_a.len() < 256,
+            "compact cohort key must stay <256B instead of ~1.5MB, got {}",
+            key_a.len()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_popups_v5092_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+        let ch = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "pop_o1_1".into(),
+                tournament_id: None,
+                table_name: "T_O1".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 2,
+                button_seat: 1,
+                timestamp_utc: 1_750_000_000,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "O1Hero".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Ah"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "O1Opp".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: "PokerStars Hand #pop_o1_1".into(),
+            },
+            1,
+            1,
+        )
+        .unwrap();
+        db.ingest_hands("o1.txt", vec![ch], vec![]).unwrap();
+        let pid1 = db.resolve_player_id(Room::PokerStars, "O1Hero").unwrap().unwrap();
+        let pid2 = db.resolve_player_id(Room::PokerStars, "O1Opp").unwrap().unwrap();
+
+        let small = Subject::Cohort {
+            name: None,
+            player_ids: vec![pid1, pid2],
+        };
+        assert_eq!(exact_subject_hands_o1(&db, &small), Some(2));
+
+        let big_ids: Vec<u64> = (1..=300).map(|x| x + 10_000).chain([pid1, pid2]).collect();
+        let big = Subject::Cohort {
+            name: None,
+            player_ids: big_ids,
+        };
+        assert_eq!(
+            exact_subject_hands_o1(&db, &big),
+            None,
+            ">256 PIDs must skip O(1) SQLite batch and return None"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

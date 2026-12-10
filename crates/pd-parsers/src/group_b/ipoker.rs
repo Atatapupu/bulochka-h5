@@ -147,6 +147,7 @@ struct XmlGame {
     rake: Units,
     has_tourney_player_attrs: bool,
     has_currency_or_cash_marker: bool,
+    detected_currency: Option<Currency>,
     players: Vec<XmlPlayer>,
     rounds: Vec<XmlRound>,
     raw_snippet: String,
@@ -214,9 +215,14 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         }
                     }
                     "player" if in_game_general => {
-                        if let Some((p, is_tour_attrs, is_cash_marker)) = parse_xml_player_attrs(e) {
+                        if let Some((p, is_tour_attrs, is_cash_marker, p_cur)) =
+                            parse_xml_player_attrs(e)
+                        {
                             cur_game.has_tourney_player_attrs |= is_tour_attrs;
                             cur_game.has_currency_or_cash_marker |= is_cash_marker;
+                            if let Some(c) = p_cur {
+                                cur_game.detected_currency.get_or_insert(c);
+                            }
                             cur_game.players.push(p);
                         }
                     }
@@ -260,7 +266,11 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         });
                     }
                     "action" if cur_round.is_some() => {
-                        if let Some(act) = parse_xml_action_attrs(e) {
+                        if let Some((act, act_cur)) = parse_xml_action_attrs(e) {
+                            if let Some(c) = act_cur {
+                                cur_game.has_currency_or_cash_marker = true;
+                                cur_game.detected_currency.get_or_insert(c);
+                            }
                             if let Some(ref mut r) = cur_round {
                                 r.actions.push(act);
                             }
@@ -274,14 +284,23 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
             Ok(Event::Empty(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 if name == "player" && in_game_general {
-                    if let Some((p, is_tour_attrs, is_cash_marker)) = parse_xml_player_attrs(e) {
+                    if let Some((p, is_tour_attrs, is_cash_marker, p_cur)) =
+                        parse_xml_player_attrs(e)
+                    {
                         cur_game.has_tourney_player_attrs |= is_tour_attrs;
                         cur_game.has_currency_or_cash_marker |= is_cash_marker;
+                        if let Some(c) = p_cur {
+                            cur_game.detected_currency.get_or_insert(c);
+                        }
                         cur_game.players.push(p);
                     }
                 } else if name == "action" {
                     if let Some(ref mut r) = cur_round {
-                        if let Some(act) = parse_xml_action_attrs(e) {
+                        if let Some((act, act_cur)) = parse_xml_action_attrs(e) {
+                            if let Some(c) = act_cur {
+                                cur_game.has_currency_or_cash_marker = true;
+                                cur_game.detected_currency.get_or_insert(c);
+                            }
                             r.actions.push(act);
                         }
                     }
@@ -308,26 +327,30 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                     match cur_tag.as_str() {
                         "startdate" => cur_game.startdate = txt,
                         "smallblind" => {
-                            if has_explicit_currency_marker(&txt) {
+                            if let Some(c) = explicit_currency_marker(&txt) {
                                 cur_game.has_currency_or_cash_marker = true;
+                                cur_game.detected_currency.get_or_insert(c);
                             }
                             cur_game.sb = parse_units(&txt).unwrap_or(0);
                         }
                         "bigblind" => {
-                            if has_explicit_currency_marker(&txt) {
+                            if let Some(c) = explicit_currency_marker(&txt) {
                                 cur_game.has_currency_or_cash_marker = true;
+                                cur_game.detected_currency.get_or_insert(c);
                             }
                             cur_game.bb = parse_units(&txt).unwrap_or(0);
                         }
                         "ante" => {
-                            if has_explicit_currency_marker(&txt) {
+                            if let Some(c) = explicit_currency_marker(&txt) {
                                 cur_game.has_currency_or_cash_marker = true;
+                                cur_game.detected_currency.get_or_insert(c);
                             }
                             cur_game.ante = parse_units(&txt).unwrap_or(0);
                         }
                         "rake" => {
-                            if has_explicit_currency_marker(&txt) {
+                            if let Some(c) = explicit_currency_marker(&txt) {
                                 cur_game.has_currency_or_cash_marker = true;
+                                cur_game.detected_currency.get_or_insert(c);
                             }
                             cur_game.rake = parse_units(&txt).unwrap_or(0);
                         }
@@ -438,30 +461,44 @@ fn has_explicit_currency_marker(s: &str) -> bool {
     })
 }
 
-fn parse_xml_player_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<(XmlPlayer, bool, bool)> {
+fn explicit_currency_marker(s: &str) -> Option<Currency> {
+    if has_explicit_currency_marker(s) {
+        Some(detect_currency(s, false))
+    } else {
+        None
+    }
+}
+
+fn parse_xml_player_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<(XmlPlayer, bool, bool, Option<Currency>)> {
     let mut p = XmlPlayer::default();
     let mut has_tourney_attrs = false;
     let mut has_cash_marker = false;
+    let mut detected_currency: Option<Currency> = None;
     for attr in e.attributes().flatten() {
         let val = attr.unescape_value().ok()?;
         match attr.key.as_ref() {
             b"seat" => p.seat_no = val.trim().parse::<u8>().unwrap_or(0),
             b"name" => p.name = val.trim().to_string(),
             b"chips" => {
-                if has_explicit_currency_marker(&val) {
+                if let Some(c) = explicit_currency_marker(&val) {
                     has_cash_marker = true;
+                    detected_currency.get_or_insert(c);
                 }
                 p.chips = parse_units(&val).unwrap_or(0);
             }
             b"bet" => {
-                if has_explicit_currency_marker(&val) {
+                if let Some(c) = explicit_currency_marker(&val) {
                     has_cash_marker = true;
+                    detected_currency.get_or_insert(c);
                 }
                 p.bet = parse_units(&val).unwrap_or(0);
             }
             b"win" => {
-                if has_explicit_currency_marker(&val) {
+                if let Some(c) = explicit_currency_marker(&val) {
                     has_cash_marker = true;
+                    detected_currency.get_or_insert(c);
                 }
                 p.win = parse_units(&val).unwrap_or(0);
             }
@@ -477,33 +514,44 @@ fn parse_xml_player_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<(XmlP
     if p.name.is_empty() {
         p.name = format!("__EMPTY_SEAT_{}", p.seat_no);
     }
-    Some((p, has_tourney_attrs, has_cash_marker))
+    Some((p, has_tourney_attrs, has_cash_marker, detected_currency))
 }
 
-fn parse_xml_action_attrs(e: &quick_xml::events::BytesStart<'_>) -> Option<XmlAction> {
+fn parse_xml_action_attrs(
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Option<(XmlAction, Option<Currency>)> {
     let mut no = 0u32;
     let mut player = String::new();
     let mut action_type = -1i32;
     let mut sum: Units = 0;
+    let mut detected_currency: Option<Currency> = None;
     for attr in e.attributes().flatten() {
         let val = attr.unescape_value().ok()?;
         match attr.key.as_ref() {
             b"no" => no = val.trim().parse::<u32>().unwrap_or(0),
             b"player" => player = val.trim().to_string(),
             b"type" => action_type = val.trim().parse::<i32>().unwrap_or(-1),
-            b"sum" => sum = parse_units(&val).unwrap_or(0),
+            b"sum" => {
+                if let Some(c) = explicit_currency_marker(&val) {
+                    detected_currency.get_or_insert(c);
+                }
+                sum = parse_units(&val).unwrap_or(0);
+            }
             _ => {}
         }
     }
     if action_type < 0 {
         return None;
     }
-    Some(XmlAction {
-        no,
-        player,
-        action_type,
-        sum,
-    })
+    Some((
+        XmlAction {
+            no,
+            player,
+            action_type,
+            sum,
+        },
+        detected_currency,
+    ))
 }
 
 fn build_ipoker_hand(
@@ -546,16 +594,20 @@ fn build_ipoker_hand(
     game.rounds.sort_by_key(|r| r.no);
 
     let has_session_general = !session.general_raw.trim().is_empty();
-    let is_tournament = if has_session_general {
+    let mut is_tournament = if has_session_general {
         !session.tournament_code.is_empty() && session.tournament_code != "0"
     } else {
         // Bare `<game>` XML without enclosing `<session><general>` (including synthetic
         // `<session>\n<game>...\n</session>` emitted by `split_ipoker_xml_stream`): classify as
         // MTT when free of rake/currency and carrying tournament player attributes
-        // (`addon`/`rebuy`/`reg_code`) or chip-scale BB+ante.
+        // (`addon`/`rebuy`/`reg_code`) or integer chip-scale `BB >= 200` + integer ante.
         game.rake == 0
             && !game.has_currency_or_cash_marker
-            && (game.has_tourney_player_attrs || (game.ante > 0 && game.bb >= 100_000))
+            && (game.has_tourney_player_attrs
+                || (game.ante > 0
+                    && game.bb >= 200 * pd_model::UNIT_SCALE
+                    && game.bb % pd_model::UNIT_SCALE == 0
+                    && game.ante % pd_model::UNIT_SCALE == 0))
     };
     let has_session_tid = !session.tournament_code.is_empty() && session.tournament_code != "0";
     let tcur = currency_from_code(&session.tournament_currency);
@@ -581,14 +633,17 @@ fn build_ipoker_hand(
     } else {
         detect_game_type(&session.game_type)
     };
-    let currency = if is_tournament {
-        Currency::Chips
-    } else if !session.currency.is_empty() {
+    let cash_fallback_currency = if !session.currency.is_empty() {
         detect_currency(&session.currency, false)
     } else if !session.buyin.is_empty() {
         detect_currency(&session.buyin, false)
     } else {
-        Currency::Eur
+        game.detected_currency.unwrap_or(Currency::Eur)
+    };
+    let mut currency = if is_tournament {
+        Currency::Chips
+    } else {
+        cash_fallback_currency
     };
 
     let button_seat = game
@@ -1015,13 +1070,20 @@ fn build_ipoker_hand(
         }
     }
 
-    // Reconcile cash rake if XML omitted explicit <rake>
+    // Reconcile cash rake if XML omitted explicit <rake> (and downgrade bare `<game>` cash hands
+    // without `<session><general>` or tourney player attributes when implicit cash rake is present).
     let mut rake_units = game.rake;
     let net_pot = total_put - uncalled_amt;
-    if !is_tournament && rake_units == 0 && net_pot > total_win && total_win > 0 {
+    if rake_units == 0 && net_pot > total_win && total_win > 0 {
         let diff = net_pot - total_win;
         if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
-            rake_units = diff;
+            if !has_session_general && is_tournament && !game.has_tourney_player_attrs {
+                is_tournament = false;
+                currency = cash_fallback_currency;
+            }
+            if !is_tournament {
+                rake_units = diff;
+            }
         }
     }
 
@@ -1988,5 +2050,58 @@ mod tests {
         let wrapped_cash = IPokerParser.parse_hand(&wrapped_bare_cash).expect("synthetic wrapped bare Cash");
         assert_eq!(wrapped_cash.format, GameFormat::Cash);
         assert_eq!(wrapped_cash.currency, Currency::Eur);
+    }
+
+    #[test]
+    fn v5092_bare_xml_cash_ante_and_currency_fallback() {
+        // 1. Bare `<game>` NL1000 Cash (5/10, ante 1, implicit rake, no currency symbols & no `<session>`):
+        //    Previously misclassified as MTT (`ante > 0 && bb >= 100_000`) -> quarantined for rake mismatch!
+        let bare_cash_ante_nl1000 = r#"<game gamecode="998877661">
+  <general>
+    <startdate>2026-06-01 12:00:00</startdate>
+    <smallblind>5</smallblind>
+    <bigblind>10</bigblind>
+    <ante>1</ante>
+    <players>
+      <player seat="1" name="Hero" chips="1000" dealer="1" bet="21" win="40"/>
+      <player seat="2" name="Opp" chips="1000" dealer="0" bet="21" win="0"/>
+    </players>
+  </general>
+  <round no="0"><action no="1" player="Hero" type="15" sum="1"/><action no="2" player="Opp" type="15" sum="1"/><action no="3" player="Hero" type="1" sum="5"/><action no="4" player="Opp" type="2" sum="10"/></round>
+  <round no="1"><cards type="Pocket" player="Hero">SA SK</cards><cards type="Pocket" player="Opp">HK DQ</cards><action no="5" player="Hero" type="3" sum="15"/><action no="6" player="Opp" type="3" sum="10"/></round>
+  <round no="2"><cards type="Flop">C2 D7 H9</cards><action no="7" player="Opp" type="4" sum="0"/><action no="8" player="Hero" type="4" sum="0"/></round>
+  <round no="3"><cards type="Turn">CJ</cards><action no="9" player="Opp" type="4" sum="0"/><action no="10" player="Hero" type="4" sum="0"/></round>
+  <round no="4"><cards type="River">S4</cards><action no="11" player="Opp" type="4" sum="0"/><action no="12" player="Hero" type="4" sum="0"/></round>
+</game>"#;
+        let parsed = IPokerParser
+            .parse_hand(bare_cash_ante_nl1000)
+            .expect("bare NL1000 ante Cash with implicit rake must parse cleanly");
+        assert_eq!(parsed.format, GameFormat::Cash);
+        assert_eq!(parsed.rake_units, 20_000);
+        pd_model::canonicalize_and_verify(parsed, 1, 1)
+            .expect("canonicalize bare NL1000 Cash with implicit rake must succeed");
+
+        // 2. Bare `<game>` Cash where `$` only appears in `<action sum="$...">` must detect `Currency::Usd`
+        let bare_cash_usd_action = r#"<game gamecode="998877662">
+  <general>
+    <startdate>2026-06-01 12:05:00</startdate>
+    <smallblind>1</smallblind>
+    <bigblind>2</bigblind>
+    <players>
+      <player seat="1" name="Hero" chips="200" dealer="1" bet="2" win="4"/>
+      <player seat="2" name="Opp" chips="200" dealer="0" bet="2" win="0"/>
+    </players>
+  </general>
+  <round no="0"><action no="1" player="Hero" type="1" sum="$1"/><action no="2" player="Opp" type="2" sum="$2"/></round>
+  <round no="1"><cards type="Pocket" player="Hero">SA SK</cards><cards type="Pocket" player="Opp">H2 D3</cards><action no="3" player="Hero" type="3" sum="$1"/><action no="4" player="Opp" type="4" sum="0"/></round>
+  <round no="2"><cards type="Flop">C2 D7 H9</cards><action no="5" player="Opp" type="4" sum="0"/><action no="6" player="Hero" type="4" sum="0"/></round>
+  <round no="3"><cards type="Turn">CJ</cards><action no="7" player="Opp" type="4" sum="0"/><action no="8" player="Hero" type="4" sum="0"/></round>
+  <round no="4"><cards type="River">S4</cards><action no="9" player="Opp" type="4" sum="0"/><action no="10" player="Hero" type="4" sum="0"/></round>
+</game>"#;
+        let usd = IPokerParser
+            .parse_hand(bare_cash_usd_action)
+            .expect("bare USD action Cash must parse");
+        assert_eq!(usd.format, GameFormat::Cash);
+        assert_eq!(usd.currency, Currency::Usd);
     }
 }

@@ -1,6 +1,9 @@
 //! Windows-specific native DWM dark titlebar theming, smooth WebView2 resize throttling,
 //! and native startup error dialogs.
 
+#[cfg(test)]
+pub(crate) static SHUTDOWN_FLAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 mod imp {
     use std::cell::{Cell, RefCell};
@@ -62,11 +65,12 @@ mod imp {
     static CRASH_LOG_DISPLAY: OnceLock<String> = OnceLock::new();
     static CRASH_HANDLED: AtomicBool = AtomicBool::new(false);
     static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+    static ENDSESSION_REQUESTED: AtomicBool = AtomicBool::new(false);
     static CURRENT_EXE_LOWER: OnceLock<Option<String>> = OnceLock::new();
 
     #[inline]
     pub fn is_shutdown_requested() -> bool {
-        SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+        SHUTDOWN_REQUESTED.load(Ordering::Acquire) || ENDSESSION_REQUESTED.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -315,9 +319,9 @@ mod imp {
             }
             WM_ENDSESSION => {
                 if wparam != 0 {
-                    mark_shutdown_requested();
+                    ENDSESSION_REQUESTED.store(true, Ordering::Release);
                 } else {
-                    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+                    ENDSESSION_REQUESTED.store(false, Ordering::Release);
                 }
             }
             WM_NCDESTROY => {
@@ -811,6 +815,29 @@ mod imp {
                 return None;
             }
             Some((extra_w, extra_h))
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn shutdown_requested_persists_when_endsession_cleared() {
+            let _guard = crate::win32::SHUTDOWN_FLAG_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = SHUTDOWN_REQUESTED.swap(false, Ordering::AcqRel);
+            ENDSESSION_REQUESTED.store(false, Ordering::Release);
+            mark_shutdown_requested();
+            ENDSESSION_REQUESTED.store(true, Ordering::Release);
+            assert!(is_shutdown_requested());
+            ENDSESSION_REQUESTED.store(false, Ordering::Release);
+            assert!(
+                is_shutdown_requested(),
+                "explicit SHUTDOWN_REQUESTED must persist when ENDSESSION_REQUESTED clears"
+            );
+            SHUTDOWN_REQUESTED.store(prev, Ordering::Release);
         }
     }
 }

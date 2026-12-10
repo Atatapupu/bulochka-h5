@@ -50,6 +50,7 @@ use error::{atomic_write_file, now_unix_secs};
 use pd_model::{
     compute_hand_dedup_key, compute_tournament_hash, hand_flags, pf_flags, CanonicalHand,
     EventV2Rec, GameFormat, GameType, HandRec, PlayerHandRec, QuarantineReason, Room,
+    SegmentHeader,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -150,8 +151,35 @@ const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
 /// so up-to-date or already-migrated DBs hide the legacy «Обновить форматы и бай-ины» button.
 pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 2;
 
-const BACKFILL_RELEVANT_FORMAT_MASK: u32 =
-    TOURNEY_FORMAT_MASK | (1u32 << (GameFormat::AllInOrFold as u32));
+/// Single source of truth checking whether a segment's header flags/masks warrant tournament/AoF
+/// format & buy-in backfill inspection. Only GGPoker (`Room::GGPoker`) `AllInOrFold` segments are
+/// backfilled (non-GG AoF segments are excluded everywhere, including `read_lightweight_summary`
+/// and `needs_formats_buyins_backfill`, preventing false `needs_formats_backfill` badges).
+#[inline]
+fn segment_needs_header_backfill_mask(hdr: &SegmentHeader) -> bool {
+    if hdr.n_hands == 0 {
+        return false;
+    }
+    if hdr.format_mask == 0 || (hdr.format_mask & TOURNEY_FORMAT_MASK) != 0 {
+        return true;
+    }
+    let aof_bit = 1u32 << (GameFormat::AllInOrFold as u32);
+    let gg_bit = 1u32 << (Room::GGPoker as u32);
+    (hdr.format_mask & aof_bit) != 0 && (hdr.room_mask == 0 || (hdr.room_mask & gg_bit) != 0)
+}
+
+pub type HeaderBackfillDelta = (u32, u8, i32, i32, u8, u32);
+
+/// Staged header-backfill deltas produced under a shared read lock (`scan_header_backfill_deltas`)
+/// and committed under a brief write lock (`commit_header_backfill`).
+#[derive(Clone, Debug, Default)]
+pub struct PreparedHeaderBackfill {
+    pub expected_sig: String,
+    pub expected_segments_len: usize,
+    pub segments_scanned: usize,
+    pub hands_not_reclassifiable: u64,
+    pub pending: Vec<(usize, u32, Vec<HeaderBackfillDelta>)>,
+}
 
 /// Live atomic progress counter updated while opening a large multi-segment `.pddb` database.
 #[derive(Default, Debug)]
@@ -757,6 +785,7 @@ impl Database {
         let mut max_ts: Option<i64> = None;
         let mut gt_counts = [0u64; 5];
         let mut fmt_counts = [0u64; 11];
+        let mut all_seg_hands: Vec<(u32, u64)> = Vec::with_capacity(manifest.active_segments.len());
 
         let mut sig_buf = Vec::with_capacity(80 + manifest.active_segments.len() * 32);
         sig_buf.extend_from_slice(&manifest.format_version.to_le_bytes());
@@ -769,6 +798,7 @@ impl Database {
         for &seg_id in &manifest.active_segments {
             let dir = segments_dir.join(segment_dir_name(seg_id));
             let hdr = read_segment_header(&dir)?;
+            all_seg_hands.push((seg_id, hdr.n_hands));
             sig_buf.extend_from_slice(&hdr.segment_id.to_le_bytes());
             sig_buf.extend_from_slice(&hdr.n_hands.to_le_bytes());
             sig_buf.extend_from_slice(&hdr.n_events.to_le_bytes());
@@ -780,8 +810,7 @@ impl Database {
             }
             if check_backfill
                 && !needs_formats_backfill
-                && hdr.n_hands > 0
-                && (hdr.format_mask == 0 || (hdr.format_mask & BACKFILL_RELEVANT_FORMAT_MASK) != 0)
+                && segment_needs_header_backfill_mask(&hdr)
                 && dir.join("raw_blocks.zst").is_file()
             {
                 needs_formats_backfill = true;
@@ -846,8 +875,10 @@ impl Database {
         sig_buf.extend_from_slice(&ov_len.to_le_bytes());
         let db_snapshot_sig = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&sig_buf));
 
-        let card_overlays_live = ov_len / std::mem::size_of::<CardOverlayRec>().max(1) as u64;
-        let disk_bytes = estimate_dir_disk_bytes_fast(root, &manifest.active_segments);
+        let card_overlays_live = ov_len.saturating_sub(16)
+            / std::mem::size_of::<CardOverlayRec>().max(1) as u64;
+        let disk_bytes =
+            estimate_dir_disk_bytes_fast_weighted(root, &manifest.active_segments, Some(&all_seg_hands));
 
         let mut game_type_counts: Vec<(u8, u64)> = gt_counts
             .iter()
@@ -1303,7 +1334,7 @@ impl Database {
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         self.segments.iter().any(|seg| {
             let hdr = seg.header();
-            if hdr.n_hands == 0 {
+            if !segment_needs_header_backfill_mask(hdr) {
                 return false;
             }
             if has_tombstones
@@ -1312,8 +1343,7 @@ impl Database {
             {
                 return false;
             }
-            (hdr.format_mask == 0 || (hdr.format_mask & BACKFILL_RELEVANT_FORMAT_MASK) != 0)
-                && seg.has_raw_text()
+            seg.has_raw_text()
         })
     }
 
@@ -1506,6 +1536,11 @@ impl Database {
     /// Inspect underlying SQLite `foreign_keys` pragma (expected `true`).
     pub fn sqlite_foreign_keys_enabled(&self) -> Result<bool> {
         self.meta.foreign_keys_enabled()
+    }
+
+    /// Run passive SQLite WAL checkpoint on `meta.sqlite`.
+    pub fn checkpoint_meta_passive(&self) -> Result<()> {
+        self.meta.checkpoint_passive()
     }
 
     #[inline]
@@ -4079,14 +4114,15 @@ impl Database {
         })
     }
 
-    pub fn backfill_hand_headers_with_source<F>(
-        &mut self,
-        reclassify: F,
-    ) -> Result<HeaderBackfillReport>
+    /// Phase 1 of two-phase header backfill: scans and decompresses `raw_blocks.zst` under a
+    /// shared `&self` read lock so read endpoints stay responsive, returning deltas for Phase 2.
+    pub fn scan_header_backfill_deltas<F>(&self, reclassify: F) -> Result<PreparedHeaderBackfill>
     where
         F: Fn(Room, Option<&str>, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
     {
         self.require_writable()?;
+        let expected_sig = self.db_snapshot_sig();
+        let expected_segments_len = self.segments.len();
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let is_file_like_upload_path = |p: &str| -> bool {
             let trimmed = p.trim();
@@ -4118,7 +4154,7 @@ impl Database {
             .enumerate()
             .filter_map(|(idx, seg)| {
                 let hdr = seg.header();
-                if hdr.n_hands == 0 {
+                if !segment_needs_header_backfill_mask(hdr) {
                     return None;
                 }
                 if has_tombstones
@@ -4130,39 +4166,28 @@ impl Database {
                 if !seg.has_raw_text() {
                     return None;
                 }
-                let has_aof_gg = (hdr.format_mask & (1u32 << (GameFormat::AllInOrFold as u32)))
-                    != 0
-                    && (hdr.room_mask == 0
-                        || (hdr.room_mask & (1u32 << (Room::GGPoker as u32))) != 0);
-                if hdr.format_mask != 0
-                    && (hdr.format_mask & TOURNEY_FORMAT_MASK) == 0
-                    && !has_aof_gg
-                {
-                    return None;
-                }
                 Some(idx)
             })
             .collect();
 
         if candidates.is_empty() {
-            if self.manifest.header_backfill_version < CURRENT_HEADER_BACKFILL_VERSION {
-                self.manifest.header_backfill_version = CURRENT_HEADER_BACKFILL_VERSION;
-                self.manifest.updated_at = now_unix_secs();
-                self.save_manifest()?;
-            }
-            return Ok(HeaderBackfillReport::default());
+            return Ok(PreparedHeaderBackfill {
+                expected_sig,
+                expected_segments_len,
+                ..PreparedHeaderBackfill::default()
+            });
         }
 
-        type SegDelta = Vec<(u32, u8, i32, i32, u8, u32)>;
         let not_reclassifiable = AtomicU64::new(0);
-        let scan_one = |seg_idx: usize| -> Result<(usize, SegDelta)> {
+        let scan_one = |seg_idx: usize| -> Result<(usize, u32, Vec<HeaderBackfillDelta>)> {
             let seg = &self.segments[seg_idx];
+            let seg_id = seg.header().segment_id;
             let upload_id = seg.header().upload_id;
             let src_path = (upload_id != 0)
                 .then(|| upload_paths.get(&upload_id).map(String::as_str))
                 .flatten();
             let hands = seg.hands();
-            let mut deltas: SegDelta = Vec::new();
+            let mut deltas: Vec<HeaderBackfillDelta> = Vec::new();
             seg.scan_raw_texts_ephemeral(
                 |local_idx| {
                     hands.get(local_idx as usize).is_some_and(|h| {
@@ -4186,10 +4211,10 @@ impl Database {
                     }
                 },
             )?;
-            Ok((seg_idx, deltas))
+            Ok((seg_idx, seg_id, deltas))
         };
 
-        let outcomes: Vec<(usize, SegDelta)> = if candidates.len() >= 4 {
+        let pending: Vec<(usize, u32, Vec<HeaderBackfillDelta>)> = if candidates.len() >= 4 {
             let n_threads = std::thread::available_parallelism()
                 .map(|n| (n.get() / 4).clamp(2, 4))
                 .unwrap_or(4);
@@ -4197,7 +4222,8 @@ impl Database {
                 .num_threads(n_threads)
                 .build()
                 .ok();
-            let res: Result<Vec<(usize, SegDelta)>> = if let Some(pool) = pool {
+            let res: Result<Vec<(usize, u32, Vec<HeaderBackfillDelta>)>> = if let Some(pool) = pool
+            {
                 pool.install(|| candidates.par_iter().map(|&idx| scan_one(idx)).collect())
             } else {
                 candidates.iter().map(|&idx| scan_one(idx)).collect()
@@ -4211,12 +4237,47 @@ impl Database {
             out
         };
 
-        let mut report = HeaderBackfillReport {
+        Ok(PreparedHeaderBackfill {
+            expected_sig,
+            expected_segments_len,
+            segments_scanned: pending.len(),
             hands_not_reclassifiable: not_reclassifiable.load(Ordering::Relaxed),
+            pending,
+        })
+    }
+
+    /// Phase 2 of two-phase header backfill: verifies database snapshot integrity and atomically
+    /// writes modified segment headers under `&mut self` (write lock).
+    pub fn commit_header_backfill(
+        &mut self,
+        prepared: PreparedHeaderBackfill,
+    ) -> Result<HeaderBackfillReport> {
+        self.require_writable()?;
+        if self.segments.len() != prepared.expected_segments_len
+            || self.db_snapshot_sig() != prepared.expected_sig
+        {
+            return Err(StorageError::Busy(
+                "database segments changed while preparing header backfill".to_string(),
+            ));
+        }
+        for &(seg_idx, seg_id, _) in &prepared.pending {
+            if self
+                .segments
+                .get(seg_idx)
+                .is_none_or(|s| s.header().segment_id != seg_id)
+            {
+                return Err(StorageError::Busy(
+                    "segment layout changed before committing header backfill".to_string(),
+                ));
+            }
+        }
+
+        let mut report = HeaderBackfillReport {
+            segments_scanned: prepared.segments_scanned,
+            hands_not_reclassifiable: prepared.hands_not_reclassifiable,
             ..HeaderBackfillReport::default()
         };
-        for (seg_idx, deltas) in outcomes {
-            report.segments_scanned += 1;
+        for (seg_idx, _seg_id, deltas) in prepared.pending {
             if deltas.is_empty() {
                 continue;
             }
@@ -4302,6 +4363,17 @@ impl Database {
             }
         }
         Ok(report)
+    }
+
+    pub fn backfill_hand_headers_with_source<F>(
+        &mut self,
+        reclassify: F,
+    ) -> Result<HeaderBackfillReport>
+    where
+        F: Fn(Room, Option<&str>, &str, &HandRec) -> Option<(u8, i32, i32, u8, u32)> + Sync,
+    {
+        let prepared = self.scan_header_backfill_deltas(reclassify)?;
+        self.commit_header_backfill(prepared)
     }
 
     /// Enrich existing `.pddb` segment `HandRec` headers in place from stored `tournament_summaries`
@@ -4550,10 +4622,12 @@ impl Database {
             } else {
                 let total_unmapped_hands: u64 =
                     unmapped_raw_segs.iter().map(|s| s.header().n_hands).sum();
-                let step = (unmapped_raw_segs.len() / 32).max(1);
+                let n = unmapped_raw_segs.len();
+                let sample_n = n.min(32);
                 let mut sample_bytes = 0u64;
                 let mut sample_hands = 0u64;
-                for seg in unmapped_raw_segs.iter().step_by(step).take(32) {
+                for i in 0..sample_n {
+                    let seg = unmapped_raw_segs[(i * n) / sample_n];
                     if let Ok(meta) = fs::metadata(seg.dir().join("raw_blocks.zst")) {
                         sample_bytes = sample_bytes.saturating_add(meta.len());
                         sample_hands = sample_hands.saturating_add(seg.header().n_hands);
@@ -4639,6 +4713,38 @@ impl Database {
         self.meta.resolve_player_id(room as u8, name)
     }
 
+    pub fn resolve_players_batch(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<HashMap<(u8, String), u64>> {
+        if pairs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut out = HashMap::with_capacity(pairs.len());
+        let mut misses = Vec::new();
+        for (rid, raw_name) in pairs {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let cache_hit = self
+                .player_cache
+                .as_ref()
+                .and_then(|c| c.get(rid))
+                .and_then(|m| m.get(raw_name).or_else(|| m.get(trimmed)).copied());
+            if let Some(pid) = cache_hit {
+                out.insert((*rid, lower), pid);
+            } else {
+                misses.push((*rid, trimmed.to_string()));
+            }
+        }
+        if !misses.is_empty() {
+            out.extend(self.meta.resolve_players_batch(&misses)?);
+        }
+        Ok(out)
+    }
+
     pub fn get_player(&self, player_id: u64) -> Result<Option<PlayerInfo>> {
         self.meta.get_player(player_id)
     }
@@ -4671,6 +4777,91 @@ impl Database {
             }
         }
         Ok(base.filter(|r| r.hands > 0))
+    }
+
+    /// Batch lookup of cached summary stats across many `player_id`s, merging in-flight upload deltas.
+    pub fn get_player_summaries_batch(
+        &self,
+        player_ids: &[u64],
+    ) -> Result<HashMap<u64, PlayerSummaryRecord>> {
+        let mut map = self.meta.get_player_summaries_batch(player_ids)?;
+        if !self.active_uploads.is_empty() {
+            let req_set: HashSet<u64> = player_ids.iter().copied().collect();
+            for handle in self.active_uploads.values() {
+                for (&pid, d) in &handle.pending_summary_deltas {
+                    if d.hands == 0 || !req_set.contains(&pid) {
+                        continue;
+                    }
+                    let rec = map.entry(pid).or_insert(PlayerSummaryRecord {
+                        player_id: pid,
+                        ..Default::default()
+                    });
+                    rec.hands = (rec.hands as i64 + d.hands).max(0) as u64;
+                    rec.vpip_opps = (rec.vpip_opps as i64 + d.vpip_opps).max(0) as u64;
+                    rec.vpip_count = (rec.vpip_count as i64 + d.vpip_count).max(0) as u64;
+                    rec.pfr_count = (rec.pfr_count as i64 + d.pfr_count).max(0) as u64;
+                    rec.three_bet_opps = (rec.three_bet_opps as i64 + d.three_bet_opps).max(0) as u64;
+                    rec.three_bet_count = (rec.three_bet_count as i64 + d.three_bet_count).max(0) as u64;
+                    rec.saw_flop_count = (rec.saw_flop_count as i64 + d.saw_flop_count).max(0) as u64;
+                    rec.wtsd_count = (rec.wtsd_count as i64 + d.wtsd_count).max(0) as u64;
+                    rec.wwsf_count = (rec.wwsf_count as i64 + d.wwsf_count).max(0) as u64;
+                    rec.won_sd_count = (rec.won_sd_count as i64 + d.won_sd_count).max(0) as u64;
+                    rec.net_bb_sum += d.net_bb_sum;
+                    rec.ev_bb_sum += d.ev_bb_sum;
+                }
+            }
+            map.retain(|_, r| r.hands > 0);
+        }
+        Ok(map)
+    }
+
+    /// Read all rows from `meta.sqlite::player_summary` (no `JOIN`, no truncation), plus active deltas.
+    pub fn list_all_player_summaries_raw(&self) -> Result<Vec<PlayerSummaryRecord>> {
+        let mut rows = self.meta.list_all_player_summaries_raw()?;
+        if !self.active_uploads.is_empty() {
+            let mut by_pid: HashMap<u64, PlayerSummaryRecord> = rows
+                .into_iter()
+                .map(|r| (r.player_id, r))
+                .collect();
+            for handle in self.active_uploads.values() {
+                for (&pid, d) in &handle.pending_summary_deltas {
+                    if d.hands == 0 {
+                        continue;
+                    }
+                    let rec = by_pid.entry(pid).or_insert(PlayerSummaryRecord {
+                        player_id: pid,
+                        ..Default::default()
+                    });
+                    rec.hands = (rec.hands as i64 + d.hands).max(0) as u64;
+                    rec.vpip_opps = (rec.vpip_opps as i64 + d.vpip_opps).max(0) as u64;
+                    rec.vpip_count = (rec.vpip_count as i64 + d.vpip_count).max(0) as u64;
+                    rec.pfr_count = (rec.pfr_count as i64 + d.pfr_count).max(0) as u64;
+                    rec.three_bet_opps = (rec.three_bet_opps as i64 + d.three_bet_opps).max(0) as u64;
+                    rec.three_bet_count = (rec.three_bet_count as i64 + d.three_bet_count).max(0) as u64;
+                    rec.saw_flop_count = (rec.saw_flop_count as i64 + d.saw_flop_count).max(0) as u64;
+                    rec.wtsd_count = (rec.wtsd_count as i64 + d.wtsd_count).max(0) as u64;
+                    rec.wwsf_count = (rec.wwsf_count as i64 + d.wwsf_count).max(0) as u64;
+                    rec.won_sd_count = (rec.won_sd_count as i64 + d.won_sd_count).max(0) as u64;
+                    rec.net_bb_sum += d.net_bb_sum;
+                    rec.ev_bb_sum += d.ev_bb_sum;
+                }
+            }
+            rows = by_pid.into_values().filter(|r| r.hands > 0).collect();
+        }
+        Ok(rows)
+    }
+
+    /// Return all `player_id`s in `player_summary` meeting `min_hands` (no `JOIN`, no truncation).
+    pub fn list_player_ids_by_min_hands(&self, min_hands: u64) -> Result<Vec<u64>> {
+        if self.active_uploads.is_empty() {
+            return self.meta.list_player_ids_by_min_hands(min_hands);
+        }
+        Ok(self
+            .list_all_player_summaries_raw()?
+            .into_iter()
+            .filter(|r| r.hands >= min_hands)
+            .map(|r| r.player_id)
+            .collect())
     }
 
     /// Fast indexed query & sort over `meta.sqlite::player_summary` (< 5 ms on 100,000+ players).
@@ -4879,6 +5070,13 @@ impl Database {
 
     pub fn list_player_marks(&self, room: Option<Room>) -> Result<Vec<PlayerMarkRecord>> {
         self.meta.list_player_marks(room.map(|r| r as u8))
+    }
+
+    pub fn get_player_marks_for_players(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<Vec<PlayerMarkRecord>> {
+        self.meta.get_player_marks_for_players(pairs)
     }
 
     pub fn delete_player_mark(&mut self, room: Room, player_name: &str) -> Result<bool> {
@@ -5342,12 +5540,12 @@ impl Database {
         &self,
         months: &[String],
         hero_pids: &[u64],
-        keep_hand_uids: &HashSet<u64>,
+        keep_pairs: &HashSet<(u64, u64)>,
         full_prune: bool,
     ) -> Result<usize> {
         self.require_writable()?;
         self.meta
-            .prune_stale_cabinet_hand_evals(months, hero_pids, keep_hand_uids, full_prune)
+            .prune_stale_cabinet_hand_evals(months, hero_pids, keep_pairs, full_prune)
     }
 
     pub fn upsert_bulochka_hand_ask(&self, rec: &BulochkaHandAskRecord) -> Result<()> {
@@ -5740,8 +5938,13 @@ fn sum_top_level_file_bytes(dir: &Path) -> u64 {
 
 /// Fast non-recursive disk size estimator for databases with many segments (> 64):
 /// exact for `<= 64` segments, otherwise sums top-level DB files, `quarantine`, and
-/// scales up a uniform sample of 32 active segments (zero 5,000+ folder walk).
-fn estimate_dir_disk_bytes_fast(root: &Path, active_segments: &[u32]) -> u64 {
+/// scales up a uniform sample of 32 active segments (zero 5,000+ folder walk), weighted by `n_hands`
+/// when header hand counts are available.
+fn estimate_dir_disk_bytes_fast_weighted(
+    root: &Path,
+    active_segments: &[u32],
+    seg_hands: Option<&[(u32, u64)]>,
+) -> u64 {
     if active_segments.len() <= 64 {
         return dir_disk_bytes(root).unwrap_or(0);
     }
@@ -5751,22 +5954,47 @@ fn estimate_dir_disk_bytes_fast(root: &Path, active_segments: &[u32]) -> u64 {
         sum = sum.saturating_add(dir_disk_bytes(&q_dir).unwrap_or(0));
     }
     let segments_dir = root.join("segments");
-    let step = (active_segments.len() / 32).max(1);
+    let n = active_segments.len();
+    let sample_n = n.min(32);
+    let hands_map: Option<HashMap<u32, u64>> = seg_hands.map(|pairs| pairs.iter().copied().collect());
+    let total_all_hands: u64 = seg_hands
+        .map(|pairs| pairs.iter().map(|&(_, h)| h).sum())
+        .unwrap_or(0);
     let mut sampled_bytes = 0u64;
+    let mut sampled_hands = 0u64;
     let mut sampled_count = 0usize;
-    for &seg_id in active_segments.iter().step_by(step).take(32) {
+    for i in 0..sample_n {
+        let idx = (i * n) / sample_n;
+        let seg_id = active_segments[idx];
         let seg_dir = segments_dir.join(segment_dir_name(seg_id));
         if let Ok(b) = dir_disk_bytes(&seg_dir) {
             sampled_bytes = sampled_bytes.saturating_add(b);
             sampled_count += 1;
+            if let Some(ref hm) = hands_map {
+                sampled_hands = sampled_hands.saturating_add(hm.get(&seg_id).copied().unwrap_or(0));
+            }
         }
     }
-    if sampled_count > 0 {
-        let est = ((sampled_bytes as u128) * (active_segments.len() as u128)
-            / (sampled_count as u128)) as u64;
+    if sampled_hands > 0 && total_all_hands > 0 {
+        let est =
+            ((sampled_bytes as u128) * (total_all_hands as u128) / (sampled_hands as u128)) as u64;
+        sum = sum.saturating_add(est);
+    } else if sampled_count > 0 {
+        let est = ((sampled_bytes as u128) * (n as u128) / (sampled_count as u128)) as u64;
         sum = sum.saturating_add(est);
     }
     sum
+}
+
+/// Fast O(1) disk size estimator for an arbitrary `.pddb` path (reads `manifest.json` only,
+/// never holds a DB lock or walks 5,000+ segment directories).
+pub fn estimate_dir_disk_bytes_fast_for_path(db_dir: &Path) -> u64 {
+    match read_validated_manifest(db_dir) {
+        Ok(manifest) => {
+            estimate_dir_disk_bytes_fast_weighted(db_dir, &manifest.active_segments, None)
+        }
+        Err(_) => dir_disk_bytes(db_dir).unwrap_or(0),
+    }
 }
 
 fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
@@ -9255,7 +9483,7 @@ mod tests {
 
         // <= 64 segments uses exact dir_disk_bytes
         let exact = dir_disk_bytes(&dir.0).unwrap();
-        assert_eq!(estimate_dir_disk_bytes_fast(&dir.0, &[1]), exact);
+        assert_eq!(estimate_dir_disk_bytes_fast_weighted(&dir.0, &[1], None), exact);
 
         // > 64 segments samples up to 32 segments and scales accurately without walking missing files
         let synth = TempDbDir::new("pd_storage_v5090_many_segs");
@@ -9268,7 +9496,7 @@ mod tests {
             fs::write(sdir.join("hands.bin"), vec![b'b'; 1024]).unwrap();
             seg_ids.push(seg_id);
         }
-        let est = estimate_dir_disk_bytes_fast(&synth.0, &seg_ids);
+        let est = estimate_dir_disk_bytes_fast_weighted(&synth.0, &seg_ids, None);
         let expected = 500u64 + 80 * 1024;
         assert_eq!(est, expected);
     }

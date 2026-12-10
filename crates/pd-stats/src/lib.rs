@@ -41,7 +41,8 @@ pub use drilldown::{
 };
 pub use error::{Result, StatsError};
 pub use pot_report::{
-    collect_tournament_hands, compute_pot_report, compute_pot_report_with_index,
+    collect_tournament_hands, collect_tournament_hands_with_tail, compute_pot_report,
+    compute_pot_report_with_index,
     compute_pot_report_with_index_cancellable, pot_report_to_dashboard_json,
     query_cached_pot_hand_uids, query_cached_pot_hands, query_pot_report_hand_uids_cancellable,
     query_pot_report_hands, query_pot_report_hands_cancellable, CachedPotHand,
@@ -6995,14 +6996,15 @@ mod tests {
     #[test]
     fn v5064_core_builtin_pack_is_clean_48_stats_with_mp_and_hu_isolation() {
         let core = core_builtin_pack();
-        assert_eq!(core.len(), 52);
-        assert_eq!(CORE_BUILTIN_STAT_IDS.len(), 52);
+        assert_eq!(core.len(), 53);
+        assert_eq!(CORE_BUILTIN_STAT_IDS.len(), 53);
         for &id in CORE_BUILTIN_STAT_IDS {
             assert!(is_core_builtin_stat_id(id), "expected {id} in CORE_BUILTIN_STAT_IDS");
             assert!(core.get(id).is_some(), "missing {id} in core_builtin_pack()");
         }
         assert!(is_core_builtin_stat_id("vpip"));
         for required in [
+            "RFI_EP_10M",
             "RFI_MP",
             "RFI_HU",
             "OPEN_SHOVE",
@@ -8492,6 +8494,120 @@ mod tests {
 
         let s_any = res.get("TEST_OPP_ANY_FIRST").unwrap();
         assert_eq!(s_any.actions, 5, "LineAction::Any must still ignore Fold tokens");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5092_10max_ep_rfi_partition_and_mp1_lj_alias() {
+        let dir = temp_db_dir("pd_stats_v5092_10m_ep");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 10_000;
+
+        let mut seats = Vec::with_capacity(10);
+        for s in 1u8..=10 {
+            seats.push(RawSeat {
+                seat_no: s,
+                player_name: if s == 4 { "Ep10Hero".into() } else { format!("P10_{s}") },
+                starting_stack: 50 * bb,
+                bounty: 0,
+                is_hero: s == 4,
+                is_sitting_out: false,
+                hole_cards: if s == 4 {
+                    HoleCards::parse_tokens("As Ks")
+                } else {
+                    HoleCards::EMPTY
+                },
+                showed_hand: false,
+                mucked_hand: false,
+            });
+        }
+        // Seat 1 = BTN, Seat 2 = SB, Seat 3 = BB, Seat 4 = EP (first to act preflop on 10-max!)
+        let mut events = vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(4, Street::Preflop, ActionKind::Raise, 3 * bb),
+        ];
+        for s in 5u8..=10 {
+            events.push(RawEvent::simple(s, Street::Preflop, ActionKind::Fold, 0));
+        }
+        events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+        events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+        events.push(RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0));
+        events.push(RawEvent::simple(4, Street::Preflop, ActionKind::UncalledReturn, 2 * bb));
+        events.push(RawEvent::simple(4, Street::Showdown, ActionKind::Collect, 2 * bb + bb / 2));
+
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: "ten_max_ep".to_string(),
+            tournament_id: None,
+            table_name: "T10".into(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 10,
+            button_seat: seats[0].seat_no,
+            timestamp_utc: 1_750_000_001,
+            sb_units: bb / 2,
+            bb_units: bb,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
+            seats,
+            events,
+            boards: BoardSet::EMPTY,
+            raw_text: "Hand #ten_max_ep".into(),
+        };
+        let mut h = canonicalize_and_verify(raw, 1, 1).expect("10-max synthetic hand must verify");
+        enrich_hand(&mut h);
+        assert_eq!(h.hand_rec.table_max, 10);
+        let pid_hero = {
+            db.ingest_hands("tenm.txt", vec![h], vec![]).unwrap();
+            db.resolve_player_id(Room::PokerStars, "Ep10Hero").unwrap().unwrap()
+        };
+        let reg = default_registry();
+        let res = StatEngine::compute(
+            &db,
+            &reg,
+            &Subject::player(pid_hero),
+            &QueryFilter::new(),
+            &["RFI", "RFI_EP_10M", "RFI_EP1", "RFI_EP2", "RFI_MP"],
+        )
+        .unwrap();
+        assert_eq!((res["RFI"].actions, res["RFI"].opps), (1, 1));
+        assert_eq!((res["RFI_EP_10M"].actions, res["RFI_EP_10M"].opps), (1, 1));
+        assert_eq!((res["RFI_EP1"].actions, res["RFI_EP1"].opps), (0, 0));
+
+        // Verify `MP1` maps to `Position::Lj` in CustomStat `PlainBuilderSpec`
+        let mp1_def = build_plain_stat_from_spec(&PlainBuilderSpec {
+            id: Some("MP1_LJ_TEST".into()),
+            scope: Some("Preflop".into()),
+            positions: vec!["MP1".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        let expected_lj = format!("{:?}", Position::Lj);
+        let debug_str = format!("{:?}", mp1_def.opp);
+        assert!(
+            debug_str.contains(&format!("pos_bit({})", crate::vm::pos_bit(Position::Lj)))
+                || debug_str.contains(&crate::vm::pos_bit(Position::Lj).to_string()),
+            "expected MP1 to map to Position::Lj ({expected_lj}), got {debug_str}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

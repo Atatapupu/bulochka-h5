@@ -417,8 +417,8 @@ impl BuiltinPreds {
     }
 }
 
-/// Clean 52 built-in core stats exposed in the public catalog, Starter Demo/Spin, and Research Compare.
-/// Uses the non-overlapping 8-seat scale (`MP` instead of `UTG+2`) with 2-max (`HU`) isolated into `RFI_HU`,
+/// Clean 53 built-in core stats exposed in the public catalog, Starter Demo/Spin, and Research Compare.
+/// Uses the canonical cut-from-left scale (`EP`..`BB`) with 2-max (`HU`) isolated into `RFI_HU`,
 /// plus 4 canonical Spin/short-stack preflop stats (`OPEN_SHOVE`, `LIMP_FOLD`, `LIMP_CALL`, `LIMP_RAISE`).
 pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
     // Overview, Winrate, Showdown & Aggression (9)
@@ -431,8 +431,9 @@ pub const CORE_BUILTIN_STAT_IDS: &[&str] = &[
     "WTSD",
     "WSD",
     "AFQ",
-    // RFI non-overlapping cut-from-left EP..SB + HU (9)
+    // RFI non-overlapping cut-from-left EP..SB + HU (11)
     "RFI",
+    "RFI_EP_10M",
     "RFI_EP1",
     "RFI_EP2",
     "RFI_MP",
@@ -707,6 +708,7 @@ pub fn canonical_pack() -> StatRegistry {
     );
 
     for (suffix, pos, desc) in [
+        ("EP_10M", Position::Ep, "RFI from EP (10-max seat 1; 3..10-max tables only)."),
         ("EP1", Position::Utg, "RFI from EP1 (9-max seat 1 / 10-max seat 2; 3..10-max tables only)."),
         ("EP2", Position::Utg1, "RFI from EP2 (8-max first seat / 9-max seat 2; 3..10-max tables only)."),
         ("MP", Position::Utg2, "RFI from MP (7-max first seat / 8-max seat 2 / 9-max seat 3; 3..10-max tables only)."),

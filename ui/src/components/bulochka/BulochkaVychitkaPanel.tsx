@@ -948,6 +948,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       onBulochkaChanged();
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось отправить раздачи', 'Upload failed'));
+      void loadUploads();
+      void loadPreview();
     } finally {
       setUploading(false);
     }
@@ -2217,6 +2219,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
             {selectedHand ? (
               <BulochkaHandPanel
                 hand={selectedHand}
+                dbPath={stableDb || dbKey || null}
                 cabinetHandId={selectedMistake?.cabinet_hand_id ?? null}
                 targetPlayerId={selectedMistake?.hero_player_id || heroPid}
                 aliasId={scopedAliasId ?? null}

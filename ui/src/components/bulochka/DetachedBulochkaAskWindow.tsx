@@ -105,6 +105,14 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
   const activeKeyRef = useRef(activeKey);
   activeKeyRef.current = activeKey;
 
+  useEffect(() => {
+    setHandState(null);
+    setHandDetail(null);
+    setErrorText(null);
+    setLoading(Boolean(activeKey));
+    setAsking(false);
+  }, [activeKey]);
+
   const notify = useCallback((tone: ToastMessage['tone'], text: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
@@ -231,21 +239,24 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
   useEffect(() => {
     if (!runningAskKey) return;
     let cancelled = false;
+    const curKey = activeKey;
     const tick = async () => {
       for (const id of runningAskKey.split(',')) {
         try {
           const updated = await api.bulochkaGetAsk(id);
           if (cancelled) return;
-          setHandState((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  asks: prev.asks.map((a) => (a.ask_id === updated.ask_id ? updated : a)),
-                }
-              : prev
-          );
+          if (activeKeyRef.current === curKey) {
+            setHandState((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    asks: prev.asks.map((a) => (a.ask_id === updated.ask_id ? updated : a)),
+                  }
+                : prev
+            );
+          }
           if (updated.status !== 'running') {
-            broadcastBulochkaAskUpdated(activeKeyRef.current, instanceId);
+            broadcastBulochkaAskUpdated(curKey, instanceId);
           }
         } catch {
           // retry next tick
@@ -260,7 +271,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
       cancelled = true;
       if (pollTimerRef.current != null) window.clearTimeout(pollTimerRef.current);
     };
-  }, [runningAskKey, instanceId]);
+  }, [runningAskKey, activeKey, instanceId]);
 
   const handleTogglePin = async () => {
     if (windowId == null) return;
@@ -312,23 +323,27 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
                 thread_id: threadId ?? null,
                 focus_dec_index: target.focusDecIndex ?? null,
               });
+      broadcastBulochkaAskUpdated(curKey, instanceId);
       if (activeKeyRef.current !== curKey) return;
       setHandState((prev) => (prev ? { ...prev, asks: [...prev.asks, rec] } : prev));
       if (threadId) setFollowupText('');
       else setQuestion('');
-      broadcastBulochkaAskUpdated(curKey, instanceId);
       window.setTimeout(() => {
         if (scrollRef.current) {
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
       }, 40);
     } catch (err: unknown) {
-      notify(
-        'bad',
-        err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka')
-      );
+      if (activeKeyRef.current === curKey) {
+        notify(
+          'bad',
+          err instanceof Error ? err.message : tr('Не удалось спросить Булочку', 'Failed to ask Bulochka')
+        );
+      }
     } finally {
-      setAsking(false);
+      if (activeKeyRef.current === curKey) {
+        setAsking(false);
+      }
     }
   };
 
@@ -416,7 +431,14 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
             {errorText}
           </div>
         ) : asks.length > 0 ? (
-          <BulochkaAskThreadList asks={asks} fontPx={fontPx} />
+          <>
+            {errorText ? (
+              <div style={{ color: 'var(--a-allin)', fontSize: 12, padding: '8px 10px' }}>
+                {errorText}
+              </div>
+            ) : null}
+            <BulochkaAskThreadList asks={asks} fontPx={fontPx} />
+          </>
         ) : (
           <div className="bul-detached-empty">
             <MessageSquare size={22} style={{ color: 'var(--accent)', opacity: 0.75 }} />
@@ -450,7 +472,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
           onFollowupChange={setFollowupText}
           asking={asking}
           connected={connected}
-          canAsk={elig == null || elig.can_ask}
+          canAsk={!loading && !errorText && (elig == null || elig.can_ask)}
           creditsCost={selectedModelObj.credits}
           onSubmit={(tid, text) => void handleAsk(tid, text)}
           maxHeightPx={200}

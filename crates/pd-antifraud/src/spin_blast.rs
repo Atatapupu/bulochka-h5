@@ -182,16 +182,28 @@ fn classify_spot(n_players: u8, pos: Position) -> Option<(&'static str, &'static
             _ => None,
         },
         3 => match pos {
+            Position::Co => Some(("3max", "CO", "3max_CO")),
             Position::Btn => Some(("3max", "BTN", "3max_BTN")),
             Position::Sb => Some(("3max", "SB", "3max_SB")),
             Position::Bb => Some(("3max", "BB", "3max_BB")),
             _ => None,
         },
         4 => match pos {
+            Position::Hj => Some(("4max", "HJ", "4max_HJ")),
             Position::Co | Position::Utg => Some(("4max", "CO", "4max_CO")),
             Position::Btn => Some(("4max", "BTN", "4max_BTN")),
             Position::Sb => Some(("4max", "SB", "4max_SB")),
             Position::Bb => Some(("4max", "BB", "4max_BB")),
+            _ => None,
+        },
+        5 | 6 => match pos {
+            Position::Utg2 => Some(("5-6max", "MP", "5-6max_MP")),
+            Position::Lj => Some(("5-6max", "LJ", "5-6max_LJ")),
+            Position::Hj => Some(("5-6max", "HJ", "5-6max_HJ")),
+            Position::Co => Some(("5-6max", "CO", "5-6max_CO")),
+            Position::Btn => Some(("5-6max", "BTN", "5-6max_BTN")),
+            Position::Sb => Some(("5-6max", "SB", "5-6max_SB")),
+            Position::Bb => Some(("5-6max", "BB", "5-6max_BB")),
             _ => None,
         },
         _ => None,
@@ -500,7 +512,7 @@ pub fn build_spin_blast_profile_cancellable<F: Fn() -> bool + Sync>(
                     if db.is_upload_tombstoned(hand.upload_id) {
                         continue;
                     }
-                    if !(2..=4).contains(&hand.n_players) {
+                    if !(2..=6).contains(&hand.n_players) {
                         continue;
                     }
                     if cfg.only_blast_spin_format
@@ -812,6 +824,8 @@ pub struct SpinAnalyticsReport {
     pub cev_min: Option<f64>,
     pub cev_max: Option<f64>,
     #[serde(default)]
+    pub five_six_way: SpinPhaseSplit,
+    #[serde(default)]
     pub four_way: SpinPhaseSplit,
     pub three_way: SpinPhaseSplit,
     pub hu: SpinPhaseSplit,
@@ -929,6 +943,11 @@ struct SpinRawHandSample {
 #[derive(Default)]
 struct SpinAnalyticsSegAcc {
     total_hands: u64,
+    five_six_way_hands: u64,
+    five_six_way_net_units: i128,
+    five_six_way_ev_units: i128,
+    five_six_way_net_bb: f64,
+    five_six_way_ev_bb: f64,
     four_way_hands: u64,
     four_way_net_units: i128,
     four_way_ev_units: i128,
@@ -1092,7 +1111,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
                     acc.total_net_bb += net_bb;
                     acc.total_ev_bb += ev_bb;
 
-                    if hand.n_players >= 4 {
+                    if hand.n_players >= 5 {
+                        acc.five_six_way_hands += 1;
+                        acc.five_six_way_net_units += rec.net_units as i128;
+                        acc.five_six_way_ev_units += rec.ev_net_units as i128;
+                        acc.five_six_way_net_bb += net_bb;
+                        acc.five_six_way_ev_bb += ev_bb;
+                    } else if hand.n_players == 4 {
                         acc.four_way_hands += 1;
                         acc.four_way_net_units += rec.net_units as i128;
                         acc.four_way_ev_units += rec.ev_net_units as i128;
@@ -1257,6 +1282,11 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
     })?;
 
     let mut total_hands = 0u64;
+    let mut five_six_way_hands = 0u64;
+    let mut five_six_way_net_units = 0i128;
+    let mut five_six_way_ev_units = 0i128;
+    let mut five_six_way_net_bb = 0.0f64;
+    let mut five_six_way_ev_bb = 0.0f64;
     let mut four_way_hands = 0u64;
     let mut four_way_net_units = 0i128;
     let mut four_way_ev_units = 0i128;
@@ -1283,6 +1313,11 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
 
     for p in partials {
         total_hands += p.total_hands;
+        five_six_way_hands += p.five_six_way_hands;
+        five_six_way_net_units += p.five_six_way_net_units;
+        five_six_way_ev_units += p.five_six_way_ev_units;
+        five_six_way_net_bb += p.five_six_way_net_bb;
+        five_six_way_ev_bb += p.five_six_way_ev_bb;
         four_way_hands += p.four_way_hands;
         four_way_net_units += p.four_way_net_units;
         four_way_ev_units += p.four_way_ev_units;
@@ -1631,6 +1666,13 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         }
     };
 
+    let five_six_way = make_phase(
+        five_six_way_hands,
+        five_six_way_net_units,
+        five_six_way_ev_units,
+        five_six_way_net_bb,
+        five_six_way_ev_bb,
+    );
     let four_way = make_phase(
         four_way_hands,
         four_way_net_units,
@@ -1800,16 +1842,20 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
 
     let pos_rank = |t: &str, p: &str| -> (u8, u8) {
         let to = match t {
-            "4max" => 0,
-            "3max" => 1,
-            _ => 2,
+            "5-6max" => 0,
+            "4max" => 1,
+            "3max" => 2,
+            _ => 3,
         };
         let po = match p {
-            "CO" => 0,
-            "BTN" => 1,
-            "SB" => 2,
-            "BB" => 3,
-            _ => 4,
+            "MP" => 0,
+            "LJ" => 1,
+            "HJ" => 2,
+            "CO" => 3,
+            "BTN" => 4,
+            "SB" => 5,
+            "BB" => 6,
+            _ => 7,
         };
         (to, po)
     };
@@ -1877,6 +1923,7 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         cev_std_dev: if !is_pool_mode { ev_stats.std_dev } else { None },
         cev_min: if !is_pool_mode { ev_stats.min } else { None },
         cev_max: if !is_pool_mode { ev_stats.max } else { None },
+        five_six_way,
         four_way,
         three_way,
         hu,
@@ -1925,5 +1972,139 @@ mod tests_v5078 {
         let (chains_two, _) = reconstruct_spin_games(multi_hash, 600);
         assert_eq!(chains_two.len(), 2, "two distinct Spin hashes with a missing hand must stay 2 games");
         assert_eq!(chains_two[1].hands, 2);
+    }
+
+    #[test]
+    fn v5092_spin_five_six_way_and_dead_sb_spots() {
+        assert_eq!(classify_spot(3, Position::Co), Some(("3max", "CO", "3max_CO")));
+        assert_eq!(classify_spot(4, Position::Hj), Some(("4max", "HJ", "4max_HJ")));
+        assert_eq!(classify_spot(5, Position::Lj), Some(("5-6max", "LJ", "5-6max_LJ")));
+        assert_eq!(classify_spot(6, Position::Utg2), Some(("5-6max", "MP", "5-6max_MP")));
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_spin_v5092_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = UNIT_SCALE * 20;
+
+        let mk_spin = |hid: &str, tid: &str, ts: i64, n_seats: u8| {
+            let mut seats = Vec::with_capacity(n_seats as usize);
+            for s in 1..=n_seats {
+                seats.push(pd_model::RawSeat {
+                    seat_no: s,
+                    player_name: if s == 1 { "HeroSpin".into() } else { format!("V{s}") },
+                    starting_stack: 25 * bb,
+                    bounty: 0,
+                    is_hero: s == 1,
+                    is_sitting_out: false,
+                    hole_cards: if s == 1 {
+                        pd_model::HoleCards::parse_tokens("As Ks")
+                    } else {
+                        pd_model::HoleCards::EMPTY
+                    },
+                    showed_hand: false,
+                    mucked_hand: false,
+                });
+            }
+            let sb_seat = if n_seats == 2 { 1 } else { 2 };
+            let bb_seat = if n_seats == 2 { 2 } else { 3 };
+            let events = vec![
+                pd_model::RawEvent::simple(sb_seat, Street::Preflop, ActionKind::PostSb, bb / 2),
+                pd_model::RawEvent::simple(bb_seat, Street::Preflop, ActionKind::PostBb, bb),
+                pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                pd_model::RawEvent::simple(sb_seat, Street::Preflop, ActionKind::Fold, 0),
+                pd_model::RawEvent::simple(bb_seat, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                pd_model::RawEvent::simple(bb_seat, Street::Showdown, ActionKind::Collect, bb),
+            ];
+            let mut raw_ev_all = events;
+            if n_seats > 3 {
+                // Keep turn order valid for non-acting seats after BB before BTN folds? Actually BTN is seat 1 (first preflop on 3max, last after seats 4..N on 4/6max):
+                // Place folds for seats 4..=n_seats BEFORE seat 1!
+                raw_ev_all.clear();
+                raw_ev_all.push(pd_model::RawEvent::simple(sb_seat, Street::Preflop, ActionKind::PostSb, bb / 2));
+                raw_ev_all.push(pd_model::RawEvent::simple(bb_seat, Street::Preflop, ActionKind::PostBb, bb));
+                for s in 4..=n_seats {
+                    raw_ev_all.push(pd_model::RawEvent::simple(s, Street::Preflop, ActionKind::Fold, 0));
+                }
+                raw_ev_all.push(pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+                raw_ev_all.push(pd_model::RawEvent::simple(sb_seat, Street::Preflop, ActionKind::Fold, 0));
+                raw_ev_all.push(pd_model::RawEvent::simple(bb_seat, Street::Preflop, ActionKind::UncalledReturn, bb / 2));
+                raw_ev_all.push(pd_model::RawEvent::simple(bb_seat, Street::Showdown, ActionKind::Collect, bb));
+            }
+            let raw = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: Some(tid.to_string()),
+                table_name: "SG1".to_string(),
+                game_type: pd_model::GameType::Nlh,
+                format: GameFormat::BlastSpin,
+                currency: Currency::Chips,
+                table_max: n_seats,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 500,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats,
+                events: raw_ev_all,
+                boards: pd_model::BoardSet::EMPTY,
+                raw_text: format!("Poker Hand #{hid}"),
+            };
+            pd_model::canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        db.ingest_hands(
+            "spin56.txt",
+            vec![
+                mk_spin("sp4", "9104", 1_750_000_100, 4),
+                mk_spin("sp6", "9106", 1_750_000_200, 6),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let pid = db.resolve_player_id(Room::GGPoker, "HeroSpin").unwrap().unwrap();
+        let rep = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::player(pid),
+            "HeroSpin".to_string(),
+            &QueryFilter::new(),
+            50,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(rep.four_way.hands, 1, "6-max must NOT leak into four_way");
+        assert_eq!(rep.five_six_way.hands, 1, "6-max must land in five_six_way");
+        assert!(
+            rep.stack_brackets.iter().any(|b| b.table_state == "5-6max" && b.position == "BTN"),
+            "6-max BTN must appear under 5-6max stack brackets"
+        );
+        assert!(
+            rep.stack_brackets.iter().any(|b| b.table_state == "4max" && b.position == "BTN"),
+            "4-max BTN must appear under 4max stack brackets"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

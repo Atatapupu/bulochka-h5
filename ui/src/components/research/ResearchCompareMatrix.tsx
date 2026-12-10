@@ -88,9 +88,10 @@ const STAT_PRESETS: Record<Exclude<StatPresetId, 'custom'>, { label: string; sta
     ],
   },
   rfi: {
-    label: 'RFI (10)',
+    label: 'RFI (11)',
     stats: [
       { stat_id: 'RFI', label: 'RFI Total' },
+      { stat_id: 'RFI_EP_10M', label: 'RFI EP (10m)' },
       { stat_id: 'RFI_EP1', label: 'RFI EP1' },
       { stat_id: 'RFI_EP2', label: 'RFI EP2' },
       { stat_id: 'RFI_MP', label: 'RFI MP' },
@@ -1374,7 +1375,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 {pid === 'core'
                   ? tr('База (10)', 'Core (10)')
                   : pid === 'rfi'
-                    ? tr('RFI (10)', 'RFI (10)')
+                    ? tr('RFI (11)', 'RFI (11)')
                     : pid === 'preflop'
                       ? tr('Префлоп (14)', 'Preflop (14)')
                       : tr('Постфлоп (15)', 'Postflop (15)')}

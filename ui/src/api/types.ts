@@ -177,6 +177,7 @@ export interface DatabaseInfo {
   game_formats?: GameFormatCountDto[];
   summary_dirty?: boolean;
   needs_formats_backfill?: boolean;
+  summary_loading?: boolean;
 }
 
 export interface SizingBucketsConfig {
@@ -2896,6 +2897,7 @@ export interface SpinAnalyticsReport {
   cev_std_dev: number | null;
   cev_min: number | null;
   cev_max: number | null;
+  five_six_way?: SpinPhaseSplit;
   four_way?: SpinPhaseSplit;
   three_way: SpinPhaseSplit;
   hu: SpinPhaseSplit;

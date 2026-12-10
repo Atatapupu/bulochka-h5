@@ -10523,31 +10523,31 @@ impl StatEngine {
         }
 
         // 2. Build eligible player_id set via O(1) indexed `player_summary` lookup when `min_hands > 0`.
+        let use_summary_min_hands = min_hands > 0
+            && !db.is_summary_dirty()
+            && db.count_player_summaries().unwrap_or(0) > 0;
         let eligible_set: Option<HashSet<u64>> = if let Some(explicit) = only_player_ids {
-            if min_hands > 0 {
-                let page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                    room_id: None,
-                    name_contains: None,
-                    min_hands: Some(min_hands),
-                    sort_by: "hands",
-                    limit: 5_000_000,
-                    offset: 0,
-                })?;
-                let by_min: HashSet<u64> = page.rows.into_iter().map(|r| r.player_id).collect();
-                Some(explicit.iter().copied().filter(|id| by_min.contains(id)).collect())
+            if use_summary_min_hands {
+                let by_min: HashSet<u64> = db
+                    .list_player_ids_by_min_hands(min_hands)?
+                    .into_iter()
+                    .collect();
+                Some(
+                    explicit
+                        .iter()
+                        .copied()
+                        .filter(|id| by_min.contains(id))
+                        .collect(),
+                )
             } else {
                 Some(explicit.clone())
             }
-        } else if min_hands > 0 {
-            let page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: Some(min_hands),
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })?;
-            Some(page.rows.into_iter().map(|r| r.player_id).collect())
+        } else if use_summary_min_hands {
+            Some(
+                db.list_player_ids_by_min_hands(min_hands)?
+                    .into_iter()
+                    .collect(),
+            )
         } else {
             None
         };

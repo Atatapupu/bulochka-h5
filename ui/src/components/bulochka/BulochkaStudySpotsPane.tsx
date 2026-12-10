@@ -105,7 +105,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
-  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:/\\]*$/, '') : '');
   const [sets, setSets] = useState<BulochkaStudySetRecord[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [loadingSets, setLoadingSets] = useState(false);
@@ -1120,6 +1120,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
               {selectedHand ? (
                 <BulochkaHandPanel
                   hand={selectedHand}
+                  dbPath={stableDb || dbKey || null}
                   studyEvalKey={selectedItem?.eval_key ?? null}
                   targetPlayerId={selectedItem?.hero_player_id || heroPid}
                   aliasId={aliasId}

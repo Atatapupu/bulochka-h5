@@ -1148,6 +1148,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   {rightTab === 'bulochka' ? (
                     <BulochkaHandPanel
                       hand={hand}
+                      dbPath={activeDbPath}
                       targetPlayerId={targetPlayerId}
                       aliasId={aliasId}
                       currentStepIdx={stepIdx}

@@ -6236,6 +6236,17 @@ pub fn collect_tournament_hands(
     tournament_hash: u64,
     limit: usize,
 ) -> Result<Vec<PotTopHand>> {
+    collect_tournament_hands_with_tail(db, subject, room_id, tournament_hash, limit, false)
+}
+
+pub fn collect_tournament_hands_with_tail(
+    db: &Database,
+    subject: &Subject,
+    room_id: u8,
+    tournament_hash: u64,
+    limit: usize,
+    tail: bool,
+) -> Result<Vec<PotTopHand>> {
     if tournament_hash == 0 {
         return Ok(Vec::new());
     }
@@ -6485,7 +6496,12 @@ pub fn collect_tournament_hands(
     }
 
     if items.len() > limit {
-        items.truncate(limit);
+        if tail {
+            let drop_n = items.len() - limit;
+            items.drain(..drop_n);
+        } else {
+            items.truncate(limit);
+        }
     }
     Ok(items.into_iter().map(|x| x.row).collect())
 }
@@ -8770,6 +8786,128 @@ mod tests {
         assert_eq!(
             tourney_large.iter().map(|i| i.hand_uid).collect::<Vec<_>>(),
             tourney_small.iter().map(|i| i.hand_uid).collect::<Vec<_>>()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5092_collect_tournament_hands_tail_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_pot_tail_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 1_000 * pd_model::UNIT_SCALE;
+
+        let mk = |hid: &str, ts: i64| {
+            let raw = RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: Some("99002".to_string()),
+                table_name: "T_TAIL".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Mtt,
+                currency: Currency::Chips,
+                table_max: 2,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 1000,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "TailHero".into(),
+                        starting_stack: 40 * bb,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Ah"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "TailOpp".into(),
+                        starting_stack: 40 * bb,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Poker Hand #{hid}"),
+            };
+            canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        let hands: Vec<_> = (1..=5)
+            .map(|i| mk(&format!("tail_{i}"), 1_750_000_000 + i * 100))
+            .collect();
+        db.ingest_hands("tail.txt", hands, vec![]).unwrap();
+        let pid = db.resolve_player_id(Room::GGPoker, "TailHero").unwrap().unwrap();
+        let thash = db.segments()[0].tournament_hash(0);
+
+        let head = collect_tournament_hands_with_tail(
+            &db,
+            &Subject::player(pid),
+            Room::GGPoker as u8,
+            thash,
+            2,
+            false,
+        )
+        .unwrap();
+        let tail = collect_tournament_hands_with_tail(
+            &db,
+            &Subject::player(pid),
+            Room::GGPoker as u8,
+            thash,
+            2,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(head.len(), 2);
+        assert_eq!(
+            head.iter().map(|h| h.timestamp_utc).collect::<Vec<_>>(),
+            vec![1_750_000_100, 1_750_000_200]
+        );
+        assert_eq!(tail.len(), 2);
+        assert_eq!(
+            tail.iter().map(|h| h.timestamp_utc).collect::<Vec<_>>(),
+            vec![1_750_000_400, 1_750_000_500]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

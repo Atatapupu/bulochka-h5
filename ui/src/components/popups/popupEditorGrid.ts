@@ -621,6 +621,7 @@ export function buildTemplatePopup(
     });
     const colB: Array<[string, string]> = [
       ['RFI Total', 'RFI'],
+      ['EP (10m)', 'RFI_EP_10M'],
       ['EP1 (9m)', 'RFI_EP1'],
       ['EP2 (8m)', 'RFI_EP2'],
       ['MP (7m)', 'RFI_MP'],
@@ -642,7 +643,7 @@ export function buildTemplatePopup(
       title: overviewTitle,
       path: overviewTitle,
       tab_id: 1,
-      rows: 11,
+      rows: 12,
       cols: 5,
       cells,
     });
@@ -673,11 +674,11 @@ export function buildTemplatePopup(
       cells,
     });
   } else if (kind === 'matrix') {
-    const positions = ['EP1', 'EP2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB', 'HU'];
-    const rfiKeys = ['RFI_EP1', 'RFI_EP2', 'RFI_MP', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null, 'RFI_HU'];
+    const positions = ['EP', 'EP1', 'EP2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB', 'HU'];
+    const rfiKeys = ['RFI_EP_10M', 'RFI_EP1', 'RFI_EP2', 'RFI_MP', 'RFI_LJ', 'RFI_HJ', 'RFI_CO', 'RFI_BTN', 'RFI_SB', null, 'RFI_HU'];
     const cells: RawPopupCell[] = [
       makeTextCell(0, 0, en ? 'Positions' : 'Позиции', {
-        colSpan: 11,
+        colSpan: 12,
         style: EDITOR_STYLE_PRESETS.header(),
       }),
       makeTextCell(1, 0, en ? 'Position' : 'Позиция', { style: EDITOR_STYLE_PRESETS.header() }),
@@ -703,7 +704,7 @@ export function buildTemplatePopup(
       path: posTitle,
       tab_id: 1,
       rows: 6,
-      cols: 11,
+      cols: 12,
       cells,
     });
   } else {

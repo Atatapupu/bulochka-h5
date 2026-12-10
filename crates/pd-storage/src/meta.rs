@@ -1313,6 +1313,60 @@ impl MetaStore {
         Ok(pid.map(|v| v as u64))
     }
 
+    /// Resolve many `(room_id, name)` pairs in a single SQLite lock using cached prepared
+    /// statements, returning a map keyed by `(room_id, name.trim().to_ascii_lowercase())`.
+    pub fn resolve_players_batch(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<HashMap<(u8, String), u64>> {
+        if pairs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut unique: Vec<(u8, String, String)> = Vec::new();
+        let mut seen: HashSet<(u8, String)> = HashSet::with_capacity(pairs.len());
+        for (rid, raw_name) in pairs {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if seen.insert((*rid, lower.clone())) {
+                unique.push((*rid, trimmed.to_string(), lower));
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let conn = self.conn();
+        let mut exact_stmt = conn.prepare_cached(
+            "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 LIMIT 1",
+        )?;
+        let nocase_sql = if self.has_name_nocase_idx {
+            "SELECT player_id FROM players WHERE +room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1"
+        } else {
+            "SELECT player_id FROM players WHERE room_id = ?1 AND name = ?2 COLLATE NOCASE LIMIT 1"
+        };
+        let mut nocase_stmt = conn.prepare_cached(nocase_sql)?;
+
+        let mut out = HashMap::with_capacity(unique.len());
+        for (rid, trimmed, lower) in unique {
+            let exact_hit = exact_stmt
+                .query_row(params![rid as i64, &trimmed], |r| r.get::<_, i64>(0))
+                .optional()?;
+            let hit = match exact_hit {
+                Some(pid) => Some(pid),
+                None => nocase_stmt
+                    .query_row(params![rid as i64, &trimmed], |r| r.get::<_, i64>(0))
+                    .optional()?,
+            };
+            if let Some(pid) = hit {
+                out.insert((rid, lower), pid as u64);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn get_player(&self, player_id: u64) -> Result<Option<PlayerInfo>> {
         let conn = self.conn();
         conn
@@ -1919,6 +1973,37 @@ impl MetaStore {
             let rows = stmt.query_map([], map_mark_row)?;
             for r in rows {
                 out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_player_marks_for_players(
+        &self,
+        pairs: &[(u8, String)],
+    ) -> Result<Vec<PlayerMarkRecord>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<(u8, &str)> = Vec::with_capacity(pairs.len());
+        let mut seen: HashSet<(u8, &str)> = HashSet::with_capacity(pairs.len());
+        for (rid, name) in pairs {
+            if seen.insert((*rid, name.as_str())) {
+                unique.push((*rid, name.as_str()));
+            }
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(
+            "SELECT room_id, player_name, mark, note, updated_at
+             FROM player_marks WHERE room_id = ?1 AND player_name = ?2",
+        )?;
+        let mut out = Vec::new();
+        for (rid, name) in unique {
+            if let Some(rec) = stmt
+                .query_row(params![rid as i64, name], map_mark_row)
+                .optional()?
+            {
+                out.push(rec);
             }
         }
         Ok(out)
@@ -3257,6 +3342,87 @@ impl MetaStore {
             .map_err(StorageError::Sqlite)
     }
 
+    /// Batch lookup of `player_summary` rows chunked cleanly within SQLite's bind limit.
+    pub fn get_player_summaries_batch(
+        &self,
+        player_ids: &[u64],
+    ) -> Result<HashMap<u64, PlayerSummaryRecord>> {
+        if !self.has_player_summary_table || player_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut uniq: Vec<u64> = player_ids.to_vec();
+        uniq.sort_unstable();
+        uniq.dedup();
+
+        const CHUNK: usize = 500;
+        let conn = self.conn();
+        let mut out = HashMap::with_capacity(uniq.len());
+        for chunk in uniq.chunks(CHUNK) {
+            let placeholders = (1..=chunk.len())
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT player_id, hands, vpip_opps, vpip_count, pfr_count,
+                        three_bet_opps, three_bet_count, saw_flop_count,
+                        wtsd_count, wwsf_count, won_sd_count, net_bb_sum, ev_bb_sum
+                 FROM player_summary WHERE player_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|&pid| rusqlite::types::Value::Integer(pid as i64))
+                .collect();
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(params.iter()),
+                map_player_summary_record,
+            )?;
+            for r in rows {
+                let rec = r?;
+                out.insert(rec.player_id, rec);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Read every row from `player_summary` directly without joining `players` or truncating.
+    pub fn list_all_player_summaries_raw(&self) -> Result<Vec<PlayerSummaryRecord>> {
+        if !self.has_player_summary_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT player_id, hands, vpip_opps, vpip_count, pfr_count,
+                    three_bet_opps, three_bet_count, saw_flop_count,
+                    wtsd_count, wwsf_count, won_sd_count, net_bb_sum, ev_bb_sum
+             FROM player_summary",
+        )?;
+        let rows = stmt.query_map([], map_player_summary_record)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Return all `player_id` values in `player_summary` meeting `hands >= min_hands` (no `JOIN`, no limit).
+    pub fn list_player_ids_by_min_hands(&self, min_hands: u64) -> Result<Vec<u64>> {
+        if !self.has_player_summary_table {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT player_id FROM player_summary WHERE hands >= ?1")?;
+        let rows = stmt.query_map(params![min_hands as i64], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let pid = r?;
+            if pid > 0 {
+                out.push(pid as u64);
+            }
+        }
+        Ok(out)
+    }
+
     /// Fast indexed query & sort over `player_summary` joined with `players` (< 5 ms on 100,000+ players).
     pub fn query_player_summaries(&self, q: &PlayerSummaryQuery<'_>) -> Result<PlayerSummaryPage> {
         if !self.has_player_summary_table {
@@ -3289,18 +3455,7 @@ impl MetaStore {
 
         // Fast-path when no room/name filter is present (avoids joining all rows for COUNT!)
         if q.room_id.is_none() && name_filter.is_none() {
-            let total: i64 = if min_hands == 0 {
-                self.count_player_summaries()? as i64
-            } else {
-                let conn = self.conn();
-                conn.query_row(
-                    "SELECT COUNT(*) FROM player_summary WHERE hands >= ?1",
-                    params![min_hands as i64],
-                    |r| r.get(0),
-                )?
-            };
             let conn = self.conn();
-
             let sql = if min_hands == 0 {
                 format!(
                     "SELECT ps.player_id, p.room_id, p.name,
@@ -3329,7 +3484,7 @@ impl MetaStore {
             };
 
             let mut stmt = conn.prepare(&sql)?;
-            let mut out = Vec::with_capacity(q.limit.min(total.max(0) as usize));
+            let mut out = Vec::with_capacity(q.limit.min(4096));
             if min_hands == 0 {
                 let rows = stmt.query_map(params![limit_i64, offset_i64], map_player_summary_row)?;
                 for r in rows {
@@ -3344,6 +3499,21 @@ impl MetaStore {
                     out.push(r?);
                 }
             }
+            drop(stmt);
+            drop(conn);
+
+            let total: i64 = if q.offset == 0 && out.len() < q.limit {
+                out.len() as i64
+            } else if min_hands == 0 {
+                self.count_player_summaries()? as i64
+            } else {
+                let conn = self.conn();
+                conn.query_row(
+                    "SELECT COUNT(*) FROM player_summary WHERE hands >= ?1",
+                    params![min_hands as i64],
+                    |r| r.get(0),
+                )?
+            };
             return Ok(PlayerSummaryPage {
                 total: total.max(0) as u64,
                 rows: out,
@@ -3378,20 +3548,10 @@ impl MetaStore {
         } else {
             format!("WHERE {}", where_parts.join(" AND "))
         };
+        let where_binds_len = bind_vals.len();
 
-        let count_sql = format!(
-            "SELECT COUNT(*) FROM player_summary ps
-             INNER JOIN players p ON p.player_id = ps.player_id
-             {where_sql}"
-        );
-        let total: i64 = conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(bind_vals.iter()),
-            |r| r.get(0),
-        )?;
-
-        let lim_idx = bind_vals.len() + 1;
-        let off_idx = bind_vals.len() + 2;
+        let lim_idx = where_binds_len + 1;
+        let off_idx = where_binds_len + 2;
         let select_sql = format!(
             "SELECT ps.player_id, p.room_id, p.name,
                     ps.hands, ps.vpip_opps, ps.vpip_count, ps.pfr_count,
@@ -3412,10 +3572,24 @@ impl MetaStore {
             rusqlite::params_from_iter(bind_vals.iter()),
             map_player_summary_row,
         )?;
-        let mut out = Vec::with_capacity(q.limit.min(total.max(0) as usize));
+        let mut out = Vec::with_capacity(q.limit.min(4096));
         for r in rows {
             out.push(r?);
         }
+        let total: i64 = if q.offset == 0 && out.len() < q.limit {
+            out.len() as i64
+        } else {
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM player_summary ps
+                 INNER JOIN players p ON p.player_id = ps.player_id
+                 {where_sql}"
+            );
+            conn.query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_vals[..where_binds_len].iter()),
+                |r| r.get(0),
+            )?
+        };
         Ok(PlayerSummaryPage {
             total: total.max(0) as u64,
             rows: out,
@@ -4483,12 +4657,13 @@ impl MetaStore {
     }
 
     /// Prune stale `source != 'evaluate'` cabinet Vychitka eval rows in this `.pddb` when synced
-    /// months are refreshed (e.g. V7 -> V9.1 model upgrades remove resolved flags). Never touches `'evaluate'`.
+    /// months are refreshed (e.g. V7 -> V9.1 model upgrades remove resolved flags). Never touches
+    /// `'evaluate'` or non-cabinet local uploads/Study Sets recorded in `bulochka_sent_hands`.
     pub fn prune_stale_cabinet_hand_evals(
         &self,
         months: &[String],
         hero_pids: &[u64],
-        keep_hand_uids: &HashSet<u64>,
+        keep_pairs: &HashSet<(u64, u64)>,
         full_prune: bool,
     ) -> Result<usize> {
         if !full_prune && months.is_empty() {
@@ -4509,7 +4684,15 @@ impl MetaStore {
             .collect();
         let mut conn = self.conn();
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
-        let mut where_sql = String::from("source != 'evaluate'");
+        let mut where_sql = String::from(
+            "source != 'evaluate' AND NOT EXISTS (
+                 SELECT 1 FROM bulochka_sent_hands s
+                 WHERE s.hand_uid = bulochka_hand_evals.hand_uid
+                   AND (s.hero_player_id = bulochka_hand_evals.hero_player_id OR bulochka_hand_evals.hero_player_id = 0)
+                   AND s.remote_upload_id != ''
+                   AND s.remote_upload_id != 'cabinet'
+             )",
+        );
         if !hero_pids.is_empty() {
             let phs: Vec<String> = hero_pids
                 .iter()
@@ -4538,7 +4721,10 @@ impl MetaStore {
             for row_res in rows {
                 let (uid_i64, pid_i64, payload_json) = row_res?;
                 let uid = uid_i64.max(0) as u64;
-                if keep_hand_uids.contains(&uid) {
+                let pid = pid_i64.max(0) as u64;
+                if keep_pairs.contains(&(uid, pid))
+                    || (pid == 0 && keep_pairs.iter().any(|&(u, _)| u == uid))
+                {
                     continue;
                 }
                 if full_prune {
@@ -4676,8 +4862,12 @@ impl MetaStore {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
-        // Also include hands that only have a completed Bulochka Ask thread (even without model eval).
-        let have: HashSet<u64> = rows.iter().map(|b| b.badge.hand_uid).collect();
+        // Also include hands that only have a completed Bulochka Ask thread (even without model eval),
+        // keyed per `(hand_uid, hero_player_id)` so one player's eval never hides another player's ask.
+        let have: HashSet<(u64, u64)> = rows
+            .iter()
+            .map(|b| (b.badge.hand_uid, b.badge.hero_player_id))
+            .collect();
         let ask_hero_clause = hero_clause.replace("e.hero_player_id", "hero_player_id");
         let ask_sql = format!(
             "SELECT DISTINCT hand_uid, hero_player_id FROM bulochka_hand_asks
@@ -4691,7 +4881,7 @@ impl MetaStore {
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for (uid, pid) in ask_rows {
-            if !have.contains(&uid) {
+            if !have.contains(&(uid, pid)) {
                 rows.push(BulochkaLocalBadgeRow {
                     badge: BulochkaBadgeRecord {
                         hand_uid: uid,
@@ -5873,6 +6063,128 @@ mod tests {
         }
         let all_rows = store.get_bulochka_hand_evals_all_for_uids(&[901], None).unwrap();
         assert_eq!(all_rows.get(&901).map(|v| v.len()), Some(2));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5092_batch_resolve_summaries_marks_and_skip_count() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_v5092_batch_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = MetaStore::open_or_create(&dir.join("meta.sqlite"), false).unwrap();
+
+        let ensured = store
+            .ensure_players_batch(&[
+                (1, "AlicePro".to_string()),
+                (1, "BobFish".to_string()),
+                (2, "AlicePro".to_string()),
+            ])
+            .unwrap();
+        assert_eq!(ensured.len(), 3);
+        let pid_a1 = ensured.iter().find(|r| r.0 == 1 && r.1 == "AlicePro").unwrap().2;
+        let pid_b1 = ensured.iter().find(|r| r.0 == 1 && r.1 == "BobFish").unwrap().2;
+        let pid_a2 = ensured.iter().find(|r| r.0 == 2 && r.1 == "AlicePro").unwrap().2;
+
+        // Batch resolve supports exact match, case-insensitive match, trimming & skips missing
+        let resolved = store
+            .resolve_players_batch(&[
+                (1, "  alicepro ".to_string()),
+                (1, "BobFish".to_string()),
+                (2, "ALICEPRO".to_string()),
+                (1, "NoSuchPlayer".to_string()),
+            ])
+            .unwrap();
+        assert_eq!(resolved.get(&(1, "alicepro".to_string())), Some(&pid_a1));
+        assert_eq!(resolved.get(&(1, "bobfish".to_string())), Some(&pid_b1));
+        assert_eq!(resolved.get(&(2, "alicepro".to_string())), Some(&pid_a2));
+        assert!(!resolved.contains_key(&(1, "nosuchplayer".to_string())));
+
+        store
+            .replace_all_player_summaries(&[
+                (
+                    pid_a1,
+                    PlayerSummaryDelta {
+                        hands: 250,
+                        vpip_opps: 250,
+                        vpip_count: 60,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    pid_b1,
+                    PlayerSummaryDelta {
+                        hands: 40,
+                        vpip_opps: 40,
+                        vpip_count: 20,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    pid_a2,
+                    PlayerSummaryDelta {
+                        hands: 150,
+                        vpip_opps: 150,
+                        vpip_count: 35,
+                        ..Default::default()
+                    },
+                ),
+            ])
+            .unwrap();
+
+        let batch_sums = store.get_player_summaries_batch(&[pid_a1, pid_a2, 99999]).unwrap();
+        assert_eq!(batch_sums.len(), 2);
+        assert_eq!(batch_sums[&pid_a1].hands, 250);
+        assert_eq!(batch_sums[&pid_a2].hands, 150);
+
+        let all_raw = store.list_all_player_summaries_raw().unwrap();
+        assert_eq!(all_raw.len(), 3);
+
+        let mut min100 = store.list_player_ids_by_min_hands(100).unwrap();
+        min100.sort_unstable();
+        let mut exp_min = vec![pid_a1, pid_a2];
+        exp_min.sort_unstable();
+        assert_eq!(min100, exp_min);
+
+        store.upsert_player_mark(1, "AlicePro", "shark", "good").unwrap();
+        store.upsert_player_mark(2, "AlicePro", "reg", "").unwrap();
+        let page_marks = store
+            .get_player_marks_for_players(&[(1, "AlicePro".to_string()), (1, "BobFish".to_string())])
+            .unwrap();
+        assert_eq!(page_marks.len(), 1);
+        assert_eq!(page_marks[0].mark, "shark");
+
+        // `query_player_summaries`: `offset == 0 && rows.len() < limit` (skips COUNT) AND `rows.len() == limit` (runs COUNT)
+        let page_short = store
+            .query_player_summaries(&PlayerSummaryQuery {
+                room_id: None,
+                name_contains: Some("alice"),
+                min_hands: Some(100),
+                sort_by: "hands",
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(page_short.total, 2);
+        assert_eq!(page_short.rows.len(), 2);
+
+        let page_full = store
+            .query_player_summaries(&PlayerSummaryQuery {
+                room_id: None,
+                name_contains: Some("alice"),
+                min_hands: Some(100),
+                sort_by: "hands",
+                limit: 1,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!(page_full.total, 2);
+        assert_eq!(page_full.rows.len(), 1);
+        assert_eq!(page_full.rows[0].player_id, pid_a1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

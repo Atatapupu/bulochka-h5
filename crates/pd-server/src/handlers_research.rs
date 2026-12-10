@@ -2508,6 +2508,8 @@ pub struct PotsReportTournamentHandsRequest {
     pub player_id: Option<u64>,
     #[serde(default)]
     pub limit: Option<usize>,
+    #[serde(default)]
+    pub tail: bool,
 }
 
 #[derive(Serialize)]
@@ -2557,12 +2559,13 @@ pub async fn query_pots_report_tournament_hands(
         } else {
             subject
         };
-        Ok(pd_stats::collect_tournament_hands(
+        Ok(pd_stats::collect_tournament_hands_with_tail(
             &db,
             &effective_subject,
             req.room_id,
             th_u64,
             limit,
+            req.tail,
         )?)
     })
     .await

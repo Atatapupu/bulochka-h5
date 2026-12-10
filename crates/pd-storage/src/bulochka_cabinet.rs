@@ -255,8 +255,49 @@ pub struct AskPresenceSet {
     pub eval_keys: HashSet<String>,
     pub dedup_keys: HashSet<u64>,
     pub norm_room_hand_ids: HashSet<String>,
+    remote_hid_heroes: HashMap<String, Vec<String>>,
+    eval_key_heroes: HashMap<String, Vec<String>>,
     dedup_heroes: HashMap<u64, Vec<String>>,
     room_hid_heroes: HashMap<String, Vec<String>>,
+}
+
+fn ask_row_matches_hero_strict(
+    row_nick: &str,
+    want_hn: Option<&str>,
+    allow_hero_alias: bool,
+    other_seat_nicks: &[String],
+) -> bool {
+    let row_hn = row_nick.trim();
+    match want_hn {
+        Some(w) if row_hn.eq_ignore_ascii_case(w) => true,
+        Some(_)
+            if !row_hn.is_empty()
+                && other_seat_nicks
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(row_hn)) =>
+        {
+            false
+        }
+        Some(w)
+            if allow_hero_alias
+                && (row_hn.is_empty()
+                    || w.eq_ignore_ascii_case("Hero")
+                    || row_hn.eq_ignore_ascii_case("Hero")) =>
+        {
+            true
+        }
+        Some(_) => false,
+        None => {
+            if !row_hn.is_empty()
+                && other_seat_nicks
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(row_hn))
+            {
+                return false;
+            }
+            !row_hn.is_empty() || allow_hero_alias
+        }
+    }
 }
 
 impl AskPresenceSet {
@@ -274,7 +315,15 @@ impl AskPresenceSet {
         dedup_keys: &[u64],
         room_hand_id: Option<&str>,
     ) -> bool {
-        self.matches_hand_for_hero(remote_hand_id, eval_key, dedup_keys, room_hand_id, None)
+        self.matches_hand_strict(
+            remote_hand_id,
+            eval_key,
+            dedup_keys,
+            room_hand_id,
+            None,
+            false,
+            &[],
+        )
     }
 
     pub fn matches_hand_for_hero(
@@ -285,28 +334,63 @@ impl AskPresenceSet {
         room_hand_id: Option<&str>,
         hero_nick: Option<&str>,
     ) -> bool {
+        let allow_hero_alias = hero_nick
+            .map(str::trim)
+            .is_some_and(|n| n.eq_ignore_ascii_case("Hero"));
+        self.matches_hand_strict(
+            remote_hand_id,
+            eval_key,
+            dedup_keys,
+            room_hand_id,
+            hero_nick,
+            allow_hero_alias,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn matches_hand_strict(
+        &self,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+        hero_nick: Option<&str>,
+        allow_hero_alias: bool,
+        other_seat_nicks: &[String],
+    ) -> bool {
+        let want_hn = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+        let list_allows = |stored_nicks: Option<&Vec<String>>| -> bool {
+            let Some(list) = stored_nicks else {
+                return ask_row_matches_hero_strict(
+                    "",
+                    want_hn,
+                    allow_hero_alias,
+                    other_seat_nicks,
+                );
+            };
+            list.iter()
+                .any(|s| ask_row_matches_hero_strict(s, want_hn, allow_hero_alias, other_seat_nicks))
+        };
         if let Some(ek) = eval_key.map(str::trim).filter(|s| !s.is_empty()) {
-            if self.eval_keys.contains(ek) || self.remote_hand_ids.contains(ek) {
+            if (self.eval_keys.contains(ek) && list_allows(self.eval_key_heroes.get(ek)))
+                || (self.remote_hand_ids.contains(ek) && list_allows(self.remote_hid_heroes.get(ek)))
+            {
                 return true;
             }
         }
         if let Some(rh) = remote_hand_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if self.remote_hand_ids.contains(rh) || self.eval_keys.contains(rh) {
+            if (self.remote_hand_ids.contains(rh) && list_allows(self.remote_hid_heroes.get(rh)))
+                || (self.eval_keys.contains(rh) && list_allows(self.eval_key_heroes.get(rh)))
+            {
                 return true;
             }
         }
-        let want_hn = hero_nick.map(str::trim).filter(|s| !s.is_empty());
-        let hero_allows = |stored_nicks: Option<&Vec<String>>| -> bool {
-            let Some(want) = want_hn else {
-                return true;
-            };
-            match stored_nicks {
-                None => false,
-                Some(list) => list.iter().any(|s| s.is_empty() || s.eq_ignore_ascii_case(want)),
-            }
-        };
         for &dk in dedup_keys {
-            if dk != 0 && self.dedup_keys.contains(&dk) && hero_allows(self.dedup_heroes.get(&dk)) {
+            if dk != 0
+                && self.dedup_keys.contains(&dk)
+                && list_allows(self.dedup_heroes.get(&dk))
+            {
                 return true;
             }
         }
@@ -314,7 +398,7 @@ impl AskPresenceSet {
             let norm = normalize_room_hand_id_for_link(rid);
             if !norm.is_empty()
                 && self.norm_room_hand_ids.contains(&norm)
-                && hero_allows(self.room_hid_heroes.get(&norm))
+                && list_allows(self.room_hid_heroes.get(&norm))
             {
                 return true;
             }
@@ -1427,6 +1511,33 @@ impl BulochkaCabinetStore {
         room_hand_id: Option<&str>,
         hero_nick: Option<&str>,
     ) -> Result<Vec<BulochkaCabinetAskRecord>> {
+        let allow_hero_alias = hero_nick
+            .map(str::trim)
+            .is_some_and(|n| n.eq_ignore_ascii_case("Hero"));
+        self.list_asks_for_hand_strict(
+            scope_key,
+            remote_hand_id,
+            eval_key,
+            dedup_keys,
+            room_hand_id,
+            hero_nick,
+            allow_hero_alias,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn list_asks_for_hand_strict(
+        &self,
+        scope_key: Option<&str>,
+        remote_hand_id: Option<&str>,
+        eval_key: Option<&str>,
+        dedup_keys: &[u64],
+        room_hand_id: Option<&str>,
+        hero_nick: Option<&str>,
+        allow_hero_alias: bool,
+        other_seat_nicks: &[String],
+    ) -> Result<Vec<BulochkaCabinetAskRecord>> {
         let mut vals: Vec<rusqlite::types::Value> = Vec::new();
         let mut ors: Vec<String> = Vec::new();
 
@@ -1503,18 +1614,23 @@ impl BulochkaCabinetStore {
             if !seen_ids.insert(row.ask_id.clone()) {
                 continue;
             }
-            let exact_scope_or_eval = matches!((sk_clean, rh_clean), (Some(sk), Some(rh)) if row.scope_key == sk && row.remote_hand_id == rh)
-                || ek_clean.is_some_and(|ek| {
+            // Reject cross-room room_hand_id collisions whenever both query and row carry non-zero dedup keys.
+            if !clean_dedups.is_empty() && row.dedup_key != 0 && !clean_dedups.contains(&row.dedup_key) {
+                let exact_eval = ek_clean.is_some_and(|ek| {
                     row.eval_key == ek
                         || (row.scope_key == "global_study" && row.remote_hand_id == ek)
                 });
-            if !exact_scope_or_eval {
-                let row_hn = row.hero_nick.trim();
-                if let Some(want) = want_hn {
-                    if !row_hn.is_empty() && !row_hn.eq_ignore_ascii_case(want) {
-                        continue;
-                    }
+                if !exact_eval {
+                    continue;
                 }
+            }
+            if !ask_row_matches_hero_strict(
+                &row.hero_nick,
+                want_hn,
+                allow_hero_alias,
+                other_seat_nicks,
+            ) {
+                continue;
             }
             out.push(row);
         }
@@ -1655,11 +1771,21 @@ impl BulochkaCabinetStore {
         for r in rows {
             let (rh, ek, dk, rid, hn) = r?;
             let hn_norm = hn.trim().to_string();
-            if !rh.trim().is_empty() {
-                out.remote_hand_ids.insert(rh.trim().to_string());
+            let rh_t = rh.trim();
+            if !rh_t.is_empty() {
+                out.remote_hand_ids.insert(rh_t.to_string());
+                let vec = out.remote_hid_heroes.entry(rh_t.to_string()).or_default();
+                if !vec.iter().any(|s| s.eq_ignore_ascii_case(&hn_norm)) {
+                    vec.push(hn_norm.clone());
+                }
             }
-            if !ek.trim().is_empty() {
-                out.eval_keys.insert(ek.trim().to_string());
+            let ek_t = ek.trim();
+            if !ek_t.is_empty() {
+                out.eval_keys.insert(ek_t.to_string());
+                let vec = out.eval_key_heroes.entry(ek_t.to_string()).or_default();
+                if !vec.iter().any(|s| s.eq_ignore_ascii_case(&hn_norm)) {
+                    vec.push(hn_norm.clone());
+                }
             }
             if dk != 0 {
                 out.dedup_keys.insert(dk);
@@ -3685,19 +3811,36 @@ mod tests {
             })
             .unwrap();
 
-        // Cross-view lookup for HeroAlpha matches ask_u1 + ask_cloud_anon, EXCLUDES VillainSeat!
+        // Cross-view lookup for HeroAlpha with allow_hero_alias=true matches ask_u1 + ask_cloud_anon, EXCLUDES VillainSeat!
         let found = store
-            .list_asks_for_hand(
+            .list_asks_for_hand_strict(
                 Some("s1"),
                 Some("nonexistent_local_cab"),
                 Some(&ek),
                 &[u64::MAX - 9],
                 Some("#TM99887766"),
                 Some("heroalpha"),
+                true,
+                &["VillainSeat".to_string()],
             )
             .unwrap();
         let ids: Vec<&str> = found.iter().map(|a| a.ask_id.as_str()).collect();
         assert_eq!(ids, vec!["ask_u1", "ask_cloud_anon"]);
+
+        // Strict Villain lookup MUST NOT receive ask_cloud_anon (empty hero_nick) or ask_u1!
+        let villain_found = store
+            .list_asks_for_hand_strict(
+                Some("s1"),
+                Some("nonexistent_local_cab"),
+                Some(&ek),
+                &[u64::MAX - 9],
+                Some("#TM99887766"),
+                Some("OtherOpp"),
+                false,
+                &["HeroAlpha".to_string()],
+            )
+            .unwrap();
+        assert!(villain_found.is_empty(), "empty/Hero ask must never leak onto Villain");
 
         // Thread lookup returns linked ask_u1
         let thr_hit = store.find_ask_by_thread_id("th_shared").unwrap().unwrap();
@@ -3705,9 +3848,10 @@ mod tests {
 
         // Presence excludes status == 'error' and matches valid asks across eval_key / dedup_key / room_hand_id
         let presence = store.load_ask_presence().unwrap();
-        assert!(presence.matches_hand(None, Some(&ek), &[], None));
-        assert!(presence.matches_hand(None, None, &[u64::MAX - 9], None));
-        assert!(presence.matches_hand(None, None, &[], Some("#TM99887766")));
+        assert!(presence.matches_hand_strict(None, Some(&ek), &[], None, Some("heroalpha"), true, &[]));
+        assert!(presence.matches_hand_strict(None, None, &[u64::MAX - 9], None, Some("heroalpha"), true, &[]));
+        assert!(presence.matches_hand_strict(None, None, &[], Some("#TM99887766"), Some("heroalpha"), true, &[]));
+        assert!(!presence.matches_hand_strict(None, None, &[], Some("#TM99887766"), Some("OtherOpp"), false, &[]));
         assert!(!presence.matches_hand(None, Some("ek_err"), &[777_777], Some("RM777777")));
 
         // Verify find_hand_link_by_room_hand_id against global_hand_evals

@@ -124,6 +124,15 @@ export function useBulochkaAskFontPx(): [
   return [fontPx, setFontPx];
 }
 
+export function normalizeAskDbPath(raw?: string | null): string {
+  return (raw ?? '')
+    .trim()
+    .replace(/^\\\\\?\\/, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+    .toLowerCase();
+}
+
 export function bulochkaHandTargetKey(t: ActiveBulochkaHandTarget): string {
   const cab = t.cabinetHandId?.trim();
   if (t.src === 'cabinet' && cab) return `cab:${cab}`;
@@ -132,7 +141,9 @@ export function bulochkaHandTargetKey(t: ActiveBulochkaHandTarget): string {
   if (cab) return `cab:${cab}`;
   if (ev) return `study:${ev}`;
   const uid = t.handUid ?? 0;
-  if (uid > 0) return `local:${uid}:${t.targetPlayerId ?? 0}:${t.aliasId ?? 0}`;
+  if (uid > 0) {
+    return `local:${normalizeAskDbPath(t.dbPath)}:${uid}:${t.targetPlayerId ?? 0}:${t.aliasId ?? 0}`;
+  }
   return '';
 }
 
