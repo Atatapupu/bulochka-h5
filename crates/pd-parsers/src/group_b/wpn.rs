@@ -1,9 +1,9 @@
 use crate::group_a::ps_common::StreetProgression;
 use crate::group_b::common::{
     deduct_proportionally, default_sentinel_stack, detect_currency, detect_game_type,
-    extract_summary_won_amount, match_player_prefix, parse_blinds_paren, parse_button_seat,
-    parse_cards_in_brackets, parse_level, parse_ps_like_hand,
-    parse_table_max, parse_timestamp_utc, table_has_prefix, PsLikeOptions,
+    extract_summary_won_amount, infer_uncalled_if_needed, match_player_prefix,
+    parse_blinds_paren, parse_button_seat, parse_cards_in_brackets, parse_level,
+    parse_ps_like_hand, parse_table_max, parse_timestamp_utc, table_has_prefix, PsLikeOptions,
 };
 use crate::tournament_meta::{
     detect_tournament_format_canonical, parse_tournament_buyin, ParsedBuyin,
@@ -512,7 +512,7 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
 
     // Enforce WPN Gross-vs-Net rake reconciliation & prefer exact showdown per-pot rake sum
     // when Summary `Rake` was corrupted on side-pot hands.
-    reconcile_wpn_gross_collects(
+    let needs_missing_uncalled = reconcile_wpn_gross_collects(
         &seats,
         &mut events,
         &mut rake_units,
@@ -521,6 +521,14 @@ fn parse_native_wpn(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         bb_units,
         is_tournament,
     );
+    if needs_missing_uncalled {
+        infer_uncalled_if_needed(
+            &seats,
+            &mut events,
+            rake_units + jackpot_units,
+            bb_units,
+        );
+    }
 
     let format = if is_tournament {
         detect_tournament_format_canonical(
@@ -1328,7 +1336,7 @@ fn reconcile_wpn_gross_collects(
     jackpot_units: Units,
     bb_units: Units,
     is_tournament: bool,
-) {
+) -> bool {
     let n = seats.len();
     let mut seat_to_idx = [0xFFu8; 32];
     for (i, s) in seats.iter().enumerate() {
@@ -1343,6 +1351,7 @@ fn reconcile_wpn_gross_collects(
     let mut total_put: Units = 0;
     let mut total_ret: Units = 0;
     let mut collects: Vec<(usize, Units)> = Vec::new();
+    let mut has_uncalled = false;
 
     for (ev_i, ev) in events.iter().enumerate() {
         if ev.street.is_betting_street() && ev.street != cur_street {
@@ -1388,6 +1397,7 @@ fn reconcile_wpn_gross_collects(
                 total_put += add;
             }
             ActionKind::UncalledReturn => {
+                has_uncalled = true;
                 let ret = ev.amount.max(0);
                 stacks[idx] += ret;
                 total_ret += ret;
@@ -1428,7 +1438,7 @@ fn reconcile_wpn_gross_collects(
 
     let total_fees = (*rake_units).saturating_add(jackpot_units);
     if total_fees <= 0 {
-        return;
+        return !has_uncalled && gross_pot - sum_col > tol;
     }
 
     let net_pot = gross_pot - total_fees;
@@ -1440,8 +1450,11 @@ fn reconcile_wpn_gross_collects(
     if diff_gross <= tol && diff_gross < diff_net {
         let excess = (sum_col - net_pot).max(0);
         deduct_proportionally(&mut collects, excess);
-        for (ev_i, new_amt) in collects {
-            events[ev_i].amount = new_amt;
+        for (ev_i, new_amt) in &collects {
+            events[*ev_i].amount = *new_amt;
         }
     }
+
+    let net_collected: Units = collects.iter().map(|(_, amount)| *amount).sum();
+    !has_uncalled && gross_pot - net_collected - total_fees > tol
 }
