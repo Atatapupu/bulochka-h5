@@ -2,6 +2,8 @@
 
 Independent open-source, strictly local, offline poker analytics engine, stat compiler, popup & HUD workbench, sizing distribution explorer, 13x13 range matrix viewer, hand replayer, and Python research SDK.
 
+**Input scope:** only tournament hand histories are supported. Cash hand histories are unsupported and excluded from supported processing workflows; no cash-specific parser changes or fixes are in scope. Legacy fields or code paths do not imply cash support.
+
 > **Disclaimer:** This is an independent open-source project licensed under **AGPL-3.0**. It is **not** affiliated with, endorsed by, or developed by `hand2note.com` (the commercial Hand2Note 3/4 vendor). Bulochka-h5 features optional read-only compatibility with legacy Hand2Note 3 config directories (`Config/`) and PopupStudio `.json` / `.pdpack.json` formats.
 
 ---
