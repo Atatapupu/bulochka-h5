@@ -311,7 +311,7 @@ fn parse_room_opt(raw: Option<&str>) -> Result<Option<Room>> {
     let r = match s.trim().to_ascii_lowercase().as_str() {
         "888" | "888poker" | "poker888" => Room::Poker888,
         "coin" | "coinpoker" => Room::CoinPoker,
-        "ps" | "stars" | "pokerstars" => Room::PokerStars,
+        "ps" | "stars" | "pokerstars" | "betfair" => Room::PokerStars,
         "gg" | "ggpoker" => Room::GGPoker,
         "wpn" | "acr" => Room::Wpn,
         "winamax" | "wmx" => Room::Winamax,

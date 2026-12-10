@@ -276,7 +276,7 @@ fn parse_room_str(s: &str) -> Option<Room> {
     match s.trim().to_ascii_lowercase().as_str() {
         "888" | "888poker" | "poker888" => Some(Room::Poker888),
         "coin" | "coinpoker" => Some(Room::CoinPoker),
-        "ps" | "stars" | "pokerstars" => Some(Room::PokerStars),
+        "ps" | "stars" | "pokerstars" | "betfair" => Some(Room::PokerStars),
         "gg" | "ggpoker" => Some(Room::GGPoker),
         "wpn" | "acr" => Some(Room::Wpn),
         "winamax" | "wmx" => Some(Room::Winamax),

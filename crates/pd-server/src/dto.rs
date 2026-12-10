@@ -99,7 +99,7 @@ pub fn parse_room(s: &str) -> ApiResult<Room> {
     match s.trim().to_ascii_lowercase().as_str() {
         "888" | "888poker" | "pacific" | "poker888" => Ok(Room::Poker888),
         "coinpoker" | "coin" => Ok(Room::CoinPoker),
-        "pokerstars" | "ps" | "stars" => Ok(Room::PokerStars),
+        "pokerstars" | "ps" | "stars" | "betfair" => Ok(Room::PokerStars),
         "ggpoker" | "gg" | "ggnet" => Ok(Room::GGPoker),
         "wpn" | "winningpokernetwork" | "acr" => Ok(Room::Wpn),
         "winamax" | "wmx" => Ok(Room::Winamax),
@@ -682,4 +682,15 @@ pub fn db_display_name(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(String::from)
         .unwrap_or_else(|| strip_windows_unc_prefix_str(&cleaned.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn betfair_is_an_api_alias_for_pokerstars() {
+        assert!(matches!(parse_room("betfair"), Ok(Room::PokerStars)));
+        assert!(matches!(parse_room("PokerStars"), Ok(Room::PokerStars)));
+    }
 }

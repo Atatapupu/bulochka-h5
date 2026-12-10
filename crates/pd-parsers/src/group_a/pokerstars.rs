@@ -1,4 +1,4 @@
-//! PokerStars (+ Zoom Cash/MTT + Home Games + PKO + RIT + Cashout) and ClawPoker parser.
+//! PokerStars (+ Zoom Cash/MTT + Home Games + PKO + RIT + Cashout), Betfair, and ClawPoker parser.
 //!
 //! Carefully yields foreign `PokerStars Hand #`-formatted room exports (`GG `, `CPR_`, `WPN_`,
 //! `IP_`, `CHC_`, `BON `, `WPT_`, `PKNG_`, `CGG_`, `SPMA_`, `PBRS_`, and GG `| Jackpot`/`Bingo`)
@@ -34,12 +34,13 @@ impl RoomParser for PokerStarsParser {
             .next()
             .unwrap_or("")
             .trim_start_matches('\u{FEFF}');
-        let is_ps_or_claw = first.starts_with("PokerStars Hand #")
+        let is_supported_header = first.starts_with("PokerStars Hand #")
             || first.starts_with("PokerStars Zoom Hand #")
             || first.starts_with("PokerStars Home Game Hand #")
             || first.starts_with("PokerStars Game #")
+            || first.starts_with("Betfair Hand #")
             || first.starts_with("ClawPoker Hand #");
-        if !is_ps_or_claw {
+        if !is_supported_header {
             return false;
         }
         if first.contains("WPT ")
