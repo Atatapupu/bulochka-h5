@@ -25,6 +25,7 @@ import { feltLegendHint, formatBadgeShort } from '../../utils/handText';
 import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
+  findExactEvalSeat,
   zoneCssClass,
 } from '../bulochka/BulochkaHandPanel';
 import { BulochkaBadgeGroup, badgeFromHandState } from '../bulochka/BulochkaBadgeGroup';
@@ -196,7 +197,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const fetchedUidsRef = useRef<Set<number>>(new Set());
   const fetchedBadgeUidsRef = useRef<Set<number>>(new Set());
 
-  // Reset fetched preview cache when modal closes or target player changes
+  // Reset fetched preview cache when modal closes or target player / alias changes
   useEffect(() => {
     fetchedUidsRef.current.clear();
     if (!isOpen) {
@@ -204,7 +205,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       return;
     }
     setFetchedPreviews(new Map());
-  }, [isOpen, targetPlayerId]);
+  }, [isOpen, targetPlayerId, aliasId]);
 
   useEffect(() => {
     fetchedBadgeUidsRef.current.clear();
@@ -237,7 +238,12 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         if (ac.signal.aborted) return;
         const chunk = uidsToFetch.slice(i, i + CHUNK);
         try {
-          const res = await api.getHandSummaries(chunk, targetPlayerId, ac.signal);
+          const res = await api.getHandSummaries(
+            chunk,
+            targetPlayerId,
+            ac.signal,
+            aliasId ?? null
+          );
           if (ac.signal.aborted) return;
           for (const uid of chunk) fetchedUidsRef.current.add(uid);
           setFetchedPreviews((prev) => {
@@ -268,7 +274,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     })();
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId]);
+  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId, aliasId]);
 
   // Hydrate Bulochka Vychitka/eval badges for hands in the left browser rail (even offline / cross-DB!)
   useEffect(() => {
@@ -337,7 +343,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     setLoading(true);
     setError(null);
     api
-      .getHand(handUid, targetPlayerId, ac.signal)
+      .getHand(handUid, targetPlayerId, ac.signal, aliasId)
       .then((data) => {
         if (ac.signal.aborted) return;
         setHand(data);
@@ -362,17 +368,36 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     return () => ac.abort();
   }, [handUid, targetPlayerId, aliasId, syncHandStateAndBadge]);
 
+  const viewerFocusSeat = useMemo(() => {
+    if (!hand) return null;
+    return (
+      hand.seats.find((s) => s.is_target) ??
+      hand.seats.find((s) => s.is_hero) ??
+      hand.seats.find((s) => s.hole_cards.length >= 2) ??
+      null
+    );
+  }, [hand]);
+
   const heroDecisionZones = useMemo(() => {
     const map = new Map<number, string>();
     if (!hand || !bulHandState?.eval?.decisions?.length) return map;
-    const stepMap = buildHeroDecisionStepMap(hand);
+    const exactSeat = findExactEvalSeat(hand, bulHandState.eval.hero);
+    if (
+      exactSeat &&
+      viewerFocusSeat &&
+      exactSeat.seat_idx !== viewerFocusSeat.seat_idx
+    ) {
+      return map;
+    }
+    const evalSeat = exactSeat ?? viewerFocusSeat;
+    const stepMap = buildHeroDecisionStepMap(hand, evalSeat);
     for (const d of bulHandState.eval.decisions) {
       if (d.hero_dec_index != null && d.hero_dec_index < stepMap.length) {
         map.set(stepMap[d.hero_dec_index], d.zone);
       }
     }
     return map;
-  }, [hand, bulHandState?.eval]);
+  }, [hand, bulHandState?.eval, viewerFocusSeat]);
 
   const isBulochkaNlhWithCards = Boolean(
     hand &&
@@ -391,7 +416,9 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           hand.straddle <= 0 &&
           (hand.n_players || hand.seats.length) >= 2 &&
           (hand.n_players || hand.seats.length) <= 6)) &&
-      hand.seats.some((s) => s.hole_cards.length >= 2)
+      (viewerFocusSeat
+        ? viewerFocusSeat.hole_cards.length >= 2
+        : hand.seats.some((s) => s.hole_cards.length >= 2))
   );
   const bulConnected = Boolean(bulochkaStatus?.connected);
   const hasBulCache = Boolean(bulHandState?.eval || (bulHandState?.asks?.length ?? 0) > 0);
@@ -707,6 +734,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                 void detachHandToWindow({
                   handUid,
                   targetPlayerId,
+                  aliasId,
                   handList: uniqueHandList,
                   mode,
                   unitMode,
@@ -976,6 +1004,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                         void detachHandToWindow({
                           handUid: uid,
                           targetPlayerId,
+                          aliasId,
                           handList: uniqueHandList,
                           mode: 'plain',
                           unitMode,

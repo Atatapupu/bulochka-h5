@@ -8,7 +8,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::handlers_bulochka::{
-    bulochka_nick_matches_strict, cabinet_scope_key_from_state, candidate_dedup_keys_for_remote_hand,
+    bulochka_nick_matches_strict, bulochka_nick_matches_strict_excluding,
+    cabinet_scope_key_from_state, candidate_dedup_keys_for_remote_hand, collect_other_seat_nicks,
     parse_remote_room,
 };
 use crate::handlers_hands::{
@@ -277,6 +278,7 @@ impl VychitkaDbMatcher {
 
     fn matches_player_hand(
         &self,
+        db: &Database,
         hand_uid: u64,
         dedup_key: u64,
         pid: u64,
@@ -293,8 +295,39 @@ impl VychitkaDbMatcher {
                 let allow_hero = is_hero_flag
                     || player_name.is_some_and(|n| n.trim().eq_ignore_ascii_case("Hero"));
                 let target_nick = self.want_hero_nick.as_deref().or(player_name);
+                let mut other_nicks_loaded: Option<Vec<String>> = None;
                 for row_nick in nicks {
-                    if bulochka_nick_matches_strict(row_nick, target_nick, allow_hero).is_some() {
+                    let row_trimmed = row_nick.trim();
+                    let needs_other_check = allow_hero
+                        && !row_trimmed.is_empty()
+                        && !target_nick
+                            .is_some_and(|tn| row_trimmed.eq_ignore_ascii_case(tn.trim()));
+                    let matched = if needs_other_check {
+                        let other_nicks = other_nicks_loaded.get_or_insert_with(|| {
+                            db.get_hand_summary_by_uid(hand_uid)
+                                .ok()
+                                .flatten()
+                                .map(|(_, players)| {
+                                    collect_other_seat_nicks(
+                                        &players,
+                                        pid,
+                                        target_nick,
+                                        |p| db.player_name_owned(p).map(|(_, n)| n.to_string()),
+                                    )
+                                })
+                                .unwrap_or_default()
+                        });
+                        bulochka_nick_matches_strict_excluding(
+                            row_nick,
+                            target_nick,
+                            allow_hero,
+                            other_nicks,
+                        )
+                        .is_some()
+                    } else {
+                        bulochka_nick_matches_strict(row_nick, target_nick, allow_hero).is_some()
+                    };
+                    if matched {
                         return true;
                     }
                 }
@@ -332,10 +365,21 @@ impl VychitkaDbMatcher {
                     let allow_hero =
                         is_hero || pname.is_some_and(|n| n.trim().eq_ignore_ascii_case("Hero"));
                     let want = self.want_hero_nick.as_deref().or(pname);
-                    if nicks
-                        .iter()
-                        .any(|rn| bulochka_nick_matches_strict(rn, want, allow_hero).is_some())
-                    {
+                    let other_seat_nicks = collect_other_seat_nicks(
+                        players,
+                        p.player_id,
+                        want,
+                        |pid| db.player_name(pid).map(|(_, n)| n.to_string()),
+                    );
+                    if nicks.iter().any(|rn| {
+                        bulochka_nick_matches_strict_excluding(
+                            rn,
+                            want,
+                            allow_hero,
+                            &other_seat_nicks,
+                        )
+                        .is_some()
+                    }) {
                         return Some(p.player_id);
                     }
                 }
@@ -708,6 +752,7 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
                     if let Some(ref vm) = vychitka_matcher {
                         let is_hero = (rec.preflop_flags & pf_flags::IS_HERO) != 0;
                         if !vm.matches_player_hand(
+                            &db,
                             hand.hand_uid,
                             hand.dedup_key,
                             m.player_id,
@@ -1362,4 +1407,56 @@ pub async fn dialog_reveal_path(
     .unwrap_or(false);
 
     Ok(Json(RevealPathResponse { ok }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v5089_round2_vychitka_db_matcher_rejects_villain_and_accepts_alias() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5089_export_matcher_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        let hh_59294 = "PokerStars Hand #2500059294: Tournament #2200059294, $30+$3 USD Hold'em No Limit - Level X (250/500) - 2025/05/01 01:44:45 UTC\nTable '2200059294 1' 6-max Seat #1 is the button\nSeat 1: 3a3c1deb (16632 in chips)\nSeat 2: Hero (15636 in chips)\n3a3c1deb: posts the ante 60\nHero: posts the ante 60\n3a3c1deb: posts small blind 250\nHero: posts big blind 500\n*** HOLE CARDS ***\nDealt to Hero [Kh 7h]\n3a3c1deb: raises 500 to 1000\nHero: calls 500\n*** FLOP *** [Jh Ts Th]\nHero: checks\n3a3c1deb: bets 945\nHero: calls 945\n*** SHOW DOWN ***\n3a3c1deb: shows [Tc Qh] (three of a kind, Tens)\nHero: shows [Kh 7h] (a pair of Tens)\n3a3c1deb collected 4010 from pot\n*** SUMMARY ***\nTotal pot 4010 | Rake 0\nBoard [Jh Ts Th]\nSeat 1: 3a3c1deb (button) (small blind) showed [Tc Qh] and won (4010)\nSeat 2: Hero (big blind) showed [Kh 7h] and lost";
+        let (c1, q1) = crate::importer::process_hand_chunk(vec![hh_59294.into()], true, 1);
+        let rc = db.ingest_hands("59294.txt", c1, q1).unwrap();
+        let uid = rc.first_hand_uid.unwrap();
+        let (h, _) = db.get_hand_summary_by_uid(uid).unwrap().unwrap();
+        let hero_pid = db.resolve_player_id(pd_model::Room::PokerStars, "Hero").unwrap().unwrap();
+
+        // Case 1: Poisoned row owned by villain `3a3c1deb` MUST be rejected for `Hero`.
+        let mut cab_poison = HashMap::new();
+        cab_poison.insert(h.dedup_key, vec!["3a3c1deb".to_string()]);
+        let m_poison = VychitkaDbMatcher {
+            local_uids_for_pid: HashMap::new(),
+            local_uid_best_pid: HashMap::new(),
+            cab_by_dedup: cab_poison,
+            want_hero_nick: None,
+        };
+        assert!(
+            !m_poison.matches_player_hand(&db, uid, h.dedup_key, hero_pid, Some("Hero"), true),
+            "poisoned villain row '3a3c1deb' must NOT match Hero"
+        );
+
+        // Case 2: Legitimate cross-DB alias `GarryKane` (not seated at table) MUST match `Hero`.
+        let mut cab_alias = HashMap::new();
+        cab_alias.insert(h.dedup_key, vec!["GarryKane".to_string()]);
+        let m_alias = VychitkaDbMatcher {
+            local_uids_for_pid: HashMap::new(),
+            local_uid_best_pid: HashMap::new(),
+            cab_by_dedup: cab_alias,
+            want_hero_nick: None,
+        };
+        assert!(
+            m_alias.matches_player_hand(&db, uid, h.dedup_key, hero_pid, Some("Hero"), true),
+            "cross-DB alias 'GarryKane' (not seated at table) MUST match Hero"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1709,6 +1709,7 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
                               handUid: h.hand_uid,
                               targetPlayerId:
                                 h.player_id || (subject.kind === 'player' ? subject.player_id : null),
+                              aliasId: subject.kind === 'alias' ? subject.alias_id : null,
                               handList: handUids,
                               mode: 'plain',
                               dbPath,

@@ -6,10 +6,10 @@ pub mod meta;
 pub mod segment;
 
 pub use bulochka_cabinet::{
-    compute_global_eval_key, normalize_room_hand_id_for_link, AskPresenceSet,
-    BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord, BulochkaCabinetStore,
-    BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord, CabinetEvalFilterRow,
-    CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
+    compute_global_eval_key, extract_json_hero_nick, normalize_room_hand_id_for_link,
+    AskPresenceSet, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
+    BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
+    CabinetEvalFilterRow, CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,

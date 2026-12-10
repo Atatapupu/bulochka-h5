@@ -141,7 +141,14 @@ export interface FieldScreeningPanelProps {
   dbKey: string;
   dbIdentity?: string;
   filter: FilterSpec | null;
-  onOpenHand: (handUid: number, handList: number[]) => void;
+  onOpenHand: (
+    handUid: number,
+    handList: number[],
+    previews?: undefined,
+    targetPlayerId?: number | null,
+    pager?: null,
+    aliasId?: number | null
+  ) => void;
   onInspectSimilarity: (playerId: number, playerName: string) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -852,7 +859,16 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                         key={uid}
                         type="button"
                         className="pd-btn xs"
-                        onClick={() => onOpenHand(uid, selectedPlayer.evidence_hand_uids)}
+                        onClick={() =>
+                          onOpenHand(
+                            uid,
+                            selectedPlayer.evidence_hand_uids,
+                            undefined,
+                            selectedPlayer.player_id,
+                            null,
+                            null
+                          )
+                        }
                       >
                         #{uid}
                       </button>

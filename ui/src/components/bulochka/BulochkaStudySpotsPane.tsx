@@ -33,6 +33,7 @@ import {
   bulochkaConsensusDisplay,
   bulochkaStreetLabel,
   findDecisionForCard,
+  resolveEvalSeat,
   zoneCssClass,
 } from './BulochkaHandPanel';
 
@@ -139,6 +140,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
 
   const pollRef = useRef<number | null>(null);
   const heroPid = subject.kind === 'player' ? subject.player_id : null;
+  const aliasId = subject.kind === 'alias' ? subject.alias_id : null;
 
   const loadSets = useCallback(
     async (signal?: AbortSignal) => {
@@ -352,12 +354,15 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     setLoadingHand(true);
     const req = selectedItem.eval_key
       ? api.bulochkaStudyHand(selectedItem.eval_key, ac.signal)
-      : api.getHand(selectedItem.hand_uid, selectedItem.hero_player_id || heroPid, ac.signal);
+      : api.getHand(selectedItem.hand_uid, selectedItem.hero_player_id || heroPid, ac.signal, aliasId);
     req
       .then((h) => {
         if (ac.signal.aborted) return;
         setSelectedHand(h);
-        const stepMap = buildHeroDecisionStepMap(h);
+        const stepMap = buildHeroDecisionStepMap(
+          h,
+          resolveEvalSeat(h, selectedItem.eval?.hero ?? selectedItem.hero_name, null)
+        );
         const decIdx = selectedItem.focus_dec_index ?? 0;
         const targetIdx =
           decIdx < stepMap.length ? stepMap[decIdx] : Math.max(0, h.steps.length - 1);
@@ -375,8 +380,11 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     selectedItem?.eval_key,
     selectedItem?.hand_uid,
     selectedItem?.hero_player_id,
+    selectedItem?.hero_name,
+    selectedItem?.eval?.hero,
     selectedItem?.focus_dec_index,
     heroPid,
+    aliasId,
   ]);
 
   const handleCancelSet = async () => {
@@ -1114,6 +1122,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                   hand={selectedHand}
                   studyEvalKey={selectedItem?.eval_key ?? null}
                   targetPlayerId={selectedItem?.hero_player_id || heroPid}
+                  aliasId={aliasId}
                   currentStepIdx={stepIdx}
                   onSelectStep={setStepIdx}
                   bulochkaStatus={bulochkaStatus}

@@ -167,7 +167,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
             ? api.bulochkaCabinetHand(cabId, signal)
             : target.src === 'study' && studyKey
               ? api.bulochkaStudyHand(studyKey, signal)
-              : api.getHand(target.handUid ?? 0, target.targetPlayerId ?? null, signal)
+              : api.getHand(target.handUid ?? 0, target.targetPlayerId ?? null, signal, target.aliasId ?? null)
           ).catch(() => null),
         ]);
         if (signal?.aborted || reqSeqRef.current !== seq) return;

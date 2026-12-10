@@ -26,6 +26,8 @@ use std::sync::Arc;
 #[derive(Deserialize)]
 pub struct GetHandQuery {
     pub target_player_id: Option<u64>,
+    #[serde(default)]
+    pub alias_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -341,6 +343,7 @@ pub async fn get_hand(
 ) -> ApiResult<Json<HandDetailResponse>> {
     let (_p, db_arc) = state.active_db()?;
     let target_pid = query.target_player_id;
+    let alias_id = query.alias_id;
     let client_cancelled = Arc::new(AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
     let state_cl = state.clone();
@@ -359,7 +362,20 @@ pub async fn get_hand(
         let stored = db
             .get_hand_by_uid(hand_uid)?
             .ok_or_else(|| ApiError::not_found(format!("hand {hand_uid} not found")))?;
-        build_hand_detail_from_stored_with_cancel(&db, &stored, target_pid, Some(&state_cl), &is_aborted)
+        let eff_target_pid = if alias_id.is_some()
+            || target_pid.is_some_and(|pid| !stored.players.iter().any(|p| p.player_id == pid))
+        {
+            crate::handlers_bulochka::resolve_target_player_for_hand(
+                &state_cl,
+                &db,
+                &stored,
+                target_pid,
+                alias_id,
+            )
+        } else {
+            target_pid
+        };
+        build_hand_detail_from_stored_with_cancel(&db, &stored, eff_target_pid, Some(&state_cl), &is_aborted)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1287,6 +1303,8 @@ pub struct HandSummariesRequest {
     pub hand_uids: Vec<u64>,
     #[serde(default)]
     pub target_player_id: Option<u64>,
+    #[serde(default)]
+    pub alias_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -1400,6 +1418,22 @@ fn build_hand_preview_item(
     }
 }
 
+fn select_deal_seat_for_export<'a>(
+    players_sorted: &'a [PlayerHandRec],
+    hero_seat_no: Option<u8>,
+) -> Option<&'a PlayerHandRec> {
+    if let Some(hs) = hero_seat_no {
+        return players_sorted.iter().find(|p| p.seat_no == hs && p.hole_len > 0);
+    }
+    if let Some(hero_rec) = players_sorted
+        .iter()
+        .find(|p| (p.preflop_flags & pd_model::pf_flags::IS_HERO) != 0)
+    {
+        return (hero_rec.hole_len > 0).then_some(hero_rec);
+    }
+    players_sorted.iter().find(|p| p.hole_len > 0)
+}
+
 pub async fn batch_hand_summaries(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HandSummariesRequest>,
@@ -1407,6 +1441,8 @@ pub async fn batch_hand_summaries(
     let (_p, db_arc) = state.active_db()?;
     let uids: Vec<u64> = req.hand_uids.into_iter().take(500).collect();
     let target_pid = req.target_player_id;
+    let alias_id = req.alias_id;
+    let state_cl = state.clone();
 
     let items = tokio::task::spawn_blocking(move || -> ApiResult<Vec<HandPreviewItemDto>> {
         let db = db_arc
@@ -1417,7 +1453,14 @@ pub async fn batch_hand_summaries(
             let Some(stored) = db.get_hand_by_uid(uid)? else {
                 continue;
             };
-            out.push(build_hand_preview_item(&db, &stored, target_pid));
+            let resolved_pid = crate::handlers_bulochka::resolve_target_player_for_hand(
+                &state_cl,
+                &db,
+                &stored,
+                target_pid,
+                alias_id,
+            );
+            out.push(build_hand_preview_item(&db, &stored, resolved_pid));
         }
         Ok(out)
     })
@@ -2145,6 +2188,8 @@ pub struct OpenHandWindowApiRequest {
     #[serde(default)]
     pub target_player_id: Option<u64>,
     #[serde(default)]
+    pub alias_id: Option<i64>,
+    #[serde(default)]
     pub hand_list: Vec<u64>,
     #[serde(default)]
     pub mode: Option<String>,
@@ -2222,6 +2267,9 @@ pub async fn open_hand_window(
     );
     if let Some(pid) = req.target_player_id {
         q.push_str(&format!("&target={pid}"));
+    }
+    if let Some(aid) = req.alias_id.filter(|&a| a > 0) {
+        q.push_str(&format!("&alias_id={aid}"));
     }
     if req.hand_list.len() > 1 {
         const WINDOW_MAX: usize = 120;
@@ -2983,9 +3031,7 @@ pub fn format_raw_hh_with_options(
                 }
                 seat_name.insert(p.seat_idx, nm);
             }
-            let deal_seat = hero_seat_no
-                .and_then(|hs| players_sorted.iter().find(|p| p.seat_no == hs && p.hole_len > 0))
-                .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
+            let deal_seat = select_deal_seat_for_export(&players_sorted, hero_seat_no);
             let export_hand_id = compute_synth_hand_id(&ch.hand_rec, room_hid_num);
             let tour_id = if tour_hash != 0 {
                 100_000_000u64 + (tour_hash % 8_900_000_000u64)
@@ -3048,18 +3094,10 @@ pub fn build_export_hh_with_options(
     let mut players_sorted = stored.players.clone();
     players_sorted.sort_by_key(|p| p.seat_no);
 
-    let deal_seat = target_player_id
-        .and_then(|pid| {
-            players_sorted
-                .iter()
-                .find(|p| p.player_id == pid && p.hole_len > 0)
-        })
-        .or_else(|| {
-            players_sorted
-                .iter()
-                .find(|p| p.hole_len > 0 && (p.preflop_flags & pf_flags::IS_HERO) != 0)
-        })
-        .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
+    let target_seat_no = target_player_id
+        .and_then(|pid| players_sorted.iter().find(|p| p.player_id == pid))
+        .map(|p| p.seat_no);
+    let deal_seat = select_deal_seat_for_export(&players_sorted, target_seat_no);
 
     let hero_seat_idx = if opts.anonymize {
         target_player_id
@@ -3929,5 +3967,60 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
         assert_eq!(&dib[40..48], &[255, 0, 0, 255, 255, 255, 255, 255]);
         // Top row emitted second: Red (BGR=0,0,255), Green (0,255,0)
         assert_eq!(&dib[48..56], &[0, 0, 255, 255, 0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn v5089_round2_select_deal_seat_never_swaps_to_showdown_villain() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_v5089_export_nocards_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = pd_storage::Database::open_or_create(&dir).unwrap();
+        let hh = "PokerStars Hand #2500099901: Tournament #2200099901, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2025/05/01 12:00:00 UTC\nTable '2200099901 1' 2-max Seat #1 is the button\nSeat 1: VillShow (1000 in chips)\nSeat 2: HeroNoCards (1000 in chips)\nVillShow: posts small blind 50\nHeroNoCards: posts big blind 100\n*** HOLE CARDS ***\nDealt to HeroNoCards [Ah Kd]\nVillShow: calls 50\nHeroNoCards: checks\n*** SHOW DOWN ***\nVillShow: shows [Qh Qc] (a pair of Queens)\nHeroNoCards: mucks hand\nVillShow collected 200 from pot\n*** SUMMARY ***\nTotal pot 200 | Rake 0\nSeat 1: VillShow (button) (small blind) showed [Qh Qc] and won (200)\nSeat 2: HeroNoCards (big blind) mucked [Ah Kd]";
+        let (c1, q1) = crate::importer::process_hand_chunk(vec![hh.into()], true, 1);
+        let rc = db.ingest_hands("nc.txt", c1, q1).unwrap();
+        let mut stored = db.get_hand_by_uid(rc.first_hand_uid.unwrap()).unwrap().unwrap();
+        let hero_pid = db
+            .resolve_player_id(pd_model::Room::PokerStars, "HeroNoCards")
+            .unwrap()
+            .unwrap();
+        for p in &mut stored.players {
+            if p.player_id == hero_pid {
+                p.preflop_flags |= pd_model::pf_flags::IS_HERO;
+                p.hole_len = 0;
+            }
+        }
+        let mut players_sorted = stored.players.clone();
+        players_sorted.sort_by_key(|p| p.seat_no);
+        assert!(select_deal_seat_for_export(&players_sorted, Some(2)).is_none());
+        assert!(select_deal_seat_for_export(&players_sorted, None).is_none());
+
+        // Anonymous non-hero hand without target_pid preserves fallback onto revealed seat.
+        for p in &mut players_sorted {
+            p.preflop_flags &= !pd_model::pf_flags::IS_HERO;
+        }
+        let fallback = select_deal_seat_for_export(&players_sorted, None).expect("anonymous fallback");
+        assert_eq!(fallback.seat_no, 1);
+
+        stored.raw_text.clear();
+        let exported = build_export_hh_with_options(
+            &db,
+            &stored,
+            None,
+            ExportHhOptions {
+                force_ps_format: false,
+                anonymize: false,
+            },
+        );
+        assert!(
+            !exported.contains("Dealt to VillShow ["),
+            "must NOT attribute villain cards as Dealt to hero:\n{exported}"
+        );
+        assert!(
+            !exported.contains("Dealt to HeroNoCards ["),
+            "hidden hero must not fabricate Dealt to:\n{exported}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

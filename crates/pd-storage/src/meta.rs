@@ -3493,6 +3493,7 @@ pub struct BulochkaLocalBadgeRow {
     pub source: String,
     pub updated_at: i64,
     pub model_ver: u32,
+    pub payload_hero: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3874,7 +3875,7 @@ impl MetaStore {
         hero_player_id: Option<u64>,
     ) -> Result<Option<BulochkaHandEvalRecord>> {
         let conn = self.conn();
-        if let Some(pid) = hero_player_id {
+        if let Some(pid) = hero_player_id.filter(|&p| p > 0) {
             let exact = conn
                 .query_row(
                     "SELECT hand_uid, hero_player_id, source, worst_zone, primary_topic,
@@ -3889,6 +3890,20 @@ impl MetaStore {
             if exact.is_some() {
                 return Ok(exact);
             }
+            // Only fall back to legacy anonymous (`hero_player_id = 0`) rows; NEVER return another player's eval!
+            let legacy = conn
+                .query_row(
+                    "SELECT hand_uid, hero_player_id, source, worst_zone, primary_topic,
+                            primary_street, hero_dec_index, min_hero_prob, reviewed, starred,
+                            payload_json, updated_at
+                     FROM bulochka_hand_evals
+                     WHERE hand_uid = ?1 AND hero_player_id = 0
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![hand_uid as i64],
+                    map_bulochka_eval_row,
+                )
+                .optional()?;
+            return Ok(legacy);
         }
         let any = conn
             .query_row(
@@ -4216,20 +4231,29 @@ impl MetaStore {
         let sql = format!(
             "SELECT e.hand_uid, e.hero_player_id, e.worst_zone, e.primary_topic,
                     e.primary_street, e.hero_dec_index, e.min_hero_prob, e.reviewed, e.starred,
-                    EXISTS(SELECT 1 FROM bulochka_hand_asks a WHERE a.hand_uid = e.hand_uid AND a.status = 'done') AS has_ask,
+                    EXISTS(
+                        SELECT 1 FROM bulochka_hand_asks a
+                        WHERE a.hand_uid = e.hand_uid
+                          AND a.status = 'done'
+                          AND (e.hero_player_id = 0 OR a.hero_player_id = 0 OR a.hero_player_id = e.hero_player_id)
+                    ) AS has_ask,
                     e.source, e.updated_at, e.payload_json
              FROM bulochka_hand_evals e
-             WHERE e.hand_uid IN ({placeholders}){hero_clause}"
+             WHERE e.hand_uid IN ({placeholders}){hero_clause}
+             ORDER BY (e.hero_player_id > 0) ASC, e.updated_at ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                let model_ver = r
+                let payload_str = r
                     .get_ref(12)
                     .ok()
-                    .and_then(|v| v.as_str().ok())
+                    .and_then(|v| v.as_str().ok());
+                let model_ver = payload_str
                     .map(crate::bulochka_cabinet::extract_json_model_ver)
                     .unwrap_or(0);
+                let payload_hero = payload_str
+                    .and_then(crate::bulochka_cabinet::extract_json_hero_nick);
                 Ok(BulochkaLocalBadgeRow {
                     badge: BulochkaBadgeRecord {
                         hand_uid: r.get::<_, i64>(0)?.max(0) as u64,
@@ -4246,20 +4270,22 @@ impl MetaStore {
                     source: r.get(10)?,
                     updated_at: r.get(11)?,
                     model_ver,
+                    payload_hero,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         // Also include hands that only have a completed Bulochka Ask thread (even without model eval).
         let have: HashSet<u64> = rows.iter().map(|b| b.badge.hand_uid).collect();
+        let ask_hero_clause = hero_clause.replace("e.hero_player_id", "hero_player_id");
         let ask_sql = format!(
             "SELECT DISTINCT hand_uid, hero_player_id FROM bulochka_hand_asks
-             WHERE hand_uid IN ({placeholders}) AND status = 'done'"
+             WHERE hand_uid IN ({placeholders}) AND status = 'done'{ask_hero_clause}"
         );
         let mut ask_stmt = conn.prepare(&ask_sql)?;
         let ask_rows = ask_stmt
             .query_map(
-                rusqlite::params_from_iter(capped.iter().map(|&u| rusqlite::types::Value::Integer(u as i64))),
+                rusqlite::params_from_iter(vals.iter()),
                 |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, i64>(1)?.max(0) as u64)),
             )?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -4281,6 +4307,7 @@ impl MetaStore {
                     source: String::new(),
                     updated_at: 0,
                     model_ver: 0,
+                    payload_hero: None,
                 });
             }
         }
@@ -4595,6 +4622,11 @@ impl MetaStore {
                 .query_map(rusqlite::params_from_iter(vals.iter()), map_bulochka_eval_row)?;
             for row_res in rows {
                 let rec = row_res?;
+                if let Some(ref set) = pid_set {
+                    if rec.hero_player_id != 0 && !set.contains(&rec.hero_player_id) {
+                        continue;
+                    }
+                }
                 let rank_of = |r: &BulochkaHandEvalRecord| -> (u8, u8, i64) {
                     let hero_hit = match &pid_set {
                         Some(set) => u8::from(set.contains(&r.hero_player_id)),
@@ -5282,6 +5314,73 @@ mod tests {
         assert!(preserved.reviewed);
         assert!(preserved.starred);
         assert_eq!(preserved.updated_at, 300);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn meta_v5089_has_ask_isolated_by_hero_player_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_v5089_ask_iso_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = MetaStore::open_or_create(&dir.join("meta.sqlite"), false).unwrap();
+
+        for (pid, zone) in [(10u64, "10-20%"), (20u64, "<10%")] {
+            store
+                .upsert_bulochka_hand_eval(&BulochkaHandEvalRecord {
+                    hand_uid: 201,
+                    hero_player_id: pid,
+                    source: "evaluate".into(),
+                    worst_zone: zone.into(),
+                    primary_topic: "vs3Bet".into(),
+                    primary_street: "preflop".into(),
+                    hero_dec_index: 0,
+                    min_hero_prob: 0.08,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: "{\"model_ver\":9,\"source\":\"evaluate\",\"decisions\":[]}"
+                        .into(),
+                    updated_at: 500,
+                })
+                .unwrap();
+        }
+        store
+            .upsert_bulochka_hand_ask(&BulochkaHandAskRecord {
+                ask_id: "ask_hero_20".into(),
+                hand_uid: 201,
+                hero_player_id: 20,
+                thread_id: "th_20".into(),
+                model: "neon".into(),
+                effort: "medium".into(),
+                prompt_text: "check".into(),
+                status: "done".into(),
+                answer_md: "ok".into(),
+                answered_by: "bulochka".into(),
+                price_credits: 1,
+                error_text: String::new(),
+                created_at: 600,
+                updated_at: 600,
+            })
+            .unwrap();
+
+        let villain_badges = store
+            .get_bulochka_badges_with_meta_for_hands_players(&[201], Some(&[10]))
+            .unwrap();
+        assert_eq!(villain_badges.len(), 1);
+        assert!(
+            !villain_badges[0].badge.has_ask,
+            "Hero ask (pid=20) must not mark villain eval (pid=10) as has_ask"
+        );
+
+        let hero_badges = store
+            .get_bulochka_badges_with_meta_for_hands_players(&[201], Some(&[20]))
+            .unwrap();
+        assert_eq!(hero_badges.len(), 1);
+        assert!(hero_badges[0].badge.has_ask);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

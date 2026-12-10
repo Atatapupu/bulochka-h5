@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  AlertTriangle,
   Check,
   ExternalLink,
   Gift,
@@ -51,9 +52,44 @@ import {
   openBulochkaTopup,
 } from './bulochkaModels';
 
+export function findExactEvalSeat(
+  hand: HandDetailResponse | undefined,
+  evalHero: string | null | undefined
+): HandSeatDto | null {
+  if (!hand || hand.seats.length === 0) return null;
+  const needle = (evalHero || '').trim().toLowerCase();
+  if (!needle) return null;
+  return (
+    hand.seats.find(
+      (s) => (s.player_name || '').trim().toLowerCase() === needle
+    ) ?? null
+  );
+}
+
+export function resolveEvalSeat(
+  hand: HandDetailResponse | undefined,
+  evalHero: string | null | undefined,
+  fallbackSeat?: HandSeatDto | null
+): HandSeatDto | null {
+  return (
+    findExactEvalSeat(hand, evalHero) ??
+    fallbackSeat ??
+    (hand && hand.seats.length > 0
+      ? hand.seats.find((s) => s.is_target) ??
+        hand.seats.find((s) => s.is_hero) ??
+        hand.seats.find((s) => s.hole_cards.length >= 2) ??
+        null
+      : null)
+  );
+}
+
 /** Map hero decision index (0-based across hero's fold/check/call/bet/raise) to HandDetail step_index */
-export function buildHeroDecisionStepMap(hand: HandDetailResponse): number[] {
+export function buildHeroDecisionStepMap(
+  hand: HandDetailResponse,
+  seatOverride?: HandSeatDto | null
+): number[] {
   const focusSeat =
+    seatOverride ??
     hand.seats.find((s) => s.is_target) ??
     hand.seats.find((s) => s.is_hero) ??
     hand.seats.find((s) => s.hole_cards.length >= 2);
@@ -750,7 +786,8 @@ function extractRaiseBins(bins: number[] | null | undefined, sizeCount: number):
 function computeDecisionSizingCtx(
   hand: HandDetailResponse | undefined,
   decision: BulochkaDecisionDto,
-  heroStepMap?: number[]
+  heroStepMap?: number[],
+  seatOverride?: HandSeatDto | null
 ): DecisionSizingCtx {
   const streetLower = (decision.street || '').toLowerCase();
   const isPreflop = streetLower === 'preflop';
@@ -765,6 +802,7 @@ function computeDecisionSizingCtx(
 
   if (hand && hand.seats.length > 0) {
     const focusSeat =
+      seatOverride ??
       hand.seats.find((s) => s.is_target) ??
       hand.seats.find((s) => s.is_hero) ??
       hand.seats.find((s) => s.hole_cards.length >= 2);
@@ -883,8 +921,9 @@ export const ModelBarsBlock: React.FC<{
   sizeHi?: number[];
   hand?: HandDetailResponse;
   heroStepMap?: number[];
+  evalSeat?: HandSeatDto | null;
   lang: 'ru' | 'en';
-}> = ({ decision, sizeLo = [], sizeHi = [], hand, heroStepMap, lang }) => {
+}> = ({ decision, sizeLo = [], sizeHi = [], hand, heroStepMap, evalSeat = null, lang }) => {
   const { tr } = useI18n();
   const consInfo = useMemo(() => computeDecisionConsensus(decision), [decision]);
   const consDisp = useMemo(
@@ -900,8 +939,8 @@ export const ModelBarsBlock: React.FC<{
   const singleModel = decision.models.length === 1 ? decision.models[0] : null;
 
   const szCtx = useMemo(
-    () => computeDecisionSizingCtx(hand, decision, heroStepMap),
-    [hand, decision, heroStepMap]
+    () => computeDecisionSizingCtx(hand, decision, heroStepMap, evalSeat),
+    [hand, decision, heroStepMap, evalSeat]
   );
 
   // Vychitka-canonical 5 sizing buckets strictly ordered smallest -> largest,
@@ -1371,7 +1410,6 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
     }
   }, [bulochkaStatus?.ask_model]);
 
-  const heroStepMap = useMemo(() => buildHeroDecisionStepMap(hand), [hand]);
   const focusSeat = useMemo(
     () =>
       hand.seats.find((s) => s.is_target) ??
@@ -1379,6 +1417,16 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
       hand.seats.find((s) => s.hole_cards.length >= 2) ??
       null,
     [hand.seats]
+  );
+  const evalHeroNick = handState?.eval?.hero ?? null;
+  const exactEvalSeat = useMemo(
+    () => findExactEvalSeat(hand, evalHeroNick),
+    [hand, evalHeroNick]
+  );
+  const evalSeat = exactEvalSeat ?? focusSeat;
+  const heroStepMap = useMemo(
+    () => buildHeroDecisionStepMap(hand, evalSeat),
+    [hand, evalSeat]
   );
 
   const loadHandState = useCallback(
@@ -1650,7 +1698,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
                 has_hero_cards: true,
                 has_hero_decisions: true,
                 hero_player_id: targetPlayerId ?? null,
-                hero_nick: null,
+                hero_nick: focusSeat?.player_name ?? null,
                 age_minutes: 999,
                 min_age_minutes: 120,
                 too_fresh_rta: false,
@@ -1803,6 +1851,32 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
   const isCashEval = evalGameFormat === 'cash' || evalGameFormat === 'cash_hu';
   const cashBadgeLabel = isCashEval
     ? `${evalGameFormat === 'cash_hu' ? tr('Кэш HU', 'Cash HU') : tr('Кэш', 'Cash')}${evalData?.stakes ? ` ${evalData.stakes}` : ''}`
+    : '';
+  const evalHeroNeedle = (evalData?.hero || '').trim().toLowerCase();
+  const focusNickNeedle = (focusSeat?.player_name || '').trim().toLowerCase();
+  const isHeroAliasHit =
+    exactEvalSeat == null &&
+    (aliasId != null ||
+      Boolean(focusSeat?.is_hero) ||
+      focusNickNeedle === 'hero');
+  const perspectiveMismatch = Boolean(
+    evalHeroNeedle &&
+      focusSeat &&
+      ((exactEvalSeat != null && exactEvalSeat.seat_idx !== focusSeat.seat_idx) ||
+        (exactEvalSeat == null &&
+          focusNickNeedle &&
+          focusNickNeedle !== evalHeroNeedle &&
+          !isHeroAliasHit))
+  );
+  const evalHeroLabel = exactEvalSeat
+    ? exactEvalSeat.position
+      ? `${exactEvalSeat.player_name} (${formatPositionLabel(exactEvalSeat.position)})`
+      : exactEvalSeat.player_name
+    : evalData?.hero || '';
+  const focusHeroLabel = focusSeat
+    ? focusSeat.position
+      ? `${focusSeat.player_name} (${formatPositionLabel(focusSeat.position)})`
+      : focusSeat.player_name
     : '';
 
   // Disconnected & no local cached eval/asks -> tasteful native showcase
@@ -1997,6 +2071,36 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
           </div>
         ) : evalData && activeDecision ? (
           <>
+            {perspectiveMismatch ? (
+              <div className="bul-perspective-warn" role="alert">
+                <div className="bul-perspective-warn-msg">
+                  <AlertTriangle size={14} style={{ color: 'var(--accent)', flexShrink: 0, marginTop: 1 }} />
+                  <span>
+                    {tr(
+                      `Разбор посчитан для игрока ${evalHeroLabel}, а выбран ${focusHeroLabel}.`,
+                      `Evaluation was built for ${evalHeroLabel}, while viewing ${focusHeroLabel}.`
+                    )}
+                  </span>
+                </div>
+                {connected && !cabinetHandId && !studyEvalKey && elig?.can_evaluate ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs gold"
+                    disabled={evaluating}
+                    onClick={() => void handleEvaluate(true)}
+                  >
+                    <RefreshCw size={11} />
+                    {evaluating
+                      ? tr('Пересчитываем…', 'Re-evaluating…')
+                      : tr(
+                          `Пересчитать для ${focusSeat?.player_name ?? 'Hero'}`,
+                          `Re-evaluate for ${focusSeat?.player_name ?? 'Hero'}`
+                        )}
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
             {evalData.decisions.length > 1 ? (
               <div className="bul-dec-chips">
                 {evalData.decisions.map((d, idx) => {
@@ -2045,6 +2149,7 @@ export const BulochkaHandPanel: React.FC<BulochkaHandPanelProps> = ({
               sizeHi={evalData.size_hi}
               hand={hand}
               heroStepMap={heroStepMap}
+              evalSeat={evalSeat}
               lang={lang}
             />
 

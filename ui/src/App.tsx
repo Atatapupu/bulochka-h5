@@ -1499,7 +1499,7 @@ export const App: React.FC = () => {
         list: handList.length ? handList : [handUid],
         previews,
         targetPlayerId: overrideTargetPlayerId ?? null,
-        aliasId: overrideAliasId ?? null,
+        aliasId: overrideAliasId,
         pager: pager ?? null,
       });
     },
@@ -2924,9 +2924,9 @@ export const App: React.FC = () => {
         starredRev={starredRev}
         currentSubject={subjectInfo}
         bulochkaConnected={Boolean(bulochkaStatus?.connected)}
-        onOpenHand={(handUid, handList, previews, overrideTargetPlayerId) => {
+        onOpenHand={(handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId) => {
           setStarredModalOpen(false);
-          openHand(handUid, handList, previews, overrideTargetPlayerId);
+          openHand(handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId);
         }}
         onUpdateStarNote={handleUpdateStarNote}
         onAssignStarFolder={handleAssignStarFolder}

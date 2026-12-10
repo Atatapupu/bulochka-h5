@@ -2281,6 +2281,7 @@ export interface BulochkaDecisionDto {
 
 export interface BulochkaEvalPayload {
   hand_id: string;
+  hero?: string | null;
   source: 'evaluate' | 'vychitka' | string;
   model_ver?: number;
   game_format?: string | null;

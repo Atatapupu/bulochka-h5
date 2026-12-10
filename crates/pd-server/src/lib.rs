@@ -17613,6 +17613,7 @@ Seat 2: VillainCross (big blind) showed [Js Qd] and lost";
         let hand_dedup;
         let eval_payload = BulochkaEvalPayload {
             hand_id: "8899001122".into(),
+            hero: Some("HeroCross".into()),
             source: "vychitka".into(),
             model_ver: 0,
             game_format: None,

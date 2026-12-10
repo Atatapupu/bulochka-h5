@@ -50,6 +50,7 @@ import {
   bulochkaConsensusDisplay,
   bulochkaStreetLabel,
   findDecisionForCard,
+  resolveEvalSeat,
   zoneCssClass,
 } from './BulochkaHandPanel';
 import { BulochkaLimitBar, BulochkaQuotaNotice } from './BulochkaQuotaBar';
@@ -883,12 +884,20 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     setLoadingHand(true);
     const handPromise = selectedMistake.cabinet_hand_id
       ? api.bulochkaCabinetHand(selectedMistake.cabinet_hand_id, ac.signal)
-      : api.getHand(selectedMistake.hand_uid, selectedMistake.hero_player_id || heroPid, ac.signal);
+      : api.getHand(
+          selectedMistake.hand_uid,
+          selectedMistake.hero_player_id || heroPid,
+          ac.signal,
+          scopedAliasId ?? null
+        );
     handPromise
       .then((h) => {
         if (ac.signal.aborted) return;
         setSelectedHand(h);
-        const stepMap = buildHeroDecisionStepMap(h);
+        const stepMap = buildHeroDecisionStepMap(
+          h,
+          resolveEvalSeat(h, selectedMistake.hero_name, null)
+        );
         const targetIdx =
           selectedMistake.hero_dec_index < stepMap.length
             ? stepMap[selectedMistake.hero_dec_index]
@@ -906,8 +915,10 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     selectedMistake?.cabinet_hand_id,
     selectedMistake?.hand_uid,
     selectedMistake?.hero_player_id,
+    selectedMistake?.hero_name,
     selectedMistake?.hero_dec_index,
     heroPid,
+    scopedAliasId,
   ]);
 
   const handleStartUpload = async () => {
@@ -2208,6 +2219,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
                 hand={selectedHand}
                 cabinetHandId={selectedMistake?.cabinet_hand_id ?? null}
                 targetPlayerId={selectedMistake?.hero_player_id || heroPid}
+                aliasId={scopedAliasId ?? null}
                 currentStepIdx={stepIdx}
                 onSelectStep={setStepIdx}
                 bulochkaStatus={bulochkaStatus}

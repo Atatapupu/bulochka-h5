@@ -668,9 +668,9 @@ export const api = {
     }),
 
   /* 7. Hand Viewer & Detached Floating Hand Windows */
-  getHand: (handUid: number, targetPlayerId?: number | null, signal?: AbortSignal) =>
+  getHand: (handUid: number, targetPlayerId?: number | null, signal?: AbortSignal, aliasId?: number | null) =>
     requestJson<HandDetailResponse>(
-      `/api/hands/${handUid}${buildQuery({ target_player_id: targetPlayerId })}`,
+      `/api/hands/${handUid}${buildQuery({ target_player_id: targetPlayerId, alias_id: aliasId })}`,
       { signal }
     ),
 
@@ -685,10 +685,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getHandSummaries: (handUids: number[], targetPlayerId?: number | null, signal?: AbortSignal) =>
+  getHandSummaries: (
+    handUids: number[],
+    targetPlayerId?: number | null,
+    signal?: AbortSignal,
+    aliasId?: number | null
+  ) =>
     requestJson<{ items: HandPreviewItemDto[] }>('/api/hands/summaries', {
       method: 'POST',
-      body: JSON.stringify({ hand_uids: handUids, target_player_id: targetPlayerId ?? null }),
+      body: JSON.stringify({
+        hand_uids: handUids,
+        target_player_id: targetPlayerId ?? null,
+        alias_id: aliasId ?? null,
+      },),
       signal,
     }),
 
@@ -826,6 +835,7 @@ export const api = {
   openHandWindow: (payload: {
     hand_uid: number;
     target_player_id?: number | null;
+    alias_id?: number | null;
     hand_list?: number[];
     mode?: 'plain' | 'table' | 'both';
     unit?: 'bb' | 'cash';
@@ -845,6 +855,7 @@ export const api = {
       body: JSON.stringify({
         hand_uid: payload.hand_uid,
         target_player_id: payload.target_player_id ?? null,
+        alias_id: payload.alias_id ?? null,
         hand_list: payload.hand_list ?? [],
         mode: payload.mode ?? 'plain',
         unit: payload.unit ?? 'bb',

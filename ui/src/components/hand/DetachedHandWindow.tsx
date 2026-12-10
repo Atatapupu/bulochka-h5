@@ -22,6 +22,7 @@ function normalizeDbPath(p: string | null | undefined): string {
 export async function detachHandToWindow(opts: {
   handUid: number;
   targetPlayerId?: number | null;
+  aliasId?: number | null;
   handList?: number[];
   mode?: HandViewerMode;
   unitMode?: 'bb' | 'cash';
@@ -34,6 +35,7 @@ export async function detachHandToWindow(opts: {
     const res = await api.openHandWindow({
       hand_uid: opts.handUid,
       target_player_id: opts.targetPlayerId ?? null,
+      alias_id: opts.aliasId ?? null,
       hand_list: opts.handList ?? [],
       mode,
       unit: opts.unitMode ?? 'bb',
@@ -66,6 +68,9 @@ function parseInitialParams() {
   const targetRaw = sp.get('target');
   const targetNum = targetRaw != null && targetRaw !== '' ? Number(targetRaw) : NaN;
   const targetPlayerId = Number.isFinite(targetNum) && targetNum > 0 ? targetNum : null;
+  const aliasRaw = sp.get('alias_id');
+  const aliasNum = aliasRaw != null && aliasRaw !== '' ? Number(aliasRaw) : NaN;
+  const aliasId = Number.isFinite(aliasNum) && aliasNum > 0 ? aliasNum : null;
   const winIdRaw = sp.get('win_id');
   const winIdNum = winIdRaw != null && winIdRaw !== '' ? Number(winIdRaw) : NaN;
   const windowId = Number.isFinite(winIdNum) && winIdNum > 0 ? winIdNum : null;
@@ -99,6 +104,7 @@ function parseInitialParams() {
   return {
     handUid,
     targetPlayerId,
+    aliasId,
     windowId,
     initialMode,
     initialUnit,
@@ -261,7 +267,7 @@ export const DetachedHandWindow: React.FC = () => {
     setLoading(true);
     setError(null);
     api
-      .getHand(handUid, initial.targetPlayerId, ac.signal)
+      .getHand(handUid, initial.targetPlayerId, ac.signal, initial.aliasId)
       .then((data) => {
         if (ac.signal.aborted) return;
         setHand(data);
@@ -275,7 +281,7 @@ export const DetachedHandWindow: React.FC = () => {
         if (!ac.signal.aborted) setLoading(false);
       });
     return () => ac.abort();
-  }, [handUid, initial.targetPlayerId]);
+  }, [handUid, initial.targetPlayerId, initial.aliasId]);
 
   const idx = handUid != null ? initial.handList.indexOf(handUid) : -1;
   const hasList = initial.handList.length > 1;

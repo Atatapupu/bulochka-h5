@@ -433,10 +433,12 @@ export const StarredHandsModal: React.FC<StarredHandsModalProps> = ({
         row.hand_uid,
         filteredUids,
         filteredPreviews,
-        row.target_player_id ?? null
+        row.target_player_id ?? null,
+        null,
+        currentSubject.spec.kind === 'alias' ? currentSubject.spec.alias_id : undefined
       );
     },
-    [filteredPreviews, filteredUids, onClose, onOpenHand]
+    [currentSubject.spec, filteredPreviews, filteredUids, onClose, onOpenHand]
   );
 
   const handleReplayAll = useCallback(() => {

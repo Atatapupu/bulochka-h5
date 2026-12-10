@@ -41,7 +41,9 @@ interface StatBuilderViewProps {
     handUid: number,
     handList: number[],
     previews?: HandPreviewItemDto[],
-    targetPlayerId?: number | null
+    targetPlayerId?: number | null,
+    pager?: null,
+    aliasId?: number | null
   ) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
   onCatalogChanged?: () => void;
@@ -3180,7 +3182,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         key={`a-${h.hand_uid}-${h.player_id}`}
                         type="button"
                         className="hlist-row"
-                        onClick={() => onOpenHand(h.hand_uid, actionUids, undefined, h.player_id)}
+                        onClick={() =>
+                          onOpenHand(
+                            h.hand_uid,
+                            actionUids,
+                            undefined,
+                            h.player_id,
+                            null,
+                            subject.kind === 'alias' ? subject.alias_id : null
+                          )
+                        }
                       >
                         <CardRow cards={h.hole_cards} width={21} flat tight emptyPlaceholder />
                         <div className="hlist-meta">
@@ -3229,7 +3240,16 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                         key={`m-${h.hand_uid}-${h.player_id}`}
                         type="button"
                         className="hlist-row"
-                        onClick={() => onOpenHand(h.hand_uid, missUids, undefined, h.player_id)}
+                        onClick={() =>
+                          onOpenHand(
+                            h.hand_uid,
+                            missUids,
+                            undefined,
+                            h.player_id,
+                            null,
+                            subject.kind === 'alias' ? subject.alias_id : null
+                          )
+                        }
                       >
                         <CardRow cards={h.hole_cards} width={21} flat tight emptyPlaceholder />
                         <div className="hlist-meta">

@@ -327,6 +327,7 @@ impl AskPresenceSet {
 pub struct GlobalEvalBadgeRow {
     pub dedup_key: u64,
     pub hero_nick: String,
+    pub payload_hero: Option<String>,
     pub source: String,
     pub worst_zone: String,
     pub primary_topic: String,
@@ -344,6 +345,7 @@ pub struct CabinetMistakeBadgeRow {
     pub dedup_key: u64,
     pub remote_hand_id: String,
     pub hero_nick: String,
+    pub payload_hero: Option<String>,
     pub worst_zone: String,
     pub primary_topic: String,
     pub primary_street: String,
@@ -374,6 +376,22 @@ pub(crate) fn extract_json_model_ver(json: &str) -> u32 {
         return 0;
     }
     json[start..i].parse::<u32>().unwrap_or(0)
+}
+
+pub fn extract_json_hero_nick(json: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct HeroOnly {
+        #[serde(default)]
+        hero: Option<String>,
+    }
+    if !json.contains("\"hero\"") {
+        return None;
+    }
+    serde_json::from_str::<HeroOnly>(json)
+        .ok()
+        .and_then(|h| h.hero)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1105,6 +1123,7 @@ impl BulochkaCabinetStore {
         room_hand_ids: &[String],
         hero_nick: Option<&str>,
         allow_hero_alias: bool,
+        other_seat_nicks: &[String],
     ) -> Result<Option<BulochkaCabinetMistakeRecord>> {
         let mut clean_dedups: Vec<u64> = Vec::with_capacity(dedup_keys.len());
         for &dk in dedup_keys {
@@ -1167,8 +1186,13 @@ impl BulochkaCabinetStore {
         let mut best: Option<(u8, BulochkaCabinetMistakeRecord)> = None;
         for row in rows {
             let row_hn = row.hero_nick.trim();
+            let is_other_seat = !row_hn.is_empty()
+                && other_seat_nicks
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(row_hn));
             let tier = match want_hn {
                 Some(w) if row_hn.eq_ignore_ascii_case(w) => 0u8,
+                Some(_) if is_other_seat => continue,
                 Some(w)
                     if allow_hero_alias
                         && (w.eq_ignore_ascii_case("Hero") || row_hn.eq_ignore_ascii_case("Hero")) =>
@@ -1178,6 +1202,9 @@ impl BulochkaCabinetStore {
                 Some(_) if row_hn.is_empty() && allow_hero_alias => 2u8,
                 Some(_) => continue,
                 None => {
+                    if is_other_seat {
+                        continue;
+                    }
                     if row_hn.is_empty() {
                         2u8
                     } else {
@@ -1244,16 +1271,14 @@ impl BulochkaCabinetStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                let model_ver = r
-                    .get_ref(12)
-                    .ok()
-                    .and_then(|v| v.as_str().ok())
-                    .map(extract_json_model_ver)
-                    .unwrap_or(0);
+                let payload_str = r.get_ref(12).ok().and_then(|v| v.as_str().ok());
+                let model_ver = payload_str.map(extract_json_model_ver).unwrap_or(0);
+                let payload_hero = payload_str.and_then(extract_json_hero_nick);
                 Ok(CabinetMistakeBadgeRow {
                     dedup_key: r.get::<_, i64>(0)? as u64,
                     remote_hand_id: r.get(1)?,
                     hero_nick: r.get(2)?,
+                    payload_hero,
                     worst_zone: r.get(3)?,
                     primary_topic: r.get(4)?,
                     primary_street: r.get(5)?,
@@ -1949,15 +1974,13 @@ impl BulochkaCabinetStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt
             .query_map(rusqlite::params_from_iter(vals.iter()), |r| {
-                let model_ver = r
-                    .get_ref(11)
-                    .ok()
-                    .and_then(|v| v.as_str().ok())
-                    .map(extract_json_model_ver)
-                    .unwrap_or(0);
+                let payload_str = r.get_ref(11).ok().and_then(|v| v.as_str().ok());
+                let model_ver = payload_str.map(extract_json_model_ver).unwrap_or(0);
+                let payload_hero = payload_str.and_then(extract_json_hero_nick);
                 Ok(GlobalEvalBadgeRow {
                     dedup_key: r.get::<_, i64>(0)? as u64,
                     hero_nick: r.get(1)?,
+                    payload_hero,
                     source: r.get(2)?,
                     worst_zone: r.get(3)?,
                     primary_topic: r.get(4)?,
