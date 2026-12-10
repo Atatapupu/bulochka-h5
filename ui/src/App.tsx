@@ -452,16 +452,39 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const refreshDatabases = useCallback(async () => {
-    const maxAttempts = 4;
+  const bgSummaryRefreshTimerRef = useRef<number | null>(null);
+  const bgSummaryRefreshCountRef = useRef(0);
+  const bgSummaryMountedRef = useRef(true);
+
+  const runRefreshDatabases = useCallback(async (silentBgPoll: boolean) => {
+    if (bgSummaryRefreshTimerRef.current != null) {
+      window.clearTimeout(bgSummaryRefreshTimerRef.current);
+      bgSummaryRefreshTimerRef.current = null;
+    }
+    if (!silentBgPoll) {
+      bgSummaryRefreshCountRef.current = 0;
+    }
+    const maxAttempts = silentBgPoll ? 1 : 4;
     let lastErr: unknown = null;
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
         const res = await api.listDatabases();
+        if (!bgSummaryMountedRef.current) return;
         setDatabases(res.databases);
         setActiveDbPath(res.active_path);
         setDbLoadError(null);
         setDbLoaded(true);
+        if (res.summaries_refreshing && bgSummaryRefreshCountRef.current < 20) {
+          bgSummaryRefreshCountRef.current += 1;
+          bgSummaryRefreshTimerRef.current = window.setTimeout(() => {
+            bgSummaryRefreshTimerRef.current = null;
+            if (bgSummaryMountedRef.current) {
+              void runRefreshDatabases(true);
+            }
+          }, 2500);
+        } else {
+          bgSummaryRefreshCountRef.current = 0;
+        }
         return;
       } catch (err: unknown) {
         lastErr = err;
@@ -470,6 +493,7 @@ export const App: React.FC = () => {
         }
       }
     }
+    if (silentBgPoll || !bgSummaryMountedRef.current) return;
     setDbLoadError(
       lastErr instanceof Error
         ? lastErr.message
@@ -480,6 +504,10 @@ export const App: React.FC = () => {
     );
     setDbLoaded(true);
   }, []);
+
+  const refreshDatabases = useCallback(async () => {
+    await runRefreshDatabases(false);
+  }, [runRefreshDatabases]);
 
   const activateDatabaseFlow = useCallback(
     async (path: string) => {
@@ -812,6 +840,7 @@ export const App: React.FC = () => {
   }, [activeCompactJob, notify]);
 
   useEffect(() => {
+    bgSummaryMountedRef.current = true;
     void refreshDatabases();
     void refreshCatalog();
     void refreshBulochkaStatus(false);
@@ -880,6 +909,11 @@ export const App: React.FC = () => {
       })
       .catch(() => {});
     return () => {
+      bgSummaryMountedRef.current = false;
+      if (bgSummaryRefreshTimerRef.current != null) {
+        window.clearTimeout(bgSummaryRefreshTimerRef.current);
+        bgSummaryRefreshTimerRef.current = null;
+      }
       stopImportPolling();
       stopCompactPolling();
     };

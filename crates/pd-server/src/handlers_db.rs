@@ -4,7 +4,7 @@ use crate::importer::{
     clamp_import_threads, dir_size_bytes, stream_process_paths_with_dedup_in_dir, ChunkFlushStats,
     DbImportTmpGuard, ImportJobStatusDto, ImportLiveObserver,
 };
-use crate::state::{AppState, SETTING_ANTIFRAUD_PROFILES_DIR};
+use crate::state::{ActiveImportGuard, AppState, SETTING_ANTIFRAUD_PROFILES_DIR};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::Json;
 use pd_model::{GameFormat, GameType};
@@ -316,9 +316,14 @@ fn db_dir_stamp(p: &Path) -> u64 {
             .unwrap_or(0);
         len.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ mtime
     }
+    let wal_path = p.join("meta.sqlite-wal");
+    let wal_stamp = match std::fs::metadata(&wal_path) {
+        Ok(md) if md.len() > 0 => file_stamp(&wal_path),
+        _ => 0,
+    };
     file_stamp(&p.join("manifest.json"))
         ^ file_stamp(&p.join("meta.sqlite")).rotate_left(17)
-        ^ file_stamp(&p.join("meta.sqlite-wal")).rotate_left(31)
+        ^ wal_stamp.rotate_left(31)
 }
 
 fn summarize_lightweight_db(
@@ -538,10 +543,118 @@ fn save_persisted_db_summaries(
     }
 }
 
+const INSTANT_SUMMARY_MAX_SEGMENTS: usize = 8;
+
+fn make_manifest_stub_dto(p: &Path, meta: &pd_storage::ManifestQuickMeta) -> DatabaseInfoDto {
+    let needs_backfill =
+        meta.header_backfill_version < pd_storage::CURRENT_HEADER_BACKFILL_VERSION;
+    DatabaseInfoDto {
+        name: db_display_name(p),
+        path: strip_windows_unc_prefix_str(&p.display().to_string()),
+        is_active: false,
+        format_version: meta.format_version,
+        active_segments: meta.active_segments,
+        total_hands: 0,
+        tombstoned_hands: 0,
+        total_events: 0,
+        total_player_hands: 0,
+        unique_players: 0,
+        uploads_count: 0,
+        tombstoned_uploads_count: 0,
+        quarantined_hands: 0,
+        card_overlays_live: 0,
+        min_timestamp_utc: None,
+        max_timestamp_utc: None,
+        disk_bytes: 0,
+        bytes_per_hand: None,
+        db_snapshot_sig: String::new(),
+        game_types: Vec::new(),
+        game_formats: Vec::new(),
+        summary_dirty: meta.summary_dirty,
+        needs_formats_backfill: needs_backfill,
+    }
+}
+
+fn spawn_inactive_db_summary_refresh(state: Arc<AppState>, items: Vec<(PathBuf, u64)>) {
+    if items.is_empty() || state.auto_import.shutdown.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut queued: Vec<(PathBuf, ActiveImportGuard)> = Vec::new();
+    {
+        let Ok(mut set) = state.inactive_db_refreshing.lock() else {
+            return;
+        };
+        for (p, _stamp) in items {
+            let norm = AppState::normalize_db_path(&p);
+            if set.iter().any(|q| AppState::same_db_path(q, &norm)) {
+                continue;
+            }
+            if queued
+                .iter()
+                .any(|(q, _)| AppState::same_db_path(q, &norm))
+            {
+                continue;
+            }
+            set.insert(norm.clone());
+            queued.push((
+                norm.clone(),
+                ActiveImportGuard::new(Arc::clone(&state.inactive_db_refreshing), norm),
+            ));
+        }
+    }
+    if queued.is_empty() {
+        return;
+    }
+
+    if let Ok(mut prev) = state.inactive_db_refresh_thread.lock() {
+        if let Some(old) = prev.take() {
+            if old.is_finished() {
+                let _ = old.join();
+            }
+        }
+    }
+    let state_bg = Arc::clone(&state);
+    if let Ok(jh) = std::thread::Builder::new()
+        .name("h2n5-db-meta".to_string())
+        .spawn(move || {
+            for (p, _guard) in queued {
+                if state_bg.auto_import.shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                if state_bg.is_db_deleting_public(&p) || state_bg.is_db_already_open(&p) {
+                    continue;
+                }
+                let Ok(lw) = Database::read_lightweight_summary(&p) else {
+                    continue;
+                };
+                if state_bg.auto_import.shutdown.load(Ordering::Relaxed)
+                    || state_bg.is_db_deleting_public(&p)
+                    || state_bg.is_db_already_open(&p)
+                {
+                    continue;
+                }
+                let stamp = db_dir_stamp(&p);
+                let dto = summarize_lightweight_db(lw, &p, false);
+                state_bg.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
+                let key = db_path_key(&p);
+                let mut map = load_persisted_db_summaries(&state_bg);
+                map.insert(key, PersistedDbSummaryEntry::from_dto(stamp, &dto));
+                save_persisted_db_summaries(&state_bg, &map);
+            }
+        })
+    {
+        if let Ok(mut slot) = state.inactive_db_refresh_thread.lock() {
+            *slot = Some(jh);
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct ListDatabasesResponse {
     pub active_path: Option<String>,
     pub databases: Vec<DatabaseInfoDto>,
+    #[serde(default)]
+    pub summaries_refreshing: bool,
 }
 
 pub async fn list_databases(
@@ -554,103 +667,146 @@ pub async fn list_databases(
         .map(|p| strip_windows_unc_prefix_str(&p.display().to_string()));
     let state_cl = state.clone();
 
-    let databases = tokio::task::spawn_blocking(move || -> ApiResult<Vec<DatabaseInfoDto>> {
-        let mut by_key: std::collections::HashMap<String, DatabaseInfoDto> =
-            std::collections::HashMap::new();
-        let mut persisted_cache = load_persisted_db_summaries(&state_cl);
-        let mut persisted_dirty = false;
+    let (databases, stale_for_bg_refresh) =
+        tokio::task::spawn_blocking(move || -> ApiResult<(Vec<DatabaseInfoDto>, Vec<(PathBuf, u64)>)> {
+            let mut by_key: std::collections::HashMap<String, DatabaseInfoDto> =
+                std::collections::HashMap::new();
+            let mut persisted_cache = load_persisted_db_summaries(&state_cl);
+            let mut persisted_dirty = false;
+            let mut stale_for_bg_refresh: Vec<(PathBuf, u64)> = Vec::new();
 
-        // 1. Live open databases in memory
-        for (p, db_arc) in open_list {
-            let is_active = active_opt.as_ref().is_some_and(|a| a == &p);
-            let db = db_arc
-                .read()
-                .map_err(|_| ApiError::internal("db lock poisoned"))?;
-            let dto = summarize_db(&db, &p, is_active)?;
-            let key = db_path_key(&p);
-            let stamp = db_dir_stamp(&p);
-            if persisted_cache.get(&key).is_none_or(|e| {
-                e.schema_v != DB_SUMMARY_CACHE_SCHEMA_V
-                    || e.stamp != stamp
-                    || e.total_hands != dto.total_hands
-                    || e.summary_dirty != dto.summary_dirty
-                    || e.needs_formats_backfill != dto.needs_formats_backfill
-            }) {
-                persisted_cache.insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
+            // 1. Live open databases in memory
+            for (p, db_arc) in open_list {
+                let is_active = active_opt.as_ref().is_some_and(|a| a == &p);
+                let db = db_arc
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                let dto = summarize_db(&db, &p, is_active)?;
+                let key = db_path_key(&p);
+                let stamp = db_dir_stamp(&p);
+                if persisted_cache.get(&key).is_none_or(|e| {
+                    e.schema_v != DB_SUMMARY_CACHE_SCHEMA_V
+                        || e.stamp != stamp
+                        || e.total_hands != dto.total_hands
+                        || e.summary_dirty != dto.summary_dirty
+                        || e.needs_formats_backfill != dto.needs_formats_backfill
+                }) {
+                    persisted_cache
+                        .insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
+                    persisted_dirty = true;
+                }
+                by_key.insert(key, dto);
+            }
+
+            // 2. Saved inactive databases from `config.sqlite::recent_dbs`:
+            //    RAM cache -> persistent `config.sqlite` cache -> manifest-only fast upgrade / stale-while-revalidate!
+            //    NEVER blocks HTTP startup walking 10,000+ segment directories on the request thread.
+            for p in &saved_recents {
+                let key = db_path_key(p);
+                if by_key.contains_key(&key) {
+                    continue;
+                }
+                let stamp = db_dir_stamp(p);
+                let cached_ram = state_cl
+                    .inactive_db_cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(p).filter(|(st, _)| *st == stamp).map(|(_, d)| d.clone()));
+                if let Some(dto) = cached_ram {
+                    by_key.insert(key, dto);
+                    continue;
+                }
+                if let Some(entry) = persisted_cache
+                    .get(&key)
+                    .filter(|e| e.schema_v == DB_SUMMARY_CACHE_SCHEMA_V && e.stamp == stamp)
+                {
+                    let dto = entry.to_dto();
+                    state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
+                    by_key.insert(key, dto);
+                    continue;
+                }
+                if let Some(entry) = persisted_cache.get(&key).cloned() {
+                    let mut dto = entry.to_dto();
+                    if entry.stamp == stamp && entry.schema_v < DB_SUMMARY_CACHE_SCHEMA_V {
+                        if let Ok(meta) = Database::peek_manifest_meta(p) {
+                            if meta.header_backfill_version
+                                >= pd_storage::CURRENT_HEADER_BACKFILL_VERSION
+                            {
+                                dto.needs_formats_backfill = false;
+                                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
+                                persisted_cache.insert(
+                                    key.clone(),
+                                    PersistedDbSummaryEntry::from_dto(stamp, &dto),
+                                );
+                                persisted_dirty = true;
+                                by_key.insert(key, dto);
+                                continue;
+                            }
+                        }
+                    }
+                    by_key.insert(key, dto);
+                    stale_for_bg_refresh.push((p.clone(), stamp));
+                    continue;
+                }
+                if let Ok(meta) = Database::peek_manifest_meta(p) {
+                    if meta.active_segments <= INSTANT_SUMMARY_MAX_SEGMENTS {
+                        if let Ok(lw) = Database::read_lightweight_summary(p) {
+                            let fresh_stamp = db_dir_stamp(p);
+                            let dto = summarize_lightweight_db(lw, p, false);
+                            state_cl.cache_inactive_db_summary(p.clone(), fresh_stamp, dto.clone());
+                            persisted_cache.insert(
+                                key.clone(),
+                                PersistedDbSummaryEntry::from_dto(fresh_stamp, &dto),
+                            );
+                            persisted_dirty = true;
+                            by_key.insert(key, dto);
+                        }
+                    } else {
+                        let stub = make_manifest_stub_dto(p, &meta);
+                        by_key.insert(key, stub);
+                        stale_for_bg_refresh.push((p.clone(), stamp));
+                    }
+                }
+            }
+
+            // Keep persistent summary cache tidy (prune entries no longer in active/recent list)
+            let prev_len = persisted_cache.len();
+            persisted_cache.retain(|k, _| by_key.contains_key(k));
+            if persisted_cache.len() != prev_len {
                 persisted_dirty = true;
             }
-            by_key.insert(key, dto);
-        }
+            if persisted_dirty {
+                save_persisted_db_summaries(&state_cl, &persisted_cache);
+            }
 
-        // 2. Saved inactive databases from `config.sqlite::recent_dbs`:
-        //    RAM cache -> persistent `config.sqlite` cache -> zero-mmap `read_lightweight_summary` (< 5 ms!)
-        //    NEVER calls `Database::open_read_only` (avoids opening 200+ MB dedup.idx & 100k players on cold boot!).
-        for p in &saved_recents {
-            let key = db_path_key(p);
-            if by_key.contains_key(&key) {
-                continue;
+            // 3. Deterministic order: active DB first, then saved recent order, then any remaining open DBs
+            let mut out = Vec::with_capacity(by_key.len());
+            if let Some(ref ap) = active_opt {
+                if let Some(dto) = by_key.remove(&db_path_key(ap)) {
+                    out.push(dto);
+                }
             }
-            let stamp = db_dir_stamp(p);
-            let cached_ram = state_cl
-                .inactive_db_cache
-                .lock()
-                .ok()
-                .and_then(|c| c.get(p).filter(|(st, _)| *st == stamp).map(|(_, d)| d.clone()));
-            if let Some(dto) = cached_ram {
-                by_key.insert(key, dto);
-                continue;
+            for p in &saved_recents {
+                if let Some(dto) = by_key.remove(&db_path_key(p)) {
+                    out.push(dto);
+                }
             }
-            if let Some(entry) = persisted_cache
-                .get(&key)
-                .filter(|e| e.schema_v == DB_SUMMARY_CACHE_SCHEMA_V && e.stamp == stamp)
-            {
-                let dto = entry.to_dto();
-                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
-                by_key.insert(key, dto);
-                continue;
-            }
-            if let Ok(lw) = Database::read_lightweight_summary(p) {
-                let dto = summarize_lightweight_db(lw, p, false);
-                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
-                persisted_cache.insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
-                persisted_dirty = true;
-                by_key.insert(key, dto);
-            }
-        }
+            let mut rest: Vec<DatabaseInfoDto> = by_key.into_values().collect();
+            rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            out.extend(rest);
+            Ok((out, stale_for_bg_refresh))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-        // Keep persistent summary cache tidy (prune entries no longer in active/recent list)
-        let prev_len = persisted_cache.len();
-        persisted_cache.retain(|k, _| by_key.contains_key(k));
-        if persisted_cache.len() != prev_len {
-            persisted_dirty = true;
-        }
-        if persisted_dirty {
-            save_persisted_db_summaries(&state_cl, &persisted_cache);
-        }
-
-        // 3. Deterministic order: active DB first, then saved recent order, then any remaining open DBs
-        let mut out = Vec::with_capacity(by_key.len());
-        if let Some(ref ap) = active_opt {
-            if let Some(dto) = by_key.remove(&db_path_key(ap)) {
-                out.push(dto);
-            }
-        }
-        for p in &saved_recents {
-            if let Some(dto) = by_key.remove(&db_path_key(p)) {
-                out.push(dto);
-            }
-        }
-        let mut rest: Vec<DatabaseInfoDto> = by_key.into_values().collect();
-        rest.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-        out.extend(rest);
-        Ok(out)
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    if !stale_for_bg_refresh.is_empty() {
+        spawn_inactive_db_summary_refresh(state.clone(), stale_for_bg_refresh);
+    }
 
     Ok(Json(ListDatabasesResponse {
         active_path: active_str,
         databases,
+        summaries_refreshing: state.is_inactive_db_refresh_active(),
     }))
 }
 
@@ -4385,6 +4541,219 @@ Total pot 200 | Rake 0";
         assert!(!cur_after.needs_formats_backfill, "backfill flag must clear after backfill runs");
 
         let _ = Arc::strong_count(&state2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests_v5090 {
+    use super::{
+        db_dir_stamp, db_path_key, list_databases, load_persisted_db_summaries,
+        save_persisted_db_summaries,
+    };
+    use crate::state::{ActiveImportGuard, AppState, ServerConfig};
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::Json;
+    use pd_storage::{DbManifest, CURRENT_HEADER_BACKFILL_VERSION};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn v5090_list_databases_stale_schema_fast_and_bg_refresh() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = std::env::temp_dir().join(format!("pd_v5090_list_fast_{}_{}", std::process::id(), ts));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let inactive_dir = dir.join("inactive_cash.pddb");
+        let active_dir = dir.join("active_db.pddb");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let cfg_path = dir.join("config.sqlite");
+        {
+            let state = AppState::new_with_config_path(cfg.clone(), cfg_path.clone()).unwrap();
+            let (_p1, db1) = state.open_or_create_db(&inactive_dir, true, true).unwrap();
+            let hh = "\
+PokerStars Hand #960001: Hold'em No Limit ($1/$2 USD) - 2026/12/01 12:00:00 UTC
+Table 'Cash Fast 1' 6-max Seat #1 is the button
+Seat 1: FastHero (200 in chips)
+Seat 2: FastVil (200 in chips)
+FastHero: posts small blind 1
+FastVil: posts big blind 2
+*** HOLE CARDS ***
+Dealt to FastHero [As Kd]
+FastHero: folds
+Uncalled bet (1) returned to FastVil
+FastVil collected 2 from pot
+*** SUMMARY ***
+Total pot 2 | Rake 0";
+            let (canon, q) = crate::importer::process_hand_chunk(vec![hh.into()], true, 1);
+            db1.write().unwrap().ingest_hands("cash.txt", canon, q).unwrap();
+            drop(db1);
+            let (_p2, db2) = state.open_or_create_db(&active_dir, true, true).unwrap();
+            drop(db2);
+            state.signal_shutdown();
+            state.db_mgr.write().unwrap().databases.clear();
+        }
+        // Wait briefly for detached startup study-migration thread (if active) and populate settled persisted cache
+        let norm_inactive = AppState::normalize_db_path(&inactive_dir);
+        let key_inactive = db_path_key(&norm_inactive);
+        {
+            let state_sync = AppState::new_with_config_path(cfg.clone(), cfg_path.clone()).unwrap();
+            let Json(first) = list_databases(State(state_sync.clone())).await.unwrap();
+            if first.summaries_refreshing {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let Json(p) = list_databases(State(state_sync.clone())).await.unwrap();
+                    if !p.summaries_refreshing {
+                        break;
+                    }
+                }
+            }
+            state_sync.signal_shutdown();
+        }
+
+        // Downgrade persisted cache entry to `schema_v = 0` while keeping stamp intact
+        {
+            let state2 = AppState::new_with_config_path(cfg.clone(), cfg_path.clone()).unwrap();
+            let mut cache = load_persisted_db_summaries(&state2);
+            let entry = cache.get_mut(&key_inactive).expect("inactive entry must exist");
+            entry.schema_v = 0;
+            entry.needs_formats_backfill = true;
+            assert_eq!(entry.stamp, db_dir_stamp(&norm_inactive));
+            save_persisted_db_summaries(&state2, &cache);
+
+            // Verify `header_backfill_version == CURRENT` on disk without touching manifest.json mtime,
+            // so same-stamp schema_v upgrade finishes in-place in < 5ms!
+            let manifest_path = norm_inactive.join("manifest.json");
+            let m: DbManifest =
+                serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+            assert_eq!(m.header_backfill_version, CURRENT_HEADER_BACKFILL_VERSION);
+
+            let Json(upgraded) = list_databases(State(state2.clone())).await.unwrap();
+            assert!(!upgraded.summaries_refreshing, "in-place same-stamp upgrade should need zero bg work");
+            let info = upgraded
+                .databases
+                .iter()
+                .find(|d| d.name == "inactive_cash.pddb")
+                .expect("inactive db listed");
+            assert_eq!(info.total_hands, 1);
+            assert!(!info.needs_formats_backfill);
+
+            // Now force stale `stamp` (simulates DB changed externally on disk) -> instant stale return + bg refresh
+            let mut cache2 = load_persisted_db_summaries(&state2);
+            let e2 = cache2.get_mut(&key_inactive).unwrap();
+            e2.stamp ^= 0x1234_5678;
+            e2.total_hands = 999;
+            save_persisted_db_summaries(&state2, &cache2);
+            state2.signal_shutdown();
+        }
+
+        let state3 = AppState::new_with_config_path(cfg, cfg_path).unwrap();
+        let t0 = Instant::now();
+        let Json(stale_resp) = list_databases(State(state3.clone())).await.unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(1));
+        assert!(stale_resp.summaries_refreshing);
+        let stale_card = stale_resp
+            .databases
+            .iter()
+            .find(|d| d.name == "inactive_cash.pddb")
+            .expect("stale card returned immediately");
+        assert_eq!(stale_card.total_hands, 999, "stale-while-revalidate preserves old metrics");
+
+        // Wait for background `h2n5-db-meta` thread to refresh exact summary (`total_hands == 1`)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut refreshed_hands = 999u64;
+        while Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let Json(poll_resp) = list_databases(State(state3.clone())).await.unwrap();
+            let card = poll_resp
+                .databases
+                .iter()
+                .find(|d| d.name == "inactive_cash.pddb")
+                .unwrap();
+            if !poll_resp.summaries_refreshing && card.total_hands == 1 {
+                refreshed_hands = card.total_hands;
+                break;
+            }
+        }
+        assert_eq!(refreshed_hands, 1);
+
+        state3.signal_shutdown();
+        let _ = Arc::strong_count(&state3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5090_concurrent_open_same_db_conflict_not_write_lock_busy() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let dir = std::env::temp_dir().join(format!("pd_v5090_open_guard_{}_{}", std::process::id(), ts));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_dir = dir.join("guarded.pddb");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg.clone(), dir.join("config.sqlite")).unwrap();
+        {
+            let (_p, _db) = state.open_or_create_db(&db_dir, true, false).unwrap();
+        }
+        drop(state);
+
+        // Simulate fresh app session where `db_dir` exists on disk, NOT yet in `db_mgr`, and
+        // background `h2n5-db-open` currently holds it inside `opening_db_paths`.
+        let state2 = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let norm = AppState::normalize_db_path(&db_dir);
+        {
+            let mut opening = state2.opening_db_paths.lock().unwrap();
+            opening.insert(norm.clone());
+        }
+        let _guard = ActiveImportGuard::new(Arc::clone(&state2.opening_db_paths), norm.clone());
+
+        let err_open = state2
+            .open_or_create_db(&db_dir, false, true)
+            .err()
+            .expect("same-DB concurrent open must fail with conflict");
+        assert_eq!(err_open.status, StatusCode::CONFLICT);
+        assert!(err_open.message.contains("уже открывается"), "got: {}", err_open.message);
+
+        let err_act = state2
+            .set_active_db(&db_dir)
+            .err()
+            .expect("same-DB concurrent set_active_db must fail with conflict");
+        assert_eq!(err_act.status, StatusCode::CONFLICT);
+        assert!(err_act.message.contains("уже открывается"), "got: {}", err_act.message);
+
+        assert!(
+            state2
+                .opening_db_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| AppState::same_db_path(p, &norm)),
+            "failed concurrent open must NOT remove active opener's path from opening_db_paths"
+        );
+        drop(_guard);
+        assert!(state2.opening_db_paths.lock().unwrap().is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

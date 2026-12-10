@@ -253,6 +253,7 @@ export interface CustomStatDto {
 export interface DatabasesResponse {
   active_path: string | null;
   databases: DatabaseInfo[];
+  summaries_refreshing?: boolean;
 }
 
 /* 2. Import, Uploads, Rollback, Compaction & Quarantine */

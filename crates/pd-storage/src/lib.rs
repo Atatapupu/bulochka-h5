@@ -590,6 +590,15 @@ pub struct DbStatsSummary {
     pub disk_bytes: u64,
 }
 
+/// Ultra-fast manifest-only metadata peek (< 0.2 ms even on 500M+ hand / 5,000+ segment DBs).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManifestQuickMeta {
+    pub format_version: u32,
+    pub active_segments: usize,
+    pub summary_dirty: bool,
+    pub header_backfill_version: u32,
+}
+
 /// Fast zero-mmap database summary for inactive DB listings (reads ONLY `manifest.json`,
 /// 128-byte segment `header.bin` files, and 3 `COUNT(*)` SQLite queries — never opens
 /// `dedup.idx`, never loads `players` into RAM, and never mmaps segment payloads).
@@ -712,30 +721,23 @@ impl Database {
         Self::open_internal_with_progress(path.as_ref(), true, None)
     }
 
-    /// Ultra-fast summary for inactive databases on disk (< 5 ms even on 500M-hand / 200+ segment DBs).
-    /// Reads ONLY `manifest.json`, 128-byte `header.bin` of each active segment, and 3 `COUNT(*)` SQL
-    /// queries from `meta.sqlite` (strictly read-only). NEVER opens `dedup.idx`, NEVER calls
-    /// `load_all_players()`, and NEVER `mmap`s `events.zst` / `player_hands.zst` / `raw_blocks.zst`.
+    /// Reads ONLY `manifest.json` (validates format version; zero segment I/O, zero SQLite).
+    pub fn peek_manifest_meta(path: impl AsRef<Path>) -> Result<ManifestQuickMeta> {
+        let manifest = read_validated_manifest(path.as_ref())?;
+        Ok(ManifestQuickMeta {
+            format_version: manifest.format_version,
+            active_segments: manifest.active_segments.len(),
+            summary_dirty: manifest.summary_dirty,
+            header_backfill_version: manifest.header_backfill_version,
+        })
+    }
+
+    /// Ultra-fast summary for inactive databases on disk (reads `manifest.json`, 128-byte
+    /// segment `header.bin` files, and 3 `COUNT(*)` SQLite queries; NEVER opens `dedup.idx`,
+    /// NEVER calls `load_all_players()`, and estimates disk size without walking >64 segments).
     pub fn read_lightweight_summary(path: impl AsRef<Path>) -> Result<LightweightDbSummary> {
         let root = path.as_ref();
-        let manifest_path = root.join("manifest.json");
-        if !manifest_path.is_file() {
-            return Err(StorageError::NotFound(format!(
-                "database manifest not found at {}",
-                manifest_path.display()
-            )));
-        }
-        let text = fs::read_to_string(&manifest_path)?;
-        let manifest: DbManifest = serde_json::from_str(&text)?;
-        if manifest.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
-            || manifest.format_version > DB_FORMAT_VERSION
-        {
-            return Err(StorageError::UnsupportedVersion {
-                path: manifest_path,
-                found: manifest.format_version,
-                expected: DB_FORMAT_VERSION,
-            });
-        }
+        let manifest = read_validated_manifest(root)?;
 
         let meta_path = root.join("meta.sqlite");
         let meta = MetaStore::open_or_create(&meta_path, true)?;
@@ -845,7 +847,7 @@ impl Database {
         let db_snapshot_sig = format!("{:016x}", xxhash_rust::xxh3::xxh3_64(&sig_buf));
 
         let card_overlays_live = ov_len / std::mem::size_of::<CardOverlayRec>().max(1) as u64;
-        let disk_bytes = dir_disk_bytes(root).unwrap_or(0);
+        let disk_bytes = estimate_dir_disk_bytes_fast(root, &manifest.active_segments);
 
         let mut game_type_counts: Vec<(u8, u64)> = gt_counts
             .iter()
@@ -931,18 +933,7 @@ impl Database {
         };
 
         let mut manifest = if manifest_path.exists() {
-            let text = fs::read_to_string(&manifest_path)?;
-            let m: DbManifest = serde_json::from_str(&text)?;
-            if m.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
-                || m.format_version > DB_FORMAT_VERSION
-            {
-                return Err(StorageError::UnsupportedVersion {
-                    path: manifest_path,
-                    found: m.format_version,
-                    expected: DB_FORMAT_VERSION,
-                });
-            }
-            m
+            read_validated_manifest(root)?
         } else {
             let m = DbManifest::new();
             let json = serde_json::to_vec_pretty(&m)?;
@@ -4537,27 +4528,10 @@ impl Database {
     }
 
     fn estimate_disk_bytes_fast(&self) -> u64 {
-        let mut sum = 0u64;
-        if let Ok(rd) = fs::read_dir(&self.root) {
-            for entry in rd.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if !meta.is_dir() {
-                        sum = sum.saturating_add(meta.len());
-                    }
-                }
-            }
-        }
+        let mut sum = sum_top_level_file_bytes(&self.root);
         let q_dir = self.root.join("quarantine");
         if q_dir.is_dir() {
-            if let Ok(rd) = fs::read_dir(&q_dir) {
-                for entry in rd.flatten() {
-                    if let Ok(meta) = entry.metadata() {
-                        if !meta.is_dir() {
-                            sum = sum.saturating_add(meta.len());
-                        }
-                    }
-                }
-            }
+            sum = sum.saturating_add(sum_top_level_file_bytes(&q_dir));
         }
         let mut unmapped_raw_segs: Vec<&SegmentReader> = Vec::new();
         for seg in &self.segments {
@@ -5647,6 +5621,73 @@ pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<Stri
     }
 
     None
+}
+
+fn read_validated_manifest(root: &Path) -> Result<DbManifest> {
+    let manifest_path = root.join("manifest.json");
+    if !manifest_path.is_file() {
+        return Err(StorageError::NotFound(format!(
+            "database manifest not found at {}",
+            manifest_path.display()
+        )));
+    }
+    let text = fs::read_to_string(&manifest_path)?;
+    let manifest: DbManifest = serde_json::from_str(&text)?;
+    if manifest.format_version < MIN_SUPPORTED_DB_FORMAT_VERSION
+        || manifest.format_version > DB_FORMAT_VERSION
+    {
+        return Err(StorageError::UnsupportedVersion {
+            path: manifest_path,
+            found: manifest.format_version,
+            expected: DB_FORMAT_VERSION,
+        });
+    }
+    Ok(manifest)
+}
+
+fn sum_top_level_file_bytes(dir: &Path) -> u64 {
+    let mut sum = 0u64;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata() {
+                if !meta.is_dir() {
+                    sum = sum.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    sum
+}
+
+/// Fast non-recursive disk size estimator for databases with many segments (> 64):
+/// exact for `<= 64` segments, otherwise sums top-level DB files, `quarantine`, and
+/// scales up a uniform sample of 32 active segments (zero 5,000+ folder walk).
+fn estimate_dir_disk_bytes_fast(root: &Path, active_segments: &[u32]) -> u64 {
+    if active_segments.len() <= 64 {
+        return dir_disk_bytes(root).unwrap_or(0);
+    }
+    let mut sum = sum_top_level_file_bytes(root);
+    let q_dir = root.join("quarantine");
+    if q_dir.is_dir() {
+        sum = sum.saturating_add(dir_disk_bytes(&q_dir).unwrap_or(0));
+    }
+    let segments_dir = root.join("segments");
+    let step = (active_segments.len() / 32).max(1);
+    let mut sampled_bytes = 0u64;
+    let mut sampled_count = 0usize;
+    for &seg_id in active_segments.iter().step_by(step).take(32) {
+        let seg_dir = segments_dir.join(segment_dir_name(seg_id));
+        if let Ok(b) = dir_disk_bytes(&seg_dir) {
+            sampled_bytes = sampled_bytes.saturating_add(b);
+            sampled_count += 1;
+        }
+    }
+    if sampled_count > 0 {
+        let est = ((sampled_bytes as u128) * (active_segments.len() as u128)
+            / (sampled_count as u128)) as u64;
+        sum = sum.saturating_add(est);
+    }
+    sum
 }
 
 fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
@@ -9099,5 +9140,57 @@ mod tests {
             .needs_formats_backfill);
         let cash_ro = Database::open_read_only(&cash_dir.0).unwrap();
         assert!(!cash_ro.needs_formats_buyins_backfill());
+    }
+
+    #[test]
+    fn v5090_peek_manifest_meta_and_fast_disk_estimate() {
+        let dir = TempDbDir::new("pd_storage_v5090_peek_est");
+        {
+            let mut db = Database::open_or_create(&dir.0).unwrap();
+            let hand = make_sample_hand(
+                Room::PokerStars,
+                "9090901",
+                1_796_800_000,
+                "HeroFast",
+                "Ah Kh",
+                "VilFast",
+                "Qd Qc",
+                "VilFast2",
+                "",
+                "PokerStars Hand #9090901: Hold'em No Limit ($1/$2)".to_string(),
+            );
+            db.ingest_hands("fast.txt", vec![hand], vec![]).unwrap();
+        }
+
+        let meta = Database::peek_manifest_meta(&dir.0).unwrap();
+        assert_eq!(meta.format_version, DB_FORMAT_VERSION);
+        assert_eq!(meta.active_segments, 1);
+        assert!(!meta.summary_dirty);
+        assert_eq!(meta.header_backfill_version, CURRENT_HEADER_BACKFILL_VERSION);
+
+        // Missing path returns StorageError::NotFound cleanly
+        assert!(matches!(
+            Database::peek_manifest_meta(&dir.0.join("missing.pddb")),
+            Err(StorageError::NotFound(_))
+        ));
+
+        // <= 64 segments uses exact dir_disk_bytes
+        let exact = dir_disk_bytes(&dir.0).unwrap();
+        assert_eq!(estimate_dir_disk_bytes_fast(&dir.0, &[1]), exact);
+
+        // > 64 segments samples up to 32 segments and scales accurately without walking missing files
+        let synth = TempDbDir::new("pd_storage_v5090_many_segs");
+        fs::create_dir_all(synth.0.join("segments")).unwrap();
+        fs::write(synth.0.join("manifest.json"), vec![b'a'; 500]).unwrap();
+        let mut seg_ids = Vec::with_capacity(80);
+        for seg_id in 1..=80u32 {
+            let sdir = synth.0.join("segments").join(segment_dir_name(seg_id));
+            fs::create_dir_all(&sdir).unwrap();
+            fs::write(sdir.join("hands.bin"), vec![b'b'; 1024]).unwrap();
+            seg_ids.push(seg_id);
+        }
+        let est = estimate_dir_disk_bytes_fast(&synth.0, &seg_ids);
+        let expected = 500u64 + 80 * 1024;
+        assert_eq!(est, expected);
     }
 }

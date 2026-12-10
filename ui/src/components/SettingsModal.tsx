@@ -294,8 +294,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify(
         'info',
         tr(
-          'Запущен установщик .msi — Bulochka-h5 сейчас закроется для чистого обновления.',
-          'Launched .msi installer — Bulochka-h5 is closing for a clean update.'
+          'Запущено обновление — Bulochka-h5 закроется, установит новую версию и откроется сам.',
+          'Update started — Bulochka-h5 will close, install the new version, and relaunch automatically.'
         )
       );
     } catch (err: unknown) {

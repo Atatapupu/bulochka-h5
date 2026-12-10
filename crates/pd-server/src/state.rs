@@ -471,6 +471,12 @@ pub struct ActiveImportGuard {
     path: PathBuf,
 }
 
+impl ActiveImportGuard {
+    pub(crate) fn new(set: Arc<Mutex<HashSet<PathBuf>>>, path: PathBuf) -> Self {
+        Self { set, path }
+    }
+}
+
 impl Drop for ActiveImportGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = self.set.lock() {
@@ -573,6 +579,10 @@ pub struct AppState {
     /// Cached summary DTOs for inactive saved databases (`recent_dbs`) keyed by canonical path
     /// and `(manifest_stamp, meta_stamp)` so `GET /api/databases` is < 1ms with ZERO file locks.
     pub inactive_db_cache: Mutex<HashMap<PathBuf, (u64, crate::handlers_db::DatabaseInfoDto)>>,
+    /// Canonical paths of inactive `.pddb` databases currently queued or refreshing summaries in background.
+    pub inactive_db_refreshing: Arc<Mutex<HashSet<PathBuf>>>,
+    /// JoinHandle for the active background `h2n5-db-meta` thread.
+    pub inactive_db_refresh_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Optional native desktop window host for spawning detached floating OS windows.
     pub window_host: RwLock<Option<Arc<dyn DesktopWindowHost>>>,
     /// Shared rustls HTTP client for optional user-initiated Bulochka.gg API requests.
@@ -684,6 +694,8 @@ impl AppState {
             popup_eval_gens: Mutex::new(HashMap::new()),
             pots_report_gen: AtomicU64::new(0),
             inactive_db_cache: Mutex::new(HashMap::new()),
+            inactive_db_refreshing: Arc::new(Mutex::new(HashSet::new())),
+            inactive_db_refresh_thread: Mutex::new(None),
             window_host: RwLock::new(None),
             bulochka_http: reqwest::Client::builder()
                 .user_agent(concat!("Bulochka-h5/", env!("H2N5_APP_VERSION")))
@@ -799,7 +811,7 @@ impl AppState {
         })
     }
 
-    fn same_db_path(a: &Path, b: &Path) -> bool {
+    pub(crate) fn same_db_path(a: &Path, b: &Path) -> bool {
         let a_str = strip_windows_unc_prefix_str(&a.display().to_string());
         let b_str = strip_windows_unc_prefix_str(&b.display().to_string());
         #[cfg(windows)]
@@ -822,6 +834,21 @@ impl AppState {
     pub fn is_db_deleting_public(&self, path: &Path) -> bool {
         let norm = Self::normalize_db_path(path);
         self.is_db_deleting(&norm)
+    }
+
+    pub fn is_inactive_db_refresh_active(&self) -> bool {
+        self.inactive_db_refreshing
+            .lock()
+            .ok()
+            .is_some_and(|g| !g.is_empty())
+    }
+
+    pub(crate) fn is_db_already_open(&self, path: &Path) -> bool {
+        let norm = Self::normalize_db_path(path);
+        self.db_mgr
+            .read()
+            .ok()
+            .is_some_and(|mgr| mgr.databases.keys().any(|k| Self::same_db_path(k, &norm)))
     }
 
     pub fn update_cached_db_meta(&self, db_path: &Path, hands: u64, sig: Option<String>) {
@@ -907,6 +934,11 @@ impl AppState {
                 .opening_db_paths
                 .lock()
                 .map_err(|_| ApiError::internal("opening lock poisoned"))?;
+            if opening.iter().any(|p| Self::same_db_path(p, &norm)) {
+                return Err(ApiError::conflict(
+                    "База данных уже открывается — дождитесь завершения.",
+                ));
+            }
             opening.insert(norm.clone());
             ActiveImportGuard {
                 set: Arc::clone(&self.opening_db_paths),
@@ -1050,6 +1082,16 @@ impl AppState {
             while !h.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(15));
             }
+            if h.is_finished() {
+                let _ = h.join();
+            }
+        }
+        let meta_handle = self
+            .inactive_db_refresh_thread
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(h) = meta_handle {
             if h.is_finished() {
                 let _ = h.join();
             }
@@ -1431,6 +1473,9 @@ impl AppState {
         }
 
         // 5. Purge caches & persisted recent_dbs / last_db_path ONLY after disk deletion succeeded!
+        if let Ok(mut r) = self.inactive_db_refreshing.lock() {
+            r.retain(|k| !same_path(k));
+        }
         if let Ok(mut c) = self.inactive_db_cache.lock() {
             c.retain(|k, _| !same_path(k));
         }
@@ -1484,6 +1529,15 @@ impl AppState {
                 self.evict_idle_inactive_dbs(&norm);
                 return Ok((norm, existing));
             }
+        }
+        let should_cancel_other_open = self
+            .opening_db
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| !Self::same_db_path(&st.path, &norm)))
+            .unwrap_or(false);
+        if should_cancel_other_open {
+            self.cancel_background_open_db();
         }
         self.open_or_create_db(&norm, false, true)
     }
