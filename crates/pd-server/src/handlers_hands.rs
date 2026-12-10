@@ -1448,18 +1448,29 @@ pub async fn batch_hand_summaries(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let alias_pids: Option<HashSet<u64>> = alias_id
+            .filter(|&a| a > 0)
+            .and_then(|aid| {
+                crate::dto::resolve_subject_global(
+                    &state_cl,
+                    &db,
+                    &crate::dto::SubjectSpec::Alias { alias_id: aid },
+                )
+                .ok()
+                .and_then(|(s, _)| s.explicit_members())
+                .map(|ms| ms.into_iter().map(|m| m.player_id).collect())
+            });
         let mut out = Vec::with_capacity(uids.len());
         for uid in uids {
             let Some(stored) = db.get_hand_by_uid(uid)? else {
                 continue;
             };
-            let resolved_pid = crate::handlers_bulochka::resolve_target_player_for_hand(
-                &state_cl,
-                &db,
-                &stored,
-                target_pid,
-                alias_id,
-            );
+            let resolved_pid =
+                crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                    &stored,
+                    target_pid,
+                    alias_pids.as_ref(),
+                );
             out.push(build_hand_preview_item(&db, &stored, resolved_pid));
         }
         Ok(out)

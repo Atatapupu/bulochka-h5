@@ -1,11 +1,21 @@
-use axum::extract::State;
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::Json;
 use pd_model::canonicalize_and_verify;
 use pd_parsers::parse_hand_auto;
-use pd_server::handlers_players::{create_cohort, CreateCohortRequest};
+use pd_server::handlers_players::{
+    batch_delete_cohorts, batch_move_cohorts_folder, create_cohort, list_cohorts,
+    BatchDeleteCohortsRequest, BatchMoveCohortsFolderRequest, CreateCohortRequest, ListCohortsQuery,
+};
+use pd_server::handlers_research::{
+    create_research_folder, delete_research_folder, list_research_folders, rename_research_folder,
+    CreateFolderRequest, DeleteFolderRequest, FolderScopeQuery, RenameFolderRequest,
+};
 use pd_server::handlers_stats::{upsert_custom_stat, UpsertCustomStatRequest};
 use pd_server::state::{AppState, ServerConfig};
+use pd_server::updater::launch_installer;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 struct TempDir(PathBuf);
@@ -148,4 +158,164 @@ async fn dynamic_cohort_resolves_saved_custom_stats() {
     .unwrap();
     let dto = create_cohort(State(state.clone()), Json(cohort_req)).await.unwrap().0;
     assert_eq!(dto.member_count, 1, "expected only Alpha to match CUSTOM_SB_RAISE_PRE >= 90%");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v5091_cohort_summary_batch_and_folder_endpoints() {
+    let (state, _tmp) = setup_nlh_state("v5091_cohorts");
+
+    let mk_req = |name: &str, folder: &str| -> CreateCohortRequest {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "mode": "dynamic",
+            "folder": folder,
+            "rule": { "min_hands": 1, "conditions": [] }
+        }))
+        .unwrap()
+    };
+    let c1 = create_cohort(State(state.clone()), Json(mk_req("PS10 | One", "PS10")))
+        .await
+        .unwrap()
+        .0;
+    let c2 = create_cohort(State(state.clone()), Json(mk_req("PS10 | Two", "")))
+        .await
+        .unwrap()
+        .0;
+    assert_eq!(c1.folder, "PS10");
+    assert_eq!(c1.member_count, 2);
+
+    // Default GET /api/cohorts omits `player_ids` to prevent O(N) payload bloat.
+    let summary_res = list_cohorts(
+        State(state.clone()),
+        Query(ListCohortsQuery { include_members: false }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(summary_res.cohorts.len(), 2);
+    assert!(summary_res.cohorts.iter().all(|c| c.player_ids.is_empty() && c.member_count == 2));
+
+    // `?include_members=true` populates player_ids explicitly when requested.
+    let full_res = list_cohorts(
+        State(state.clone()),
+        Query(ListCohortsQuery { include_members: true }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(full_res.cohorts.iter().all(|c| c.player_ids.len() == 2));
+
+    // Research folder CRUD for `cohorts` and `aliases` scopes + batch move / delete.
+    let created = create_research_folder(
+        State(state.clone()),
+        Json(CreateFolderRequest {
+            scope: "cohorts".into(),
+            folder: "BatchGrp".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(created.folders.contains(&"BatchGrp".to_string()));
+
+    let moved = batch_move_cohorts_folder(
+        State(state.clone()),
+        Json(BatchMoveCohortsFolderRequest {
+            cohort_ids: vec![c1.cohort_id, c2.cohort_id],
+            folder: "BatchGrp".into(),
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(moved.updated_count, 2);
+
+    let _ = rename_research_folder(
+        State(state.clone()),
+        Json(RenameFolderRequest {
+            scope: "cohorts".into(),
+            old_folder: "BatchGrp".into(),
+            new_folder: "RenamedGrp".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let after_rename = list_research_folders(
+        State(state.clone()),
+        Query(FolderScopeQuery { scope: "cohorts".into() }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert!(after_rename.folders.contains(&"RenamedGrp".to_string()));
+
+    let _ = delete_research_folder(
+        State(state.clone()),
+        Json(DeleteFolderRequest {
+            scope: "cohorts".into(),
+            folder: "RenamedGrp".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    let del_res = batch_delete_cohorts(
+        State(state.clone()),
+        Json(BatchDeleteCohortsRequest {
+            cohort_ids: vec![c1.cohort_id, c2.cohort_id],
+        }),
+    )
+    .await
+    .unwrap()
+    .0;
+    assert_eq!(del_res.deleted_count, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v5091_evict_idle_inactive_dbs_and_updater_single_flight() {
+    let dir = std::env::temp_dir().join(format!("pd_v5091_evict_upd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = AppState::new_with_config_path(ServerConfig::default(), dir.join("config.sqlite"))
+        .unwrap();
+
+    let db1_path = dir.join("db1.pddb");
+    let db2_path = dir.join("db2.pddb");
+    let (norm1, arc1) = state.open_or_create_db(&db1_path, true, true).unwrap();
+    let job = state
+        .export_jobs
+        .create_job(10, "out.txt".into(), Some(norm1.clone()));
+    let (norm2, _arc2) = state.open_or_create_db(&db2_path, true, true).unwrap();
+
+    // While running export job + external Arc exist on db1, eviction must spare db1!
+    state.evict_idle_inactive_dbs(&norm2);
+    assert_eq!(
+        state.db_mgr.read().unwrap().databases.len(),
+        2,
+        "db1 must remain resident while export job + strong Arc hold it"
+    );
+
+    // Finish job and drop external Arc -> eviction frees db1 immediately.
+    job.update(|s| s.status = "done".into());
+    drop(arc1);
+    state.evict_idle_inactive_dbs(&norm2);
+    assert_eq!(
+        state.db_mgr.read().unwrap().databases.len(),
+        1,
+        "idle db1 should be evicted once export finishes and external Arc drops"
+    );
+
+    // Updater single-flight guard returns 409 Conflict when busy and resets cleanly on error.
+    state.update_launch_in_progress.store(true, Ordering::Release);
+    let conflict_err = launch_installer(State(state.clone())).await.unwrap_err();
+    assert_eq!(conflict_err.status, StatusCode::CONFLICT);
+    state.update_launch_in_progress.store(false, Ordering::Release);
+    let bad_req = launch_installer(State(state.clone())).await.unwrap_err();
+    assert_eq!(bad_req.status, StatusCode::BAD_REQUEST);
+    assert!(
+        !state.update_launch_in_progress.load(Ordering::Acquire),
+        "single-flight flag must reset cleanly after early error"
+    );
+
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
 }

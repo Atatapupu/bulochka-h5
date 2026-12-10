@@ -1429,8 +1429,10 @@ fn parse_folder_scope(raw: &str) -> ApiResult<&'static str> {
         "presets" | "preset" | "templates" | "template" => Ok("presets"),
         "runs" | "run" | "reports" | "report" => Ok("runs"),
         "spots" | "spot" | "pots_spot" | "pots_spots" => Ok("spots"),
+        "aliases" | "alias" => Ok("aliases"),
+        "cohorts" | "cohort" => Ok("cohorts"),
         other => Err(ApiError::bad_request(format!(
-            "unknown folder scope '{other}' (expected 'presets', 'runs', or 'spots')"
+            "unknown folder scope '{other}' (expected 'presets', 'runs', 'spots', 'aliases', or 'cohorts')"
         ))),
     }
 }
@@ -1441,18 +1443,17 @@ pub async fn list_research_folders(
 ) -> ApiResult<Json<ResearchFoldersResponse>> {
     let scope = parse_folder_scope(&q.scope)?;
     let folders = match scope {
-        "presets" | "spots" => {
+        "presets" | "spots" | "aliases" => {
             let state_cl = state.clone();
-            let is_spots = scope == "spots";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let cfg = state_cl
                     .global_config
                     .lock()
                     .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-                Ok(if is_spots {
-                    cfg.list_spot_folders()?
-                } else {
-                    cfg.list_preset_folders()?
+                Ok(match scope {
+                    "spots" => cfg.list_spot_folders()?,
+                    "aliases" => cfg.list_alias_folders()?,
+                    _ => cfg.list_preset_folders()?,
                 })
             })
             .await
@@ -1460,11 +1461,16 @@ pub async fn list_research_folders(
         }
         _ => {
             let (_p, db_arc) = state.active_db()?;
+            let is_cohorts = scope == "cohorts";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                Ok(db.list_research_run_folders()?)
+                Ok(if is_cohorts {
+                    db.list_cohort_folders()?
+                } else {
+                    db.list_research_run_folders()?
+                })
             })
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))??
@@ -1486,18 +1492,17 @@ pub async fn create_research_folder(
         return Err(ApiError::bad_request("folder name cannot be empty"));
     }
     let folders = match scope {
-        "presets" | "spots" => {
+        "presets" | "spots" | "aliases" => {
             let state_cl = state.clone();
-            let is_spots = scope == "spots";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let mut cfg = state_cl
                     .global_config
                     .lock()
                     .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-                Ok(if is_spots {
-                    cfg.create_spot_folder(&norm)?
-                } else {
-                    cfg.create_preset_folder(&norm)?
+                Ok(match scope {
+                    "spots" => cfg.create_spot_folder(&norm)?,
+                    "aliases" => cfg.create_alias_folder(&norm)?,
+                    _ => cfg.create_preset_folder(&norm)?,
                 })
             })
             .await
@@ -1505,11 +1510,16 @@ pub async fn create_research_folder(
         }
         _ => {
             let (_p, db_arc) = state.active_db()?;
+            let is_cohorts = scope == "cohorts";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                Ok(db.create_research_run_folder(&norm)?)
+                Ok(if is_cohorts {
+                    db.create_cohort_folder(&norm)?
+                } else {
+                    db.create_research_run_folder(&norm)?
+                })
             })
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))??
@@ -1539,18 +1549,17 @@ pub async fn rename_research_folder(
         ));
     }
     let folders = match scope {
-        "presets" | "spots" => {
+        "presets" | "spots" | "aliases" => {
             let state_cl = state.clone();
-            let is_spots = scope == "spots";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let mut cfg = state_cl
                     .global_config
                     .lock()
                     .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-                Ok(if is_spots {
-                    cfg.rename_spot_folder(&old_norm, &new_norm)?
-                } else {
-                    cfg.rename_preset_folder(&old_norm, &new_norm)?
+                Ok(match scope {
+                    "spots" => cfg.rename_spot_folder(&old_norm, &new_norm)?,
+                    "aliases" => cfg.rename_alias_folder(&old_norm, &new_norm)?,
+                    _ => cfg.rename_preset_folder(&old_norm, &new_norm)?,
                 })
             })
             .await
@@ -1558,11 +1567,16 @@ pub async fn rename_research_folder(
         }
         _ => {
             let (_p, db_arc) = state.active_db()?;
+            let is_cohorts = scope == "cohorts";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                Ok(db.rename_research_run_folder(&old_norm, &new_norm)?)
+                Ok(if is_cohorts {
+                    db.rename_cohort_folder(&old_norm, &new_norm)?
+                } else {
+                    db.rename_research_run_folder(&old_norm, &new_norm)?
+                })
             })
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))??
@@ -1584,18 +1598,17 @@ pub async fn delete_research_folder(
         return Err(ApiError::bad_request("folder path cannot be empty"));
     }
     let folders = match scope {
-        "presets" | "spots" => {
+        "presets" | "spots" | "aliases" => {
             let state_cl = state.clone();
-            let is_spots = scope == "spots";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let mut cfg = state_cl
                     .global_config
                     .lock()
                     .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-                Ok(if is_spots {
-                    cfg.delete_spot_folder(&norm)?
-                } else {
-                    cfg.delete_preset_folder(&norm)?
+                Ok(match scope {
+                    "spots" => cfg.delete_spot_folder(&norm)?,
+                    "aliases" => cfg.delete_alias_folder(&norm)?,
+                    _ => cfg.delete_preset_folder(&norm)?,
                 })
             })
             .await
@@ -1603,11 +1616,16 @@ pub async fn delete_research_folder(
         }
         _ => {
             let (_p, db_arc) = state.active_db()?;
+            let is_cohorts = scope == "cohorts";
             tokio::task::spawn_blocking(move || -> ApiResult<Vec<String>> {
                 let db = db_arc
                     .read()
                     .map_err(|_| ApiError::internal("db lock poisoned"))?;
-                Ok(db.delete_research_run_folder(&norm)?)
+                Ok(if is_cohorts {
+                    db.delete_cohort_folder(&norm)?
+                } else {
+                    db.delete_research_run_folder(&norm)?
+                })
             })
             .await
             .map_err(|e| ApiError::internal(format!("join error: {e}")))??

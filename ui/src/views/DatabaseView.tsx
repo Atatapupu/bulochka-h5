@@ -34,12 +34,12 @@ import {
   fmtDateCompact,
   fmtDurationSec,
   fmtInt,
-  fmtNum,
   gameTypeLabel,
   roomLabel,
 } from '../utils/format';
 import { AliasEditorModal } from '../components/AliasEditorModal';
 import { AliasListPane } from '../components/AliasListPane';
+import { CohortListPane } from '../components/CohortListPane';
 import { H2nAliasImportModal } from '../components/H2nAliasImportModal';
 import type { ActiveSubjectInfo } from '../components/SubjectPickerModal';
 import { AutoImportCard } from '../components/database/AutoImportCard';
@@ -102,7 +102,10 @@ interface DatabaseViewProps {
   onOpenSettings: () => void;
   onDatabasesChanged: () => Promise<void>;
   onSubjectsChanged: () => Promise<void>;
+  subjectsRev?: number;
   aliases?: AliasDto[];
+  aliasFolders?: string[];
+  cohortFolders?: string[];
   onDetachSubject?: (info: ActiveSubjectInfo) => void;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -129,7 +132,10 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   onOpenSettings,
   onDatabasesChanged,
   onSubjectsChanged,
+  subjectsRev = 0,
   aliases = [],
+  aliasFolders = [],
+  cohortFolders = [],
   onDetachSubject,
   onNotify,
 }) => {
@@ -202,6 +208,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
 
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
   const [cohortName, setCohortName] = useState('');
+  const [cohortFolder, setCohortFolder] = useState('');
+  const [creatingCohort, setCreatingCohort] = useState(false);
   const [cohortMinHandsText, setCohortMinHandsText] = useState('300');
   const [cohortConds, setCohortConds] = useState<Array<CohortCondition & { valueText: string }>>([
     { stat_id: 'VPIP', op: '>=', value: 20, valueText: '20' },
@@ -234,6 +242,9 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
     setExpandedQId(null);
     setImportPath('');
     setSelectedImportPaths([]);
+  }, [activeDbPath]);
+
+  useEffect(() => {
     if (!activeDbPath) {
       loadSeqRef.current++;
       setUploads([]);
@@ -243,7 +254,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       return;
     }
     void loadOperationalData();
-  }, [activeDbPath, loadOperationalData]);
+  }, [activeDbPath, subjectsRev, loadOperationalData]);
 
   // Reload uploads & quarantine automatically when a hoisted streaming import job completes
   useEffect(() => {
@@ -574,12 +585,14 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
   };
 
   const handleCreateCohort = async () => {
-    if (!cohortName.trim()) return;
+    if (!cohortName.trim() || creatingCohort) return;
     const parsedMinHands = Math.max(1, Math.floor(Number(cohortMinHandsText) || 1));
+    setCreatingCohort(true);
     try {
       const created = await api.createCohort({
         name: cohortName.trim(),
         mode: 'dynamic',
+        folder: cohortFolder.trim(),
         rule: {
           min_hands: parsedMinHands,
           conditions: cohortConds.map(({ stat_id, op, valueText }) => {
@@ -593,6 +606,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         },
       });
       setCohortName('');
+      setCohortFolder('');
       onNotify(
         'good',
         tr(
@@ -604,6 +618,8 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
       await onSubjectsChanged();
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка создания когорты', 'Failed to create cohort'));
+    } finally {
+      setCreatingCohort(false);
     }
   };
 
@@ -1720,9 +1736,10 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             <div className="pd-panel-head">
               <h3 className="pd-panel-title">{tr('Сохранённые алиасы', 'Saved Aliases')} ({aliases.length})</h3>
             </div>
-            <div className="scroll-body">
+            <div className="scroll-body" style={{ display: 'flex', flexDirection: 'column' }}>
               <AliasListPane
                 aliases={aliases}
+                folders={aliasFolders}
                 onEditAlias={(a) => {
                   setEditingAlias(a);
                   setAliasEditorOpen(true);
@@ -1770,6 +1787,21 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   onChange={(e) => setCohortName(e.target.value)}
                   placeholder={tr('Напр. Реги VPIP 20–30 (300+ рук)', 'e.g. Regs VPIP 20–30 (300+ hands)')}
                 />
+              </div>
+              <div className="form-row">
+                <label>{tr('Группа (необязат.)', 'Group (optional)')}</label>
+                <input
+                  className="pd-input"
+                  list="cohort-create-folder-opts"
+                  value={cohortFolder}
+                  onChange={(e) => setCohortFolder(e.target.value)}
+                  placeholder={tr('Напр. PS10 TOP', 'e.g. PS10 TOP')}
+                />
+                <datalist id="cohort-create-folder-opts">
+                  {cohortFolders.map((f) => (
+                    <option key={f} value={f} />
+                  ))}
+                </datalist>
               </div>
               <div className="form-row">
                 <label>{tr('Минимум рук на игрока', 'Min hands per player')}</label>
@@ -1862,11 +1894,13 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
               <button
                 type="button"
                 className="pd-btn gold"
-                disabled={!cohortName.trim()}
+                disabled={creatingCohort || !cohortName.trim()}
                 onClick={() => void handleCreateCohort()}
               >
                 <Plus size={14} />
-                {tr('Рассчитать и сохранить когорту', 'Compute & Save Cohort')}
+                {creatingCohort
+                  ? tr('Расчёт и сохранение…', 'Computing & saving…')
+                  : tr('Рассчитать и сохранить когорту', 'Compute & Save Cohort')}
               </button>
             </div>
           </div>
@@ -1875,61 +1909,26 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
             <div className="pd-panel-head">
               <h3 className="pd-panel-title">{tr('Сохранённые когорты', 'Saved Cohorts')} ({cohorts.length})</h3>
             </div>
-            <div className="scroll-body">
-              {cohorts.length === 0 ? (
-                <div className="pd-empty">{tr('Когорт пока нет.', 'No cohorts yet.')}</div>
-              ) : (
-                <div style={{ display: 'grid', gap: 8 }}>
-                  {cohorts.map((c) => (
-                    <div key={c.cohort_id} className="db-card">
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                          <b>{c.name}</b>
-                          <span className="pd-badge gold">
-                            {c.mode === 'dynamic' ? tr('Динамическая', 'Dynamic') : tr('Список', 'List')}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          className="pd-btn xs ghost-danger"
-                          onClick={() => {
-                            setConfirmModal({
-                              title: tr(`Удалить когорту «${c.name}»?`, `Delete cohort "${c.name}"?`),
-                              body: tr(
-                                `Когорта «${c.name}» будет удалена. Игроки и раздачи в базе останутся нетронутыми.`,
-                                `Cohort "${c.name}" will be removed. Players and hands in the database stay untouched.`
-                              ),
-                              confirmLabel: tr('Удалить', 'Delete'),
-                              onConfirm: async () => {
-                                try {
-                                  await api.deleteCohort(c.cohort_id);
-                                  onNotify('info', tr(`Когорта «${c.name}» удалена`, `Cohort "${c.name}" deleted`));
-                                  await loadOperationalData();
-                                  await onSubjectsChanged();
-                                } catch (err: unknown) {
-                                  onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления когорты', 'Failed to delete cohort'));
-                                }
-                              },
-                            });
-                          }}
-                          aria-label={tr('Удалить когорту', 'Delete cohort')}
-                        >
-                          <Trash2 size={13} />
-                        </button>
-                      </div>
-                      <div className="dim" style={{ fontSize: 12.5 }}>
-                        {tr('Игроков:', 'Players:')} <b style={{ color: 'var(--text)' }}>{fmtInt(c.member_count)}</b>
-                      </div>
-                      {c.rule ? (
-                        <div className="faint mono" style={{ fontSize: 11.5 }}>
-                          {tr('рук', 'hands')} ≥ {fmtNum(c.rule.min_hands, 0)}
-                          {c.rule.conditions.map((x) => ` · ${x.stat_id} ${x.op} ${x.value}`).join('')}
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
-                </div>
-              )}
+            <div className="scroll-body" style={{ display: 'flex', flexDirection: 'column' }}>
+              <CohortListPane
+                cohorts={cohorts}
+                folders={cohortFolders}
+                onDetachCohort={
+                  onDetachSubject
+                    ? (c) =>
+                        onDetachSubject({
+                          spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                          label: c.name,
+                          kindLabel: tr('Когорта', 'Cohort'),
+                        })
+                    : undefined
+                }
+                onChanged={async () => {
+                  await loadOperationalData();
+                  await onSubjectsChanged();
+                }}
+                onNotify={onNotify}
+              />
             </div>
           </div>
         </div>
@@ -1941,6 +1940,7 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
         dbKey={activeDbPath ?? ''}
         dbIdentity={activeDbPath ?? ''}
         editingAlias={editingAlias}
+        existingFolders={aliasFolders}
         onNotify={onNotify}
         onSaved={async () => {
           await onSubjectsChanged();

@@ -269,7 +269,9 @@ export const App: React.FC = () => {
   }));
   const [subjectReady, setSubjectReady] = useState(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const [cohortFolders, setCohortFolders] = useState<string[]>([]);
   const [subjectsRev, setSubjectsRev] = useState(0);
   const [subjectPickerOpen, setSubjectPickerOpen] = useState(false);
 
@@ -514,6 +516,7 @@ export const App: React.FC = () => {
       if (!path || path === activeDbPathRef.current) return;
       const seq = ++activateDbSeqRef.current;
       try {
+        setOpeningDb(null);
         setSubjectReady(false);
         setRoomFilter('');
         const info = await api.activateDatabase(path);
@@ -544,11 +547,15 @@ export const App: React.FC = () => {
     try {
       const aRes = await api.listAliases();
       const cRes = curDb
-        ? await api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[] }))
-        : { cohorts: [] as CohortDto[] };
+        ? await api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[], folders: [] as string[] }))
+        : { cohorts: [] as CohortDto[], folders: [] as string[] };
       if (refreshSubjectsSeqRef.current !== seq) return;
+      const nextAliasFolders = aRes.folders ?? [];
+      const nextCohortFolders = cRes.folders ?? [];
       setAliases(aRes.aliases);
+      setAliasFolders(nextAliasFolders);
       setCohorts(cRes.cohorts);
+      setCohortFolders(nextCohortFolders);
 
       // Keep active subject valid & fresh if an alias/cohort was edited, renamed, or deleted
       const cur = subjectInfoRef.current;
@@ -618,8 +625,10 @@ export const App: React.FC = () => {
       if (refreshSubjectsSeqRef.current !== seq) return;
       const nextSig = JSON.stringify({
         db: curDb ?? '',
-        aliases: aRes.aliases.map((a) => [a.alias_id, a.name, a.total_hands ?? null]),
-        cohorts: cRes.cohorts.map((c) => [c.cohort_id, c.name, c.member_count]),
+        aliases: aRes.aliases.map((a) => [a.alias_id, a.name, a.folder ?? '', a.total_hands ?? null]),
+        aliasFolders: nextAliasFolders,
+        cohorts: cRes.cohorts.map((c) => [c.cohort_id, c.name, c.folder ?? '', c.member_count]),
+        cohortFolders: nextCohortFolders,
       });
       if (subjectChanged || nextSig !== lastSubjectsSigRef.current) {
         lastSubjectsSigRef.current = nextSig;
@@ -852,12 +861,20 @@ export const App: React.FC = () => {
           document.title = `Bulochka-h5 · v${h.version}`;
         }
         setAgentGuidePath(h.agent_guide_path ?? null);
-        if (h.opening_db_path || h.opening_db_error) {
+        if (h.opening_db_error) {
           setOpeningDb({
-            path: h.opening_db_path ?? null,
+            path: null,
+            done: 0,
+            total: 0,
+            error: h.opening_db_error,
+          });
+          notify('bad', h.opening_db_error);
+        } else if (h.opening_db_path) {
+          setOpeningDb({
+            path: h.opening_db_path,
             done: h.opening_segments_done ?? 0,
             total: h.opening_segments_total ?? 0,
-            error: h.opening_db_error ?? null,
+            error: null,
           });
         }
       })
@@ -930,38 +947,43 @@ export const App: React.FC = () => {
   useEffect(() => initAppZoom(), []);
 
   // Live progress poll while the backend is opening a large DB in the background
-  const openingDbPathActive = Boolean(openingDb?.path);
+  const openingDbPathActive = Boolean(openingDb?.path && !openingDb?.error);
   useEffect(() => {
     if (!openingDbPathActive) return;
     let cancelled = false;
+    let consecutiveErrors = 0;
     const pollHealth = async () => {
       try {
         const h = await api.health();
         if (cancelled) return;
+        consecutiveErrors = 0;
         setServerOffline(false);
-        if (h.opening_db_path) {
+        if (h.opening_db_error) {
+          setOpeningDb({
+            path: null,
+            done: 0,
+            total: 0,
+            error: h.opening_db_error,
+          });
+          notify('bad', h.opening_db_error);
+          await refreshDatabases();
+        } else if (h.opening_db_path) {
           setOpeningDb({
             path: h.opening_db_path,
             done: h.opening_segments_done ?? 0,
             total: h.opening_segments_total ?? 0,
-            error: h.opening_db_error ?? null,
+            error: null,
           });
         } else {
-          if (h.opening_db_error) {
-            setOpeningDb({
-              path: null,
-              done: 0,
-              total: 0,
-              error: h.opening_db_error,
-            });
-            notify('bad', h.opening_db_error);
-          } else {
-            setOpeningDb(null);
-          }
+          setOpeningDb(null);
           await refreshDatabases();
         }
       } catch {
-        // retry on next 400ms tick
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        if (consecutiveErrors >= 5) {
+          setServerOffline(true);
+        }
       }
     };
     const id = window.setInterval(() => void pollHealth(), 400);
@@ -1009,14 +1031,16 @@ export const App: React.FC = () => {
     (async () => {
       try {
         const [aRes, cRes, topRes, settingsRes] = await Promise.all([
-          api.listAliases().catch(() => ({ aliases: [] as AliasDto[] })),
-          api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[] })),
+          api.listAliases().catch(() => ({ aliases: [] as AliasDto[], folders: [] as string[] })),
+          api.listCohorts().catch(() => ({ cohorts: [] as CohortDto[], folders: [] as string[] })),
           api.listPlayers({ limit: 1, sort: 'hands' }).catch(() => ({ players: [], total: 0 })),
           api.getSettings().catch(() => null),
         ]);
         if (cancelled) return;
         setAliases(aRes.aliases);
+        setAliasFolders(aRes.folders ?? []);
         setCohorts(cRes.cohorts);
+        setCohortFolders(cRes.folders ?? []);
         if (settingsRes?.last_subject_by_db && typeof settingsRes.last_subject_by_db === 'object') {
           serverLastSubjectsRef.current = {
             ...serverLastSubjectsRef.current,
@@ -1113,7 +1137,7 @@ export const App: React.FC = () => {
   }, [activeDbPath, dbLoaded, openingDbPathActive, persistSubjectForDb]);
 
   const activeDb = useMemo(
-    () => databases.find((d) => d.is_active) ?? databases[0] ?? null,
+    () => databases.find((d) => d.is_active) ?? null,
     [databases]
   );
 
@@ -2072,10 +2096,15 @@ export const App: React.FC = () => {
                     ? [{ value: '', label: tr('Ошибка связи с БД', 'DB load error') }]
                     : databases.length === 0
                       ? [{ value: '', label: tr('Нет базы', 'No database') }]
-                      : databases.map((db) => ({
-                          value: db.path,
-                          label: `${db.name} (${fmtInt(db.total_hands)})`,
-                        }));
+                      : [
+                          ...(!activeDbPath
+                            ? [{ value: '', label: tr('Выберите базу…', 'Select database…') }]
+                            : []),
+                          ...databases.map((db) => ({
+                            value: db.path,
+                            label: `${db.name} (${fmtInt(db.total_hands)})`,
+                          })),
+                        ];
               return (
                 <PdSelect
                   fullWidth
@@ -2887,7 +2916,10 @@ export const App: React.FC = () => {
               onOpenSettings={() => setSettingsOpen(true)}
               onDatabasesChanged={refreshDatabases}
               onSubjectsChanged={refreshSubjects}
+              subjectsRev={subjectsRev}
               aliases={aliases}
+              aliasFolders={aliasFolders}
+              cohortFolders={cohortFolders}
               onDetachSubject={handleDetachSubject}
               onNotify={notify}
             />
@@ -2942,7 +2974,9 @@ export const App: React.FC = () => {
         h2nConfigPath={h2nConfigPath}
         onChangeH2nConfigPath={setH2nConfigPath}
         aliases={aliases}
+        aliasFolders={aliasFolders}
         cohorts={cohorts}
+        cohortFolders={cohortFolders}
         onSelect={setSubjectInfo}
         onDetachSubject={handleDetachSubject}
         onSubjectsChanged={refreshSubjects}

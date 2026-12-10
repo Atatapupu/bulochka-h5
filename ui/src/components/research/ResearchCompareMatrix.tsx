@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeftRight,
   BookmarkPlus,
@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import { collectAllGroupNames, matchesMultiTokenSearch, normalizeGroupPath } from '../../utils/listGrouping';
 import { deltaHeatStyle } from './ReportCanvas';
 import type {
   AliasDto,
@@ -198,7 +199,12 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   const [playersLoadingMore, setPlayersLoadingMore] = useState(false);
   const [aliasEditorOpen, setAliasEditorOpen] = useState(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const aliasExistingFolders = useMemo(
+    () => collectAllGroupNames(aliases, aliasFolders),
+    [aliases, aliasFolders]
+  );
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
 
@@ -219,8 +225,27 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState<'groups' | 'players'>('groups');
+  const [addGroupSearch, setAddGroupSearch] = useState('');
+  const [addGroupFilter, setAddGroupFilter] = useState<'all' | 'cohorts' | 'aliases'>('all');
   const [playerSearch, setPlayerSearch] = useState('');
   const addPopoverRef = useRef<HTMLDivElement | null>(null);
+  const [addPopoverLeft, setAddPopoverLeft] = useState<number>(0);
+
+  useLayoutEffect(() => {
+    if (!addOpen) return;
+    const recalc = () => {
+      const anchor = addPopoverRef.current;
+      if (!anchor) return;
+      const r = anchor.getBoundingClientRect();
+      const vw = window.innerWidth;
+      const popW = Math.min(390, vw - 24);
+      const clampedLeft = Math.max(12, Math.min(r.left, vw - popW - 12));
+      setAddPopoverLeft(Math.round(clampedLeft - r.left));
+    };
+    recalc();
+    window.addEventListener('resize', recalc);
+    return () => window.removeEventListener('resize', recalc);
+  }, [addOpen, subjects.length]);
 
   // Scalable 3-column Stat Picker Modal state (handles 7k–100k+ stats across all popups)
   const [statPickerOpen, setStatPickerOpen] = useState(false);
@@ -343,7 +368,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       dbActive
         ? api.listPlayers({ limit: 80, sort: 'hands' }).catch(() => ({ players: [], total: 0 }))
         : Promise.resolve({ players: [], total: 0 }),
-      api.listAliases().catch(() => ({ aliases: [] })),
+      api.listAliases().catch(() => ({ aliases: [], folders: [] as string[] })),
       dbActive
         ? api.listCohorts().catch(() => ({ cohorts: [] }))
         : Promise.resolve({ cohorts: [] }),
@@ -358,6 +383,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
       setPlayerRoomFilter('');
       setPlayerOffset(0);
       setAliases(aRes.aliases);
+      setAliasFolders(aRes.folders ?? []);
       setCohorts(cRes.cohorts);
       setCatalog(catRes.stats);
       setPopups(popRes.popups);
@@ -408,13 +434,14 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     if (subjectsRev === 0) return;
     let cancelled = false;
     Promise.all([
-      api.listAliases().catch(() => ({ aliases: [] })),
+      api.listAliases().catch(() => ({ aliases: [], folders: [] as string[] })),
       dbActive
         ? api.listCohorts().catch(() => ({ cohorts: [] }))
         : Promise.resolve({ cohorts: [] }),
     ]).then(([aRes, cRes]) => {
       if (cancelled) return;
       setAliases(aRes.aliases);
+      setAliasFolders(aRes.folders ?? []);
       setCohorts(cRes.cohorts);
     });
     return () => {
@@ -1015,14 +1042,25 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                 type="button"
                 className={`pd-btn xs ${addOpen ? 'active' : 'gold'}`}
                 aria-expanded={addOpen}
-                onClick={() => setAddOpen((v) => !v)}
+                onClick={() => {
+                  setAddOpen((v) => {
+                    const next = !v;
+                    if (next) setAddGroupSearch('');
+                    return next;
+                  });
+                }}
               >
                 <Plus size={12} />
                 {tr('Добавить', 'Add')}
               </button>
 
               {addOpen ? (
-                <div className="cmp-add-popover" role="dialog" aria-label={tr('Добавить субъект', 'Add subject')}>
+                <div
+                  className="cmp-add-popover"
+                  role="dialog"
+                  aria-label={tr('Добавить субъект', 'Add subject')}
+                  style={{ left: addPopoverLeft, right: 'auto' }}
+                >
                   <div className="pd-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr' }}>
                     <button
                       type="button"
@@ -1041,110 +1079,194 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                   </div>
 
                   {addTab === 'groups' ? (
-                    <div className="cmp-add-list">
-                      <button
-                        type="button"
-                        className="cmp-add-item"
-                        style={{ color: 'var(--accent)', fontWeight: 650 }}
-                        onClick={() => {
-                          setAddOpen(false);
-                          setAliasEditorOpen(true);
-                        }}
-                      >
-                        <Plus size={13} />
-                        <span>{tr('Создать новый алиас…', 'Create new alias…')}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="cmp-add-item"
-                        disabled={subjectIdsSet.has('pool')}
-                        onClick={() => {
-                          addSubject({
-                            id: 'pool',
-                            label: 'Вся база (пул)',
-                            kindTag: 'Пул',
-                            spec: { kind: 'all' },
-                          });
-                          setAddOpen(false);
-                        }}
-                      >
-                        <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Пул', 'Pool')}</span>
-                        <b>{tr('Вся база (пул)', 'All Hands (Pool)')}</b>
-                        {subjectIdsSet.has('pool') ? <Check size={13} style={{ marginLeft: 'auto', color: 'var(--hero)' }} /> : null}
-                      </button>
-
-                      {cohorts.map((c) => {
-                        const cid = `cohort_${c.cohort_id}`;
-                        const added = subjectIdsSet.has(cid);
-                        return (
-                          <button
-                            key={cid}
-                            type="button"
-                            className="cmp-add-item"
-                            disabled={added}
-                            onClick={() => {
-                              addSubject({
-                                id: cid,
-                                label: c.name,
-                                kindTag: 'Когорта',
-                                spec: { kind: 'cohort', cohort_id: c.cohort_id },
-                              });
-                              setAddOpen(false);
-                            }}
-                          >
-                            <span className="pd-badge blue" style={{ fontSize: 10 }}>{tr('Когорта', 'Cohort')}</span>
-                            <span>{c.name}</span>
-                            <span className="faint" style={{ marginLeft: 'auto', fontSize: 11 }}>
-                              {added ? <Check size={13} style={{ color: 'var(--hero)' }} /> : `${fmtInt(c.member_count)} ${tr('игр.', 'pl.')}`}
-                            </span>
-                          </button>
-                        );
-                      })}
-
-                      {aliases.map((a) => {
-                        const aid = `alias_${a.alias_id}`;
-                        const added = subjectIdsSet.has(aid);
-                        return (
-                          <button
-                            key={aid}
-                            type="button"
-                            className="cmp-add-item"
-                            disabled={added}
-                            onClick={() => {
-                              addSubject({
-                                id: aid,
-                                label: a.name,
-                                kindTag: 'Алиас',
-                                spec: { kind: 'alias', alias_id: a.alias_id },
-                              });
-                              setAddOpen(false);
-                            }}
-                          >
-                            <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Алиас', 'Alias')}</span>
-                            <span>{a.name}</span>
-                            <span className="faint num" style={{ marginLeft: 'auto', fontSize: 11 }}>
-                              {added ? (
-                                <Check size={13} style={{ color: 'var(--hero)' }} />
-                              ) : a.total_hands != null && a.total_hands > 0 ? (
-                                `${a.members.length} ${tr('ник.', 'nicks')} · ${fmtInt(a.total_hands)}`
-                              ) : (
-                                `${a.members.length} ${tr('ник.', 'nicks')}`
-                              )}
-                            </span>
-                          </button>
-                        );
-                      })}
-
-                      {cohorts.length === 0 && aliases.length === 0 ? (
-                        <div className="faint" style={{ fontSize: 11.5, padding: '6px 4px' }}>
-                          {tr(
-                            'Когорты по условиям и алиасы создаются во вкладке «Базы».',
-                            'Rule-based cohorts and aliases can be created in the "Databases" tab.'
-                          )}
+                    <>
+                      <div style={{ display: 'grid', gap: 6 }}>
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                          <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)' }} />
+                          <input
+                            className="pd-input"
+                            style={{ width: '100%', paddingLeft: 26, paddingRight: addGroupSearch ? 24 : 8, height: 28, fontSize: 12 }}
+                            value={addGroupSearch}
+                            onChange={(e) => setAddGroupSearch(e.target.value)}
+                            placeholder={tr('Поиск когорты или алиаса…', 'Search cohorts or aliases…')}
+                            aria-label={tr('Поиск когорты или алиаса', 'Search cohorts or aliases')}
+                          />
+                          {addGroupSearch ? (
+                            <button
+                              type="button"
+                              className="pd-btn xs ghost icon-only"
+                              style={{ position: 'absolute', right: 3 }}
+                              onClick={() => setAddGroupSearch('')}
+                              aria-label={tr('Очистить поиск', 'Clear search')}
+                            >
+                              <X size={11} />
+                            </button>
+                          ) : null}
                         </div>
-                      ) : null}
-                    </div>
+                        <div className="pd-seg" style={{ width: '100%', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr' }}>
+                          <button
+                            type="button"
+                            aria-pressed={addGroupFilter === 'all'}
+                            onClick={() => setAddGroupFilter('all')}
+                          >
+                            {tr('Все', 'All')}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={addGroupFilter === 'cohorts'}
+                            onClick={() => setAddGroupFilter('cohorts')}
+                          >
+                            {tr('Когорты', 'Cohorts')}
+                          </button>
+                          <button
+                            type="button"
+                            aria-pressed={addGroupFilter === 'aliases'}
+                            onClick={() => setAddGroupFilter('aliases')}
+                          >
+                            {tr('Алиасы', 'Aliases')}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="cmp-add-list">
+                        <button
+                          type="button"
+                          className="cmp-add-item"
+                          style={{ color: 'var(--accent)', fontWeight: 650 }}
+                          onClick={() => {
+                            setAddOpen(false);
+                            setAliasEditorOpen(true);
+                          }}
+                        >
+                          <Plus size={13} />
+                          <span>{tr('Создать новый алиас…', 'Create new alias…')}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className="cmp-add-item"
+                          disabled={subjectIdsSet.has('pool')}
+                          onClick={() => {
+                            addSubject({
+                              id: 'pool',
+                              label: 'Вся база (пул)',
+                              kindTag: 'Пул',
+                              spec: { kind: 'all' },
+                            });
+                            setAddOpen(false);
+                          }}
+                        >
+                          <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Пул', 'Pool')}</span>
+                          <b>{tr('Вся база (пул)', 'All Hands (Pool)')}</b>
+                          {subjectIdsSet.has('pool') ? <Check size={13} style={{ marginLeft: 'auto', color: 'var(--hero)' }} /> : null}
+                        </button>
+
+                        {(() => {
+                          const visCohorts =
+                            addGroupFilter === 'aliases'
+                              ? []
+                              : cohorts.filter((c) =>
+                                  matchesMultiTokenSearch(
+                                    `${c.name} ${normalizeGroupPath(c.folder)}`,
+                                    addGroupSearch
+                                  )
+                                );
+                          const visAliases =
+                            addGroupFilter === 'cohorts'
+                              ? []
+                              : aliases.filter((a) =>
+                                  matchesMultiTokenSearch(
+                                    `${a.name} ${normalizeGroupPath(a.folder)}`,
+                                    addGroupSearch
+                                  )
+                                );
+                          return (
+                            <>
+                              {visCohorts.map((c) => {
+                                const cid = `cohort_${c.cohort_id}`;
+                                const added = subjectIdsSet.has(cid);
+                                const grp = normalizeGroupPath(c.folder);
+                                return (
+                                  <button
+                                    key={cid}
+                                    type="button"
+                                    className="cmp-add-item"
+                                    disabled={added}
+                                    onClick={() => {
+                                      addSubject({
+                                        id: cid,
+                                        label: c.name,
+                                        kindTag: 'Когорта',
+                                        spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                                      });
+                                      setAddOpen(false);
+                                    }}
+                                  >
+                                    <span className="pd-badge blue" style={{ fontSize: 10 }}>{tr('Когорта', 'Cohort')}</span>
+                                    <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.name}</span>
+                                    {grp ? (
+                                      <span className="pd-badge" style={{ fontSize: 9.5, flex: 'none' }}>{grp}</span>
+                                    ) : null}
+                                    <span className="faint" style={{ marginLeft: 'auto', fontSize: 11, flex: 'none' }}>
+                                      {added ? <Check size={13} style={{ color: 'var(--hero)' }} /> : `${fmtInt(c.member_count)} ${tr('игр.', 'pl.')}`}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+
+                              {visAliases.map((a) => {
+                                const aid = `alias_${a.alias_id}`;
+                                const added = subjectIdsSet.has(aid);
+                                const grp = normalizeGroupPath(a.folder);
+                                return (
+                                  <button
+                                    key={aid}
+                                    type="button"
+                                    className="cmp-add-item"
+                                    disabled={added}
+                                    onClick={() => {
+                                      addSubject({
+                                        id: aid,
+                                        label: a.name,
+                                        kindTag: 'Алиас',
+                                        spec: { kind: 'alias', alias_id: a.alias_id },
+                                      });
+                                      setAddOpen(false);
+                                    }}
+                                  >
+                                    <span className="pd-badge gold" style={{ fontSize: 10 }}>{tr('Алиас', 'Alias')}</span>
+                                    <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</span>
+                                    {grp ? (
+                                      <span className="pd-badge" style={{ fontSize: 9.5, flex: 'none' }}>{grp}</span>
+                                    ) : null}
+                                    <span className="faint num" style={{ marginLeft: 'auto', fontSize: 11, flex: 'none' }}>
+                                      {added ? (
+                                        <Check size={13} style={{ color: 'var(--hero)' }} />
+                                      ) : a.total_hands != null && a.total_hands > 0 ? (
+                                        `${a.members.length} ${tr('ник.', 'nicks')} · ${fmtInt(a.total_hands)}`
+                                      ) : (
+                                        `${a.members.length} ${tr('ник.', 'nicks')}`
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+
+                              {visCohorts.length === 0 && visAliases.length === 0 ? (
+                                <div className="faint" style={{ fontSize: 11.5, padding: '6px 4px' }}>
+                                  {cohorts.length === 0 && aliases.length === 0
+                                    ? tr(
+                                        'Когорты по условиям и алиасы создаются во вкладке «Базы».',
+                                        'Rule-based cohorts and aliases can be created in the "Databases" tab.'
+                                      )
+                                    : tr('По фильтру ничего не найдено.', 'No matching cohorts or aliases.')}
+                                </div>
+                              ) : null}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </>
                   ) : (
                     <>
                       <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) 122px', gap: 6, alignItems: 'center' }}>
@@ -2081,12 +2203,16 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
         onClose={() => setAliasEditorOpen(false)}
         dbKey={stableDb}
         dbIdentity={stableDb}
+        existingFolders={aliasExistingFolders}
         allowSelectOnSave
         selectButtonLabel={tr('Создать и добавить', 'Create & Add')}
         onNotify={onNotify}
         onSaved={async (saved, selectImmediately) => {
           const aRes = await api.listAliases().catch(() => null);
-          if (aRes) setAliases(aRes.aliases);
+          if (aRes) {
+        setAliases(aRes.aliases);
+        setAliasFolders(aRes.folders ?? []);
+      }
           await onSubjectsChanged?.();
           if (selectImmediately) {
             addSubject({

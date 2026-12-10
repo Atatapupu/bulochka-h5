@@ -205,6 +205,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // Verified updates state
   const [updLocal, setUpdLocal] = useState<UpdateStatusDto | null>(updateStatus ?? null);
   const [updBusy, setUpdBusy] = useState<'check' | 'download' | 'launch' | 'prefs' | null>(null);
+  const [updLaunched, setUpdLaunched] = useState(false);
 
   useEffect(() => {
     if (bulochkaStatus !== undefined) setBulLocal(bulochkaStatus);
@@ -286,7 +287,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   };
 
   const handleLaunchUpdateInstaller = async () => {
+    if (updLaunched || updBusy !== null) return;
     setUpdBusy('launch');
+    setUpdLaunched(true);
     try {
       const st = await api.launchUpdateInstaller();
       setUpdLocal(st);
@@ -299,6 +302,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         )
       );
     } catch (err: unknown) {
+      setUpdLaunched(false);
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось запустить установщик', 'Failed to launch installer'));
     } finally {
       setUpdBusy(null);
@@ -1273,11 +1277,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <button
                       type="button"
                       className="pd-btn sm gold"
-                      disabled={updBusy !== null}
+                      disabled={updBusy !== null || updLaunched}
                       onClick={() => void handleLaunchUpdateInstaller()}
                     >
                       <Check size={13} />
-                      {updBusy === 'launch'
+                      {updBusy === 'launch' || updLaunched
                         ? tr('Запуск…', 'Launching…')
                         : tr('Запустить установщик (.msi)', 'Run Installer (.msi)')}
                     </button>

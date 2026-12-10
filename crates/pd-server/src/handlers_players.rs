@@ -9,7 +9,10 @@ use axum::Json;
 use pd_h2n::{scan_h2n3_aliases_dir, scan_h2n3_config, CatalogAliasEntry};
 use pd_model::{pf_flags, ActionKind, Currency, EventV2Rec, GameType, Room, Street, UNIT_SCALE};
 use pd_stats::{StatEngine, Subject};
-use pd_storage::{AliasRecord, CohortRecord, Database, PlayerSummaryQuery, PlayerSummaryRecord};
+use pd_storage::{
+    normalize_folder_path, AliasRecord, CohortRecord, CohortSummaryRecord, Database,
+    PlayerSummaryQuery, PlayerSummaryRecord,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -683,6 +686,7 @@ pub struct AliasDto {
     pub members: Vec<AliasMemberDto>,
     pub matched_members: usize,
     pub total_hands: u64,
+    pub folder: String,
     pub created_at: i64,
 }
 
@@ -878,6 +882,7 @@ fn alias_record_to_dto_cached(
         members,
         matched_members,
         total_hands,
+        folder: rec.folder,
         created_at: rec.created_at,
     }
 }
@@ -905,6 +910,8 @@ fn alias_record_to_dto(db_opt: Option<&Database>, rec: AliasRecord) -> AliasDto 
 #[derive(Serialize)]
 pub struct ListAliasesResponse {
     pub aliases: Vec<AliasDto>,
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 pub async fn list_aliases(
@@ -912,7 +919,7 @@ pub async fn list_aliases(
 ) -> ApiResult<Json<ListAliasesResponse>> {
     let active_opt = state.active_db().ok();
     let state_cl = state.clone();
-    let aliases = tokio::task::spawn_blocking(move || -> ApiResult<Vec<AliasDto>> {
+    let (aliases, folders) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<AliasDto>, Vec<String>)> {
         let db_guard = match active_opt {
             Some((ref p, ref db_arc)) => {
                 let db = db_arc
@@ -923,12 +930,12 @@ pub async fn list_aliases(
             }
             None => None,
         };
-        let recs = {
+        let (recs, folders) = {
             let cfg = state_cl
                 .global_config
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
-            cfg.list_aliases()?
+            (cfg.list_aliases()?, cfg.list_alias_folders()?)
         };
         let db_opt = db_guard.as_deref();
         let (has_summary_rows, allow_scan_fallback) = match db_opt {
@@ -964,12 +971,12 @@ pub async fn list_aliases(
                         .cmp(&b.name.to_ascii_lowercase())
                 })
         });
-        Ok(out)
+        Ok((out, folders))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(ListAliasesResponse { aliases }))
+    Ok(Json(ListAliasesResponse { aliases, folders }))
 }
 
 #[derive(Deserialize)]
@@ -979,6 +986,8 @@ pub struct UpsertAliasRequest {
     pub name: String,
     #[serde(default)]
     pub members: Vec<AliasMemberDto>,
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 pub async fn upsert_alias(
@@ -1044,13 +1053,18 @@ pub async fn upsert_alias(
                 .lock()
                 .map_err(|_| ApiError::internal("global config lock poisoned"))?;
             if let Some(aid) = req.alias_id {
-                if !cfg.update_alias(aid, &name, &members_json)? {
+                if !cfg.update_alias_with_folder(
+                    aid,
+                    &name,
+                    &members_json,
+                    req.folder.as_deref(),
+                )? {
                     return Err(ApiError::not_found(format!("alias {aid} not found")));
                 }
                 cfg.get_alias(aid)?
                     .ok_or_else(|| ApiError::not_found(format!("alias {aid} not found")))?
             } else {
-                cfg.upsert_alias(&name, &members_json)?
+                cfg.upsert_alias_with_folder(&name, &members_json, req.folder.as_deref())?
             }
         };
         state_cl.invalidate_eval_caches_only();
@@ -1130,6 +1144,48 @@ pub async fn batch_delete_aliases(
     Ok(Json(BatchDeleteAliasesResponse {
         deleted_count,
         requested_count,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct BatchMoveAliasesFolderRequest {
+    #[serde(default)]
+    pub alias_ids: Vec<i64>,
+    #[serde(default)]
+    pub folder: String,
+}
+
+#[derive(Serialize)]
+pub struct BatchMoveFolderResponse {
+    pub updated_count: usize,
+    pub folder: String,
+    pub folders: Vec<String>,
+}
+
+pub async fn batch_move_aliases_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchMoveAliasesFolderRequest>,
+) -> ApiResult<Json<BatchMoveFolderResponse>> {
+    let ids = req.alias_ids;
+    let folder = normalize_folder_path(&req.folder);
+    let folder_cl = folder.clone();
+    let state_cl = state.clone();
+    let (updated_count, folders) = tokio::task::spawn_blocking(move || -> ApiResult<(usize, Vec<String>)> {
+        let mut cfg = state_cl
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let updated = cfg.set_aliases_folder_batch(&ids, &folder_cl)?;
+        let folders = cfg.list_alias_folders()?;
+        Ok((updated, folders))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(BatchMoveFolderResponse {
+        updated_count,
+        folder,
+        folders,
     }))
 }
 
@@ -1572,16 +1628,21 @@ pub struct CohortDto {
     pub membership_hash: String,
     pub member_count: usize,
     pub player_ids: Vec<u64>,
+    pub folder: String,
     pub created_at: i64,
+}
+
+fn parse_cohort_rule(rule_json: &str) -> Option<CohortRuleDto> {
+    if rule_json.trim().is_empty() || rule_json.trim() == "{}" {
+        None
+    } else {
+        serde_json::from_str(rule_json).ok()
+    }
 }
 
 fn cohort_record_to_dto(rec: CohortRecord) -> CohortDto {
     let player_ids: Vec<u64> = serde_json::from_str(&rec.members_json).unwrap_or_default();
-    let rule: Option<CohortRuleDto> = if rec.rule_json.trim().is_empty() || rec.rule_json.trim() == "{}" {
-        None
-    } else {
-        serde_json::from_str(&rec.rule_json).ok()
-    };
+    let rule = parse_cohort_rule(&rec.rule_json);
     CohortDto {
         cohort_id: rec.cohort_id,
         name: rec.name,
@@ -1590,29 +1651,67 @@ fn cohort_record_to_dto(rec: CohortRecord) -> CohortDto {
         membership_hash: rec.membership_hash,
         member_count: player_ids.len(),
         player_ids,
+        folder: rec.folder,
         created_at: rec.created_at,
     }
+}
+
+fn cohort_summary_to_dto(rec: CohortSummaryRecord) -> CohortDto {
+    let rule = parse_cohort_rule(&rec.rule_json);
+    CohortDto {
+        cohort_id: rec.cohort_id,
+        name: rec.name,
+        mode: rec.mode,
+        rule,
+        membership_hash: rec.membership_hash,
+        member_count: rec.member_count,
+        player_ids: Vec::new(),
+        folder: rec.folder,
+        created_at: rec.created_at,
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct ListCohortsQuery {
+    #[serde(default)]
+    pub include_members: bool,
 }
 
 #[derive(Serialize)]
 pub struct ListCohortsResponse {
     pub cohorts: Vec<CohortDto>,
+    #[serde(default)]
+    pub folders: Vec<String>,
 }
 
 pub async fn list_cohorts(
     State(state): State<Arc<AppState>>,
+    Query(q): Query<ListCohortsQuery>,
 ) -> ApiResult<Json<ListCohortsResponse>> {
     let (_p, db_arc) = state.active_db()?;
-    let cohorts = tokio::task::spawn_blocking(move || -> ApiResult<Vec<CohortDto>> {
+    let include_members = q.include_members;
+    let (cohorts, folders) = tokio::task::spawn_blocking(move || -> ApiResult<(Vec<CohortDto>, Vec<String>)> {
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        Ok(db.list_cohorts()?.into_iter().map(cohort_record_to_dto).collect())
+        let cohorts = if include_members {
+            db.list_cohorts()?
+                .into_iter()
+                .map(cohort_record_to_dto)
+                .collect()
+        } else {
+            db.list_cohort_summaries()?
+                .into_iter()
+                .map(cohort_summary_to_dto)
+                .collect()
+        };
+        let folders = db.list_cohort_folders()?;
+        Ok((cohorts, folders))
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(ListCohortsResponse { cohorts }))
+    Ok(Json(ListCohortsResponse { cohorts, folders }))
 }
 
 #[derive(Deserialize)]
@@ -1624,6 +1723,8 @@ pub struct CreateCohortRequest {
     pub player_ids: Vec<u64>,
     #[serde(default)]
     pub rule: Option<CohortRuleDto>,
+    #[serde(default)]
+    pub folder: Option<String>,
 }
 
 fn default_explicit_mode() -> String {
@@ -1784,19 +1885,28 @@ pub async fn create_cohort(
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
 
+        let folder_req = req.folder.clone();
         let rec = if let Some(existing) = db.get_cohort_by_name(&name)? {
-            db.update_cohort(
+            db.update_cohort_in_folder(
                 existing.cohort_id,
                 &name,
                 &mode,
                 &rule_json,
                 &membership_hash,
                 &members_json,
+                folder_req.as_deref(),
             )?;
             db.get_cohort(existing.cohort_id)?
                 .ok_or_else(|| ApiError::internal("cohort disappeared after update"))?
         } else {
-            db.create_cohort(&name, &mode, &rule_json, &membership_hash, &members_json)?
+            db.create_cohort_in_folder(
+                &name,
+                &mode,
+                &rule_json,
+                &membership_hash,
+                &members_json,
+                folder_req.as_deref().unwrap_or(""),
+            )?
         };
         Ok(cohort_record_to_dto(rec))
     })
@@ -1827,6 +1937,74 @@ pub async fn delete_cohort(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(DeleteCohortResponse { deleted, cohort_id }))
+}
+
+#[derive(Deserialize)]
+pub struct BatchDeleteCohortsRequest {
+    #[serde(default)]
+    pub cohort_ids: Vec<i64>,
+}
+
+#[derive(Serialize)]
+pub struct BatchDeleteCohortsResponse {
+    pub deleted_count: usize,
+    pub requested_count: usize,
+}
+
+pub async fn batch_delete_cohorts(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchDeleteCohortsRequest>,
+) -> ApiResult<Json<BatchDeleteCohortsResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let requested_count = req.cohort_ids.len();
+    let ids = req.cohort_ids;
+    let deleted_count = tokio::task::spawn_blocking(move || -> ApiResult<usize> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        Ok(db.delete_cohorts_batch(&ids)?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(BatchDeleteCohortsResponse {
+        deleted_count,
+        requested_count,
+    }))
+}
+
+#[derive(Deserialize)]
+pub struct BatchMoveCohortsFolderRequest {
+    #[serde(default)]
+    pub cohort_ids: Vec<i64>,
+    #[serde(default)]
+    pub folder: String,
+}
+
+pub async fn batch_move_cohorts_folder(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<BatchMoveCohortsFolderRequest>,
+) -> ApiResult<Json<BatchMoveFolderResponse>> {
+    let (_p, db_arc) = state.active_db()?;
+    let ids = req.cohort_ids;
+    let folder = normalize_folder_path(&req.folder);
+    let folder_cl = folder.clone();
+    let (updated_count, folders) = tokio::task::spawn_blocking(move || -> ApiResult<(usize, Vec<String>)> {
+        let mut db = db_arc
+            .write()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let updated = db.set_cohorts_folder_batch(&ids, &folder_cl)?;
+        let folders = db.list_cohort_folders()?;
+        Ok((updated, folders))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+
+    Ok(Json(BatchMoveFolderResponse {
+        updated_count,
+        folder,
+        folders,
+    }))
 }
 
 // ============================================================================

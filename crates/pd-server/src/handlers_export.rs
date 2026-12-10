@@ -193,6 +193,8 @@ enum ExportPlan {
         subject_label: String,
         source_mode: ExportSourceMode,
         has_vychitka_evals: bool,
+        db_path: PathBuf,
+        db_arc: Arc<std::sync::RwLock<Database>>,
     },
     Cabinet {
         items: Vec<CabinetMatchItem>,
@@ -206,6 +208,13 @@ impl ExportPlan {
         match self {
             Self::Db { items, .. } => items.len() as u64,
             Self::Cabinet { items, .. } => items.len() as u64,
+        }
+    }
+
+    fn db_path(&self) -> Option<&PathBuf> {
+        match self {
+            Self::Db { db_path, .. } => Some(db_path),
+            Self::Cabinet { .. } => None,
         }
     }
 
@@ -604,7 +613,8 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
         });
     }
 
-    let (_p, db_arc) = state.active_db()?;
+    let (db_path, db_arc) = state.active_db()?;
+    let db_arc_for_plan = Arc::clone(&db_arc);
     let db = db_arc
         .read()
         .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -671,6 +681,8 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
             subject_label,
             source_mode: mode,
             has_vychitka_evals,
+            db_path,
+            db_arc: db_arc_for_plan,
         });
     }
 
@@ -682,6 +694,8 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
             subject_label,
             source_mode: mode,
             has_vychitka_evals,
+            db_path,
+            db_arc: db_arc_for_plan,
         });
     }
 
@@ -698,6 +712,8 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
                 subject_label,
                 source_mode: mode,
                 has_vychitka_evals,
+                db_path,
+                db_arc: db_arc_for_plan,
             });
         }
         Some(matcher)
@@ -838,6 +854,8 @@ fn build_export_plan(state: &AppState, req: &ExportHandsFilterRequest) -> ApiRes
         subject_label,
         source_mode: mode,
         has_vychitka_evals,
+        db_path,
+        db_arc: db_arc_for_plan,
     })
 }
 
@@ -883,7 +901,7 @@ struct WriteStats {
 
 fn stream_write_export<W, FProgress>(
     writer: W,
-    state: &AppState,
+    _state: &AppState,
     plan: &ExportPlan,
     hh_opts: ExportHhOptions,
     output_mode: ExportOutputMode,
@@ -1017,10 +1035,7 @@ where
                 }
             }
         }
-        ExportPlan::Db { items, .. } => {
-            let (_p, db_arc) = state
-                .active_db()
-                .map_err(|_| "нет открытой базы данных".to_string())?;
+        ExportPlan::Db { items, db_arc, .. } => {
             // Batch read lock in chunks of 256 hands so UI readers are never blocked for long.
             let mut pos = 0usize;
             while pos < items.len() {
@@ -1197,7 +1212,9 @@ pub async fn start_hands_export(
         ));
     }
 
-    let job = state.export_jobs.create_job(total_matched, clean_target_str);
+    let job = state
+        .export_jobs
+        .create_job(total_matched, clean_target_str, plan.db_path().cloned());
     let initial = job.snapshot();
     let job_bg = Arc::clone(&job);
     let state_bg = Arc::clone(&state);

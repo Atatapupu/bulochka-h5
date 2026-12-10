@@ -20,7 +20,7 @@ pub use config_store::{
     SETTING_HERO_NICK_PRESETS, SETTING_IMPORT_RENAME_HERO_ENABLED,
     SETTING_IMPORT_RENAME_HERO_NICK, SETTING_LAST_DB_PATH, SETTING_LAST_SUBJECT_BY_DB,
     SETTING_RECENT_DBS, SETTING_RESEARCH_PRESET_FOLDERS, SETTING_RESEARCH_SPOT_FOLDERS,
-    SETTING_SIZING_BUCKETS, SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN,
+    SETTING_ALIAS_FOLDERS, SETTING_SIZING_BUCKETS, SETTING_AUTO_IMPORT_CONFIG, SETTING_AUTO_IMPORT_SEEN,
     SETTING_UI_LANGUAGE, SETTING_UI_PREFS, SETTING_UI_THEME,
 };
 pub use dedup::{
@@ -33,7 +33,7 @@ pub use meta::{
     read_legacy_study_data_from_inactive_db, read_player_names_from_inactive_db, AliasRecord,
     BulochkaBadgeRecord, BulochkaHandAskRecord,
     BulochkaHandEvalRecord, BulochkaLocalBadgeRow, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
-    BulochkaUploadRecord, CohortRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
+    BulochkaUploadRecord, CohortRecord, CohortSummaryRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
     LegacyStudyDbPayload, MetaStore, PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta,
     PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord, PlayerSummaryRow, PopupRecord,
     QuarantineRecord, ResearchRunRecord, TournamentSummaryRecord, UploadRecord,
@@ -4752,6 +4752,20 @@ impl Database {
             .create_cohort(name, mode, rule_json, membership_hash, members_json)
     }
 
+    pub fn create_cohort_in_folder(
+        &mut self,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: &str,
+    ) -> Result<CohortRecord> {
+        self.require_writable()?;
+        self.meta
+            .create_cohort_in_folder(name, mode, rule_json, membership_hash, members_json, folder)
+    }
+
     pub fn get_cohort(&self, cohort_id: i64) -> Result<Option<CohortRecord>> {
         self.meta.get_cohort(cohort_id)
     }
@@ -4762,6 +4776,10 @@ impl Database {
 
     pub fn list_cohorts(&self) -> Result<Vec<CohortRecord>> {
         self.meta.list_cohorts()
+    }
+
+    pub fn list_cohort_summaries(&self) -> Result<Vec<CohortSummaryRecord>> {
+        self.meta.list_cohort_summaries()
     }
 
     pub fn update_cohort(
@@ -4778,9 +4796,61 @@ impl Database {
             .update_cohort(cohort_id, name, mode, rule_json, membership_hash, members_json)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cohort_in_folder(
+        &mut self,
+        cohort_id: i64,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: Option<&str>,
+    ) -> Result<bool> {
+        self.require_writable()?;
+        self.meta.update_cohort_in_folder(
+            cohort_id,
+            name,
+            mode,
+            rule_json,
+            membership_hash,
+            members_json,
+            folder,
+        )
+    }
+
     pub fn delete_cohort(&mut self, cohort_id: i64) -> Result<bool> {
         self.require_writable()?;
         self.meta.delete_cohort(cohort_id)
+    }
+
+    pub fn delete_cohorts_batch(&mut self, cohort_ids: &[i64]) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.delete_cohorts_batch(cohort_ids)
+    }
+
+    pub fn set_cohorts_folder_batch(&mut self, cohort_ids: &[i64], folder: &str) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.set_cohorts_folder_batch(cohort_ids, folder)
+    }
+
+    pub fn list_cohort_folders(&self) -> Result<Vec<String>> {
+        self.meta.list_cohort_folders()
+    }
+
+    pub fn create_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.create_cohort_folder(folder)
+    }
+
+    pub fn rename_cohort_folder(&self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.rename_cohort_folder(old_folder, new_folder)
+    }
+
+    pub fn delete_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.require_writable()?;
+        self.meta.delete_cohort_folder(folder)
     }
 
     // -------------------------------------------------------------------------
@@ -5346,6 +5416,15 @@ impl Database {
     ) -> Result<HashMap<u64, BulochkaHandEvalRecord>> {
         self.meta
             .get_bulochka_hand_evals_for_uids(hand_uids, hero_player_ids)
+    }
+
+    pub fn get_bulochka_hand_evals_all_for_uids(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<HashMap<u64, Vec<BulochkaHandEvalRecord>>> {
+        self.meta
+            .get_bulochka_hand_evals_all_for_uids(hand_uids, hero_player_ids)
     }
 
     pub fn list_bulochka_single_eval_hands(

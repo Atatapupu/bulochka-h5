@@ -2922,6 +2922,8 @@ pub struct PortableResearchPresetEntry {
 pub struct PortableAliasEntry {
     pub name: String,
     pub members_json: String,
+    #[serde(default)]
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3298,6 +3300,7 @@ pub(crate) fn build_portable_pack(
                     .map(|a| PortableAliasEntry {
                         name: a.name,
                         members_json: a.members_json,
+                        folder: a.folder,
                     })
                     .collect()
             } else {
@@ -4333,6 +4336,8 @@ pub(crate) fn apply_portable_pack(
                 } else {
                     al.members_json.as_str()
                 };
+                let clean_folder = pd_storage::normalize_folder_path(&al.folder);
+                let folder_opt = (!clean_folder.is_empty()).then_some(clean_folder.as_str());
                 if let Some(ex) = cfg.get_alias_by_name(&clean_name)? {
                     if json_values_equal(&ex.members_json, mj)
                         && req.popup_conflict_policy != PopupConflictPolicy::Overwrite
@@ -4342,7 +4347,7 @@ pub(crate) fn apply_portable_pack(
                     }
                     match req.popup_conflict_policy {
                         PopupConflictPolicy::Overwrite => {
-                            cfg.upsert_alias(&ex.name, mj)?;
+                            cfg.upsert_alias_with_folder(&ex.name, mj, folder_opt)?;
                             aliases_imported += 1;
                         }
                         PopupConflictPolicy::Skip => {
@@ -4356,13 +4361,13 @@ pub(crate) fn apply_portable_pack(
                                 idx += 1;
                                 cand = format!("{clean_name} ({idx})");
                             }
-                            cfg.upsert_alias(&cand, mj)?;
+                            cfg.upsert_alias_with_folder(&cand, mj, folder_opt)?;
                             aliases_imported += 1;
                             aliases_renamed += 1;
                         }
                     }
                 } else {
-                    cfg.upsert_alias(&clean_name, mj)?;
+                    cfg.upsert_alias_with_folder(&clean_name, mj, folder_opt)?;
                     aliases_imported += 1;
                 }
             }

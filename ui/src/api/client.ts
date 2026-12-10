@@ -472,9 +472,9 @@ export const api = {
       signal,
     }),
 
-  listAliases: () => requestJson<{ aliases: AliasDto[] }>('/api/aliases'),
+  listAliases: () => requestJson<{ aliases: AliasDto[]; folders?: string[] }>('/api/aliases'),
 
-  saveAlias: (payload: { alias_id?: number; name: string; members: AliasMemberDto[] }) =>
+  saveAlias: (payload: { alias_id?: number; name: string; folder?: string; members: AliasMemberDto[] }) =>
     requestJson<AliasDto>('/api/aliases', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -491,6 +491,12 @@ export const api = {
       body: JSON.stringify({ alias_ids: aliasIds }),
     }),
 
+  batchMoveAliasesFolder: (aliasIds: number[], folder: string) =>
+    requestJson<{ updated_count: number; folder: string; folders: string[] }>('/api/aliases/batch-folder', {
+      method: 'POST',
+      body: JSON.stringify({ alias_ids: aliasIds, folder }),
+    }),
+
   scanH2nAliases: (configPath?: string) =>
     requestJson<ScanH2nAliasesResponse>('/api/aliases/scan-h2n', {
       method: 'POST',
@@ -503,11 +509,15 @@ export const api = {
       body: JSON.stringify({ config_path: configPath, alias_names: aliasNames }),
     }),
 
-  listCohorts: () => requestJson<{ cohorts: CohortDto[] }>('/api/cohorts'),
+  listCohorts: (includeMembers = false) =>
+    requestJson<{ cohorts: CohortDto[]; folders?: string[] }>(
+      `/api/cohorts${includeMembers ? '?include_members=true' : ''}`
+    ),
 
   createCohort: (payload: {
     name: string;
     mode: 'explicit' | 'dynamic';
+    folder?: string;
     player_ids?: number[];
     rule?: CohortRule | null;
   }) =>
@@ -519,6 +529,18 @@ export const api = {
   deleteCohort: (cohortId: number) =>
     requestJson<{ deleted: boolean; cohort_id: number }>(`/api/cohorts/${cohortId}`, {
       method: 'DELETE',
+    }),
+
+  batchDeleteCohorts: (cohortIds: number[]) =>
+    requestJson<{ deleted_count: number; requested_count: number }>('/api/cohorts/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ cohort_ids: cohortIds }),
+    }),
+
+  batchMoveCohortsFolder: (cohortIds: number[], folder: string) =>
+    requestJson<{ updated_count: number; folder: string; folders: string[] }>('/api/cohorts/batch-folder', {
+      method: 'POST',
+      body: JSON.stringify({ cohort_ids: cohortIds, folder }),
     }),
 
   /* 4. H2N3 Config Scanner & Importer */

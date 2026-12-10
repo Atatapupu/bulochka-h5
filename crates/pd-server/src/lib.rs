@@ -494,6 +494,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/aliases/batch-delete",
             post(handlers_players::batch_delete_aliases),
         )
+        .route(
+            "/aliases/batch-folder",
+            post(handlers_players::batch_move_aliases_folder),
+        )
         .route("/aliases/scan-h2n", post(handlers_players::scan_h2n_aliases))
         .route("/aliases/import-h2n", post(handlers_players::import_h2n_aliases))
         .route(
@@ -501,6 +505,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handlers_players::list_cohorts).post(handlers_players::create_cohort),
         )
         .route("/cohorts/{id}", delete(handlers_players::delete_cohort))
+        .route(
+            "/cohorts/batch-delete",
+            post(handlers_players::batch_delete_cohorts),
+        )
+        .route(
+            "/cohorts/batch-folder",
+            post(handlers_players::batch_move_cohorts_folder),
+        )
         // H2N3 Config Scanner & Importer (shared GlobalConfigStore)
         .route(
             "/h2n/scan",

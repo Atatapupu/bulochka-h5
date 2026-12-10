@@ -22,7 +22,8 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -722,47 +723,73 @@ setlocal DisableDelayedExpansion
 set /a TRIES=0
 :wait_exit
 tasklist /FI "PID eq %PD_WAIT_PID%" /FO CSV /NH 2>nul | findstr /C:",\"%PD_WAIT_PID%\"," >nul
-if errorlevel 1 goto run_msi
+if errorlevel 1 goto wait_settle
 set /a TRIES+=1
-if %TRIES% GEQ 20 goto run_msi
+if %TRIES% GEQ 30 goto wait_settle
 ping -n 2 127.0.0.1 >nul
 goto wait_exit
+:wait_settle
+ping -n 2 127.0.0.1 >nul
+set /a LOCK_TRIES=0
 :run_msi
 msiexec.exe /i "%PD_MSI_PATH%" /qb REBOOT=ReallySuppress /l*v "%PD_UPDATE_LOG%"
 set "MSI_RC=%ERRORLEVEL%"
 if "%MSI_RC%"=="0" goto relaunch
-if "%MSI_RC%"=="3010" goto relaunch
+if "%MSI_RC%"=="1618" goto retry_lock
+if "%MSI_RC%"=="3010" goto cleanup
 if "%MSI_RC%"=="1602" goto cleanup
+if "%MSI_RC%"=="1638" goto cleanup
 msiexec.exe /i "%PD_MSI_PATH%"
 set "MSI_RC=%ERRORLEVEL%"
 if "%MSI_RC%"=="0" goto relaunch
-if "%MSI_RC%"=="3010" goto relaunch
+goto cleanup
+:retry_lock
+set /a LOCK_TRIES+=1
+if %LOCK_TRIES% GEQ 3 goto fallback_ui
+ping -n 4 127.0.0.1 >nul
+goto run_msi
+:fallback_ui
+msiexec.exe /i "%PD_MSI_PATH%"
+set "MSI_RC=%ERRORLEVEL%"
+if "%MSI_RC%"=="0" goto relaunch
 goto cleanup
 :relaunch
-if not exist "%PD_RELAUNCH_EXE%" goto relaunch_reg
-start "" "%PD_RELAUNCH_EXE%"
-goto cleanup
-:relaunch_reg
+set "PD_TARGET_EXE="
 set "PD_REG_DIR="
 for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Hand2Note5\Installer" /v InstallFolder 2^>nul ^| find /I "InstallFolder"') do set "PD_REG_DIR=%%B"
-if not defined PD_REG_DIR goto relaunch_fallback_1
-if not exist "%PD_REG_DIR%\Bulochka-h5.exe" goto relaunch_fallback_1
-start "" "%PD_REG_DIR%\Bulochka-h5.exe"
-goto cleanup
-:relaunch_fallback_1
-if not exist "%LOCALAPPDATA%\Programs\Bulochka-h5\Bulochka-h5.exe" goto relaunch_fallback_2
-start "" "%LOCALAPPDATA%\Programs\Bulochka-h5\Bulochka-h5.exe"
-goto cleanup
-:relaunch_fallback_2
-if not exist "%LOCALAPPDATA%\Programs\Hand2Note 5\Bulochka-h5.exe" goto cleanup
-start "" "%LOCALAPPDATA%\Programs\Hand2Note 5\Bulochka-h5.exe"
+if defined PD_REG_DIR if exist "%PD_REG_DIR%\Bulochka-h5.exe" set "PD_TARGET_EXE=%PD_REG_DIR%\Bulochka-h5.exe"
+if not defined PD_TARGET_EXE if exist "%PD_RELAUNCH_EXE%" set "PD_TARGET_EXE=%PD_RELAUNCH_EXE%"
+if not defined PD_TARGET_EXE if exist "%LOCALAPPDATA%\Programs\Bulochka-h5\Bulochka-h5.exe" set "PD_TARGET_EXE=%LOCALAPPDATA%\Programs\Bulochka-h5\Bulochka-h5.exe"
+if not defined PD_TARGET_EXE if exist "%LOCALAPPDATA%\Programs\Hand2Note 5\Bulochka-h5.exe" set "PD_TARGET_EXE=%LOCALAPPDATA%\Programs\Hand2Note 5\Bulochka-h5.exe"
+if not defined PD_TARGET_EXE goto cleanup
+set "PD_TARGET_DIR="
+for %%I in ("%PD_TARGET_EXE%") do set "PD_TARGET_DIR=%%~dpI"
+set "PD_CMD_PATH="
+set "PD_WAIT_PID="
+set "PD_MSI_PATH="
+set "PD_RELAUNCH_EXE="
+set "PD_UPDATE_LOG="
+start "" /D "%PD_TARGET_DIR%" "%PD_TARGET_EXE%"
 :cleanup
 del /f /q "%~f0" >nul 2>&1
 "#;
 
-pub(crate) fn write_windows_update_relaunch_script(updates_dir: &Path) -> std::io::Result<PathBuf> {
+pub(crate) fn write_windows_update_relaunch_script(
+    updates_dir: &Path,
+    parent_pid: u32,
+) -> std::io::Result<PathBuf> {
     fs::create_dir_all(updates_dir)?;
-    let cmd_path = updates_dir.join("apply_update.cmd");
+    if let Ok(rd) = fs::read_dir(updates_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with("apply_update") && name.ends_with(".cmd") {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
+    }
+    let cmd_path = updates_dir.join(format!("apply_update_{parent_pid}.cmd"));
     let crlf = WINDOWS_UPDATE_RELAUNCH_CMD
         .replace("\r\n", "\n")
         .replace('\n', "\r\n");
@@ -785,18 +812,22 @@ pub(crate) fn spawn_windows_msi_update_with_relaunch(
 
     fs::create_dir_all(logs_dir)?;
     let log_path = logs_dir.join("msi_update.log");
-    let cmd_script_path = write_windows_update_relaunch_script(updates_dir)?;
+    let cmd_script_path = write_windows_update_relaunch_script(updates_dir, parent_pid)?;
 
     let comspec = std::env::var_os("COMSPEC")
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cmd.exe".into());
     Command::new(comspec)
-        .raw_arg("/D /C call \"%PD_CMD_PATH%\"")
+        .current_dir(updates_dir)
+        .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
         .env("PD_CMD_PATH", cmd_script_path.as_os_str())
         .env("PD_WAIT_PID", parent_pid.to_string())
         .env("PD_MSI_PATH", msi_path.as_os_str())
         .env("PD_RELAUNCH_EXE", relaunch_exe.as_os_str())
         .env("PD_UPDATE_LOG", log_path.as_os_str())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
         .spawn()?;
     Ok(())
@@ -819,6 +850,23 @@ pub(crate) fn schedule_desktop_exit_for_update(state: &Arc<AppState>, delay: Dur
 pub async fn launch_installer(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<UpdateStatusDto>> {
+    if state
+        .update_launch_in_progress
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(ApiError::conflict(
+            "Обновление уже запускается — дождитесь закрытия окна.",
+        ));
+    }
+    struct UpdateLaunchResetGuard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for UpdateLaunchResetGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let mut launch_guard = Some(UpdateLaunchResetGuard(&state.update_launch_in_progress));
+
     let (msi_path, manifest) = {
         let guard = state
             .updater
@@ -872,6 +920,7 @@ pub async fn launch_installer(
                 )
                 .map_err(|e| ApiError::internal(format!("failed to launch updater helper: {e}")))?;
                 schedule_desktop_exit_for_update(&state, Duration::from_millis(350));
+                std::mem::forget(launch_guard.take());
             } else {
                 Command::new("msiexec.exe")
                     .arg("/i")
@@ -879,6 +928,7 @@ pub async fn launch_installer(
                     .spawn()
                     .map_err(|e| ApiError::internal(format!("failed to launch msiexec.exe: {e}")))?;
                 schedule_desktop_exit_for_update(&state, Duration::from_millis(350));
+                std::mem::forget(launch_guard.take());
             }
         } else {
             Command::new("msiexec.exe")
@@ -895,6 +945,7 @@ pub async fn launch_installer(
         ));
     }
 
+    drop(launch_guard);
     get_status(State(state)).await
 }
 
@@ -1165,8 +1216,11 @@ mod tests {
             "%PD_UPDATE_LOG%",
             "REBOOT=ReallySuppress",
             "\"%MSI_RC%\"==\"0\"",
+            "\"%MSI_RC%\"==\"1618\"",
             "\"%MSI_RC%\"==\"3010\"",
             "\"%MSI_RC%\"==\"1602\"",
+            "\"%MSI_RC%\"==\"1638\"",
+            "start \"\" /D \"%PD_TARGET_DIR%\" \"%PD_TARGET_EXE%\"",
             "ping -n 2 127.0.0.1",
             "findstr /C:",
             "del /f /q \"%~f0\"",
@@ -1178,11 +1232,22 @@ mod tests {
         }
 
         let dir = std::env::temp_dir().join(format!(
-            "pd upd & тест_{}",
+            "pd upd & (тест)_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        let cmd_path = write_windows_update_relaunch_script(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        let stale_old = dir.join("apply_update.cmd");
+        let stale_pid = dir.join("apply_update_999999.cmd");
+        fs::write(&stale_old, b"stale").unwrap();
+        fs::write(&stale_pid, b"stale").unwrap();
+        let cmd_path = write_windows_update_relaunch_script(&dir, std::process::id()).unwrap();
+        assert_eq!(
+            cmd_path.file_name().and_then(|n| n.to_str()),
+            Some(format!("apply_update_{}.cmd", std::process::id()).as_str())
+        );
+        assert!(!stale_old.exists(), "stale apply_update.cmd should be cleaned");
+        assert!(!stale_pid.exists(), "stale apply_update_*.cmd should be cleaned");
         let written = fs::read_to_string(&cmd_path).unwrap();
         assert!(written.contains("\r\n"), "Windows .cmd script must use CRLF");
 
@@ -1191,7 +1256,7 @@ mod tests {
             use std::os::windows::process::CommandExt;
 
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            // Probe env-var Unicode/spaces/& preservation + exact PID matching against a short child process
+            // Probe env-var Unicode/spaces/&/() preservation + exact PID matching with /D /S /C
             let sleeper = Command::new("cmd.exe")
                 .args(["/D", "/C", "ping -n 2 127.0.0.1 >nul"])
                 .creation_flags(CREATE_NO_WINDOW)
@@ -1199,11 +1264,11 @@ mod tests {
                 .unwrap();
             let sleep_pid = sleeper.id();
 
-            let unicode_val = dir.join("Файл & v5.0.90.msi");
+            let unicode_val = dir.join("Файл (v5) & тест.msi");
             fs::write(&unicode_val, b"msi-placeholder").unwrap();
 
-            let test_cmd = dir.join("probe & тест.cmd");
-            let marker_out = dir.join("out & метка.txt");
+            let test_cmd = dir.join("probe (1) & тест.cmd");
+            let marker_out = dir.join("out (1) & метка.txt");
             let script_body = concat!(
                 "@echo off\r\n",
                 "chcp 65001 >nul\r\n",
@@ -1213,7 +1278,7 @@ mod tests {
                 "tasklist /FI \"PID eq %PD_WAIT_PID%\" /FO CSV /NH 2>nul | findstr /C:\",\\\"%PD_WAIT_PID%\\\",\" >nul\r\n",
                 "if errorlevel 1 goto done_wait\r\n",
                 "set /a TRIES+=1\r\n",
-                "if %TRIES% GEQ 15 goto done_wait\r\n",
+                "if %TRIES% GEQ 30 goto done_wait\r\n",
                 "ping -n 2 127.0.0.1 >nul\r\n",
                 "goto wait_exit\r\n",
                 ":done_wait\r\n",
@@ -1225,7 +1290,8 @@ mod tests {
 
             let t0 = std::time::Instant::now();
             let st = Command::new("cmd.exe")
-                .raw_arg("/D /C call \"%PD_CMD_PATH%\"")
+                .current_dir(&dir)
+                .raw_arg("/D /S /C \"\"%PD_CMD_PATH%\"\"")
                 .env("PD_CMD_PATH", test_cmd.as_os_str())
                 .env("PD_WAIT_PID", sleep_pid.to_string())
                 .env("PD_OUT_FILE", marker_out.as_os_str())

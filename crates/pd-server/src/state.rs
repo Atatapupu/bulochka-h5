@@ -605,6 +605,8 @@ pub struct AppState {
     pub auto_import: Arc<crate::handlers_auto_import::AutoImportRuntime>,
     /// Verified signed updates cache (`GET/POST /api/updates/*`).
     pub updater: Mutex<crate::updater::UpdaterState>,
+    /// Single-flight guard preventing concurrent `launch_installer` invocations.
+    pub update_launch_in_progress: AtomicBool,
     /// Last observed SQLite `PRAGMA data_version` on `global_config` (detects external writes from `pokerdesk.dll`).
     pub last_config_data_version: AtomicI64,
     /// Optional per-session bearer token required on `/api/*` (`None` in unit tests/CLI unless configured).
@@ -712,6 +714,7 @@ impl AppState {
             bulochka_backfill_running: AtomicBool::new(false),
             auto_import: Arc::new(crate::handlers_auto_import::AutoImportRuntime::default()),
             updater: Mutex::new(crate::updater::UpdaterState::default()),
+            update_launch_in_progress: AtomicBool::new(false),
             last_config_data_version: AtomicI64::new(initial_config_data_version),
             api_token: RwLock::new(None),
             bound_port: AtomicU16::new(0),
@@ -1557,21 +1560,23 @@ impl AppState {
             busy.extend(g.iter().cloned());
         }
         busy.extend(self.compact_jobs.running_db_paths());
+        busy.extend(self.export_jobs.running_db_paths());
 
         let mut evicted: Vec<Arc<RwLock<Database>>> = Vec::new();
         if let Ok(mut mgr) = self.db_mgr.write() {
             let current_active = mgr.active_path.clone();
             let remove_keys: Vec<PathBuf> = mgr
                 .databases
-                .keys()
-                .filter(|k| {
-                    !Self::same_db_path(k, keep_active)
+                .iter()
+                .filter(|(k, arc)| {
+                    Arc::strong_count(arc) <= 1
+                        && !Self::same_db_path(k, keep_active)
                         && !current_active
                             .as_deref()
                             .is_some_and(|a| Self::same_db_path(k, a))
                         && !busy.iter().any(|b| Self::same_db_path(b, k))
                 })
-                .cloned()
+                .map(|(k, _)| k.clone())
                 .collect();
             for k in remove_keys {
                 if let Some(arc) = mgr.databases.remove(&k) {
@@ -2489,6 +2494,7 @@ pub struct ExportJobHandle {
     pub job_id: String,
     pub started_at: Instant,
     pub cancel: Arc<AtomicBool>,
+    pub db_path: Option<PathBuf>,
     state: Mutex<ExportJobStatusDto>,
 }
 
@@ -2544,7 +2550,12 @@ impl ExportJobManager {
         }
     }
 
-    pub fn create_job(&self, total_matched: u64, output_path: String) -> Arc<ExportJobHandle> {
+    pub fn create_job(
+        &self,
+        total_matched: u64,
+        output_path: String,
+        db_path: Option<PathBuf>,
+    ) -> Arc<ExportJobHandle> {
         let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
         let job_id = format!("exp-{id_num}");
         let dto = ExportJobStatusDto {
@@ -2565,6 +2576,7 @@ impl ExportJobManager {
             job_id: job_id.clone(),
             started_at: Instant::now(),
             cancel: Arc::new(AtomicBool::new(false)),
+            db_path,
             state: Mutex::new(dto),
         });
         if let Ok(mut map) = self.jobs.write() {
@@ -2593,6 +2605,22 @@ impl ExportJobManager {
                 h.cancel.store(true, Ordering::Relaxed);
             }
         }
+    }
+
+    pub fn running_db_paths(&self) -> Vec<PathBuf> {
+        let Ok(map) = self.jobs.read() else {
+            return Vec::new();
+        };
+        map.values()
+            .filter_map(|h| {
+                let snap = h.snapshot();
+                if snap.status == "running" {
+                    h.db_path.as_ref().map(|p| AppState::normalize_db_path(p))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 

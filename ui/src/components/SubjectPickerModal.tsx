@@ -6,6 +6,7 @@ import { useI18n } from '../i18n';
 import { fmtInt, fmtPct, fmtSigned, roomLabel } from '../utils/format';
 import { ALIAS_ROOM_OPTIONS, AliasEditorModal } from './AliasEditorModal';
 import { AliasListPane } from './AliasListPane';
+import { CohortListPane } from './CohortListPane';
 import { H2nAliasImportModal } from './H2nAliasImportModal';
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
@@ -25,7 +26,9 @@ interface SubjectPickerModalProps {
   h2nConfigPath?: string;
   onChangeH2nConfigPath?: (next: string) => void;
   aliases: AliasDto[];
+  aliasFolders?: string[];
   cohorts: CohortDto[];
+  cohortFolders?: string[];
   onSelect: (info: ActiveSubjectInfo) => void;
   onDetachSubject?: (info: ActiveSubjectInfo) => void;
   onSubjectsChanged?: () => Promise<void>;
@@ -42,7 +45,9 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   h2nConfigPath = '',
   onChangeH2nConfigPath,
   aliases,
+  aliasFolders = [],
   cohorts,
+  cohortFolders = [],
   onSelect,
   onDetachSubject,
   onSubjectsChanged,
@@ -67,6 +72,9 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
   const activeAliasId = activeSubject?.spec.kind === 'alias' ? activeSubject.spec.alias_id : null;
   const activeAliasIdRef = useRef(activeAliasId);
   activeAliasIdRef.current = activeAliasId;
+  const activeCohortId = activeSubject?.spec.kind === 'cohort' ? activeSubject.spec.cohort_id : null;
+  const activeCohortIdRef = useRef(activeCohortId);
+  activeCohortIdRef.current = activeCohortId;
 
   // Reset search & smart initial tab on fresh open or DB switch
   useEffect(() => {
@@ -74,8 +82,14 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
       setQ('');
       setRoomFilter('');
       setOffset(0);
-      setTab(activeAliasIdRef.current != null ? 'aliases' : 'players');
-      setLoading(true);
+      const nextTab =
+        activeAliasIdRef.current != null
+          ? 'aliases'
+          : activeCohortIdRef.current != null
+            ? 'cohorts'
+            : 'players';
+      setTab(nextTab);
+      setLoading(nextTab === 'players');
     }
   }, [open, dbKey]);
 
@@ -89,19 +103,11 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
     onClose();
   };
 
-  const quickAliases = useMemo(() => {
-    return [...aliases].sort((a, b) => {
-      if (a.alias_id === activeAliasId) return -1;
-      if (b.alias_id === activeAliasId) return 1;
-      const ha = a.total_hands ?? 0;
-      const hb = b.total_hands ?? 0;
-      if (ha !== hb) return hb - ha;
-      return a.name.localeCompare(b.name);
-    });
-  }, [aliases, activeAliasId]);
-
   useEffect(() => {
-    if (!open) return;
+    if (!open || tab !== 'players') {
+      setLoading(false);
+      return;
+    }
     loadMoreAbortRef.current?.abort();
     setLoadingMore(false);
     setLoading(true);
@@ -139,7 +145,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
       ac.abort();
       loadMoreAbortRef.current?.abort();
     };
-  }, [open, dbKey, q, roomFilter]);
+  }, [open, tab, dbKey, q, roomFilter]);
 
   const handleLoadMore = async () => {
     if (loadingMore || players.length >= total) return;
@@ -190,17 +196,19 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
         title={tr('Выбрать активный субъект анализа', 'Select Active Subject')}
         headerExtra={
           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <button
-              type="button"
-              className="pd-btn sm"
-              onClick={() => {
-                setEditingAlias(null);
-                setAliasEditorOpen(true);
-              }}
-            >
-              <Plus size={13} />
-              {tr('Создать алиас', 'New Alias')}
-            </button>
+            {tab !== 'aliases' ? (
+              <button
+                type="button"
+                className="pd-btn sm"
+                onClick={() => {
+                  setEditingAlias(null);
+                  setAliasEditorOpen(true);
+                }}
+              >
+                <Plus size={13} />
+                {tr('Создать алиас', 'New Alias')}
+              </button>
+            ) : null}
             <button
               type="button"
               className="pd-btn sm gold"
@@ -220,50 +228,6 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
         }
       >
         <div className="form-grid" style={{ minHeight: 420, alignContent: 'start' }}>
-          {/* Quick-Access Saved Aliases Strip — 1 click to switch to any saved alias immediately! */}
-          {aliases.length > 0 ? (
-            <div className="alias-quick-bar">
-              <span className="alias-quick-label">
-                {tr('Алиасы:', 'Aliases:')}
-              </span>
-              <div className="alias-quick-pills">
-                {quickAliases.slice(0, 8).map((a) => {
-                  const isAct = a.alias_id === activeAliasId;
-                  return (
-                    <button
-                      key={a.alias_id}
-                      type="button"
-                      className={`alias-quick-pill ${isAct ? 'active' : ''}`}
-                      onClick={() => selectAlias(a)}
-                      title={
-                        a.members.length > 0
-                          ? a.members
-                              .slice(0, 6)
-                              .map((m) => (m.room ? `${m.player_name} (${roomLabel(m.room)})` : m.player_name))
-                              .join(', ')
-                          : a.name
-                      }
-                    >
-                      <span className="alias-quick-name">{a.name}</span>
-                      {a.total_hands != null && a.total_hands > 0 ? (
-                        <span className="alias-quick-hands num">{fmtInt(a.total_hands)}</span>
-                      ) : null}
-                    </button>
-                  );
-                })}
-                {aliases.length > 8 ? (
-                  <button
-                    type="button"
-                    className="alias-quick-pill more"
-                    onClick={() => setTab('aliases')}
-                  >
-                    {tr(`Все ${aliases.length} →`, `All ${aliases.length} →`)}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          ) : null}
-
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
             <div className="pd-seg">
               <button
@@ -271,7 +235,8 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
                 aria-pressed={tab === 'players'}
                 onClick={() => setTab('players')}
               >
-                {tr('Игроки', 'Players')} ({fmtInt(total)})
+                {tr('Игроки', 'Players')}
+                {total > 0 ? ` (${fmtInt(total)})` : ''}
               </button>
               <button
                 type="button"
@@ -437,8 +402,9 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
           {tab === 'aliases' ? (
             <AliasListPane
               aliases={aliases}
+              folders={aliasFolders}
               activeAliasId={activeAliasId}
-              maxHeight={360}
+              maxHeight={380}
               autoFocusSearch
               onSelectAlias={selectAlias}
               onEditAlias={(a) => {
@@ -467,66 +433,37 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
           ) : null}
 
           {tab === 'cohorts' ? (
-            <div style={{ display: 'grid', gap: 6, maxHeight: 400, overflowY: 'auto' }}>
-              {cohorts.map((c) => (
-                <div
-                  key={c.cohort_id}
-                  style={{
-                    display: 'grid',
-                    gridTemplateColumns: onDetachSubject ? 'minmax(0, 1fr) auto' : 'minmax(0, 1fr)',
-                    gap: 5,
-                    alignItems: 'center',
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="hlist-row"
-                    style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}
-                    onClick={() => {
-                      onSelect({
+            <CohortListPane
+              cohorts={cohorts}
+              folders={cohortFolders}
+              activeCohortId={activeCohortId}
+              maxHeight={380}
+              autoFocusSearch
+              emptyText={tr(
+                'Когорт пока нет. Создайте их во вкладке «Базы».',
+                'No cohorts yet. Create one in Databases.'
+              )}
+              onSelectCohort={(c) => {
+                onSelect({
+                  spec: { kind: 'cohort', cohort_id: c.cohort_id },
+                  label: c.name,
+                  kindLabel: tr('Когорта', 'Cohort'),
+                });
+                onClose();
+              }}
+              onDetachCohort={
+                onDetachSubject
+                  ? (c) =>
+                      onDetachSubject({
                         spec: { kind: 'cohort', cohort_id: c.cohort_id },
                         label: c.name,
                         kindLabel: tr('Когорта', 'Cohort'),
-                      });
-                      onClose();
-                    }}
-                  >
-                    <div className="hlist-meta">
-                      <b>{c.name}</b>
-                      <small>
-                        {c.mode === 'dynamic' ? tr('Динамическая', 'Dynamic') : tr('Вручную', 'Manual')} · {fmtInt(c.member_count)} {tr('игроков', 'players')}
-                      </small>
-                    </div>
-                    <span className="pd-badge gold">{tr('Выбрать', 'Select')}</span>
-                  </button>
-                  {onDetachSubject ? (
-                    <button
-                      type="button"
-                      className="pd-btn sm ghost icon-only"
-                      title={tr('Открыть попап когорты в отдельном окне', 'Open cohort popup in separate window')}
-                      aria-label={tr(`Открыть ${c.name} в новом окне`, `Pop out ${c.name}`)}
-                      onClick={() =>
-                        onDetachSubject({
-                          spec: { kind: 'cohort', cohort_id: c.cohort_id },
-                          label: c.name,
-                          kindLabel: tr('Когорта', 'Cohort'),
-                        })
-                      }
-                    >
-                      <ExternalLink size={13} />
-                    </button>
-                  ) : null}
-                </div>
-              ))}
-              {cohorts.length === 0 ? (
-                <div className="pd-empty">
-                  {tr(
-                    'Когорт пока нет. Создайте их во вкладке «Базы».',
-                    'No cohorts yet. Create one in Databases.'
-                  )}
-                </div>
-              ) : null}
-            </div>
+                      })
+                  : undefined
+              }
+              onChanged={onSubjectsChanged}
+              onNotify={(tone, msg) => onNotify?.(tone, msg)}
+            />
           ) : null}
         </div>
       </Modal>
@@ -548,6 +485,7 @@ export const SubjectPickerModal: React.FC<SubjectPickerModalProps> = ({
         onClose={() => setAliasEditorOpen(false)}
         dbKey={dbKey}
         editingAlias={editingAlias}
+        existingFolders={aliasFolders}
         allowSelectOnSave
         selectButtonLabel={tr('Сохранить и выбрать', 'Save & Select')}
         onNotify={onNotify}

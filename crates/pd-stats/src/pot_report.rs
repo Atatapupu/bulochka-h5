@@ -2221,6 +2221,53 @@ fn pot_poll_cancel(flag: &AtomicBool, cancel: Option<&(dyn Fn() -> bool + Sync)>
 
 /// Compute the native Rust «Банки, позиции и стеки» + «Быстрые фильтры» report in a single
 /// bounded-RAM parallel streaming pass over `db` (safe from 10K up to 500M+ hands).
+const LARGE_EXPLICIT_MEMBER_THRESHOLD: usize = 64;
+
+enum ExplicitMemberMatcher {
+    Unbounded(std::collections::HashSet<u64>),
+    Windowed(std::collections::HashMap<u64, Vec<(Option<i64>, Option<i64>)>>),
+}
+
+impl ExplicitMemberMatcher {
+    fn from_members(members: &[crate::AliasMember]) -> Self {
+        if members
+            .iter()
+            .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
+        {
+            Self::Unbounded(members.iter().map(|m| m.player_id).collect())
+        } else {
+            let mut map: std::collections::HashMap<u64, Vec<(Option<i64>, Option<i64>)>> =
+                std::collections::HashMap::new();
+            for m in members {
+                map.entry(m.player_id)
+                    .or_default()
+                    .push((m.min_timestamp_utc, m.max_timestamp_utc));
+            }
+            Self::Windowed(map)
+        }
+    }
+
+    #[inline]
+    fn contains_player(&self, player_id: u64) -> bool {
+        match self {
+            Self::Unbounded(set) => set.contains(&player_id),
+            Self::Windowed(map) => map.contains_key(&player_id),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, player_id: u64, timestamp_utc: i64) -> bool {
+        match self {
+            Self::Unbounded(set) => set.contains(&player_id),
+            Self::Windowed(map) => map.get(&player_id).is_some_and(|ranges| {
+                ranges.iter().any(|&(lo, hi)| {
+                    lo.is_none_or(|l| timestamp_utc >= l) && hi.is_none_or(|h| timestamp_utc <= h)
+                })
+            }),
+        }
+    }
+}
+
 pub fn compute_pot_report(
     db: &Database,
     subject: &Subject,
@@ -2362,6 +2409,7 @@ fn compute_pot_report_inner(
         && req_pf_flags == 0
         && subject.explicit_members().is_some_and(|ms| {
             !ms.is_empty()
+                && ms.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD
                 && ms
                     .iter()
                     .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
@@ -2421,11 +2469,17 @@ fn compute_pot_report_inner(
 
     let allin_mode = spec.filter.allin_mode;
 
-    let mut final_state: Box<ReportState> = match subject.explicit_members() {
-        Some(members) if members.is_empty() => {
+    let explicit_list = subject.explicit_members();
+    let large_matcher = explicit_list
+        .as_ref()
+        .filter(|ms| ms.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD)
+        .map(|ms| ExplicitMemberMatcher::from_members(ms));
+
+    let mut final_state: Box<ReportState> = match explicit_list {
+        Some(ref members) if members.is_empty() => {
             ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index)
         }
-        Some(members) => {
+        Some(members) if members.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD => {
             let mut seg_groups = Vec::new();
             for (seg_idx, seg) in db.segments().iter().enumerate() {
                 let hdr = seg.header();
@@ -2988,8 +3042,9 @@ fn compute_pot_report_inner(
             }
             total
         }
-        None => {
-            // RoomFilter / AllPlayers: bounded-RAM streaming scan over 4,096-rec player blocks,
+        _ => {
+            // RoomFilter / AllPlayers / large Cohort/Alias (> 64 members):
+            // bounded-RAM streaming scan over 4,096-rec player blocks,
             // batch-sorted by `hand_local_idx` before event decompression so each 256-hand
             // `event_block` is decompressed ONCE (eliminates 99% cache-miss thrashing on 270M DBs!).
             let matching_segs: Vec<(u32, _)> = db
@@ -3145,6 +3200,11 @@ fn compute_pot_report_inner(
                                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                         continue;
                                     }
+                                    if let Some(ref m) = large_matcher {
+                                        if !m.contains_player(raw_rec.player_id) {
+                                            continue;
+                                        }
+                                    }
                                     if req_pf_flags != 0
                                         && (raw_rec.preflop_flags & req_pf_flags) != req_pf_flags
                                     {
@@ -3154,6 +3214,11 @@ fn compute_pot_report_inner(
                                     else {
                                         continue;
                                     };
+                                    if let Some(ref m) = large_matcher {
+                                        if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
+                                            continue;
+                                        }
+                                    }
                                     if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
                                         continue;
                                     }
@@ -3886,7 +3951,7 @@ fn compute_mtt_entries_with_tombstones(
     let Some(members) = subject.explicit_members() else {
         return Ok(None);
     };
-    if members.is_empty() {
+    if members.is_empty() || members.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD {
         return Ok(None);
     }
 
@@ -4290,14 +4355,18 @@ fn collect_stage_base_stacks(
     let has_tombstones = !tombstoned.is_empty();
     let cancel_flag = AtomicBool::new(false);
 
-    if let Some(members) = subject.explicit_members() {
+    let explicit_list = subject.explicit_members();
+    if let Some(members) = explicit_list
+        .as_ref()
+        .filter(|ms| ms.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD)
+    {
         if impossible || members.is_empty() {
             return Ok(StageBaseStacks::ByPlayerTourney(std::collections::HashMap::new()));
         }
         let global_min_ts = filter.min_timestamp_utc;
         let global_max_ts = filter.max_timestamp_utc;
         let mut collect_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::with_capacity(members.len());
-        for m in &members {
+        for m in members {
             let exact_lo = match (global_min_ts, m.min_timestamp_utc) {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
@@ -5472,10 +5541,16 @@ where
 
     let allin_mode = spec.filter.allin_mode;
 
+    let explicit_list = subject.explicit_members();
+    let large_matcher = explicit_list
+        .as_ref()
+        .filter(|ms| ms.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD)
+        .map(|ms| ExplicitMemberMatcher::from_members(ms));
+
     let segs = db.segments();
-    let (mut ranked, exact_all_count): (Vec<RankedHandRef>, Option<u64>) = match subject.explicit_members() {
-        Some(members) if members.is_empty() => (Vec::new(), None),
-        Some(members) => {
+    let (mut ranked, exact_all_count): (Vec<RankedHandRef>, Option<u64>) = match explicit_list {
+        Some(ref members) if members.is_empty() => (Vec::new(), None),
+        Some(members) if members.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD => {
             let mut seg_groups = Vec::new();
             for (seg_idx, seg) in segs.iter().enumerate() {
                 let hdr = seg.header();
@@ -5708,8 +5783,9 @@ where
                     .map(|(v, total)| (v, Some(total)))
             })?
         }
-        None => {
-            // AllPlayers / RoomFilter: bounded-RAM streaming collect with exact total count,
+        _ => {
+            // AllPlayers / RoomFilter / large Cohort/Alias (> 64 members):
+            // bounded-RAM streaming collect with exact total count,
             // batch-sorted by `hand_local_idx` before event decompression so each 256-hand
             // `event_block` is decompressed ONCE!
             let matching_segs: Vec<(u32, _)> = segs
@@ -5869,6 +5945,11 @@ where
                                     if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                                         continue;
                                     }
+                                    if let Some(ref m) = large_matcher {
+                                        if !m.contains_player(raw_rec.player_id) {
+                                            continue;
+                                        }
+                                    }
                                     if req_pf_flags != 0
                                         && (raw_rec.preflop_flags & req_pf_flags) != req_pf_flags
                                     {
@@ -5878,6 +5959,11 @@ where
                                     else {
                                         continue;
                                     };
+                                    if let Some(ref m) = large_matcher {
+                                        if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
+                                            continue;
+                                        }
+                                    }
                                     if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
                                         continue;
                                     }
@@ -6181,6 +6267,8 @@ pub fn collect_tournament_hands(
         row: PotTopHand,
     }
 
+    let large_matcher = (members.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD)
+        .then(|| ExplicitMemberMatcher::from_members(&members));
     let mut seg_groups = Vec::new();
     for seg in db.segments() {
         let hdr = seg.header();
@@ -6193,24 +6281,28 @@ pub fn collect_tournament_hands(
         if room_bit != 0 && hdr.room_mask != 0 && (hdr.room_mask & room_bit) == 0 {
             continue;
         }
-        let mut seg_members = Vec::new();
-        for m in &members {
-            if let Some(lo) = m.min_timestamp_utc {
-                if hdr.max_timestamp_utc < lo {
-                    continue;
+        if large_matcher.is_some() {
+            seg_groups.push((seg, Vec::new()));
+        } else {
+            let mut seg_members = Vec::new();
+            for m in &members {
+                if let Some(lo) = m.min_timestamp_utc {
+                    if hdr.max_timestamp_utc < lo {
+                        continue;
+                    }
+                }
+                if let Some(hi) = m.max_timestamp_utc {
+                    if hdr.min_timestamp_utc > hi {
+                        continue;
+                    }
+                }
+                if seg.player_csr_entry(m.player_id).is_some() {
+                    seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
                 }
             }
-            if let Some(hi) = m.max_timestamp_utc {
-                if hdr.min_timestamp_utc > hi {
-                    continue;
-                }
+            if !seg_members.is_empty() {
+                seg_groups.push((seg, seg_members));
             }
-            if seg.player_csr_entry(m.player_id).is_some() {
-                seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
-            }
-        }
-        if !seg_members.is_empty() {
-            seg_groups.push((seg, seg_members));
         }
     }
     if seg_groups.is_empty() {
@@ -6219,39 +6311,72 @@ pub fn collect_tournament_hands(
 
     let mut items: Vec<CollectedItem> = Vec::new();
     let mut ev_buf = Vec::<EventV2Rec>::new();
+    let mut blk_buf = Vec::<PlayerHandRec>::with_capacity(4096);
     for (seg, seg_members) in seg_groups {
         let hands = seg.hands();
-        let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
-            &seg_members,
-            0,
-            false,
-            None,
-            |raw_rec, min_ts, max_ts| {
-                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                    return false;
+        let mut recs = if let Some(ref matcher) = large_matcher {
+            let mut streamed = Vec::new();
+            seg.for_each_player_block_into_cancellable(None, &mut blk_buf, |blk| {
+                for &raw_rec in blk {
+                    if !matcher.contains_player(raw_rec.player_id) {
+                        continue;
+                    }
+                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                        continue;
+                    }
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        continue;
+                    };
+                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                        continue;
+                    }
+                    if hand.room_id != room_id
+                        || seg.tournament_hash(raw_rec.hand_local_idx) != tournament_hash
+                    {
+                        continue;
+                    }
+                    if !matcher.matches(raw_rec.player_id, hand.timestamp_utc) {
+                        continue;
+                    }
+                    streamed.push(raw_rec);
                 }
-                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                    return false;
-                };
-                if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                    return false;
-                }
-                if hand.room_id != room_id || seg.tournament_hash(raw_rec.hand_local_idx) != tournament_hash {
-                    return false;
-                }
-                if let Some(lo) = min_ts {
-                    if hand.timestamp_utc < lo {
+            })?;
+            streamed
+        } else {
+            seg.read_multi_player_hands_ephemeral_cancellable(
+                &seg_members,
+                0,
+                false,
+                None,
+                |raw_rec, min_ts, max_ts| {
+                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
                         return false;
                     }
-                }
-                if let Some(hi) = max_ts {
-                    if hand.timestamp_utc > hi {
+                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                        return false;
+                    };
+                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
                         return false;
                     }
-                }
-                true
-            },
-        )?;
+                    if hand.room_id != room_id
+                        || seg.tournament_hash(raw_rec.hand_local_idx) != tournament_hash
+                    {
+                        return false;
+                    }
+                    if let Some(lo) = min_ts {
+                        if hand.timestamp_utc < lo {
+                            return false;
+                        }
+                    }
+                    if let Some(hi) = max_ts {
+                        if hand.timestamp_utc > hi {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            )?
+        };
         if recs.is_empty() {
             continue;
         }
@@ -8485,6 +8610,167 @@ mod tests {
         assert_eq!(rep_all_deep.matched_hands, 3);
         let page_all_deep = query_pot_report_hands(&db, &Subject::AllPlayers, &spec_all_deep, None, PotHandsSort::DateDesc, 0, 20).unwrap();
         assert_eq!(page_all_deep.total_count, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5091_large_cohort_streaming_parity_and_mtt_guard() {
+        let dir = std::env::temp_dir().join(format!("pd_v5091_large_cohort_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb: Units = 10_000;
+        let mk_player = |hid: &str, tid: &str, ts: i64, hero_name: &str| {
+            let raw = RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: hid.to_string(),
+                tournament_id: Some(tid.to_string()),
+                table_name: "T1".to_string(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Pko,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 2500,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(bb + bb / 2),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: hero_name.into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: true,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::parse_tokens("As Kd"),
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "VillainOut".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        hole_cards: HoleCards::EMPTY,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb),
+                ],
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Poker Hand #{hid}"),
+            };
+            canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        let hands = vec![
+            mk_player("lc1", "9001", 1_700_000_100, "Alice"),
+            mk_player("lc2", "9001", 1_700_000_200, "Alice"),
+            mk_player("lc3", "9001", 1_700_000_300, "Bob"),
+            mk_player("lc4", "9002", 1_700_000_400, "Bob"),
+        ];
+        db.ingest_hands("large_cohort.txt", hands, vec![]).unwrap();
+        let alice_id = db.resolve_player_id(Room::GGPoker, "Alice").unwrap().unwrap();
+        let bob_id = db.resolve_player_id(Room::GGPoker, "Bob").unwrap().unwrap();
+
+        let small = Subject::Cohort {
+            name: Some("Small".into()),
+            player_ids: vec![alice_id, bob_id],
+        };
+        let mut big_ids = vec![alice_id, bob_id];
+        big_ids.extend(9_000_001u64..=9_000_070u64);
+        let large = Subject::Cohort {
+            name: Some("Large72".into()),
+            player_ids: big_ids,
+        };
+
+        let (rep_small, _) =
+            compute_pot_report_with_index(&db, &small, "Small", &PotReportSpec::default(), None)
+                .unwrap();
+        let (rep_large, _) =
+            compute_pot_report_with_index(&db, &large, "Large", &PotReportSpec::default(), None)
+                .unwrap();
+        assert_eq!(rep_small.matched_hands, 4);
+        assert_eq!(rep_large.matched_hands, rep_small.matched_hands);
+        assert!(rep_small.mtt_entries.is_some());
+        assert!(
+            rep_large.mtt_entries.is_none(),
+            "large cohort (>64) must skip OOM-prone mtt_stubs aggregation"
+        );
+        assert!(compute_mtt_entries(&db, &large, &QueryFilter::default()).unwrap().is_none());
+
+        let page_small = query_pot_report_hands(
+            &db,
+            &small,
+            &PotReportSpec::default(),
+            None,
+            PotHandsSort::DateDesc,
+            0,
+            20,
+        )
+        .unwrap();
+        let page_large = query_pot_report_hands(
+            &db,
+            &large,
+            &PotReportSpec::default(),
+            None,
+            PotHandsSort::DateDesc,
+            0,
+            20,
+        )
+        .unwrap();
+        assert_eq!(page_large.total_count, 4);
+        assert_eq!(
+            page_large.items.iter().map(|i| i.hand_uid).collect::<Vec<_>>(),
+            page_small.items.iter().map(|i| i.hand_uid).collect::<Vec<_>>()
+        );
+
+        let stage_spec = PotReportSpec {
+            min_stage_x: Some(0.5),
+            max_stage_x: Some(2.0),
+            ..PotReportSpec::default()
+        };
+        let (rep_stage_small, _) =
+            compute_pot_report_with_index(&db, &small, "Small", &stage_spec, None).unwrap();
+        let (rep_stage_large, _) =
+            compute_pot_report_with_index(&db, &large, "Large", &stage_spec, None).unwrap();
+        assert_eq!(rep_stage_large.matched_hands, rep_stage_small.matched_hands);
+
+        let th_9001 = db.segments()[0].tournament_hash(0);
+        let tourney_small =
+            collect_tournament_hands(&db, &small, Room::GGPoker as u8, th_9001, 50).unwrap();
+        let tourney_large =
+            collect_tournament_hands(&db, &large, Room::GGPoker as u8, th_9001, 50).unwrap();
+        assert_eq!(tourney_large.len(), 3);
+        assert_eq!(
+            tourney_large.iter().map(|i| i.hand_uid).collect::<Vec<_>>(),
+            tourney_small.iter().map(|i| i.hand_uid).collect::<Vec<_>>()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

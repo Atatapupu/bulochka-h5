@@ -968,7 +968,8 @@ pub fn build_spin_analytics_report_cancellable<F: Fn() -> bool + Sync>(
         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
     }
     let t0 = Instant::now();
-    let is_pool_mode = matches!(subject, Subject::AllPlayers | Subject::RoomFilter(_));
+    let is_pool_mode = matches!(subject, Subject::AllPlayers | Subject::RoomFilter(_))
+        || matches!(subject, Subject::Cohort { player_ids, .. } if player_ids.len() > 64);
 
     let mut forced_filter = filter.clone();
     forced_filter.game_formats = vec![GameFormat::BlastSpin];

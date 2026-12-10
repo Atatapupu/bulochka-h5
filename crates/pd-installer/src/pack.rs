@@ -362,7 +362,7 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
     write_dir_tree_xml(&mut xml, &dir_tree, 6);
     xml.push_str("    </DirectoryRef>\n\n    <ComponentGroup Id=\"AppPayloadFiles\">\n");
 
-    for (idx, (rel, _)) in files.iter().enumerate() {
+    for (rel, _) in files.iter() {
         if rel == "Bulochka-h5.exe" {
             continue;
         }
@@ -370,8 +370,8 @@ fn generate_app_files_wxs(files: &[(String, PathBuf)], wxs_out: &Path) {
             Some((dir_rel, _)) => msi_id("Dir", dir_rel),
             None => "INSTALLFOLDER".to_string(),
         };
-        let comp_id = msi_id(&format!("Comp_{idx:02}"), rel);
-        let file_id = msi_id(&format!("File_{idx:02}"), rel);
+        let comp_id = msi_id("Comp", rel);
+        let file_id = msi_id("File", rel);
         let guid = deterministic_msi_guid(rel);
         let win_rel = xml_escape(&rel.replace('/', "\\"));
         let companion_attr = if rel == "WebView2Loader.dll" {
@@ -594,6 +594,43 @@ mod tests {
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyUninstaller\" Directory=\"INSTALLFOLDER\" Name=\"Uninstall Hand2Note 5.exe\" On=\"install\" />"));
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyHand2Note5Exe\" Directory=\"INSTALLFOLDER\" Name=\"Hand2Note 5.exe\" On=\"install\" />"));
         assert!(xml.contains("<RemoveFile Id=\"RmLegacyManifest\" Directory=\"INSTALLFOLDER\" Name=\"install_manifest.txt\" On=\"install\" />"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generate_app_files_wxs_ids_are_order_independent() {
+        let tmp = std::env::temp_dir().join(format!("pd_pack_wxs_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let wxs_a = tmp.join("a.wxs");
+        let wxs_b = tmp.join("b.wxs");
+
+        let files_a = vec![
+            ("Bulochka-h5.exe".to_string(), tmp.join("Bulochka-h5.exe")),
+            ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
+            ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
+        ];
+        let files_b = vec![
+            ("Bulochka-h5.exe".to_string(), tmp.join("Bulochka-h5.exe")),
+            ("ui/dist/assets/chunk-EXTRA.js".to_string(), tmp.join("ui/dist/assets/chunk-EXTRA.js")),
+            ("WebView2Loader.dll".to_string(), tmp.join("WebView2Loader.dll")),
+            ("pokerdesk.dll".to_string(), tmp.join("pokerdesk.dll")),
+            ("ui/dist/index.html".to_string(), tmp.join("ui/dist/index.html")),
+        ];
+
+        super::generate_app_files_wxs(&files_a, &wxs_a);
+        super::generate_app_files_wxs(&files_b, &wxs_b);
+        let xml_a = std::fs::read_to_string(&wxs_a).unwrap();
+        let xml_b = std::fs::read_to_string(&wxs_b).unwrap();
+
+        let line_a = xml_a.lines().find(|l| l.contains("pokerdesk.dll")).unwrap();
+        let line_b = xml_b.lines().find(|l| l.contains("pokerdesk.dll")).unwrap();
+        assert_eq!(line_a, line_b, "Component/File IDs must depend on relative path only, not slice index");
+
+        let idx_a = xml_a.lines().find(|l| l.contains("ui\\dist\\index.html")).unwrap();
+        let idx_b = xml_b.lines().find(|l| l.contains("ui\\dist\\index.html")).unwrap();
+        assert_eq!(idx_a, idx_b);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

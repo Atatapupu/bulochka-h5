@@ -1,24 +1,45 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CheckSquare,
+  Check,
+  ChevronDown,
+  ChevronRight,
   ExternalLink,
+  Folder,
   FolderDown,
+  FolderInput,
+  FolderPlus,
   Pencil,
   Plus,
   Search,
-  Square,
+  Sparkles,
   Trash2,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { AliasDto } from '../api/types';
 import { useI18n } from '../i18n';
 import { fmtInt, roomLabel } from '../utils/format';
+import {
+  collectAllGroupNames,
+  computePrefixGroups,
+  groupItemsByFolder,
+  matchesMultiTokenSearch,
+  normalizeGroupPath,
+} from '../utils/listGrouping';
 import { Modal } from './Modal';
+import { PdSelect } from './PdSelect';
+import {
+  AutoPrefixGroupModal,
+  BatchMoveFolderModal,
+  ConfirmDeleteFolderModal,
+  FolderPromptModal,
+} from './SubjectGroupModals';
 
 type AliasFilterChip = 'all' | 'with_hands' | 'empty';
 
 interface AliasListPaneProps {
   aliases: AliasDto[];
+  folders?: string[];
   activeAliasId?: number | null;
   maxHeight?: number | string;
   autoFocusSearch?: boolean;
@@ -34,6 +55,7 @@ interface AliasListPaneProps {
 
 export const AliasListPane: React.FC<AliasListPaneProps> = ({
   aliases,
+  folders = [],
   activeAliasId = null,
   maxHeight,
   autoFocusSearch = false,
@@ -49,26 +71,33 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
   const { tr } = useI18n();
   const [search, setSearch] = useState('');
   const [chip, setChip] = useState<AliasFilterChip>('all');
+  const [groupFilter, setGroupFilter] = useState<string>('__all__');
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
   const [confirmTargets, setConfirmTargets] = useState<AliasDto[] | null>(null);
-  const [deleting, setDeleting] = useState(false);
+  const [folderModal, setFolderModal] = useState<
+    { kind: 'create' } | { kind: 'rename'; oldName: string } | null
+  >(null);
+  const [deleteFolderName, setDeleteFolderName] = useState<string | null>(null);
+  const [moveModalOpen, setMoveModalOpen] = useState(false);
+  const [autoGroupOpen, setAutoGroupOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
   const lastIdxRef = useRef<number | null>(null);
 
-  // Drop stale selections whenever aliases list changes (e.g. DB switch or delete)
+  const allGroupNames = useMemo(
+    () => collectAllGroupNames(aliases, folders),
+    [aliases, folders]
+  );
+
   useEffect(() => {
-    const valid = new Set(aliases.map((a) => a.alias_id));
-    setSelectedIds((prev) => {
-      if (prev.size === 0) return prev;
-      let changed = false;
-      const next = new Set<number>();
-      for (const id of prev) {
-        if (valid.has(id)) next.add(id);
-        else changed = true;
-      }
-      return changed ? next : prev;
-    });
-    lastIdxRef.current = null;
-  }, [aliases]);
+    if (
+      groupFilter !== '__all__' &&
+      groupFilter !== '__ungrouped__' &&
+      !allGroupNames.includes(groupFilter)
+    ) {
+      setGroupFilter('__all__');
+    }
+  }, [allGroupNames, groupFilter]);
 
   const counts = useMemo(() => {
     let withHands = 0;
@@ -80,111 +109,431 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
     return { all: aliases.length, withHands, empty };
   }, [aliases]);
 
+  const plannedPrefixGroups = useMemo(() => computePrefixGroups(aliases, 2), [aliases]);
+
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
     return aliases.filter((a) => {
-      const hands = a.total_hands ?? 0;
-      if (chip === 'with_hands' && hands <= 0) return false;
-      if (chip === 'empty' && hands > 0) return false;
-      if (!q) return true;
-      return (
-        a.name.toLowerCase().includes(q) ||
-        a.members.some(
-          (m) =>
-            m.player_name.toLowerCase().includes(q) ||
-            roomLabel(m.room).toLowerCase().includes(q) ||
-            m.room.toLowerCase().includes(q)
-        )
-      );
-    });
-  }, [aliases, chip, search]);
-
-  const toggleChecked = (idx: number, aliasId: number, shiftKey: boolean) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      const wantSelect = !prev.has(aliasId);
-      if (shiftKey && lastIdxRef.current != null && filtered.length > 0) {
-        const lo = Math.max(0, Math.min(lastIdxRef.current, idx));
-        const hi = Math.min(filtered.length - 1, Math.max(lastIdxRef.current, idx));
-        for (let i = lo; i <= hi; i += 1) {
-          if (wantSelect) next.add(filtered[i].alias_id);
-          else next.delete(filtered[i].alias_id);
-        }
-      } else {
-        if (wantSelect) next.add(aliasId);
-        else next.delete(aliasId);
+      if (chip === 'with_hands' && (a.total_hands ?? 0) <= 0) return false;
+      if (chip === 'empty' && (a.total_hands ?? 0) > 0) return false;
+      const gf = normalizeGroupPath(a.folder);
+      if (groupFilter === '__ungrouped__' && gf) return false;
+      if (
+        groupFilter !== '__all__' &&
+        groupFilter !== '__ungrouped__' &&
+        gf !== groupFilter
+      ) {
+        return false;
       }
-      return next;
+      if (!search.trim()) return true;
+      const memberHay = a.members
+        .slice(0, 80)
+        .map((m) => `${m.player_name} ${roomLabel(m.room)}`)
+        .join(' ');
+      return matchesMultiTokenSearch(`${a.name} ${gf} ${memberHay}`, search);
     });
-    lastIdxRef.current = idx;
-  };
+  }, [aliases, chip, groupFilter, search]);
 
-  const allFilteredSelected =
-    filtered.length > 0 && filtered.every((a) => selectedIds.has(a.alias_id));
-
-  const toggleSelectAllFiltered = () => {
+  useEffect(() => {
+    const visibleSet = new Set(filtered.map((a) => a.alias_id));
     setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (allFilteredSelected) {
-        for (const a of filtered) next.delete(a.alias_id);
-      } else {
-        for (const a of filtered) next.add(a.alias_id);
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (visibleSet.has(id)) next.add(id);
+        else changed = true;
       }
-      return next;
+      return changed ? next : prev;
     });
-  };
+    lastIdxRef.current = null;
+  }, [filtered]);
 
-  const selectedAliases = useMemo(
+  const grouped = useMemo(() => {
+    const showDeclared = !search.trim() && chip === 'all' && groupFilter === '__all__';
+    return groupItemsByFolder(filtered, allGroupNames, showDeclared);
+  }, [filtered, allGroupNames, search, chip, groupFilter]);
+
+  const flatRenderedOrder = useMemo(() => {
+    const list: AliasDto[] = [];
+    for (const b of grouped.folders) {
+      if (!collapsedFolders[b.name]) list.push(...b.items);
+    }
+    list.push(...grouped.ungrouped);
+    return list;
+  }, [grouped, collapsedFolders]);
+
+  const groupFilterOptions = useMemo(
+    () => [
+      { value: '__all__', label: tr('Все группы', 'All Groups') },
+      { value: '__ungrouped__', label: tr('Без группы', 'Ungrouped') },
+      ...allGroupNames.map((f) => ({ value: f, label: f })),
+    ],
+    [allGroupNames, tr]
+  );
+
+  const selectedList = useMemo(
     () => filtered.filter((a) => selectedIds.has(a.alias_id)),
     [filtered, selectedIds]
   );
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((a) => selectedIds.has(a.alias_id));
+
+  const toggleChecked = (rowIdx: number, aliasId: number, shiftKey: boolean) => {
+    const anchorIdx = lastIdxRef.current;
+    lastIdxRef.current = rowIdx;
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (shiftKey && anchorIdx != null && anchorIdx < flatRenderedOrder.length) {
+        const lo = Math.min(anchorIdx, rowIdx);
+        const hi = Math.max(anchorIdx, rowIdx);
+        const targetState = !prev.has(aliasId);
+        for (let i = lo; i <= hi; i += 1) {
+          const id = flatRenderedOrder[i]?.alias_id;
+          if (id != null) {
+            if (targetState) next.add(id);
+            else next.delete(id);
+          }
+        }
+      } else if (next.has(aliasId)) {
+        next.delete(aliasId);
+      } else {
+        next.add(aliasId);
+      }
+      return next;
+    });
+  };
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(filtered.map((a) => a.alias_id)));
+    }
+  };
 
   const handleConfirmDelete = async () => {
-    if (!confirmTargets || confirmTargets.length === 0 || deleting) return;
-    setDeleting(true);
+    if (!confirmTargets || confirmTargets.length === 0 || busy) return;
+    setBusy(true);
     try {
       const ids = confirmTargets.map((a) => a.alias_id);
-      const res = await api.batchDeleteAliases(ids);
+      if (ids.length === 1) {
+        await api.deleteAlias(ids[0]);
+        onNotify(
+          'info',
+          tr(`Алиас «${confirmTargets[0].name}» удалён`, `Alias "${confirmTargets[0].name}" deleted`)
+        );
+      } else {
+        const res = await api.batchDeleteAliases(ids);
+        onNotify(
+          'info',
+          tr(`Удалено алиасов: ${res.deleted_count}`, `Deleted ${res.deleted_count} aliases`)
+        );
+      }
       setSelectedIds((prev) => {
         const next = new Set(prev);
         for (const id of ids) next.delete(id);
         return next;
       });
-      const deletedLabel =
-        confirmTargets.length === 1
-          ? tr(`Алиас «${confirmTargets[0].name}» удалён`, `Deleted alias "${confirmTargets[0].name}"`)
-          : tr(`Удалено алиасов: ${res.deleted_count}`, `Deleted aliases: ${res.deleted_count}`);
       setConfirmTargets(null);
       await onDeleted?.();
-      onNotify('info', deletedLabel);
     } catch (err: unknown) {
       onNotify(
         'bad',
-        err instanceof Error ? err.message : tr('Не удалось удалить алиасы', 'Failed to delete aliases')
+        err instanceof Error ? err.message : tr('Ошибка удаления алиасов', 'Failed to delete aliases')
       );
     } finally {
-      setDeleting(false);
+      setBusy(false);
     }
   };
 
+  const handleFolderSubmit = async (targetName: string) => {
+    if (!folderModal || busy) return;
+    setBusy(true);
+    try {
+      if (folderModal.kind === 'create') {
+        await api.createResearchFolder('aliases', targetName);
+        onNotify('good', tr(`Группа «${targetName}» создана`, `Group "${targetName}" created`));
+      } else {
+        await api.renameResearchFolder('aliases', folderModal.oldName, targetName);
+        if (groupFilter === folderModal.oldName) {
+          setGroupFilter(targetName);
+        }
+        onNotify(
+          'good',
+          tr(
+            `Группа «${folderModal.oldName}» → «${targetName}»`,
+            `Renamed "${folderModal.oldName}" → "${targetName}"`
+          )
+        );
+      }
+      setFolderModal(null);
+      await onDeleted?.();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка операции с группой', 'Folder error'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteFolder = async () => {
+    if (!deleteFolderName || busy) return;
+    setBusy(true);
+    try {
+      await api.deleteResearchFolder('aliases', deleteFolderName);
+      if (groupFilter === deleteFolderName) {
+        setGroupFilter('__all__');
+      }
+      onNotify(
+        'info',
+        tr(`Группа «${deleteFolderName}» удалена`, `Group "${deleteFolderName}" deleted`)
+      );
+      setDeleteFolderName(null);
+      await onDeleted?.();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось удалить группу', 'Failed to delete group'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBatchMove = async (targetFolder: string) => {
+    if (selectedList.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      const ids = selectedList.map((a) => a.alias_id);
+      await api.batchMoveAliasesFolder(ids, targetFolder);
+      onNotify(
+        'good',
+        targetFolder
+          ? tr(`Перенесено в «${targetFolder}»: ${ids.length}`, `Moved ${ids.length} to "${targetFolder}"`)
+          : tr(`Снята группа у ${ids.length} алиасов`, `Ungrouped ${ids.length} aliases`)
+      );
+      setMoveModalOpen(false);
+      setSelectedIds(new Set());
+      await onDeleted?.();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось перенести алиасы', 'Failed to move aliases'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAutoPrefixGroup = async () => {
+    if (plannedPrefixGroups.length === 0 || busy) return;
+    setBusy(true);
+    try {
+      for (const grp of plannedPrefixGroups) {
+        await api.createResearchFolder('aliases', grp.prefix);
+        await api.batchMoveAliasesFolder(
+          grp.items.map((a) => a.alias_id),
+          grp.prefix
+        );
+      }
+      onNotify(
+        'good',
+        tr(
+          `Создано групп по «|»: ${plannedPrefixGroups.length}`,
+          `Created ${plannedPrefixGroups.length} groups by "|"`
+        )
+      );
+      setAutoGroupOpen(false);
+      await onDeleted?.();
+    } catch (err: unknown) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка автогруппировки', 'Auto-grouping failed'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  let runningRowIdx = 0;
+
+  const renderAliasRow = (a: AliasDto, showFolderBadge: boolean) => {
+    const idx = runningRowIdx++;
+    const isAct = activeAliasId != null && a.alias_id === activeAliasId;
+    const isChecked = selectedIds.has(a.alias_id);
+    const folderLabel = normalizeGroupPath(a.folder);
+    const previewMembers = a.members
+      .slice(0, 4)
+      .map((m) => `${m.player_name} (${roomLabel(m.room)})`)
+      .join(', ');
+    const extraCount = a.members.length > 4 ? ` +${a.members.length - 4}` : '';
+
+    return (
+      <div
+        key={a.alias_id}
+        className={`grp-item-row ${isAct ? 'active' : isChecked ? 'selected' : ''}`}
+      >
+        <input
+          type="checkbox"
+          checked={isChecked}
+          aria-label={tr(`Выбрать алиас ${a.name}`, `Select alias ${a.name}`)}
+          onClick={(e) => {
+            e.stopPropagation();
+            toggleChecked(idx, a.alias_id, e.shiftKey);
+          }}
+          onChange={() => {}}
+        />
+
+        <div
+          style={{
+            minWidth: 0,
+            cursor: 'pointer',
+            display: 'grid',
+            gap: 2,
+          }}
+          onClick={() => {
+            if (onSelectAlias) onSelectAlias(a);
+            else onEditAlias(a);
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 }}>
+            <b style={{ fontSize: 12.5, overflowWrap: 'anywhere' }}>{a.name}</b>
+            <span className="pd-badge num" style={{ fontSize: 10 }}>
+              {fmtInt(a.members.length)} {tr('ник.', 'nicks')}
+            </span>
+            {(a.total_hands ?? 0) > 0 ? (
+              <span className="pd-badge gold num" style={{ fontSize: 10 }}>
+                {fmtInt(a.total_hands ?? 0)} {tr('рук', 'hands')}
+              </span>
+            ) : (
+              <span className="pd-badge" style={{ fontSize: 10, opacity: 0.75 }}>
+                {tr('0 рук в БД', '0 hands in DB')}
+              </span>
+            )}
+            {showFolderBadge && folderLabel ? (
+              <span className="pd-badge blue" style={{ fontSize: 10 }}>
+                <Folder size={9} />
+                {folderLabel}
+              </span>
+            ) : null}
+          </div>
+          {a.members.length > 0 ? (
+            <div
+              className="faint"
+              style={{
+                fontSize: 11,
+                whiteSpace: 'nowrap',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+              }}
+            >
+              {previewMembers}
+              {extraCount}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="grp-item-actions">
+          {onSelectAlias ? (
+            <button
+              type="button"
+              className={`pd-btn xs ${isAct ? 'gold' : ''}`}
+              onClick={() => onSelectAlias(a)}
+            >
+              {isAct ? <Check size={12} /> : null}
+              {isAct ? tr('Выбран', 'Active') : tr('Выбрать', 'Select')}
+            </button>
+          ) : null}
+          {onDetachAlias ? (
+            <button
+              type="button"
+              className="pd-btn xs ghost icon-only"
+              title={tr('Открыть попап алиаса в отдельном окне', 'Open alias popup in separate window')}
+              aria-label={tr(`Открыть ${a.name} в новом окне`, `Pop out ${a.name}`)}
+              onClick={() => onDetachAlias(a)}
+            >
+              <ExternalLink size={12} />
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="pd-btn xs ghost icon-only"
+            title={tr('Редактировать состав алиаса', 'Edit alias members')}
+            aria-label={tr(`Редактировать ${a.name}`, `Edit ${a.name}`)}
+            onClick={() => onEditAlias(a)}
+          >
+            <Pencil size={12} />
+          </button>
+          <button
+            type="button"
+            className="pd-btn xs ghost-danger icon-only"
+            title={tr('Удалить алиас', 'Delete alias')}
+            aria-label={tr(`Удалить ${a.name}`, `Delete ${a.name}`)}
+            onClick={() => setConfirmTargets([a])}
+          >
+            <Trash2 size={12} />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const hasGroups = grouped.folders.length > 0;
+
   return (
-    <div style={{ display: 'grid', gap: 8, minHeight: 0 }}>
-      {/* Search + Quick Actions */}
-      <div className="form-inline" style={{ gap: 6, flexWrap: 'wrap' }}>
-        <div style={{ position: 'relative', flex: '1 1 200px', display: 'flex', alignItems: 'center' }}>
+    <div className="grp-pane">
+      {/* Row 1: Search + Group filter + Group / Create / Import actions */}
+      <div className="grp-toolbar">
+        <div className="grp-search-wrap">
           <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)' }} />
           <input
             className="pd-input"
-            style={{ width: '100%', paddingLeft: 28 }}
+            style={{ width: '100%', paddingLeft: 28, paddingRight: search ? 26 : 10 }}
             value={search}
             autoFocus={autoFocusSearch}
             onChange={(e) => {
               setSearch(e.target.value);
               lastIdxRef.current = null;
             }}
-            placeholder={tr('Поиск алиасов по названию или нику…', 'Search aliases by name or nick…')}
+            placeholder={tr('Поиск по названию, группе или нику…', 'Search by name, group or nickname…')}
+            aria-label={tr('Поиск по алиасам', 'Search aliases')}
           />
+          {search ? (
+            <button
+              type="button"
+              className="pd-btn xs ghost icon-only"
+              style={{ position: 'absolute', right: 4 }}
+              onClick={() => setSearch('')}
+              aria-label={tr('Очистить поиск', 'Clear search')}
+            >
+              <X size={12} />
+            </button>
+          ) : null}
         </div>
+
+        <PdSelect
+          size="sm"
+          style={{ width: 165 }}
+          ariaLabel={tr('Фильтр по группе', 'Filter by group')}
+          value={groupFilter}
+          options={groupFilterOptions}
+          onChange={setGroupFilter}
+        />
+
+        <button
+          type="button"
+          className="pd-btn sm"
+          onClick={() => setFolderModal({ kind: 'create' })}
+          title={tr('Создать новую группу алиасов', 'Create new alias group')}
+        >
+          <FolderPlus size={13} />
+          {tr('Группа', 'Group')}
+        </button>
+
+        {plannedPrefixGroups.length > 0 ? (
+          <button
+            type="button"
+            className="pd-btn sm"
+            onClick={() => setAutoGroupOpen(true)}
+            title={tr(
+              'Сгруппировать алиасы с префиксом до символа «|»',
+              'Group aliases by prefix before "|"'
+            )}
+          >
+            <Sparkles size={13} style={{ color: 'var(--accent)' }} />
+            {tr('Автогруппы по «|»', 'Auto-group "|"')}
+          </button>
+        ) : null}
+
         {onCreateAlias ? (
           <button type="button" className="pd-btn sm gold" onClick={onCreateAlias}>
             <Plus size={13} />
@@ -199,78 +548,53 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
         ) : null}
       </div>
 
-      {/* Filter Chips & Bulk Toggle */}
-      {aliases.length > 0 ? (
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            flexWrap: 'wrap',
-          }}
-        >
-          <div className="pd-seg" role="group" aria-label={tr('Фильтр алиасов', 'Filter aliases')}>
-            <button type="button" aria-pressed={chip === 'all'} onClick={() => setChip('all')}>
-              {tr('Все', 'All')} ({fmtInt(counts.all)})
-            </button>
-            <button
-              type="button"
-              aria-pressed={chip === 'with_hands'}
-              onClick={() => setChip('with_hands')}
-            >
-              {tr('С руками', 'With hands')} ({fmtInt(counts.withHands)})
-            </button>
-            <button
-              type="button"
-              aria-pressed={chip === 'empty'}
-              onClick={() => setChip('empty')}
-            >
-              {tr('Пустые', 'Empty')} ({fmtInt(counts.empty)})
-            </button>
-          </div>
-
+      {/* Row 2: Hands filter + Select All */}
+      <div className="grp-chips-row">
+        <div className="pd-seg" role="group" aria-label={tr('Фильтр алиасов', 'Filter aliases')}>
+          <button type="button" aria-pressed={chip === 'all'} onClick={() => setChip('all')}>
+            {tr('Все', 'All')} ({fmtInt(counts.all)})
+          </button>
           <button
             type="button"
-            className="pd-btn xs ghost"
-            disabled={filtered.length === 0}
-            onClick={toggleSelectAllFiltered}
-            title={tr(
-              'Совет: используйте Shift+клик для выделения диапазона',
-              'Tip: Shift+click checkboxes to select a range'
-            )}
+            aria-pressed={chip === 'with_hands'}
+            onClick={() => setChip('with_hands')}
           >
-            {allFilteredSelected ? <CheckSquare size={12} /> : <Square size={12} />}
-            <span>
-              {allFilteredSelected
-                ? tr('Снять выделение', 'Unselect all')
-                : tr(`Выбрать все (${filtered.length})`, `Select all (${filtered.length})`)}
-            </span>
+            {tr('С руками', 'With hands')} ({fmtInt(counts.withHands)})
+          </button>
+          <button type="button" aria-pressed={chip === 'empty'} onClick={() => setChip('empty')}>
+            {tr('Пустые', 'Empty')} ({fmtInt(counts.empty)})
           </button>
         </div>
-      ) : null}
 
-      {/* List */}
+        <button
+          type="button"
+          className="pd-btn xs ghost"
+          disabled={filtered.length === 0}
+          onClick={toggleSelectAllFiltered}
+          title={tr(
+            'Совет: используйте Shift+клик для выделения диапазона',
+            'Tip: use Shift+click to select a range'
+          )}
+        >
+          {allFilteredSelected
+            ? tr('Снять выделение', 'Deselect all')
+            : tr(`Выбрать все (${fmtInt(filtered.length)})`, `Select all (${fmtInt(filtered.length)})`)}
+        </button>
+      </div>
+
+      {/* Scrollable grouped list */}
       <div
-        style={{
-          display: 'grid',
-          gap: 6,
-          maxHeight: maxHeight ?? undefined,
-          overflowY: maxHeight != null ? 'auto' : undefined,
-          alignContent: 'start',
-          paddingRight: maxHeight != null ? 2 : 0,
-        }}
+        className="grp-scroll"
+        style={maxHeight != null ? { maxHeight } : undefined}
       >
-        {aliases.length === 0 ? (
-          <div className="pd-empty" style={{ display: 'grid', gap: 10, justifyItems: 'center' }}>
-            <span>
-              {emptyText ??
-                tr(
-                  'Алиасов пока нет. Объедините несколько ников в один профиль.',
-                  'No aliases yet. Combine multiple nicknames into one profile.'
-                )}
-            </span>
-            {(onCreateAlias || onOpenH2nImport) ? (
+        {filtered.length === 0 && !hasGroups ? (
+          <div style={{ textAlign: 'center', padding: '24px 12px', display: 'grid', gap: 10 }}>
+            <div className="dim" style={{ fontSize: 12.5 }}>
+              {aliases.length === 0
+                ? emptyText ?? tr('Алиасов пока нет.', 'No aliases yet.')
+                : tr('По фильтрам алиасов не найдено.', 'No aliases match current filters.')}
+            </div>
+            {aliases.length === 0 ? (
               <div style={{ display: 'inline-flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' }}>
                 {onCreateAlias ? (
                   <button type="button" className="pd-btn sm gold" onClick={onCreateAlias}>
@@ -287,224 +611,197 @@ export const AliasListPane: React.FC<AliasListPaneProps> = ({
               </div>
             ) : null}
           </div>
-        ) : filtered.length === 0 ? (
-          <div className="pd-empty">
-            {tr('По текущему фильтру алиасов не найдено.', 'No aliases match the current filter.')}
-          </div>
         ) : (
-          filtered.map((a, idx) => {
-            const isChecked = selectedIds.has(a.alias_id);
-            const isAct = a.alias_id === activeAliasId;
-            const matched = a.matched_members ?? a.members.filter((m) => m.player_id != null).length;
-            const totalH = a.total_hands ?? 0;
-            return (
-              <div
-                key={a.alias_id}
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'auto minmax(0, 1fr) auto',
-                  gap: 8,
-                  alignItems: 'center',
-                  padding: '6px 9px',
-                  borderRadius: 8,
-                  border: isAct
-                    ? '1px solid var(--accent-border)'
-                    : isChecked
-                      ? '1px solid var(--line-3)'
-                      : '1px solid var(--line)',
-                  background: isAct
-                    ? 'var(--accent-bg)'
-                    : isChecked
-                      ? 'var(--panel-2)'
-                      : 'var(--surface-sub)',
-                }}
-              >
-                <input
-                  type="checkbox"
-                  checked={isChecked}
-                  aria-label={tr(`Выбрать алиас ${a.name}`, `Select alias ${a.name}`)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    toggleChecked(idx, a.alias_id, e.shiftKey);
-                  }}
-                  onChange={() => {}}
-                />
-
-                <button
-                  type="button"
-                  style={{
-                    all: 'unset',
-                    cursor: 'pointer',
-                    display: 'grid',
-                    gap: 3,
-                    minWidth: 0,
-                  }}
-                  onClick={() => {
-                    if (onSelectAlias) onSelectAlias(a);
-                    else onEditAlias(a);
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                    <b
-                      style={{
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                        fontSize: 13,
-                      }}
-                    >
-                      {a.name}
-                    </b>
-                    <span className="pd-badge num" style={{ flex: 'none' }}>
-                      {fmtInt(totalH)} {tr('рук', 'hands')}
-                    </span>
-                  </div>
-                  <div className="faint" style={{ fontSize: 11.5, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {tr('Ников:', 'Nicks:')} {a.members.length} ({tr('в базе:', 'matched:')} {matched}) ·{' '}
-                    {a.members
-                      .slice(0, 3)
-                      .map((m) => `${m.player_name} (${roomLabel(m.room)})`)
-                      .join(', ')}
-                    {a.members.length > 3 ? ` +${a.members.length - 3}` : ''}
-                  </div>
-                </button>
-
-                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  {onDetachAlias ? (
+          <>
+            {grouped.folders.map((grp) => {
+              const isCollapsed = Boolean(collapsedFolders[grp.name]);
+              return (
+                <div key={grp.name} className="grp-folder-box">
+                  <div className={`grp-folder-head ${isCollapsed ? 'collapsed' : ''}`}>
                     <button
                       type="button"
-                      className="pd-btn xs ghost icon-only"
-                      title={tr('Открыть попап алиаса в отдельном окне', 'Open alias popup in separate window')}
-                      aria-label={tr(`Открыть ${a.name} в новом окне`, `Pop out ${a.name}`)}
-                      onClick={() => onDetachAlias(a)}
+                      className="grp-folder-toggle"
+                      onClick={() => {
+                        lastIdxRef.current = null;
+                        setCollapsedFolders((prev) => ({ ...prev, [grp.name]: !prev[grp.name] }));
+                      }}
                     >
-                      <ExternalLink size={12} />
+                      {isCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                      <Folder size={13} style={{ color: 'var(--accent)', flex: 'none' }} />
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {grp.name}
+                      </span>
+                      <span className="pd-badge num" style={{ fontSize: 10 }}>
+                        {fmtInt(grp.items.length)}
+                      </span>
                     </button>
+                    <div className="grp-item-actions">
+                      <button
+                        type="button"
+                        className="pd-btn xs ghost icon-only"
+                        title={tr('Переименовать группу', 'Rename group')}
+                        aria-label={tr(`Переименовать группу ${grp.name}`, `Rename group ${grp.name}`)}
+                        onClick={() => setFolderModal({ kind: 'rename', oldName: grp.name })}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        className="pd-btn xs ghost-danger icon-only"
+                        title={tr('Удалить группу', 'Delete group')}
+                        aria-label={tr(`Удалить группу ${grp.name}`, `Delete group ${grp.name}`)}
+                        onClick={() => setDeleteFolderName(grp.name)}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  </div>
+                  {!isCollapsed ? (
+                    <div className="grp-folder-body">
+                      {grp.items.length === 0 ? (
+                        <div className="faint" style={{ fontSize: 11.5, padding: '4px 6px' }}>
+                          {tr('Пустая группа', 'Empty group')}
+                        </div>
+                      ) : (
+                        grp.items.map((a) => renderAliasRow(a, false))
+                      )}
+                    </div>
                   ) : null}
-                  <button
-                    type="button"
-                    className="pd-btn xs ghost icon-only"
-                    title={tr('Редактировать состав алиаса', 'Edit alias members')}
-                    aria-label={tr(`Редактировать ${a.name}`, `Edit ${a.name}`)}
-                    onClick={() => onEditAlias(a)}
-                  >
-                    <Pencil size={12} />
-                  </button>
-                  <button
-                    type="button"
-                    className="pd-btn xs ghost icon-only"
-                    title={tr('Удалить алиас', 'Delete alias')}
-                    aria-label={tr(`Удалить ${a.name}`, `Delete ${a.name}`)}
-                    onClick={() => setConfirmTargets([a])}
-                  >
-                    <Trash2 size={12} />
-                  </button>
                 </div>
-              </div>
-            );
-          })
+              );
+            })}
+
+            {grouped.ungrouped.length > 0 ? (
+              hasGroups ? (
+                <div className="grp-folder-box">
+                  <div className="grp-folder-head">
+                    <span className="dim" style={{ fontSize: 11.5, fontWeight: 700 }}>
+                      {tr('Без группы', 'Ungrouped')} ({fmtInt(grouped.ungrouped.length)})
+                    </span>
+                  </div>
+                  <div className="grp-folder-body">
+                    {grouped.ungrouped.map((a) => renderAliasRow(a, false))}
+                  </div>
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gap: 5 }}>
+                  {grouped.ungrouped.map((a) => renderAliasRow(a, true))}
+                </div>
+              )
+            ) : null}
+          </>
         )}
+
+        {/* Sticky batch actions */}
+        {selectedList.length > 0 ? (
+          <div className="grp-batch-bar">
+            <span style={{ fontSize: 12, fontWeight: 650 }}>
+              {tr(`Выбрано: ${fmtInt(selectedList.length)}`, `Selected: ${fmtInt(selectedList.length)}`)}
+            </span>
+            <div style={{ display: 'inline-flex', gap: 6, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="pd-btn xs ghost"
+                onClick={() => setSelectedIds(new Set())}
+              >
+                {tr('Снять', 'Clear')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn xs"
+                onClick={() => setMoveModalOpen(true)}
+              >
+                <FolderInput size={12} />
+                {tr('В группу…', 'Move to group…')}
+              </button>
+              <button
+                type="button"
+                className="pd-btn xs danger"
+                onClick={() => setConfirmTargets(selectedList)}
+              >
+                <Trash2 size={12} />
+                {tr('Удалить выбранные', 'Delete selected')}
+              </button>
+            </div>
+          </div>
+        ) : null}
       </div>
 
-      {/* Sticky Batch Selection Bar */}
-      {selectedAliases.length > 0 ? (
-        <div
-          style={{
-            position: 'sticky',
-            bottom: 0,
-            zIndex: 4,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 8,
-            padding: '7px 10px',
-            borderRadius: 8,
-            background: 'var(--surface-popover)',
-            border: '1px solid var(--line-3)',
-            boxShadow: 'var(--shadow-md)',
-          }}
-        >
-          <span style={{ fontSize: 12.5 }}>
-            {tr('Выбрано:', 'Selected:')} <b>{fmtInt(selectedAliases.length)}</b>
-          </span>
-          <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-            <button
-              type="button"
-              className="pd-btn xs ghost"
-              onClick={() => setSelectedIds(new Set())}
-            >
-              {tr('Снять выбор', 'Clear')}
-            </button>
-            <button
-              type="button"
-              className="pd-btn xs danger"
-              onClick={() => setConfirmTargets(selectedAliases)}
-            >
-              <Trash2 size={12} />
-              {tr(
-                `Удалить выбранные (${selectedAliases.length})`,
-                `Delete Selected (${selectedAliases.length})`
-              )}
-            </button>
-          </div>
-        </div>
-      ) : null}
-
-      {/* Dark Confirmation Modal (replaces window.confirm) */}
       <Modal
-        open={Boolean(confirmTargets && confirmTargets.length > 0)}
-        onClose={() => {
-          if (!deleting) setConfirmTargets(null);
-        }}
+        open={confirmTargets !== null}
+        onClose={() => !busy && setConfirmTargets(null)}
         title={
-          confirmTargets && confirmTargets.length === 1
-            ? tr('Удалить алиас?', 'Delete Alias?')
-            : tr('Удалить выбранные алиасы?', 'Delete Selected Aliases?')
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <Trash2 size={15} style={{ color: 'var(--a-allin)' }} />
+            <span>
+              {confirmTargets && confirmTargets.length === 1
+                ? tr(`Удалить алиас «${confirmTargets[0].name}»?`, `Delete alias "${confirmTargets[0].name}"?`)
+                : tr(
+                    `Удалить выбранные алиасы (${confirmTargets?.length ?? 0})?`,
+                    `Delete selected aliases (${confirmTargets?.length ?? 0})?`
+                  )}
+            </span>
+          </span>
         }
         footer={
           <>
             <button
               type="button"
-              className="pd-btn"
-              disabled={deleting}
+              className="pd-btn sm"
+              disabled={busy}
               onClick={() => setConfirmTargets(null)}
             >
               {tr('Отмена', 'Cancel')}
             </button>
             <button
               type="button"
-              className="pd-btn danger"
-              disabled={deleting}
+              className="pd-btn sm danger"
+              disabled={busy}
               onClick={() => void handleConfirmDelete()}
             >
-              <Trash2 size={13} />
-              {deleting
-                ? tr('Удаление…', 'Deleting…')
-                : confirmTargets && confirmTargets.length > 1
-                  ? tr(`Удалить (${confirmTargets.length})`, `Delete (${confirmTargets.length})`)
-                  : tr('Удалить', 'Delete')}
+              {busy ? tr('Удаление…', 'Deleting…') : tr('Удалить', 'Delete')}
             </button>
           </>
         }
       >
-        <div style={{ display: 'grid', gap: 8, fontSize: 13 }}>
-          {confirmTargets && confirmTargets.length === 1 ? (
-            <p style={{ margin: 0 }}>
-              {tr(
-                `Удалить алиас «${confirmTargets[0].name}»? Никнеймы и раздачи в базе не пострадают.`,
-                `Delete alias "${confirmTargets[0].name}"? Players and hands in your database will not be affected.`
-              )}
-            </p>
-          ) : (
-            <p style={{ margin: 0 }}>
-              {tr(
-                `Будет удалено алиасов: ${confirmTargets?.length ?? 0}. Игроки и раздачи в базе останутся нетронутыми.`,
-                `This will delete ${confirmTargets?.length ?? 0} aliases. Players and hands in your database will remain intact.`
-              )}
-            </p>
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {tr(
+            'Выбранные алиасы будут удалены из настроек. Игроки и раздачи в базе данных останутся нетронутыми.',
+            'Selected aliases will be removed. Players and hands in your database remain untouched.'
           )}
-        </div>
+        </p>
       </Modal>
+
+      <FolderPromptModal
+        mode={folderModal}
+        busy={busy}
+        onClose={() => setFolderModal(null)}
+        onSubmit={handleFolderSubmit}
+      />
+
+      <ConfirmDeleteFolderModal
+        folderName={deleteFolderName}
+        busy={busy}
+        onClose={() => setDeleteFolderName(null)}
+        onConfirm={handleConfirmDeleteFolder}
+      />
+
+      <BatchMoveFolderModal
+        open={moveModalOpen}
+        count={selectedList.length}
+        existingFolders={allGroupNames}
+        busy={busy}
+        onClose={() => setMoveModalOpen(false)}
+        onMove={handleBatchMove}
+      />
+
+      <AutoPrefixGroupModal
+        open={autoGroupOpen}
+        planned={plannedPrefixGroups}
+        busy={busy}
+        onClose={() => setAutoGroupOpen(false)}
+        onConfirm={handleAutoPrefixGroup}
+      />
     </div>
   );
 };

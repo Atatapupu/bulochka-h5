@@ -383,6 +383,7 @@ async fn v5078_k25_and_k25b_cohort_op_guard_and_legacy_tourney_chips() {
                 }],
                 filter: None,
             }),
+            folder: None,
         }),
     )
     .await;

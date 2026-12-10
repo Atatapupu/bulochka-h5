@@ -253,7 +253,9 @@ export const DetachedPopupWindow: React.FC = () => {
   const [serverOffline, setServerOffline] = useState<boolean>(false);
 
   const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [aliasFolders, setAliasFolders] = useState<string[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
+  const [cohortFolders, setCohortFolders] = useState<string[]>([]);
   const [subjectsRev, setSubjectsRev] = useState<number>(0);
   const [catalog, setCatalog] = useState<StatCatalogItem[]>([]);
   const [numericFields, setNumericFields] = useState<string[]>([]);
@@ -298,7 +300,9 @@ export const DetachedPopupWindow: React.FC = () => {
     try {
       const [aRes, cRes] = await Promise.all([api.listAliases(), api.listCohorts()]);
       setAliases(aRes.aliases);
+      setAliasFolders(aRes.folders ?? []);
       setCohorts(cRes.cohorts);
+      setCohortFolders(cRes.folders ?? []);
       setSubjectsRev((r) => r + 1);
     } catch {
       // keep existing aliases/cohorts on transient error
@@ -927,7 +931,9 @@ export const DetachedPopupWindow: React.FC = () => {
         h2nConfigPath={h2nConfigPath}
         onChangeH2nConfigPath={setH2nConfigPath}
         aliases={aliases}
+        aliasFolders={aliasFolders}
         cohorts={cohorts}
+        cohortFolders={cohortFolders}
         onSelect={setSubjectInfo}
         onSubjectsChanged={refreshSubjects}
         onNotify={notify}

@@ -45,6 +45,7 @@ interface AliasEditorModalProps {
   dbKey: string;
   dbIdentity?: string;
   editingAlias?: AliasDto | null;
+  existingFolders?: string[];
   allowSelectOnSave?: boolean;
   selectButtonLabel?: string;
   onSaved: (saved: AliasDto, selectImmediately: boolean) => void | Promise<void>;
@@ -59,6 +60,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   dbKey,
   dbIdentity,
   editingAlias = null,
+  existingFolders = [],
   allowSelectOnSave = false,
   selectButtonLabel,
   onSaved,
@@ -66,6 +68,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
 }) => {
   const { tr } = useI18n();
   const [name, setName] = useState('');
+  const [folder, setFolder] = useState('');
   const [members, setMembers] = useState<DraftMember[]>([]);
   const [minDate, setMinDate] = useState('');
   const [maxDate, setMaxDate] = useState('');
@@ -91,8 +94,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   const initialSigRef = useRef<string>('');
   const initialDatesRef = useRef<{ min: string; max: string }>({ min: '', max: '' });
 
-  const buildDraftSig = (nm: string, ms: DraftMember[], d1: string, d2: string) =>
-    `${nm.trim()}|${d1}|${d2}|${ms.map((m) => `${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`).sort().join(',')}`;
+  const buildDraftSig = (nm: string, fl: string, ms: DraftMember[], d1: string, d2: string) =>
+    `${nm.trim()}|${fl.trim()}|${d1}|${d2}|${ms.map((m) => `${m.room.toLowerCase()}:${m.player_name.toLowerCase()}`).sort().join(',')}`;
 
   // Initialize form whenever modal opens or target alias changes
   useEffect(() => {
@@ -105,7 +108,9 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     setDiscardConfirmOpen(false);
 
     if (editingAlias) {
+      const initFolder = (editingAlias.folder ?? '').trim();
       setName(editingAlias.name);
+      setFolder(initFolder);
       const mapped: DraftMember[] = editingAlias.members
         .filter((m) => (m.player_name && m.player_name.trim()) || m.player_id != null)
         .map((m) => {
@@ -136,15 +141,16 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       setMaxDate(d2);
       setShowDates(Boolean(firstMin || firstMax));
       initialDatesRef.current = { min: d1, max: d2 };
-      initialSigRef.current = buildDraftSig(editingAlias.name, mapped, d1, d2);
+      initialSigRef.current = buildDraftSig(editingAlias.name, initFolder, mapped, d1, d2);
     } else {
       setName('');
+      setFolder('');
       setMembers([]);
       setMinDate('');
       setMaxDate('');
       setShowDates(false);
       initialDatesRef.current = { min: '', max: '' };
-      initialSigRef.current = buildDraftSig('', [], '', '');
+      initialSigRef.current = buildDraftSig('', '', [], '', '');
     }
   }, [open, editingAlias, effectiveDbKey]);
 
@@ -308,6 +314,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       const saved = await api.saveAlias({
         alias_id: editingAlias?.alias_id,
         name: trimmed,
+        folder: folder.trim(),
         members: payloadMembers,
       });
       onNotify?.(
@@ -337,8 +344,8 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   );
 
   const isDirty = useMemo(
-    () => buildDraftSig(name, members, minDate, maxDate) !== initialSigRef.current,
-    [name, members, minDate, maxDate]
+    () => buildDraftSig(name, folder, members, minDate, maxDate) !== initialSigRef.current,
+    [name, folder, members, minDate, maxDate]
   );
 
   const selectedHandsSum = useMemo(
@@ -432,8 +439,15 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       }
     >
       <div className="form-grid" style={{ gap: 10 }}>
-        {/* Row 1: Alias name + optional date toggle */}
-        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) auto', gap: 8, alignItems: 'end' }}>
+        {/* Row 1: Alias name + optional Group + optional date toggle */}
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'minmax(0, 1.3fr) minmax(130px, 0.9fr) auto',
+            gap: 8,
+            alignItems: 'end',
+          }}
+        >
           <div className="form-row" style={{ margin: 0 }}>
             <label>{tr('Название алиаса', 'Alias name')}</label>
             <input
@@ -449,6 +463,21 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
               placeholder={tr('Напр. Мои аккаунты / Ученик Иван / Топ-реги', 'e.g. My Accounts / Student Alex / Pool Regs')}
               autoFocus
             />
+          </div>
+          <div className="form-row" style={{ margin: 0 }}>
+            <label>{tr('Группа (необяз.)', 'Group (optional)')}</label>
+            <input
+              className="pd-input"
+              list="alias-editor-folder-opts"
+              value={folder}
+              onChange={(e) => setFolder(e.target.value)}
+              placeholder={tr('Напр. PS10 GROUP', 'e.g. PS10 GROUP')}
+            />
+            <datalist id="alias-editor-folder-opts">
+              {existingFolders.map((f) => (
+                <option key={f} value={f} />
+              ))}
+            </datalist>
           </div>
           <button
             type="button"

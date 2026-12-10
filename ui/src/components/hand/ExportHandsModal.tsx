@@ -459,16 +459,18 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
       ? Math.min(100, Math.round((job.exported / job.total_matched) * 100))
       : 0;
 
+  const handleClose = () => {
+    if (job?.status === 'running') {
+      void api.cancelHandsExportJob(job.job_id).catch(() => {});
+    }
+    stopPolling();
+    onClose();
+  };
+
   return (
     <Modal
       open={open}
-      onClose={() => {
-        if (job?.status === 'running') {
-          void api.cancelHandsExportJob(job.job_id).catch(() => {});
-        }
-        stopPolling();
-        onClose();
-      }}
+      onClose={handleClose}
       title={
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           <Download size={15} style={{ color: 'var(--accent)' }} />
@@ -482,7 +484,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
       }
       footer={
         <>
-          <button type="button" className="pd-btn sm ghost" onClick={onClose}>
+          <button type="button" className="pd-btn sm ghost" onClick={handleClose}>
             {tr('Закрыть', 'Close')}
           </button>
           <button

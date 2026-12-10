@@ -175,6 +175,8 @@ pub struct AliasRecord {
     pub alias_id: i64,
     pub name: String,
     pub members_json: String,
+    #[serde(default)]
+    pub folder: String,
     pub created_at: i64,
 }
 
@@ -186,6 +188,21 @@ pub struct CohortRecord {
     pub rule_json: String,
     pub membership_hash: String,
     pub members_json: String,
+    #[serde(default)]
+    pub folder: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CohortSummaryRecord {
+    pub cohort_id: i64,
+    pub name: String,
+    pub mode: String,
+    pub rule_json: String,
+    pub membership_hash: String,
+    pub member_count: usize,
+    #[serde(default)]
+    pub folder: String,
     pub created_at: i64,
 }
 
@@ -314,6 +331,8 @@ CREATE TABLE IF NOT EXISTS cohorts (
     rule_json       TEXT NOT NULL,
     membership_hash TEXT NOT NULL,
     members_json    TEXT NOT NULL,
+    member_count    INTEGER NOT NULL DEFAULT -1,
+    folder          TEXT NOT NULL DEFAULT '',
     created_at      INTEGER NOT NULL
 );
 
@@ -528,6 +547,8 @@ CREATE INDEX IF NOT EXISTS idx_bulochka_study_set_hands_ord ON bulochka_study_se
 pub struct MetaStore {
     conn: Mutex<Connection>,
     has_research_folder_col: bool,
+    has_cohorts_folder_col: bool,
+    has_cohorts_member_count_col: bool,
     has_quarantine_fingerprint_col: bool,
     has_db_settings_table: bool,
     has_player_summary_table: bool,
@@ -587,6 +608,58 @@ impl MetaStore {
                 [],
             )?;
             has_research_folder_col = true;
+        }
+        let (mut has_cohorts_folder_col, mut has_cohorts_member_count_col) = {
+            let mut stmt = conn.prepare("PRAGMA table_info(cohorts)")?;
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            (
+                cols.iter().any(|c| c == "folder"),
+                cols.iter().any(|c| c == "member_count"),
+            )
+        };
+        if !has_cohorts_folder_col && !read_only {
+            conn.execute(
+                "ALTER TABLE cohorts ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            has_cohorts_folder_col = true;
+        }
+        if !has_cohorts_member_count_col && !read_only {
+            conn.execute(
+                "ALTER TABLE cohorts ADD COLUMN member_count INTEGER NOT NULL DEFAULT -1",
+                [],
+            )?;
+            has_cohorts_member_count_col = true;
+        }
+        if has_cohorts_member_count_col && !read_only {
+            let missing_counts: Vec<(i64, usize)> = {
+                let mut stmt = conn
+                    .prepare("SELECT cohort_id, members_json FROM cohorts WHERE member_count < 0")?;
+                let rows = stmt.query_map([], |r| {
+                    let cid: i64 = r.get(0)?;
+                    let mj: String = r.get(1)?;
+                    Ok((cid, count_json_u64_array(&mj)))
+                })?;
+                let mut acc = Vec::new();
+                for r in rows {
+                    acc.push(r?);
+                }
+                acc
+            };
+            if !missing_counts.is_empty() {
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut upd =
+                        tx.prepare_cached("UPDATE cohorts SET member_count = ?1 WHERE cohort_id = ?2")?;
+                    for (cid, cnt) in missing_counts {
+                        upd.execute(params![cnt as i64, cid])?;
+                    }
+                }
+                tx.commit()?;
+            }
         }
         let mut has_quarantine_fingerprint_col = {
             let mut stmt = conn.prepare("PRAGMA table_info(quarantine_log)")?;
@@ -695,6 +768,8 @@ impl MetaStore {
         Ok(Self {
             conn: Mutex::new(conn),
             has_research_folder_col,
+            has_cohorts_folder_col,
+            has_cohorts_member_count_col,
             has_quarantine_fingerprint_col,
             has_db_settings_table,
             has_player_summary_table,
@@ -1392,6 +1467,7 @@ impl MetaStore {
             alias_id: id,
             name: name.to_string(),
             members_json: members_json.to_string(),
+            folder: String::new(),
             created_at: now,
         })
     }
@@ -1407,6 +1483,7 @@ impl MetaStore {
                         alias_id: r.get(0)?,
                         name: r.get(1)?,
                         members_json: r.get(2)?,
+                        folder: String::new(),
                         created_at: r.get(3)?,
                     })
                 },
@@ -1426,6 +1503,7 @@ impl MetaStore {
                         alias_id: r.get(0)?,
                         name: r.get(1)?,
                         members_json: r.get(2)?,
+                        folder: String::new(),
                         created_at: r.get(3)?,
                     })
                 },
@@ -1443,6 +1521,7 @@ impl MetaStore {
                 alias_id: r.get(0)?,
                 name: r.get(1)?,
                 members_json: r.get(2)?,
+                folder: String::new(),
                 created_at: r.get(3)?,
             })
         })?;
@@ -1481,12 +1560,39 @@ impl MetaStore {
         membership_hash: &str,
         members_json: &str,
     ) -> Result<CohortRecord> {
+        self.create_cohort_in_folder(name, mode, rule_json, membership_hash, members_json, "")
+    }
+
+    pub fn create_cohort_in_folder(
+        &mut self,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: &str,
+    ) -> Result<CohortRecord> {
+        let norm_folder = crate::config_store::normalize_folder_path(folder);
+        if !norm_folder.is_empty() {
+            let _ = self.create_cohort_folder(&norm_folder);
+        }
+        let member_count = count_json_u64_array(members_json) as i64;
         let conn = self.conn();
         let now = now_unix_secs();
         conn.execute(
-            "INSERT INTO cohorts (name, mode, rule_json, membership_hash, members_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![name, mode, rule_json, membership_hash, members_json, now],
+            "INSERT INTO cohorts (
+                name, mode, rule_json, membership_hash, members_json, member_count, folder, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                name,
+                mode,
+                rule_json,
+                membership_hash,
+                members_json,
+                member_count,
+                norm_folder,
+                now
+            ],
         )?;
         let id = conn.last_insert_rowid();
         Ok(CohortRecord {
@@ -1496,48 +1602,148 @@ impl MetaStore {
             rule_json: rule_json.to_string(),
             membership_hash: membership_hash.to_string(),
             members_json: members_json.to_string(),
+            folder: norm_folder,
             created_at: now,
         })
     }
 
     pub fn get_cohort(&self, cohort_id: i64) -> Result<Option<CohortRecord>> {
         let conn = self.conn();
-        conn
-            .query_row(
-                "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, created_at
-                 FROM cohorts WHERE cohort_id = ?1",
-                params![cohort_id],
-                map_cohort_row,
-            )
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+             FROM cohorts WHERE cohort_id = ?1"
+        );
+        conn.query_row(&sql, params![cohort_id], map_cohort_row)
             .optional()
             .map_err(StorageError::Sqlite)
     }
 
     pub fn get_cohort_by_name(&self, name: &str) -> Result<Option<CohortRecord>> {
         let conn = self.conn();
-        conn
-            .query_row(
-                "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, created_at
-                 FROM cohorts WHERE name = ?1",
-                params![name],
-                map_cohort_row,
-            )
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+             FROM cohorts WHERE name = ?1"
+        );
+        conn.query_row(&sql, params![name], map_cohort_row)
             .optional()
             .map_err(StorageError::Sqlite)
     }
 
     pub fn list_cohorts(&self) -> Result<Vec<CohortRecord>> {
         let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, created_at
-             FROM cohorts ORDER BY name",
-        )?;
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+             FROM cohorts ORDER BY name"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_cohort_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Lightweight metadata-only cohort listing (skips reading/parsing `members_json` unless needed).
+    pub fn list_cohort_summaries(&self) -> Result<Vec<CohortSummaryRecord>> {
+        let conn = self.conn();
+        let folder_expr = if self.has_cohorts_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        if self.has_cohorts_member_count_col {
+            let sql = format!(
+                "SELECT cohort_id, name, mode, rule_json, membership_hash, member_count, {folder_expr}, created_at
+                 FROM cohorts ORDER BY name"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            let mut unresolved_ids = Vec::new();
+            for row in rows {
+                let (cohort_id, name, mode, rule_json, membership_hash, raw_cnt, folder, created_at) = row?;
+                if raw_cnt < 0 {
+                    unresolved_ids.push(cohort_id);
+                }
+                out.push(CohortSummaryRecord {
+                    cohort_id,
+                    name,
+                    mode,
+                    rule_json,
+                    membership_hash,
+                    member_count: raw_cnt.max(0) as usize,
+                    folder,
+                    created_at,
+                });
+            }
+            if !unresolved_ids.is_empty() {
+                let mut counts: HashMap<i64, usize> = HashMap::new();
+                let mut stmt = conn.prepare("SELECT members_json FROM cohorts WHERE cohort_id = ?1")?;
+                for cid in unresolved_ids {
+                    if let Some(mj) = stmt
+                        .query_row(params![cid], |r| r.get::<_, String>(0))
+                        .optional()?
+                    {
+                        counts.insert(cid, count_json_u64_array(&mj));
+                    }
+                }
+                for item in &mut out {
+                    if let Some(&cnt) = counts.get(&item.cohort_id) {
+                        item.member_count = cnt;
+                    }
+                }
+            }
+            Ok(out)
+        } else {
+            let sql = format!(
+                "SELECT cohort_id, name, mode, rule_json, membership_hash, members_json, {folder_expr}, created_at
+                 FROM cohorts ORDER BY name"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map([], map_cohort_row)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let rec = row?;
+                out.push(CohortSummaryRecord {
+                    cohort_id: rec.cohort_id,
+                    name: rec.name,
+                    mode: rec.mode,
+                    rule_json: rec.rule_json,
+                    membership_hash: rec.membership_hash,
+                    member_count: count_json_u64_array(&rec.members_json),
+                    folder: rec.folder,
+                    created_at: rec.created_at,
+                });
+            }
+            Ok(out)
+        }
     }
 
     pub fn update_cohort(
@@ -1549,13 +1755,53 @@ impl MetaStore {
         membership_hash: &str,
         members_json: &str,
     ) -> Result<bool> {
+        self.update_cohort_in_folder(
+            cohort_id,
+            name,
+            mode,
+            rule_json,
+            membership_hash,
+            members_json,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cohort_in_folder(
+        &mut self,
+        cohort_id: i64,
+        name: &str,
+        mode: &str,
+        rule_json: &str,
+        membership_hash: &str,
+        members_json: &str,
+        folder: Option<&str>,
+    ) -> Result<bool> {
+        let norm_folder = folder.map(crate::config_store::normalize_folder_path);
+        if let Some(ref nf) = norm_folder {
+            if !nf.is_empty() {
+                let _ = self.create_cohort_folder(nf);
+            }
+        }
+        let member_count = count_json_u64_array(members_json) as i64;
         let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE cohorts
-             SET name = ?1, mode = ?2, rule_json = ?3, membership_hash = ?4, members_json = ?5
-             WHERE cohort_id = ?6",
-            params![name, mode, rule_json, membership_hash, members_json, cohort_id],
-        )?;
+        let changed = if let Some(ref nf) = norm_folder {
+            conn.execute(
+                "UPDATE cohorts
+                 SET name = ?1, mode = ?2, rule_json = ?3, membership_hash = ?4, members_json = ?5,
+                     member_count = ?6, folder = ?7
+                 WHERE cohort_id = ?8",
+                params![name, mode, rule_json, membership_hash, members_json, member_count, nf, cohort_id],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE cohorts
+                 SET name = ?1, mode = ?2, rule_json = ?3, membership_hash = ?4, members_json = ?5,
+                     member_count = ?6
+                 WHERE cohort_id = ?7",
+                params![name, mode, rule_json, membership_hash, members_json, member_count, cohort_id],
+            )?
+        };
         Ok(changed > 0)
     }
 
@@ -1564,6 +1810,45 @@ impl MetaStore {
         let changed = conn
             .execute("DELETE FROM cohorts WHERE cohort_id = ?1", params![cohort_id])?;
         Ok(changed > 0)
+    }
+
+    pub fn delete_cohorts_batch(&mut self, cohort_ids: &[i64]) -> Result<usize> {
+        if cohort_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut deleted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM cohorts WHERE cohort_id = ?1")?;
+            for &cid in cohort_ids {
+                deleted += stmt.execute(params![cid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn set_cohorts_folder_batch(&mut self, cohort_ids: &[i64], folder: &str) -> Result<usize> {
+        if cohort_ids.is_empty() {
+            return Ok(0);
+        }
+        let norm = crate::config_store::normalize_folder_path(folder);
+        if !norm.is_empty() {
+            let _ = self.create_cohort_folder(&norm);
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE cohorts SET folder = ?1 WHERE cohort_id = ?2")?;
+            for &cid in cohort_ids {
+                updated += stmt.execute(params![norm, cid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     // -------------------------------------------------------------------------
@@ -2565,10 +2850,15 @@ impl MetaStore {
         self.write_db_setting_conn(&conn, key, val)
     }
 
-    pub fn list_research_run_folders(&self) -> Result<Vec<String>> {
+    fn list_db_folders_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        has_col: bool,
+    ) -> Result<Vec<String>> {
         let conn = self.conn();
         let mut set = std::collections::BTreeSet::new();
-        if let Some(raw) = self.read_db_setting_conn(&conn, "research_run_folders_json")? {
+        if let Some(raw) = self.read_db_setting_conn(&conn, setting_key)? {
             if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
                 for f in list {
                     let norm = crate::config_store::normalize_folder_path(&f);
@@ -2578,8 +2868,9 @@ impl MetaStore {
                 }
             }
         }
-        if self.has_research_folder_col {
-            let mut stmt = conn.prepare("SELECT DISTINCT folder FROM research_runs WHERE folder != ''")?;
+        if has_col {
+            let sql = format!("SELECT DISTINCT folder FROM {table} WHERE folder != ''");
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
             for r in rows {
                 let norm = crate::config_store::normalize_folder_path(&r?);
@@ -2591,56 +2882,69 @@ impl MetaStore {
         Ok(set.into_iter().collect())
     }
 
-    pub fn create_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+    fn create_db_folder_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        has_col: bool,
+        folder: &str,
+    ) -> Result<Vec<String>> {
         let norm = crate::config_store::normalize_folder_path(folder);
-        let mut set: std::collections::BTreeSet<String> =
-            self.list_research_run_folders()?.into_iter().collect();
+        let mut set: std::collections::BTreeSet<String> = self
+            .list_db_folders_for(setting_key, table, has_col)?
+            .into_iter()
+            .collect();
         for anc in crate::config_store::folder_ancestors(&norm) {
             set.insert(anc);
         }
         let out: Vec<String> = set.into_iter().collect();
         let json = serde_json::to_string(&out)?;
         let conn = self.conn();
-        self.write_db_setting_conn(&conn, "research_run_folders_json", &json)?;
+        self.write_db_setting_conn(&conn, setting_key, &json)?;
         Ok(out)
     }
 
-    pub fn rename_research_run_folder(
+    fn rename_db_folder_for(
         &self,
+        setting_key: &str,
+        table: &str,
+        id_col: &str,
+        has_col: bool,
         old_folder: &str,
         new_folder: &str,
     ) -> Result<Vec<String>> {
         let old_norm = crate::config_store::normalize_folder_path(old_folder);
         let new_norm = crate::config_store::normalize_folder_path(new_folder);
         if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
-            return self.list_research_run_folders();
+            return self.list_db_folders_for(setting_key, table, has_col);
         }
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            let rows: Vec<(i64, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT run_id, folder FROM research_runs WHERE folder != ''")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                let mut acc = Vec::new();
-                for row in mapped {
-                    acc.push(row?);
-                }
-                acc
-            };
-            for (rid, f) in rows {
-                let fn_norm = crate::config_store::normalize_folder_path(&f);
-                if let Some(updated) =
-                    crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
-                {
-                    tx.execute(
-                        "UPDATE research_runs SET folder = ?1 WHERE run_id = ?2",
-                        params![updated, rid],
-                    )?;
+            if has_col {
+                let sel_sql = format!("SELECT {id_col}, folder FROM {table} WHERE folder != ''");
+                let upd_sql = format!("UPDATE {table} SET folder = ?1 WHERE {id_col} = ?2");
+                let rows: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(&sel_sql)?;
+                    let mapped =
+                        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                    let mut acc = Vec::new();
+                    for row in mapped {
+                        acc.push(row?);
+                    }
+                    acc
+                };
+                for (rid, f) in rows {
+                    let fn_norm = crate::config_store::normalize_folder_path(&f);
+                    if let Some(updated) =
+                        crate::config_store::remap_folder_prefix(&fn_norm, &old_norm, &new_norm)
+                    {
+                        tx.execute(&upd_sql, params![updated, rid])?;
+                    }
                 }
             }
             let existing_saved: Vec<String> = self
-                .read_db_setting_conn(&tx, "research_run_folders_json")?
+                .read_db_setting_conn(&tx, setting_key)?
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
                 .unwrap_or_default();
             let mut set = std::collections::BTreeSet::new();
@@ -2657,44 +2961,52 @@ impl MetaStore {
             }
             let out: Vec<String> = set.into_iter().collect();
             let json = serde_json::to_string(&out)?;
-            self.write_db_setting_conn(&tx, "research_run_folders_json", &json)?;
+            self.write_db_setting_conn(&tx, setting_key, &json)?;
             tx.commit()?;
         }
-        self.list_research_run_folders()
+        self.list_db_folders_for(setting_key, table, has_col)
     }
 
-    pub fn delete_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+    fn delete_db_folder_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        id_col: &str,
+        has_col: bool,
+        folder: &str,
+    ) -> Result<Vec<String>> {
         let target = crate::config_store::normalize_folder_path(folder);
         if target.is_empty() {
-            return self.list_research_run_folders();
+            return self.list_db_folders_for(setting_key, table, has_col);
         }
         let parent = crate::config_store::parent_folder(&target);
         {
             let mut conn = self.conn();
             let tx = conn.transaction()?;
-            let rows: Vec<(i64, String)> = {
-                let mut stmt = tx
-                    .prepare("SELECT run_id, folder FROM research_runs WHERE folder != ''")?;
-                let mapped = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-                let mut acc = Vec::new();
-                for row in mapped {
-                    acc.push(row?);
-                }
-                acc
-            };
-            for (rid, f) in rows {
-                let fn_norm = crate::config_store::normalize_folder_path(&f);
-                if let Some(updated) =
-                    crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
-                {
-                    tx.execute(
-                        "UPDATE research_runs SET folder = ?1 WHERE run_id = ?2",
-                        params![updated, rid],
-                    )?;
+            if has_col {
+                let sel_sql = format!("SELECT {id_col}, folder FROM {table} WHERE folder != ''");
+                let upd_sql = format!("UPDATE {table} SET folder = ?1 WHERE {id_col} = ?2");
+                let rows: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(&sel_sql)?;
+                    let mapped =
+                        stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+                    let mut acc = Vec::new();
+                    for row in mapped {
+                        acc.push(row?);
+                    }
+                    acc
+                };
+                for (rid, f) in rows {
+                    let fn_norm = crate::config_store::normalize_folder_path(&f);
+                    if let Some(updated) =
+                        crate::config_store::remap_folder_prefix(&fn_norm, &target, &parent)
+                    {
+                        tx.execute(&upd_sql, params![updated, rid])?;
+                    }
                 }
             }
             let existing_saved: Vec<String> = self
-                .read_db_setting_conn(&tx, "research_run_folders_json")?
+                .read_db_setting_conn(&tx, setting_key)?
                 .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
                 .unwrap_or_default();
             let mut set = std::collections::BTreeSet::new();
@@ -2711,10 +3023,94 @@ impl MetaStore {
             }
             let out: Vec<String> = set.into_iter().collect();
             let json = serde_json::to_string(&out)?;
-            self.write_db_setting_conn(&tx, "research_run_folders_json", &json)?;
+            self.write_db_setting_conn(&tx, setting_key, &json)?;
             tx.commit()?;
         }
-        self.list_research_run_folders()
+        self.list_db_folders_for(setting_key, table, has_col)
+    }
+
+    pub fn list_research_run_folders(&self) -> Result<Vec<String>> {
+        self.list_db_folders_for(
+            "research_run_folders_json",
+            "research_runs",
+            self.has_research_folder_col,
+        )
+    }
+
+    pub fn create_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.create_db_folder_for(
+            "research_run_folders_json",
+            "research_runs",
+            self.has_research_folder_col,
+            folder,
+        )
+    }
+
+    pub fn rename_research_run_folder(
+        &self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<String>> {
+        self.rename_db_folder_for(
+            "research_run_folders_json",
+            "research_runs",
+            "run_id",
+            self.has_research_folder_col,
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_research_run_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.delete_db_folder_for(
+            "research_run_folders_json",
+            "research_runs",
+            "run_id",
+            self.has_research_folder_col,
+            folder,
+        )
+    }
+
+    pub fn list_cohort_folders(&self) -> Result<Vec<String>> {
+        self.list_db_folders_for(
+            "cohort_folders_json",
+            "cohorts",
+            self.has_cohorts_folder_col,
+        )
+    }
+
+    pub fn create_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.create_db_folder_for(
+            "cohort_folders_json",
+            "cohorts",
+            self.has_cohorts_folder_col,
+            folder,
+        )
+    }
+
+    pub fn rename_cohort_folder(
+        &self,
+        old_folder: &str,
+        new_folder: &str,
+    ) -> Result<Vec<String>> {
+        self.rename_db_folder_for(
+            "cohort_folders_json",
+            "cohorts",
+            "cohort_id",
+            self.has_cohorts_folder_col,
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_cohort_folder(&self, folder: &str) -> Result<Vec<String>> {
+        self.delete_db_folder_for(
+            "cohort_folders_json",
+            "cohorts",
+            "cohort_id",
+            self.has_cohorts_folder_col,
+            folder,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -3322,6 +3718,10 @@ fn map_quarantine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<QuarantineRecor
     })
 }
 
+fn count_json_u64_array(members_json: &str) -> usize {
+    serde_json::from_str::<Vec<u64>>(members_json).map_or(0, |v| v.len())
+}
+
 fn map_cohort_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CohortRecord> {
     Ok(CohortRecord {
         cohort_id: r.get(0)?,
@@ -3330,7 +3730,8 @@ fn map_cohort_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<CohortRecord> {
         rule_json: r.get(3)?,
         membership_hash: r.get(4)?,
         members_json: r.get(5)?,
-        created_at: r.get(6)?,
+        folder: r.get(6)?,
+        created_at: r.get(7)?,
     })
 }
 
@@ -4588,12 +4989,12 @@ impl MetaStore {
         Ok(rows)
     }
 
-    pub fn get_bulochka_hand_evals_for_uids(
+    pub fn get_bulochka_hand_evals_all_for_uids(
         &self,
         hand_uids: &[u64],
         hero_player_ids: Option<&[u64]>,
-    ) -> Result<HashMap<u64, BulochkaHandEvalRecord>> {
-        let mut out: HashMap<u64, BulochkaHandEvalRecord> = HashMap::new();
+    ) -> Result<HashMap<u64, Vec<BulochkaHandEvalRecord>>> {
+        let mut out: HashMap<u64, Vec<BulochkaHandEvalRecord>> = HashMap::new();
         if hand_uids.is_empty() {
             return Ok(out);
         }
@@ -4627,20 +5028,33 @@ impl MetaStore {
                         continue;
                     }
                 }
-                let rank_of = |r: &BulochkaHandEvalRecord| -> (u8, u8, i64) {
-                    let hero_hit = match &pid_set {
-                        Some(set) => u8::from(set.contains(&r.hero_player_id)),
-                        None => 1u8,
-                    };
-                    let eval_hit = u8::from(r.source == "evaluate");
-                    (hero_hit, eval_hit, r.updated_at)
-                };
-                match out.get(&rec.hand_uid) {
-                    Some(existing) if rank_of(existing) >= rank_of(&rec) => {}
-                    _ => {
-                        out.insert(rec.hand_uid, rec);
-                    }
-                }
+                out.entry(rec.hand_uid).or_default().push(rec);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_bulochka_hand_evals_for_uids(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<HashMap<u64, BulochkaHandEvalRecord>> {
+        let pid_set: Option<HashSet<u64>> = hero_player_ids
+            .filter(|s| !s.is_empty())
+            .map(|s| s.iter().copied().collect());
+        let all = self.get_bulochka_hand_evals_all_for_uids(hand_uids, hero_player_ids)?;
+        let mut out: HashMap<u64, BulochkaHandEvalRecord> = HashMap::with_capacity(all.len());
+        let rank_of = |r: &BulochkaHandEvalRecord| -> (u8, u8, i64) {
+            let hero_hit = match &pid_set {
+                Some(set) => u8::from(set.contains(&r.hero_player_id)),
+                None => 1u8,
+            };
+            let eval_hit = u8::from(r.source == "evaluate");
+            (hero_hit, eval_hit, r.updated_at)
+        };
+        for (uid, recs) in all {
+            if let Some(best) = recs.into_iter().max_by_key(|r| rank_of(r)) {
+                out.insert(uid, best);
             }
         }
         Ok(out)
@@ -5381,6 +5795,84 @@ mod tests {
             .unwrap();
         assert_eq!(hero_badges.len(), 1);
         assert!(hero_badges[0].badge.has_ask);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5091_cohort_folders_summaries_batch_and_all_hero_evals() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_v5091_cohorts_fld_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = MetaStore::open_or_create(&dir.join("meta.sqlite"), false).unwrap();
+
+        let c1 = store
+            .create_cohort_in_folder("G | First", "explicit", "", "", "[10,20,30]", "GroupG")
+            .unwrap();
+        let c2 = store
+            .create_cohort_in_folder("G | Second", "explicit", "", "", "[40,50]", "")
+            .unwrap();
+        assert_eq!(c1.folder, "GroupG");
+
+        let summaries = store.list_cohort_summaries().unwrap();
+        assert_eq!(summaries.len(), 2);
+        let s1 = summaries.iter().find(|s| s.cohort_id == c1.cohort_id).unwrap();
+        assert_eq!(s1.member_count, 3);
+        assert_eq!(s1.folder, "GroupG");
+
+        store.create_cohort_folder("GroupH").unwrap();
+        assert_eq!(store.set_cohorts_folder_batch(&[c2.cohort_id], "GroupH").unwrap(), 1);
+        let renamed = store.rename_cohort_folder("GroupH", "GroupH2").unwrap();
+        assert!(renamed.contains(&"GroupH2".to_string()));
+        assert_eq!(
+            store
+                .list_cohort_summaries()
+                .unwrap()
+                .iter()
+                .find(|s| s.cohort_id == c2.cohort_id)
+                .unwrap()
+                .folder,
+            "GroupH2"
+        );
+
+        store.delete_cohort_folder("GroupH2").unwrap();
+        assert_eq!(
+            store
+                .list_cohort_summaries()
+                .unwrap()
+                .iter()
+                .find(|s| s.cohort_id == c2.cohort_id)
+                .unwrap()
+                .folder,
+            ""
+        );
+        assert_eq!(store.delete_cohorts_batch(&[c1.cohort_id, c2.cohort_id]).unwrap(), 2);
+        assert!(store.list_cohort_summaries().unwrap().is_empty());
+
+        for (pid, zone) in [(11u64, "<10%"), (22u64, "10-20%")] {
+            store
+                .upsert_bulochka_hand_eval(&BulochkaHandEvalRecord {
+                    hand_uid: 901,
+                    hero_player_id: pid,
+                    source: "evaluate".into(),
+                    worst_zone: zone.into(),
+                    primary_topic: "".into(),
+                    primary_street: "flop".into(),
+                    hero_dec_index: 1,
+                    min_hero_prob: 0.08,
+                    reviewed: false,
+                    starred: false,
+                    payload_json: "{\"model_ver\":91,\"source\":\"evaluate\",\"decisions\":[]}".into(),
+                    updated_at: 700,
+                })
+                .unwrap();
+        }
+        let all_rows = store.get_bulochka_hand_evals_all_for_uids(&[901], None).unwrap();
+        assert_eq!(all_rows.get(&901).map(|v| v.len()), Some(2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

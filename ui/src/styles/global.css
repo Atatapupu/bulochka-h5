@@ -1119,7 +1119,7 @@ button:disabled {
   right: 16px;
   top: auto;
   bottom: 16px;
-  z-index: 120;
+  z-index: 1400;
   display: grid;
   gap: 7px;
   max-width: min(380px, calc(100vw - 32px));

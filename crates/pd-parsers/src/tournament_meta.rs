@@ -1603,7 +1603,11 @@ pub fn reclassify_raw_header_with_source(
 
     let (mut new_fmt, mut pb): (GameFormat, ParsedBuyin) = if room == Room::IPoker && trimmed.starts_with('<')
     {
-        let header_slice = &trimmed[..trimmed.len().min(2048)];
+        let mut header_end = trimmed.len().min(2048);
+        while header_end > 0 && !trimmed.is_char_boundary(header_end) {
+            header_end -= 1;
+        }
+        let header_slice = &trimmed[..header_end];
         let extract_tag = |tag: &str| -> String {
             let open = format!("<{tag}>");
             let close = format!("</{tag}>");
@@ -2579,6 +2583,58 @@ Table '991122334 12' 9-max Seat #1 is the button";
         let zero_ps = "PokerStars Hand #1: Tournament #2, $0+$0 USD Hold'em No Limit - Level I (10/20)";
         assert_eq!(extract_tournament_buyin_raw_from_raw(Room::PokerStars, zero_ps), None);
         assert_eq!(clean_tournament_display_title(Some("$0+$0 USD"), Some("2"), None), None);
+    }
+
+    #[test]
+    fn ipoker_utf8_cyrillic_crossing_byte_2048_never_panics() {
+        // Place a 2-byte UTF-8 character (`я`) strictly across byte index 2047..2049 inside an iPoker XML header.
+        let prefix = "<session><general><tournamentname>Test </tournamentname><note>";
+        let pad_len = 2047 - prefix.len();
+        let mut xml = String::from(prefix);
+        xml.push_str(&"a".repeat(pad_len));
+        xml.push('я');
+        xml.push_str("</note><gametype>Holdem NL 10/20</gametype></general></session>");
+        assert!(!xml.is_char_boundary(2048), "test setup must straddle byte 2048");
+
+        let existing = pd_model::HandRec {
+            hand_uid: 0,
+            dedup_key: 0,
+            timestamp_utc: 0,
+            sb_units: 0,
+            bb_units: 0,
+            ante_units: 0,
+            straddle_units: 0,
+            rake_units: 0,
+            splash_units: 0,
+            event_offset: 0,
+            upload_id: 0,
+            flags: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            event_count: 0,
+            tournament_level: 0,
+            room_id: Room::IPoker as u8,
+            game_type: pd_model::GameType::Nlh as u8,
+            format: GameFormat::Cash as u8,
+            currency: Currency::Eur as u8,
+            table_max: 6,
+            n_players: 2,
+            button_seat: 1,
+            num_boards: 0,
+            board_lens: [0; 3],
+            buyin_currency: Currency::Eur as u8,
+            boards: [0xFF; 15],
+            _pad1: 0,
+            board_texture_bits: 0,
+            raw_entry_idx: 0,
+        };
+
+        let _res = reclassify_raw_header_with_source(
+            Room::IPoker,
+            None,
+            &xml,
+            &existing,
+        );
     }
 }
 

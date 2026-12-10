@@ -1581,5 +1581,32 @@ mod tests {
             "expected 4max CO bracket row, got: {:?}",
             rep4.stack_brackets
         );
+
+        let mut cohort_pids = vec![hero_id];
+        cohort_pids.extend(8_800_001u64..=8_800_070u64);
+        let rep_large_cohort = build_spin_analytics_report_cancellable(
+            &db,
+            &Subject::Cohort {
+                name: Some("Spin71".into()),
+                player_ids: cohort_pids,
+            },
+            "Spin71".into(),
+            &QueryFilter::new(),
+            100,
+            &|| false,
+        )
+        .unwrap();
+        assert!(
+            rep_large_cohort.is_pool_mode,
+            "Spin cohort > 64 members must switch to bounded pool_mode"
+        );
+        assert_eq!(
+            rep_large_cohort.total_hands,
+            rep4.total_hands,
+            "large spin cohort pool_mode must filter strictly to cohort members ({} vs {})",
+            rep_large_cohort.total_hands,
+            rep4.total_hands
+        );
+        assert_ne!(vill_rep.total_hands, 0);
     }
 }

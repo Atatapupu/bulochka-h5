@@ -156,6 +156,7 @@ pub const SETTING_IMPORT_RENAME_HERO_NICK: &str = "import_rename_hero_nick";
 pub const SETTING_HERO_NICK_PRESETS: &str = "hero_nick_presets_json";
 pub const SETTING_RESEARCH_PRESET_FOLDERS: &str = "research_preset_folders_json";
 pub const SETTING_RESEARCH_SPOT_FOLDERS: &str = "research_spot_folders_json";
+pub const SETTING_ALIAS_FOLDERS: &str = "alias_folders_json";
 pub const SETTING_AUTO_IMPORT_CONFIG: &str = "auto_import_config_json";
 pub const SETTING_AUTO_IMPORT_SEEN: &str = "auto_import_seen_json";
 
@@ -235,6 +236,7 @@ CREATE TABLE IF NOT EXISTS aliases (
     alias_id     INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL UNIQUE,
     members_json TEXT NOT NULL,
+    folder       TEXT NOT NULL DEFAULT '',
     created_at   INTEGER NOT NULL,
     updated_at   INTEGER NOT NULL
 );
@@ -251,6 +253,16 @@ CREATE INDEX IF NOT EXISTS idx_cfg_aliases_name ON aliases(name);
 pub struct GlobalConfigStore {
     path: PathBuf,
     conn: Connection,
+    has_alias_folder_col: bool,
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(cols.iter().any(|c| c == col))
 }
 
 impl GlobalConfigStore {
@@ -276,21 +288,26 @@ impl GlobalConfigStore {
         )?;
         conn.execute_batch(CONFIG_SCHEMA_SQL)?;
         // Safe migration for existing config.sqlite databases created before v5.0.26
-        let has_folder: bool = {
-            let mut stmt = conn.prepare("PRAGMA table_info(script_presets)")?;
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            cols.iter().any(|c| c == "folder")
-        };
-        if !has_folder {
+        if !table_has_column(&conn, "script_presets", "folder")? {
             conn.execute(
                 "ALTER TABLE script_presets ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
         }
-        Ok(Self { path, conn })
+        // Safe migration for existing config.sqlite databases created before v5.0.91
+        let mut has_alias_folder_col = table_has_column(&conn, "aliases", "folder")?;
+        if !has_alias_folder_col {
+            conn.execute(
+                "ALTER TABLE aliases ADD COLUMN folder TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+            has_alias_folder_col = true;
+        }
+        Ok(Self {
+            path,
+            conn,
+            has_alias_folder_col,
+        })
     }
 
     /// Open or initialize the shared config store at [`default_global_config_path`].
@@ -308,7 +325,12 @@ impl GlobalConfigStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&path, flags)?;
         conn.busy_timeout(std::time::Duration::from_millis(5_000))?;
-        Ok(Some(Self { path, conn }))
+        let has_alias_folder_col = table_has_column(&conn, "aliases", "folder").unwrap_or(false);
+        Ok(Some(Self {
+            path,
+            conn,
+            has_alias_folder_col,
+        }))
     }
 
     pub fn path(&self) -> &Path {
@@ -842,7 +864,12 @@ impl GlobalConfigStore {
         self.set_setting(setting_key, &json)
     }
 
-    fn list_folders_scoped(&self, setting_key: &str, kind_where: &str) -> Result<Vec<String>> {
+    fn list_folders_for(
+        &self,
+        setting_key: &str,
+        table: &str,
+        extra_where: &str,
+    ) -> Result<Vec<String>> {
         let mut set = std::collections::BTreeSet::new();
         for f in self.read_saved_folders_for(setting_key)? {
             let norm = normalize_folder_path(&f);
@@ -850,9 +877,7 @@ impl GlobalConfigStore {
                 set.insert(anc);
             }
         }
-        let sql = format!(
-            "SELECT DISTINCT folder FROM script_presets WHERE folder != '' AND {kind_where}"
-        );
+        let sql = format!("SELECT DISTINCT folder FROM {table} WHERE {extra_where}");
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         for r in rows {
@@ -864,15 +889,16 @@ impl GlobalConfigStore {
         Ok(set.into_iter().collect())
     }
 
-    fn create_folder_scoped(
+    fn create_folder_for(
         &mut self,
         setting_key: &str,
-        kind_where: &str,
+        table: &str,
+        extra_where: &str,
         folder: &str,
     ) -> Result<Vec<String>> {
         let norm = normalize_folder_path(folder);
         let mut set: std::collections::BTreeSet<String> = self
-            .list_folders_scoped(setting_key, kind_where)?
+            .list_folders_for(setting_key, table, extra_where)?
             .into_iter()
             .collect();
         for anc in folder_ancestors(&norm) {
@@ -883,23 +909,23 @@ impl GlobalConfigStore {
         Ok(out)
     }
 
-    fn rename_folder_scoped(
+    fn rename_folder_for(
         &mut self,
         setting_key: &str,
-        kind_where: &str,
+        table: &str,
+        id_col: &str,
+        extra_where: &str,
         old_folder: &str,
         new_folder: &str,
     ) -> Result<Vec<String>> {
         let old_norm = normalize_folder_path(old_folder);
         let new_norm = normalize_folder_path(new_folder);
         if old_norm.is_empty() || new_norm.is_empty() || old_norm == new_norm {
-            return self.list_folders_scoped(setting_key, kind_where);
+            return self.list_folders_for(setting_key, table, extra_where);
         }
         {
             let tx = self.conn.transaction()?;
-            let select_sql = format!(
-                "SELECT preset_id, folder FROM script_presets WHERE folder != '' AND {kind_where}"
-            );
+            let select_sql = format!("SELECT {id_col}, folder FROM {table} WHERE {extra_where}");
             let rows: Vec<(i64, String)> = {
                 let mut stmt = tx.prepare(&select_sql)?;
                 let mapped =
@@ -911,13 +937,12 @@ impl GlobalConfigStore {
                 acc
             };
             let now = now_unix_secs();
-            for (pid, f) in rows {
+            let upd_sql =
+                format!("UPDATE {table} SET folder = ?1, updated_at = ?2 WHERE {id_col} = ?3");
+            for (row_id, f) in rows {
                 let fn_norm = normalize_folder_path(&f);
                 if let Some(updated) = remap_folder_prefix(&fn_norm, &old_norm, &new_norm) {
-                    tx.execute(
-                        "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
-                        params![updated, now, pid],
-                    )?;
+                    tx.execute(&upd_sql, params![updated, now, row_id])?;
                 }
             }
             let saved_raw: Option<String> = tx
@@ -954,25 +979,25 @@ impl GlobalConfigStore {
             )?;
             tx.commit()?;
         }
-        self.list_folders_scoped(setting_key, kind_where)
+        self.list_folders_for(setting_key, table, extra_where)
     }
 
-    fn delete_folder_scoped(
+    fn delete_folder_for(
         &mut self,
         setting_key: &str,
-        kind_where: &str,
+        table: &str,
+        id_col: &str,
+        extra_where: &str,
         folder: &str,
     ) -> Result<Vec<String>> {
         let target = normalize_folder_path(folder);
         if target.is_empty() {
-            return self.list_folders_scoped(setting_key, kind_where);
+            return self.list_folders_for(setting_key, table, extra_where);
         }
         let parent = parent_folder(&target);
         {
             let tx = self.conn.transaction()?;
-            let select_sql = format!(
-                "SELECT preset_id, folder FROM script_presets WHERE folder != '' AND {kind_where}"
-            );
+            let select_sql = format!("SELECT {id_col}, folder FROM {table} WHERE {extra_where}");
             let rows: Vec<(i64, String)> = {
                 let mut stmt = tx.prepare(&select_sql)?;
                 let mapped =
@@ -984,13 +1009,12 @@ impl GlobalConfigStore {
                 acc
             };
             let now = now_unix_secs();
-            for (pid, f) in rows {
+            let upd_sql =
+                format!("UPDATE {table} SET folder = ?1, updated_at = ?2 WHERE {id_col} = ?3");
+            for (row_id, f) in rows {
                 let fn_norm = normalize_folder_path(&f);
                 if let Some(updated) = remap_folder_prefix(&fn_norm, &target, &parent) {
-                    tx.execute(
-                        "UPDATE script_presets SET folder = ?1, updated_at = ?2 WHERE preset_id = ?3",
-                        params![updated, now, pid],
-                    )?;
+                    tx.execute(&upd_sql, params![updated, now, row_id])?;
                 }
             }
             let saved_raw: Option<String> = tx
@@ -1027,49 +1051,115 @@ impl GlobalConfigStore {
             )?;
             tx.commit()?;
         }
-        self.list_folders_scoped(setting_key, kind_where)
+        self.list_folders_for(setting_key, table, extra_where)
     }
 
     pub fn list_preset_folders(&self) -> Result<Vec<String>> {
-        self.list_folders_scoped(SETTING_RESEARCH_PRESET_FOLDERS, "kind != 'pots_spot'")
+        self.list_folders_for(
+            SETTING_RESEARCH_PRESET_FOLDERS,
+            "script_presets",
+            "folder != '' AND kind != 'pots_spot'",
+        )
     }
 
     pub fn create_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
-        self.create_folder_scoped(SETTING_RESEARCH_PRESET_FOLDERS, "kind != 'pots_spot'", folder)
+        self.create_folder_for(
+            SETTING_RESEARCH_PRESET_FOLDERS,
+            "script_presets",
+            "folder != '' AND kind != 'pots_spot'",
+            folder,
+        )
     }
 
     pub fn rename_preset_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
-        self.rename_folder_scoped(
+        self.rename_folder_for(
             SETTING_RESEARCH_PRESET_FOLDERS,
-            "kind != 'pots_spot'",
+            "script_presets",
+            "preset_id",
+            "folder != '' AND kind != 'pots_spot'",
             old_folder,
             new_folder,
         )
     }
 
     pub fn delete_preset_folder(&mut self, folder: &str) -> Result<Vec<String>> {
-        self.delete_folder_scoped(SETTING_RESEARCH_PRESET_FOLDERS, "kind != 'pots_spot'", folder)
+        self.delete_folder_for(
+            SETTING_RESEARCH_PRESET_FOLDERS,
+            "script_presets",
+            "preset_id",
+            "folder != '' AND kind != 'pots_spot'",
+            folder,
+        )
     }
 
     pub fn list_spot_folders(&self) -> Result<Vec<String>> {
-        self.list_folders_scoped(SETTING_RESEARCH_SPOT_FOLDERS, "kind = 'pots_spot'")
+        self.list_folders_for(
+            SETTING_RESEARCH_SPOT_FOLDERS,
+            "script_presets",
+            "folder != '' AND kind = 'pots_spot'",
+        )
     }
 
     pub fn create_spot_folder(&mut self, folder: &str) -> Result<Vec<String>> {
-        self.create_folder_scoped(SETTING_RESEARCH_SPOT_FOLDERS, "kind = 'pots_spot'", folder)
+        self.create_folder_for(
+            SETTING_RESEARCH_SPOT_FOLDERS,
+            "script_presets",
+            "folder != '' AND kind = 'pots_spot'",
+            folder,
+        )
     }
 
     pub fn rename_spot_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
-        self.rename_folder_scoped(
+        self.rename_folder_for(
             SETTING_RESEARCH_SPOT_FOLDERS,
-            "kind = 'pots_spot'",
+            "script_presets",
+            "preset_id",
+            "folder != '' AND kind = 'pots_spot'",
             old_folder,
             new_folder,
         )
     }
 
     pub fn delete_spot_folder(&mut self, folder: &str) -> Result<Vec<String>> {
-        self.delete_folder_scoped(SETTING_RESEARCH_SPOT_FOLDERS, "kind = 'pots_spot'", folder)
+        self.delete_folder_for(
+            SETTING_RESEARCH_SPOT_FOLDERS,
+            "script_presets",
+            "preset_id",
+            "folder != '' AND kind = 'pots_spot'",
+            folder,
+        )
+    }
+
+    pub fn list_alias_folders(&self) -> Result<Vec<String>> {
+        if !self.has_alias_folder_col {
+            return self.read_saved_folders_for(SETTING_ALIAS_FOLDERS);
+        }
+        self.list_folders_for(SETTING_ALIAS_FOLDERS, "aliases", "folder != ''")
+    }
+
+    pub fn create_alias_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        self.create_folder_for(SETTING_ALIAS_FOLDERS, "aliases", "folder != ''", folder)
+    }
+
+    pub fn rename_alias_folder(&mut self, old_folder: &str, new_folder: &str) -> Result<Vec<String>> {
+        self.rename_folder_for(
+            SETTING_ALIAS_FOLDERS,
+            "aliases",
+            "alias_id",
+            "folder != ''",
+            old_folder,
+            new_folder,
+        )
+    }
+
+    pub fn delete_alias_folder(&mut self, folder: &str) -> Result<Vec<String>> {
+        self.delete_folder_for(
+            SETTING_ALIAS_FOLDERS,
+            "aliases",
+            "alias_id",
+            "folder != ''",
+            folder,
+        )
     }
 
     pub fn get_script_preset(&self, preset_id: i64) -> Result<Option<ScriptPresetRecord>> {
@@ -1144,60 +1234,107 @@ impl GlobalConfigStore {
             alias_id: id,
             name: name.to_string(),
             members_json: members_json.to_string(),
+            folder: String::new(),
             created_at: now,
         })
     }
 
     pub fn upsert_alias(&mut self, name: &str, members_json: &str) -> Result<AliasRecord> {
+        self.upsert_alias_with_folder(name, members_json, None)
+    }
+
+    pub fn upsert_alias_with_folder(
+        &mut self,
+        name: &str,
+        members_json: &str,
+        folder: Option<&str>,
+    ) -> Result<AliasRecord> {
         let now = now_unix_secs();
-        self.conn.execute(
-            "INSERT INTO aliases (name, members_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(name) DO UPDATE SET
-                 members_json = excluded.members_json,
-                 updated_at = excluded.updated_at",
-            params![name, members_json, now, now],
-        )?;
-        // Exact (case-sensitive) match: the UNIQUE key is case-sensitive, so a
-        // NOCASE lookup could return an older case-variant row.
+        let norm_folder = folder.map(normalize_folder_path);
+        if let Some(ref nf) = norm_folder {
+            if !nf.is_empty() {
+                let _ = self.create_alias_folder(nf);
+            }
+            self.conn.execute(
+                "INSERT INTO aliases (name, members_json, folder, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(name) DO UPDATE SET
+                     members_json = excluded.members_json,
+                     folder = excluded.folder,
+                     updated_at = excluded.updated_at",
+                params![name, members_json, nf, now, now],
+            )?;
+        } else {
+            // Preserve any existing `folder` when upserting without an explicit folder override.
+            self.conn.execute(
+                "INSERT INTO aliases (name, members_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(name) DO UPDATE SET
+                     members_json = excluded.members_json,
+                     updated_at = excluded.updated_at",
+                params![name, members_json, now, now],
+            )?;
+        }
+        let folder_expr = if self.has_alias_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT alias_id, name, members_json, folder_val, created_at FROM (
+                 SELECT alias_id, name, members_json, {folder_expr} AS folder_val, created_at
+                 FROM aliases WHERE name = ?1
+             )"
+        );
         self.conn
-            .query_row(
-                "SELECT alias_id, name, members_json, created_at FROM aliases WHERE name = ?1",
-                params![name],
-                map_alias_row,
-            )
+            .query_row(&sql, params![name], map_alias_row)
             .optional()?
             .ok_or_else(|| StorageError::NotFound(format!("alias '{name}'")))
     }
 
     pub fn get_alias(&self, alias_id: i64) -> Result<Option<AliasRecord>> {
+        let folder_expr = if self.has_alias_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT alias_id, name, members_json, {folder_expr}, created_at FROM aliases WHERE alias_id = ?1"
+        );
         self.conn
-            .query_row(
-                "SELECT alias_id, name, members_json, created_at FROM aliases WHERE alias_id = ?1",
-                params![alias_id],
-                map_alias_row,
-            )
+            .query_row(&sql, params![alias_id], map_alias_row)
             .optional()
             .map_err(StorageError::Sqlite)
     }
 
     pub fn get_alias_by_name(&self, name: &str) -> Result<Option<AliasRecord>> {
+        let folder_expr = if self.has_alias_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT alias_id, name, members_json, {folder_expr}, created_at
+             FROM aliases WHERE name = ?1 COLLATE NOCASE"
+        );
         self.conn
-            .query_row(
-                "SELECT alias_id, name, members_json, created_at FROM aliases WHERE name = ?1 COLLATE NOCASE",
-                params![name],
-                map_alias_row,
-            )
+            .query_row(&sql, params![name], map_alias_row)
             .optional()
             .map_err(StorageError::Sqlite)
     }
 
     pub fn list_aliases(&self) -> Result<Vec<AliasRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT alias_id, name, members_json, created_at
+        let folder_expr = if self.has_alias_folder_col {
+            "folder"
+        } else {
+            "'' AS folder"
+        };
+        let sql = format!(
+            "SELECT alias_id, name, members_json, {folder_expr}, created_at
              FROM aliases
-             ORDER BY updated_at DESC, name COLLATE NOCASE ASC",
-        )?;
+             ORDER BY updated_at DESC, name COLLATE NOCASE ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], map_alias_row)?;
         let mut out = Vec::new();
         for r in rows {
@@ -1207,12 +1344,56 @@ impl GlobalConfigStore {
     }
 
     pub fn update_alias(&mut self, alias_id: i64, name: &str, members_json: &str) -> Result<bool> {
+        self.update_alias_with_folder(alias_id, name, members_json, None)
+    }
+
+    pub fn update_alias_with_folder(
+        &mut self,
+        alias_id: i64,
+        name: &str,
+        members_json: &str,
+        folder: Option<&str>,
+    ) -> Result<bool> {
         let now = now_unix_secs();
-        let changed = self.conn.execute(
-            "UPDATE aliases SET name = ?2, members_json = ?3, updated_at = ?4 WHERE alias_id = ?1",
-            params![alias_id, name, members_json, now],
-        )?;
+        let changed = if let Some(f) = folder {
+            let norm = normalize_folder_path(f);
+            if !norm.is_empty() {
+                let _ = self.create_alias_folder(&norm);
+            }
+            self.conn.execute(
+                "UPDATE aliases SET name = ?2, members_json = ?3, folder = ?4, updated_at = ?5 WHERE alias_id = ?1",
+                params![alias_id, name, members_json, norm, now],
+            )?
+        } else {
+            self.conn.execute(
+                "UPDATE aliases SET name = ?2, members_json = ?3, updated_at = ?4 WHERE alias_id = ?1",
+                params![alias_id, name, members_json, now],
+            )?
+        };
         Ok(changed > 0)
+    }
+
+    pub fn set_aliases_folder_batch(&mut self, alias_ids: &[i64], folder: &str) -> Result<usize> {
+        if alias_ids.is_empty() {
+            return Ok(0);
+        }
+        let norm = normalize_folder_path(folder);
+        if !norm.is_empty() {
+            let _ = self.create_alias_folder(&norm);
+        }
+        let now = now_unix_secs();
+        let tx = self.conn.transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE aliases SET folder = ?1, updated_at = ?2 WHERE alias_id = ?3",
+            )?;
+            for &aid in alias_ids {
+                updated += stmt.execute(params![norm, now, aid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn delete_alias(&mut self, alias_id: i64) -> Result<bool> {
@@ -1315,7 +1496,8 @@ fn map_alias_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AliasRecord> {
         alias_id: r.get(0)?,
         name: r.get(1)?,
         members_json: r.get(2)?,
-        created_at: r.get(3)?,
+        folder: r.get(3)?,
+        created_at: r.get(4)?,
     })
 }
 
@@ -1348,6 +1530,52 @@ mod tests {
         let v1 = store_a.data_version().unwrap();
         assert_ne!(v1, v0, "PRAGMA data_version must advance after external commit");
         assert!(store_a.get_custom_stat("EXT_TEST").unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v5091_alias_folders_crud_and_batch_move_preserve_aliases() {
+        let dir = std::env::temp_dir().join(format!("pd_cfg_alias_fld_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+
+        let mut store = GlobalConfigStore::open_or_create(&cfg_path).unwrap();
+        let a1 = store
+            .upsert_alias_with_folder("PS10 | Alpha", "[]", None)
+            .unwrap();
+        let a2 = store
+            .upsert_alias_with_folder("PS10 | Beta", "[]", Some("PS10"))
+            .unwrap();
+        assert_eq!(a2.folder, "PS10");
+
+        let created = store.create_alias_folder("PS10").unwrap();
+        assert!(created.contains(&"PS10".to_string()));
+        let moved = store
+            .set_aliases_folder_batch(&[a1.alias_id, a2.alias_id], "PS10")
+            .unwrap();
+        assert_eq!(moved, 2);
+
+        let renamed = store.rename_alias_folder("PS10", "PS10 Group").unwrap();
+        assert!(renamed.contains(&"PS10 Group".to_string()));
+        assert!(!renamed.contains(&"PS10".to_string()));
+        let listed = store.list_aliases().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|a| a.folder == "PS10 Group"));
+
+        // Deleting a group ungroups aliases without deleting them!
+        let remaining = store.delete_alias_folder("PS10 Group").unwrap();
+        assert!(!remaining.contains(&"PS10 Group".to_string()));
+        let after_del = store.list_aliases().unwrap();
+        assert_eq!(after_del.len(), 2);
+        assert!(after_del.iter().all(|a| a.folder.is_empty()));
+
+        // Read-only open must work seamlessly without write migrations.
+        let ro = GlobalConfigStore::open_readonly_if_exists(&cfg_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ro.list_aliases().unwrap().len(), 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

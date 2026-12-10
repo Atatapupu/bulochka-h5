@@ -471,10 +471,16 @@ export interface AliasMemberDto {
 export interface AliasDto {
   alias_id: number;
   name: string;
+  folder?: string;
   members: AliasMemberDto[];
   matched_members?: number;
   total_hands?: number;
   created_at: number;
+}
+
+export interface AliasListResponse {
+  aliases: AliasDto[];
+  folders?: string[];
 }
 
 export interface AliasImportH2nResponse {
@@ -525,12 +531,18 @@ export interface CohortRule {
 export interface CohortDto {
   cohort_id: number;
   name: string;
+  folder?: string;
   mode: 'explicit' | 'dynamic';
   rule?: CohortRule | null;
   membership_hash: string;
   member_count: number;
-  player_ids: number[];
+  player_ids?: number[];
   created_at: number;
+}
+
+export interface CohortListResponse {
+  cohorts: CohortDto[];
+  folders?: string[];
 }
 
 /* 4. H2N3 Config Scanner & Importer */
@@ -1702,7 +1714,7 @@ export interface UpsertResearchPresetRequest {
   embed_script_code?: boolean;
 }
 
-export type ResearchFolderScope = 'presets' | 'runs' | 'spots';
+export type ResearchFolderScope = 'presets' | 'runs' | 'spots' | 'aliases' | 'cohorts';
 
 export interface ResearchFoldersResponse {
   scope: ResearchFolderScope;
