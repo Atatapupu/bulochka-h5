@@ -4,6 +4,7 @@ pub mod common;
 pub mod ipoker;
 pub mod partypoker;
 pub mod pppoker;
+pub mod ps_rooms;
 pub mod suprema;
 pub mod winamax;
 pub mod wpn;
@@ -24,6 +25,9 @@ pub fn parsers() -> Vec<Box<dyn RoomParser>> {
         Box::new(chico::ChicoParser),
         Box::new(partypoker::PartyPokerParser),
         Box::new(pppoker::PPPokerParser),
+        Box::new(ps_rooms::POKERDOM),
+        Box::new(ps_rooms::XPOKER),
+        Box::new(ps_rooms::VBET),
         Box::new(suprema::SupremaAndH2n4Parser),
     ]
 }

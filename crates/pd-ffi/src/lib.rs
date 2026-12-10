@@ -288,6 +288,9 @@ fn parse_room_str(s: &str) -> Option<Room> {
         "clawpoker" | "claw" => Some(Room::ClawPoker),
         "party" | "partypoker" | "bwin" => Some(Room::PartyPoker),
         "pppoker" | "ppp" => Some(Room::PPPoker),
+        "pokerdom" | "pdom" => Some(Room::Pokerdom),
+        "xpoker" | "x-poker" | "xpk" => Some(Room::XPoker),
+        "vbet" => Some(Room::VBet),
         _ => None,
     }
 }

@@ -96,6 +96,9 @@ impl RoomParser for GGPokerParser {
                     || t.starts_with("CGG_")
                     || t.starts_with("SPMA_")
                     || t.starts_with("PPP_")
+                    || t.starts_with("PDOM_")
+                    || t.starts_with("XPK_")
+                    || t.starts_with("VBET_")
                 {
                     return false;
                 }

@@ -20,6 +20,9 @@ export const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
   { id: 'clawpoker', label: 'ClawPoker' },
   { id: 'partypoker', label: 'PartyPoker' },
   { id: 'pppoker', label: 'PPPoker' },
+  { id: 'pokerdom', label: 'Pokerdom' },
+  { id: 'xpoker', label: 'XPoker' },
+  { id: 'vbet', label: 'VBet' },
 ];
 
 export const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
@@ -232,6 +235,9 @@ export function roomLabel(room: string): string {
     clawpoker: 'ClawPoker',
     partypoker: 'PartyPoker',
     pppoker: 'PPPoker',
+    pokerdom: 'Pokerdom',
+    xpoker: 'XPoker',
+    vbet: 'VBet',
     unknown: getActiveUiLang() === 'en' ? 'Other' : 'Другой',
   };
   return map[key] ?? room;

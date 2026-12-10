@@ -596,6 +596,7 @@ fn detect_text_boundary_hint(
                 || line.starts_with("PokerStars Home Game Hand #")
                 || line.starts_with("PokerStars Game #")
                 || line.starts_with("Poker Hand #")
+                || line.starts_with("Pokerdom Hand #")
             {
                 return Some((BoundaryKind::Standard, None));
             }
@@ -606,6 +607,16 @@ fn detect_text_boundary_hint(
                 || line.starts_with("GG Network Hand #")
                 || line.starts_with("GGPoker Hand #")
             {
+                return Some((BoundaryKind::Standard, None));
+            }
+        }
+        b'V' => {
+            if line.starts_with("VBet Hand #") {
+                return Some((BoundaryKind::Standard, None));
+            }
+        }
+        b'X' => {
+            if line.starts_with("XPoker Hand #") {
                 return Some((BoundaryKind::Standard, None));
             }
         }
@@ -729,6 +740,9 @@ const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
     "WPT Global Hand ",
     "WPTGlobal Hand ",
     "CoinPoker Hand ",
+    "Pokerdom Hand ",
+    "XPoker Hand ",
+    "VBet Hand ",
     "ClawPoker Hand ",
     "BetOnline Hand ",
     "GGPoker Hand ",

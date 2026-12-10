@@ -17,6 +17,9 @@ export type Room =
   | 'clawpoker'
   | 'partypoker'
   | 'pppoker'
+  | 'pokerdom'
+  | 'xpoker'
+  | 'vbet'
   | 'unknown';
 
 export type GameType = 'nlh' | 'plo4' | 'plo5' | 'plo6' | 'short_deck';

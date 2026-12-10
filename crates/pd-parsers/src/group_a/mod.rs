@@ -14,7 +14,7 @@ use crate::RoomParser;
 /// Returns all Group A room parsers in detection priority order.
 /// Specific rooms (`888`, `CoinPoker`, `GGPoker`) run before `PokerStars` so H2N3/H2N4
 /// converted files (`Table 'GG ...'`, `Table 'CPR_...'`) are claimed by their true room,
-/// and `PokerStars` yields Group B table prefixes (`WPN_`, `IP_`, `CHC_`, `WPT_`, `WPTG_`, `PKNG_`, `CGG_`, `SPMA_`, `PPP_`).
+/// and `PokerStars` yields Group B table prefixes (`WPN_`, `IP_`, `CHC_`, `WPT_`, `WPTG_`, `PKNG_`, `CGG_`, `SPMA_`, `PPP_`, `PDOM_`, `XPK_`, `VBET_`).
 pub fn parsers() -> Vec<Box<dyn RoomParser>> {
     vec![
         Box::new(p888::P888Parser),

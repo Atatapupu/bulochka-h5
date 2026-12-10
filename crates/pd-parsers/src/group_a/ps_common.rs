@@ -717,6 +717,9 @@ pub fn is_foreign_ps_table_prefix(table_name: &str) -> bool {
         || table_name.starts_with("CGG_")
         || table_name.starts_with("SPMA_")
         || table_name.starts_with("PPP_")
+        || table_name.starts_with("PDOM_")
+        || table_name.starts_with("XPK_")
+        || table_name.starts_with("VBET_")
         || table_name.starts_with("PBRS_")
 }
 
