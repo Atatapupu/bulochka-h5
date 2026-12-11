@@ -2279,6 +2279,47 @@ fn graph_currency_symbol(c: Currency) -> &'static str {
     }
 }
 
+/// Merge sorted segments directly into the graph accumulator. Only one key per
+/// segment is queued, even when a cluster contains hundreds of thousands of hands.
+fn merge_graph_segments<T>(
+    segments: &[Vec<T>],
+    key: impl Fn(&T) -> (i64, u64),
+    mut emit: impl FnMut(&T),
+) {
+    use std::cmp::Reverse;
+    use std::collections::{binary_heap::PeekMut, BinaryHeap};
+
+    let mut heads = BinaryHeap::with_capacity(segments.len());
+    for (i, segment) in segments.iter().enumerate() {
+        if let Some(first) = segment.first() {
+            heads.push(Reverse((key(first), i, 0usize)));
+        }
+    }
+    while let Some(mut head) = heads.peek_mut() {
+        let Reverse((_, i, pos)) = *head;
+        emit(&segments[i][pos]);
+        if let Some(next) = segments[i].get(pos + 1) {
+            *head = Reverse((key(next), i, pos + 1));
+        } else {
+            PeekMut::pop(head);
+        }
+    }
+}
+
+#[test]
+fn graph_merge_preserves_chronology_and_uid_tiebreaks() {
+    for count in 0..=16 {
+        let segments: Vec<Vec<_>> = (0..count)
+            .map(|i| (0..i * 3).map(|j| (j / 4 - 1, j as u64 * 16 + i as u64)).collect())
+            .collect();
+        let mut expected: Vec<_> = segments.iter().flatten().copied().collect();
+        expected.sort_unstable();
+        let mut actual = Vec::new();
+        merge_graph_segments(&segments, |p| *p, |p| actual.push(*p));
+        assert_eq!(actual, expected);
+    }
+}
+
 pub async fn player_graph(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PlayerGraphRequest>,
@@ -2602,7 +2643,7 @@ pub async fn player_graph(
                 *pts = next;
             };
 
-            let mut push_delta = |d: OrderedHandDelta| {
+            let mut push_delta = |d: &OrderedHandDelta| {
                 if !first_ts_set {
                     first_ts_set = true;
                     points.push(PlayerGraphPointDto {
@@ -2827,12 +2868,13 @@ pub async fn player_graph(
                     let rake_cash = rake_u * inv_scale;
                     let splash_bb = splash_u * inv_bb;
                     let splash_cash = splash_u * inv_scale;
+                    let tournament_hash = seg.tournament_hash(hidx as u32);
                     deltas.push(OrderedHandDelta {
                         ts: h.timestamp_utc,
                         uid: h.hand_uid,
                         room_id: h.room_id,
-                        tournament_hash: seg.tournament_hash(hidx as u32),
-                        is_tourney: seg.tournament_hash(hidx as u32) != 0
+                        tournament_hash,
+                        is_tourney: tournament_hash != 0
                             || pd_model::GameFormat::from_u8(h.format).is_tournament(),
                         currency: h.currency,
                         seats: a.seats,
@@ -2868,7 +2910,7 @@ pub async fn player_graph(
                     let chunk_results: Vec<ApiResult<Vec<OrderedHandDelta>>> = graph_pool
                         .install(|| run.par_iter().map(|&si| eval_segment_deltas(si)).collect());
                     for seg_res in chunk_results {
-                        for d in seg_res? {
+                        for d in &seg_res? {
                             push_delta(d);
                         }
                     }
@@ -2882,14 +2924,8 @@ pub async fn player_graph(
                                 .map(|&si| eval_segment_deltas(si))
                                 .collect()
                         });
-                    let mut merged: Vec<OrderedHandDelta> = Vec::new();
-                    for seg_res in chunk_results {
-                        merged.extend(seg_res?);
-                    }
-                    merged.sort_unstable_by_key(|d| (d.ts, d.uid));
-                    for d in merged {
-                        push_delta(d);
-                    }
+                    let runs: Vec<_> = chunk_results.into_iter().collect::<ApiResult<_>>()?;
+                    merge_graph_segments(&runs, |d| (d.ts, d.uid), &mut push_delta);
                 }
             }
 
