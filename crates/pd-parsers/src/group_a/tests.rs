@@ -413,7 +413,20 @@ Seat 2: Villain (big blind) folded before Flop
     assert_eq!(parsed_claw.room, Room::ClawPoker);
 
     // 3. PokerStars yields WPT/Chico/WPN/iPoker/ClubGG/Suprema table prefixes to Group B
-    for prefix in ["WPT_123", "PKNG_USD_1", "CHC_119", "WPN_999", "IP_777", "CGG_55", "SPMA_1"] {
+    for prefix in [
+        "WPT_123",
+        "WPTG_123",
+        "PKNG_USD_1",
+        "CHC_119",
+        "WPN_999",
+        "IP_777",
+        "CGG_55",
+        "SPMA_1",
+        "PPP_1",
+        "PDOM_1",
+        "XPK_1",
+        "VBET_1",
+    ] {
         let foreign = format!(
             "PokerStars Hand #12345: Hold'em No Limit ($1/$2 USD) - 2026/01/01 12:00:00 UTC\nTable '{prefix}' 6-max Seat #1 is the button\n"
         );

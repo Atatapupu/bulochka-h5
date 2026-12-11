@@ -3723,6 +3723,10 @@ fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, Strin
             ("WPTG Hand #", "wpt"),
             ("SupremaPoker Hand #", "suprema"),
             ("Suprema Hand #", "suprema"),
+            ("PPPoker Hand #", "pppoker"),
+            ("Pokerdom Hand #", "pokerdom"),
+            ("XPoker Hand #", "xpoker"),
+            ("VBet Hand #", "vbet"),
             ("IPoker Hand #", "ipoker"),
             ("iPoker Hand #", "ipoker"),
         ] {

@@ -88,12 +88,17 @@ impl RoomParser for GGPokerParser {
             }
             if let Some(t) = extract_table_name_fast(raw_hand) {
                 if t.starts_with("WPT_")
+                    || t.starts_with("WPTG_")
                     || t.starts_with("PKNG_")
                     || t.starts_with("CHC_")
                     || t.starts_with("WPN_")
                     || t.starts_with("IP_")
                     || t.starts_with("CGG_")
                     || t.starts_with("SPMA_")
+                    || t.starts_with("PPP_")
+                    || t.starts_with("PDOM_")
+                    || t.starts_with("XPK_")
+                    || t.starts_with("VBET_")
                 {
                     return false;
                 }

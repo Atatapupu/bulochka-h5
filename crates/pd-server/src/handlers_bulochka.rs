@@ -2530,7 +2530,7 @@ fn mirror_parsed_mistakes_to_global_cabinet(
     Ok((nicks, cab_total))
 }
 
-const ALL_ROOMS: [Room; 14] = [
+const ALL_ROOMS: [Room; 18] = [
     Room::PokerStars,
     Room::GGPoker,
     Room::CoinPoker,
@@ -2544,6 +2544,10 @@ const ALL_ROOMS: [Room; 14] = [
     Room::Suprema,
     Room::ClawPoker,
     Room::PartyPoker,
+    Room::PPPoker,
+    Room::Pokerdom,
+    Room::XPoker,
+    Room::VBet,
     Room::Unknown,
 ];
 
@@ -2681,6 +2685,14 @@ pub(crate) fn parse_remote_room(room_str: Option<&str>) -> Option<Room> {
         Some(Room::ClawPoker)
     } else if r.contains("party") || r.contains("bwin") {
         Some(Room::PartyPoker)
+    } else if r.contains("pppoker") || r == "ppp" {
+        Some(Room::PPPoker)
+    } else if r.contains("pokerdom") || r == "pdom" {
+        Some(Room::Pokerdom)
+    } else if r.contains("xpoker") || r.contains("x-poker") || r == "xpk" {
+        Some(Room::XPoker)
+    } else if r.contains("vbet") {
+        Some(Room::VBet)
     } else {
         None
     }

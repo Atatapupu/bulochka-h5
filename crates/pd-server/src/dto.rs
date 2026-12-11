@@ -110,6 +110,10 @@ pub fn parse_room(s: &str) -> ApiResult<Room> {
         "suprema" | "supremapoker" => Ok(Room::Suprema),
         "clawpoker" | "claw" => Ok(Room::ClawPoker),
         "party" | "partypoker" | "partypoker.com" | "bwin" => Ok(Room::PartyPoker),
+        "pppoker" | "ppp" => Ok(Room::PPPoker),
+        "pokerdom" | "pdom" => Ok(Room::Pokerdom),
+        "xpoker" | "x-poker" | "xpk" => Ok(Room::XPoker),
+        "vbet" => Ok(Room::VBet),
         "unknown" => Ok(Room::Unknown),
         other => Err(ApiError::bad_request(format!("unknown room '{other}'"))),
     }
@@ -125,7 +129,11 @@ pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
         15 | 62 => Room::Wpn,
         16 => Room::GGPoker,
         21 | 39 | 40 | 80 => Room::Chico,
+        33 => Room::Pokerdom,
+        46 => Room::VBet,
+        60 => Room::PPPoker,
         89 => Room::Suprema,
+        90 => Room::XPoker,
         91 => Room::ClubGG,
         96 => Room::CoinPoker,
         101 => Room::WptGlobal,
@@ -682,4 +690,25 @@ pub fn db_display_name(path: &Path) -> String {
         .and_then(|n| n.to_str())
         .map(String::from)
         .unwrap_or_else(|| strip_windows_unc_prefix_str(&cleaned.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn additional_rooms_have_canonical_api_and_h2n_identities() {
+        for (slug, alias, h2n_id, room) in [
+            ("pppoker", "ppp", 60, Room::PPPoker),
+            ("pokerdom", "pdom", 33, Room::Pokerdom),
+            ("xpoker", "xpk", 90, Room::XPoker),
+            ("vbet", "vbet", 46, Room::VBet),
+        ] {
+            assert!(matches!(parse_room(slug), Ok(found) if found == room));
+            assert!(matches!(parse_room(alias), Ok(found) if found == room));
+            assert_eq!(h2n_room_id_to_room(h2n_id), room);
+            assert_eq!(Room::from_u8(room as u8), room);
+            assert_eq!(room.as_str(), slug);
+        }
+    }
 }
