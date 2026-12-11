@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, BookmarkPlus, ChevronDown, Copy, ExternalLink, Play, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react';
+import { AlertTriangle, BookmarkPlus, ChevronDown, ChevronRight, Copy, ExternalLink, Play, Plus, RefreshCw, Save, Search, Trash2, X } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   AddStatToPopupResponse,
@@ -773,6 +773,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
   // Saved custom stats state
   const [customStats, setCustomStats] = useState<CustomStatDto[]>([]);
   const [savedSearch, setSavedSearch] = useState('');
+  const [savedCollapsed, setSavedCollapsed] = useState(false);
   const [editingStatId, setEditingStatId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -1783,7 +1784,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
     const seen = new Set<string>();
     const combined: Array<{ id: string; group: string; description: string; isCustom?: boolean }> = [];
     for (const c of customStats) {
-      if (c.stat_id === effectiveStatId) continue;
+      if (c.stat_id === effectiveStatId || seen.has(c.stat_id)) continue;
       seen.add(c.stat_id);
       combined.push({
         id: c.stat_id,
@@ -1814,8 +1815,19 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
             c.description.toLowerCase().includes(q)
         )
       : combined;
-    return filtered.slice(0, 32);
+    return {
+      items: filtered.slice(0, 32),
+      filteredCount: filtered.length,
+      totalCount: combined.length,
+    };
   }, [catalog, customStats, popupFormulaStats, effectiveStatId, exprSearch, tr]);
+
+  // Reset collapsed state automatically if saved stats shrink back to <= 8
+  useEffect(() => {
+    if (customStats.length <= 8 && savedCollapsed) {
+      setSavedCollapsed(false);
+    }
+  }, [customStats.length, savedCollapsed]);
 
   const actionUids = preview?.action_hands.map((h) => h.hand_uid) ?? [];
   const missUids = preview?.miss_hands.map((h) => h.hand_uid) ?? [];
@@ -1849,34 +1861,60 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
             {/* Saved custom stats switcher */}
             <div className="sb-street-card">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--dim)' }}>
-                  {tr(`Сохранённые статы (${customStats.length})`, `Saved Stats (${customStats.length})`)}
-                </span>
+                <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                  {customStats.length > 8 || savedCollapsed ? (
+                    <button
+                      type="button"
+                      className="pd-btn xs ghost icon-only"
+                      aria-expanded={!savedCollapsed}
+                      aria-label={tr('Свернуть или развернуть сохранённые статы', 'Toggle saved stats list')}
+                      onClick={() => setSavedCollapsed((v) => !v)}
+                    >
+                      {savedCollapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                    </button>
+                  ) : null}
+                  <span style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--dim)' }}>
+                    {tr(`Сохранённые статы (${customStats.length})`, `Saved Stats (${customStats.length})`)}
+                  </span>
+                </div>
                 <button type="button" className="pd-btn xs" onClick={handleResetDraft}>
                   <Plus size={12} />
                   {tr('Новый', 'New')}
                 </button>
               </div>
-              {customStats.length > 5 && (
-                <input
-                  className="pd-input xs"
-                  value={savedSearch}
-                  onChange={(e) => setSavedSearch(e.target.value)}
-                  placeholder={tr('Фильтр сохранённых статов...', 'Filter saved stats...')}
-                />
-              )}
-              {customStats.length > 0 ? (
-                <div className="sb-saved-strip">
-                  {customStats
-                    .filter((item) => {
-                      const q = savedSearch.trim().toLowerCase();
-                      return (
-                        !q ||
-                        item.stat_id.toLowerCase().includes(q) ||
-                        (item.name || '').toLowerCase().includes(q)
-                      );
-                    })
-                    .map((item) => {
+              {!savedCollapsed ? (
+                <>
+                  {customStats.length > 5 || savedSearch.trim() ? (
+                    <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                      <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                      <input
+                        className="pd-input xs"
+                        style={{ paddingLeft: 26, width: '100%' }}
+                        value={savedSearch}
+                        onChange={(e) => setSavedSearch(e.target.value)}
+                        placeholder={tr('Фильтр сохранённых статов (имя, ID, группа)...', 'Filter saved stats (name, ID, group)...')}
+                      />
+                    </div>
+                  ) : null}
+                  {customStats.length > 0 ? (() => {
+                    const q = savedSearch.trim().toLowerCase();
+                    const filteredSaved = customStats.filter((item) =>
+                      !q ||
+                      item.stat_id.toLowerCase().includes(q) ||
+                      (item.name || '').toLowerCase().includes(q) ||
+                      (item.group || '').toLowerCase().includes(q)
+                    );
+                    const ungroupedLabel = tr('Без группы', 'Ungrouped');
+                    const groupsMap = new Map<string, CustomStatDto[]>();
+                    for (const item of filteredSaved) {
+                      const g = (item.group || '').trim() || ungroupedLabel;
+                      const list = groupsMap.get(g);
+                      if (list) list.push(item);
+                      else groupsMap.set(g, [item]);
+                    }
+                    const groupedEntries = Array.from(groupsMap.entries());
+                    const showGroupHeaders = groupedEntries.length > 1;
+                    const renderPill = (item: CustomStatDto) => {
                       const isActive = editingStatId === item.stat_id;
                       const confirming = confirmDeleteId === item.stat_id;
                       return (
@@ -1884,7 +1922,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           <button
                             type="button"
                             className="sb-saved-pill-main"
-                            title={item.stat_id}
+                            title={item.group ? `${item.group} · ${item.stat_id}` : item.stat_id}
                             onClick={() => handleLoadCustomStat(item)}
                           >
                             <span>{item.name || item.stat_id}</span>
@@ -1920,13 +1958,33 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                           )}
                         </div>
                       );
-                    })}
-                </div>
-              ) : (
-                <div className="faint" style={{ fontSize: 11.5 }}>
-                  {tr('Сохранённых статов пока нет.', 'No saved stats yet.')}
-                </div>
-              )}
+                    };
+                    return filteredSaved.length === 0 ? (
+                      <div className="faint" style={{ fontSize: 11.5 }}>
+                        {tr('По фильтру статы не найдены.', 'No saved stats match the filter.')}
+                      </div>
+                    ) : (
+                      <div className="sb-saved-strip" data-testid="sb-saved-strip">
+                        {showGroupHeaders
+                          ? groupedEntries.map(([gName, items]) => (
+                              <div key={gName} className="sb-saved-group">
+                                <div className="sb-saved-group-head">
+                                  <span>{gName}</span>
+                                  <span className="faint num">({items.length})</span>
+                                </div>
+                                <div className="sb-saved-group-items">{items.map(renderPill)}</div>
+                              </div>
+                            ))
+                          : filteredSaved.map(renderPill)}
+                      </div>
+                    );
+                  })() : (
+                    <div className="faint" style={{ fontSize: 11.5 }}>
+                      {tr('Сохранённых статов пока нет.', 'No saved stats yet.')}
+                    </div>
+                  )}
+                </>
+              ) : null}
               <div className="sb-presets-row">
                 <span className="sb-presets-lbl">{tr('Быстрый старт:', 'Quick Start:')}</span>
                 {QUICK_STAT_PRESETS.map((pr) => (
@@ -2863,8 +2921,8 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                 <div className="form-row">
                   <label>
                     {tr(
-                      `Вставить стат (${catalog.length + customStats.length + popupFormulaStats.length})`,
-                      `Insert stat (${catalog.length + customStats.length + popupFormulaStats.length})`
+                      `Вставить стат (${formulaCatalog.totalCount})`,
+                      `Insert stat (${formulaCatalog.totalCount})`
                     )}
                   </label>
                   <input
@@ -2874,7 +2932,7 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                     placeholder={tr('Поиск стата (VPIP, PFR, RFI, свой...)', 'Search stat (VPIP, PFR, RFI, custom...)')}
                   />
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 4 }}>
-                    {formulaCatalog.map((s) => (
+                    {formulaCatalog.items.map((s) => (
                       <button
                         key={s.id}
                         type="button"
@@ -2886,6 +2944,14 @@ export const StatBuilderView: React.FC<StatBuilderViewProps> = ({
                       </button>
                     ))}
                   </div>
+                  {formulaCatalog.filteredCount > formulaCatalog.items.length ? (
+                    <div className="faint" style={{ fontSize: 11, marginTop: 3 }}>
+                      {tr(
+                        `Показано ${formulaCatalog.items.length} из ${formulaCatalog.filteredCount} — уточните поиск`,
+                        `Showing ${formulaCatalog.items.length} of ${formulaCatalog.filteredCount} — refine search`
+                      )}
+                    </div>
+                  ) : null}
                 </div>
               </>
             )}

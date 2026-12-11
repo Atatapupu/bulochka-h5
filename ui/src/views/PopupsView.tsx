@@ -2076,17 +2076,20 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     return popups.filter((p) => displayPopupName(p.name).toLowerCase().includes(q));
   }, [popups, popupSearch]);
 
-  const quickJumpPages = useMemo(() => {
-    if (!popupDetail) return [];
+  const { quickJumpPages, quickJumpTotal } = useMemo(() => {
+    if (!popupDetail) return { quickJumpPages: [], quickJumpTotal: 0 };
     const q = pageSearch.trim().toLowerCase();
-    if (!q) return popupDetail.pages.slice(0, 40);
-    return popupDetail.pages
-      .filter(
-        (p) =>
-          cleanText(p.title).toLowerCase().includes(q) ||
-          cleanText(p.path).toLowerCase().includes(q)
-      )
-      .slice(0, 40);
+    const matched = !q
+      ? popupDetail.pages
+      : popupDetail.pages.filter(
+          (p) =>
+            cleanText(p.title).toLowerCase().includes(q) ||
+            cleanText(p.path).toLowerCase().includes(q)
+        );
+    return {
+      quickJumpPages: matched.slice(0, 40),
+      quickJumpTotal: matched.length,
+    };
   }, [popupDetail, pageSearch]);
 
   const rootTabPlacement: PopupTabsPlacement | 'none' = useMemo(() => {
@@ -2227,6 +2230,13 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     async (targetId: number) => {
       try {
         await api.deletePopup(targetId);
+        try {
+          if (window.localStorage.getItem('h2n5:last-popup-id') === String(targetId)) {
+            window.localStorage.removeItem('h2n5:last-popup-id');
+          }
+        } catch {
+          // ignore storage error
+        }
         setConfirmDeletePopupId(null);
         setMoreMenuOpen(false);
         setPopupPickerOpen(false);
@@ -3027,6 +3037,17 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           <div className="pd-empty" style={{ padding: 10, fontSize: 12 }}>
                             {tr('Ничего не найдено', 'No tabs match')}
                           </div>
+                        ) : quickJumpTotal > quickJumpPages.length ? (
+                          <div
+                            className="faint"
+                            data-testid="pop-tabjump-truncated"
+                            style={{ padding: '6px 10px', fontSize: 11, borderTop: '1px solid var(--line)' }}
+                          >
+                            {tr(
+                              `Показано ${quickJumpPages.length} из ${quickJumpTotal} вкладок — уточните поиск`,
+                              `Showing ${quickJumpPages.length} of ${quickJumpTotal} tabs — refine search`
+                            )}
+                          </div>
                         ) : null}
                       </div>
                     </AnchoredPopover>
@@ -3244,19 +3265,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     <button
                       type="button"
                       className="pop-menu-item"
-                      disabled={openingEditor || activePopupId == null}
-                      onClick={() => {
-                        if (activePopupId != null) void openEditPopup(activePopupId);
-                      }}
-                    >
-                      <span className="pop-menu-item-left">
-                        <Pencil size={13} />
-                        {tr('Редактировать попап', 'Edit Popup')}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      className="pop-menu-item"
                       disabled={activePopupId == null}
                       onClick={() => {
                         if (activePopupId != null) void handleDuplicatePopup(activePopupId);
@@ -3328,19 +3336,6 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                         ))}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      className="pop-menu-item"
-                      onClick={() => {
-                        closeMoreMenu();
-                        setStatBuilderOpen(true);
-                      }}
-                    >
-                      <span className="pop-menu-item-left">
-                        <Plus size={13} />
-                        {tr('Новый стат…', 'New Stat…')}
-                      </span>
-                    </button>
                     <button
                       type="button"
                       className="pop-menu-item"

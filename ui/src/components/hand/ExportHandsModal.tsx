@@ -476,7 +476,18 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
           <Download size={15} style={{ color: 'var(--accent)' }} />
           <span>{tr('Экспорт раздач', 'Export Hands')}</span>
           {contextBadge ? (
-            <span className="pd-badge gold" style={{ fontSize: 11 }}>
+            <span
+              className="pd-badge gold"
+              title={contextBadge}
+              style={{
+                fontSize: 11,
+                maxWidth: 300,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                display: 'inline-block',
+              }}
+            >
               {contextBadge}
             </span>
           ) : null}

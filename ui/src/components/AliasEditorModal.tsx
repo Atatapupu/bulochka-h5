@@ -76,6 +76,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
 
   // Live server-side player search across ALL players in active DB
   const [searchQ, setSearchQ] = useState('');
+  const [memberQuery, setMemberQuery] = useState('');
   const [roomFilter, setRoomFilter] = useState('');
   const [players, setPlayers] = useState<PlayerDto[]>([]);
   const [totalPlayers, setTotalPlayers] = useState(0);
@@ -101,6 +102,7 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
   useEffect(() => {
     if (!open) return;
     setSearchQ('');
+    setMemberQuery('');
     setRoomFilter('');
     setOffset(0);
     setManualOpen(false);
@@ -353,9 +355,27 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
     [members]
   );
 
+  const hasMixedDates = useMemo(() => {
+    if (members.length <= 1) return false;
+    const sigs = new Set(
+      members.map((m) => `${m.min_timestamp_utc ?? ''}:${m.max_timestamp_utc ?? ''}`)
+    );
+    return sigs.size > 1;
+  }, [members]);
+
+  const visibleMembers = useMemo(() => {
+    const q = memberQuery.trim().toLowerCase();
+    if (!q) return members;
+    return members.filter(
+      (m) =>
+        m.player_name.toLowerCase().includes(q) ||
+        roomLabel(m.room).toLowerCase().includes(q)
+    );
+  }, [members, memberQuery]);
+
   const attemptClose = () => {
     if (saving) return;
-    if (isDirty && members.length > 0) {
+    if (isDirty && (Boolean(editingAlias) || members.length > 0)) {
       setDiscardConfirmOpen(true);
       return;
     }
@@ -368,9 +388,12 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
       onClose={attemptClose}
       size="wide"
       title={
-        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-          <Users size={16} style={{ color: 'var(--accent)' }} />
-          <span>
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, minWidth: 0, maxWidth: '100%' }}>
+          <Users size={16} style={{ color: 'var(--accent)', flex: 'none' }} />
+          <span
+            style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }}
+            title={editingAlias ? editingAlias.name : undefined}
+          >
             {editingAlias
               ? tr(`Редактировать алиас «${editingAlias.name}»`, `Edit Alias "${editingAlias.name}"`)
               : tr('Создать мультирумный алиас', 'Create Multi-Room Alias')}
@@ -489,53 +512,86 @@ export const AliasEditorModal: React.FC<AliasEditorModalProps> = ({
         </div>
 
         {showDates ? (
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-            <div className="form-row" style={{ margin: 0 }}>
-              <label>{tr('Дата от', 'Date from')}</label>
-              <input
-                className="pd-input"
-                type="date"
-                value={minDate}
-                onChange={(e) => setMinDate(e.target.value)}
-              />
+          <div style={{ display: 'grid', gap: 6 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div className="form-row" style={{ margin: 0 }}>
+                <label>{tr('Дата от', 'Date from')}</label>
+                <input
+                  className="pd-input"
+                  type="date"
+                  value={minDate}
+                  onChange={(e) => setMinDate(e.target.value)}
+                />
+              </div>
+              <div className="form-row" style={{ margin: 0 }}>
+                <label>{tr('Дата до', 'Date to')}</label>
+                <input
+                  className="pd-input"
+                  type="date"
+                  value={maxDate}
+                  onChange={(e) => setMaxDate(e.target.value)}
+                />
+              </div>
             </div>
-            <div className="form-row" style={{ margin: 0 }}>
-              <label>{tr('Дата до', 'Date to')}</label>
-              <input
-                className="pd-input"
-                type="date"
-                value={maxDate}
-                onChange={(e) => setMaxDate(e.target.value)}
-              />
-            </div>
+            {hasMixedDates ? (
+              <div className="faint" style={{ fontSize: 11.5 }}>
+                {tr(
+                  'У участников заданы разные даты; изменение поля «Дата от»/«Дата до» применится ко всем участникам алиаса.',
+                  'Members currently have different date bounds; editing From/To here will apply to all members.'
+                )}
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         {/* Selected Members Chips */}
         <div className="alias-chips-box">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
             <span style={{ fontSize: 11.5, fontWeight: 650, color: 'var(--dim)' }}>
               {tr('Игроки в алиасе', 'Alias Members')} ({members.length}
               {selectedHandsSum > 0 ? ` · ${fmtInt(selectedHandsSum)} ${tr('рук', 'hands')}` : ''})
+              {memberQuery.trim() ? ` · ${tr(`показано ${visibleMembers.length}`, `shown ${visibleMembers.length}`)}` : ''}
             </span>
-            {members.length > 0 ? (
-              <button
-                type="button"
-                className="pd-btn xs ghost"
-                style={{ color: 'var(--dim)' }}
-                onClick={() => setMembers([])}
-              >
-                {tr('Очистить', 'Clear')}
-              </button>
-            ) : null}
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+              {members.length > 8 || memberQuery.trim() ? (
+                <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center' }}>
+                  <Search size={11} style={{ position: 'absolute', left: 7, color: 'var(--faint)', pointerEvents: 'none' }} />
+                  <input
+                    className="pd-input xs"
+                    data-testid="alias-member-filter"
+                    style={{ width: 170, paddingLeft: 23, height: 24, fontSize: 11.5 }}
+                    value={memberQuery}
+                    onChange={(e) => setMemberQuery(e.target.value)}
+                    placeholder={tr('Фильтр участников…', 'Filter members…')}
+                  />
+                </div>
+              ) : null}
+              {members.length > 0 ? (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost"
+                  style={{ color: 'var(--dim)' }}
+                  onClick={() => {
+                    setMembers([]);
+                    setMemberQuery('');
+                  }}
+                >
+                  {tr('Очистить', 'Clear')}
+                </button>
+              ) : null}
+            </div>
           </div>
           {members.length === 0 ? (
             <div className="faint" style={{ fontSize: 12 }}>
               {tr('Выберите ники ниже.', 'Select nicknames below.')}
             </div>
+          ) : visibleMembers.length === 0 ? (
+            <div className="faint" style={{ fontSize: 12 }}>
+              {tr('Никто из участников не подходит под фильтр.', 'No alias members match filter.')}
+            </div>
           ) : (
             <div className="alias-chips-list">
-              {members.map((m) => (
+              {visibleMembers.map((m) => (
                 <span key={m.key} className="alias-chip">
                   <b>{m.player_name}</b>
                   <small>

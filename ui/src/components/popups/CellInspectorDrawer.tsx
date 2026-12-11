@@ -314,6 +314,12 @@ export const CellInspectorDrawer: React.FC<CellInspectorDrawerProps> = ({
   };
 
   useEffect(() => {
+    setCompareOpen(false);
+    setMinusStatId('');
+    setMinusHandSet('action');
+  }, [selectionScopeKey]);
+
+  useEffect(() => {
     setSelectedBuckets([]);
     bucketAnchorRef.current = null;
     setSelectedCombos([]);

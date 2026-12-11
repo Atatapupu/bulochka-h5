@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   LayoutGrid,
   RefreshCw,
+  Search,
   TrendingUp,
 } from 'lucide-react';
 import { api } from '../../api/client';
@@ -77,6 +78,7 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [subView, setSubView] = useState<SpinSubView>('multipliers');
   const [stackTableFilter, setStackTableFilter] = useState<'all' | '5-6max' | '4max' | '3max' | 'hu'>('all');
+  const [gameSearch, setGameSearch] = useState('');
   const [openingPopup, setOpeningPopup] = useState(false);
   const seqRef = useRef(0);
 
@@ -225,7 +227,17 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
               <h3 className="pots-title" style={{ margin: 0 }}>
                 {tr('Аналитика Спинов (Spin & Go / Spin&Gold / Twister / BLAST)', 'Spins Analytics (Spin & Go / Spin&Gold / Twister / BLAST)')}
               </h3>
-              <span className="pd-badge gold">
+              <span
+                className="pd-badge gold"
+                title={subject.kind === 'all' ? tr('Вся база (пул)', 'All Hands (Pool)') : subjectLabel}
+                style={{
+                  maxWidth: 300,
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  whiteSpace: 'nowrap',
+                  display: 'inline-block',
+                }}
+              >
                 {subject.kind === 'all' ? tr('Вся база (пул)', 'All Hands (Pool)') : subjectLabel}
               </span>
               {data ? (
@@ -504,9 +516,35 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                     aria-pressed={subView === 'games'}
                     onClick={() => setSubView('games')}
                   >
-                    {tr('Турниры', 'Tournaments')} ({data.games.length})
+                    {tr('Турниры', 'Tournaments')} ({fmtInt(data.tournaments_count)})
                   </button>
                 </div>
+
+                {subView === 'games' && !data.is_pool_mode ? (
+                  <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    {data.tournaments_count > data.games.length ? (
+                      <span className="pd-badge gold" data-testid="spin-games-truncated-badge" style={{ fontSize: 11 }}>
+                        {tr(
+                          `Показаны последние ${fmtInt(data.games.length)} из ${fmtInt(data.tournaments_count)}`,
+                          `Showing latest ${fmtInt(data.games.length)} of ${fmtInt(data.tournaments_count)}`
+                        )}
+                      </span>
+                    ) : null}
+                    {data.games.length > 0 || gameSearch.trim() ? (
+                      <div style={{ position: 'relative', width: 205, display: 'inline-flex', alignItems: 'center' }}>
+                        <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                        <input
+                          className="pd-input xs"
+                          data-testid="spin-games-search"
+                          style={{ width: '100%', paddingLeft: 24, height: 27 }}
+                          value={gameSearch}
+                          onChange={(e) => setGameSearch(e.target.value)}
+                          placeholder={tr('Турнир #ID, рум, множ…', 'Tournament #ID, room, mult…')}
+                        />
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {subView === 'stacks' ? (
                   <div className="pd-seg" role="group" aria-label={tr('Размер стола', 'Table state')}>
@@ -763,7 +801,21 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
               ) : null}
 
               {/* Tournaments List */}
-              {subView === 'games' ? (
+              {subView === 'games' ? (() => {
+                const gq = gameSearch.trim().toLowerCase();
+                const visibleGames = gq
+                  ? data.games.filter((g) => {
+                      const multStr =
+                        g.multiplier_x100 != null
+                          ? `${(g.multiplier_x100 / 100).toFixed(g.multiplier_x100 % 100 === 0 ? 0 : 1)}x`
+                          : '';
+                      const buyinStr = g.buyin_cents > 0 ? fmtPrizeCell(g.buyin_cents, g.currency_symbol) : '';
+                      return `#${g.tournament_id} ${roomLabel(g.room)} ${g.room} ${multStr} ${buyinStr}`
+                        .toLowerCase()
+                        .includes(gq);
+                    })
+                  : data.games;
+                return (
                 <div className="pots-table-wrap">
                   <table className="pd-table pots-table">
                     <thead>
@@ -780,16 +832,18 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                       </tr>
                     </thead>
                     <tbody>
-                      {data.games.length === 0 ? (
+                      {visibleGames.length === 0 ? (
                         <tr>
                           <td colSpan={9} className="pd-empty">
-                            {data.is_pool_mode
-                              ? tr('Выберите Hero или игрока, чтобы увидеть список сыгранных турниров и раздач.', 'Select Hero or a player to browse reconstructed Spin tournaments.')
-                              : tr('Нет турниров для отображения.', 'No tournaments to show.')}
+                            {gq
+                              ? tr('Турниры по фильтру не найдены.', 'No tournaments match filter.')
+                              : data.is_pool_mode
+                                ? tr('Выберите Hero или игрока, чтобы увидеть список сыгранных турниров и раздач.', 'Select Hero or a player to browse reconstructed Spin tournaments.')
+                                : tr('Нет турниров для отображения.', 'No tournaments to show.')}
                           </td>
                         </tr>
                       ) : (
-                        data.games.map((g) => (
+                        visibleGames.map((g) => (
                           <tr
                             key={`${g.room}_${g.tournament_hash}_${g.first_timestamp_utc}`}
                             onClick={() => handleOpenGame(g)}
@@ -839,8 +893,8 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                             <td
                               className="num"
                               style={{
-                                fontWeight: 700,
                                 color: g.ev_chips >= 0 ? 'var(--accent)' : 'var(--a-allin)',
+                                fontWeight: 700,
                               }}
                             >
                               {fmtChipsSigned(g.ev_chips, 1)}
@@ -851,7 +905,8 @@ export const SpinReportPanel: React.FC<SpinReportPanelProps> = ({
                     </tbody>
                   </table>
                 </div>
-              ) : null}
+                );
+              })() : null}
             </section>
           </>
         ) : null}

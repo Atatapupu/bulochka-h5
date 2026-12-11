@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   FolderOpen,
   FolderSearch,
   Pencil,
@@ -85,6 +86,8 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
   const [formRenameHeroOn, setFormRenameHeroOn] = useState(false);
   const [formRenameHeroNick, setFormRenameHeroNick] = useState('');
   const [savingFolder, setSavingFolder] = useState(false);
+  const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<AutoImportFolderConfig | null>(null);
+  const [deletingFolder, setDeletingFolder] = useState(false);
 
   const lastRevRef = useRef<number | null>(null);
   const prevVisibleRef = useRef<boolean>(visible);
@@ -320,18 +323,19 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
     }
   };
 
-  const handleDeleteFolder = async (folder: AutoImportFolderConfig) => {
+  const handleDeleteFolder = (folder: AutoImportFolderConfig) => {
+    setConfirmDeleteFolder(folder);
+  };
+
+  const executeDeleteFolder = async () => {
+    if (!confirmDeleteFolder || deletingFolder) return;
+    const folder = confirmDeleteFolder;
     const label = folder.label || fileBasename(folder.path);
-    const ok = window.confirm(
-      tr(
-        `Убрать папку «${label}» из автоимпорта? Файлы раздач на диске останутся нетронутыми.`,
-        `Remove watch folder "${label}" from auto-import? Hand history files on disk will not be deleted.`
-      )
-    );
-    if (!ok) return;
+    setDeletingFolder(true);
     try {
       const res = await api.deleteWatchFolder(folder.id);
       setData(res);
+      setConfirmDeleteFolder(null);
       onAutoImportEnabledChanged?.(Boolean(res.config.enabled));
       if (detected) {
         api.discoverRoomFolders().then((d) => setDetected(d.detected)).catch(() => {});
@@ -339,6 +343,8 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
       onNotify('info', tr(`Папка «${label}» убрана из автоимпорта`, `Removed watch folder "${label}"`));
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления папки', 'Failed to remove watch folder'));
+    } finally {
+      setDeletingFolder(false);
     }
   };
 
@@ -684,6 +690,46 @@ export const AutoImportCard: React.FC<AutoImportCardProps> = ({
             </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={confirmDeleteFolder != null}
+        onClose={() => !deletingFolder && setConfirmDeleteFolder(null)}
+        title={
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <AlertTriangle size={16} style={{ color: 'var(--a-allin)' }} />
+            <span>{tr('Убрать папку из автоимпорта?', 'Remove watch folder?')}</span>
+          </span>
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm ghost"
+              disabled={deletingFolder}
+              onClick={() => setConfirmDeleteFolder(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm danger"
+              disabled={deletingFolder}
+              onClick={() => void executeDeleteFolder()}
+            >
+              {deletingFolder ? tr('Удаляю…', 'Removing…') : tr('Убрать', 'Remove')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {confirmDeleteFolder
+            ? tr(
+                `Убрать папку «${confirmDeleteFolder.label || fileBasename(confirmDeleteFolder.path)}» из автоимпорта? Файлы раздач на диске останутся нетронутыми.`,
+                `Remove watch folder "${confirmDeleteFolder.label || fileBasename(confirmDeleteFolder.path)}" from auto-import? Hand history files on disk will not be deleted.`
+              )
+            : null}
+        </p>
       </Modal>
     </div>
   );

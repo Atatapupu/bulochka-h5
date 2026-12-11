@@ -7,6 +7,7 @@ import {
   FolderPlus,
   MessageSquare,
   RefreshCw,
+  Search,
   Trash2,
 } from 'lucide-react';
 import { api } from '../../api/client';
@@ -122,6 +123,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     | { mode: 'rename'; oldPath: string; value: string }
   >(null);
   const [confirmDeleteFolder, setConfirmDeleteFolder] = useState<string | null>(null);
+  const [studySetSearch, setStudySetSearch] = useState<string>('');
 
   // Local instant filters inside active study set
   const [zoneFilter, setZoneFilter] = useState<'all' | 'ok' | '10-20%' | '<10%'>('all');
@@ -550,15 +552,16 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     }
   };
 
-  const studyTreeItems = useMemo(
-    () =>
-      sets.map((s) => ({
+  const studyTreeItems = useMemo(() => {
+    const q = studySetSearch.trim().toLowerCase();
+    return sets
+      .filter((s) => !q || s.name.toLowerCase().includes(q) || (s.folder ?? '').toLowerCase().includes(q))
+      .map((s) => ({
         ...s,
         id: s.set_id,
         folder: s.folder ?? '',
-      })),
-    [sets]
-  );
+      }));
+  }, [sets, studySetSearch]);
 
   const folderSelectOptions = useMemo(
     () => [
@@ -640,6 +643,19 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
           </div>
         </div>
         <div className="bul-study-side-scroll">
+          {sets.length > 3 || studySetSearch.trim() ? (
+            <div style={{ position: 'relative', display: 'flex', alignItems: 'center', marginBottom: 6 }}>
+              <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+              <input
+                className="pd-input xs"
+                data-testid="study-sets-search"
+                style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                value={studySetSearch}
+                onChange={(e) => setStudySetSearch(e.target.value)}
+                placeholder={tr('Поиск наборов…', 'Search sets…')}
+              />
+            </div>
+          ) : null}
           <button
             type="button"
             className={`bul-study-set-item ${selectedSetId === SINGLE_EVALS_ID ? 'active' : ''}`}

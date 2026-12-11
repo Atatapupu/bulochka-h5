@@ -1156,6 +1156,8 @@ export interface HandPreviewItemDto {
   action?: string | null;
   sizing_bp?: number | null;
   timestamp_utc?: number;
+  target_player_id?: number | null;
+  alias_id?: number | null;
 }
 
 export interface HandBookmarkFolderDto {

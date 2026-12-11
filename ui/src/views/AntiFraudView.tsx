@@ -455,28 +455,30 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
   const profileMinDefault = profileMinHands(activeProfile);
 
   return (
-    <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="af-flex-pane" style={{ gap: 10 }}>
       {/* Compact Profile Runner Bar */}
-      <div className="pd-panel" style={{ padding: '9px 12px', display: 'grid', gap: 8 }}>
+      <div className="pd-panel" style={{ flex: 'none', padding: '9px 12px', display: 'grid', gridTemplateColumns: 'minmax(0, 1fr)', gap: 8 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
           {profiles.length > 0 ? (
-            <PdSelect
-              size="sm"
-              ariaLabel={tr('JSON-профиль скрининга', 'JSON screening profile')}
-              style={{ minWidth: 220 }}
-              value={profileId}
-              options={profiles.map((p) => ({
-                value: p.id,
-                label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
-              }))}
-              onChange={(val) => {
-                setProfileId(val);
-                setCustomJsonPath('');
-                const found = profiles.find((p) => p.id === val);
-                const defMin = profileMinHands(found);
-                if (defMin > 0) setMinHandsText(String(defMin));
-              }}
-            />
+            <div style={{ flex: '1 1 220px', minWidth: 0, maxWidth: '100%' }}>
+              <PdSelect
+                size="sm"
+                fullWidth
+                ariaLabel={tr('JSON-профиль скрининга', 'JSON screening profile')}
+                value={profileId}
+                options={profiles.map((p) => ({
+                  value: p.id,
+                  label: p.room ? `${p.name} (${roomLabel(p.room)})` : p.name,
+                }))}
+                onChange={(val) => {
+                  setProfileId(val);
+                  setCustomJsonPath('');
+                  const found = profiles.find((p) => p.id === val);
+                  const defMin = profileMinHands(found);
+                  if (defMin > 0) setMinHandsText(String(defMin));
+                }}
+              />
+            </div>
           ) : (
             <span className="dim" style={{ fontSize: 12.5 }}>
               {profilesLoaded
@@ -524,7 +526,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             {pickingJson ? tr('Выбор...', 'Picking...') : tr('Файл JSON…', 'JSON File…')}
           </button>
 
-          <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+          <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
             {running ? (
               <button
                 type="button"
@@ -572,7 +574,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
             ) : null}
           </div>
         ) : activeProfile?.source_path ? (
-          <div className="faint" style={{ fontSize: 11.5 }}>
+          <div className="faint" style={{ fontSize: 11.5, overflowWrap: 'anywhere' }}>
             {tr('Отбор → Подтверждение → Вето', 'Reduce → Prove → Veto')} · {cleanPath(activeProfile.source_path)}
           </div>
         ) : null}
@@ -582,6 +584,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
       {calibrationWarning ? (
         <div
           style={{
+            flex: 'none',
             display: 'flex',
             alignItems: 'center',
             gap: 8,
@@ -787,7 +790,7 @@ export const FieldScreeningPanel: React.FC<FieldScreeningPanelProps> = ({
                 onClick={() => onInspectSimilarity(selectedPlayer.player_id, selectedPlayer.player_name)}
               >
                 <GitCompare size={12} />
-                {tr('Сходство / 94 →', 'Clones / 94 →')}
+                {tr('Сходство / Портрет →', 'Clones / Portrait →')}
               </button>
             </div>
 
@@ -996,6 +999,7 @@ export interface PlayerSimilarityPanelProps {
   dbIdentity?: string;
   filter: FilterSpec | null;
   initialPlayerId?: number | null;
+  initialPlayerName?: string | null;
   onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
 
@@ -1005,6 +1009,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   dbIdentity,
   filter,
   initialPlayerId = null,
+  initialPlayerName = null,
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
@@ -1022,6 +1027,10 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
   const [runningPair, setRunningPair] = useState(false);
 
   const [scanRes, setScanRes] = useState<AntiFraudSimilarityResponse | null>(null);
+  const [scanLimit, setScanLimit] = useState<60 | 120 | 200>(60);
+  const [pairSearch, setPairSearch] = useState('');
+  const [pairFilterShared, setPairFilterShared] = useState(false);
+  const [pairFilterH2h, setPairFilterH2h] = useState(false);
   const [runningScan, setRunningScan] = useState(false);
   const [showExtraCols, setShowExtraCols] = useState(false);
   const [selectedScanPair, setSelectedScanPair] = useState<SimilarityPair | null>(null);
@@ -1119,6 +1128,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     setRunningPair(false);
     setLoadingPortraits(false);
     setPlayerQuery('');
+    setPairSearch('');
+    setPairFilterShared(false);
+    setPairFilterH2h(false);
     setPlayerAId(initialPlayerId ? String(initialPlayerId) : '');
     setPlayerBId('');
     setScanTargetId('');
@@ -1143,9 +1155,12 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
         .then((res) => {
           if (ac.signal.aborted) return;
           setPlayers((prev) => {
-            // Preserve currently selected Player A / B options even while filtering by query
+            // Preserve currently selected Player A / B / Scan target options even while filtering by query
             const keep = prev.filter(
-              (p) => String(p.player_id) === playerAId || String(p.player_id) === playerBId
+              (p) =>
+                String(p.player_id) === playerAId ||
+                String(p.player_id) === playerBId ||
+                String(p.player_id) === scanTargetId
             );
             const seen = new Set(res.players.map((p) => p.player_id));
             return [...res.players, ...keep.filter((p) => !seen.has(p.player_id))];
@@ -1281,10 +1296,10 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     setRunningScan(true);
     try {
       const targetId = Number(scanTargetId) || null;
-      // Fetch unfiltered top-60 players by hands so Pair-mode search query NEVER silently truncates Clone Scan!
+      // Fetch unfiltered top-N players by hands so search query NEVER silently truncates Clone Scan!
       const topRes = await api
-        .listPlayers({ limit: 60, sort: 'hands' }, ac.signal)
-        .catch(() => ({ players: players.slice(0, 60), total: players.length }));
+        .listPlayers({ limit: scanLimit, sort: 'hands' }, ac.signal)
+        .catch(() => ({ players: players.slice(0, scanLimit), total: players.length }));
       if (ac.signal.aborted) return;
       const topPool = topRes.players.map((p) => p.player_id);
       if (targetId && !topPool.includes(targetId)) topPool.unshift(targetId);
@@ -1337,34 +1352,78 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, players.length, visible]);
 
-  const playerOptions = useMemo(
-    () =>
-      players.map((p) => ({
-        value: String(p.player_id),
-        label: `${p.name} (${roomLabel(p.room)}, ${fmtInt(p.hands)})`,
-      })),
-    [players]
-  );
+  const playerOptions = useMemo(() => {
+    const opts = players.map((p) => ({
+      value: String(p.player_id),
+      label: `${p.name} (${roomLabel(p.room)}, ${fmtInt(p.hands)})`,
+    }));
+    const ensureOption = (idStr: string, fallbackName?: string | null) => {
+      if (!idStr || opts.some((o) => o.value === idStr)) return;
+      if (portraitA && String(portraitA.player_id) === idStr) {
+        opts.unshift({
+          value: idStr,
+          label: `${portraitA.player_name} (${roomLabel(portraitA.room)}, ${fmtInt(portraitA.hands)})`,
+        });
+        return;
+      }
+      if (portraitB && String(portraitB.player_id) === idStr) {
+        opts.unshift({
+          value: idStr,
+          label: `${portraitB.player_name} (${roomLabel(portraitB.room)}, ${fmtInt(portraitB.hands)})`,
+        });
+        return;
+      }
+      opts.unshift({
+        value: idStr,
+        label: fallbackName ? `${fallbackName} (#${idStr})` : `#${idStr}`,
+      });
+    };
+    if (initialPlayerId) {
+      ensureOption(String(initialPlayerId), initialPlayerName);
+    }
+    ensureOption(playerAId, initialPlayerId && String(initialPlayerId) === playerAId ? initialPlayerName : null);
+    ensureOption(playerBId, null);
+    ensureOption(scanTargetId, null);
+    return opts;
+  }, [players, initialPlayerId, initialPlayerName, playerAId, playerBId, scanTargetId, portraitA, portraitB]);
 
   const scanTargetOptions = useMemo(
-    () => [{ value: '', label: tr('Все пары в базе', 'All Pairs in DB') }, ...playerOptions],
-    [playerOptions, tr]
+    () => [
+      {
+        value: '',
+        label: tr(`Все пары (топ-${scanLimit} по рукам)`, `All Pairs (Top ${scanLimit} by hands)`),
+      },
+      ...playerOptions,
+    ],
+    [playerOptions, scanLimit, tr]
   );
 
   const visibleScanPairs = useMemo(() => {
     if (!scanRes) return [];
     const targetId = Number(scanTargetId) || null;
-    const base = targetId
-      ? scanRes.pairs.filter((p) => p.player_a_id === targetId || p.player_b_id === targetId)
-      : [...scanRes.pairs];
+    const pq = pairSearch.trim().toLowerCase();
+    const base = scanRes.pairs.filter((p) => {
+      if (targetId && p.player_a_id !== targetId && p.player_b_id !== targetId) return false;
+      if (pairFilterShared && !(p.shared_tables > 0 || p.flags.some((f) => f === 'coseat' || f === 'elevated_coseat'))) {
+        return false;
+      }
+      if (pairFilterH2h && !p.flags.some((f) => f === 'chipdump' || f === 'h2h_transfer_anomaly')) {
+        return false;
+      }
+      if (pq) {
+        const hay = `${p.player_a_name} ${p.player_b_name}`.toLowerCase();
+        if (!hay.includes(pq)) return false;
+      }
+      return true;
+    });
     // Always rank reliable pairs (covered >= 3 axes) above low-coverage 1/6 noise!
-    return base.sort((a, b) => {
+    return [...base].sort((a, b) => {
       const relA = countCoveredComponents(a.components) >= 3 ? 1 : 0;
       const relB = countCoveredComponents(b.components) >= 3 ? 1 : 0;
       if (relA !== relB) return relB - relA;
       return (b.overall_similarity ?? -1) - (a.overall_similarity ?? -1);
     });
-  }, [scanRes, scanTargetId]);
+  }, [scanRes, scanTargetId, pairSearch, pairFilterShared, pairFilterH2h]);
 
   // Keep selectedScanPair strictly in sync with visibleScanPairs (never show a stale portrait!)
   useEffect(() => {
@@ -1435,9 +1494,9 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
     : [];
 
   return (
-    <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 10 }}>
+    <div className="af-flex-pane" style={{ gap: 10 }}>
       {/* Crystal-Clear Single-Purpose Top Bar (ONE explicit mode switch, ZERO competing buttons!) */}
-      <div className="pd-panel" style={{ padding: '9px 12px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
+      <div className="pd-panel" style={{ flex: 'none', padding: '9px 12px', display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
         <div className="pd-seg" role="group" aria-label={tr('Режим анализа сходства', 'Similarity analysis mode')}>
           <button type="button" aria-pressed={mode === 'pair'} onClick={() => setMode('pair')}>
             {tr('Сравнить 2 игроков', 'Compare 2 Players')}
@@ -1449,18 +1508,31 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
 
         {mode === 'pair' ? (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: '1 1 auto' }}>
-            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 170 }}>
+            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 175 }}>
               <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
               <input
                 className="pd-input"
-                style={{ width: '100%', paddingLeft: 28, height: 29 }}
+                data-testid="sim-player-search"
+                style={{ width: '100%', paddingLeft: 28, paddingRight: playerQuery ? 24 : 8, height: 29 }}
                 value={playerQuery}
                 onChange={(e) => setPlayerQuery(e.target.value)}
                 placeholder={tr('Найти ник в базе...', 'Find nick in DB...')}
               />
+              {playerQuery ? (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost icon-only"
+                  style={{ position: 'absolute', right: 2 }}
+                  aria-label={tr('Очистить поиск игрока', 'Clear player search')}
+                  onClick={() => setPlayerQuery('')}
+                >
+                  <X size={11} />
+                </button>
+              ) : null}
             </div>
             <PdSelect
               size="sm"
+              testId="sim-player-a-select"
               ariaLabel={tr('Игрок A', 'Player A')}
               style={{ width: 230 }}
               value={playerAId}
@@ -1470,6 +1542,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
             <span className="dim" style={{ fontWeight: 700, fontSize: 12 }}>vs</span>
             <PdSelect
               size="sm"
+              testId="sim-player-b-select"
               ariaLabel={tr('Игрок B', 'Player B')}
               style={{ width: 230 }}
               value={playerBId}
@@ -1485,13 +1558,49 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
           </div>
         ) : (
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, flex: '1 1 auto' }}>
+            <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 175 }}>
+              <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+              <input
+                className="pd-input"
+                data-testid="sim-scan-player-search"
+                style={{ width: '100%', paddingLeft: 28, paddingRight: playerQuery ? 24 : 8, height: 29 }}
+                value={playerQuery}
+                onChange={(e) => setPlayerQuery(e.target.value)}
+                placeholder={tr('Найти ник в базе...', 'Find nick in DB...')}
+              />
+              {playerQuery ? (
+                <button
+                  type="button"
+                  className="pd-btn xs ghost icon-only"
+                  style={{ position: 'absolute', right: 2 }}
+                  aria-label={tr('Очистить поиск игрока', 'Clear player search')}
+                  onClick={() => setPlayerQuery('')}
+                >
+                  <X size={11} />
+                </button>
+              ) : null}
+            </div>
             <PdSelect
               size="sm"
+              testId="sim-scan-scope-select"
               ariaLabel={tr('Область поиска', 'Scan scope')}
-              style={{ width: 235 }}
+              style={{ width: 245 }}
               value={scanTargetId}
               options={scanTargetOptions}
               onChange={setScanTargetId}
+            />
+            <PdSelect<string>
+              size="sm"
+              testId="sim-scan-limit-select"
+              ariaLabel={tr('Охват игроков для скана', 'Top players limit')}
+              style={{ width: 115 }}
+              value={String(scanLimit)}
+              options={[
+                { value: '60', label: tr('Топ 60', 'Top 60') },
+                { value: '120', label: tr('Топ 120', 'Top 120') },
+                { value: '200', label: tr('Топ 200', 'Top 200') },
+              ]}
+              onChange={(v) => setScanLimit(v === '200' ? 200 : v === '120' ? 120 : 60)}
             />
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--dim)' }}>
               {tr('Мин. рук:', 'Min hands:')}
@@ -1504,7 +1613,7 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
                 onChange={(e) => setMinHandsText(e.target.value)}
               />
             </label>
-            <div style={{ display: 'inline-flex', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
+            <div style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 6, marginLeft: 'auto', alignItems: 'center' }}>
               {runningScan ? (
                 <button
                   type="button"
@@ -1617,14 +1726,42 @@ export const PlayerSimilarityPanel: React.FC<PlayerSimilarityPanelProps> = ({
           className="pd-panel scroll-col sim-scan-top"
           style={{ flex: `0 0 ${scanTopPct}%`, minHeight: 140 }}
         >
-          <div className="pd-panel-head">
+          <div className="pd-panel-head" style={{ gap: 8, flexWrap: 'wrap' }}>
             <h3 className="pd-panel-title">
-              {tr('Найденные пары', 'Found Pairs')} ({visibleScanPairs.length})
+              {tr('Найденные пары', 'Found Pairs')} ({visibleScanPairs.length}
+              {scanRes && visibleScanPairs.length !== scanRes.pairs.length ? ` / ${scanRes.pairs.length}` : ''})
               <span className="faint" style={{ fontSize: 11.5, fontWeight: 400, marginLeft: 8 }}>
                 {tr('кликните строку для разбора портрета ниже', 'click a row to inspect portrait below')}
               </span>
             </h3>
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginLeft: 'auto' }}>
+              <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'center', width: 160 }}>
+                <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                <input
+                  className="pd-input xs"
+                  data-testid="sim-pairs-search"
+                  style={{ width: '100%', paddingLeft: 24, height: 26 }}
+                  value={pairSearch}
+                  onChange={(e) => setPairSearch(e.target.value)}
+                  placeholder={tr('Ник в таблице…', 'Filter pairs…')}
+                />
+              </div>
+              <button
+                type="button"
+                className={`pd-btn xs ${pairFilterShared ? 'active' : 'ghost'}`}
+                aria-pressed={pairFilterShared}
+                onClick={() => setPairFilterShared((v) => !v)}
+              >
+                {tr('Общие столы', 'Shared Tables')}
+              </button>
+              <button
+                type="button"
+                className={`pd-btn xs ${pairFilterH2h ? 'active' : 'ghost'}`}
+                aria-pressed={pairFilterH2h}
+                onClick={() => setPairFilterH2h((v) => !v)}
+              >
+                {tr('Аномалия H2H', 'H2H Anomaly')}
+              </button>
               <button
                 type="button"
                 className={`pd-btn xs ${showExtraCols ? 'active' : 'ghost'}`}

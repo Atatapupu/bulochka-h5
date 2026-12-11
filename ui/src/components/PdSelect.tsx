@@ -24,6 +24,8 @@ interface PdSelectProps<T extends string = string> {
   disabled?: boolean;
   size?: 'xs' | 'sm' | 'md';
   fullWidth?: boolean;
+  searchable?: boolean;
+  searchPlaceholder?: string;
 }
 
 export function PdSelect<T extends string = string>({
@@ -40,15 +42,20 @@ export function PdSelect<T extends string = string>({
   disabled = false,
   size = 'md',
   fullWidth = false,
+  searchable,
+  searchPlaceholder,
 }: PdSelectProps<T>) {
   const { tr } = useI18n();
   const effectivePlaceholder = placeholder ?? tr('Выбрать...', 'Select...');
+  const isSearchable = searchable === true || (searchable !== false && options.length > 10);
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const [activeIdx, setActiveIdx] = useState(0);
   const activeIdxRef = useRef(0);
   activeIdxRef.current = activeIdx;
   const [menuPos, setMenuPos] = useState<{
-    top: number;
+    top?: number;
+    bottom?: number;
     left: number;
     minWidth: number;
     maxHeight: number;
@@ -56,6 +63,7 @@ export function PdSelect<T extends string = string>({
 
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const selectedIdx = useMemo(
     () => options.findIndex((o) => o.value === value),
@@ -64,33 +72,81 @@ export function PdSelect<T extends string = string>({
   const selectedOpt = selectedIdx >= 0 ? options[selectedIdx] : null;
   const displayLabel = selectedOpt?.selectedLabel ?? selectedOpt?.label ?? effectivePlaceholder;
 
+  const filteredOptions = useMemo(() => {
+    if (!isSearchable) return options;
+    const q = query.trim().toLowerCase();
+    if (!q) return options;
+    return options.filter((o) => {
+      if (o.label.toLowerCase().includes(q)) return true;
+      if (o.selectedLabel && o.selectedLabel.toLowerCase().includes(q)) return true;
+      return String(o.value).toLowerCase().includes(q);
+    });
+  }, [isSearchable, options, query]);
+
   const updateMenuPosition = () => {
     const btn = btnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const estH = Math.min(280, Math.max(44, options.length * 32 + 12));
+    const maxCap = isSearchable ? 320 : 280;
+    const estH = Math.min(maxCap, Math.max(44, options.length * 32 + (isSearchable ? 50 : 12)));
     const spaceBelow = window.innerHeight - rect.bottom - 8;
     const spaceAbove = rect.top - 8;
     const openUp = spaceBelow < Math.min(estH, 160) && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(110, Math.min(280, openUp ? spaceAbove - 4 : spaceBelow - 4));
-    const minWidth = Math.max(rect.width, 130);
+    const maxHeight = Math.max(isSearchable ? 140 : 110, Math.min(maxCap, openUp ? spaceAbove - 4 : spaceBelow - 4));
+    const minWidth = Math.max(rect.width, isSearchable ? 180 : 130);
     const maxWidth = Math.min(380, window.innerWidth - 16);
     const clampedLeft = Math.max(
       8,
       Math.min(rect.left, window.innerWidth - Math.min(minWidth, maxWidth) - 8)
     );
-    const top = openUp
-      ? Math.max(8, rect.top - Math.min(estH, maxHeight) - 4)
-      : rect.bottom + 4;
-    setMenuPos({ top, left: clampedLeft, minWidth: Math.min(minWidth, maxWidth), maxHeight });
+    if (openUp) {
+      setMenuPos({
+        bottom: Math.max(8, window.innerHeight - rect.top + 4),
+        left: clampedLeft,
+        minWidth: Math.min(minWidth, maxWidth),
+        maxHeight,
+      });
+    } else {
+      setMenuPos({
+        top: rect.bottom + 4,
+        left: clampedLeft,
+        minWidth: Math.min(minWidth, maxWidth),
+        maxHeight,
+      });
+    }
   };
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setQuery('');
+      return;
+    }
     setActiveIdx(selectedIdx >= 0 ? selectedIdx : 0);
     updateMenuPosition();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, options.length]);
+  }, [open, options.length, isSearchable]);
+
+  useEffect(() => {
+    if (!open || !isSearchable) return;
+    const timer = window.setTimeout(() => {
+      searchInputRef.current?.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [open, isSearchable]);
+
+  useEffect(() => {
+    if (!open) return;
+    setActiveIdx((prev) => {
+      if (filteredOptions.length === 0) return 0;
+      if (query.trim()) return 0;
+      return Math.min(prev, filteredOptions.length - 1);
+    });
+  }, [open, query, filteredOptions.length]);
+
+  useEffect(() => {
+    if (!open || !menuRef.current) return;
+    menuRef.current.querySelector<HTMLElement>('.pd-select-opt.active')?.scrollIntoView({ block: 'nearest' });
+  }, [open, activeIdx]);
 
   // Clamp against real rendered menu width so wide option labels never clip off the right edge
   useLayoutEffect(() => {
@@ -121,31 +177,36 @@ export function PdSelect<T extends string = string>({
       btnRef.current?.focus();
     });
     const onKey = (e: KeyboardEvent) => {
+      const inSearchInput = Boolean(
+        searchInputRef.current && document.activeElement === searchInputRef.current
+      );
       if (e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        setActiveIdx((i) => (options.length ? (i + 1) % options.length : 0));
+        setActiveIdx((i) => (filteredOptions.length ? (i + 1) % filteredOptions.length : 0));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        setActiveIdx((i) => (options.length ? (i - 1 + options.length) % options.length : 0));
-      } else if (e.key === 'Home') {
+        setActiveIdx((i) =>
+          filteredOptions.length ? (i - 1 + filteredOptions.length) % filteredOptions.length : 0
+        );
+      } else if (e.key === 'Home' && !inSearchInput) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
         setActiveIdx(0);
-      } else if (e.key === 'End') {
+      } else if (e.key === 'End' && !inSearchInput) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        setActiveIdx(Math.max(0, options.length - 1));
-      } else if (e.key === 'Enter' || e.key === ' ') {
+        setActiveIdx(Math.max(0, filteredOptions.length - 1));
+      } else if (e.key === 'Enter' || (e.key === ' ' && !inSearchInput)) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        const opt = options[activeIdxRef.current];
+        const opt = filteredOptions[activeIdxRef.current] ?? filteredOptions[0];
         if (opt) {
           onChange(opt.value);
           setOpen(false);
@@ -164,7 +225,7 @@ export function PdSelect<T extends string = string>({
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('keydown', onKey, true);
     };
-  }, [open, options, onChange]);
+  }, [open, filteredOptions, onChange]);
 
   const sizeCls = size === 'xs' ? 'xs' : size === 'sm' ? 'sm' : '';
 
@@ -208,7 +269,8 @@ export function PdSelect<T extends string = string>({
               onMouseDown={(e) => e.stopPropagation()}
               style={{
                 position: 'fixed',
-                top: menuPos.top,
+                ...(menuPos.top != null ? { top: menuPos.top } : {}),
+                ...(menuPos.bottom != null ? { bottom: menuPos.bottom } : {}),
                 left: menuPos.left,
                 minWidth: menuPos.minWidth,
                 maxWidth: Math.min(380, window.innerWidth - 16),
@@ -216,30 +278,49 @@ export function PdSelect<T extends string = string>({
                 zIndex: 150,
               }}
             >
-              {options.map((opt, idx) => {
-                const isSelected = opt.value === value;
-                const isActive = idx === activeIdx;
-                return (
-                  <button
-                    key={`${opt.value}-${idx}`}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`pd-select-opt ${isSelected ? 'selected' : ''} ${
-                      isActive ? 'active' : ''
-                    }`}
-                    onMouseEnter={() => setActiveIdx(idx)}
-                    onClick={() => {
-                      onChange(opt.value);
-                      setOpen(false);
-                      btnRef.current?.focus();
-                    }}
-                  >
-                    <span className="pd-select-opt-text">{opt.label}</span>
-                    {isSelected ? <Check size={13} style={{ flex: 'none' }} /> : null}
-                  </button>
-                );
-              })}
+              {isSearchable ? (
+                <div className="pd-select-search-wrap">
+                  <input
+                    ref={searchInputRef}
+                    type="text"
+                    className="pd-input xs pd-select-search"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    placeholder={searchPlaceholder ?? tr('Поиск...', 'Search...')}
+                    aria-label={searchPlaceholder ?? tr('Поиск в списке', 'Search options')}
+                  />
+                </div>
+              ) : null}
+              <div className="pd-select-list">
+                {filteredOptions.length === 0 ? (
+                  <div className="pd-select-empty">{tr('Ничего не найдено', 'No matches')}</div>
+                ) : (
+                  filteredOptions.map((opt, idx) => {
+                    const isSelected = opt.value === value;
+                    const isActive = idx === activeIdx;
+                    return (
+                      <button
+                        key={`${opt.value}-${idx}`}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`pd-select-opt ${isSelected ? 'selected' : ''} ${
+                          isActive ? 'active' : ''
+                        }`}
+                        onMouseEnter={() => setActiveIdx(idx)}
+                        onClick={() => {
+                          onChange(opt.value);
+                          setOpen(false);
+                          btnRef.current?.focus();
+                        }}
+                      >
+                        <span className="pd-select-opt-text">{opt.label}</span>
+                        {isSelected ? <Check size={13} style={{ flex: 'none' }} /> : null}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
             </div>,
             document.body
           )

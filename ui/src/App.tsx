@@ -244,6 +244,7 @@ export const App: React.FC = () => {
   // Databases & catalog
   const [databases, setDatabases] = useState<DatabaseInfo[]>([]);
   const [activeDbPath, setActiveDbPath] = useState<string | null>(null);
+  const [dbSwitching, setDbSwitching] = useState(false);
   const [dbLoaded, setDbLoaded] = useState(false);
   const [dbLoadError, setDbLoadError] = useState<string | null>(null);
   const [serverOffline, setServerOffline] = useState(false);
@@ -442,7 +443,7 @@ export const App: React.FC = () => {
 
   const isImportRunning = activeImportJob?.status === 'running';
   const isCompactRunning = activeCompactJob?.status === 'running';
-  const isDbBusy = isImportRunning || isCompactRunning;
+  const isDbBusy = isImportRunning || isCompactRunning || dbSwitching || Boolean(openingDb?.path);
 
   const refreshCatalog = useCallback(async () => {
     try {
@@ -534,10 +535,16 @@ export const App: React.FC = () => {
     async (path: string) => {
       if (!path || path === activeDbPathRef.current) return;
       const seq = ++activateDbSeqRef.current;
+      setDbSwitching(true);
       try {
         setOpeningDb(null);
         setSubjectReady(false);
         setRoomFilter('');
+        setBuyinMinUsd('');
+        setBuyinMaxUsd('');
+        setOnlyUnknownBuyin(false);
+        setStackMinBb('');
+        setStackMaxBb('');
         const info = await api.activateDatabase(path);
         if (activateDbSeqRef.current !== seq) return;
         await refreshDatabases();
@@ -553,6 +560,10 @@ export const App: React.FC = () => {
             ? err.message
             : trRef.current('Ошибка переключения базы', 'Failed to switch database')
         );
+      } finally {
+        if (activateDbSeqRef.current === seq) {
+          setDbSwitching(false);
+        }
       }
     },
     [notify, refreshDatabases]
@@ -2035,15 +2046,26 @@ export const App: React.FC = () => {
   const handleDetachSubject = useCallback(
     async (info: ActiveSubjectInfo) => {
       try {
-        let popupId: number | null = null;
+        let cachedId: number | null = null;
         try {
           const raw = Number(window.localStorage.getItem('h2n5:last-popup-id') ?? '');
-          if (Number.isFinite(raw) && raw > 0) popupId = Math.floor(raw);
+          if (Number.isFinite(raw) && raw > 0) cachedId = Math.floor(raw);
         } catch {
           // ignore storage read error
         }
+        const res = await api.listPopups();
+        let popupId: number | null =
+          cachedId != null && res.popups.some((p) => p.popup_id === cachedId)
+            ? cachedId
+            : null;
+        if (cachedId != null && popupId == null) {
+          try {
+            window.localStorage.removeItem('h2n5:last-popup-id');
+          } catch {
+            // ignore storage remove error
+          }
+        }
         if (popupId == null) {
-          const res = await api.listPopups();
           popupId = res.popups[0]?.popup_id ?? null;
         }
         if (popupId == null) {
@@ -2940,6 +2962,7 @@ export const App: React.FC = () => {
               onDatabasesChanged={refreshDatabases}
               onSubjectsChanged={refreshSubjects}
               subjectsRev={subjectsRev}
+              catalog={catalog}
               aliases={aliases}
               aliasFolders={aliasFolders}
               cohortFolders={cohortFolders}
@@ -3014,6 +3037,7 @@ export const App: React.FC = () => {
         dbIdentity={dbIdentity}
         starredRev={starredRev}
         currentSubject={subjectInfo}
+        aliases={aliases}
         bulochkaConnected={Boolean(bulochkaStatus?.connected)}
         onOpenHand={(handUid, handList, previews, overrideTargetPlayerId, pager, overrideAliasId) => {
           setStarredModalOpen(false);
@@ -3087,9 +3111,18 @@ export const App: React.FC = () => {
         onCreateStarFolder={handleCreateStarFolder}
         onOpenStarredModal={() => setStarredModalOpen(true)}
         onNavigateHand={(uid) =>
-          setViewerHand((prev) =>
-            prev ? { ...prev, uid } : { uid, list: [uid] }
-          )
+          setViewerHand((prev) => {
+            if (!prev) return { uid, list: [uid] };
+            const hit = prev.previews?.find((p) => p.hand_uid === uid);
+            return {
+              ...prev,
+              uid,
+              ...(hit && hit.target_player_id !== undefined
+                ? { targetPlayerId: hit.target_player_id }
+                : {}),
+              ...(hit && hit.alias_id !== undefined ? { aliasId: hit.alias_id } : {}),
+            };
+          })
         }
         onClose={() => {
           viewerSessionRef.current += 1;

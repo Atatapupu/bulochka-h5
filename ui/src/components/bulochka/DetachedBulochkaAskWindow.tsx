@@ -415,7 +415,7 @@ export const DetachedBulochkaAskWindow: React.FC = () => {
               }
               aria-label={tr('Поверх всех окон', 'Always on top')}
             >
-              {pinned ? <Pin size={13} /> : <PinOff size={13} />}
+              {pinned ? <PinOff size={13} /> : <Pin size={13} />}
             </button>
           ) : null}
         </div>

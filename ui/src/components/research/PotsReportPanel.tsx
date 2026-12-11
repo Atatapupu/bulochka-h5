@@ -19,7 +19,6 @@ import {
   Search,
   SlidersHorizontal,
   Sparkles,
-  Star,
   Trash2,
   X,
 } from 'lucide-react';
@@ -541,17 +540,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     | { mode: 'rename'; oldPath: string; value: string }
     | null
   >(null);
-  const [pinnedSpotIds, setPinnedSpotIdsState] = useState<number[]>(() => {
-    const saved = getUiPref<unknown>('pots_pinned_spots', []);
-    return Array.isArray(saved) ? saved.filter((x): x is number => typeof x === 'number') : [];
-  });
-  const setPinnedSpotIds = useCallback((updater: number[] | ((prev: number[]) => number[])) => {
-    setPinnedSpotIdsState((prev) => {
-      const next = typeof updater === 'function' ? updater(prev) : updater;
-      setUiPref('pots_pinned_spots', next);
-      return next;
-    });
-  }, []);
 
   // Save/Edit Spot modal state
   const [spotModalOpen, setSpotModalOpen] = useState(false);
@@ -559,7 +547,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const [spotNameInput, setSpotNameInput] = useState('');
   const [spotFolderInput, setSpotFolderInput] = useState('');
   const [spotDescInput, setSpotDescInput] = useState('');
-  const [spotPinInput, setSpotPinInput] = useState(true);
   const [spotHasLineInput, setSpotHasLineInput] = useState(false);
   const [spotMatchInput, setSpotMatchInput] = useState<'act' | 'opp'>('act');
   const [spotJsonInput, setSpotJsonInput] = useState('');
@@ -2021,7 +2008,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         setSpotNameInput(editSpot.name);
         setSpotFolderInput(editSpot.folder);
         setSpotDescInput(editSpot.description);
-        setSpotPinInput(pinnedSpotIds.length === 0 || pinnedSpotIds.includes(editSpot.preset_id));
         setSpotHasLineInput(Boolean(pSpec));
         setSpotMatchInput(p.spot_stat_match === 'opp' ? 'opp' : 'act');
         setSpotJsonInput(
@@ -2033,7 +2019,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         );
         setSpotFolderInput('');
         setSpotDescInput('');
-        setSpotPinInput(true);
         setSpotHasLineInput(Boolean(spotStatSpec));
         setSpotMatchInput(spotStatMatch);
         setSpotJsonInput(
@@ -2051,7 +2036,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           .catch(() => {});
       }
     },
-    [pinnedSpotIds, spotStatLabel, spotStatSpec, spotStatMatch, customPlainStats.length, tr]
+    [spotStatLabel, spotStatSpec, spotStatMatch, customPlainStats.length, tr]
   );
 
   const handleSaveSpotSubmit = async (e: React.FormEvent) => {
@@ -2103,13 +2088,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       if (editingSpot && editingSpot.name !== nm) {
         await api.deleteResearchPreset(editingSpot.preset_id);
       }
-      if (spotPinInput) {
-        setPinnedSpotIds((prev) =>
-          prev.includes(saved.preset_id) ? prev : [...prev, saved.preset_id]
-        );
-      } else {
-        setPinnedSpotIds((prev) => prev.filter((id) => id !== saved.preset_id));
-      }
       await reloadMySpots();
       if (!editingSpot || activeSpotId === editingSpot.preset_id) {
         handleApplySavedSpot(saved);
@@ -2129,7 +2107,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
   const handleDeleteSpot = async (spot: ResearchPresetDto) => {
     try {
       await api.deleteResearchPreset(spot.preset_id);
-      setPinnedSpotIds((prev) => prev.filter((id) => id !== spot.preset_id));
       if (activeSpotId === spot.preset_id) {
         setActiveSpotId(null);
       }
@@ -2329,7 +2306,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     onDropItemToFolder={(id, folder) => void handleDropSpotToFolder(id, folder)}
                     renderItem={({ spot }) => {
                       const isActive = activeSpotId === spot.preset_id;
-                      const isPinned = pinnedSpotIds.includes(spot.preset_id);
                       const hasLine = Boolean(spot.params?.spot_stat_spec);
                       return (
                         <div className={`pots-spot-tree-row ${isActive ? 'active' : ''}`}>
@@ -2343,22 +2319,6 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                             {spot.name}
                           </button>
                           <div style={{ display: 'inline-flex', alignItems: 'center', gap: 2, flex: 'none' }}>
-                            <button
-                              type="button"
-                              className={`pd-btn xs ghost icon-only ${isPinned ? 'active' : ''}`}
-                              title={isPinned ? tr('Снять звёздочку', 'Unstar') : tr('Отметить звёздочкой', 'Star spot')}
-                              aria-label={tr('Отметить', 'Star')}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPinnedSpotIds((prev) =>
-                                  prev.includes(spot.preset_id)
-                                    ? prev.filter((x) => x !== spot.preset_id)
-                                    : [...prev, spot.preset_id]
-                                );
-                              }}
-                            >
-                              <Star size={11} fill={isPinned ? 'currentColor' : 'none'} />
-                            </button>
                             <button
                               type="button"
                               className="pd-btn xs ghost icon-only"
@@ -2484,7 +2444,20 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 </button>
                 <Layers size={15} style={{ color: 'var(--accent)', flex: 'none' }} />
                 <span className="pots-title">{tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')}</span>
-                <span className="pd-badge" style={{ fontSize: 11 }}>{subjectLabel}</span>
+                <span
+                  className="pd-badge"
+                  title={subjectLabel}
+                  style={{
+                    fontSize: 11,
+                    maxWidth: 300,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-block',
+                  }}
+                >
+                  {subjectLabel}
+                </span>
                 {result ? (
                   <span className="faint" style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
                     {fmtInt(result.matched_hands)} {tr('рук', 'hands')} · {result.eval_ms.toFixed(0)} {tr('мс', 'ms')}
@@ -4958,18 +4931,10 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             <label className="pots-chk">
               <input
                 type="checkbox"
-                checked={spotPinInput}
-                onChange={(e) => setSpotPinInput(e.target.checked)}
-              />
-              {tr('Закрепить на панели «Мои споты»', 'Pin to My Spots bar')}
-            </label>
-            <label className="pots-chk">
-              <input
-                type="checkbox"
                 checked={spotHasLineInput}
                 onChange={(e) => setSpotHasLineInput(e.target.checked)}
               />
-              {tr('Условие линии (PlainBuilderSpec)', 'Line condition (PlainBuilderSpec)')}
+              {tr('Условие линии', 'Line condition')}
             </label>
           </div>
           {spotHasLineInput ? (

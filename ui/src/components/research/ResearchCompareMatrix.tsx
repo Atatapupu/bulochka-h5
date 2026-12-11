@@ -9,6 +9,7 @@ import {
   Search,
   SlidersHorizontal,
   Star,
+  Trash2,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -212,6 +213,8 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
   // Global Compare Matrix stat templates (shared across ALL databases in config.sqlite)
   const [matrixPresets, setMatrixPresets] = useState<ResearchPresetDto[]>([]);
   const [activeMatrixPresetId, setActiveMatrixPresetId] = useState<number | null>(null);
+  const [confirmDeletePreset, setConfirmDeletePreset] = useState<ResearchPresetDto | null>(null);
+  const [deletingPreset, setDeletingPreset] = useState(false);
   const [saveTplOpen, setSaveTplOpen] = useState(false);
   const [saveTplName, setSaveTplName] = useState('');
   const [savingTpl, setSavingTpl] = useState(false);
@@ -739,19 +742,25 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
     }
   };
 
-  const handleDeleteMatrixPreset = async (p: ResearchPresetDto) => {
-    const ok = window.confirm(
-      tr(`Удалить шаблон матрицы «${p.name}»?`, `Delete matrix template "${p.name}"?`)
-    );
-    if (!ok) return;
+  const handleDeleteMatrixPreset = (p: ResearchPresetDto) => {
+    setConfirmDeletePreset(p);
+  };
+
+  const executeDeleteMatrixPreset = async () => {
+    if (!confirmDeletePreset || deletingPreset) return;
+    const p = confirmDeletePreset;
+    setDeletingPreset(true);
     try {
       await api.deleteResearchPreset(p.preset_id);
       if (activeMatrixPresetId === p.preset_id) setActiveMatrixPresetId(null);
+      setConfirmDeletePreset(null);
       await loadMatrixPresets();
       onPresetsChanged?.();
       onNotify('info', tr(`Шаблон «${p.name}» удалён`, `Template "${p.name}" deleted`));
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
+    } finally {
+      setDeletingPreset(false);
     }
   };
 
@@ -1025,7 +1034,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                     <Star size={11} fill={isRef ? 'currentColor' : 'none'} />
                   </button>
                   <span className="cmp-chip-kind">{kindLocalized}</span>
-                  <span className="cmp-chip-name">{displayName}</span>
+                  <span className="cmp-chip-name" title={displayName}>{displayName}</span>
                   <button
                     type="button"
                     className="cmp-chip-del"
@@ -1506,34 +1515,54 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
 
         {/* Row 3 (shown only when user has saved global matrix templates) */}
         {matrixPresets.length > 0 ? (
-          <div className="cmp-controls-row cmp-templates-row">
-            <span className="cmp-bar-label">{tr('Шаблоны:', 'Templates:')}</span>
-            <div className="cmp-chips">
-              {matrixPresets.map((p) => {
-                const count = Array.isArray(p.params?.stats) ? p.params.stats.length : 0;
-                const isAct = preset === 'custom' && activeMatrixPresetId === p.preset_id;
-                return (
-                  <div key={p.preset_id} className={`cmp-chip ${isAct ? 'ref' : ''}`}>
-                    <button
-                      type="button"
-                      className="cmp-tpl-apply"
-                      onClick={() => applyMatrixPreset(p)}
-                      title={tr(`Применить шаблон «${p.name}» (${count} статов)`, `Apply template "${p.name}" (${count} stats)`)}
-                    >
-                      <span className="cmp-chip-name">{p.name}</span>
-                      <span className="faint num" style={{ fontSize: 11 }}>({count})</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="cmp-chip-del"
-                      aria-label={tr(`Удалить шаблон ${p.name}`, `Delete template ${p.name}`)}
-                      onClick={() => void handleDeleteMatrixPreset(p)}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                );
-              })}
+          <div className="cmp-controls-row cmp-templates-row" data-testid="cmp-templates-row">
+            <span className="cmp-bar-label">{tr('Шаблоны', 'Templates')} ({matrixPresets.length}):</span>
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, flex: '1 1 260px', maxWidth: 440, minWidth: 0 }}>
+              <div style={{ flex: '1 1 200px', minWidth: 0 }}>
+                <PdSelect<string>
+                  size="sm"
+                  fullWidth
+                  searchable={matrixPresets.length > 5}
+                  testId="cmp-template-select"
+                  ariaLabel={tr('Сохранённый шаблон матрицы', 'Saved matrix template')}
+                  searchPlaceholder={tr('Поиск шаблона…', 'Search template…')}
+                  value={preset === 'custom' && activeMatrixPresetId != null ? String(activeMatrixPresetId) : ''}
+                  placeholder={tr('Выбрать сохранённый шаблон…', 'Select saved template…')}
+                  options={[
+                    { value: '', label: tr('Без шаблона (ручной выбор)', 'No template (manual)') },
+                    ...matrixPresets.map((p) => {
+                      const count = Array.isArray(p.params?.stats) ? p.params.stats.length : 0;
+                      return {
+                        value: String(p.preset_id),
+                        label: `${p.name} (${count})`,
+                      };
+                    }),
+                  ]}
+                  onChange={(val) => {
+                    if (!val) {
+                      setActiveMatrixPresetId(null);
+                      return;
+                    }
+                    const found = matrixPresets.find((p) => String(p.preset_id) === val);
+                    if (found) applyMatrixPreset(found);
+                  }}
+                />
+              </div>
+              {preset === 'custom' && activeMatrixPresetId != null ? (() => {
+                const curTpl = matrixPresets.find((p) => p.preset_id === activeMatrixPresetId);
+                return curTpl ? (
+                  <button
+                    type="button"
+                    className="pd-btn sm ghost-danger icon-only"
+                    data-testid="cmp-template-delete-btn"
+                    title={tr(`Удалить шаблон «${curTpl.name}»`, `Delete template "${curTpl.name}"`)}
+                    aria-label={tr(`Удалить шаблон ${curTpl.name}`, `Delete template ${curTpl.name}`)}
+                    onClick={() => handleDeleteMatrixPreset(curTpl)}
+                  >
+                    <Trash2 size={13} />
+                  </button>
+                ) : null;
+              })() : null}
             </div>
           </div>
         ) : null}
@@ -1568,6 +1597,7 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
                   disabled={draftStats.length === 0}
                   onClick={() => {
                     setCustomStats(draftStats);
+                    setActiveMatrixPresetId(null);
                     setPreset('custom');
                     setStatPickerOpen(false);
                   }}
@@ -1579,41 +1609,51 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           }
         >
           <div className="cmp-picker-layout">
-            {/* Source Bar: Built-in Catalog + Every Imported Popup */}
-            <div className="cmp-picker-sources">
-              <button
-                type="button"
-                className={`cmp-picker-source-btn ${pickerSource === 'catalog' ? 'active' : ''}`}
-                onClick={() => {
-                  setPickerSource('catalog');
-                  setPickerGroup('');
-                  setStatSearch('');
-                }}
-              >
-                {tr('Каталог и кастомные', 'Catalog & Custom')} ({catalog.length})
-              </button>
-              {popups.map((p) => (
-                <button
-                  key={p.popup_id}
-                  type="button"
-                  className={`cmp-picker-source-btn ${pickerSource === p.popup_id ? 'active' : ''}`}
-                  onClick={() => {
-                    setPickerSource(p.popup_id);
-                    setPickerPageId('');
-                    setPickerPageFilter('');
-                    setStatSearch('');
-                    setPopupPages([]);
-                    setPopupStats([]);
-                    setPopupTotalStats(0);
-                    setPopupTotalMatching(0);
+            {/* Source Bar: Built-in Catalog + Searchable Popup Selector */}
+            <div className="cmp-picker-sources" data-testid="cmp-picker-sources">
+              <span className="cmp-bar-label" style={{ flex: 'none' }}>
+                {tr('Источник статов:', 'Stat source:')}
+              </span>
+              <div style={{ flex: '1 1 280px', maxWidth: 420, minWidth: 0 }}>
+                <PdSelect<string>
+                  size="sm"
+                  fullWidth
+                  searchable={popups.length > 5}
+                  testId="cmp-picker-source-select"
+                  ariaLabel={tr('Источник статов для матрицы', 'Stat source for matrix')}
+                  searchPlaceholder={tr('Поиск попапа…', 'Search popup…')}
+                  value={pickerSource === 'catalog' ? 'catalog' : String(pickerSource)}
+                  options={[
+                    {
+                      value: 'catalog',
+                      label: `${tr('Каталог и кастомные', 'Catalog & Custom')} (${catalog.length})`,
+                    },
+                    ...popups.map((p) => ({
+                      value: String(p.popup_id),
+                      label: `${p.name} (${p.page_count})`,
+                    })),
+                  ]}
+                  onChange={(val) => {
+                    if (val === 'catalog') {
+                      setPickerSource('catalog');
+                      setPickerGroup('');
+                      setStatSearch('');
+                    } else {
+                      const pid = Number(val);
+                      if (Number.isFinite(pid)) {
+                        setPickerSource(pid);
+                        setPickerPageId('');
+                        setPickerPageFilter('');
+                        setStatSearch('');
+                        setPopupPages([]);
+                        setPopupStats([]);
+                        setPopupTotalStats(0);
+                        setPopupTotalMatching(0);
+                      }
+                    }
                   }}
-                >
-                  {p.name}
-                  <span className="faint" style={{ fontSize: 11 }}>
-                    ({p.page_count})
-                  </span>
-                </button>
-              ))}
+                />
+              </div>
             </div>
 
             {/* 3 Columns: Pages/Groups Tree | Fast Searchable Stats | Selected Basket */}
@@ -2225,6 +2265,43 @@ export const ResearchCompareMatrix: React.FC<ResearchCompareMatrixProps> = ({
           }
         }}
       />
+
+      <Modal
+        open={confirmDeletePreset != null}
+        onClose={() => {
+          if (!deletingPreset) setConfirmDeletePreset(null);
+        }}
+        title={tr('Удалить шаблон матрицы?', 'Delete matrix template?')}
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm ghost"
+              disabled={deletingPreset}
+              onClick={() => setConfirmDeletePreset(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm danger"
+              disabled={deletingPreset}
+              onClick={() => void executeDeleteMatrixPreset()}
+            >
+              {deletingPreset ? tr('Удаляю…', 'Deleting…') : tr('Удалить', 'Delete')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {confirmDeletePreset
+            ? tr(
+                `Удалить шаблон матрицы «${confirmDeletePreset.name}»? Это действие нельзя отменить.`,
+                `Delete matrix template "${confirmDeletePreset.name}"? This cannot be undone.`
+              )
+            : null}
+        </p>
+      </Modal>
     </div>
   );
 };

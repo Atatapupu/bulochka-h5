@@ -14,6 +14,7 @@ import {
   KeyRound,
   MessageSquare,
   RefreshCw,
+  Search,
   Send,
   Sparkles,
   Star,
@@ -254,6 +255,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   const [streetFilter, setStreetFilter] = useState<string>('');
   const [onlyUnreviewed, setOnlyUnreviewed] = useState<boolean>(false);
   const [onlyStarred, setOnlyStarred] = useState<boolean>(false);
+  const [mistakeSearch, setMistakeSearch] = useState<string>('');
   const [sortMode, setSortMode] = useState<VychitkaSortMode>('date_desc');
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
   const topicBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -566,7 +568,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   // Reset pagination cap when user changes in-RAM filters
   useEffect(() => {
     setVisibleLimit(200);
-  }, [mistakeScope, formatFilter, nickFilter, zoneFilter, topicFilter, streetFilter, onlyUnreviewed, onlyStarred, sortMode]);
+  }, [mistakeScope, formatFilter, nickFilter, zoneFilter, topicFilter, streetFilter, onlyUnreviewed, onlyStarred, mistakeSearch, sortMode]);
 
   const formatCounts = useMemo(() => {
     let mtt = 0;
@@ -601,6 +603,15 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     }
   }, [formatCounts, formatFilter]);
 
+  const formatFilteredTotal = useMemo(() => {
+    if (formatFilter === 'all') return allMistakes.length;
+    let n = 0;
+    for (const m of allMistakes) {
+      if (mistakeFormatBucket(m) === formatFilter) n += 1;
+    }
+    return n;
+  }, [allMistakes, formatFilter]);
+
   const nickOptions = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of allMistakes) {
@@ -613,6 +624,14 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       .map(([nick, count]) => ({ nick, count }))
       .sort((a, b) => b.count - a.count || a.nick.localeCompare(b.nick));
   }, [allMistakes, formatFilter]);
+
+  useEffect(() => {
+    if (!nickFilter) return;
+    const stillValid = nickOptions.some(
+      (n) => n.nick.toLowerCase() === nickFilter.toLowerCase()
+    );
+    if (!stillValid) setNickFilter('');
+  }, [nickOptions, nickFilter]);
 
   // Instant 0-ms in-RAM counts & filtering (ZERO server round-trips!)
   const zoneCounts = useMemo(() => {
@@ -688,6 +707,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
   }, [allMistakes, formatFilter, nickFilter, zoneFilter, streetFilter, topicFilter]);
 
   const filteredMistakes = useMemo(() => {
+    const sq = mistakeSearch.trim().toLowerCase();
     const list = allMistakes.filter((m) => {
       if (formatFilter !== 'all' && mistakeFormatBucket(m) !== formatFilter) return false;
       if (nickFilter && m.hero_name.toLowerCase() !== nickFilter.toLowerCase()) return false;
@@ -696,6 +716,25 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       if (topicFilter && m.primary_topic !== topicFilter) return false;
       if (onlyUnreviewed && m.reviewed) return false;
       if (onlyStarred && !m.starred) return false;
+      if (sq) {
+        const uidStr = String(m.hand_uid);
+        const hay = [
+          `#${uidStr}`,
+          uidStr,
+          m.hero_name,
+          m.position,
+          m.primary_street,
+          m.primary_topic,
+          m.hero_action,
+          m.tournament_label ?? '',
+          m.stakes ?? '',
+          ...(m.hole_cards ?? []),
+          ...(m.board_cards ?? []),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!hay.includes(sq)) return false;
+      }
       return true;
     });
     list.sort((a, b) => {
@@ -726,7 +765,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
       return b.timestamp_utc - a.timestamp_utc;
     });
     return list;
-  }, [allMistakes, formatFilter, nickFilter, zoneFilter, streetFilter, topicFilter, onlyUnreviewed, onlyStarred, sortMode]);
+  }, [allMistakes, formatFilter, nickFilter, zoneFilter, streetFilter, topicFilter, onlyUnreviewed, onlyStarred, mistakeSearch, sortMode]);
 
   const visibleMistakes = useMemo(
     () => filteredMistakes.slice(0, visibleLimit),
@@ -746,7 +785,8 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     Boolean(streetFilter) ||
     Boolean(topicFilter) ||
     onlyUnreviewed ||
-    onlyStarred;
+    onlyStarred ||
+    Boolean(mistakeSearch.trim());
 
   const resetAllMistakeFilters = () => {
     setFormatFilter('all');
@@ -756,6 +796,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
     setTopicFilter('');
     setOnlyUnreviewed(false);
     setOnlyStarred(false);
+    setMistakeSearch('');
   };
 
   // Aggregated upload state (scales cleanly from 1 to 500+ uploads!)
@@ -1252,15 +1293,30 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               </button>
             </div>
 
-            <b style={{ fontSize: 13 }}>
-              {hasPendingSpot
+            {(() => {
+              const hdrText = hasPendingSpot
                 ? `${tr('Спот из попапа:', 'Popup spot:')} ${pendingSpotLabel || `${pendingHandUids?.length ?? 0} ${tr('рук', 'hands')}`}`
                 : mistakeScope === 'cabinet'
                   ? cabinetState?.label
                     ? `${tr('Кабинет', 'Cabinet')}: ${cabinetState.label}`
                     : tr('Кабинет bulochka.gg', 'Bulochka.gg Cabinet')
-                  : subjectLabel}
-            </b>
+                  : subjectLabel;
+              return (
+                <b
+                  title={hdrText}
+                  style={{
+                    fontSize: 13,
+                    maxWidth: 300,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-block',
+                  }}
+                >
+                  {hdrText}
+                </b>
+              );
+            })()}
             {!hasPendingSpot && subject.kind === 'alias' ? (
               <span className="pd-badge gold" style={{ fontSize: 10.5 }}>
                 {tr('Алиас', 'Alias')}
@@ -1763,7 +1819,7 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               value={nickFilter}
               style={{ minWidth: 126 }}
               options={[
-                { value: '', label: `${tr('Все ники', 'All nicks')} (${fmtInt(allMistakes.length)})` },
+                { value: '', label: `${tr('Все ники', 'All nicks')} (${fmtInt(formatFilteredTotal)})` },
                 ...nickOptions.map((n) => ({
                   value: n.nick,
                   label: `${n.nick} (${fmtInt(n.count)})`,
@@ -1914,6 +1970,18 @@ export const BulochkaVychitkaPanel: React.FC<BulochkaVychitkaPanelProps> = ({
               ? `${tr('Избр.', 'Starred')} (${fmtInt(statusCounts.starred)})`
               : tr('Избр.', 'Starred')}
           </button>
+
+          <div style={{ position: 'relative', width: 175, display: 'inline-flex', alignItems: 'center' }}>
+            <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+            <input
+              className="pd-input xs"
+              data-testid="vy-mistake-search"
+              style={{ width: '100%', paddingLeft: 24, height: 27 }}
+              value={mistakeSearch}
+              onChange={(e) => setMistakeSearch(e.target.value)}
+              placeholder={tr('Поиск (#ID, карты, ник…)', 'Search (#ID, cards, nick…)')}
+            />
+          </div>
 
           {hasAnyActiveFilter ? (
             <button

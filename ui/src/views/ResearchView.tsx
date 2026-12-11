@@ -15,6 +15,7 @@ import {
   PanelLeftOpen,
   Play,
   RefreshCw,
+  Search,
   ShieldAlert,
   Sparkles,
   Star,
@@ -211,6 +212,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
   }, [pendingInnerTab, onConsumedPendingInnerTab]);
   const [simSeedPlayerId, setSimSeedPlayerId] = useState<number | null>(null);
+  const [simSeedPlayerName, setSimSeedPlayerName] = useState<string | null>(null);
 
   // Global Research Templates (shared across ALL databases in config.sqlite) + nested folders
   const [scriptPresets, setScriptPresets] = useState<ResearchPresetDto[]>([]);
@@ -228,6 +230,15 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null);
   const [detail, setDetail] = useState<ResearchRunDetail | null>(null);
   const [kindFilter, setKindFilter] = useState<string>('');
+  const [sidebarSearch, setSidebarSearch] = useState<string>('');
+  const [hubSearch, setHubSearch] = useState<string>('');
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
   const [showFractions, setShowFractions] = useState(false);
   const [showDeltas, setShowDeltas] = useState(false);
   const [savedCompareTransposed, setSavedCompareTransposed] = useState(false);
@@ -360,10 +371,33 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     [dbActive, stableDb, onNotify]
   );
 
-  const filteredRuns = useMemo(
-    () => (kindFilter ? runs.filter((r) => r.kind === kindFilter) : runs),
-    [runs, kindFilter]
-  );
+  const filteredPresets = useMemo(() => {
+    const q = sidebarSearch.trim().toLowerCase();
+    if (!q) return scriptPresets;
+    return scriptPresets.filter((p) => {
+      const hay = `${p.name} ${p.script_path ?? ''} ${p.folder ?? ''} ${p.description ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [scriptPresets, sidebarSearch]);
+
+  const filteredRuns = useMemo(() => {
+    const q = sidebarSearch.trim().toLowerCase();
+    return runs.filter((r) => {
+      if (kindFilter && r.kind !== kindFilter) return false;
+      if (!q) return true;
+      const hay = `${r.title} ${kindLabel(r.kind, lang)} ${r.folder ?? ''} ${r.script_path ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [runs, kindFilter, sidebarSearch, lang]);
+
+  const hubFilteredPresets = useMemo(() => {
+    const q = hubSearch.trim().toLowerCase();
+    if (!q) return scriptPresets;
+    return scriptPresets.filter((p) => {
+      const hay = `${p.name} ${p.script_path ?? ''} ${p.folder ?? ''} ${p.description ?? ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [scriptPresets, hubSearch]);
 
   const newestRuns = useMemo(
     () =>
@@ -427,6 +461,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     setRuns([]);
     setSelectedRunId(null);
     setDetail(null);
+    setSimSeedPlayerId(null);
+    setSimSeedPlayerName(null);
     void loadRuns();
   }, [stableDb, loadRuns]);
 
@@ -729,19 +765,25 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
   };
 
-  const handleDeletePreset = async (preset: ResearchPresetDto) => {
-    const ok = window.confirm(
-      tr(`Удалить общий шаблон «${preset.name}»?`, `Delete shared template "${preset.name}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteResearchPreset(preset.preset_id);
-      await loadScriptPresets();
-      onPresetsChanged?.();
-      onNotify('info', tr(`Шаблон «${preset.name}» удалён`, `Template "${preset.name}" deleted`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
-    }
+  const handleDeletePreset = (preset: ResearchPresetDto) => {
+    setConfirmDialog({
+      title: tr('Удалить шаблон?', 'Delete Template?'),
+      message: tr(
+        `Удалить общий шаблон «${preset.name}»? Это действие нельзя отменить.`,
+        `Delete shared template "${preset.name}"? This cannot be undone.`
+      ),
+      confirmLabel: tr('Удалить', 'Delete'),
+      onConfirm: async () => {
+        try {
+          await api.deleteResearchPreset(preset.preset_id);
+          await loadScriptPresets();
+          onPresetsChanged?.();
+          onNotify('info', tr(`Шаблон «${preset.name}» удалён`, `Template "${preset.name}" deleted`));
+        } catch (err: unknown) {
+          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
+        }
+      },
+    });
   };
 
   const handlePromoteDetailToPreset = async () => {
@@ -783,20 +825,29 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     );
   }, [detail, scriptPresets]);
 
-  const handleDeleteRun = async (runId: number, title?: string) => {
-    const ok = window.confirm(
-      title
-        ? tr(`Удалить сохранённый отчёт «${title}»?`, `Delete saved report "${title}"?`)
-        : tr(`Удалить сохранённый отчёт #${runId}?`, `Delete saved report #${runId}?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteResearchRun(runId);
-      onNotify('info', tr(`Отчёт #${runId} удалён`, `Report #${runId} deleted`));
-      await loadRuns();
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления', 'Failed to delete'));
-    }
+  const handleDeleteRun = (runId: number, title?: string) => {
+    setConfirmDialog({
+      title: tr('Удалить отчёт?', 'Delete Report?'),
+      message: title
+        ? tr(
+            `Удалить сохранённый отчёт «${title}»? Это действие нельзя отменить.`,
+            `Delete saved report "${title}"? This cannot be undone.`
+          )
+        : tr(
+            `Удалить сохранённый отчёт #${runId}? Это действие нельзя отменить.`,
+            `Delete saved report #${runId}? This cannot be undone.`
+          ),
+      confirmLabel: tr('Удалить', 'Delete'),
+      onConfirm: async () => {
+        try {
+          await api.deleteResearchRun(runId);
+          onNotify('info', tr(`Отчёт #${runId} удалён`, `Report #${runId} deleted`));
+          await loadRuns();
+        } catch (err: unknown) {
+          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления', 'Failed to delete'));
+        }
+      },
+    });
   };
 
   // --- Nested Folders & Subfolders CRUD ---
@@ -851,27 +902,30 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
     }
   };
 
-  const handleDeleteFolder = async (scope: ResearchFolderScope, folderPath: string) => {
-    const ok = window.confirm(
-      tr(
+  const handleDeleteFolder = (scope: ResearchFolderScope, folderPath: string) => {
+    setConfirmDialog({
+      title: tr('Удалить папку?', 'Delete Folder?'),
+      message: tr(
         `Удалить папку «${folderPath}»? Все отчёты и подпапки внутри НЕ удалятся — они поднимутся на уровень выше.`,
         `Delete folder "${folderPath}"? All items and subfolders inside will be kept and moved up one level.`
-      )
-    );
-    if (!ok) return;
-    try {
-      const res = await api.deleteResearchFolder(scope, folderPath);
-      if (scope === 'presets') {
-        setPresetFolders(res.folders);
-        await loadScriptPresets();
-      } else {
-        setRunFolders(res.folders);
-        await loadRuns();
-      }
-      onNotify('info', tr(`Папка «${folderPath}» удалена`, `Folder "${folderPath}" removed`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления папки', 'Failed to delete folder'));
-    }
+      ),
+      confirmLabel: tr('Удалить папку', 'Delete Folder'),
+      onConfirm: async () => {
+        try {
+          const res = await api.deleteResearchFolder(scope, folderPath);
+          if (scope === 'presets') {
+            setPresetFolders(res.folders);
+            await loadScriptPresets();
+          } else {
+            setRunFolders(res.folders);
+            await loadRuns();
+          }
+          onNotify('info', tr(`Папка «${folderPath}» удалена`, `Folder "${folderPath}" removed`));
+        } catch (err: unknown) {
+          onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления папки', 'Failed to delete folder'));
+        }
+      },
+    });
   };
 
   const handleMoveItemToFolder = async (
@@ -1223,7 +1277,34 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             </div>
 
             <div className="scroll-body" style={{ padding: 6, display: 'grid', alignContent: 'start', gap: 10 }}>
+              <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                <Search size={12} style={{ position: 'absolute', left: 8, color: 'var(--faint)', pointerEvents: 'none' }} />
+                <input
+                  className="pd-input xs"
+                  data-testid="res-sidebar-search"
+                  style={{ width: '100%', paddingLeft: 24, paddingRight: sidebarSearch ? 24 : 8, height: 27, fontSize: 12 }}
+                  value={sidebarSearch}
+                  onChange={(e) => setSidebarSearch(e.target.value)}
+                  placeholder={tr('Поиск шаблонов и отчётов…', 'Search templates & reports…')}
+                />
+                {sidebarSearch ? (
+                  <button
+                    type="button"
+                    className="pd-btn xs ghost icon-only"
+                    style={{ position: 'absolute', right: 2 }}
+                    aria-label={tr('Очистить поиск', 'Clear search')}
+                    onClick={() => setSidebarSearch('')}
+                  >
+                    <X size={11} />
+                  </button>
+                ) : null}
+              </div>
               {(() => {
+                const sbQ = sidebarSearch.trim().toLowerCase();
+                const pinnedMatches =
+                  !sbQ ||
+                  tr('Банки, позиции и стеки', 'Pots, Positions & Stacks').toLowerCase().includes(sbQ) ||
+                  'pots positions stacks банки позиции стеки'.includes(sbQ);
                 const renderPresetsSection = (isFirst: boolean) => (
                   <div
                     className="res-side-section"
@@ -1251,12 +1332,17 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                         >
                           <FolderPlus size={12} />
                         </button>
-                        <span className="pd-badge" style={{ fontSize: 10 }}>{scriptPresets.length + 1}</span>
+                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                          {sbQ
+                            ? `${filteredPresets.length + (pinnedMatches ? 1 : 0)}/${scriptPresets.length + 1}`
+                            : scriptPresets.length + 1}
+                        </span>
                       </div>
                     </div>
                     {!presetsSectionCollapsed ? (
                       <>
                         {/* Pinned built-in system template: always #1 in Global Templates */}
+                        {pinnedMatches ? (
                         <div
                           className="preset-item has-run"
                           style={{ borderColor: 'var(--accent-border)' }}
@@ -1303,11 +1389,12 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                             </div>
                           </div>
                         </div>
+                        ) : null}
                         {scriptPresets.length > 0 || presetFolders.length > 0 ? (
                           <ResearchFolderTree
                             scope="presets"
                             folders={presetFolders}
-                            items={scriptPresets.map((p) => ({ ...p, id: p.preset_id }))}
+                            items={filteredPresets.map((p) => ({ ...p, id: p.preset_id }))}
                             emptyText={tr(
                               'Добавляйте .py скрипты через «+ Скрипт» или сохраняйте фильтры кнопкой «Шаблон».',
                               'Add .py scripts via "+ Script" or save filter presets via "Template".'
@@ -1483,7 +1570,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                           <FolderPlus size={12} />
                         </button>
                         <span className="pd-badge" style={{ fontSize: 10 }}>
-                          {kindFilter ? `${filteredRuns.length}/${runs.length}` : runs.length}
+                          {kindFilter || sbQ ? `${filteredRuns.length}/${runs.length}` : runs.length}
                         </span>
                       </div>
                     </div>
@@ -1504,6 +1591,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                                 { value: 'subjects_compare', label: tr('Сравнение субъектов', 'Subjects Compare') },
                                 { value: 'distribution', label: tr('Распределения', 'Distributions') },
                                 { value: 'table', label: tr('Таблицы', 'Tables') },
+                                { value: 'range_13x13', label: tr('Диапазон 13×13', '13×13 Range') },
+                                { value: 'antifraud_run', label: tr('Скрининг / Антифрод', 'Screening / AntiFraud') },
                               ]}
                               onChange={(val) => setKindFilter(val)}
                             />
@@ -1780,6 +1869,22 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                     </div>
 
                     <div className="res-preset-cards">
+                      {scriptPresets.length > 5 || hubSearch.trim() ? (
+                        <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                          <Search size={13} style={{ position: 'absolute', left: 9, color: 'var(--faint)', pointerEvents: 'none' }} />
+                          <input
+                            className="pd-input sm"
+                            style={{ width: '100%', paddingLeft: 28 }}
+                            value={hubSearch}
+                            onChange={(e) => setHubSearch(e.target.value)}
+                            placeholder={tr('Поиск шаблона…', 'Search templates…')}
+                          />
+                        </div>
+                      ) : null}
+                      {(!hubSearch.trim() ||
+                        tr('Банки, позиции и стеки', 'Pots, Positions & Stacks')
+                          .toLowerCase()
+                          .includes(hubSearch.trim().toLowerCase())) ? (
                       <div className="res-preset-card" style={{ borderColor: 'var(--accent-border)' }}>
                         <div style={{ minWidth: 0, display: 'grid', gap: 2 }}>
                           <b style={{ fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -1801,8 +1906,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
                           {tr('Открыть', 'Open')}
                         </button>
                       </div>
+                      ) : null}
 
-                      {scriptPresets.map((p) => {
+                      {hubFilteredPresets.map((p) => {
                         const isThisRunning = runningPresetId === p.preset_id;
                         const isPots = p.kind === 'pots_report';
                         const runnable = isPots || p.script_exists || p.has_embedded_code;
@@ -1990,7 +2096,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
 
       {/* INNER TAB 3: Unified Anti-Fraud Security Workspace (Profile Screening + Clone/Collusion Finder) */}
       {innerTab === 'antifraud' ? (
-        <div style={{ flex: '1 1 0', minHeight: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+        <div className="af-flex-pane" style={{ gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
             <div className="pd-seg" role="tablist" aria-label={tr('Режимы антифрода', 'Anti-Fraud modes')}>
               <button
@@ -2028,11 +2134,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           </div>
 
           <div
+            className="af-flex-pane"
             style={{
-              display: antiFraudSubTab === 'screening' ? 'flex' : 'none',
-              flex: '1 1 0',
-              minHeight: 0,
-              flexDirection: 'column',
+              display: antiFraudSubTab === 'screening' ? undefined : 'none',
             }}
           >
             <FieldScreeningPanel
@@ -2041,8 +2145,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               dbIdentity={stableDb}
               filter={filter}
               onOpenHand={onOpenHand}
-              onInspectSimilarity={(pid) => {
+              onInspectSimilarity={(pid, pname) => {
                 setSimSeedPlayerId(pid);
+                setSimSeedPlayerName(pname || null);
                 setAntiFraudSubTab('similarity');
               }}
               onNotify={onNotify}
@@ -2050,11 +2155,9 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           </div>
 
           <div
+            className="af-flex-pane"
             style={{
-              display: antiFraudSubTab === 'similarity' ? 'flex' : 'none',
-              flex: '1 1 0',
-              minHeight: 0,
-              flexDirection: 'column',
+              display: antiFraudSubTab === 'similarity' ? undefined : 'none',
             }}
           >
             <PlayerSimilarityPanel
@@ -2063,6 +2166,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
               dbIdentity={stableDb}
               filter={filter}
               initialPlayerId={simSeedPlayerId}
+              initialPlayerName={simSeedPlayerName}
               onNotify={onNotify}
             />
           </div>
@@ -2339,6 +2443,45 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             </pre>
           </div>
         ) : null}
+      </Modal>
+
+      <Modal
+        open={confirmDialog != null}
+        onClose={() => {
+          if (!confirmBusy) setConfirmDialog(null);
+        }}
+        title={confirmDialog?.title ?? ''}
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn sm ghost"
+              disabled={confirmBusy}
+              onClick={() => setConfirmDialog(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn sm danger"
+              disabled={confirmBusy}
+              onClick={async () => {
+                if (!confirmDialog || confirmBusy) return;
+                setConfirmBusy(true);
+                try {
+                  await confirmDialog.onConfirm();
+                  setConfirmDialog(null);
+                } finally {
+                  setConfirmBusy(false);
+                }
+              }}
+            >
+              {confirmBusy ? tr('Удаляю…', 'Deleting…') : (confirmDialog?.confirmLabel ?? tr('Удалить', 'Delete'))}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>{confirmDialog?.message}</p>
       </Modal>
     </div>
   );
