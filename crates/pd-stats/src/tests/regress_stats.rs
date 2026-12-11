@@ -422,3 +422,23 @@ fn uncached_uid_limit_counts_unique_hands_not_player_records() {
         }
     });
 }
+
+fn preflop_position(id: &str, opp: Pred) -> PlainStatDef {
+    PlainStatDef::freq(id, StatScope::Preflop, opp, Pred::True, "")
+}
+
+#[test]
+fn position_replay_empty_intersections_never_match() {
+    with_hands(vec![raised_pot("disjoint", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let btn = Pred::HeroPosIn(pos_bit(Position::Btn));
+        let sb = Pred::HeroPosIn(pos_bit(Position::Sb));
+        let defs = [
+            preflop_position("CONFLICT", Pred::and(vec![btn, sb])),
+            preflop_position("EMPTY", Pred::HeroPosIn(0)),
+        ];
+        let results =
+            StatEngine::compute_plain_defs(db, &Subject::player(hero), &QueryFilter::default(), &defs)
+                .unwrap();
+        assert_eq!(results.iter().map(|r| r.opps).collect::<Vec<_>>(), [0, 0]);
+    });
+}

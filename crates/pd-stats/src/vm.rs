@@ -7625,6 +7625,9 @@ fn extract_dec_guard(pred: &Pred) -> (u64, u16, bool) {
                 tags |= t;
                 if pm != 0 {
                     pos_mask = if pos_mask == 0 { pm } else { pos_mask & pm };
+                    // Zero means unrestricted to the dispatch table. An empty
+                    // intersection must still evaluate the original predicate.
+                    all_exact &= pos_mask != 0;
                 }
                 if !ex {
                     all_exact = false;
@@ -7696,7 +7699,7 @@ fn extract_dec_guard(pred: &Pred) -> (u64, u16, bool) {
         Pred::OpenFirstIn => (DTAG_OPEN_FIRST_IN, 0, true),
         Pred::NoRaiseBeforeOnStreet => (DTAG_NO_RAISE_BEFORE, 0, true),
         Pred::HeroPosIn(m) => {
-            if (*m & STRADDLE_POS_BIT) != 0 {
+            if *m == 0 || (*m & STRADDLE_POS_BIT) != 0 {
                 (0, 0, false)
             } else {
                 (0, *m, true)
