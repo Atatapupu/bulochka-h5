@@ -587,6 +587,8 @@ struct BucketAcc {
     max_net_bb: f64,
     /// Deterministic bounded sample prioritized by `|net_bb|` (score, hand_uid).
     samples: Vec<(f64, u64)>,
+    /// Worst retained rank after a trim with a full set of distinct hands.
+    sample_floor: Option<(f64, u64)>,
 }
 
 impl BucketAcc {
@@ -616,6 +618,7 @@ impl BucketAcc {
             min_net_bb: f64::INFINITY,
             max_net_bb: f64::NEG_INFINITY,
             samples: Vec::new(),
+            sample_floor: None,
         }
     }
 
@@ -677,8 +680,29 @@ impl BucketAcc {
         }
         if sample_cap > 0 {
             let score = h.net_bb.abs() + h.pot_bb * 0.01;
-            push_top_sample(&mut self.samples, (score, h.hand_uid), sample_cap);
+            self.push_sample((score, h.hand_uid), sample_cap);
         }
+    }
+
+    #[inline]
+    fn push_sample(&mut self, item: (f64, u64), cap: usize) {
+        // Once cap distinct hands outrank an item, later inserts and merges cannot
+        // make it competitive. Never take the floor from an untrimmed buffer.
+        if let Some(floor) = &self.sample_floor {
+            if cmp_sample_desc(&item, floor) != Ordering::Less {
+                return;
+            }
+        }
+        if self.samples.len() >= cap * 2 {
+            trim_top_samples(&mut self.samples, cap);
+            self.sample_floor = self.samples.get(cap - 1).copied();
+            if let Some(last) = self.samples.last() {
+                if cmp_sample_desc(&item, last) != Ordering::Less {
+                    return;
+                }
+            }
+        }
+        self.samples.push(item);
     }
 
     fn merge(&mut self, other: Self, sample_cap: usize) {
@@ -726,6 +750,7 @@ impl BucketAcc {
         if sample_cap > 0 && !other.samples.is_empty() {
             self.samples.extend(other.samples);
             trim_top_samples(&mut self.samples, sample_cap);
+            self.sample_floor = self.samples.get(sample_cap - 1).copied();
         }
     }
 
@@ -838,20 +863,6 @@ fn cmp_sample_desc(a: &(f64, u64), b: &(f64, u64)) -> Ordering {
     b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1))
 }
 
-#[inline]
-fn push_top_sample(buf: &mut Vec<(f64, u64)>, item: (f64, u64), cap: usize) {
-    if buf.len() < cap * 2 {
-        buf.push(item);
-        return;
-    }
-    trim_top_samples(buf, cap);
-    if let Some(last) = buf.last() {
-        if cmp_sample_desc(&item, last) == Ordering::Less {
-            buf.push(item);
-        }
-    }
-}
-
 fn trim_top_samples(buf: &mut Vec<(f64, u64)>, cap: usize) {
     if buf.is_empty() || cap == 0 {
         buf.clear();
@@ -860,10 +871,7 @@ fn trim_top_samples(buf: &mut Vec<(f64, u64)>, cap: usize) {
     buf.sort_unstable_by(cmp_sample_desc);
     // Dedup same hand_uid while preserving highest score
     let mut seen = std::collections::HashSet::with_capacity(cap.min(buf.len()));
-    buf.retain(|(_, uid)| seen.insert(*uid));
-    if buf.len() > cap {
-        buf.truncate(cap);
-    }
+    buf.retain(|(_, uid)| seen.len() < cap && seen.insert(*uid));
 }
 
 struct TopHandBuf {
@@ -940,10 +948,7 @@ where
     }
     buf.sort_unstable_by(cmp_desc);
     let mut seen = std::collections::HashSet::with_capacity(cap.min(buf.len()));
-    buf.retain(|h| seen.insert(h.hand_uid));
-    if buf.len() > cap {
-        buf.truncate(cap);
-    }
+    buf.retain(|h| seen.len() < cap && seen.insert(h.hand_uid));
 }
 
 #[inline]
@@ -5291,8 +5296,13 @@ fn cmp_ranked_desc(a: &RankedHandRef, b: &RankedHandRef) -> Ordering {
 #[inline]
 fn trim_ranked_keep(acc: &mut Vec<RankedHandRef>, keep_target: usize) {
     if acc.len() >= keep_target.saturating_mul(4) {
-        acc.sort_unstable_by(cmp_ranked_desc);
-        acc.truncate(keep_target.saturating_mul(2));
+        // Partial buffers are only appended to each other. Order the survivors once,
+        // in the final sort before de-duplication.
+        let keep = keep_target.saturating_mul(2);
+        if keep < acc.len() {
+            acc.select_nth_unstable_by(keep, cmp_ranked_desc);
+            acc.truncate(keep);
+        }
     }
 }
 
@@ -5479,6 +5489,24 @@ fn cmp_cached_pot_match(
         .then_with(|| a.seat_idx.cmp(&b.seat_idx))
 }
 
+/// Partition off the requested ranks, ordering only the returned window.
+/// The remaining suffix can be used for the next window without revisiting earlier ranks.
+fn rank_cached_window(
+    index: &CachedPotHandIndex,
+    rows: &mut [(f64, u32)],
+    offset: usize,
+    end: usize,
+) {
+    let cmp = |a: &(f64, u32), b: &(f64, u32)| cmp_cached_pot_match(index, a, b);
+    if end < rows.len() {
+        rows.select_nth_unstable_by(end, cmp);
+    }
+    if offset > 0 {
+        rows[..end].select_nth_unstable_by(offset, cmp);
+    }
+    rows[offset..end].sort_unstable_by(cmp);
+}
+
 /// Fast O(N) in-RAM query over [`CachedPotHandIndex`] for row drilldowns, sorting, and pagination.
 /// Hydrates only the requested `[offset..offset+limit]` slice directly via mmap without
 /// decompressing `events.zst` or `players.zst`!
@@ -5502,10 +5530,7 @@ pub fn query_cached_pot_hands(
 
     let mut items = Vec::with_capacity(end.saturating_sub(offset));
     if offset < end {
-        if end < matched.len() {
-            matched.select_nth_unstable_by(end - 1, |a, b| cmp_cached_pot_match(index, a, b));
-        }
-        matched[..end].sort_unstable_by(|a, b| cmp_cached_pot_match(index, a, b));
+        rank_cached_window(index, &mut matched, offset, end);
         let segs = db.segments();
         for &(_, idx) in &matched[offset..end] {
             let c = &index.hands[idx as usize];
@@ -5541,20 +5566,26 @@ pub fn query_cached_pot_hand_uids(
     let limit = limit.clamp(1, 50_000);
     let mut matched = collect_cached_pot_matches(index, drill, sort, only_with_hole_cards);
     let total_count = matched.len() as u64;
-    if matched.is_empty() {
-        return (Vec::new(), 0);
-    }
-    matched.sort_unstable_by(|a, b| cmp_cached_pot_match(index, a, b));
     let mut seen = HashSet::with_capacity(limit.min(matched.len()));
     let mut uids = Vec::with_capacity(limit.min(matched.len()));
-    for &(_, idx) in &matched {
-        let uid = index.hands[idx as usize].hand_uid;
-        if seen.insert(uid) {
-            uids.push(uid);
-            if uids.len() >= limit {
-                break;
+    // Several players can contribute the same hand, even with different scores.
+    // Expand into the lower-ranked suffix only when duplicates leave the result short.
+    let mut remaining = matched.as_mut_slice();
+    let mut batch = limit;
+    while !remaining.is_empty() {
+        let end = batch.min(remaining.len());
+        rank_cached_window(index, remaining, 0, end);
+        for &(_, idx) in &remaining[..end] {
+            let uid = index.hands[idx as usize].hand_uid;
+            if seen.insert(uid) {
+                uids.push(uid);
+                if uids.len() == limit {
+                    return (uids, total_count);
+                }
             }
         }
+        remaining = &mut remaining[end..];
+        batch = batch.saturating_mul(2);
     }
     (uids, total_count)
 }
@@ -7440,6 +7471,135 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&cash_dir);
+    }
+
+    #[test]
+    fn pot_sample_floor_preserves_unique_hands_across_merges() {
+        for cap in [1, 7, 40, 100] {
+            let mut expected = Vec::new();
+            let mut combined = BucketAcc::new();
+            for batch in 0..5 {
+                let mut local = BucketAcc::new();
+                local.hands = 512;
+                for i in 0..512 {
+                    let item = (((i * 17 + batch) % 21) as f64, (i + batch * 23) % 173);
+                    expected.push(item);
+                    local.push_sample(item, cap);
+                }
+                combined.merge(local, cap);
+            }
+            expected.sort_unstable_by(cmp_sample_desc);
+            let mut seen = HashSet::new();
+            expected.retain(|&(_, uid)| seen.insert(uid));
+            assert_eq!(combined.samples, expected[..cap]);
+        }
+        // Raw record count alone must never create a floor when the same
+        // hand appears for multiple members of a cohort.
+        let mut bucket = BucketAcc::new();
+        for i in 0..6 {
+            bucket.push_sample((i as f64, 1), 3);
+        }
+        // Preserve the historical one-item comparison with last() even when
+        // the trim produced fewer than cap distinct hands. It is not a floor.
+        bucket.push_sample((1.0, 2), 3);
+        assert_eq!(bucket.samples, [(5.0, 1)]);
+        assert_eq!(bucket.sample_floor, None);
+        bucket.push_sample((1.0, 3), 3);
+        assert_eq!(bucket.samples, [(5.0, 1), (1.0, 3)]);
+    }
+
+    #[test]
+    fn pot_rank_windows_and_unique_ids_match_full_sort() {
+        // Ties across seats and repeated UIDs across scores force multiple batches.
+        let index = CachedPotHandIndex {
+            hands: (0..512u32)
+                .map(|i| CachedPotHand {
+                    seg_idx: 0,
+                    hand_local_idx: i / 8,
+                    hand_uid: (i / 8) as u64,
+                    player_id: (i % 4) as u64,
+                    timestamp_utc: (i / 16) as i64,
+                    net_units: 0,
+                    pot_units: 0,
+                    net_bb: ((i * 17) % 13) as f64,
+                    ev_bb: 0.0,
+                    postflop_net_bb: 0.0,
+                    pot_bb: 0.0,
+                    invested_bb: 0.0,
+                    stack_bb: 0.0,
+                    seat_idx: (i % 8) as u8,
+                    hero_pos_u8: 0,
+                    pot_type_u8: 0,
+                    players_on_flop: 0,
+                    stas_mask: 0,
+                    br_stage_u8: 0,
+                    n_players: 8,
+                    flags: 0,
+                    hole_len: if i % 3 == 0 { 0 } else { 2 },
+                    strength_slot: None,
+                    hole_cards: [0xff; 6],
+                })
+                .collect(),
+        };
+        for sort in [PotHandsSort::WonDesc, PotHandsSort::DateAsc] {
+            for only_known in [false, true] {
+                let rows = collect_cached_pot_matches(&index, None, sort, only_known);
+                let mut ordered = rows.clone();
+                ordered.sort_unstable_by(|a, b| cmp_cached_pot_match(&index, a, b));
+                let mut seen = HashSet::new();
+                let ids: Vec<_> = ordered
+                    .iter()
+                    .map(|&(_, idx)| index.hands[idx as usize].hand_uid)
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+                for limit in [0, 1, 4, 31, 64, 100] {
+                    let (actual, count) =
+                        query_cached_pot_hand_uids(&index, None, sort, limit, only_known);
+                    assert_eq!(count, rows.len() as u64);
+                    assert_eq!(actual, ids[..limit.clamp(1, ids.len())]);
+                }
+                for (start, end) in [(0, 1), (11, 72), (200, rows.len())] {
+                    let mut partial = rows.clone();
+                    rank_cached_window(&index, &mut partial, start, end);
+                    assert_eq!(partial[start..end], ordered[start..end]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pot_intermediate_trims_preserve_best_ranks_across_batches() {
+        let mut reference = Vec::new();
+        let mut partial = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..1024 {
+            let row = RankedHandRef {
+                score: ((i * 19) % 7) as f64,
+                hand_uid: i,
+                seg_idx: 0,
+                rec: zero_player(),
+            };
+            all.push(row);
+            reference.push(row);
+            if reference.len() >= 124 {
+                reference.sort_unstable_by(cmp_ranked_desc);
+                reference.truncate(62);
+            }
+            partial.push(row);
+            trim_ranked_keep(&mut partial, 31);
+        }
+        all.sort_unstable_by(cmp_ranked_desc);
+        reference.sort_unstable_by(cmp_ranked_desc);
+        partial.sort_unstable_by(cmp_ranked_desc);
+        assert_eq!(partial.len(), reference.len());
+        // Only the first 62 ranks are guaranteed globally. The remaining rows
+        // belong to the unfinished batch and must match the old trimming policy.
+        for (row, best) in partial[..62].iter().zip(&all) {
+            assert_eq!(row.hand_uid, best.hand_uid);
+        }
+        for (row, best) in partial.iter().zip(&reference) {
+            assert_eq!(row.hand_uid, best.hand_uid);
+        }
     }
 
     #[test]
