@@ -520,3 +520,72 @@ fn position_replay_preserves_hand_stats_and_players_without_decisions() {
         assert_eq!(all["BIG"].opps, 0);
     });
 }
+
+#[test]
+fn stack_bands_match_individual_predicates_on_edges_and_inside_boolean_expressions() {
+    with_hands(vec![raised_pot("ranges", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let mut defs = Vec::new();
+        for field in [NumericField::OwnStackBb, NumericField::EffTotalStreetStackBb] {
+            for (low, high) in [(5., 15.), (15., 15.), (15., 25.), (15.01, 17.), (16., 14.)] {
+                let band = Pred::and(vec![
+                    Pred::cmp_field(field, CmpOp::Ge, low),
+                    Pred::cmp_field(field, CmpOp::Le, high),
+                ]);
+                for pred in [
+                    band.clone(),
+                    Pred::not(band.clone()),
+                    Pred::or(vec![band.clone(), Pred::True]),
+                    Pred::and(vec![band, Pred::False]),
+                ] {
+                    defs.push(preflop_position(&format!("S{}", defs.len()), pred));
+                }
+            }
+        }
+        let q = QueryFilter::default();
+        let subject = Subject::player(hero);
+        let grouped = StatEngine::compute_plain_defs(db, &subject, &q, &defs).unwrap();
+        assert_eq!(grouped[0].opps, 1);
+        assert_eq!(grouped[4].opps, 1);
+        assert_eq!(grouped[8].opps, 1);
+        assert_eq!(grouped[12].opps, 0);
+        for (def, actual) in defs.iter().zip(&grouped) {
+            let plain = StatEngine::compute_plain_defs(db, &subject, &q, std::slice::from_ref(def)).unwrap();
+            assert_eq!(*actual, plain[0], "{}", def.id);
+        }
+    });
+}
+
+#[test]
+fn sparse_replay_rechecks_the_player_and_filters_and_honors_cancel() {
+    let hands = vec![
+        raised_pot("cash", UNIT_SCALE, GameFormat::Cash),
+        raised_pot("mtt", 100 * UNIT_SCALE, GameFormat::Mtt),
+    ];
+    with_hands(hands, |db, hero| {
+        let cache = pd_storage::segment::PlayerEventCache::default();
+        let sb = db.resolve_player_id(Room::PokerStars, "SB").unwrap().unwrap();
+        let registry = canonical_pack();
+        let ids = ["HANDS", "CBET_FLOP", "VPIP"];
+        for player in [hero, sb, hero] {
+            let subject = Subject::player(player);
+            for q in [
+                QueryFilter::default().with_game_format(GameFormat::Cash),
+                QueryFilter::default(),
+                QueryFilter::default().with_game_format(GameFormat::Mtt),
+            ] {
+                let expected = StatEngine::compute(db, &registry, &subject, &q, &ids).unwrap();
+                let actual = StatEngine::compute_cancellable_with_cache(
+                    db, &registry, &subject, &q, &ids, &|| false, Some(&cache),
+                ).unwrap();
+                assert_eq!(expected, actual);
+                assert_eq!(actual["HANDS"].actions, if q.game_formats.is_empty() { 2 } else { 1 });
+                assert!(matches!(
+                    StatEngine::compute_cancellable_with_cache(
+                        db, &registry, &subject, &q, &ids, &|| true, Some(&cache),
+                    ),
+                    Err(StatsError::Cancelled)
+                ));
+            }
+        }
+    });
+}

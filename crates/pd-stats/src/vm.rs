@@ -7464,6 +7464,83 @@ struct HotDecisionSlot {
 
 const _: () = assert!(std::mem::size_of::<HotDecisionSlot>() == 16);
 
+/// Necessary (never sufficient) stack interval for a group of stat slots.
+/// Only use direct conjuncts. Bounds inside OR, NOT, or an arithmetic expression
+/// must still be interpreted by the VM. Store exact f64 bits for the group key.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StackBand {
+    field: NumericField,
+    low_bits: u64,
+    high_bits: u64,
+}
+
+impl StackBand {
+    fn from_opp(pred: &Pred) -> Option<Self> {
+        let Pred::And(terms) = pred else { return None };
+        let mut bound_field = None;
+        let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
+        for term in terms {
+            let Pred::ArithCmp {
+                lhs: ArithExpr::Field(field),
+                op: op @ (CmpOp::Ge | CmpOp::Le),
+                rhs: ArithExpr::Const(limit),
+            } = term else { continue };
+            if !matches!(field, NumericField::OwnStackBb | NumericField::EffTotalStreetStackBb
+                | NumericField::EffStackAtDecisionBb | NumericField::StartingStackBb
+                | NumericField::StartingEffStackBb | NumericField::PairwiseEffStackBb
+                | NumericField::EffStackVpipedBb)
+                || !limit.is_finite() || bound_field.is_some_and(|f| f != *field)
+            {
+                continue;
+            }
+            bound_field = Some(*field);
+            match op {
+                CmpOp::Ge => low = low.max(*limit),
+                _ => high = high.min(*limit),
+            }
+        }
+        if !low.is_finite() || !high.is_finite() {
+            return None;
+        }
+        Some(Self { field: bound_field?, low_bits: low.to_bits(), high_bits: high.to_bits() })
+    }
+
+    #[inline]
+    fn matches(self, view: &EvalView<'_>) -> bool {
+        let value = view.read_field(self.field);
+        value >= f64::from_bits(self.low_bits) && value <= f64::from_bits(self.high_bits)
+    }
+}
+
+struct DecisionGroup {
+    band: Option<StackBand>,
+    slots: Vec<HotDecisionSlot>,
+}
+
+impl DecisionGroup {
+    // Keep the small and unbounded lists contiguous. Group repeated bands on
+    // large pages so that a single comparison can reject many predicates.
+    fn build(slots: Vec<HotDecisionSlot>, bands: &[Option<StackBand>]) -> Vec<Self> {
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        if slots.len() < 16 || !slots.iter().any(|h| bands[h.slot as usize].is_some()) {
+            return vec![Self { band: None, slots }];
+        }
+        let mut indices = HashMap::new();
+        let mut groups = Vec::new();
+        for slot in slots {
+            let band = bands[slot.slot as usize];
+            let i = *indices.entry(band).or_insert_with(|| {
+                groups.push(Self { band, slots: Vec::new() });
+                groups.len() - 1
+            });
+            groups[i].slots.push(slot);
+        }
+        groups
+    }
+}
+
 /// Extracts sound `(min_nonfold_toks, max_nonfold_toks)` bounds on `dec.street_nonfold_tok_end`
 /// for a single-street `LineMatch` on `scope_street` (strictly before Hero's decision).
 fn extract_curr_street_tok_bounds(pred: &Pred, scope_street: Street) -> (u8, u8) {
@@ -8299,7 +8376,7 @@ pub(crate) struct CompiledBatch {
     hand_hot: Vec<HotHandSlot>,
     /// 3D direct-dispatch decision table indexed by `[street 0..4][facing_bet 0..2][hero_pos 0..16]`.
     /// Eliminates ~85–90% of inner-loop iterations on large H2N3 popups (where >95% of stats carry `HeroPosIn`)!
-    street_pos_hot: [[[Vec<HotDecisionSlot>; 16]; 2]; 4],
+    street_pos_hot: [[[Vec<DecisionGroup>; 16]; 2]; 4],
     /// Deduplicated completed prior-street `LinePattern`s evaluated at most ONCE per hand across all stats.
     pub cached_lines: Vec<LinePattern>,
     pub needs_replay: bool,
@@ -8628,6 +8705,10 @@ impl CompiledBatch {
             0
         };
 
+        let bands: Vec<_> = defs.iter().map(|def| StackBand::from_opp(&def.opp)).collect();
+        let street_pos_hot = street_pos_hot.map(|street| {
+            street.map(|facing| facing.map(|slots| DecisionGroup::build(slots, &bands)))
+        });
         Self {
             stats,
             hand_hot,
@@ -8878,7 +8959,10 @@ impl CompiledBatch {
 
                 let opp_mark = fired_epoch.wrapping_mul(2);
                 let act_mark = opp_mark | 1;
-                for &h in hots {
+                for &h in hots.iter()
+                    .filter(|g| g.band.is_none_or(|band| band.matches(&view)))
+                    .flat_map(|g| &g.slots)
+                {
                     if (dec_tags & h.req_dec_tags) != h.req_dec_tags
                         || tok_nf < h.min_nonfold_toks
                         || tok_nf > h.max_nonfold_toks
