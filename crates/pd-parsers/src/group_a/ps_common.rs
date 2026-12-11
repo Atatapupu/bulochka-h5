@@ -425,6 +425,11 @@ pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_
     )
 }
 
+/// Skip export padding without trimming any spaces from player names.
+pub(super) fn hand_lines(raw_hand: &str) -> impl Iterator<Item = &str> {
+    raw_hand.lines().filter(|line| !line.trim_start().is_empty())
+}
+
 /// Split on the final quote: the table name itself can contain apostrophes,
 /// seat numbers or tournament size labels.
 pub(crate) fn split_quoted_table(line: &str) -> Option<(&str, &str)> {
@@ -483,10 +488,7 @@ pub fn extract_table_name_fast(raw_hand: &str) -> Option<&str> {
 /// Parse a PokerStars/GG/CoinPoker seat line, preserving leading/trailing spaces and parentheses in nicknames:
 /// `Seat 3:  LeadSpace1 (10,000 in chips, $4.90 bounty) is sitting out`
 pub fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
-    let rest = line.strip_prefix("Seat ")?;
-    let colon = rest.find(": ")?;
-    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
-    let after_colon = &rest[colon + 2..];
+    let (seat_no, after_colon) = split_seat_label(line)?;
 
     // Find the LAST " in chips" occurrence and walk back to its opening " ("
     let in_chips_pos = after_colon.rfind(" in chips")?;
@@ -551,38 +553,38 @@ pub fn parse_bracket_cards(s: &str) -> Vec<Card> {
     cards
 }
 
-/// Match a known seated player name at the beginning of a `"{name}: {action}"` line.
-/// Handles nicknames containing `": "` or leading/trailing spaces accurately by checking longest match first.
-pub fn split_actor_colon<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
-    let mut best: Option<(usize, usize)> = None;
+/// Consume exactly one separator, preserving any leading space in the nickname.
+pub(super) fn split_seat_label(line: &str) -> Option<(u8, &str)> {
+    let (seat, rest) = line.strip_prefix("Seat ")?.split_once(':')?;
+    Some((seat.trim().parse().ok()?, rest.strip_prefix(char::is_whitespace)?))
+}
+
+fn split_actor<'a>(line: &'a str, seats: &[RawSeat], colon: bool) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &str)> = None;
     for (idx, s) in seats.iter().enumerate() {
         let name = s.player_name.as_str();
-        if let Some(rest) = line.strip_prefix(name) {
-            if rest.starts_with(": ") {
-                if best.is_none_or(|(_, blen)| name.len() > blen) {
-                    best = Some((idx, name.len()));
-                }
-            }
+        let Some(mut rest) = line.strip_prefix(name) else { continue };
+        if colon {
+            let Some(tail) = rest.strip_prefix(':') else { continue };
+            rest = tail;
+        }
+        if let Some(action) = rest.strip_prefix(char::is_whitespace)
+            && best.is_none_or(|(i, _)| name.len() > seats[i].player_name.len())
+        {
+            best = Some((idx, action));
         }
     }
-    best.map(|(idx, len)| (idx, &line[len + 2..]))
+    best
+}
+
+/// Match the longest seated nickname before a colon and a whitespace separator.
+pub fn split_actor_colon<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
+    split_actor(line, seats, true)
 }
 
 /// Match a known seated player name followed by a space (e.g. `"{name} collected ..."` or `"{name} cashed out ..."`).
 pub fn split_actor_space<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a str)> {
-    let mut best: Option<(usize, usize)> = None;
-    for (idx, s) in seats.iter().enumerate() {
-        let name = s.player_name.as_str();
-        if let Some(rest) = line.strip_prefix(name) {
-            if let Some(after_sp) = rest.strip_prefix(' ') {
-                if best.is_none_or(|(_, blen)| name.len() > blen) {
-                    best = Some((idx, name.len()));
-                }
-                let _ = after_sp;
-            }
-        }
-    }
-    best.map(|(idx, len)| (idx, &line[len + 1..]))
+    split_actor(line, seats, false).map(|(idx, action)| (idx, action.trim_start()))
 }
 
 /// Find seat index by exact player name (falling back to trimmed comparison only if no exact match exists).
@@ -598,9 +600,20 @@ pub fn find_seat_by_name(seats: &[RawSeat], name: &str) -> Option<usize> {
 
 /// Parse the first decimal/currency amount from the start of a token slice (e.g. `"₮24.62 | ..."` -> `246_200`).
 pub fn parse_leading_units(s: &str) -> Option<Units> {
-    let tok = s.split_whitespace().next()?;
-    let clean = tok.trim_matches(|c: char| c == '(' || c == ')' || c == ',' || c == '|' || c == ']');
-    parse_units(clean)
+    take_amount(&mut s.split_whitespace())
+}
+
+fn take_amount(words: &mut std::str::SplitWhitespace<'_>) -> Option<Units> {
+    let delimiters = ['(', ')', ',', '|', ']'];
+    let first = words.next()?.trim_matches(delimiters);
+    // Currency and amount can be separated by a space, including NBSP.
+    let amount = match first {
+        "$" | "€" | "£" | "₽" | "¥" | "₮" | "US$" | "CA$" | "AU$" | "NZ$" | "C$" | "R$" => {
+            words.next()?.trim_matches(delimiters)
+        }
+        _ => first,
+    };
+    parse_units(amount)
 }
 
 /// Parse stakes `(sb/bb[/ante])` or `(sb/bb(ante))` or `(sb/bb ante X ...)` from inside parentheses.
@@ -632,10 +645,30 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
         main_part.trim()
     };
 
-    // First whitespace-delimited token should be "sb/bb" or "sb/bb/ante";
-    // any trailing tokens must be valid currency/cap markers (rejects title tags like `(1/2 stack)`).
-    let mut parts_iter = blinds_part.split_whitespace();
-    let ratio = parts_iter.next()?;
+    // Whitespace around a slash is optional. Only the final amount can
+    // carry currency/cap markers; reject title ratios such as `(1/2 stack)`.
+    let stake = |s: &str| {
+        let mut words = s.split_whitespace();
+        let amount = take_amount(&mut words)?;
+        words.next().is_none().then_some(amount)
+    };
+    let mut parts = blinds_part.split('/');
+    let sb = stake(parts.next()?)?;
+    let second = parts.next()?;
+    let third = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut parts_iter = third.unwrap_or(second).split_whitespace();
+    let last = take_amount(&mut parts_iter)?;
+    let bb = if third.is_some() {
+        if ante_units == 0 {
+            ante_units = last;
+        }
+        stake(second)?
+    } else {
+        last
+    };
     for trailing in parts_iter {
         let t = trailing.trim_matches(|c: char| matches!(c, ',' | '(' | ')' | '[' | ']' | ':'));
         if t.is_empty() || t == "-" {
@@ -704,17 +737,6 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
             && parse_units(t).is_some();
         if !is_cur_word && !has_cur_amt {
             return None;
-        }
-    }
-    let parts: Vec<&str> = ratio.split('/').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let sb = parse_units(parts[0])?;
-    let bb = parse_units(parts[1])?;
-    if parts.len() >= 3 && ante_units == 0 {
-        if let Some(a) = parse_units(parts[2]) {
-            ante_units = a;
         }
     }
     Some((sb, bb, ante_units))

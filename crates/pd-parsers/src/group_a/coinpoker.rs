@@ -204,7 +204,7 @@ fn find_stakes_in_header(rest: &str) -> Option<(Units, Units, Units, &str)> {
 }
 
 fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
-    let lines: Vec<&str> = raw_hand.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = super::ps_common::hand_lines(raw_hand).collect();
     if lines.len() < 3 {
         return Err(QuarantineReason::ParseError("coinpoker: too few lines".into()));
     }
@@ -1160,11 +1160,8 @@ fn parse_summary_board_line(line: &str) -> Option<(usize, Vec<pd_model::Card>)> 
 }
 
 fn parse_summary_seat_cards(line: &str, seats: &[RawSeat]) -> Option<(usize, HoleCards, bool, bool)> {
-    let rest = line.strip_prefix("Seat ")?;
-    let colon = rest.find(": ")?;
-    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let (seat_no, tail) = super::ps_common::split_seat_label(line)?;
     let sidx = seats.iter().position(|s| s.seat_no == seat_no)?;
-    let tail = &rest[colon + 2..];
     if let Some(pos) = tail.find("showed [") {
         let hc = HoleCards::parse_tokens(&tail[pos + 7..]);
         return Some((sidx, hc, true, false));
@@ -1180,11 +1177,8 @@ fn parse_summary_seat_cards(line: &str, seats: &[RawSeat]) -> Option<(usize, Hol
 }
 
 fn parse_summary_seat_won(line: &str, seats: &[RawSeat]) -> Option<(usize, Units)> {
-    let rest = line.strip_prefix("Seat ")?;
-    let colon = rest.find(": ")?;
-    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let (seat_no, tail) = super::ps_common::split_seat_label(line)?;
     let sidx = seats.iter().position(|s| s.seat_no == seat_no)?;
-    let tail = &rest[colon + 2..];
     let after_nick = tail
         .strip_prefix(seats[sidx].player_name.as_str())
         .unwrap_or(tail);

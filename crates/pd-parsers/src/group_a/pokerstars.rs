@@ -71,7 +71,7 @@ impl RoomParser for PokerStarsParser {
 }
 
 fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
-    let mut lines = raw_hand.lines().map(|l| l.trim_end_matches('\r')).peekable();
+    let mut lines = super::ps_common::hand_lines(raw_hand).peekable();
     let (Some(head), Some(table), Some(_)) = (lines.next(), lines.next(), lines.peek()) else {
         return Err(QuarantineReason::ParseError("pokerstars: too few lines".into()));
     };
@@ -942,11 +942,8 @@ fn parse_ps_summary_board(line: &str) -> Option<(usize, Vec<pd_model::Card>)> {
 }
 
 fn parse_ps_summary_seat(line: &str, seats: &[RawSeat]) -> Option<(usize, HoleCards, bool, bool)> {
-    let rest = line.strip_prefix("Seat ")?;
-    let colon = rest.find(": ")?;
-    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let (seat_no, tail) = super::ps_common::split_seat_label(line)?;
     let sidx = seats.iter().position(|s| s.seat_no == seat_no)?;
-    let tail = &rest[colon + 2..];
     if let Some(pos) = tail.find("showed [") {
         let hc = HoleCards::parse_tokens(&tail[pos + 7..]);
         return Some((sidx, hc, true, false));

@@ -617,6 +617,7 @@ fn detect_text_boundary_hint(
                 || line.starts_with("PokerStars Home Game Hand #")
                 || line.starts_with("PokerStars Game #")
                 || line.starts_with("Poker Hand #")
+                || line.starts_with("PokerOK Hand #")
                 || line.starts_with("PPPoker Hand #")
                 || line.starts_with("Pokerdom Hand #")
             {
@@ -774,6 +775,7 @@ const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
     "IPoker Hand ",
     "iPoker Hand ",
     "Chico Hand ",
+    "PokerOK Hand ",
     "Poker Hand ",
     "Game Hand ",
     "WPTG Hand ",
