@@ -2668,6 +2668,12 @@ impl CompiledPred {
 
     #[inline]
     fn eval_arith_slice(ops: &[ArithOp], ctx: &EvalView<'_>) -> f64 {
+        // The common field-versus-constant predicates have a single push per side.
+        match ops {
+            [ArithOp::PushField(f)] => return ctx.read_field(*f),
+            [ArithOp::PushConst(v)] => return *v,
+            _ => {}
+        }
         let mut stack = SmallF64Stack::new();
         for &op in ops {
             match op {
@@ -8303,6 +8309,9 @@ pub(crate) struct CompiledBatch {
     pub replay_req_pf_flags: u64,
     /// Minimum primary board card count (`0 / 3 / 4 / 5`) required by ALL replay-needing stats.
     pub replay_min_board_len: u8,
+    /// Union of positions that can reach a decision slot. A hand predicate
+    /// that needs events disables this guard for the entire batch.
+    replay_pos_mask: u16,
     pub replay_opts: ReplayOpts,
     pub first_req_dec_tags: u64,
     pub first_req_pos_mask: u16,
@@ -8334,6 +8343,7 @@ impl CompiledBatch {
         let mut has_any_dec_stat = false;
         let mut dec_pf_intersection: u64 = u64::MAX;
         let mut min_board_intersection: u8 = u8::MAX;
+        let mut replay_pos_mask = 0u16;
         let mut replay_opts = ReplayOpts {
             line_mask: 0,
             need_seat_positions: false,
@@ -8411,6 +8421,9 @@ impl CompiledBatch {
             };
 
             let (req_dec_tags, req_pos_mask, exact_opp) = extract_dec_guard(&def.opp);
+            if def.scope != StatScope::Hand {
+                replay_pos_mask |= if req_pos_mask == 0 { u16::MAX } else { req_pos_mask };
+            }
             if slot == 0 {
                 first_req_dec_tags = req_dec_tags;
                 first_req_pos_mask = req_pos_mask;
@@ -8624,6 +8637,7 @@ impl CompiledBatch {
             any_per_stat_dec_stack_filter,
             replay_req_pf_flags,
             replay_min_board_len,
+            replay_pos_mask: if has_hand_replay { u16::MAX } else { replay_pos_mask },
             replay_opts,
             first_req_dec_tags,
             first_req_pos_mask,
@@ -8661,6 +8675,8 @@ impl CompiledBatch {
             || self.any_per_stat_dec_stack_filter
             || (self.needs_replay
                 && hand.board_lens[0] >= self.replay_min_board_len
+                && (self.replay_pos_mask == u16::MAX
+                    || self.replay_pos_mask & (1u16 << (canonical_hero_position(hand, player) & 15)) != 0)
                 && (player.preflop_flags & self.replay_req_pf_flags) == self.replay_req_pf_flags)
     }
 

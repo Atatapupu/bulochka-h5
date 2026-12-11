@@ -442,3 +442,81 @@ fn position_replay_empty_intersections_never_match() {
         assert_eq!(results.iter().map(|r| r.opps).collect::<Vec<_>>(), [0, 0]);
     });
 }
+
+#[test]
+fn position_replay_uses_union_and_canonical_seats() {
+    with_hands(vec![raised_pot("positions", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let seg = &db.segments()[0];
+        let mut hand = seg.hands()[0];
+        let mut player = seg.player_hands_slice(hero)[0];
+        let global = QueryFilter::default().compile(&Subject::AllPlayers);
+        let btn = Pred::HeroPosIn(pos_bit(Position::Btn));
+        let sb = Pred::HeroPosIn(pos_bit(Position::Sb));
+        let bb = Pred::HeroPosIn(pos_bit(Position::Bb));
+        let blind = preflop_position("B", Pred::or(vec![sb.clone(), bb]));
+        let button = preflop_position("BTN", btn);
+        let either = vm::CompiledBatch::compile(&[blind.clone(), button]);
+        let blinds = vm::CompiledBatch::compile(std::slice::from_ref(&blind));
+        assert!(!blinds.hand_needs_replay_for_hand(&hand, &player, &global));
+        assert!(either.hand_needs_replay_for_hand(&hand, &player, &global));
+        let reg = canonical_pack();
+        for (id, needs_replay) in [("HANDS", false), ("VPIP", true)] {
+            let def = reg.get_plain(id).unwrap().clone();
+            let mixed = vm::CompiledBatch::compile(&[blind.clone(), def]);
+            assert_eq!(mixed.hand_needs_replay_for_hand(&hand, &player, &global), needs_replay);
+        }
+        // A raw button in heads-up is the canonical small blind.
+        hand.n_players = 2;
+        player.position = Position::Btn as u8;
+        assert!(blinds.hand_needs_replay_for_hand(&hand, &player, &global));
+        hand.n_players = 6;
+        player.position = Position::Co as u8;
+        assert!(!either.hand_needs_replay_for_hand(&hand, &player, &global));
+        for unconstrained in [Pred::True, Pred::or(vec![sb, Pred::IsCash]), Pred::HeroPosIn(STRADDLE_POS_BIT)]
+        {
+            let batch = vm::CompiledBatch::compile(&[blind.clone(), preflop_position("X", unconstrained)]);
+            assert!(batch.hand_needs_replay_for_hand(&hand, &player, &global));
+        }
+    });
+}
+
+#[test]
+fn position_replay_preserves_hand_stats_and_players_without_decisions() {
+    let bb = UNIT_SCALE;
+    let walk = mk_hand(
+        "walk",
+        1_700_000_201,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![seat(1, "SB", 10 * bb, ""), seat(2, "Hero", 20 * bb, "7h 2d")],
+        vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Collect, bb),
+        ],
+        "",
+        0,
+    );
+    with_hands(vec![walk, raised_pot("open", bb, GameFormat::Cash)], |db, hero| {
+        let mut reg = canonical_pack();
+        reg.register_plain(preflop_position("BIG", Pred::HeroPosIn(pos_bit(Position::Bb))));
+        let q = QueryFilter::default();
+        let mixed = StatEngine::compute(db, &reg, &Subject::player(hero), &q, &["HANDS", "BIG"]).unwrap();
+        assert_eq!(mixed["HANDS"].actions, 2);
+        assert_eq!(mixed["BIG"].opps, 0);
+        let ids = ["HANDS", "BIG", "VPIP"];
+        let all = StatEngine::compute(db, &reg, &Subject::player(hero), &q, &ids).unwrap();
+        let players = StatEngine::compute_per_player(db, &reg, &q, &ids, 0, None).unwrap();
+        for id in ids {
+            let solo = StatEngine::compute(db, &reg, &Subject::player(hero), &q, &[id]).unwrap();
+            assert_eq!(solo[id], all[id]);
+            assert_eq!(players[&hero][id], all[id]);
+        }
+        assert_eq!(all["HANDS"].actions, 2);
+        assert_eq!(all["VPIP"].actions, 1);
+        assert_eq!(all["BIG"].opps, 0);
+    });
+}
