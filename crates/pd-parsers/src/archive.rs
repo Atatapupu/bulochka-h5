@@ -24,7 +24,7 @@ use crate::tournament_meta::{
 };
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
-use memchr::memchr2;
+use memchr::memchr;
 use pd_model::{QuarantineReason, RawParsedHand};
 use rayon::prelude::*;
 use sevenz_rust2::{ArchiveReader as SevenZArchiveReader, EntryDecision, Password as SevenZPassword};
@@ -144,7 +144,7 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
 
 fn normalize_newlines_owned(s: String) -> String {
     let bytes = s.as_bytes();
-    if memchr2(b'\r', b'\r', bytes).is_none() && !s.starts_with('\u{FEFF}') {
+    if memchr(b'\r', bytes).is_none() && !s.starts_with('\u{FEFF}') {
         return s;
     }
     let mut out = String::with_capacity(s.len());
@@ -337,7 +337,7 @@ impl<R: Read> StreamingLineReader<R> {
                     self.encoding,
                     Some(DetectedEncoding::Utf8 | DetectedEncoding::Windows1252)
                 ) && slice.len() >= 256
-                    && slice.iter().filter(|&&b| b == 0).count() >= 16;
+                    && memchr::memchr_iter(0, slice).nth(15).is_some();
                 if is_binary_junk {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -355,7 +355,7 @@ impl<R: Read> StreamingLineReader<R> {
                 self.encoding,
                 Some(DetectedEncoding::Utf8 | DetectedEncoding::Windows1252)
             ) && n >= 256
-                && raw_buf[..n].iter().filter(|&&b| b == 0).count() >= 16;
+                && memchr::memchr_iter(0, &raw_buf[..n]).nth(15).is_some();
             if is_binary_junk {
                 self.raw_buf = raw_buf;
                 return Err(io::Error::new(
@@ -463,7 +463,7 @@ impl<R: Read> StreamingLineReader<R> {
         }
         let mut i = start;
         while i < bytes.len() {
-            if let Some(rel) = memchr2(b'\r', b'\r', &bytes[i..]) {
+            if let Some(rel) = memchr(b'\r', &bytes[i..]) {
                 let cr = i + rel;
                 if cr > i {
                     self.text_buf.push_str(&s[i..cr]);
@@ -486,9 +486,9 @@ impl<R: Read> StreamingLineReader<R> {
         }
     }
 
-    /// Reads the next `\n`-delimited line (without trailing `\n`) into `out`.
-    /// Returns `Ok(false)` at EOF, or `Err(InvalidData)` if a single line exceeds `MAX_SINGLE_LINE_BYTES`.
-    fn read_line(&mut self, out: &mut String) -> io::Result<bool> {
+    /// Borrow a complete line from the decoder buffer. Only copy into scratch
+    /// storage when a line crosses a refill or the final newline is absent.
+    fn read_line<'a>(&'a mut self, out: &'a mut String) -> io::Result<Option<&'a str>> {
         out.clear();
         loop {
             if self.text_pos < self.text_buf.len() {
@@ -500,9 +500,13 @@ impl<R: Read> StreamingLineReader<R> {
                             "line exceeds 128 KiB safety limit (binary or corrupted file)",
                         ));
                     }
-                    out.push_str(&self.text_buf[self.text_pos..self.text_pos + nl]);
+                    let line = &self.text_buf[self.text_pos..self.text_pos + nl];
                     self.text_pos += nl + 1;
-                    return Ok(true);
+                    if out.is_empty() {
+                        return Ok(Some(line));
+                    }
+                    out.push_str(line);
+                    return Ok(Some(out));
                 } else {
                     let avail = self.text_buf.len() - self.text_pos;
                     if out.len().saturating_add(avail) > MAX_SINGLE_LINE_BYTES {
@@ -516,7 +520,7 @@ impl<R: Read> StreamingLineReader<R> {
                 }
             }
             if !self.refill()? {
-                return Ok(!out.is_empty());
+                return Ok((!out.is_empty()).then_some(out.as_str()));
             }
         }
     }
@@ -1299,9 +1303,9 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournament
     };
 
     process_line(first_line);
-    let mut line = String::new();
-    while lines.read_line(&mut line)? {
-        process_line(&line);
+    let mut scratch = String::new();
+    while let Some(line) = lines.read_line(&mut scratch)? {
+        process_line(line);
     }
     if in_game {
         emit_xml_game(
@@ -1324,11 +1328,11 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     mut on_summary: FS,
 ) -> io::Result<usize> {
     let mut lines = StreamingLineReader::new(reader);
-    let mut line = String::with_capacity(256);
+    let mut scratch = String::new();
 
     // Peek first non-empty line to detect XML vs text stream.
     let mut first_non_empty = None;
-    while lines.read_line(&mut line)? {
+    while let Some(line) = lines.read_line(&mut scratch)? {
         let clean = line.trim_start_matches('\u{FEFF}').trim();
         if !clean.is_empty() {
             first_non_empty = Some(line.trim_start_matches('\u{FEFF}').to_owned());
@@ -1465,8 +1469,8 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     };
 
     feed_line(&first);
-    while lines.read_line(&mut line)? {
-        feed_line(&line);
+    while let Some(line) = lines.read_line(&mut scratch)? {
+        feed_line(line);
     }
     flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
     flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
@@ -3067,6 +3071,28 @@ mod tests {
         // Windows-1252 (0x80 = €)
         let w1252 = b"Winamax Poker - buyIn: 18\x80 + 2\x80\r\n";
         assert_eq!(decode_text_bytes(w1252), "Winamax Poker - buyIn: 18€ + 2€\n");
+    }
+
+    #[test]
+    fn streaming_lines_cross_chunks_without_losing_text_or_limits() {
+        let chunk = StreamingLineReader::<&[u8]>::CHUNK_SIZE;
+        let first = "a".repeat(chunk - 1);
+        let second = "b".repeat(chunk - 2);
+        // First boundary splits CRLF, second splits the UTF-8 euro symbol.
+        let input = format!("{first}\r\n{second}€\n\nlast");
+        let mut lines = StreamingLineReader::new(input.as_bytes());
+        let mut scratch = String::new();
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(first.as_str()));
+        assert_eq!(lines.read_line(&mut scratch).unwrap().unwrap(), format!("{second}€"));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(""));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some("last"));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), None);
+
+        let long = "z".repeat(MAX_SINGLE_LINE_BYTES);
+        let input = format!("{long}\n{long}!\n");
+        let mut lines = StreamingLineReader::new(input.as_bytes());
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(long.as_str()));
+        assert_eq!(lines.read_line(&mut scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

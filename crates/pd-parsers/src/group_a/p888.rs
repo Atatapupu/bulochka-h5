@@ -31,9 +31,6 @@ impl RoomParser for P888Parser {
     }
 
     fn can_parse(&self, raw_hand: &str) -> bool {
-        if raw_hand.contains("Hand History For Game ") {
-            return false;
-        }
         let mut lines = raw_hand.lines().take(3);
         while let Some(l) = lines.next() {
             let t = l.trim_start_matches('\u{FEFF}').trim_start();
@@ -42,12 +39,14 @@ impl RoomParser for P888Parser {
                 || t.starts_with("***** Cassava")
                 || t.starts_with("***** 888.com")
             {
-                return true;
+                // Only scan the full hand for PartyPoker exclusions after a header match.
+                return !raw_hand.contains("Hand History For Game ");
             }
             if t.starts_with("*****") && t.contains("Hand History for Game ") {
                 // Distinguish 888's short `***** Hand History for Game <id> *****` from any legacy
                 // lowercase PartyPoker exports (`Tourney ...` / `NL Texas` / `** Dealing down cards **`).
-                return !raw_hand.contains("** Dealing down cards **")
+                return !raw_hand.contains("Hand History For Game ")
+                    && !raw_hand.contains("** Dealing down cards **")
                     && !raw_hand.contains("Tourney Texas")
                     && !raw_hand.contains("NL Texas");
             }

@@ -134,12 +134,12 @@ impl RoomParser for GGPokerParser {
 }
 
 fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
-    let lines: Vec<&str> = raw_hand.lines().map(|l| l.trim_end_matches('\r')).collect();
-    if lines.len() < 3 {
+    let mut lines = raw_hand.lines().map(|l| l.trim_end_matches('\r')).peekable();
+    let (Some(head), Some(table), Some(_)) = (lines.next(), lines.next(), lines.peek()) else {
         return Err(QuarantineReason::ParseError("ggpoker: too few lines".into()));
-    }
+    };
 
-    let head = lines[0].trim_start_matches('\u{FEFF}').trim();
+    let head = head.trim_start_matches('\u{FEFF}').trim();
     let hash_pos = head
         .find("Hand #")
         .ok_or_else(|| QuarantineReason::ParseError("ggpoker: missing Hand #".into()))?;
@@ -150,12 +150,11 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let room_hand_id = after_hash[..colon_pos].trim().to_owned();
     let rest = after_hash[colon_pos + 1..].trim();
 
-    let id_prefix: String = room_hand_id
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect();
-
-    let is_tourn_prefix = matches!(id_prefix.as_str(), "TM" | "SG" | "BR" | "MB");
+    let id_prefix = room_hand_id
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("");
+    let is_tourn_prefix = matches!(id_prefix, "TM" | "SG" | "BR" | "MB");
     let mut is_tournament = is_tourn_prefix;
     let mut tournament_id: Option<String> = None;
     let mut buyin_cents: i32 = 0;
@@ -163,7 +162,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut buyin_currency = Currency::Chips;
     let mut buyin_known = false;
     let mut tournament_level: i16 = 0;
-    let mut title = rest.to_owned();
+    let mut title = rest;
 
     if let Some(tpos) = rest.find("Tournament #") {
         is_tournament = true;
@@ -177,7 +176,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         bounty_pool_cents = pb.bounty_pool_cents;
         buyin_currency = pb.currency;
         buyin_known = pb.known;
-        title = after_t.to_owned();
+        title = after_t;
     } else if is_tourn_prefix {
         let pb = parse_tournament_buyin(rest);
         buyin_cents = pb.buyin_cents;
@@ -202,24 +201,16 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let timestamp_utc = extract_header_timestamp(rest);
 
     let (table_name, table_max, button_seat) =
-        parse_ps_table_line(lines[1].trim()).unwrap_or_else(|| (String::new(), 8, 0));
+        parse_ps_table_line(table.trim()).unwrap_or_else(|| (String::new(), 8, 0));
 
     // Parse seats
     let mut seats: Vec<RawSeat> = Vec::new();
-    let mut idx = 2usize;
-    while idx < lines.len() {
-        let l = lines[idx];
-        if l.starts_with("Seat ") {
-            if let Some(mut s) = parse_ps_seat_line(l) {
-                if s.player_name == "Hero" {
-                    s.is_hero = true;
-                }
-                seats.push(s);
-                idx += 1;
-                continue;
-            }
+    while let Some(mut s) = lines.peek().and_then(|line| parse_ps_seat_line(line)) {
+        if s.player_name == "Hero" {
+            s.is_hero = true;
         }
-        break;
+        seats.push(s);
+        lines.next();
     }
     if seats.len() < 2 {
         return Err(QuarantineReason::TooFewSeats);
@@ -256,7 +247,7 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut dealt_with_cards_count = 0usize;
     let mut last_dealt_idx = None;
 
-    for &raw_l in &lines[idx..] {
+    for raw_l in lines {
         let l = raw_l.trim_end();
         if l.is_empty() {
             continue;
@@ -982,14 +973,14 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     }
 
     let has_bounty = active_seats.iter().any(|s| s.bounty > 0);
-    let format = match id_prefix.as_str() {
+    let format = match id_prefix {
         "RC" => GameFormat::SnapZoom,
         "SG" => GameFormat::BlastSpin,
         "AF" => {
             if is_tournament {
                 detect_tournament_format_canonical(
                     Room::GGPoker,
-                    &title,
+                    title,
                     "AF",
                     has_bounty,
                     bounty_pool_cents,
@@ -1005,8 +996,8 @@ fn parse_gg_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             if is_tournament {
                 detect_tournament_format_canonical(
                     Room::GGPoker,
-                    &title,
-                    &id_prefix,
+                    title,
+                    id_prefix,
                     has_bounty,
                     bounty_pool_cents,
                 )
