@@ -1,4 +1,4 @@
-use crate::group_a::ps_common::{split_quoted_table, us_eastern_offset_secs, StreetProgression};
+use crate::group_a::ps_common::{parse_leading_units, split_quoted_table, us_eastern_offset_secs, StreetProgression};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use pd_model::{
     parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
@@ -454,27 +454,22 @@ fn parse_blinds_inner(inner: &str) -> Option<(Units, Units, Units)> {
         main_part
     };
 
-    // Strip trailing currency code (`USD`, `EUR`, `CNY`, etc.)
-    let blinds_tok = main_part
-        .split_whitespace()
-        .find(|t| t.contains('/'))
-        .unwrap_or(main_part);
-    let parts: Vec<&str> = blinds_tok.split('/').collect();
-    if parts.len() == 2 {
-        let sb = parse_units(parts[0])?;
-        let bb = parse_units(parts[1])?;
-        if bb > 0 {
-            return Some((sb, bb, ante));
+    // Split at the slashes first: exports use both "$1/$2" and "$1 / $2".
+    // Preserve the ante/sb/bb ordering for three amounts.
+    let mut parts = main_part.split('/');
+    let first = parse_units(parts.next()?.split_whitespace().next_back()?)?;
+    let second = parts.next()?;
+    let (sb, last) = if let Some(third) = parts.next() {
+        if parts.next().is_some() {
+            return None;
         }
-    } else if parts.len() == 3 {
-        let a = parse_units(parts[0])?;
-        let sb = parse_units(parts[1])?;
-        let bb = parse_units(parts[2])?;
-        if bb > 0 {
-            return Some((sb, bb, a));
-        }
-    }
-    None
+        ante = first;
+        (parse_units(second.trim())?, third)
+    } else {
+        (first, second)
+    };
+    let bb = parse_leading_units(last)?;
+    (bb > 0).then_some((sb, bb, ante))
 }
 
 /// Match a player name at the beginning of a line (longest name first) followed by a delimiter.
@@ -485,11 +480,7 @@ pub fn match_player_prefix<'a>(
     for (name, seat_no) in names_by_len_desc {
         if let Some(rest) = line.strip_prefix(name.as_str()) {
             // Ensure boundary: next char is space, ':', or end of line
-            if rest.is_empty()
-                || rest.starts_with(' ')
-                || rest.starts_with(':')
-                || rest.starts_with('\t')
-            {
+            if rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace) {
                 return Some((*seat_no, rest));
             }
         }
@@ -648,7 +639,13 @@ pub fn parse_ps_like_hand(
             continue;
         }
         // Stop seat scan once posts/hole cards begin
-        if line.starts_with("***") || line.contains(": posts ") || line.starts_with("Dealt to ") {
+        if line.starts_with("***")
+            || line.starts_with("Dealt to ")
+            || line.contains(": posts ")
+            || (line.contains("posts ") && line.rsplit_once(':').is_some_and(|(actor, action)| {
+                seat_map.contains_key(actor.trim()) && action.trim_start().starts_with("posts ")
+            }))
+        {
             body_start = idx;
             break;
         }
@@ -831,15 +828,18 @@ pub fn parse_ps_like_hand(
             continue;
         }
 
-        // Action lines with colon `<nick>: <action>`
-        if let Some((sidx, act_str)) = split_actor_colon(raw_line, &seat_map) {
-            let sno = seats[sidx].seat_no;
-            let act = act_str.trim();
-            if let Some(ev_list) = parse_ps_colon_action(
+        // Resolve the longest seated nickname *before* interpreting a colon.
+        // A player named "Sky: Nova" can share a table with "Sky".
+        if let Some((sno, rest)) = match_player_prefix(line, &raw_name_to_seat_no) {
+            let rest = rest.trim_start();
+            let colon_action = rest.strip_prefix(':').map(str::trim_start);
+            let r = colon_action.unwrap_or(rest);
+            let Some(sidx) = seats.iter().position(|s| s.seat_no == sno) else { continue };
+            if colon_action.is_some() && let Some(ev_list) = parse_ps_colon_action(
                 sno,
                 current_street,
                 has_action_collect,
-                act,
+                r,
                 sb_units,
                 bb_units,
                 seat_dead_posted[sidx],
@@ -856,19 +856,13 @@ pub fn parse_ps_like_hand(
                     }
                 }
                 events.extend(ev_list);
+                continue;
             }
-            continue;
-        }
 
-        // Uncoloned `<nick> collected X from ...` or `<nick> cashed out ...`
-        if let Some((sno, rest)) = match_player_prefix(line, &raw_name_to_seat_no) {
-            let r = rest.trim();
+            // Both "nick collected ..." and "nick: collected ..." occur.
             if let Some(after_col) = r.strip_prefix("collected ") {
-                let amt_tok = after_col.split_whitespace().next().unwrap_or("");
-                if let Some(amt) = parse_units(amt_tok) {
-                    if let Some(sidx) = seats.iter().position(|s| s.seat_no == sno) {
-                        seat_had_any_activity[sidx] = true;
-                    }
+                if let Some(amt) = parse_leading_units(after_col) {
+                    seat_had_any_activity[sidx] = true;
                     let is_side_pot = crate::group_a::ps_common::contains_ascii_ci(after_col, b"side pot");
                     let board_idx = if crate::group_a::ps_common::contains_ascii_ci(after_col, b"board 3")
                         || (!is_side_pot && crate::group_a::ps_common::contains_ascii_ci(after_col, b"pot-3"))
@@ -892,9 +886,7 @@ pub fn parse_ps_like_hand(
                     let after_for = after_co[for_pos + 5..].trim();
                     let amt_tok = after_for.split_whitespace().next().unwrap_or("");
                     if let Some(amt) = parse_units(amt_tok) {
-                        if let Some(sidx) = seats.iter().position(|s| s.seat_no == sno) {
-                            seat_had_any_activity[sidx] = true;
-                        }
+                        seat_had_any_activity[sidx] = true;
                         has_action_collect = true;
                         events.push(RawEvent::simple(
                             sno,
@@ -1059,30 +1051,6 @@ fn parse_ps_seat_line(line: &str) -> Option<RawSeat> {
     })
 }
 
-fn split_actor_colon<'a>(
-    raw_line: &'a str,
-    seat_map: &HashMap<String, usize>,
-) -> Option<(usize, &'a str)> {
-    // Try every ": " position so nicks containing ':' still resolve accurately
-    let mut search_from = 0usize;
-    while let Some(rel) = raw_line[search_from..].find(": ") {
-        let pos = search_from + rel;
-        let cand = raw_line[..pos].trim();
-        if let Some(&sidx) = seat_map.get(cand) {
-            return Some((sidx, &raw_line[pos + 2..]));
-        }
-        search_from = pos + 2;
-    }
-    // Also handle `<nick>:` at end or without space
-    if let Some(pos) = raw_line.find(':') {
-        let cand = raw_line[..pos].trim();
-        if let Some(&sidx) = seat_map.get(cand) {
-            return Some((sidx, &raw_line[pos + 1..]));
-        }
-    }
-    None
-}
-
 #[allow(clippy::too_many_arguments)]
 fn parse_ps_colon_action(
     sno: u8,
@@ -1123,23 +1091,24 @@ fn parse_ps_colon_action(
         return Some(vec![RawEvent::simple(sno, street, ActionKind::Check, 0)]);
     }
     if let Some(rest) = clean.strip_prefix("calls ") {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, street, ActionKind::Call, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
     }
     if let Some(rest) = clean.strip_prefix("bets ") {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, street, ActionKind::Bet, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
     }
     if let Some(rest) = clean.strip_prefix("raises ") {
         // `raises X to Y`
-        if let Some(to_pos) = rest.find(" to ") {
-            let add_amt = parse_units(rest[..to_pos].trim());
-            let to_tok = rest[to_pos + 4..].split_whitespace().next()?;
-            let mut to_amt = parse_units(to_tok)?;
+        if let Some((increment, target)) = rest.split_once(" to ")
+            .or_else(|| rest.strip_prefix("to ").map(|s| ("", s)))
+        {
+            let add_amt = parse_units(increment.trim());
+            let mut to_amt = parse_leading_units(target)?;
             // Chico/HisHands includes the dead SB inside `to Y` after `posts small & big blinds`:
             // e.g. dead=$0.50 + live=$1.00, `raises $1.00 to $2.5` -> real live raise target is `$2.00`!
             if street == Street::Preflop && seat_dead_posted > 0 {
@@ -1162,7 +1131,7 @@ fn parse_ps_colon_action(
             }]);
         }
         // Fallback `raises X`
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, street, ActionKind::Raise, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
@@ -1171,7 +1140,7 @@ fn parse_ps_colon_action(
         .strip_prefix("posts the ante ")
         .or_else(|| clean.strip_prefix("posts ante "))
     {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         if amt > 0 && *ante_units == 0 {
             *ante_units = amt;
         }
@@ -1183,7 +1152,7 @@ fn parse_ps_colon_action(
         .strip_prefix("posts small blind ")
         .or_else(|| clean.strip_prefix("posts the small blind "))
     {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostSb, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
@@ -1192,7 +1161,7 @@ fn parse_ps_colon_action(
         .strip_prefix("posts big blind ")
         .or_else(|| clean.strip_prefix("posts the big blind "))
     {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostBb, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
@@ -1201,7 +1170,7 @@ fn parse_ps_colon_action(
         .strip_prefix("posts small & big blinds ")
         .or_else(|| clean.strip_prefix("posts small & big blind "))
     {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let dead = (amt - bb_units).max(0).min(sb_units.max(amt - bb_units));
         let live = (amt - dead).max(0);
         let mut out = Vec::new();
@@ -1218,7 +1187,7 @@ fn parse_ps_colon_action(
         .or_else(|| clean.strip_prefix("posts the straddle "))
         .or_else(|| clean.strip_prefix("posts live straddle "))
     {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         if amt > *straddle_units {
             *straddle_units = amt;
         }
@@ -1230,13 +1199,13 @@ fn parse_ps_colon_action(
         .strip_prefix("posts dead blind ")
         .or_else(|| clean.strip_prefix("posts dead "))
     {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
     }
     if let Some(rest) = clean.strip_prefix("posts auto-allin ") {
-        let amt = parse_units(rest.split_whitespace().next()?)?;
+        let amt = parse_leading_units(rest)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostAutoAllin, amt);
         ev.is_allin_marked = true;
         return Some(vec![ev]);
@@ -1279,26 +1248,20 @@ fn parse_ps_summary_line(
         for part in line.split('|') {
             let p = part.trim();
             if let Some(rest) = p.strip_prefix("Total pot ") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(u) = parse_units(tok) {
-                        *total_pot_reported = Some(u);
-                    }
+                if let Some(u) = parse_leading_units(rest) {
+                    *total_pot_reported = Some(u);
                 }
             } else if let Some(rest) = p.strip_prefix("Rake ") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(u) = parse_units(tok) {
-                        *rake_units = u;
-                    }
+                if let Some(u) = parse_leading_units(rest) {
+                    *rake_units = u;
                 }
             } else if let Some(rest) = p
                 .strip_prefix("Jackpot ")
                 .or_else(|| p.strip_prefix("JP "))
                 .or_else(|| p.strip_prefix("Bingo "))
             {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(u) = parse_units(tok) {
-                        *jackpot_units += u;
-                    }
+                if let Some(u) = parse_leading_units(rest) {
+                    *jackpot_units += u;
                 }
             }
         }
@@ -1343,7 +1306,16 @@ fn parse_ps_summary_line(
                     }
                 }
                 // Fallback collected/won amount in summary
-                if let Some(amt) = extract_summary_won_amount(tail) {
+                // A nickname itself can contain "won" or "collected". Only
+                // accept a bare collected amount after an identified player.
+                let result = seats.iter().find(|s| s.seat_no == sno)
+                    .and_then(|s| tail.trim_start().strip_prefix(&s.player_name))
+                    .filter(|rest| rest.starts_with(char::is_whitespace));
+                let payout = extract_summary_won_amount(result.unwrap_or(tail)).or_else(|| {
+                    let (_, amount) = result?.rsplit_once(" collected ")?;
+                    parse_leading_units(amount)
+                });
+                if let Some(amt) = payout {
                     summary_collects.push((sno, amt));
                 }
             }
@@ -1365,8 +1337,7 @@ pub fn extract_summary_won_amount(tail: &str) -> Option<Units> {
     for pat in [" and won ", " won "] {
         if let Some(pos) = tail.find(pat) {
             let after = &tail[pos + pat.len()..];
-            let tok = after.split_whitespace().next()?;
-            if let Some(u) = parse_units(tok) {
+            if let Some(u) = parse_leading_units(after) {
                 return Some(u);
             }
         }
