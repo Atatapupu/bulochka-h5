@@ -15,8 +15,9 @@ pub use pd_stats::{
     CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
 };
 use pd_stats::{
-    combo_169_label, compute_cell_distribution_with_hands_cancellable, is_identity_value_expr,
-    query_stat_hands_with_minus_set_cancellable, BxCounts, CellDistributionRequest,
+    combo_169_label, compute_cell_distribution_with_hands_and_cache, is_identity_value_expr,
+    query_stat_hands_with_minus_set_and_cache, query_stat_hands_with_minus_set_cancellable,
+    BxCounts, CellDistributionRequest,
     DrilldownEntry, DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec,
     InlineDrilldownSpec, Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, Pred,
     SizingBasis, StatDef, StatEngine, StatRegistry, StatScope, StatValueMode,
@@ -1146,6 +1147,9 @@ pub async fn inspect_stat(
         }
 
         let (metric, decimals) = infer_stat_metric_and_decimals(registry, &resolved_stat_id);
+        // Reuse only decoded events from the popup. Each inspector query
+        // still applies its own filters, sizing and hand-set selection.
+        let event_cache = cached_popup.as_ref().map(|_| &state_cl.popup_events);
 
         // Check if this is an expression stat without any plain stat dependency (e.g. constant H2N3 stub)
         let has_plain_deps = match registry.get(&resolved_stat_id) {
@@ -1224,7 +1228,7 @@ pub async fn inspect_stat(
             .map(|mid| (mid, minus_hand_set.unwrap_or(hand_set)));
 
         if req.hands_only {
-            let dd = query_stat_hands_with_minus_set_cancellable(
+            let dd = query_stat_hands_with_minus_set_and_cache(
                 &db,
                 registry,
                 &subject,
@@ -1236,6 +1240,7 @@ pub async fn inspect_stat(
                 limit,
                 offset,
                 &is_aborted,
+                event_cache,
             )?;
             let items: Vec<DrilldownHandDto> = dd
                 .hands
@@ -1317,7 +1322,9 @@ pub async fn inspect_stat(
                     }
                 }
                 let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
-                let res_map = StatEngine::compute_cancellable(&db, registry, &subject, &qf, &refs, &is_aborted)?;
+                let res_map = StatEngine::compute_cancellable_with_cache(
+                    &db, registry, &subject, &qf, &refs, &is_aborted, event_cache,
+                )?;
                 let main_res = res_map.get(&resolved_stat_id).cloned().unwrap_or_else(|| {
                     pd_stats::StatResult::from_expression(resolved_stat_id.clone(), None)
                 });
@@ -1408,7 +1415,7 @@ pub async fn inspect_stat(
             None
         };
 
-        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_cancellable(
+        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_and_cache(
             &db,
             registry,
             &subject,
@@ -1417,6 +1424,7 @@ pub async fn inspect_stat(
             &build_h2n_distribution_request(&sizing_cfg),
             inline_spec.as_ref(),
             &is_aborted,
+            event_cache,
         )?;
 
         // Automatically align drilldown sizing direction with the exact histogram mode computed by `dist`.
@@ -1431,7 +1439,7 @@ pub async fn inspect_stat(
 
         let dd = match inline_dd_opt {
             Some(dd) => dd,
-            None => query_stat_hands_with_minus_set_cancellable(
+            None => query_stat_hands_with_minus_set_and_cache(
                 &db,
                 registry,
                 &subject,
@@ -1443,6 +1451,7 @@ pub async fn inspect_stat(
                 limit,
                 offset,
                 &is_aborted,
+                event_cache,
             )?,
         };
 

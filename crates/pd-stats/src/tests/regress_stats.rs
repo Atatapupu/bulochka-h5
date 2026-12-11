@@ -608,3 +608,71 @@ fn sparse_replay_rechecks_the_player_and_filters_and_honors_cancel() {
         }
     });
 }
+
+#[test]
+fn cached_inspection_preserves_distribution_and_filtered_hand_pages() {
+    let hands = vec![
+        raised_pot("cash", UNIT_SCALE, GameFormat::Cash),
+        raised_pot("mtt1", 100 * UNIT_SCALE, GameFormat::Mtt),
+        raised_pot("mtt2", 200 * UNIT_SCALE, GameFormat::Mtt),
+    ];
+    with_hands(hands, |db, hero| {
+        let cache = pd_storage::segment::PlayerEventCache::default();
+        let subject = Subject::player(hero);
+        let mut reg = canonical_pack();
+        reg.register_expression(ExpressionStatDef::parse("C_ALIAS", "Value(CBET_FLOP)").unwrap());
+        reg.register_expression(ExpressionStatDef::parse("C_INV", "100 - Value(CBET_FLOP)").unwrap());
+        let q = QueryFilter::default().with_game_format(GameFormat::Mtt);
+        let req = CellDistributionRequest::default();
+        let inline = InlineDrilldownSpec {
+            set: HandSet::Action,
+            only_with_hole_cards: true,
+            sizing_basis: SizingBasis::AmountToPot,
+            is_facing_bet: None,
+            limit: 1,
+            offset: 0,
+        };
+
+        // The popup warmed all formats. The inspector must still apply its own filter.
+        StatEngine::compute_cancellable_with_cache(
+            db, &reg, &subject, &QueryFilter::default(), &["CBET_FLOP"], &|| false, Some(&cache),
+        ).unwrap();
+        let inspect = |id: &str, cancel: bool| {
+            distributions::compute_cell_distribution_with_hands_and_cache(
+                db, &reg, &subject, &q, id, &req, Some(&inline), &|| cancel, Some(&cache),
+            )
+        };
+        for id in ["CBET_FLOP", "C_ALIAS", "C_INV"] {
+            let expected = compute_cell_distribution_with_hands(
+                db, &reg, &subject, &q, id, &req, Some(&inline),
+            ).unwrap();
+            let actual = inspect(id, false).unwrap();
+            assert_eq!(actual, expected);
+            if id != "C_INV" {
+                assert_eq!(actual.0.stat.actions, 2);
+                assert_eq!(actual.1.unwrap().hands.len(), 1);
+            }
+        }
+        assert!(matches!(inspect("C_ALIAS", true), Err(StatsError::Cancelled)));
+
+        let filter = DrilldownFilter::combo(parse_combo_169_label("AKo").unwrap());
+        let page = |offset, minus, cancel: bool| {
+            drilldown::query_stat_hands_with_minus_set_and_cache(
+                db, &reg, &subject, &q, "CBET_FLOP", HandSet::Opportunity, minus, &filter,
+                1, offset, &|| cancel, Some(&cache),
+            )
+        };
+        let all = query_stat_hands_with_minus_set(
+            db, &reg, &subject, &q, "CBET_FLOP", HandSet::Opportunity, None, &filter, 2, 0,
+        ).unwrap();
+        assert_eq!(all.hands.len(), 2);
+        for offset in 0..2 {
+            let actual = page(offset, None, false).unwrap();
+            assert_eq!(actual.total_count, 2);
+            assert_eq!(actual.hands, all.hands[offset..=offset]);
+        }
+        let miss = page(0, Some(("CBET_FLOP", HandSet::Action)), false).unwrap();
+        assert_eq!(miss.total_count, 0);
+        assert!(matches!(page(0, None, true), Err(StatsError::Cancelled)));
+    });
+}

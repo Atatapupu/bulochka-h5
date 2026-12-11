@@ -15,6 +15,7 @@ use pd_model::{
     pf_flags, ActionKind, Card, EventV2Rec, GameType, HandRec, PlayerHandRec, Position, Room,
     Street, Units, UNIT_SCALE,
 };
+use pd_storage::segment::{EventCursor, PlayerEventCache};
 use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -1415,6 +1416,27 @@ pub fn compute_cell_distribution_with_hands_cancellable<F>(
 where
     F: Fn() -> bool + Sync,
 {
+    compute_cell_distribution_with_hands_and_cache(
+        db, registry, subject, query, stat_id, req, inline_dd, is_cancelled, None,
+    )
+}
+
+/// Inspect a stat with optional reuse of a single player's decoded hand histories.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_cell_distribution_with_hands_and_cache<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    subject: &Subject,
+    query: &QueryFilter,
+    stat_id: &str,
+    req: &CellDistributionRequest,
+    inline_dd: Option<&InlineDrilldownSpec>,
+    is_cancelled: &F,
+    cache: Option<&PlayerEventCache>,
+) -> Result<(CellDistribution, Option<HandDrilldownResult>)>
+where
+    F: Fn() -> bool + Sync,
+{
     if is_cancelled() {
         return Err(StatsError::Cancelled);
     }
@@ -1430,7 +1452,7 @@ where
                 // Direct single-dependency identity wrapper (`Value(X)`):
                 // inspect `X` and preserve its exact raw `actions`/`opps`/EV/extended totals!
                 let primary = &deps[0];
-                let (mut dist, mut dd_opt) = compute_plain_cell_distribution_with_hands_cancellable(
+                let (mut dist, mut dd_opt) = compute_plain_cell_distribution_with_hands_and_cache(
                     db,
                     subject,
                     query,
@@ -1440,6 +1462,7 @@ where
                     req,
                     inline_dd,
                     is_cancelled,
+                    cache,
                 )?;
                 dist.stat.id = e.id.clone();
                 if let Some(ref mut dd) = dd_opt {
@@ -1449,7 +1472,9 @@ where
             }
             // Transformed or composite multi-stat expression (e.g. `100 - Value(Fold)`, cluster argmin, Barr Index):
             // NEVER fabricate a fake 13x13 matrix or sizing histogram from a wrapped/first dependency!
-            let expr_map = StatEngine::compute_cancellable(db, registry, subject, query, &[stat_id], is_cancelled)?;
+            let expr_map = StatEngine::compute_cancellable_with_cache(
+                db, registry, subject, query, &[stat_id], is_cancelled, cache,
+            )?;
             let stat = expr_map
                 .get(stat_id)
                 .cloned()
@@ -1480,7 +1505,7 @@ where
         }
     };
 
-    compute_plain_cell_distribution_with_hands_cancellable(
+    compute_plain_cell_distribution_with_hands_and_cache(
         db,
         subject,
         query,
@@ -1488,6 +1513,7 @@ where
         req,
         inline_dd,
         is_cancelled,
+        cache,
     )
 }
 
@@ -2354,10 +2380,33 @@ pub fn compute_plain_cell_distribution_with_hands_cancellable<F>(
 where
     F: Fn() -> bool + Sync,
 {
+    compute_plain_cell_distribution_with_hands_and_cache(
+        db, subject, query, def, req, inline_dd, is_cancelled, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_plain_cell_distribution_with_hands_and_cache<F>(
+    db: &Database,
+    subject: &Subject,
+    query: &QueryFilter,
+    def: &PlainStatDef,
+    req: &CellDistributionRequest,
+    inline_dd: Option<&InlineDrilldownSpec>,
+    is_cancelled: &F,
+    cache: Option<&PlayerEventCache>,
+) -> Result<(CellDistribution, Option<HandDrilldownResult>)>
+where
+    F: Fn() -> bool + Sync,
+{
     if is_cancelled() {
         return Err(StatsError::Cancelled);
     }
     let batch = CompiledBatch::compile(std::slice::from_ref(def));
+    let replay_cache = match subject {
+        Subject::SinglePlayer(id) => cache.map(|c| (c, *id)),
+        _ => None,
+    };
     let global_filter = query.compile(subject);
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
@@ -2471,7 +2520,6 @@ where
                         }
                         recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
                     }
-                    let is_v2 = seg.is_v2();
                     if recs.len() >= 512 {
                         let target = (recs.len() / 64).clamp(128, 2_048);
                         let mut ranges: Vec<(usize, usize)> = Vec::new();
@@ -2498,7 +2546,7 @@ where
                                         if poll_cancel(&cancel_flag, is_cancelled) {
                                             return Err(StatsError::Cancelled);
                                         }
-                                        let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                        let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                         for (idx_r, &raw_rec) in recs[rs..re].iter().enumerate() {
                                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                 return Err(StatsError::Cancelled);
@@ -2513,28 +2561,9 @@ where
                                                     continue;
                                                 }
                                             }
-                                            let ev_slice: &[pd_model::EventV2Rec] = if hand.event_count == 0 {
-                                                &[]
-                                            } else if !is_v2 {
-                                                seg.hand_events(hand)
-                                            } else {
-                                                let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                                        return Err(StatsError::Cancelled);
-                                                    }
-                                                    cur_blk = seg
-                                                        .read_event_block_into(b_idx, &mut ev_buf)?
-                                                        .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                                }
-                                                if let Some((_, base_off, ev_len)) = cur_blk {
-                                                    let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                                    let e_off = s_off.saturating_add(hand.event_count as usize);
-                                                    ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                                } else {
-                                                    &[]
-                                                }
-                                            };
+                                            let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
+                                                poll_cancel(&cancel_flag, is_cancelled)
+                                            })?;
                                             eval_dist_hand(
                                                 seg_id,
                                                 hand,
@@ -2565,7 +2594,7 @@ where
                     } else {
                         let mut scratch = HandScratch::new();
                         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                        let mut cur_blk: Option<(usize, u64, usize)> = None;
+                        let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                         for (idx_r, raw_rec) in recs.into_iter().enumerate() {
                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                 return Err(StatsError::Cancelled);
@@ -2580,28 +2609,9 @@ where
                                     continue;
                                 }
                             }
-                            let ev_slice: &[pd_model::EventV2Rec] = if hand.event_count == 0 {
-                                &[]
-                            } else if !is_v2 {
-                                seg.hand_events(hand)
-                            } else {
-                                let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                        return Err(StatsError::Cancelled);
-                                    }
-                                    cur_blk = seg
-                                        .read_event_block_into(b_idx, &mut ev_buf)?
-                                        .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                }
-                                if let Some((_, base_off, ev_len)) = cur_blk {
-                                    let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                    let e_off = s_off.saturating_add(hand.event_count as usize);
-                                    ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                } else {
-                                    &[]
-                                }
-                            };
+                            let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
+                                poll_cancel(&cancel_flag, is_cancelled)
+                            })?;
                             eval_dist_hand(
                                 seg_id,
                                 hand,
@@ -2631,8 +2641,7 @@ where
                                 }
                                 let seg_id = seg.header().segment_id;
                                 let hands = seg.hands();
-                                let is_v2 = seg.is_v2();
-                                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                 let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
                                     &seg_members,
                                     req_pf_flags,
@@ -2697,28 +2706,9 @@ where
                                             continue;
                                         }
                                     }
-                                    let ev_slice: &[pd_model::EventV2Rec] = if hand.event_count == 0 {
-                                        &[]
-                                    } else if !is_v2 {
-                                        seg.hand_events(hand)
-                                    } else {
-                                        let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                        if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                            if poll_cancel(&cancel_flag, is_cancelled) {
-                                                return Err(StatsError::Cancelled);
-                                            }
-                                            cur_blk = seg
-                                                .read_event_block_into(b_idx, &mut ev_buf)?
-                                                .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                        }
-                                        if let Some((_, base_off, ev_len)) = cur_blk {
-                                            let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                            let e_off = s_off.saturating_add(hand.event_count as usize);
-                                            ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                        } else {
-                                            &[]
-                                        }
-                                    };
+                                    let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
+                                        poll_cancel(&cancel_flag, is_cancelled)
+                                    })?;
                                     eval_dist_hand(
                                         seg_id,
                                         hand,
