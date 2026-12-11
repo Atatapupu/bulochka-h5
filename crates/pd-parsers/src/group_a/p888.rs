@@ -244,14 +244,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 is_cash = false;
                 currency = Currency::Chips;
                 title_for_format = line.to_owned();
-                let mut parts = rest.splitn(2, ' ');
-                if let Some(tid) = parts.next() {
-                    let clean_tid = tid.trim().trim_end_matches([',', ':']);
-                    if !clean_tid.is_empty() {
-                        tournament_id = Some(clean_tid.to_owned());
-                    }
+                let (tid, title) = crate::tournament_meta::split_tournament_header(rest);
+                if !tid.is_empty() {
+                    tournament_id = Some(tid.to_owned());
                 }
-                let pb = parse_tournament_buyin(rest);
+                let pb = parse_tournament_buyin(title);
                 buyin_cents = pb.buyin_cents;
                 bounty_pool_cents = pb.bounty_pool_cents;
                 buyin_currency = pb.currency;

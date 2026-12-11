@@ -20,7 +20,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use crate::tournament_meta::{
-    parse_gg_tournament_summary, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
+    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
 };
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
@@ -533,7 +533,13 @@ enum BoundaryKind {
     P888Banner,
     ClubGgBanner,
     ClubGgDetail,
+    ClubGgTitle,
+    ClubGgRound,
     Standard,
+}
+
+fn is_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Check if a line starts a new text-format hand across all 10+ supported rooms.
@@ -580,6 +586,17 @@ fn detect_text_boundary_hint(
     }
     if line == "Hand Detail" {
         return Some((BoundaryKind::ClubGgDetail, None));
+    }
+    // Native ClubGG exports can start at the title or directly at ROUND.
+    if let Some(title) = line.strip_prefix('#')
+        && title.split_once('·').is_some_and(|(id, _)| is_numeric_id(id.trim()))
+    {
+        return Some((BoundaryKind::ClubGgTitle, None));
+    }
+    if let Some(round) = line.strip_prefix("ROUND #")
+        && round.split_once(':').is_some_and(|(id, _)| is_numeric_id(id.trim()))
+    {
+        return Some((BoundaryKind::ClubGgRound, None));
     }
 
     // Fast first-byte prefilter for all remaining text headers
@@ -1354,21 +1371,24 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     }
 
     const MAX_GG_SUMMARY_BYTES: usize = 64 * 1024;
+    // Large tournament payout lists can run past the ordinary buffer.
+    // Allow only the Hero row and finish sentence a small bounded tail.
+    const MAX_GG_RESULT_BYTES: usize = 1024;
     let mut emitted = 0usize;
     let mut cur = String::with_capacity(4096);
     let mut cur_kind: Option<BoundaryKind> = None;
     let mut cur_p888_id: Option<String> = None;
     let mut cur_non_empty_lines = 0usize;
-    let mut in_gg_summary = false;
     let mut gg_summary_buf = String::new();
+    let mut gg_truncated = false;
 
-    let mut flush_gg_summary = |in_gg: &mut bool, buf: &mut String| {
-        if *in_gg {
-            if let Some(summary) = parse_gg_tournament_summary(buf) {
+    let mut flush_gg_summary = |buf: &mut String, truncated: &mut bool| {
+        if !buf.is_empty() {
+            if let Some(summary) = parse_gg_summary_block(buf, *truncated) {
                 on_summary(summary);
             }
             buf.clear();
-            *in_gg = false;
+            *truncated = false;
         }
     };
 
@@ -1392,23 +1412,30 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     let mut feed_segment = |clean_seg: &str, has_mid_hash: Option<bool>| {
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
         if clean_seg.starts_with("Winamax Poker - Tournament summary") {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
             return;
         }
 
         // GG Tournament Summary (`Tournament #<id>, ...` without `Hand #`): parse cleanly with zero quarantine.
         let tr_seg = clean_seg.trim_start_matches('\u{FEFF}').trim_start();
-        if cur_kind.is_none() && tr_seg.starts_with("Tournament #") && !tr_seg.contains("Hand #") {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
-            in_gg_summary = true;
+        if let Some(tournament) = tr_seg.strip_prefix("Tournament #")
+            && !tr_seg.contains("Hand #")
+            && (cur_kind.is_none()
+                // A standalone GG summary can immediately follow a finished hand.
+                // Keep 888 tournament metadata and action lines inside their hand.
+                || (tournament.split_once(',').is_some_and(|(id, _)| is_numeric_id(id))
+                    && cur.contains("\n*** SUMMARY ***")))
+        {
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             gg_summary_buf.push_str(tr_seg);
             gg_summary_buf.push('\n');
             return;
         }
 
         if let Some((kind, id_opt)) = detect_text_boundary_hint(clean_seg, has_mid_hash) {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             // Special merge 1: 888 "***** ... Game <ID> *****" immediately following "#Game No : <ID>"
             let merge_888 = kind == BoundaryKind::P888Banner
                 && cur_kind == Some(BoundaryKind::P888GameNo)
@@ -1417,21 +1444,38 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                     (Some(a), Some(b)) => a == b,
                     _ => true,
                 };
-            // Special merge 2: ClubGG "Hand Detail" right after "====== <ID> ======" banner
-            let merge_clubgg = kind == BoundaryKind::ClubGgDetail
-                && cur_kind == Some(BoundaryKind::ClubGgBanner)
-                && cur_non_empty_lines <= 1;
+            // Optional ClubGG banner, Hand Detail and title precede ROUND;
+            // observer lines may appear before ROUND too. A second ROUND
+            // always starts a new hand.
+            use BoundaryKind::{ClubGgBanner, ClubGgDetail, ClubGgRound, ClubGgTitle};
+            let merge_clubgg = match (cur_kind, kind) {
+                (Some(ClubGgBanner), ClubGgDetail) => cur_non_empty_lines <= 1,
+                (Some(ClubGgBanner | ClubGgDetail), ClubGgTitle)
+                | (Some(ClubGgBanner | ClubGgDetail | ClubGgTitle), ClubGgRound) => true,
+                _ => false,
+            };
 
-            if !merge_888 && !merge_clubgg {
+            if merge_clubgg {
+                cur_kind = Some(kind);
+            } else if !merge_888 {
                 flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
                 cur_kind = Some(kind);
                 cur_p888_id = id_opt.map(str::to_owned);
             }
-        } else if in_gg_summary && cur_kind.is_none() {
-            if gg_summary_buf.len().saturating_add(clean_seg.len() + 1) <= MAX_GG_SUMMARY_BYTES {
-                gg_summary_buf.push_str(clean_seg);
-                gg_summary_buf.push('\n');
+        } else if !gg_summary_buf.is_empty() && cur_kind.is_none() {
+            let new_len = gg_summary_buf.len().saturating_add(clean_seg.len() + 1);
+            if new_len > MAX_GG_SUMMARY_BYTES {
+                let result_line = clean_seg.trim_start().starts_with("You finished in ")
+                    || clean_seg.split_once(':')
+                        .and_then(|(_, rhs)| rhs.split_once(','))
+                        .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Hero"));
+                if !result_line || new_len > MAX_GG_SUMMARY_BYTES + MAX_GG_RESULT_BYTES {
+                    gg_truncated = true;
+                    return;
+                }
             }
+            gg_summary_buf.push_str(clean_seg);
+            gg_summary_buf.push('\n');
             return;
         }
 
@@ -1472,7 +1516,7 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     while let Some(line) = lines.read_line(&mut scratch)? {
         feed_line(line);
     }
-    flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+    flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
     flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
     Ok(emitted)
 }

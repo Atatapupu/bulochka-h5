@@ -1,4 +1,4 @@
-use crate::group_a::ps_common::{us_eastern_offset_secs, StreetProgression};
+use crate::group_a::ps_common::{split_quoted_table, us_eastern_offset_secs, StreetProgression};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use pd_model::{
     parse_units, ActionKind, BoardSet, Card, Currency, GameFormat, GameType, HoleCards,
@@ -17,18 +17,9 @@ pub struct PsLikeOptions {
 
 /// Extract the quoted table name from a `Table '...'` or `Table: '...'` line near the top of a hand.
 pub fn extract_table_name(raw_hand: &str) -> Option<&str> {
-    for line in raw_hand.lines().take(5) {
-        let t = line.trim();
-        let rest = t
-            .strip_prefix("Table: '")
-            .or_else(|| t.strip_prefix("Table '"));
-        if let Some(after) = rest {
-            if let Some(end) = after.find('\'') {
-                return Some(&after[..end]);
-            }
-        }
-    }
-    None
+    raw_hand.lines().take(5).find_map(|line| {
+        split_quoted_table(line.trim_start()).map(|(name, _)| name)
+    })
 }
 
 /// Check if the table name starts with a specific room prefix (case-insensitive).
@@ -227,19 +218,15 @@ pub fn parse_level(tok: &str) -> i16 {
 
 /// Parse table max (`6-max`, `8-max`, `9-max`, etc.) from a table line.
 pub fn parse_table_max(line: &str) -> Option<u8> {
-    let idx = line.find("-max")?;
-    let before = &line[..idx];
-    let start = before
-        .rfind(|c: char| !c.is_ascii_digit())
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    before[start..].parse::<u8>().ok()
+    let metadata = split_quoted_table(line).map_or(line, |(_, tail)| tail);
+    let (before, _) = metadata.split_once("-max")?;
+    before.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 /// Parse `Seat #N is the button` (or `Seat #N is the dealer`).
 pub fn parse_button_seat(line: &str) -> Option<u8> {
-    let pos = line.find("Seat #")?;
-    let rest = &line[pos + 6..];
+    let metadata = split_quoted_table(line).map_or(line, |(_, tail)| tail);
+    let (_, rest) = metadata.split_once("Seat #")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(rest.len());
@@ -444,10 +431,10 @@ fn parse_blinds_inner(inner: &str) -> Option<(Units, Units, Units)> {
     let main_part = if let Some(pos) = inner.to_ascii_lowercase().find("ante") {
         let after_ante = inner[pos + 4..].trim();
         let tok = after_ante
-            .split(|c: char| c.is_whitespace() || c == ')' || c == ',')
+            .split(|c: char| c.is_whitespace() || c == ')')
             .find(|t| !t.is_empty())
             .unwrap_or("");
-        if let Some(a) = parse_units(tok) {
+        if let Some(a) = parse_units(tok.trim_end_matches(',')) {
             ante = a;
         }
         inner[..pos].trim().trim_end_matches('-').trim()
@@ -573,7 +560,11 @@ pub fn parse_ps_like_hand(
         .or_else(|| extract_after_hash(header, "Game #"))
         .ok_or_else(|| QuarantineReason::ParseError(format!("missing Hand # in header: {header}")))?;
 
-    let tournament_id = extract_after_hash(header, "Tournament #");
+    let tournament = header
+        .split_once("Tournament #")
+        .map(|(_, tail)| crate::tournament_meta::split_tournament_header(tail))
+        .filter(|(id, _)| !id.is_empty());
+    let tournament_id = tournament.map(|(id, _)| id.to_owned());
     let is_tournament = tournament_id.is_some();
     let header_lo = header.to_ascii_lowercase();
     let is_fast_fold =
@@ -585,8 +576,8 @@ pub fn parse_ps_like_hand(
     let (sb_units, bb_units, header_ante) = parse_blinds_paren(header)
         .ok_or(QuarantineReason::InvalidBigBlind)?;
 
-    let tournament_level = if let Some(lpos) = header.find("Level ") {
-        let after = header[lpos + 6..].trim_start();
+    let tournament_level = if let Some(lpos) = header.rfind("Level") {
+        let after = header[lpos + 5..].trim_start();
         let tok = after
             .split(|c: char| c.is_whitespace() || c == '(')
             .next()
@@ -601,13 +592,7 @@ pub fn parse_ps_like_hand(
     let mut buyin_currency = Currency::Chips;
     let mut buyin_known = false;
     let mut format_title = header;
-    if let Some(tpos) = header.find("Tournament #") {
-        let after_t = &header[tpos + "Tournament #".len()..];
-        let slice = after_t
-            .split_once(',')
-            .map(|(_, r)| r)
-            .or_else(|| after_t.split_once(' ').map(|(_, r)| r))
-            .unwrap_or(after_t);
+    if let Some((_, slice)) = tournament {
         format_title = slice;
         let pb = crate::tournament_meta::parse_tournament_buyin(slice);
         buyin_cents = pb.buyin_cents;
@@ -634,15 +619,13 @@ pub fn parse_ps_like_hand(
         if line.is_empty() {
             continue;
         }
-        if !saw_table && (line.starts_with("Table '") || line.starts_with("Table: '")) {
+        if !saw_table && let Some((name, metadata)) = split_quoted_table(line) {
             saw_table = true;
-            if let Some(tn) = extract_table_name(line) {
-                table_name = tn.to_string();
-            }
-            if let Some(m) = parse_table_max(line) {
+            table_name = name.to_string();
+            if let Some(m) = parse_table_max(metadata) {
                 table_max = m;
             }
-            if let Some(b) = parse_button_seat(line) {
+            if let Some(b) = parse_button_seat(metadata) {
                 button_seat = b;
             }
             body_start = idx + 1;

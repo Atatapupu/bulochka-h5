@@ -328,6 +328,22 @@ pub fn parse_level(raw: &str) -> i16 {
     total.clamp(0, i16::MAX as i32) as i16
 }
 
+/// A tournament title can contain both "Level" and ratios like "(1/2)".
+/// Prefer the final level clause when it contains the stakes.
+pub(super) fn level_and_stakes(header: &str) -> (i16, &str) {
+    let Some(pos) = header.rfind("Level") else {
+        return (0, header);
+    };
+    let tail = &header[pos + "Level".len()..];
+    let token = tail
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    let stakes = if tail.contains('(') { &header[pos..] } else { header };
+    (parse_level(token), stakes)
+}
+
 /// Detect `Currency` from a stakes or buy-in string.
 pub fn detect_currency(s: &str, is_tournament: bool) -> Currency {
     if is_tournament {
@@ -409,17 +425,22 @@ pub fn detect_tournament_format(title: &str, has_seat_bounty: bool, bounty_pool_
     )
 }
 
+/// Split on the final quote: the table name itself can contain apostrophes,
+/// seat numbers or tournament size labels.
+pub(crate) fn split_quoted_table(line: &str) -> Option<(&str, &str)> {
+    line.strip_prefix("Table '")
+        .or_else(|| line.strip_prefix("Table: '"))?
+        .rsplit_once('\'')
+}
+
 /// Parse a PokerStars/GG/CoinPoker table line:
 /// `Table '<name>' <N>-max Seat #<btn> is the button`
 /// Returns `(table_name, table_max, button_seat)`.
 pub fn parse_ps_table_line(line: &str) -> Option<(String, u8, u8)> {
-    let rest = line.strip_prefix("Table '")?;
-    let end_q = rest.rfind('\'')?;
-    let table_name = rest[..end_q].to_owned();
-    let after = &rest[end_q + 1..];
+    let (table_name, after) = split_quoted_table(line)?;
     let table_max = extract_max_seats(after).unwrap_or(9);
     let button_seat = extract_button_seat(after).unwrap_or(0);
-    Some((table_name, table_max, button_seat))
+    Some((table_name.to_owned(), table_max, button_seat))
 }
 
 pub fn extract_max_seats(s: &str) -> Option<u8> {
@@ -452,14 +473,11 @@ pub fn extract_button_seat(s: &str) -> Option<u8> {
     None
 }
 
-/// Extract table name from line 2 (if `Table '...'`), useful for fast `can_parse` disambiguation.
+/// Inspect the same header area and both table spellings as the converted-room parsers.
 pub fn extract_table_name_fast(raw_hand: &str) -> Option<&str> {
-    let mut lines = raw_hand.lines();
-    let _first = lines.next()?;
-    let second = lines.next()?.trim_end();
-    let rest = second.strip_prefix("Table '")?;
-    let end_q = rest.rfind('\'')?;
-    Some(&rest[..end_q])
+    raw_hand.lines().skip(1).take(4).find_map(|line| {
+        split_quoted_table(line.trim_start()).map(|(name, _)| name)
+    })
 }
 
 /// Parse a PokerStars/GG/CoinPoker seat line, preserving leading/trailing spaces and parentheses in nicknames:
@@ -730,24 +748,26 @@ pub fn parse_summary_pot_line(line: &str) -> (Option<Units>, Units, Units, Units
     (total_pot, rake, splash_fee, jackpot)
 }
 
+/// Prefixes recognized by Group B for converted PokerStars/GG headers. These
+/// take precedence over heuristics such as fee columns and currency symbols.
+pub(crate) fn is_converted_room_table(table_name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "WPN_", "IP_", "CHC_", "WPT_", "WPTG_", "PKNG_", "CGG_", "SPMA_",
+        "PPP_", "PDOM_", "XPK_", "VBET_",
+    ];
+    PREFIXES.iter().any(|prefix| {
+        table_name.as_bytes().get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix.as_bytes()))
+    })
+}
+
 /// Check if a `Table '...'` name prefix belongs to another room (non-PokerStars).
 pub fn is_foreign_ps_table_prefix(table_name: &str) -> bool {
     table_name.starts_with("GG ")
         || table_name.starts_with("CPR_")
-        || table_name.starts_with("WPN_")
-        || table_name.starts_with("IP_")
-        || table_name.starts_with("CHC_")
         || table_name.starts_with("BON ")
-        || table_name.starts_with("WPT_")
-        || table_name.starts_with("WPTG_")
-        || table_name.starts_with("PKNG_")
-        || table_name.starts_with("CGG_")
-        || table_name.starts_with("SPMA_")
-        || table_name.starts_with("PPP_")
-        || table_name.starts_with("PDOM_")
-        || table_name.starts_with("XPK_")
-        || table_name.starts_with("VBET_")
         || table_name.starts_with("PBRS_")
+        || is_converted_room_table(table_name)
 }
 
 /// Helper to safely parse hole cards without overwriting an existing full hand with a shorter one.

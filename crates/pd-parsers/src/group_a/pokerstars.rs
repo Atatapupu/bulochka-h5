@@ -12,7 +12,7 @@ use pd_model::{
 use crate::group_a::ps_common::{
     contains_ascii_ci, detect_currency, detect_game_type, extract_header_timestamp,
     extract_table_name_fast, find_seat_by_name, is_foreign_ps_table_prefix, merge_hole_cards,
-    parse_bracket_cards, parse_leading_units, parse_level, parse_ps_seat_line,
+    parse_bracket_cards, parse_leading_units, level_and_stakes, parse_ps_seat_line,
     parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
     split_actor_space, StreetProgression,
 };
@@ -99,16 +99,14 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
     let mut bounty_pool_cents: i32 = 0;
     let mut buyin_currency = Currency::Chips;
     let mut buyin_known = false;
-    let mut tournament_level: i16 = 0;
     let mut title = rest;
 
     if let Some(tpos) = rest.find("Tournament #") {
         is_tournament = true;
-        let after_t = &rest[tpos + "Tournament #".len()..];
-        let tid_end = after_t
-            .find(|c: char| c == ',' || c.is_whitespace())
-            .unwrap_or(after_t.len());
-        tournament_id = Some(after_t[..tid_end].to_owned());
+        let (tid, after_t) = crate::tournament_meta::split_tournament_header(
+            &rest[tpos + "Tournament #".len()..],
+        );
+        tournament_id = Some(tid.to_owned());
         let pb = parse_tournament_buyin(after_t);
         buyin_cents = pb.buyin_cents;
         bounty_pool_cents = pb.bounty_pool_cents;
@@ -117,21 +115,14 @@ fn parse_pokerstars_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReas
         title = after_t;
     }
 
-    if let Some(lpos) = rest.find("Level") {
-        let after_l = rest[lpos + 5..].trim_start();
-        let lvl_tok = after_l
-            .split(|c: char| c.is_whitespace() || c == '(')
-            .next()
-            .unwrap_or("");
-        tournament_level = parse_level(lvl_tok);
-    }
+    let (tournament_level, stakes) = level_and_stakes(rest);
 
     if let Some(variant) = detect_unsupported_ps_variant(rest) {
         return Err(QuarantineReason::ParseError(format!(
             "pokerstars: unsupported game variant ({variant}) in `{head}`"
         )));
     }
-    let (sb_units, bb_units, mut ante_units, stakes_slice) = find_stakes_parens(rest)
+    let (sb_units, bb_units, mut ante_units, stakes_slice) = find_stakes_parens(stakes)
         .ok_or_else(|| QuarantineReason::ParseError(format!("pokerstars: cannot parse stakes in `{head}`")))?;
     let mut game_type = detect_game_type(rest);
     let currency = detect_currency(stakes_slice, is_tournament);
