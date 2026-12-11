@@ -175,7 +175,13 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
     let mut buf = Vec::new();
     loop {
         let pos_before = reader.buffer_position() as usize;
-        match reader.read_event_into(&mut buf) {
+        // CDATA is literal XML text. Escape it before the shared text branch unescapes
+        // entities so e.g. a literal "&" in a nickname survives unchanged.
+        let event = match reader.read_event_into(&mut buf) {
+            Ok(Event::CData(data)) => data.escape().map(Event::Text).map_err(Into::into),
+            other => other,
+        };
+        match event {
             Ok(Event::Start(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 match name.as_str() {

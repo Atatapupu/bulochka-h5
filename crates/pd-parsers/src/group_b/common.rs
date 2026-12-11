@@ -1637,3 +1637,26 @@ pub fn infer_uncalled_if_needed(
 pub fn default_sentinel_stack(bb_units: Units, min_needed: Units) -> Units {
     min_needed.max(bb_units.saturating_mul(100)).max(100 * UNIT_SCALE)
 }
+
+/// Party and Winamax print `(stack, bounty)` with commas inside either amount.
+/// Prefer an explicit boundary, e.g. `1,250,$2,50 bounty` or `0,75€,1,25€ bounty`.
+pub(super) fn split_stack_bounty(inside: &str) -> (&str, Option<&str>) {
+    use crate::group_a::ps_common::contains_ascii_ci;
+
+    let Some((first, rest)) = inside.split_once(',') else {
+        return (inside, None);
+    };
+    let boundary = |c: char| c.is_whitespace() || matches!(c, '$' | '€' | '£' | '¥' | '₮' | '₽');
+    for (i, _) in inside.match_indices(',') {
+        let (stack, tail) = (&inside[..i], &inside[i + 1..]);
+        if stack.ends_with(boundary) || tail.starts_with(boundary) {
+            return (stack, Some(tail));
+        }
+    }
+    // Older numeric-only bounty fields have neither spaces nor currency signs.
+    if contains_ascii_ci(rest, b"bounty") || contains_ascii_ci(rest, b"ko") {
+        (first, Some(rest))
+    } else {
+        (inside, None)
+    }
+}

@@ -3,7 +3,7 @@ use crate::group_b::common::{
     detect_currency, detect_game_type, extract_summary_won_amount, extract_table_name,
     match_player_prefix, parse_blinds_paren_with_slice, parse_button_seat,
     parse_cards_in_brackets, parse_level, parse_table_max, parse_timestamp_utc,
-    slice_has_currency_marker,
+    slice_has_currency_marker, split_stack_bounty,
 };
 use crate::tournament_meta::{
     detect_tournament_format_canonical, parse_tournament_buyin_with_context, ParsedBuyin,
@@ -539,8 +539,8 @@ impl RoomParser for WinamaxParser {
                     events.push(ev);
                 }
             } else if let Some(after) = clean
-                .strip_prefix("posts dead ")
-                .or_else(|| clean.strip_prefix("posts dead blind "))
+                .strip_prefix("posts dead blind ")
+                .or_else(|| clean.strip_prefix("posts dead "))
             {
                 if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
                     let add = amt.max(0).min(stacks[idx]);
@@ -931,13 +931,13 @@ fn parse_winamax_seat_line(line: &str) -> Option<(RawSeat, bool, bool)> {
         raw_name.to_string()
     };
     let inside = &after_colon[open + 1..close];
-    let mut parts = inside.split(',');
-    let stack_tok = parts.next()?.trim();
+    let (stack_tok, bounty_part) = split_stack_bounty(inside);
+    let stack_tok = stack_tok.trim();
     let stack_has_currency = slice_has_currency_marker(stack_tok);
     let starting_stack = parse_units(stack_tok)?;
     let mut bounty: Units = 0;
     let mut saw_bounty = false;
-    if let Some(b_part) = parts.next() {
+    if let Some(b_part) = bounty_part {
         let b_lo = b_part.to_ascii_lowercase();
         if b_lo.contains("bounty") {
             saw_bounty = true;
