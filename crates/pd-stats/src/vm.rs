@@ -7463,6 +7463,7 @@ struct HotDecisionSlot {
 }
 
 const _: () = assert!(std::mem::size_of::<HotDecisionSlot>() == 16);
+const DECISION_PAGE_LEN: usize = u16::MAX as usize + 1;
 
 /// Necessary (never sufficient) stack interval for a group of stat slots.
 /// Only use direct conjuncts. Bounds inside OR, NOT, or an arithmetic expression
@@ -7513,6 +7514,9 @@ impl StackBand {
 }
 
 struct DecisionGroup {
+    // Keep the hot entry at 16 bytes. Its slot is relative to this page,
+    // even when a popup and its expression dependencies exceed 65,536 stats.
+    slot_base: usize,
     band: Option<StackBand>,
     slots: Vec<HotDecisionSlot>,
 }
@@ -7520,24 +7524,28 @@ struct DecisionGroup {
 impl DecisionGroup {
     // Keep the small and unbounded lists contiguous. Group repeated bands on
     // large pages so that a single comparison can reject many predicates.
-    fn build(slots: Vec<HotDecisionSlot>, bands: &[Option<StackBand>]) -> Vec<Self> {
+    fn append(
+        groups: &mut Vec<Self>,
+        slot_base: usize,
+        slots: Vec<HotDecisionSlot>,
+        bands: &[Option<StackBand>],
+    ) {
         if slots.is_empty() {
-            return Vec::new();
+            return;
         }
         if slots.len() < 16 || !slots.iter().any(|h| bands[h.slot as usize].is_some()) {
-            return vec![Self { band: None, slots }];
+            groups.push(Self { slot_base, band: None, slots });
+            return;
         }
         let mut indices = HashMap::new();
-        let mut groups = Vec::new();
         for slot in slots {
             let band = bands[slot.slot as usize];
             let i = *indices.entry(band).or_insert_with(|| {
-                groups.push(Self { band, slots: Vec::new() });
+                groups.push(Self { slot_base, band, slots: Vec::new() });
                 groups.len() - 1
             });
             groups[i].slots.push(slot);
         }
-        groups
     }
 }
 
@@ -8222,7 +8230,7 @@ const HTAG_NFLOP_2: u16 = 1 << 14;
 
 #[derive(Copy, Clone, Debug)]
 struct HotHandSlot {
-    slot: u16,
+    slot: usize,
     req_opp_tags: u16,
     req_act_tags: u16,
     flags: u8, // bit 0: exact_opp, bit 1: exact_act, bit 2: has_filter, bit 3: is_mean
@@ -8413,6 +8421,7 @@ impl CompiledBatch {
         let mut hand_hot = Vec::new();
         let mut street_pos_hot: [[[Vec<HotDecisionSlot>; 16]; 2]; 4] =
             std::array::from_fn(|_| std::array::from_fn(|_| std::array::from_fn(|_| Vec::new())));
+        let mut groups: [[[Vec<DecisionGroup>; 16]; 2]; 4] = Default::default();
         let mut cached_lines: Vec<LinePattern> = Vec::new();
         let mut needs_replay = false;
         let mut needs_hole_cards = false;
@@ -8531,7 +8540,7 @@ impl CompiledBatch {
             }
             let base_hot = HotDecisionSlot {
                 req_dec_tags,
-                slot: slot as u16,
+                slot: (slot % DECISION_PAGE_LEN) as u16,
                 req_line_id,
                 min_nonfold_toks: 0,
                 max_nonfold_toks: 255,
@@ -8592,7 +8601,7 @@ impl CompiledBatch {
                         hhflags |= 1 << 3;
                     }
                     hand_hot.push(HotHandSlot {
-                        slot: slot as u16,
+                        slot,
                         req_opp_tags: h_opp_tags,
                         req_act_tags: h_act_tags,
                         flags: hhflags,
@@ -8692,6 +8701,17 @@ impl CompiledBatch {
                 act,
                 per_stat_filter,
             });
+            if slot + 1 == defs.len() || (slot + 1) % DECISION_PAGE_LEN == 0 {
+                let base = slot - slot % DECISION_PAGE_LEN;
+                let bands: Vec<_> = defs[base..=slot]
+                    .iter()
+                    .map(|def| StackBand::from_opp(&def.opp))
+                    .collect();
+                let pending = street_pos_hot.iter_mut().flatten().flatten();
+                for (dest, slots) in groups.iter_mut().flatten().flatten().zip(pending) {
+                    DecisionGroup::append(dest, base, std::mem::take(slots), &bands);
+                }
+            }
         }
 
         let replay_req_pf_flags = if !has_hand_replay && has_any_dec_stat {
@@ -8705,14 +8725,10 @@ impl CompiledBatch {
             0
         };
 
-        let bands: Vec<_> = defs.iter().map(|def| StackBand::from_opp(&def.opp)).collect();
-        let street_pos_hot = street_pos_hot.map(|street| {
-            street.map(|facing| facing.map(|slots| DecisionGroup::build(slots, &bands)))
-        });
         Self {
             stats,
             hand_hot,
-            street_pos_hot,
+            street_pos_hot: groups,
             cached_lines,
             needs_replay,
             needs_hole_cards,
@@ -8858,7 +8874,7 @@ impl CompiledBatch {
                     if (htags & hh.req_opp_tags) != hh.req_opp_tags {
                         continue;
                     }
-                    let slot = hh.slot as usize;
+                    let slot = hh.slot;
                     if (hh.flags & (1 << 2)) != 0 {
                         if let Some(pf) = &self.stats[slot].per_stat_filter {
                             if !pf.matches_hand(hand, player) || !matches_stacks(pf) {
@@ -8959,9 +8975,9 @@ impl CompiledBatch {
 
                 let opp_mark = fired_epoch.wrapping_mul(2);
                 let act_mark = opp_mark | 1;
-                for &h in hots.iter()
+                for (slot, h) in hots.iter()
                     .filter(|g| g.band.is_none_or(|band| band.matches(&view)))
-                    .flat_map(|g| &g.slots)
+                    .flat_map(|g| g.slots.iter().map(move |h| (g.slot_base + h.slot as usize, h)))
                 {
                     if (dec_tags & h.req_dec_tags) != h.req_dec_tags
                         || tok_nf < h.min_nonfold_toks
@@ -8969,7 +8985,6 @@ impl CompiledBatch {
                     {
                         continue;
                     }
-                    let slot = h.slot as usize;
                     let is_every = (h.flags & HOT_EVERY) != 0;
                     if !is_every && fired[slot] == act_mark {
                         continue;

@@ -70,6 +70,25 @@ fn hand_counts(db: &Database, hero: u64, q: &QueryFilter) -> [u64; 4] {
 }
 
 #[test]
+fn hand_and_decision_slots_do_not_wrap_at_65536() {
+    with_hands(vec![raised_pot("wide", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let boundary = u16::MAX as usize + 1;
+        let hand = PlainStatDef::freq("", StatScope::Hand, Pred::True, Pred::True, "");
+        let decision = PlainStatDef::freq("", StatScope::Preflop, Pred::True, Pred::True, "");
+        let mut defs = vec![hand; boundary + 2];
+        defs[1] = decision.clone();
+        defs[boundary + 1] = decision;
+        let results = StatEngine::compute_plain_defs(
+            db, &Subject::player(hero), &QueryFilter::new(), &defs,
+        ).unwrap();
+        assert_eq!(results.len(), boundary + 2);
+        for i in [0, 1, boundary - 1, boundary, boundary + 1] {
+            assert_eq!((results[i].opps, results[i].actions), (1, 1), "slot {i}");
+        }
+    });
+}
+
+#[test]
 fn exact_stack_endpoints_are_identical_across_engines() {
     // Multiplying by a reciprocal rounds exactly 15 bb in opposite directions.
     with_hands(
