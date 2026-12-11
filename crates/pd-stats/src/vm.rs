@@ -13,6 +13,7 @@ use pd_model::{
     ev_flags, hand_flags, pf_flags, ratio_bp, ActionKind, Card, EventV2Rec, GameFormat, GameType,
     HandRec, PlayerHandRec, Position, Street, Units, UNIT_SCALE,
 };
+use pd_storage::segment::{EventCursor, PlayerEventCache};
 use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -9162,6 +9163,23 @@ impl StatEngine {
     where
         F: Fn() -> bool + Sync,
     {
+        Self::compute_cancellable_with_cache(db, registry, subject, query, stat_ids, is_cancelled, None)
+    }
+
+    /// Reuse immutable event slices across popup tabs. Always rerun subject, hand
+    /// and decision filters. Aliases and scans of the whole pool stay streaming.
+    pub fn compute_cancellable_with_cache<F>(
+        db: &Database,
+        registry: &StatRegistry,
+        subject: &Subject,
+        query: &QueryFilter,
+        stat_ids: &[&str],
+        is_cancelled: &F,
+        cache: Option<&PlayerEventCache>,
+    ) -> Result<HashMap<String, StatResult>>
+    where
+        F: Fn() -> bool + Sync,
+    {
         // 1. Expand all requested stat IDs into required plain stat dependencies
         let mut plain_ids_ordered: Vec<String> = Vec::new();
         let mut plain_seen: HashSet<String> = HashSet::new();
@@ -9212,6 +9230,7 @@ impl StatEngine {
             &plain_defs,
             min_max_street,
             is_cancelled,
+            cache,
         )?;
 
         let mut all_results_ci: HashMap<String, StatResult> =
@@ -9254,7 +9273,7 @@ impl StatEngine {
         query: &QueryFilter,
         defs: &[PlainStatDef],
     ) -> Result<Vec<StatResult>> {
-        Self::compute_plain_defs_with_min_street(db, subject, query, defs, 0, &|| false)
+        Self::compute_plain_defs_with_min_street(db, subject, query, defs, 0, &|| false, None)
     }
 
     fn compute_plain_defs_with_min_street<F>(
@@ -9264,6 +9283,7 @@ impl StatEngine {
         defs: &[PlainStatDef],
         min_max_street: u8,
         is_cancelled: &F,
+        cache: Option<&PlayerEventCache>,
     ) -> Result<Vec<StatResult>>
     where
         F: Fn() -> bool + Sync,
@@ -9275,6 +9295,10 @@ impl StatEngine {
             return Err(StatsError::Cancelled);
         }
         let batch = CompiledBatch::compile_with_min_street(defs, min_max_street);
+        let replay_cache = match subject {
+            Subject::SinglePlayer(id) => cache.map(|c| (c, *id)),
+            _ => None,
+        };
         let global_filter = query.compile(subject);
         let tombstoned = load_tombstoned_set(db)?;
         let has_tombstones = !tombstoned.is_empty();
@@ -9396,7 +9420,7 @@ impl StatEngine {
                                 }
                                 recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
                             }
-                            let is_v2 = seg.is_v2();
+
                             if recs.len() >= 1_024 {
                                 let target = (recs.len() / 64).clamp(256, 2_048);
                                 let ranges = split_block_ranges(seg, &recs, target);
@@ -9427,7 +9451,7 @@ impl StatEngine {
                                                 if poll_cancel(&cancel_flag, is_cancelled) {
                                                     return Err(StatsError::Cancelled);
                                                 }
-                                                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                                let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                                 for (idx_in_range, &raw_rec) in recs[rs..re].iter().enumerate() {
                                                     if (idx_in_range & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                         return Err(StatsError::Cancelled);
@@ -9448,31 +9472,11 @@ impl StatEngine {
                                                         line_cache.fill(0);
                                                         epoch = 1;
                                                     }
-                                                    let ev_slice: &[EventV2Rec] =
-                                                        if !batch.hand_needs_replay_for_hand(hand, &rec, &global_filter)
-                                                            || hand.event_count == 0
-                                                        {
-                                                            &[]
-                                                        } else if !is_v2 {
-                                                            seg.hand_events(hand)
-                                                        } else {
-                                                            let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                            if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                                if poll_cancel(&cancel_flag, is_cancelled) {
-                                                                    return Err(StatsError::Cancelled);
-                                                                }
-                                                                cur_blk = seg
-                                                                    .read_event_block_into(b_idx, &mut ev_buf)?
-                                                                    .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                                            }
-                                                            if let Some((_, base_off, ev_len)) = cur_blk {
-                                                                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                                                let e_off = s_off.saturating_add(hand.event_count as usize);
-                                                                ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                                            } else {
-                                                                &[]
-                                                            }
-                                                        };
+                                                    let ev_slice = if batch.hand_needs_replay_for_hand(hand, &rec, &global_filter) {
+                                                        cursor.read(raw_rec.hand_local_idx, || poll_cancel(&cancel_flag, is_cancelled))?
+                                                    } else {
+                                                        &[]
+                                                    };
                                                     batch.eval_hand_into_cached(
                                                         hand,
                                                         &rec,
@@ -9508,7 +9512,7 @@ impl StatEngine {
                                 let mut line_cache = vec![0u32; n_lines];
                                 let mut epoch = 0u32;
                                 let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                 for (idx_r, raw_rec) in recs.into_iter().enumerate() {
                                     if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                         return Err(StatsError::Cancelled);
@@ -9529,31 +9533,11 @@ impl StatEngine {
                                         line_cache.fill(0);
                                         epoch = 1;
                                     }
-                                    let ev_slice: &[EventV2Rec] =
-                                        if !batch.hand_needs_replay_for_hand(hand, &rec, &global_filter)
-                                            || hand.event_count == 0
-                                        {
-                                            &[]
-                                        } else if !is_v2 {
-                                            seg.hand_events(hand)
-                                        } else {
-                                            let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                            if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                if poll_cancel(&cancel_flag, is_cancelled) {
-                                                    return Err(StatsError::Cancelled);
-                                                }
-                                                cur_blk = seg
-                                                    .read_event_block_into(b_idx, &mut ev_buf)?
-                                                    .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                            }
-                                            if let Some((_, base_off, ev_len)) = cur_blk {
-                                                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                                let e_off = s_off.saturating_add(hand.event_count as usize);
-                                                ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                            } else {
-                                                &[]
-                                            }
-                                        };
+                                    let ev_slice = if batch.hand_needs_replay_for_hand(hand, &rec, &global_filter) {
+                                        cursor.read(raw_rec.hand_local_idx, || poll_cancel(&cancel_flag, is_cancelled))?
+                                    } else {
+                                        &[]
+                                    };
                                     batch.eval_hand_into_cached(
                                         hand,
                                         &rec,
@@ -9570,7 +9554,7 @@ impl StatEngine {
                         }
                         totals
                     } else {
-                        // Multi-segment parallel lock-free scan grouped by segment, using batch
+                        // Multi-segment parallel scan grouped by segment, using batch
                         // single-pass player-block decompression + reusable zero-alloc event buffer!
                         stats_pool().install(|| {
                             seg_groups
@@ -9600,8 +9584,7 @@ impl StatEngine {
                                             return Err(StatsError::Cancelled);
                                         }
                                         let hands = seg.hands();
-                                        let is_v2 = seg.is_v2();
-                                        let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                        let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                         let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
                                             &seg_members,
                                             pre_pf,
@@ -9665,31 +9648,11 @@ impl StatEngine {
                                                 line_cache.fill(0);
                                                 epoch = 1;
                                             }
-                                            let ev_slice: &[EventV2Rec] =
-                                                if !batch.hand_needs_replay_for_hand(hand, &rec, &global_filter)
-                                                    || hand.event_count == 0
-                                                {
-                                                    &[]
-                                                } else if !is_v2 {
-                                                    seg.hand_events(hand)
-                                                } else {
-                                                    let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                    if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                        if poll_cancel(&cancel_flag, is_cancelled) {
-                                                            return Err(StatsError::Cancelled);
-                                                        }
-                                                        cur_blk = seg
-                                                            .read_event_block_into(b_idx, &mut ev_buf)?
-                                                            .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                                    }
-                                                    if let Some((_, base_off, ev_len)) = cur_blk {
-                                                        let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                                        let e_off = s_off.saturating_add(hand.event_count as usize);
-                                                        ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                                    } else {
-                                                        &[]
-                                                    }
-                                                };
+                                            let ev_slice = if batch.hand_needs_replay_for_hand(hand, &rec, &global_filter) {
+                                                cursor.read(raw_rec.hand_local_idx, || poll_cancel(&cancel_flag, is_cancelled))?
+                                            } else {
+                                                &[]
+                                            };
                                             batch.eval_hand_into_cached(
                                                 hand,
                                                 &rec,

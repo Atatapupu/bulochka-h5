@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod cursor;
+pub use cursor::{EventCursor, PlayerEventCache};
+
 #[derive(Copy, Clone, Default)]
 pub(crate) struct HandSummaryMasks {
     pub(crate) acted_mask: u16,
@@ -1272,6 +1275,9 @@ enum SegmentPayload {
 /// Metadata indices stay memory-mapped while compressed `.zst` payloads use positional file I/O
 /// so large 500M+ hand databases keep minimal kernel WorkingSet and page-table overhead.
 pub struct SegmentReader {
+    // A segment number or file name can be reused after closing and replacing a DB.
+    // Only the lifetime of this reader identifies one immutable set of event blocks.
+    reader_id: u64,
     dir: PathBuf,
     header: SegmentHeader,
     first_hand_uid: u64,
@@ -1445,7 +1451,9 @@ impl SegmentReader {
             _ => (0, 0),
         };
 
+        static NEXT_READER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Self {
+            reader_id: NEXT_READER.fetch_add(1, Ordering::Relaxed),
             dir,
             header,
             first_hand_uid,

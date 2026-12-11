@@ -569,3 +569,46 @@ fn retry_mixed_compaction_preserves_raw_availability() {
     assert_eq!(db.get_raw_hand_by_uid(2).unwrap(), None);
     assert_eq!(db.get_raw_hand_by_uid_uncached(2).unwrap(), None);
 }
+
+#[test]
+fn sparse_event_cursor_ids_are_reader_local_and_clearable() {
+    use crate::segment::{EventCursor, PlayerEventCache};
+    let (_dir, db) = fixture();
+    let (_dir2, db2) = fixture();
+    let seg = &db.segments()[0];
+    let other = &db2.segments()[0];
+    assert_eq!(seg.segment_id(), other.segment_id());
+    let cache = PlayerEventCache::default();
+    let mut buf = Vec::new();
+    let expected = seg.read_hand_events(&seg.hands()[0]).unwrap();
+    assert!(!expected.is_empty());
+    let mut check = |source: &SegmentReader, player, expect_hit: bool| {
+        let mut cursor = EventCursor::new(source, &mut buf, Some((&cache, player)));
+        // The callback runs only when a fresh block must be read.
+        let mut read = false;
+        let events = cursor
+            .read(0, || {
+                read = true;
+                false
+            })
+            .unwrap();
+        assert_eq!(read, !expect_hit);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(events),
+            bytemuck::cast_slice::<_, u8>(&expected)
+        );
+    };
+    check(seg, 1, false);
+    check(seg, 1, true);
+    check(other, 1, false);
+    check(other, 1, true);
+    check(other, 2, false);
+    cache.clear();
+    check(other, 2, false);
+    let mut cursor = EventCursor::new(seg, &mut buf, None);
+    assert!(matches!(
+        cursor.read(0, || true),
+        Err(StorageError::Cancelled)
+    ));
+    assert!(cursor.read(u32::MAX, || false).is_err());
+}
