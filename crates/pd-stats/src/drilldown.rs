@@ -677,15 +677,7 @@ where
         None
     };
 
-    let replay_opts =
-        if global_filter.has_decision_stack_filter() || batch.any_per_stat_dec_stack_filter {
-            crate::vm::ReplayOpts {
-                max_street: 3,
-                ..batch.replay_opts
-            }
-        } else {
-            batch.replay_opts
-        };
+    let replay_opts = batch.replay_opts_for_filter(&global_filter);
 
     let eval_hand_entry = |seg_id: u32,
                            hand: &HandRec,

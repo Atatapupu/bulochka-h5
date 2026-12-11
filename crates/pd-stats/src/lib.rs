@@ -66,6 +66,7 @@ pub use vm::{
 
 #[cfg(test)]
 mod tests {
+    mod regress_stats;
     use super::*;
     use pd_equity::classify::{enrich_hand, PostflopCategory};
     use pd_model::{

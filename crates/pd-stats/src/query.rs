@@ -789,6 +789,13 @@ impl CompiledFilter {
     }
 
     #[inline]
+    pub(crate) fn needs_starting_eff_stack(&self) -> bool {
+        self.decision_stack_filters
+            .iter()
+            .any(|sf| sf.basis == StackBasis::StartingEffStack)
+    }
+
+    #[inline]
     fn matches_buyin_filter(&self, hand: &HandRec) -> bool {
         if self.only_unknown_buyin {
             return GameFormat::from_u8(hand.format).is_tournament() && !hand.buyin_is_known();

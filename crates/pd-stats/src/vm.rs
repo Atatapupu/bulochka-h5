@@ -6564,6 +6564,8 @@ impl HandScratch {
                     self.n_street_start[st_i] = live_cnt;
                     self.n_active_start[st_i] = act_cnt;
                     self.street_initial_pot[st_i] = running_pot;
+                    self.hero_net_invested_at_street[st_i] =
+                        hero_invested_so_far - hero_returned_so_far;
                 }
             }
         }
@@ -6745,8 +6747,11 @@ pub fn hand_matches_decision_stacks(
     if filter.decision_stack_filters.is_empty() || hand.bb_units <= 0 {
         return true;
     }
-    let inv_bb = 1.0 / (hand.bb_units as f64);
-    let start_own_bb = (player.starting_stack as f64) * inv_bb;
+    // Use the same division as QueryFilter. Multiplication by a rounded
+    // reciprocal can move an exact stack to either side of a bucket boundary.
+    let bb = hand.bb_units as f64;
+    let start_own_bb = player.starting_stack as f64 / bb;
+    let need_start_eff = filter.needs_starting_eff_stack();
     if filter
         .decision_stack_filters
         .iter()
@@ -6760,27 +6765,23 @@ pub fn hand_matches_decision_stacks(
             ReplayOpts {
                 line_mask: 0,
                 need_seat_positions: false,
-                need_after_hero_fold: false,
+                need_after_hero_fold: need_start_eff,
                 max_street: 3,
             },
         );
         return filter.matches_decision_stacks(
-            (scratch.first_dec_own_stack as f64) * inv_bb,
-            (scratch.first_dec_eff_stack as f64) * inv_bb,
-            (scratch.first_dec_eff_vpip as f64) * inv_bb,
-            (scratch.first_dec_pairwise as f64) * inv_bb,
+            scratch.first_dec_own_stack as f64 / bb,
+            scratch.first_dec_eff_stack as f64 / bb,
+            scratch.first_dec_eff_vpip as f64 / bb,
+            scratch.first_dec_pairwise as f64 / bb,
             start_own_bb,
-            (scratch.starting_eff_stack as f64) * inv_bb,
+            scratch.starting_eff_stack as f64 / bb,
         );
     }
 
     let hero_seat = player.seat_idx;
     let saw_flop = (player.preflop_flags & pf_flags::SAW_FLOP) != 0;
     let n_players = (hand.n_players as usize).min(16);
-    let need_start_eff = filter
-        .decision_stack_filters
-        .iter()
-        .any(|sf| sf.basis == StackBasis::StartingEffStack);
 
     let mut cur_street: u8 = 0;
     let mut hero_allin = false;
@@ -6868,12 +6869,12 @@ pub fn hand_matches_decision_stacks(
     };
 
     filter.matches_decision_stacks(
-        (first_own as f64) * inv_bb,
-        (first_eff as f64) * inv_bb,
-        (first_vpip as f64) * inv_bb,
-        (first_eff as f64) * inv_bb,
+        first_own as f64 / bb,
+        first_eff as f64 / bb,
+        first_vpip as f64 / bb,
+        first_eff as f64 / bb,
         start_own_bb,
-        (starting_eff_stack as f64) * inv_bb,
+        starting_eff_stack as f64 / bb,
     )
 }
 
@@ -8003,24 +8004,24 @@ fn compute_dec_tags(
     t
 }
 
+/// Hand-level fields backed by HandScratch, with the last required street.
+fn numeric_replay_street(field: NumericField) -> Option<u8> {
+    use NumericField::*;
+    match field {
+        StartingEffStackBb | EffStackAtDecisionBb | EffStackVpipedBb | PairwiseEffStackBb
+        | EffTotalStreetStackBb | EffTotalStreetVpipedBb | OpenToBb | NLimpers | PreflopRaises
+        | NStreetActive | NActiveWithChips => Some(0),
+        NFlop | NFlopActive | NbFlop | FlopInitialPotBb => Some(1),
+        NTurn | NTurnActive | NbTurn | TurnInitialPotBb => Some(2),
+        NRiver | NRiverActive | NbRiver | RiverInitialPotBb => Some(3),
+        _ => None,
+    }
+}
+
 fn scan_arith_max_street(expr: &ArithExpr, max_street: &mut u8) {
     match expr {
         ArithExpr::Const(_) => {}
-        ArithExpr::Field(f) => match f {
-            NumericField::NFlop
-            | NumericField::NFlopActive
-            | NumericField::NbFlop
-            | NumericField::FlopInitialPotBb => *max_street = (*max_street).max(1),
-            NumericField::NTurn
-            | NumericField::NTurnActive
-            | NumericField::NbTurn
-            | NumericField::TurnInitialPotBb => *max_street = (*max_street).max(2),
-            NumericField::NRiver
-            | NumericField::NRiverActive
-            | NumericField::NbRiver
-            | NumericField::RiverInitialPotBb => *max_street = 3,
-            _ => {}
-        },
+        ArithExpr::Field(f) => *max_street = (*max_street).max(numeric_replay_street(*f).unwrap_or(0)),
         ArithExpr::Neg(a) | ArithExpr::Abs(a) => scan_arith_max_street(a, max_street),
         ArithExpr::Add(a, b)
         | ArithExpr::Sub(a, b)
@@ -8249,7 +8250,8 @@ fn arith_needs_after_hero_fold(expr: &ArithExpr) -> bool {
         ArithExpr::Const(_) => false,
         ArithExpr::Field(f) => matches!(
             f,
-            NumericField::PreflopRaises
+            NumericField::StartingEffStackBb
+                | NumericField::PreflopRaises
                 | NumericField::NLimpers
                 | NumericField::NbFlop
                 | NumericField::NbTurn
@@ -8332,7 +8334,8 @@ impl CompiledBatch {
         let mut replay_opts = ReplayOpts {
             line_mask: 0,
             need_seat_positions: false,
-            need_after_hero_fold: false,
+            // EV from a later street still needs the chips committed before a fold.
+            need_after_hero_fold: min_max_street > 0,
             max_street: min_max_street.min(3),
         };
         let mut first_req_dec_tags = 0u64;
@@ -8387,10 +8390,22 @@ impl CompiledBatch {
                 .is_some_and(CompiledFilter::has_decision_stack_filter);
             if per_stat_dec_stack {
                 any_per_stat_dec_stack_filter = true;
+                replay_opts.max_street = 3;
+                replay_opts.need_after_hero_fold |= per_stat_filter
+                    .as_ref()
+                    .is_some_and(CompiledFilter::needs_starting_eff_stack);
             }
 
             scan_pred_replay_opts(&def.opp, def.scope, &mut replay_opts);
             scan_pred_replay_opts(&def.act, def.scope, &mut replay_opts);
+            let mean_street = if let StatValueMode::Mean { field, .. } = def.value_mode {
+                let street = numeric_replay_street(field);
+                replay_opts.max_street = replay_opts.max_street.max(street.unwrap_or(0));
+                replay_opts.need_after_hero_fold |= arith_needs_after_hero_fold(&ArithExpr::Field(field));
+                street
+            } else {
+                None
+            };
 
             let (req_dec_tags, req_pos_mask, exact_opp) = extract_dec_guard(&def.opp);
             if slot == 0 {
@@ -8490,6 +8505,10 @@ impl CompiledBatch {
                     });
                     let h_st = hand_pred_max_street(&def.opp)
                         .max(hand_pred_max_street(&def.act))
+                        .max(mean_street)
+                        // EVTotalNetBB(HANDS, street) needs the investment on street entry
+                        // even if neither predicate reads any events.
+                        .max((min_max_street > 0).then_some(min_max_street.min(3)))
                         .max(if per_stat_dec_stack { Some(3) } else { None });
                     if let Some(st) = h_st {
                         needs_replay = true;
@@ -8609,6 +8628,17 @@ impl CompiledBatch {
     }
 
     #[inline]
+    pub(crate) fn replay_opts_for_filter(&self, filter: &CompiledFilter) -> ReplayOpts {
+        let mut opts = self.replay_opts;
+        if filter.has_decision_stack_filter() {
+            opts.max_street = 3;
+            // A deeper seat may first appear in the events after the hero folds.
+            opts.need_after_hero_fold |= filter.needs_starting_eff_stack();
+        }
+        opts
+    }
+
+    #[inline]
     #[allow(dead_code)]
     pub fn hand_needs_replay(&self, player: &PlayerHandRec, global_filter: &CompiledFilter) -> bool {
         global_filter.has_decision_stack_filter()
@@ -8678,18 +8708,10 @@ impl CompiledBatch {
         if !need_replay && self.hand_hot.is_empty() {
             return;
         }
-        let inv_bb = 1.0 / (hand.bb_units.max(1) as f64);
+        let bb = hand.bb_units.max(1) as f64;
+        let inv_bb = 1.0 / bb;
         if need_replay {
-            let opts =
-                if global_filter.has_decision_stack_filter() || self.any_per_stat_dec_stack_filter
-                {
-                    ReplayOpts {
-                        max_street: 3,
-                        ..self.replay_opts
-                    }
-                } else {
-                    self.replay_opts
-                };
+            let opts = self.replay_opts_for_filter(global_filter);
             scratch.replay_with_opts(hand, player, events, opts);
         } else {
             scratch.reset_for_no_replay(player);
@@ -8711,16 +8733,18 @@ impl CompiledBatch {
 
         // 1. Evaluate Hand-scope stats using cache-compact HotHandSlot!
         if !self.hand_hot.is_empty() {
-            let stack_ok = !global_filter.has_any_stack_filter
-                || global_filter.matches_hand_level_stacks(
-                    (scratch.first_dec_own_stack as f64) * inv_bb,
-                    (scratch.first_dec_eff_stack as f64) * inv_bb,
-                    (scratch.first_dec_eff_vpip as f64) * inv_bb,
-                    (scratch.first_dec_pairwise as f64) * inv_bb,
-                    (player.starting_stack as f64) * inv_bb,
-                    (scratch.starting_eff_stack as f64) * inv_bb,
-                );
-            if stack_ok {
+            let matches_stacks = |filter: &CompiledFilter| {
+                !filter.has_any_stack_filter
+                    || filter.matches_hand_level_stacks(
+                        scratch.first_dec_own_stack as f64 / bb,
+                        scratch.first_dec_eff_stack as f64 / bb,
+                        scratch.first_dec_eff_vpip as f64 / bb,
+                        scratch.first_dec_pairwise as f64 / bb,
+                        player.starting_stack as f64 / bb,
+                        scratch.starting_eff_stack as f64 / bb,
+                    )
+            };
+            if matches_stacks(global_filter) {
                 let htags = compute_hand_tags(player, scratch);
                 let view = EvalView {
                     hand,
@@ -8736,17 +8760,7 @@ impl CompiledBatch {
                     let slot = hh.slot as usize;
                     if (hh.flags & (1 << 2)) != 0 {
                         if let Some(pf) = &self.stats[slot].per_stat_filter {
-                            if !pf.matches_hand(hand, player)
-                                || (pf.has_any_stack_filter
-                                    && !pf.matches_hand_level_stacks(
-                                        (scratch.first_dec_own_stack as f64) * inv_bb,
-                                        (scratch.first_dec_eff_stack as f64) * inv_bb,
-                                        (scratch.first_dec_eff_vpip as f64) * inv_bb,
-                                        (scratch.first_dec_pairwise as f64) * inv_bb,
-                                        (player.starting_stack as f64) * inv_bb,
-                                        (scratch.starting_eff_stack as f64) * inv_bb,
-                                    ))
-                            {
+                            if !pf.matches_hand(hand, player) || !matches_stacks(pf) {
                                 continue;
                             }
                         }
@@ -8803,9 +8817,6 @@ impl CompiledBatch {
 
         // 2. Evaluate Decision-scope stats via 3D [street][facing][hero_pos] direct dispatch + QuickGuard + cached prior lines!
         if !scratch.decisions.is_empty() {
-            let has_dec_stack_filter = !global_filter.decision_stack_filters.is_empty();
-            let start_own_bb = (player.starting_stack as f64) * inv_bb;
-            let start_eff_bb = (scratch.starting_eff_stack as f64) * inv_bb;
             let hero_pos_i = (canonical_hero_position(hand, player) & 15) as usize;
             let mut st_ev_bb_cached: Option<[f64; 4]> = None;
 
@@ -8816,16 +8827,18 @@ impl CompiledBatch {
                 if hots.is_empty() {
                     continue;
                 }
-                if has_dec_stack_filter
-                    && !global_filter.matches_decision_stacks(
-                        (dec.own_stack_before as f64) * inv_bb,
-                        (dec.eff_stack_at_decision as f64) * inv_bb,
-                        (dec.eff_stack_vpiped as f64) * inv_bb,
-                        (dec.pairwise_eff_stack as f64) * inv_bb,
-                        start_own_bb,
-                        start_eff_bb,
-                    )
-                {
+                let matches_stacks = |filter: &CompiledFilter| {
+                    !filter.has_decision_stack_filter()
+                        || filter.matches_decision_stacks(
+                            dec.own_stack_before as f64 / bb,
+                            dec.eff_stack_at_decision as f64 / bb,
+                            dec.eff_stack_vpiped as f64 / bb,
+                            dec.pairwise_eff_stack as f64 / bb,
+                            player.starting_stack as f64 / bb,
+                            scratch.starting_eff_stack as f64 / bb,
+                        )
+                };
+                if !matches_stacks(global_filter) {
                     continue;
                 }
 
@@ -8873,16 +8886,7 @@ impl CompiledBatch {
                     if (h.flags & HOT_HAS_FILTER) != 0 {
                         let st = &self.stats[slot];
                         if let Some(pf) = &st.per_stat_filter {
-                            if !pf.matches_hand(hand, player)
-                                || !pf.matches_decision_stacks(
-                                    (dec.own_stack_before as f64) * inv_bb,
-                                    (dec.eff_stack_at_decision as f64) * inv_bb,
-                                    (dec.eff_stack_vpiped as f64) * inv_bb,
-                                    (dec.pairwise_eff_stack as f64) * inv_bb,
-                                    start_own_bb,
-                                    start_eff_bb,
-                                )
-                            {
+                            if !pf.matches_hand(hand, player) || !matches_stacks(pf) {
                                 continue;
                             }
                         }

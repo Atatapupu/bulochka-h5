@@ -1,0 +1,424 @@
+//! Public-query regressions. Use small canonical hands and actual storage for
+//! parity between the VM, the inspector, and the two Pots query paths.
+use super::*;
+use pd_model::BattleRoyaleStage;
+
+fn with_hands(hands: Vec<CanonicalHand>, check: impl FnOnce(&Database, u64)) {
+    let dir = temp_db_dir("stats_regression");
+    let mut db = Database::open_or_create(&dir).unwrap();
+    db.ingest_hands("hands.txt", hands, vec![]).unwrap();
+    let hero = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+    check(&db, hero);
+    drop(db);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// BTN opens to 2 bb. BB calls, then folds to the flop bet. Full net +2.5 bb,
+// net from the start of the flop +4.5 bb.
+fn raised_pot(id: &str, bb: i64, format: GameFormat) -> CanonicalHand {
+    let mut hand = mk_hand(
+        id,
+        1_700_000_100,
+        Room::PokerStars,
+        format,
+        bb,
+        vec![seat(1, "Hero", 15 * bb, "As Kc"), seat(2, "SB", 40 * bb, ""), seat(3, "BB", 50 * bb, "")],
+        vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            raise_ev(1, Street::Preflop, 2 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Call, bb),
+            RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::Bet, 2 * bb),
+            RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 2 * bb),
+            RawEvent::simple(1, Street::Flop, ActionKind::Collect, 9 * bb / 2),
+        ],
+        "Ks 8h 3d",
+        0,
+    );
+    if format.is_tournament() {
+        hand.tournament_id = Some(format!("t-{id}"));
+    }
+    hand
+}
+
+fn hand_counts(db: &Database, hero: u64, q: &QueryFilter) -> [u64; 4] {
+    let subject = Subject::player(hero);
+    let reg = canonical_pack();
+    let dd = query_stat_hands(
+        db,
+        &reg,
+        &subject,
+        q,
+        "HANDS",
+        HandSet::Action,
+        None,
+        &DrilldownFilter::none(),
+        20,
+        0,
+    )
+    .unwrap();
+    let dist = compute_cell_distribution(db, &reg, &subject, q, "HANDS", &CellDistributionRequest::default())
+        .unwrap();
+    let vm = StatEngine::compute(db, &reg, &subject, q, &["HANDS"]).unwrap();
+    let pots =
+        compute_pot_report(db, &subject, "Hero", &PotReportSpec { filter: q.clone(), ..Default::default() })
+            .unwrap();
+    [dd.total_count, dist.stat.actions, vm["HANDS"].actions, pots.matched_hands]
+}
+
+#[test]
+fn exact_stack_endpoints_are_identical_across_engines() {
+    // Multiplying by a reciprocal rounds exactly 15 bb in opposite directions.
+    with_hands(
+        vec![
+            raised_pot("bb10", 10 * UNIT_SCALE, GameFormat::Mtt),
+            raised_pot("bb350", 350 * UNIT_SCALE, GameFormat::Mtt),
+        ],
+        |db, hero| {
+            for basis in [
+                StackBasis::StartingOwnStack,
+                StackBasis::OwnStack,
+                StackBasis::StartingEffStack,
+                StackBasis::EffStackAtDecision,
+            ] {
+                for (sf, expected) in [
+                    (StackFilter::between(basis, Some(15.0), Some(15.0)), 2),
+                    (StackFilter::half_open(basis, 0.0, 15.0), 0),
+                    (StackFilter::half_open(basis, 15.0, 20.0), 2),
+                ] {
+                    let q = QueryFilter::new().with_stack_filter(sf);
+                    assert_eq!(hand_counts(db, hero, &q), [expected; 4], "{basis:?}");
+                    let mut reg = canonical_pack();
+                    let mut scoped = reg.get_plain("RFI").unwrap().clone().with_filter(q.clone());
+                    scoped.id = "SCOPED".into();
+                    reg.register_plain(scoped);
+                    for (filter, id) in [(&q, "RFI"), (&QueryFilter::default(), "SCOPED")] {
+                        let result =
+                            StatEngine::compute(db, &reg, &Subject::player(hero), filter, &[id]).unwrap();
+                        assert_eq!(result[id].actions, expected, "{basis:?} {id}");
+                    }
+                }
+            }
+        },
+    );
+}
+
+#[test]
+fn starting_effective_stack_sees_players_acting_after_hero_folds() {
+    let bb = UNIT_SCALE;
+    let hand = mk_hand(
+        "behind",
+        1_700_000_200,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![
+            seat(1, "Button", 80 * bb, ""),
+            seat(2, "SB", 10 * bb, ""),
+            seat(3, "BB", 20 * bb, ""),
+            seat(4, "Hero", 50 * bb, "7h 2d"),
+        ],
+        vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, bb / 2),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Collect, bb),
+        ],
+        "",
+        0,
+    );
+    with_hands(vec![hand], |db, hero| {
+        let q = QueryFilter::new().with_stack_filter(StackFilter::between(
+            StackBasis::StartingEffStack,
+            Some(45.0),
+            None,
+        ));
+        assert_eq!(hand_counts(db, hero, &q), [1; 4]);
+        let pairwise =
+            q.with_stack_filter(StackFilter::between(StackBasis::PairwisePostflop, Some(0.0), None));
+        assert_eq!(hand_counts(db, hero, &pairwise), [1; 4]);
+    });
+}
+
+#[test]
+fn street_ev_on_hands_is_independent_of_other_requested_stats() {
+    with_hands(vec![raised_pot("ev", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let mut reg = canonical_pack();
+        reg.register_expression(ExpressionStatDef::parse("FLOP_EV", "EVTotalNetBB(HANDS, flop)").unwrap());
+        let q = QueryFilter::default();
+        for stats in [&["FLOP_EV", "CBET_FLOP"][..], &["FLOP_EV"]] {
+            let single = StatEngine::compute(db, &reg, &Subject::player(hero), &q, stats).unwrap();
+            let multi = StatEngine::compute_per_player(db, &reg, &q, stats, 0, None).unwrap();
+            assert_eq!(single["FLOP_EV"].value, Some(4.5), "{stats:?}");
+            assert_eq!(multi[&hero]["FLOP_EV"].value, Some(4.5), "{stats:?}");
+        }
+    });
+}
+
+#[test]
+fn folded_player_street_ev_is_independent_of_other_requested_stats() {
+    with_hands(vec![raised_pot("blind", UNIT_SCALE, GameFormat::Cash)], |db, _| {
+        let sb = db.resolve_player_id(Room::PokerStars, "SB").unwrap().unwrap();
+        let mut reg = canonical_pack();
+        reg.register_expression(ExpressionStatDef::parse("FLOP_EV", "EVTotalNetBB(HANDS, flop)").unwrap());
+        reg.register_plain(PlainStatDef::mean(
+            "BETS",
+            StatScope::Hand,
+            Pred::True,
+            NumericField::NbFlop,
+            1.0,
+            "",
+        ));
+        for ids in [&["FLOP_EV", "BETS"][..], &["FLOP_EV"]] {
+            let result =
+                StatEngine::compute(db, &reg, &Subject::player(sb), &QueryFilter::default(), ids).unwrap();
+            // The small blind already folded, no further chips were invested.
+            assert_eq!(result["FLOP_EV"].value, Some(0.0), "{ids:?}");
+        }
+    });
+}
+
+fn allin_runout() -> CanonicalHand {
+    let bb = UNIT_SCALE;
+    mk_hand(
+        "runout",
+        1_700_000_150,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![seat(1, "Hero", 20 * bb, "As Ac"), seat(2, "BB", 20 * bb, "Ks Kc")],
+        vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 39 * bb / 2),
+            RawEvent::simple(2, Street::Preflop, ActionKind::AllIn, 19 * bb),
+            RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 40 * bb),
+        ],
+        "7c 6d 2s 9h 3c",
+        0,
+    )
+}
+
+#[test]
+fn allin_runout_street_ev_keeps_preflop_investment() {
+    with_hands(vec![allin_runout()], |db, hero| {
+        let mut reg = canonical_pack();
+        for street in ["flop", "turn", "river"] {
+            reg.register_expression(
+                ExpressionStatDef::parse(street, &format!("EVTotalNetBB(HANDS, {street})")).unwrap(),
+            );
+        }
+        let result = StatEngine::compute(
+            db,
+            &reg,
+            &Subject::player(hero),
+            &QueryFilter::default(),
+            &["HANDS", "flop", "turn", "river"],
+        )
+        .unwrap();
+        let ev = result["HANDS"].ev_net_bb_total;
+        for street in ["flop", "turn", "river"] {
+            assert_eq!(result[street].value, Some(ev + 20.0), "{street}");
+        }
+    });
+}
+
+#[test]
+fn distribution_lost_showdowns_match_vm() {
+    with_hands(vec![allin_runout()], |db, _| {
+        let bb = db.resolve_player_id(Room::PokerStars, "BB").unwrap().unwrap();
+        let subject = Subject::player(bb);
+        let mut reg = canonical_pack();
+        reg.register_plain(PlainStatDef::freq("PRE", StatScope::Preflop, Pred::True, Pred::True, ""));
+        let q = QueryFilter::default();
+        let result = StatEngine::compute(db, &reg, &subject, &q, &["HANDS", "PRE"]).unwrap();
+        for id in ["HANDS", "PRE"] {
+            let dist =
+                compute_cell_distribution(db, &reg, &subject, &q, id, &CellDistributionRequest::default())
+                    .unwrap();
+            assert_eq!(result[id].lost_at_sd_cases, 1);
+            assert_eq!(dist.stat.lost_at_sd_cases, result[id].lost_at_sd_cases, "{id}");
+        }
+    });
+}
+
+#[test]
+fn distribution_hand_street_totals_match_vm() {
+    with_hands(vec![raised_pot("ev", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let subject = Subject::player(hero);
+        let mut reg = canonical_pack();
+        reg.register_plain(PlainStatDef::freq("SAW", StatScope::Hand, Pred::True, Pred::SawFlop, ""));
+        let q = QueryFilter::default();
+        let result = StatEngine::compute(db, &reg, &subject, &q, &["SAW"]).unwrap();
+        let dist =
+            compute_cell_distribution(db, &reg, &subject, &q, "SAW", &CellDistributionRequest::default())
+                .unwrap();
+        assert_eq!(result["SAW"].ev_from_street_bb_total[..2], [2.5, 4.5]);
+        assert_eq!(dist.stat.ev_from_street_bb_total, result["SAW"].ev_from_street_bb_total);
+    });
+}
+
+#[test]
+fn mean_fields_are_independent_of_other_requested_stats() {
+    with_hands(vec![raised_pot("mean", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let mut reg = canonical_pack();
+        for (field, value) in [
+            (NumericField::StartingEffStackBb, 15.0),
+            (NumericField::PreflopRaises, 1.0),
+            (NumericField::FlopInitialPotBb, 4.5),
+            (NumericField::NbFlop, 1.0),
+        ] {
+            reg.register_plain(PlainStatDef::mean("FIELD", StatScope::Hand, Pred::True, field, 1.0, ""));
+            for ids in [&["FIELD", "CBET_FLOP"][..], &["FIELD"]] {
+                let values =
+                    StatEngine::compute(db, &reg, &Subject::player(hero), &QueryFilter::default(), ids)
+                        .unwrap();
+                assert_eq!(values["FIELD"].value, Some(value), "{field:?} {ids:?}");
+            }
+        }
+    });
+}
+
+#[test]
+fn tournament_entries_apply_global_filters() {
+    with_hands(vec![raised_pot("mtt", UNIT_SCALE, GameFormat::Mtt)], |db, hero| {
+        for filter in [
+            QueryFilter::new().with_players_range(Some(4), None),
+            QueryFilter::new().with_table_max(None, Some(5)),
+            QueryFilter::new().with_bb_range(Some(UNIT_SCALE * 2), None),
+            QueryFilter::new().with_position(Position::Sb),
+            QueryFilter::new().with_stack_filter(StackFilter::between(
+                StackBasis::StartingOwnStack,
+                Some(30.0),
+                None,
+            )),
+        ] {
+            let spec = PotReportSpec { filter, ..Default::default() };
+            let report = compute_pot_report(db, &Subject::player(hero), "Hero", &spec).unwrap();
+            assert_eq!(report.summary.hands, 0);
+            assert!(report.mtt_entries.is_none(), "excluded hands leaked into entries: {:?}", spec.filter);
+        }
+        let filter = QueryFilter { only_with_hole_cards: true, ..Default::default() };
+        let sb = db.resolve_player_id(Room::PokerStars, "SB").unwrap().unwrap();
+        for (pid, expected) in [(hero, true), (sb, false)] {
+            let entry = pot_report::compute_mtt_entries(db, &Subject::player(pid), &filter).unwrap();
+            assert_eq!(entry.is_some(), expected);
+        }
+    });
+}
+
+#[test]
+fn tournament_entry_lookback_prevents_false_first_entry() {
+    let past = raised_pot("past", UNIT_SCALE, GameFormat::Mtt);
+    let mut current = raised_pot("current", UNIT_SCALE, GameFormat::Mtt);
+    current.tournament_id = past.tournament_id.clone();
+    current.hand_rec.timestamp_utc += 60;
+    let time = current.hand_rec.timestamp_utc;
+    with_hands(vec![past, current], |db, hero| {
+        let filter = QueryFilter::new().with_timestamp_range(Some(time), Some(time));
+        let entries = pot_report::compute_mtt_entries(db, &Subject::player(hero), &filter).unwrap().unwrap();
+        assert_eq!(entries.initial_entries.n, 0);
+        assert_eq!(entries.all_entries.hands, 1);
+        assert_eq!(entries.total_tournaments_count, 1);
+    });
+}
+
+#[test]
+fn tournament_entries_apply_battle_royale_stage() {
+    let mut rush = raised_pot("rush", UNIT_SCALE, GameFormat::BattleRoyale);
+    rush.hand_rec.table_max = 5;
+    let final_table = raised_pot("ft", UNIT_SCALE, GameFormat::BattleRoyale);
+    with_hands(vec![rush, final_table], |db, hero| {
+        let subject = Subject::player(hero);
+        let stage_only = QueryFilter::new().with_battle_royale_stage(BattleRoyaleStage::Rush);
+        let entries = pot_report::compute_mtt_entries(db, &subject, &stage_only).unwrap().unwrap();
+        assert_eq!(entries.all_entries.hands, 1);
+        let filter = QueryFilter::new()
+            .with_game_format(GameFormat::BattleRoyale)
+            .with_battle_royale_stage(BattleRoyaleStage::Rush);
+        let spec = PotReportSpec { filter, ..Default::default() };
+        let (report, _) = compute_pot_report_with_index(db, &subject, "Hero", &spec, None).unwrap();
+        assert_eq!(report.summary.hands, 1);
+        let (cached, _) =
+            compute_pot_report_with_index(db, &subject, "Hero", &spec, Some(report.mtt_entries.clone()))
+                .unwrap();
+        for r in [report, cached] {
+            let entries = r.mtt_entries.unwrap();
+            assert_eq!(entries.all_entries.hands, 1);
+            assert_eq!(entries.total_tournaments_count, 1);
+        }
+    });
+}
+
+#[test]
+fn uncached_uid_limit_counts_unique_hands_not_player_records() {
+    let bb = UNIT_SCALE;
+    let mut events = vec![
+        RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+        RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+    ];
+    for seat in [4, 5, 6, 1, 2] {
+        events.push(RawEvent::simple(seat, Street::Preflop, ActionKind::Fold, 0));
+    }
+    events.push(RawEvent::simple(3, Street::Preflop, ActionKind::UncalledReturn, bb / 2));
+    events.push(RawEvent::simple(3, Street::Preflop, ActionKind::Collect, bb));
+    let template = mk_hand(
+        "six",
+        1_700_000_000,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![
+            seat(1, "Hero", 100 * bb, ""),
+            seat(2, "SB", 100 * bb, ""),
+            seat(3, "BB", 100 * bb, ""),
+            seat(4, "UTG", 100 * bb, ""),
+            seat(5, "HJ", 100 * bb, ""),
+            seat(6, "CO", 100 * bb, ""),
+        ],
+        events,
+        "",
+        0,
+    );
+    let hands = (1..=1_400)
+        .map(|id| {
+            let mut hand = template.clone();
+            hand.hand_rec.dedup_key = id;
+            hand.hand_rec.timestamp_utc += id as i64;
+            hand.room_hand_id.clear();
+            hand.raw_text.clear();
+            hand
+        })
+        .collect();
+    with_hands(hands, |db, _| {
+        let spec = PotReportSpec::default();
+        let subject = Subject::AllPlayers;
+        let (_, index) = compute_pot_report_with_index(db, &subject, "All", &spec, None).unwrap();
+        let index = index.unwrap();
+        for sort in [PotHandsSort::DateDesc, PotHandsSort::WonDesc] {
+            let (expected, count) = query_cached_pot_hand_uids(&index, None, sort, 1_000, false);
+            let (actual, uncached_count) = query_pot_report_hand_uids_cancellable(
+                db,
+                &subject,
+                &spec,
+                None,
+                sort,
+                1_000,
+                false,
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(count, 8_400);
+            assert_eq!(uncached_count, count);
+            assert_eq!(expected.len(), 1_000);
+            assert_eq!(actual.len(), expected.len(), "{sort:?}");
+            assert_eq!(actual, expected);
+        }
+    });
+}

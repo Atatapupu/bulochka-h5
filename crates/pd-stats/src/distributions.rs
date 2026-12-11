@@ -1688,12 +1688,31 @@ fn eval_dist_hand(
             return;
         }
     }
-    scratch.replay_with_opts(hand, player, events, batch.replay_opts);
+    let replay_opts = batch.replay_opts_for_filter(global_filter);
+    scratch.replay_with_opts(hand, player, events, replay_opts);
     let bb = hand.bb_units.max(1) as f64;
     let net_bb = player.net_units as f64 / bb;
     let ev_net_bb = player.ev_net_units as f64 / bb;
     let net_cur = player.net_units as f64 / UNIT_SCALE as f64;
     let ev_cur = player.ev_net_units as f64 / UNIT_SCALE as f64;
+    let record_match = |state: &mut DistState, ev_node_bb: f64, net_node_bb: f64| {
+        state.acc.actions += 1;
+        state.acc.net_bb_total += net_bb;
+        state.acc.ev_net_bb_total += ev_net_bb;
+        state.acc.ev_from_node_bb_total += ev_node_bb;
+        state.acc.net_from_node_bb_total += net_node_bb;
+        for k in 0..4 {
+            state.acc.ev_from_street_bb_total[k] +=
+                (player.ev_net_units + scratch.hero_net_invested_at_street[k]) as f64 / bb;
+        }
+        state.acc.net_currency_total += net_cur;
+        state.acc.ev_currency_total += ev_cur;
+        let flags = player.preflop_flags;
+        state.extended.won_hand_cases += u64::from(flags & pf_flags::WON_ANY_POT != 0);
+        state.extended.went_to_sd_cases += u64::from(flags & pf_flags::WENT_TO_SD != 0);
+        state.extended.won_at_sd_cases += u64::from(flags & pf_flags::WON_AT_SD != 0);
+        state.acc.lost_at_sd_cases += u64::from(flags & pf_flags::LOST_AT_SD != 0);
+    };
     let combo_opt = if player.hole_len == 2 {
         Card::matrix_169_index(Card(player.hole_cards[0]), Card(player.hole_cards[1]))
     } else {
@@ -1746,22 +1765,7 @@ fn eval_dist_hand(
             }
         };
         if matched {
-            state.acc.actions += 1;
-            state.acc.net_bb_total += net_bb;
-            state.acc.ev_net_bb_total += ev_net_bb;
-            state.acc.ev_from_node_bb_total += ev_net_bb;
-            state.acc.net_from_node_bb_total += net_bb;
-            state.acc.net_currency_total += net_cur;
-            state.acc.ev_currency_total += ev_cur;
-            if (player.preflop_flags & pf_flags::WON_ANY_POT) != 0 {
-                state.extended.won_hand_cases += 1;
-            }
-            if (player.preflop_flags & pf_flags::WENT_TO_SD) != 0 {
-                state.extended.went_to_sd_cases += 1;
-            }
-            if (player.preflop_flags & pf_flags::WON_AT_SD) != 0 {
-                state.extended.won_at_sd_cases += 1;
-            }
+            record_match(state, ev_net_bb, net_bb);
         }
 
         let rep_dec = select_hand_scope_decision_idx(def, scratch)
@@ -1859,7 +1863,7 @@ fn eval_dist_hand(
         }
 
         let (exact_saw_turn, exact_saw_river) = if player.hole_len >= 2 && scratch.saw_flop {
-            if batch.replay_opts.max_street >= 2 || hand.board_lens[0] < 4 {
+            if replay_opts.max_street >= 2 || hand.board_lens[0] < 4 {
                 (scratch.saw_turn, scratch.saw_river)
             } else {
                 let mut fold_st = 0xFFu8;
@@ -2113,29 +2117,7 @@ fn eval_dist_hand(
         };
 
         if matched {
-            state.acc.actions += 1;
-            state.acc.net_bb_total += net_bb;
-            state.acc.ev_net_bb_total += ev_net_bb;
-            state.acc.ev_from_node_bb_total += ev_node_bb;
-            state.acc.net_from_node_bb_total += net_node_bb;
-            for k in 0..4 {
-                state.acc.ev_from_street_bb_total[k] += (player.ev_net_units
-                    + scratch.hero_net_invested_at_street[k])
-                    as f64
-                    / bb;
-            }
-            state.acc.net_currency_total += net_cur;
-            state.acc.ev_currency_total += ev_cur;
-
-            if (player.preflop_flags & pf_flags::WON_ANY_POT) != 0 {
-                state.extended.won_hand_cases += 1;
-            }
-            if (player.preflop_flags & pf_flags::WENT_TO_SD) != 0 {
-                state.extended.went_to_sd_cases += 1;
-            }
-            if (player.preflop_flags & pf_flags::WON_AT_SD) != 0 {
-                state.extended.won_at_sd_cases += 1;
-            }
+            record_match(state, ev_node_bb, net_node_bb);
             if let Some(v) = next_v {
                 state.extended.next_villain_fcr.record(v);
             }

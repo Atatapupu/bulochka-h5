@@ -688,18 +688,13 @@ impl BucketAcc {
     fn push_sample(&mut self, item: (f64, u64), cap: usize) {
         // Once cap distinct hands outrank an item, later inserts and merges cannot
         // make it competitive. Never take the floor from an untrimmed buffer.
-        if let Some(floor) = &self.sample_floor {
-            if cmp_sample_desc(&item, floor) != Ordering::Less {
-                return;
-            }
-        }
         if self.samples.len() >= cap * 2 {
             trim_top_samples(&mut self.samples, cap);
             self.sample_floor = self.samples.get(cap - 1).copied();
-            if let Some(last) = self.samples.last() {
-                if cmp_sample_desc(&item, last) != Ordering::Less {
-                    return;
-                }
+        }
+        if let Some(floor) = &self.sample_floor {
+            if cmp_sample_desc(&item, floor) != Ordering::Less {
+                return;
             }
         }
         self.samples.push(item);
@@ -4000,48 +3995,25 @@ fn compute_mtt_entries_with_tombstones(
         return Ok(None);
     }
 
-    let mut format_mask = MTT_ALLOWED_FORMAT_MASK;
-    if !filter.game_formats.is_empty() {
-        let mut req_fmt = 0u32;
-        for &f in &filter.game_formats {
-            let bit = f as u8;
-            if bit < 32 {
-                req_fmt |= 1u32 << bit;
-            }
-        }
-        format_mask = MTT_SELECTABLE_FORMAT_MASK & req_fmt;
-        if format_mask == 0 {
-            return Ok(None);
-        }
+    // Share all global filters with the main report. Only time has different
+    // semantics here: collect a lookback, then count within each exact window.
+    let mut compiled = filter.compile(subject);
+    compiled.min_timestamp_utc = None;
+    compiled.max_timestamp_utc = None;
+    compiled.format_mask = if compiled.format_mask != 0 {
+        compiled.format_mask & MTT_SELECTABLE_FORMAT_MASK
+    } else if compiled.br_stage_mask != 0 {
+        1u32 << (GameFormat::BattleRoyale as u8)
+    } else {
+        MTT_ALLOWED_FORMAT_MASK
+    };
+    if compiled.format_mask == 0 || compiled.impossible {
+        return Ok(None);
     }
-
-    let mut room_mask = 0u32;
-    for &r in &filter.rooms {
-        let bit = r as u8;
-        if bit < 32 {
-            room_mask |= 1u32 << bit;
-        }
-    }
-    let mut game_mask = 0u32;
-    for &g in &filter.game_types {
-        let bit = g as u8;
-        if bit < 32 {
-            game_mask |= 1u32 << bit;
-        }
-    }
-    let min_buyin = filter.min_buyin_cents;
-    let max_buyin = filter.max_buyin_cents;
-    let only_unknown_buyin = filter.only_unknown_buyin;
-    let has_buyin_filter = only_unknown_buyin || min_buyin.is_some() || max_buyin.is_some();
+    let overlays = (compiled.only_with_hole_cards && db_has_live_overlays(db))
+        .then(|| db.card_overlay_view());
     let global_min_ts = filter.min_timestamp_utc;
     let global_max_ts = filter.max_timestamp_utc;
-    let min_level = filter.min_tournament_level;
-    let max_level = filter.max_tournament_level;
-    let has_level_filter = min_level.is_some() || max_level.is_some();
-    let compiled_dec = {
-        let cf = filter.compile(subject);
-        (!cf.decision_stack_filters.is_empty()).then_some(cf)
-    };
 
     let mut member_windows: std::collections::HashMap<u64, Vec<(Option<i64>, Option<i64>)>> =
         std::collections::HashMap::new();
@@ -4079,13 +4051,7 @@ fn compute_mtt_entries_with_tombstones(
         if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
             continue;
         }
-        if hdr.n_hands == 0 || (hdr.format_mask & format_mask) == 0 {
-            continue;
-        }
-        if room_mask != 0 && (hdr.room_mask & room_mask) == 0 {
-            continue;
-        }
-        if game_mask != 0 && (hdr.game_mask & game_mask) == 0 {
+        if !compiled.segment_may_match(hdr) {
             continue;
         }
         let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
@@ -4133,44 +4099,15 @@ fn compute_mtt_entries_with_tombstones(
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     return false;
                 }
-                if (format_mask & (1u32 << (hand.format & 31))) == 0 {
+                if !compiled.matches_hand_non_card(hand, raw_rec) {
                     return false;
                 }
-                if room_mask != 0 && (room_mask & (1u32 << (hand.room_id & 31))) == 0 {
-                    return false;
-                }
-                if game_mask != 0 && (game_mask & (1u32 << (hand.game_type & 31))) == 0 {
-                    return false;
-                }
-                if has_buyin_filter {
-                    if only_unknown_buyin {
-                        if hand.buyin_is_known() {
-                            return false;
-                        }
-                    } else {
-                        if !hand.buyin_is_known() {
-                            return false;
-                        }
-                        let usd = hand.buyin_usd_cents();
-                        if let Some(min_bi) = min_buyin {
-                            if usd < min_bi {
-                                return false;
-                            }
-                        }
-                        if let Some(max_bi) = max_buyin {
-                            if usd > max_bi {
-                                return false;
-                            }
-                        }
+                if compiled.only_with_hole_cards && raw_rec.hole_len == 0 {
+                    let mut rec = *raw_rec;
+                    if let Some(view) = overlays {
+                        view.apply(&mut rec);
                     }
-                }
-                if has_level_filter {
-                    if hand.tournament_level <= 0 {
-                        return false;
-                    }
-                    if min_level.is_some_and(|lo| hand.tournament_level < lo)
-                        || max_level.is_some_and(|hi| hand.tournament_level > hi)
-                    {
+                    if rec.hole_len == 0 {
                         return false;
                     }
                 }
@@ -4191,7 +4128,7 @@ fn compute_mtt_entries_with_tombstones(
             return Ok(Vec::new());
         }
         let seg_has_th = seg.has_tournament_hashes();
-        let need_events = stage.is_some() || compiled_dec.is_some();
+        let need_events = stage.is_some() || compiled.has_decision_stack_filter();
         let is_v2 = seg.is_v2();
         let mut cur_blk: Option<(usize, u64, usize)> = None;
         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
@@ -4209,10 +4146,10 @@ fn compute_mtt_entries_with_tombstones(
                     &mut cur_blk,
                     &mut ev_buf,
                 )?;
-                if let Some(ref cf) = compiled_dec {
-                    if !crate::vm::hand_matches_decision_stacks(hand, &rec, events, cf) {
-                        continue;
-                    }
+                if compiled.has_decision_stack_filter()
+                    && !crate::vm::hand_matches_decision_stacks(hand, &rec, events, &compiled)
+                {
+                    continue;
                 }
                 if let Some((spec, base)) = stage {
                     let a = analyze_hand(
@@ -5293,16 +5230,39 @@ fn cmp_ranked_desc(a: &RankedHandRef, b: &RankedHandRef) -> Ordering {
         .then_with(|| a.rec.seat_idx.cmp(&b.rec.seat_idx))
 }
 
+#[derive(Clone, Copy)]
+enum RankTarget {
+    PlayerRows(usize),
+    UniqueHands(usize),
+}
+
 #[inline]
-fn trim_ranked_keep(acc: &mut Vec<RankedHandRef>, keep_target: usize) {
-    if acc.len() >= keep_target.saturating_mul(4) {
-        // Partial buffers are only appended to each other. Order the survivors once,
-        // in the final sort before de-duplication.
-        let keep = keep_target.saturating_mul(2);
-        if keep < acc.len() {
-            acc.select_nth_unstable_by(keep, cmp_ranked_desc);
-            acc.truncate(keep);
+fn trim_ranked_keep(acc: &mut Vec<RankedHandRef>, target: RankTarget) {
+    let limit = match target {
+        RankTarget::PlayerRows(n) | RankTarget::UniqueHands(n) => n,
+    };
+    if acc.len() < limit.saturating_mul(4) {
+        return;
+    }
+    if matches!(target, RankTarget::UniqueHands(_)) {
+        // Several players may contribute the same hand at different scores.
+        // Keep its best row before trimming, or duplicates can evict other UIDs.
+        let mut best = std::collections::HashMap::with_capacity(acc.len());
+        for i in 0..acc.len() {
+            let row = acc[i];
+            let next = best.len();
+            let dst = *best.entry(row.hand_uid).or_insert(next);
+            if dst == next || cmp_ranked_desc(&row, &acc[dst]) == Ordering::Less {
+                acc[dst] = row;
+            }
         }
+        acc.truncate(best.len());
+    }
+    // Partial buffers are only appended to each other. Order the survivors once.
+    let keep = limit.saturating_mul(2);
+    if keep < acc.len() {
+        acc.select_nth_unstable_by(keep, cmp_ranked_desc);
+        acc.truncate(keep);
     }
 }
 
@@ -5611,7 +5571,7 @@ fn rank_pot_report_hands_cancellable<F>(
     spec: &PotReportSpec,
     drill: Option<&PotBucketDrill>,
     sort: PotHandsSort,
-    keep_target: usize,
+    keep_target: RankTarget,
     only_with_hole_cards: bool,
     is_cancelled: &F,
 ) -> Result<(Vec<RankedHandRef>, u64)>
@@ -6261,7 +6221,7 @@ where
         spec,
         drill,
         sort,
-        keep_target,
+        RankTarget::PlayerRows(keep_target),
         false,
         is_cancelled,
     )?;
@@ -6338,14 +6298,13 @@ where
     F: Fn() -> bool + Sync,
 {
     let limit = limit.clamp(1, 50_000);
-    let keep_target = limit.saturating_mul(2).max(2_000);
     let (ranked, total_count) = rank_pot_report_hands_cancellable(
         db,
         subject,
         spec,
         drill,
         sort,
-        keep_target,
+        RankTarget::UniqueHands(limit.max(2_000)),
         only_with_hole_cards,
         is_cancelled,
     )?;
@@ -7499,13 +7458,12 @@ mod tests {
         for i in 0..6 {
             bucket.push_sample((i as f64, 1), 3);
         }
-        // Preserve the historical one-item comparison with last() even when
-        // the trim produced fewer than cap distinct hands. It is not a floor.
+        // Trimming six players from the same pot leaves room for two smaller pots.
         bucket.push_sample((1.0, 2), 3);
-        assert_eq!(bucket.samples, [(5.0, 1)]);
         assert_eq!(bucket.sample_floor, None);
         bucket.push_sample((1.0, 3), 3);
-        assert_eq!(bucket.samples, [(5.0, 1), (1.0, 3)]);
+        trim_top_samples(&mut bucket.samples, 3);
+        assert_eq!(bucket.samples, [(5.0, 1), (1.0, 3), (1.0, 2)]);
     }
 
     #[test]
@@ -7586,7 +7544,7 @@ mod tests {
                 reference.truncate(62);
             }
             partial.push(row);
-            trim_ranked_keep(&mut partial, 31);
+            trim_ranked_keep(&mut partial, RankTarget::PlayerRows(31));
         }
         all.sort_unstable_by(cmp_ranked_desc);
         reference.sort_unstable_by(cmp_ranked_desc);
