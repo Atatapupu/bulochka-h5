@@ -511,6 +511,8 @@ impl RawBlockDraft {
 
 /// Builder for writing an immutable `.pddb` v2 compressed segment directory (`segments/seg_XXXXXX/`).
 pub struct SegmentWriter {
+    /// Keep the next segment reserved while a compaction writer is outside its batch.
+    pub(super) writer_lock: Option<Arc<File>>,
     segment_dir: PathBuf,
     segment_id: u32,
     upload_id: u32,
@@ -564,6 +566,7 @@ impl SegmentWriter {
             0
         };
         Self {
+            writer_lock: None,
             segment_dir: segment_dir.into(),
             segment_id,
             upload_id,
@@ -760,19 +763,7 @@ impl SegmentWriter {
         let mut merged = iter.next().unwrap_or_default();
         for local in iter {
             for (pid, d) in local {
-                let e = merged.entry(pid).or_default();
-                e.hands += d.hands;
-                e.vpip_opps += d.vpip_opps;
-                e.vpip_count += d.vpip_count;
-                e.pfr_count += d.pfr_count;
-                e.three_bet_opps += d.three_bet_opps;
-                e.three_bet_count += d.three_bet_count;
-                e.saw_flop_count += d.saw_flop_count;
-                e.wtsd_count += d.wtsd_count;
-                e.wwsf_count += d.wwsf_count;
-                e.won_sd_count += d.won_sd_count;
-                e.net_bb_sum += d.net_bb_sum;
-                e.ev_bb_sum += d.ev_bb_sum;
+                merged.entry(pid).or_default().merge(d);
             }
         }
         merged.into_iter().collect()
@@ -2969,7 +2960,7 @@ impl SegmentReader {
             if idx < n_hands {
                 let start = offsets[idx] as usize;
                 let end = offsets[idx + 1] as usize;
-                if end <= positions.len() {
+                if start <= end && end <= positions.len() {
                     let mut out = Vec::with_capacity(end - start);
                     match &self.payload {
                         SegmentPayload::V1 { .. } => {
@@ -3030,7 +3021,7 @@ impl SegmentReader {
             if idx < n_hands {
                 let start = offsets[idx] as usize;
                 let end = offsets[idx + 1] as usize;
-                if end <= positions.len() {
+                if start <= end && end <= positions.len() {
                     let mut out = Vec::with_capacity(end - start);
                     match &self.payload {
                         SegmentPayload::V1 { .. } => {
