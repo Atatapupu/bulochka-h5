@@ -529,3 +529,74 @@ async fn pot_strength_drills_use_the_requested_street_even_with_a_partial_index(
         }
     }
 }
+
+async fn pool_graph(
+    tag: &str,
+    uploads: Vec<Vec<pd_model::CanonicalHand>>,
+    filter: FilterSpec,
+) -> pd_server::handlers_players::PlayerGraphResponse {
+    use axum::{extract::State, Json};
+    use pd_server::handlers_players::{player_graph, PlayerGraphRequest};
+    use pd_server::{AppState, ServerConfig};
+
+    let tmp = temp_db_root(tag);
+    let state = AppState::new_with_config_path(ServerConfig::default(), tmp.0.join("config.sqlite"))
+        .unwrap();
+    let (_, db) = state.open_or_create_db(&tmp.0.join("graph.pddb"), true, true).unwrap();
+    for hands in uploads {
+        db.write().unwrap().ingest_hands("graph", hands, vec![]).unwrap();
+    }
+    let request = PlayerGraphRequest {
+        filter: Some(filter),
+        max_points: Some(50),
+        ..Default::default()
+    };
+    player_graph(State(state), Json(request)).await.unwrap().0
+}
+
+fn timed_ps_hand(id: u64, ts: i64) -> pd_model::CanonicalHand {
+    let raw = PS_MTT_CONTROL.replace("25400123456", &format!("{}", 25400123456 + id));
+    let mut hand = parse_canon(&raw, id);
+    hand.hand_rec.timestamp_utc = ts;
+    hand
+}
+
+#[tokio::test]
+async fn pool_graph_does_not_thin_a_small_battle_royale_stage() {
+    let mut hands: Vec<_> = (1..=200).map(|i| timed_ps_hand(i, i as i64)).collect();
+    for i in 201..=205 {
+        let raw = BR_RUSH_5MAX.replace("1333744656", &format!("{}", 1333744656 + i));
+        hands.push(parse_canon(&raw, i));
+    }
+    let filter = FilterSpec {
+        battle_royale_stages: vec!["rush".into()],
+        ..Default::default()
+    };
+    let graph = pool_graph("rush_only", vec![hands], filter).await;
+    assert_eq!((graph.total_hands, graph.seat_hands), (5, 25));
+    assert_eq!(graph.points.len(), 6, "origin plus all five matching hands");
+}
+
+#[tokio::test]
+async fn pool_graph_orders_more_than_sixteen_overlapping_uploads() {
+    let uploads = (0..17)
+        .map(|i| vec![timed_ps_hand(i * 2 + 1, 100), timed_ps_hand(i * 2 + 2, 200)])
+        .collect();
+    let graph = pool_graph("overlap", uploads, FilterSpec::default()).await;
+    assert_eq!((graph.total_hands, graph.points.len()), (34, 35));
+    assert!(graph.points.windows(2).all(|w| w[0].timestamp_utc <= w[1].timestamp_utc));
+}
+
+#[tokio::test]
+async fn pool_graph_breaks_tied_upload_boundaries_by_uid() {
+    // Upload A at t=200 wins 0.5 BB in the big blind. Upload B starts earlier,
+    // then loses 1.6 BB in the flipout at the same t=200 but with a higher UID.
+    let mut flip = parse_canon(BR_FLIPOUT_2MAX, 3);
+    flip.hand_rec.timestamp_utc = 200;
+    let uploads = vec![vec![timed_ps_hand(1, 200)], vec![timed_ps_hand(2, 100), flip]];
+    let filter = FilterSpec { positions: vec!["BB".into()], ..Default::default() };
+    let graph = pool_graph("same_time", uploads, filter).await;
+    assert_eq!(graph.total_hands, 3);
+    assert_eq!(graph.points[2].net_bb, 1.0);
+    assert!((graph.net_bb + 0.6).abs() < 1e-9);
+}

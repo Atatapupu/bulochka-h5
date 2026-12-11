@@ -2413,6 +2413,7 @@ pub async fn player_graph(
             });
 
             let has_fine_filter = compiled_qf.pos_mask != 0
+                || compiled_qf.br_stage_mask != 0
                 || compiled_qf.exclude_walks
                 || compiled_qf.only_with_hole_cards
                 || compiled_qf.board_texture_all != 0
@@ -2592,8 +2593,7 @@ pub async fn player_graph(
                     cur_cluster.push(si);
                     cur_max_ts = hdr.max_timestamp_utc;
                     cur_hands = hdr.n_hands;
-                } else if hdr.min_timestamp_utc < cur_max_ts
-                    && cur_cluster.len() < 16
+                } else if hdr.min_timestamp_utc <= cur_max_ts
                     && cur_hands.saturating_add(hdr.n_hands) <= 800_000
                 {
                     cur_cluster.push(si);
