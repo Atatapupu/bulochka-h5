@@ -1941,6 +1941,62 @@ pub struct PotsReportResponse {
     pub initial_hands: Option<PotHandsPageResult>,
 }
 
+fn build_pot_report_spec(req: &PotsReportRequest) -> ApiResult<PotReportSpec> {
+    let mut spec = PotReportSpec {
+        filter: build_query_filter(req.filter.as_ref())?,
+        stack_basis: req.stack_basis,
+        min_stack_bb: req.min_stack_bb,
+        max_stack_bb: req.max_stack_bb,
+        min_stage_x: req.min_stage_x,
+        max_stage_x: req.max_stage_x,
+        min_pot_bb: req.min_pot_bb,
+        max_pot_bb: req.max_pot_bb,
+        net_scope: req.net_scope,
+        min_won_bb: req.min_won_bb,
+        min_lost_bb: req.min_lost_bb,
+        min_abs_net_bb: req.min_abs_net_bb,
+        min_invested_bb: req.min_invested_bb,
+        max_invested_bb: req.max_invested_bb,
+        pot_types: req.pot_types.clone(),
+        flop_players: req.flop_players,
+        allin_preflop: req.allin_preflop,
+        saw_flop: req.saw_flop,
+        went_to_sd: req.went_to_sd,
+        vpip_only: req.vpip_only,
+        busted_only: req.busted_only,
+        stas_tags: req.stas_tags.clone(),
+        hand_strength_street: req.hand_strength_street,
+        spot_stat_spec: req.spot_stat_spec.clone(),
+        spot_stat_match: req.spot_stat_match.clone(),
+        sections: req.sections.clone().unwrap_or_default(),
+        top_hands_limit: req.top_hands_limit.unwrap_or(50).min(200),
+        max_bucket_sample_hands: req.max_bucket_sample_hands.unwrap_or(40).min(100),
+        ..PotReportSpec::default()
+    };
+    if let Some(ref edges) = req.stack_edges_bb {
+        if !edges.is_empty() {
+            spec.stack_edges_bb = edges.clone();
+        }
+    }
+    if let Some(ref edges) = req.pot_edges_bb {
+        if !edges.is_empty() {
+            spec.pot_edges_bb = edges.clone();
+        }
+    }
+    Ok(spec)
+}
+
+/// The index records one optional strength value per row. A missing value
+/// means "unknown hand" only when that street was actually evaluated.
+fn index_supports_drill(spec: &PotReportSpec, drill: Option<&PotBucketDrill>) -> bool {
+    match drill {
+        Some(PotBucketDrill::HandStrength { street, .. }) => {
+            spec.sections.by_hand_strength && *street == spec.hand_strength_street
+        }
+        _ => true,
+    }
+}
+
 fn pots_report_cache_key(
     db_path_str: &str,
     db_sig: &str,
@@ -1978,7 +2034,7 @@ fn pots_report_cache_key(
             spec.vpip_only,
             spec.busted_only,
             &spec.stas_tags,
-            spec.hand_strength_street,
+            spec.sections.by_hand_strength.then_some(spec.hand_strength_street),
             &spec.spot_stat_spec,
             &spec.spot_stat_match,
         ),
@@ -2029,47 +2085,7 @@ pub async fn compute_pots_report(
         if is_aborted() {
             return Err(ApiError::cancelled("pots report cancelled or superseded"));
         }
-        let mut spec = PotReportSpec {
-            filter: build_query_filter(req.filter.as_ref())?,
-            stack_basis: req.stack_basis,
-            min_stack_bb: req.min_stack_bb,
-            max_stack_bb: req.max_stack_bb,
-            min_stage_x: req.min_stage_x,
-            max_stage_x: req.max_stage_x,
-            min_pot_bb: req.min_pot_bb,
-            max_pot_bb: req.max_pot_bb,
-            net_scope: req.net_scope,
-            min_won_bb: req.min_won_bb,
-            min_lost_bb: req.min_lost_bb,
-            min_abs_net_bb: req.min_abs_net_bb,
-            min_invested_bb: req.min_invested_bb,
-            max_invested_bb: req.max_invested_bb,
-            pot_types: req.pot_types.clone(),
-            flop_players: req.flop_players,
-            allin_preflop: req.allin_preflop,
-            saw_flop: req.saw_flop,
-            went_to_sd: req.went_to_sd,
-            vpip_only: req.vpip_only,
-            busted_only: req.busted_only,
-            stas_tags: req.stas_tags.clone(),
-            hand_strength_street: req.hand_strength_street,
-            spot_stat_spec: req.spot_stat_spec.clone(),
-            spot_stat_match: req.spot_stat_match.clone(),
-            sections: req.sections.clone().unwrap_or_default(),
-            top_hands_limit: req.top_hands_limit.unwrap_or(50).min(200),
-            max_bucket_sample_hands: req.max_bucket_sample_hands.unwrap_or(40).min(100),
-            ..PotReportSpec::default()
-        };
-        if let Some(ref edges) = req.stack_edges_bb {
-            if !edges.is_empty() {
-                spec.stack_edges_bb = edges.clone();
-            }
-        }
-        if let Some(ref edges) = req.pot_edges_bb {
-            if !edges.is_empty() {
-                spec.pot_edges_bb = edges.clone();
-            }
-        }
+        let spec = build_pot_report_spec(&req)?;
 
         let (report, initial_hands) = {
             let db = db_arc
@@ -2132,7 +2148,8 @@ pub async fn compute_pots_report(
             let init_hands = if let Some(limit) = req.initial_hands_limit.filter(|&l| l > 0) {
                 let sort = req.initial_hands_sort.unwrap_or_default();
                 let drill = req.initial_hands_drill.as_ref();
-                Some(if let Some(ref idx) = arc_idx {
+                let usable = arc_idx.as_ref().filter(|_| index_supports_drill(&spec, drill));
+                Some(if let Some(idx) = usable {
                     query_cached_pot_hands(&db, idx, drill, sort, 0, limit)?
                 } else {
                     query_pot_report_hands_cancellable(
@@ -2308,37 +2325,6 @@ pub struct PotsReportHandUidsResponse {
     pub hand_uids: Vec<u64>,
 }
 
-fn build_pot_report_spec_for_hands(r: &PotsReportRequest) -> ApiResult<PotReportSpec> {
-    Ok(PotReportSpec {
-        filter: build_query_filter(r.filter.as_ref())?,
-        stack_basis: r.stack_basis,
-        min_stack_bb: r.min_stack_bb,
-        max_stack_bb: r.max_stack_bb,
-        min_stage_x: r.min_stage_x,
-        max_stage_x: r.max_stage_x,
-        min_pot_bb: r.min_pot_bb,
-        max_pot_bb: r.max_pot_bb,
-        net_scope: r.net_scope,
-        min_won_bb: r.min_won_bb,
-        min_lost_bb: r.min_lost_bb,
-        min_abs_net_bb: r.min_abs_net_bb,
-        min_invested_bb: r.min_invested_bb,
-        max_invested_bb: r.max_invested_bb,
-        pot_types: r.pot_types.clone(),
-        flop_players: r.flop_players,
-        allin_preflop: r.allin_preflop,
-        saw_flop: r.saw_flop,
-        went_to_sd: r.went_to_sd,
-        vpip_only: r.vpip_only,
-        busted_only: r.busted_only,
-        stas_tags: r.stas_tags.clone(),
-        hand_strength_street: r.hand_strength_street,
-        spot_stat_spec: r.spot_stat_spec.clone(),
-        spot_stat_match: r.spot_stat_match.clone(),
-        ..PotReportSpec::default()
-    })
-}
-
 pub async fn query_pots_report_hands(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PotsReportHandsRequest>,
@@ -2365,7 +2351,7 @@ pub async fn query_pots_report_hands(
             return Err(ApiError::cancelled("pots report hands query cancelled by client"));
         }
         let r = &req.report_req;
-        let spec = build_pot_report_spec_for_hands(r)?;
+        let spec = build_pot_report_spec(r)?;
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -2373,13 +2359,7 @@ pub async fn query_pots_report_hands(
         state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &r.subject)?;
         let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
-        let can_use_cached = match req.drill.as_ref() {
-            Some(PotBucketDrill::HandStrength { street, .. }) => {
-                *street == spec.hand_strength_street && spec.sections.by_hand_strength
-            }
-            _ => true,
-        };
-        let cached_idx = if can_use_cached {
+        let cached_idx = if index_supports_drill(&spec, req.drill.as_ref()) {
             state_cl
                 .pots_report_index_cache
                 .lock()
@@ -2442,7 +2422,7 @@ pub async fn query_pots_report_hand_uids(
             return Err(ApiError::cancelled("pots report hand uids query cancelled by client"));
         }
         let r = &req.report_req;
-        let spec = build_pot_report_spec_for_hands(r)?;
+        let spec = build_pot_report_spec(r)?;
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
@@ -2450,13 +2430,7 @@ pub async fn query_pots_report_hand_uids(
         state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &r.subject)?;
         let pots_key = pots_report_cache_key(&db_path_str, &db_sig, &subject, &spec);
-        let can_use_cached = match req.drill.as_ref() {
-            Some(PotBucketDrill::HandStrength { street, .. }) => {
-                *street == spec.hand_strength_street && spec.sections.by_hand_strength
-            }
-            _ => true,
-        };
-        let cached_idx = if can_use_cached {
+        let cached_idx = if index_supports_drill(&spec, req.drill.as_ref()) {
             state_cl
                 .pots_report_index_cache
                 .lock()

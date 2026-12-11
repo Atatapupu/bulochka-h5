@@ -474,3 +474,58 @@ fn non_br_hands_omit_br_stage_and_table() {
         "Non-BR database must have empty by_br_stage"
     );
 }
+
+#[tokio::test]
+async fn pot_strength_drills_use_the_requested_street_even_with_a_partial_index() {
+    use axum::{Json, extract::State};
+    use pd_server::handlers_research::{
+        compute_pots_report, query_pots_report_hand_uids, query_pots_report_hands,
+    };
+    use pd_server::{AppState, ServerConfig};
+    use serde_json::{from_value, json};
+
+    let tmp = temp_db_root("strength_drill");
+    let state = AppState::new_with_config_path(ServerConfig::default(), tmp.0.join("config.sqlite"))
+        .unwrap();
+    let (_, db) = state.open_or_create_db(&tmp.0.join("ft.pddb"), true, true).unwrap();
+    let hero = {
+        let mut db = db.write().unwrap();
+        db.ingest_hands("ft", vec![parse_canon(BR_MYSTERY_FT_3P, 1)], vec![]).unwrap();
+        db.resolve_player_id(Room::GGPoker, "Hero").unwrap().unwrap()
+    };
+    // Hero holds 55 on K-2-6-5-2. His full house only exists on the river.
+    let subject = json!({"kind": "player", "player_id": hero});
+    let drill = json!({"kind": "hand_strength", "slot": 18, "street": "last"});
+    let query = json!({"subject": subject, "drill": drill});
+    let cold = query_pots_report_hands(State(state.clone()), Json(from_value(query.clone()).unwrap()))
+        .await.unwrap().0;
+    assert_eq!(cold.total_count, 1);
+    let uid = cold.items[0].hand_uid;
+
+    for (enabled, street) in [(false, "last"), (true, "flop"), (true, "last")] {
+        let report = json!({
+            "subject": subject,
+            "sections": {"by_hand_strength": enabled},
+            "hand_strength_street": street,
+            "initial_hands_limit": 5,
+            "initial_hands_drill": drill,
+        });
+        let result = compute_pots_report(State(state.clone()), Json(from_value(report.clone()).unwrap()))
+            .await.unwrap().0;
+        let initial = result.initial_hands.unwrap();
+        assert_eq!(initial.total_count, 1, "initial drill, enabled={enabled}, street={street}");
+        assert_eq!(initial.items[0].hand_uid, uid);
+
+        let mut same_report = report;
+        same_report["drill"] = drill.clone();
+        for req in [same_report, query.clone()] {
+            let page = query_pots_report_hands(State(state.clone()), Json(from_value(req.clone()).unwrap()))
+                .await.unwrap().0;
+            let ids = query_pots_report_hand_uids(State(state.clone()), Json(from_value(req).unwrap()))
+                .await.unwrap().0;
+            assert_eq!(page.total_count, 1);
+            assert_eq!(page.items[0].hand_uid, uid);
+            assert_eq!(ids.hand_uids, [uid]);
+        }
+    }
+}
