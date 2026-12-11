@@ -55,6 +55,28 @@ impl HandRec {
     pub fn buyin_usd_cents(&self) -> i32 {
         crate::Currency::from_u8(self.buyin_currency).buyin_to_usd_cents(self.buyin_cents)
     }
+
+    #[inline]
+    pub fn battle_royale_stage(&self) -> Option<crate::BattleRoyaleStage> {
+        if crate::GameFormat::from_u8(self.format) == crate::GameFormat::BattleRoyale {
+            Some(crate::BattleRoyaleStage::from_table_max(self.table_max))
+        } else {
+            None
+        }
+    }
+
+    /// Canonical active-bounty check across all formats.
+    /// For `BattleRoyale`, bounties are active ONLY on the Mystery FT (`table_max >= 6`)
+    /// or when an explicit `bounty_pool_cents > 0` is present — fixes legacy `.pddb`s
+    /// where `HAS_PKO` was unconditionally stamped onto 5-max Rush / 2-4-max Flipout hands.
+    #[inline]
+    pub fn has_bounty(&self) -> bool {
+        match crate::GameFormat::from_u8(self.format) {
+            crate::GameFormat::Pko | crate::GameFormat::MysteryBounty => true,
+            crate::GameFormat::BattleRoyale => self.table_max >= 6 || self.bounty_pool_cents > 0,
+            _ => (self.flags & crate::hand_flags::HAS_PKO) != 0 || self.bounty_pool_cents > 0,
+        }
+    }
 }
 
 /// Fixed-size `#[repr(C)]` EventV2 binary record stored in `segments/seg_XXXXXX/events.bin`.

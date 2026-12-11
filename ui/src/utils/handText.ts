@@ -1,5 +1,6 @@
 import type { HandDetailResponse } from '../api/types';
 import {
+  battleRoyaleStageForTableMax,
   currencySymbol,
   feltVariantForFormat,
   fmtBuyin,
@@ -52,12 +53,22 @@ export async function copyHandRawToClipboard(hand: HandDetailResponse): Promise<
   }
 }
 
-export function formatBadgeShort(format: string | null | undefined, lang: 'ru' | 'en'): string {
+export function formatBadgeShort(
+  format: string | null | undefined,
+  lang: 'ru' | 'en',
+  tableMax?: number | null
+): string {
   const f = (format || '').toLowerCase();
   if (f === 'pko') return 'PKO';
   if (f === 'mystery_bounty' || f === 'mystery') return 'Mystery';
   if (f === 'mtt') return 'Freezeout';
-  if (f === 'battle_royale') return 'Battle Royale';
+  if (f === 'battle_royale') {
+    const st = battleRoyaleStageForTableMax(tableMax);
+    if (st === 'rush') return 'Battle Royale · Rush';
+    if (st === 'mystery_ft') return 'Battle Royale · Mystery FT';
+    if (st === 'flipout') return 'Battle Royale · Flipout';
+    return 'Battle Royale';
+  }
   if (f === 'blast_spin') return 'Spin';
   if (f === 'sng') return 'SNG';
   if (f === 'satellite') return lang === 'en' ? 'Satellite' : 'Сателлит';
@@ -68,17 +79,38 @@ export function formatBadgeShort(format: string | null | undefined, lang: 'ru' |
   return format ? formatLabel(format, lang) : '';
 }
 
-export function feltLegendHint(format: string | null | undefined, lang: 'ru' | 'en'): string {
-  const variant = feltVariantForFormat(format);
+export function feltLegendHint(
+  format: string | null | undefined,
+  lang: 'ru' | 'en',
+  tableMax?: number | null
+): string {
   const f = (format || '').toLowerCase();
+  if (f === 'battle_royale') {
+    const st = battleRoyaleStageForTableMax(tableMax);
+    if (st === 'mystery_ft') {
+      return lang === 'en'
+        ? 'Battle Royale · Mystery FT (bounty) · violet felt'
+        : 'Battle Royale · Mystery FT (баунти) · фиолетовое сукно';
+    }
+    if (st === 'rush') {
+      return lang === 'en'
+        ? 'Battle Royale · Rush (no bounty) · emerald felt'
+        : 'Battle Royale · Rush (без баунти) · изумрудное сукно';
+    }
+    if (st === 'flipout') {
+      return lang === 'en'
+        ? 'Battle Royale · Flipout (no bounty) · emerald felt'
+        : 'Battle Royale · Flipout (без баунти) · изумрудное сукно';
+    }
+  }
+  const variant = feltVariantForFormat(format, tableMax);
   if (variant === 'pko') {
-    const name = f === 'battle_royale' ? 'Battle Royale' : 'PKO';
-    return lang === 'en' ? `${name} · burgundy felt` : `${name} · бордовое сукно`;
+    return lang === 'en' ? 'PKO · burgundy felt' : 'PKO · бордовое сукно';
   }
   if (variant === 'mystery') {
     return lang === 'en' ? 'Mystery Bounty · violet felt' : 'Mystery Bounty · фиолетовое сукно';
   }
-  const base = formatBadgeShort(format, lang) || 'Freezeout';
+  const base = formatBadgeShort(format, lang, tableMax) || 'Freezeout';
   return lang === 'en' ? `${base} · emerald felt` : `${base} · изумрудное сукно`;
 }
 
@@ -111,9 +143,11 @@ export function buildHandContextMeta(
     hand.format === 'cash' && hand.seats.length === 2 ? 'cash_hu' : hand.format;
   const isCash = isCashFormatKey(effFormat);
   const isTournament = !isCash && isTournamentFormatKey(effFormat);
-  const feltVariant = feltVariantForFormat(effFormat);
-  const formatBadge = formatBadgeShort(effFormat, lang);
-  const formatTooltip = isTournament ? feltLegendHint(effFormat, lang) : formatBadge;
+  const feltVariant = feltVariantForFormat(effFormat, hand.table_max);
+  const formatBadge = formatBadgeShort(effFormat, lang, hand.table_max);
+  const formatTooltip = isTournament
+    ? feltLegendHint(effFormat, lang, hand.table_max)
+    : formatBadge;
 
   const fmtBlind = (val: number) => {
     if (isTournament) {

@@ -224,6 +224,9 @@ fn merge_filters(base: &QueryFilter, overlay: Option<&QueryFilter>) -> QueryFilt
     out.board_texture_none |= ov.board_texture_none;
     out.hand_flags_all |= ov.hand_flags_all;
     out.hand_flags_none |= ov.hand_flags_none;
+    if !ov.battle_royale_stages.is_empty() {
+        out.battle_royale_stages = ov.battle_royale_stages.clone();
+    }
     out
 }
 

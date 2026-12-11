@@ -3,7 +3,7 @@
  * ============================================================================ */
 
 import { getActiveUiLang, type UiLang } from '../i18n';
-import type { GameFormat, Room } from '../api/types';
+import type { BattleRoyaleStage, GameFormat, Room } from '../api/types';
 
 export const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
   { id: '888poker', label: '888poker' },
@@ -386,10 +386,25 @@ export function isTournamentFormatKey(fmt?: string | null): boolean {
   );
 }
 
-export function feltVariantForFormat(format?: string | null): 'standard' | 'pko' | 'mystery' {
+export function battleRoyaleStageForTableMax(
+  tableMax?: number | null
+): BattleRoyaleStage | null {
+  if (tableMax == null || !Number.isFinite(tableMax) || tableMax <= 0) return null;
+  if (tableMax >= 6) return 'mystery_ft';
+  if (tableMax === 5) return 'rush';
+  return 'flipout';
+}
+
+export function feltVariantForFormat(
+  format?: string | null,
+  tableMax?: number | null
+): 'standard' | 'pko' | 'mystery' {
   const f = (format || '').toLowerCase();
-  if (f === 'pko' || f === 'battle_royale') return 'pko';
+  if (f === 'pko') return 'pko';
   if (f === 'mystery_bounty' || f === 'mystery') return 'mystery';
+  if (f === 'battle_royale') {
+    return battleRoyaleStageForTableMax(tableMax) === 'mystery_ft' ? 'mystery' : 'standard';
+  }
   return 'standard';
 }
 

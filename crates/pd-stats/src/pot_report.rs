@@ -230,6 +230,8 @@ pub struct PotReportSections {
     #[serde(default = "default_true")]
     pub by_hand_strength: bool,
     #[serde(default = "default_true")]
+    pub by_br_stage: bool,
+    #[serde(default = "default_true")]
     pub top_hands: bool,
 }
 
@@ -243,6 +245,7 @@ impl Default for PotReportSections {
             by_pot_type: true,
             by_stas_filters: true,
             by_hand_strength: true,
+            by_br_stage: true,
             top_hands: true,
         }
     }
@@ -543,6 +546,8 @@ pub struct PotReportResult {
     pub by_stas_filters: Vec<PotBucketRow>,
     #[serde(default)]
     pub by_hand_strength: Vec<PotBucketRow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub by_br_stage: Vec<PotBucketRow>,
     pub top_won: Vec<PotTopHand>,
     pub top_lost: Vec<PotTopHand>,
     pub largest_pots: Vec<PotTopHand>,
@@ -998,6 +1003,8 @@ struct AnalyzedHand {
     wwsf_won: bool,
     busted: bool,
     stas_mask: u8,
+    br_stage_u8: u8,
+    n_players: u8,
     strength_slot: Option<u8>,
 }
 
@@ -1335,6 +1342,9 @@ fn analyze_hand(
         stas_mask |= StasFilterTag::Bust.bit();
     }
 
+    let br_stage_u8 = hand.battle_royale_stage().map_or(0, |s| s as u8);
+    let n_players = hand.n_players;
+
     AnalyzedHand {
         hand_uid: hand.hand_uid,
         hero_pos_u8,
@@ -1360,6 +1370,8 @@ fn analyze_hand(
         wwsf_won,
         busted,
         stas_mask,
+        br_stage_u8,
+        n_players,
         strength_slot,
     }
 }
@@ -1520,6 +1532,8 @@ pub struct CachedPotHand {
     pub pot_type_u8: u8,
     pub players_on_flop: u8,
     pub stas_mask: u8,
+    pub br_stage_u8: u8,
+    pub n_players: u8,
     pub flags: u8,
     pub hole_len: u8,
     pub strength_slot: Option<u8>,
@@ -1545,6 +1559,7 @@ struct ReportState {
     by_pot_type: Vec<BucketAcc>, // len 9
     by_stas: Vec<BucketAcc>,     // len 6
     by_hand_strength: Vec<BucketAcc>, // len H2N_STRENGTH_SLOTS
+    by_br_stage: Vec<BucketAcc>, // len 11 (rush, mystery_ft, flipout, mystery_ft_9..mystery_ft_2)
     hand_strength_unknown: BucketAcc,
     top_won: TopHandBuf,
     top_lost: TopHandBuf,
@@ -1579,6 +1594,10 @@ impl ReportState {
         for _ in 0..crate::distributions::H2N_STRENGTH_SLOTS {
             by_hand_strength.push(BucketAcc::new());
         }
+        let mut by_br_stage = Vec::with_capacity(11);
+        for _ in 0..11 {
+            by_br_stage.push(BucketAcc::new());
+        }
         Box::new(Self {
             scanned: 0,
             matched: 0,
@@ -1593,6 +1612,7 @@ impl ReportState {
             by_pot_type,
             by_stas,
             by_hand_strength,
+            by_br_stage,
             hand_strength_unknown: BucketAcc::new(),
             top_won: TopHandBuf::new(),
             top_lost: TopHandBuf::new(),
@@ -1642,6 +1662,9 @@ impl ReportState {
             a.merge(b, sample_cap);
         }
         for (a, b) in self.by_hand_strength.iter_mut().zip(other.by_hand_strength) {
+            a.merge(b, sample_cap);
+        }
+        for (a, b) in self.by_br_stage.iter_mut().zip(other.by_br_stage) {
             a.merge(b, sample_cap);
         }
         self.hand_strength_unknown
@@ -2063,6 +2086,8 @@ fn record_matched_hand(
                 pot_type_u8: pot_type_to_u8(a.pot_type),
                 players_on_flop: a.players_on_flop,
                 stas_mask: a.stas_mask,
+                br_stage_u8: a.br_stage_u8,
+                n_players: a.n_players,
                 flags,
                 hole_len: player.hole_len,
                 strength_slot: a.strength_slot,
@@ -2135,6 +2160,20 @@ fn record_matched_hand(
             st.by_hand_strength[slot as usize].add(a, sample_cap);
         } else {
             st.hand_strength_unknown.add(a, sample_cap);
+        }
+    }
+    if spec.sections.by_br_stage && a.br_stage_u8 != 0 {
+        match a.br_stage_u8 {
+            1 => st.by_br_stage[0].add(a, sample_cap),
+            2 => st.by_br_stage[2].add(a, sample_cap),
+            3 => {
+                st.by_br_stage[1].add(a, sample_cap);
+                if (2..=9).contains(&a.n_players) {
+                    let idx = 3 + (9 - a.n_players) as usize;
+                    st.by_br_stage[idx].add(a, sample_cap);
+                }
+            }
+            _ => {}
         }
     }
     if spec.sections.top_hands && top_cap > 0 {
@@ -2434,6 +2473,7 @@ fn compute_pot_report_inner(
         && compiled_filter.board_texture_none == 0
         && compiled_filter.hand_flags_all == 0
         && compiled_filter.hand_flags_none == 0
+        && compiled_filter.br_stage_mask == 0
         && !compiled_filter.has_any_stack_filter
         && !need_dec_stacks
         && !spec.vpip_only
@@ -4808,6 +4848,35 @@ fn finalize_report(
         Vec::new()
     };
 
+    let by_br_stage = if sections.by_br_stage
+        && st.by_br_stage[0..3].iter().any(|acc| acc.hands > 0)
+    {
+        let mut br_accs: Vec<Option<BucketAcc>> = st.by_br_stage.into_iter().map(Some).collect();
+        let mut rows = Vec::new();
+        const BR_META: &[(usize, &str, &str)] = &[
+            (0, "rush", "Rush (5-max · без баунти)"),
+            (1, "mystery_ft", "Mystery FT (9-max · баунти)"),
+            (2, "flipout", "Flipout (2–4-max · авто-олл-ин)"),
+            (3, "mystery_ft_9", "Mystery FT · 9 игр."),
+            (4, "mystery_ft_8", "Mystery FT · 8 игр."),
+            (5, "mystery_ft_7", "Mystery FT · 7 игр."),
+            (6, "mystery_ft_6", "Mystery FT · 6 игр."),
+            (7, "mystery_ft_5", "Mystery FT · 5 игр."),
+            (8, "mystery_ft_4", "Mystery FT · 4 игр."),
+            (9, "mystery_ft_3", "Mystery FT · 3 игр."),
+            (10, "mystery_ft_2", "Mystery FT · 2 игр. (HU)"),
+        ];
+        for &(idx, key, label) in BR_META {
+            let acc = br_accs[idx].take().unwrap();
+            if acc.hands > 0 {
+                rows.push(acc.into_row(key.to_string(), label.to_string(), sample_cap));
+            }
+        }
+        rows
+    } else {
+        Vec::new()
+    };
+
     let top_won = st.top_won.finish(top_cap, cmp_won);
     let top_lost = st.top_lost.finish(top_cap, cmp_lost);
     let largest_pots = st.largest_pots.finish(top_cap, cmp_largest_pot);
@@ -4827,6 +4896,7 @@ fn finalize_report(
         by_pot_type,
         by_stas_filters,
         by_hand_strength,
+        by_br_stage,
         top_won,
         top_lost,
         largest_pots,
@@ -4987,6 +5057,15 @@ pub fn pot_report_to_dashboard_json(title: &str, res: &PotReportResult) -> serde
             is_cash,
         ));
     }
+    if !res.by_br_stage.is_empty() {
+        blocks.push(bucket_rows_to_table_block(
+            "by_br_stage",
+            "Стадии Battle Royale",
+            &res.by_br_stage,
+            s,
+            is_cash,
+        ));
+    }
     if !res.top_won.is_empty() {
         blocks.push(top_hands_to_table_block(
             "top_won",
@@ -5075,6 +5154,26 @@ pub enum PotBucketDrill {
         #[serde(default)]
         street: HandStrengthStreet,
     },
+    BattleRoyaleStage {
+        key: String,
+    },
+}
+
+#[inline]
+fn matches_br_stage_key(br_stage_u8: u8, n_players: u8, key: &str) -> bool {
+    match key {
+        "rush" => br_stage_u8 == 1,
+        "flipout" => br_stage_u8 == 2,
+        "mystery_ft" => br_stage_u8 == 3,
+        _ => {
+            if let Some(rest) = key.strip_prefix("mystery_ft_") {
+                if let Ok(n) = rest.parse::<u8>() {
+                    return br_stage_u8 == 3 && n_players == n;
+                }
+            }
+            false
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -5144,6 +5243,9 @@ fn matches_drill(a: &AnalyzedHand, drill: &PotBucketDrill) -> bool {
             _ => true,
         },
         PotBucketDrill::HandStrength { slot, .. } => a.strength_slot == *slot,
+        PotBucketDrill::BattleRoyaleStage { key } => {
+            matches_br_stage_key(a.br_stage_u8, a.n_players, key)
+        }
     }
 }
 
@@ -5251,6 +5353,9 @@ fn matches_cached_drill(c: &CachedPotHand, drill: &PotBucketDrill) -> bool {
             }
         }
         PotBucketDrill::HandStrength { slot, .. } => c.strength_slot == *slot,
+        PotBucketDrill::BattleRoyaleStage { key } => {
+            matches_br_stage_key(c.br_stage_u8, c.n_players, key)
+        }
     }
 }
 

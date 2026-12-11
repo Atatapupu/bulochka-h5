@@ -49,6 +49,10 @@ interface ExportHandsModalProps {
   initialBuyinMinUsd: string;
   initialBuyinMaxUsd: string;
   initialOnlyUnknownBuyin: boolean;
+  initialExtraFilter?: Pick<
+    FilterSpec,
+    'min_table_max' | 'max_table_max' | 'min_players' | 'max_players' | 'battle_royale_stages'
+  > | null;
   mttFamilyFormats: GameFormat[];
   onNotify?: (tone: 'info' | 'good' | 'bad', msg: string) => void;
 }
@@ -95,6 +99,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
   initialBuyinMinUsd,
   initialBuyinMaxUsd,
   initialOnlyUnknownBuyin,
+  initialExtraFilter = null,
   mttFamilyFormats,
   onNotify,
 }) => {
@@ -263,6 +268,27 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
       if (onlyWithHoleCards) {
         filter.only_with_hole_cards = true;
       }
+      if (initialExtraFilter) {
+        if (initialExtraFilter.min_table_max != null) {
+          filter.min_table_max = initialExtraFilter.min_table_max;
+        }
+        if (initialExtraFilter.max_table_max != null) {
+          filter.max_table_max = initialExtraFilter.max_table_max;
+        }
+        if (initialExtraFilter.min_players != null) {
+          filter.min_players = initialExtraFilter.min_players;
+        }
+        if (initialExtraFilter.max_players != null) {
+          filter.max_players = initialExtraFilter.max_players;
+        }
+        if (
+          initialExtraFilter.battle_royale_stages &&
+          initialExtraFilter.battle_royale_stages.length > 0 &&
+          (!formatFilter || formatFilter === 'battle_royale')
+        ) {
+          filter.battle_royale_stages = initialExtraFilter.battle_royale_stages;
+        }
+      }
     }
     const { minTs, maxTs } = resolveDateRangeTimestamps(dateRange);
     if (minTs != null) filter.min_timestamp_utc = minTs;
@@ -317,6 +343,7 @@ export const ExportHandsModal: React.FC<ExportHandsModalProps> = ({
     onlyWithHoleCards,
     dateRange,
     vychitkaZone,
+    initialExtraFilter,
   ]);
 
   // Debounced live count preview

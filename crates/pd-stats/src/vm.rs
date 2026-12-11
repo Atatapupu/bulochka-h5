@@ -2955,13 +2955,7 @@ impl CompiledPred {
                     bstack.push(GameFormat::from_u8(ctx.hand.format).is_tournament());
                 }
                 PredOp::IsPko => {
-                    bstack.push(
-                        (ctx.hand.flags & hand_flags::HAS_PKO) != 0
-                            || matches!(
-                                GameFormat::from_u8(ctx.hand.format),
-                                GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
-                            ),
-                    );
+                    bstack.push(ctx.hand.has_bounty());
                 }
                 PredOp::Unopened => {
                     bstack.push(ctx.dec.is_some_and(|d| d.unopened));
@@ -7962,12 +7956,7 @@ fn compute_dec_tags(
     } else {
         t |= DTAG_IS_TOURN;
     }
-    if (hand.flags & hand_flags::HAS_PKO) != 0
-        || matches!(
-            fmt,
-            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
-        )
-    {
+    if hand.has_bounty() {
         t |= DTAG_IS_PKO;
     }
     if scratch.saw_flop {

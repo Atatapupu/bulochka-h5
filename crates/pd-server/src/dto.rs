@@ -1,6 +1,8 @@
 use crate::error::{ApiError, ApiResult};
 use pd_equity::classify::PostflopCategory;
-use pd_model::{units_from_f64, Currency, GameFormat, GameType, Position, Room, Street};
+use pd_model::{
+    units_from_f64, BattleRoyaleStage, Currency, GameFormat, GameType, Position, Room, Street,
+};
 use pd_stats::{
     parse_combo_169_label, AllInMode, HandSet, QueryFilter, SizingBasis, StackBasis, StackFilter,
     StatResult, Subject,
@@ -53,6 +55,8 @@ pub struct FilterSpec {
     pub game_types: Vec<String>,
     #[serde(default)]
     pub game_formats: Vec<String>,
+    #[serde(default)]
+    pub battle_royale_stages: Vec<String>,
     #[serde(default)]
     pub min_bb: Option<f64>,
     #[serde(default)]
@@ -202,6 +206,17 @@ pub fn parse_game_format(s: &str) -> ApiResult<GameFormat> {
         "flipout" => Ok(GameFormat::Flipout),
         "battle_royale" | "battleroyale" | "br" => Ok(GameFormat::BattleRoyale),
         other => Err(ApiError::bad_request(format!("unknown game_format '{other}'"))),
+    }
+}
+
+pub fn parse_battle_royale_stage(s: &str) -> ApiResult<BattleRoyaleStage> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "rush" => Ok(BattleRoyaleStage::Rush),
+        "flipout" | "shootout" => Ok(BattleRoyaleStage::Flipout),
+        "mystery_ft" | "mystery" | "ft" | "final_table" => Ok(BattleRoyaleStage::MysteryFt),
+        other => Err(ApiError::bad_request(format!(
+            "unknown battle_royale_stage '{other}'"
+        ))),
     }
 }
 
@@ -435,6 +450,9 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     }
     for fm in &f.game_formats {
         q = q.with_game_format(parse_game_format(fm)?);
+    }
+    for st in &f.battle_royale_stages {
+        q = q.with_battle_royale_stage(parse_battle_royale_stage(st)?);
     }
     q.min_bb_units = f.min_bb.map(units_from_f64);
     q.max_bb_units = f.max_bb.map(units_from_f64);

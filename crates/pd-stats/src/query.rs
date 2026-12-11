@@ -1,7 +1,7 @@
 use crate::error::{Result, StatsError};
 use pd_model::{
-    hand_flags, pf_flags, GameFormat, GameType, HandRec, PlayerHandRec, Position, Room,
-    SegmentHeader, Units,
+    hand_flags, pf_flags, BattleRoyaleStage, GameFormat, GameType, HandRec, PlayerHandRec,
+    Position, Room, SegmentHeader, Units,
 };
 
 /// Normalize `PlayerHandRec::position` backwards from BTN for 7/8-max tables (`m = 4` -> `UTG+2`,
@@ -431,6 +431,9 @@ pub struct QueryFilter {
     pub hand_flags_all: u32,
     #[serde(default)]
     pub hand_flags_none: u32,
+    /// Battle Royale stage filter (`rush` / `flipout` / `mystery_ft`).
+    #[serde(default)]
+    pub battle_royale_stages: Vec<BattleRoyaleStage>,
 }
 
 impl QueryFilter {
@@ -455,6 +458,13 @@ impl QueryFilter {
     pub fn with_game_format(mut self, fmt: GameFormat) -> Self {
         if !self.game_formats.contains(&fmt) {
             self.game_formats.push(fmt);
+        }
+        self
+    }
+
+    pub fn with_battle_royale_stage(mut self, stage: BattleRoyaleStage) -> Self {
+        if !self.battle_royale_stages.contains(&stage) {
+            self.battle_royale_stages.push(stage);
         }
         self
     }
@@ -554,6 +564,7 @@ impl QueryFilter {
             && self.board_texture_none == 0
             && self.hand_flags_all == 0
             && self.hand_flags_none == 0
+            && self.battle_royale_stages.is_empty()
     }
 
     /// Precompiled fast masks for tight inner-loop filtering.
@@ -600,6 +611,11 @@ impl QueryFilter {
             }
         }
 
+        let mut br_stage_mask = 0u8;
+        for &st in &self.battle_royale_stages {
+            br_stage_mask |= st.bit();
+        }
+
         let mut pos_mask = 0u16;
         for &p in &self.positions {
             let bit = p as u8;
@@ -622,6 +638,7 @@ impl QueryFilter {
             room_mask,
             game_mask,
             format_mask,
+            br_stage_mask,
             pos_mask,
             min_bb_units: self.min_bb_units,
             max_bb_units: self.max_bb_units,
@@ -677,6 +694,7 @@ pub struct CompiledFilter {
     pub room_mask: u32,
     pub game_mask: u32,
     pub format_mask: u32,
+    pub br_stage_mask: u8,
     pub pos_mask: u16,
     pub min_bb_units: Option<Units>,
     pub max_bb_units: Option<Units>,
@@ -720,6 +738,12 @@ impl CompiledFilter {
             return false;
         }
         if self.format_mask != 0 && (hdr.format_mask & self.format_mask) == 0 {
+            return false;
+        }
+        if self.br_stage_mask != 0
+            && hdr.format_mask != 0
+            && (hdr.format_mask & (1u32 << (GameFormat::BattleRoyale as u32))) == 0
+        {
             return false;
         }
         if (self.has_buyin_filter || self.has_level_filter)
@@ -883,6 +907,14 @@ impl CompiledFilter {
         if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
             return false;
         }
+        if self.br_stage_mask != 0 {
+            let Some(st) = hand.battle_royale_stage() else {
+                return false;
+            };
+            if (self.br_stage_mask & st.bit()) == 0 {
+                return false;
+            }
+        }
         true
     }
 
@@ -979,6 +1011,14 @@ impl CompiledFilter {
         }
         if self.hand_flags_none != 0 && (hand.flags & self.hand_flags_none) != 0 {
             return false;
+        }
+        if self.br_stage_mask != 0 {
+            let Some(st) = hand.battle_royale_stage() else {
+                return false;
+            };
+            if (self.br_stage_mask & st.bit()) == 0 {
+                return false;
+            }
         }
         if !self.hand_stack_filters.is_empty() && hand.bb_units > 0 {
             let start_bb = player.starting_stack as f64 / hand.bb_units as f64;

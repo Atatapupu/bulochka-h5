@@ -3220,12 +3220,7 @@ fn synthesize_ps_hh_core(
     let mut out = String::with_capacity(1600);
     if is_tournament {
         let lvl = roman_level_ps(h.tournament_level.max(1));
-        let is_pko = matches!(
-            format,
-            GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
-        )
-            || (h.flags & hand_flags::HAS_PKO) != 0
-            || h.bounty_pool_cents > 0;
+        let is_pko = h.has_bounty();
         let bi_cur = Currency::from_u8(h.buyin_currency);
         let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
         let buyin_clause = if h.buyin_cents > 0 {

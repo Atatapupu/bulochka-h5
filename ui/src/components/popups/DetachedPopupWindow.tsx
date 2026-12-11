@@ -55,6 +55,7 @@ function hasUserFilterCriteria(f: FilterSpec | null): boolean {
     f.max_table_max != null ||
     f.min_players != null ||
     f.max_players != null ||
+    (f.battle_royale_stages && f.battle_royale_stages.length > 0) ||
     (f.positions && f.positions.length > 0) ||
     (f.stack_filters && f.stack_filters.length > 0) ||
     (f.allin_mode && f.allin_mode !== 'strict') ||

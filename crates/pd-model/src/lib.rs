@@ -17,8 +17,8 @@ pub use hand::{
     RawParsedHand, RawSeat,
 };
 pub use room::{
-    compute_hand_dedup_key, parse_units, units_from_f64, units_to_f64, Currency, GameFormat,
-    GameType, Room, Units, UNIT_SCALE,
+    compute_hand_dedup_key, parse_units, units_from_f64, units_to_f64, BattleRoyaleStage,
+    Currency, GameFormat, GameType, Room, Units, UNIT_SCALE,
 };
 
 #[cfg(test)]

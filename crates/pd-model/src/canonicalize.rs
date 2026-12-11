@@ -1150,10 +1150,9 @@ pub fn canonicalize_and_verify(
     if raw.is_bomb_pot {
         hflags |= hand_flags::HAS_BOMB_POT;
     }
-    if matches!(
-        raw.format,
-        GameFormat::Pko | GameFormat::MysteryBounty | GameFormat::BattleRoyale
-    ) || raw.bounty_pool_cents > 0
+    if matches!(raw.format, GameFormat::Pko | GameFormat::MysteryBounty)
+        || (raw.format == GameFormat::BattleRoyale && raw.table_max >= 6)
+        || raw.bounty_pool_cents > 0
         || raw.seats.iter().any(|s| s.bounty > 0)
     {
         hflags |= hand_flags::HAS_PKO;

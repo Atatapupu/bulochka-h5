@@ -213,6 +213,7 @@ const ALL_SECTIONS: PotReportSections = {
   by_pot_type: true,
   by_stas_filters: true,
   by_hand_strength: true,
+  by_br_stage: true,
   top_hands: false, // live view uses uncapped /pots-report/hands pagination
 };
 
@@ -262,7 +263,27 @@ function describeSpotSpec(spec: Record<string, unknown> | null, fallbackName?: s
   return parts.join(' · ') || 'Условие линии';
 }
 
-type BreakdownTab = 'position' | 'stack' | 'pot' | 'stas' | 'spot' | 'hand_strength' | 'mtt_entries';
+type BreakdownTab =
+  | 'position'
+  | 'stack'
+  | 'pot'
+  | 'stas'
+  | 'spot'
+  | 'hand_strength'
+  | 'br_stage'
+  | 'mtt_entries';
+
+function formatBrStageLabel(key: string, fallback: string, lang: 'ru' | 'en'): string {
+  if (lang !== 'en') return fallback;
+  if (key === 'rush') return 'Rush (5-max · no bounty)';
+  if (key === 'mystery_ft') return 'Mystery FT (9-max · bounty)';
+  if (key === 'flipout') return 'Flipout (2–4-max · auto all-in)';
+  if (key.startsWith('mystery_ft_')) {
+    const n = key.slice('mystery_ft_'.length);
+    return n === '2' ? 'Mystery FT · 2-handed (HU)' : `Mystery FT · ${n}-handed`;
+  }
+  return fallback;
+}
 type BreakdownSortKey =
   | 'hands'
   | 'net_money'
@@ -328,6 +349,11 @@ function stripGlobalFilterKeys(f?: FilterSpec | null): FilterSpec | null {
     game_formats: _gf,
     rooms: _rm,
     allin_mode: _am,
+    min_table_max: _minTm,
+    max_table_max: _maxTm,
+    min_players: _minPl,
+    max_players: _maxPl,
+    battle_royale_stages: _brSt,
     ...localOnly
   } = f;
   return Object.keys(localOnly).length > 0 ? localOnly : null;
@@ -1187,12 +1213,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
     };
   }, [abortAllRequests]);
 
-  // Reset breakdownTab if mtt_entries is absent
+  // Reset breakdownTab if mtt_entries or by_br_stage is absent
   useEffect(() => {
     if (breakdownTab === 'mtt_entries' && !result?.mtt_entries) {
       setBreakdownTab('position');
+    } else if (breakdownTab === 'br_stage' && !(result?.by_br_stage?.length)) {
+      setBreakdownTab('position');
     }
-  }, [breakdownTab, result?.mtt_entries]);
+  }, [breakdownTab, result?.mtt_entries, result?.by_br_stage]);
 
   const applySavedFilterParams = useCallback(
     (
@@ -1637,8 +1665,16 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           street: handStrengthStreet,
         };
         break;
+      case 'br_stage':
+        drill = {
+          kind: 'battle_royale_stage',
+          key: row.key,
+        };
+        break;
     }
-    const nextDrill: ActiveDrill = { key, label: row.label, drill };
+    const nextLabel =
+      tab === 'br_stage' ? formatBrStageLabel(row.key, row.label, lang) : row.label;
+    const nextDrill: ActiveDrill = { key, label: nextLabel, drill };
     setActiveDrill(nextDrill);
     const req = lastAppliedReqRef.current ?? buildRequestPayload();
     void fetchHandsPage(req, nextDrill, handsSort, 0, false);
@@ -1846,6 +1882,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         return result.by_pot_type;
       case 'hand_strength':
         return result.by_hand_strength ?? [];
+      case 'br_stage':
+        return result.by_br_stage ?? [];
       case 'mtt_entries':
         return [];
     }
@@ -3651,6 +3689,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     ['stas', tr('Фильтры банков', 'Pot Filters')],
                     ['spot', tr('Типы банков', 'Pot Types')],
                     ['hand_strength', tr('Сила руки', 'Hand Strength')],
+                    ...(result.by_br_stage?.length
+                      ? ([['br_stage', tr('Стадии BR', 'BR Stages')]] as const)
+                      : []),
                     ...(result.mtt_entries
                       ? ([['mtt_entries', tr('Турниры и входы', 'Tournaments & Entries')]] as const)
                       : []),
@@ -3660,6 +3701,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     key={id}
                     type="button"
                     role="tab"
+                    data-testid={`pots-tab-${id}`}
                     aria-selected={breakdownTab === id}
                     aria-pressed={breakdownTab === id}
                     onClick={() => {
@@ -4297,7 +4339,11 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           >
                             <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                <span>{r.label}</span>
+                                <span>
+                                  {breakdownTab === 'br_stage'
+                                    ? formatBrStageLabel(r.key, r.label, lang)
+                                    : r.label}
+                                </span>
                                 {r.hands > 0 ? (
                                   <span
                                     className="pots-mini-bar"
@@ -4368,7 +4414,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                       ? tr('Итого · все позиции', 'Total · all positions')
                       : breakdownTab === 'hand_strength'
                         ? tr('Итого · сила руки', 'Total · hand strength')
-                        : tr('Итого', 'Total')}
+                        : breakdownTab === 'br_stage'
+                          ? tr('Итого · все стадии BR', 'Total · all BR stages')
+                          : tr('Итого', 'Total')}
                   </span>
                 ) : null}
               </div>

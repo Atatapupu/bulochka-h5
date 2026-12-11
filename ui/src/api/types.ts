@@ -38,6 +38,8 @@ export type GameFormat =
   | 'flipout'
   | 'battle_royale';
 
+export type BattleRoyaleStage = 'rush' | 'flipout' | 'mystery_ft';
+
 export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'rub' | 'other';
 
 export type Position =
@@ -94,6 +96,7 @@ export interface FilterSpec {
   rooms?: Room[];
   game_types?: GameType[];
   game_formats?: GameFormat[];
+  battle_royale_stages?: BattleRoyaleStage[];
   min_bb?: number | null;
   max_bb?: number | null;
   min_level?: number | null;
@@ -1770,7 +1773,8 @@ export type PotBucketDrill =
   | { kind: 'pot_bucket'; min_bb?: number | null; max_bb?: number | null }
   | { kind: 'stas_tag'; tag: StasFilterTag }
   | { kind: 'pot_type_row'; key: string }
-  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet };
+  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet }
+  | { kind: 'battle_royale_stage'; key: string };
 
 export interface PotHandsPageResult {
   eval_ms: number;
@@ -1796,6 +1800,7 @@ export interface PotReportSections {
   by_pot_type: boolean;
   by_stas_filters: boolean;
   by_hand_strength?: boolean;
+  by_br_stage?: boolean;
   top_hands: boolean;
 }
 
@@ -1983,6 +1988,7 @@ export interface PotReportResult {
   by_pot_type: PotBucketRow[];
   by_stas_filters: PotBucketRow[];
   by_hand_strength?: PotBucketRow[];
+  by_br_stage?: PotBucketRow[];
   top_won: PotTopHand[];
   top_lost: PotTopHand[];
   largest_pots: PotTopHand[];

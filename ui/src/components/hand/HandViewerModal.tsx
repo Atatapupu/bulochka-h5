@@ -615,11 +615,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           {hand && isTournamentFormatKey(hand.format) ? (
             <span
               className="tbl-fmt-badge"
-              data-felt={feltVariantForFormat(hand.format)}
-              title={feltLegendHint(hand.format, lang)}
+              data-felt={feltVariantForFormat(hand.format, hand.table_max)}
+              title={feltLegendHint(hand.format, lang, hand.table_max)}
             >
               <i className="tbl-fmt-dot" aria-hidden="true" />
-              {formatBadgeShort(hand.format, lang)}
+              {formatBadgeShort(hand.format, lang, hand.table_max)}
             </span>
           ) : null}
           {hand?.buyin_known ? (

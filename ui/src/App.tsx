@@ -16,6 +16,7 @@ import { api } from './api/client';
 import type {
   AliasDto,
   AllInMode,
+  BattleRoyaleStage,
   BulochkaStatusDto,
   CohortDto,
   CompactJobStatus,
@@ -88,6 +89,15 @@ const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
 
 function normalizeDbKeyPath(p: string): string {
   return p.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function parseSeatCountBound(raw: string): number | null {
+  const t = raw.trim();
+  if (!t) return null;
+  const n = Number(t);
+  if (!Number.isFinite(n)) return null;
+  const i = Math.round(n);
+  return i >= 2 && i <= 10 ? i : null;
 }
 
 function parseSavedSubjectEntry(hit: unknown): ActiveSubjectInfo | null {
@@ -313,6 +323,11 @@ export const App: React.FC = () => {
   const [buyinMinUsd, setBuyinMinUsd] = useState<string>('');
   const [buyinMaxUsd, setBuyinMaxUsd] = useState<string>('');
   const [onlyUnknownBuyin, setOnlyUnknownBuyin] = useState<boolean>(false);
+  const [tableMaxMin, setTableMaxMin] = useState<string>('');
+  const [tableMaxMax, setTableMaxMax] = useState<string>('');
+  const [playersMin, setPlayersMin] = useState<string>('');
+  const [playersMax, setPlayersMax] = useState<string>('');
+  const [brStages, setBrStages] = useState<BattleRoyaleStage[]>([]);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const setDateRange = useCallback((next: DateRangeSpec) => {
@@ -545,6 +560,11 @@ export const App: React.FC = () => {
         setOnlyUnknownBuyin(false);
         setStackMinBb('');
         setStackMaxBb('');
+        setTableMaxMin('');
+        setTableMaxMax('');
+        setPlayersMin('');
+        setPlayersMax('');
+        setBrStages([]);
         const info = await api.activateDatabase(path);
         if (activateDbSeqRef.current !== seq) return;
         await refreshDatabases();
@@ -1390,6 +1410,21 @@ export const App: React.FC = () => {
     [formatFilter, dbGameFormats]
   );
 
+  const isBattleRoyaleScope = useMemo(
+    () =>
+      formatFilter === 'battle_royale' ||
+      (formatFilter === '' &&
+        dbGameFormats.length === 1 &&
+        dbGameFormats[0].game_format === 'battle_royale'),
+    [formatFilter, dbGameFormats]
+  );
+
+  useEffect(() => {
+    if (!isBattleRoyaleScope && brStages.length > 0) {
+      setBrStages([]);
+    }
+  }, [isBattleRoyaleScope, brStages.length]);
+
   const activeFilter: FilterSpec | null = useMemo(() => {
     const f: FilterSpec = {
       game_types: [gameFilter],
@@ -1436,6 +1471,21 @@ export const App: React.FC = () => {
         },
       ];
     }
+    const loTm = parseSeatCountBound(tableMaxMin);
+    const hiTm = parseSeatCountBound(tableMaxMax);
+    if (loTm != null || hiTm != null) {
+      f.min_table_max = loTm != null && hiTm != null ? Math.min(loTm, hiTm) : (loTm ?? undefined);
+      f.max_table_max = loTm != null && hiTm != null ? Math.max(loTm, hiTm) : (hiTm ?? undefined);
+    }
+    const loPl = parseSeatCountBound(playersMin);
+    const hiPl = parseSeatCountBound(playersMax);
+    if (loPl != null || hiPl != null) {
+      f.min_players = loPl != null && hiPl != null ? Math.min(loPl, hiPl) : (loPl ?? undefined);
+      f.max_players = loPl != null && hiPl != null ? Math.max(loPl, hiPl) : (hiPl ?? undefined);
+    }
+    if (isBattleRoyaleScope && brStages.length > 0 && brStages.length < 3) {
+      f.battle_royale_stages = brStages;
+    }
     return f;
   }, [
     roomFilter,
@@ -1446,11 +1496,17 @@ export const App: React.FC = () => {
     dateRangeStampMs,
     allinMode,
     isCashOnlyScope,
+    isBattleRoyaleScope,
     buyinMinUsd,
     buyinMaxUsd,
     onlyUnknownBuyin,
     stackMinBb,
     stackMaxBb,
+    tableMaxMin,
+    tableMaxMax,
+    playersMin,
+    playersMax,
+    brStages,
   ]);
 
   const activeFilterChips = useMemo(() => {
@@ -1533,6 +1589,64 @@ export const App: React.FC = () => {
         },
       });
     }
+    const loTm = parseSeatCountBound(tableMaxMin);
+    const hiTm = parseSeatCountBound(tableMaxMax);
+    if (loTm != null || hiTm != null) {
+      const minVal = loTm != null && hiTm != null ? Math.min(loTm, hiTm) : loTm;
+      const maxVal = loTm != null && hiTm != null ? Math.max(loTm, hiTm) : hiTm;
+      chips.push({
+        key: 'table_max',
+        label:
+          minVal != null && maxVal != null
+            ? minVal === maxVal
+              ? tr(`Стол ${minVal}-max`, `Table ${minVal}-max`)
+              : tr(`Стол ${minVal}–${maxVal}-max`, `Table ${minVal}–${maxVal}-max`)
+            : minVal != null
+              ? tr(`Стол ≥ ${minVal}-max`, `Table ≥ ${minVal}-max`)
+              : tr(`Стол ≤ ${maxVal}-max`, `Table ≤ ${maxVal}-max`),
+        clear: () => {
+          setTableMaxMin('');
+          setTableMaxMax('');
+        },
+      });
+    }
+    const loPl = parseSeatCountBound(playersMin);
+    const hiPl = parseSeatCountBound(playersMax);
+    if (loPl != null || hiPl != null) {
+      const minVal = loPl != null && hiPl != null ? Math.min(loPl, hiPl) : loPl;
+      const maxVal = loPl != null && hiPl != null ? Math.max(loPl, hiPl) : hiPl;
+      chips.push({
+        key: 'players',
+        label:
+          minVal != null && maxVal != null
+            ? minVal === maxVal
+              ? tr(`Игроков: ${minVal}`, `Players: ${minVal}`)
+              : tr(`Игроков: ${minVal}–${maxVal}`, `Players: ${minVal}–${maxVal}`)
+            : minVal != null
+              ? tr(`Игроков ≥ ${minVal}`, `Players ≥ ${minVal}`)
+              : tr(`Игроков ≤ ${maxVal}`, `Players ≤ ${maxVal}`),
+        clear: () => {
+          setPlayersMin('');
+          setPlayersMax('');
+        },
+      });
+    }
+    if (isBattleRoyaleScope && brStages.length > 0 && brStages.length < 3) {
+      const hasRush = brStages.includes('rush');
+      const hasFt = brStages.includes('mystery_ft');
+      const hasFlip = brStages.includes('flipout');
+      const stageLbl =
+        hasRush && hasFt && !hasFlip
+          ? tr('BR: Без Flipout', 'BR: No Flipout')
+          : brStages
+              .map((s) => (s === 'rush' ? 'Rush' : s === 'mystery_ft' ? 'Mystery FT' : 'Flipout'))
+              .join(' + ');
+      chips.push({
+        key: 'br_stage',
+        label: hasRush && hasFt && !hasFlip ? stageLbl : `BR: ${stageLbl}`,
+        clear: () => setBrStages([]),
+      });
+    }
     return chips;
   }, [
     roomFilter,
@@ -1541,11 +1655,17 @@ export const App: React.FC = () => {
     dateRange,
     allinMode,
     isCashOnlyScope,
+    isBattleRoyaleScope,
     buyinMinUsd,
     buyinMaxUsd,
     onlyUnknownBuyin,
     stackMinBb,
     stackMaxBb,
+    tableMaxMin,
+    tableMaxMax,
+    playersMin,
+    playersMax,
+    brStages,
     lang,
     tr,
     setDateRange,
@@ -1565,6 +1685,11 @@ export const App: React.FC = () => {
     setOnlyUnknownBuyin(false);
     setStackMinBb('');
     setStackMaxBb('');
+    setTableMaxMin('');
+    setTableMaxMax('');
+    setPlayersMin('');
+    setPlayersMax('');
+    setBrStages([]);
   };
 
   const targetPlayerId =
@@ -2638,6 +2763,167 @@ export const App: React.FC = () => {
                   </div>
                 ) : null}
 
+                <div className="form-row" data-testid="global-table-max-filter">
+                  <label>{tr('Размер стола (max мест)', 'Table size (max seats)')}</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-table-max-min"
+                      aria-label={tr('Мин. размер стола', 'Min table size')}
+                      placeholder={tr('от (2)', 'min (2)')}
+                      value={tableMaxMin}
+                      onChange={(e) => setTableMaxMin(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                    <span style={{ color: 'var(--text-muted)' }}>–</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-table-max-max"
+                      aria-label={tr('Макс. размер стола', 'Max table size')}
+                      placeholder={tr('до (10)', 'max (10)')}
+                      value={tableMaxMax}
+                      onChange={(e) => setTableMaxMax(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                    {[2, 3, 4, 5, 6, 8, 9].map((sz) => {
+                      const sVal = String(sz);
+                      const isActive = tableMaxMin === sVal && tableMaxMax === sVal;
+                      return (
+                        <button
+                          key={sz}
+                          type="button"
+                          className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                          data-testid={`global-table-max-chip-${sz}`}
+                          aria-pressed={isActive}
+                          onClick={() => {
+                            if (isActive) {
+                              setTableMaxMin('');
+                              setTableMaxMax('');
+                            } else {
+                              setTableMaxMin(sVal);
+                              setTableMaxMax(sVal);
+                            }
+                          }}
+                        >
+                          {sz}-max
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="form-row" data-testid="global-players-filter">
+                  <label>{tr('Игроков в раздаче', 'Players dealt')}</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-players-min"
+                      aria-label={tr('Мин. игроков в раздаче', 'Min players dealt')}
+                      placeholder={tr('от (2)', 'min (2)')}
+                      value={playersMin}
+                      onChange={(e) => setPlayersMin(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                    <span style={{ color: 'var(--text-muted)' }}>–</span>
+                    <input
+                      type="number"
+                      min={2}
+                      max={10}
+                      step="1"
+                      className="pd-input sm"
+                      data-testid="global-players-max"
+                      aria-label={tr('Макс. игроков в раздаче', 'Max players dealt')}
+                      placeholder={tr('до (10)', 'max (10)')}
+                      value={playersMax}
+                      onChange={(e) => setPlayersMax(e.target.value)}
+                      style={{ flex: 1, minWidth: 0 }}
+                    />
+                  </div>
+                </div>
+
+                {isBattleRoyaleScope ? (
+                  <div className="form-row" data-testid="global-br-stage-filter">
+                    <label>{tr('Стадия Battle Royale', 'Battle Royale stage')}</label>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                      {(
+                        [
+                          {
+                            key: 'all',
+                            ru: 'Все',
+                            en: 'All',
+                            titleRu: 'Все стадии',
+                            titleEn: 'All stages',
+                            stages: [] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'no-flipout',
+                            ru: 'Без Flipout',
+                            en: 'No Flipout',
+                            titleRu: 'Rush + Mystery FT без авто-олл-ин Flipout',
+                            titleEn: 'Rush + Mystery FT excluding auto-allin Flipout',
+                            stages: ['rush', 'mystery_ft'] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'rush',
+                            ru: 'Rush',
+                            en: 'Rush',
+                            titleRu: '5-max · без баунти',
+                            titleEn: '5-max · no bounty',
+                            stages: ['rush'] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'mystery_ft',
+                            ru: 'Mystery FT',
+                            en: 'Mystery FT',
+                            titleRu: '9-max финал · баунти',
+                            titleEn: '9-max final table · bounty',
+                            stages: ['mystery_ft'] as BattleRoyaleStage[],
+                          },
+                          {
+                            key: 'flipout',
+                            ru: 'Flipout',
+                            en: 'Flipout',
+                            titleRu: '2–4-max · авто-олл-ин без баунти',
+                            titleEn: '2–4-max · auto all-in without bounty',
+                            stages: ['flipout'] as BattleRoyaleStage[],
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const isActive =
+                          opt.stages.length === brStages.length &&
+                          opt.stages.every((s) => brStages.includes(s));
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                            data-testid={`global-br-stage-chip-${opt.key}`}
+                            aria-pressed={isActive}
+                            title={tr(opt.titleRu, opt.titleEn)}
+                            onClick={() => setBrStages([...opt.stages])}
+                          >
+                            {tr(opt.ru, opt.en)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button
                     type="button"
@@ -3072,6 +3358,7 @@ export const App: React.FC = () => {
         initialBuyinMinUsd={buyinMinUsd}
         initialBuyinMaxUsd={buyinMaxUsd}
         initialOnlyUnknownBuyin={onlyUnknownBuyin}
+        initialExtraFilter={activeFilter}
         mttFamilyFormats={mttFamilyFormats.map((gf) => gf.game_format as GameFormat)}
         onNotify={notify}
       />

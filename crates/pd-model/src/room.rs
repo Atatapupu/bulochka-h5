@@ -293,6 +293,53 @@ impl GameFormat {
     }
 }
 
+/// Canonical Battle Royale stage derived from table geometry (`table_max`).
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BattleRoyaleStage {
+    Rush = 1,
+    Flipout = 2,
+    MysteryFt = 3,
+}
+
+impl BattleRoyaleStage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rush => "rush",
+            Self::Flipout => "flipout",
+            Self::MysteryFt => "mystery_ft",
+        }
+    }
+
+    pub const fn bit(self) -> u8 {
+        1u8 << (self as u8)
+    }
+
+    pub const fn has_bounty(self) -> bool {
+        matches!(self, Self::MysteryFt)
+    }
+
+    pub const fn from_table_max(table_max: u8) -> Self {
+        if table_max >= 6 {
+            Self::MysteryFt
+        } else if table_max == 5 {
+            Self::Rush
+        } else {
+            Self::Flipout
+        }
+    }
+
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Rush),
+            2 => Some(Self::Flipout),
+            3 => Some(Self::MysteryFt),
+            _ => None,
+        }
+    }
+}
+
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Serialize, Deserialize)]
 pub enum Currency {
