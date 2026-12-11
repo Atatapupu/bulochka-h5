@@ -682,7 +682,7 @@ impl<'a> CardOverlayView<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct CachedLiveCounts {
     live_hands: u64,
     tombstoned_hands: u64,
@@ -703,6 +703,8 @@ pub struct Database {
     dedup: DedupStore,
     segments: Vec<SegmentReader>,
     segment_idx_by_id: HashMap<u32, usize>,
+    /// Last UID of each segment in manifest order. Absent if ranges overlap or are unordered.
+    segment_uid_ends: Option<Vec<u64>>,
     tombstoned_uploads: HashSet<u32>,
     /// Lazy per-room cache (`room_id -> (player_name -> player_id)`), populated on first write chunk.
     player_cache: Option<HashMap<u8, FastStrMap<u64>>>,
@@ -717,7 +719,7 @@ pub struct Database {
     /// Cached database byte size on disk (`DISK_BYTES_UNSET` when uncomputed or invalidated after mutations).
     cached_disk_bytes: AtomicU64,
     /// Cached live hand/event/timestamp totals across active segments (invalidated on commit/rollback/compaction).
-    live_counts: RwLock<Option<CachedLiveCounts>>,
+    live_counts: OnceLock<CachedLiveCounts>,
     /// Preserves `manifest.summary_dirty` across incremental uploads on >1M-hand DBs until full rebuild.
     summary_dirty_on_open: bool,
     /// Exclusive OS advisory lock held for the lifetime of writable `.pddb` handles (FFI-103).
@@ -1078,11 +1080,6 @@ impl Database {
             opened
         };
 
-        let mut segment_idx_by_id = HashMap::with_capacity(segments.len());
-        for (idx, seg) in segments.iter().enumerate() {
-            segment_idx_by_id.insert(seg.segment_id(), idx);
-        }
-
         let summary_dirty_on_open = manifest.summary_dirty;
         let mut db = Self {
             root: root.to_path_buf(),
@@ -1091,7 +1088,8 @@ impl Database {
             meta,
             dedup,
             segments,
-            segment_idx_by_id,
+            segment_idx_by_id: HashMap::new(),
+            segment_uid_ends: None,
             tombstoned_uploads,
             player_cache: None,
             player_by_id: OnceLock::new(),
@@ -1099,10 +1097,11 @@ impl Database {
             active_uploads: HashMap::new(),
             quarantine_seen: None,
             cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
-            live_counts: RwLock::new(None),
+            live_counts: OnceLock::new(),
             summary_dirty_on_open,
             _write_lock,
         };
+        db.rebuild_segment_idx_map();
 
         // Auto-backfill `player_summary` when opening an older v1 DB or recovering from an interrupted import.
         // NEVER run a synchronous full-DB rebuild inside `open` for databases > 1M hands (a 270M-hand DB
@@ -1123,12 +1122,11 @@ impl Database {
         Ok(db)
     }
 
-    fn live_counts_snapshot(&self) -> CachedLiveCounts {
-        if let Ok(guard) = self.live_counts.read() {
-            if let Some(ref cached) = *guard {
-                return cached.clone();
-            }
-        }
+    fn live_counts_snapshot(&self) -> &CachedLiveCounts {
+        self.live_counts.get_or_init(|| self.compute_live_counts())
+    }
+
+    fn compute_live_counts(&self) -> CachedLiveCounts {
         let has_tombstones = !self.tombstoned_uploads.is_empty();
         let all_segments_live = !has_tombstones;
         let mut live_hands = 0u64;
@@ -1177,7 +1175,7 @@ impl Database {
             }
         }
 
-        let snapshot = CachedLiveCounts {
+        CachedLiveCounts {
             live_hands,
             tombstoned_hands,
             live_events,
@@ -1186,11 +1184,7 @@ impl Database {
             max_ts,
             all_segments_live,
             guaranteed_live_segments,
-        };
-        if let Ok(mut guard) = self.live_counts.write() {
-            *guard = Some(snapshot.clone());
         }
-        snapshot
     }
 
     /// Cached O(1) live hand count from segment headers (recomputed only on commit/rollback/compaction).
@@ -1210,7 +1204,7 @@ impl Database {
         let counts = self.live_counts_snapshot();
         Ok(self.dedup.read_handle(
             counts.all_segments_live,
-            counts.guaranteed_live_segments,
+            counts.guaranteed_live_segments.clone(),
         ))
     }
 
@@ -1448,7 +1442,15 @@ impl Database {
         if misses.is_empty() {
             return out;
         }
-        let fetched = self.meta.get_players_batch(&misses).unwrap_or_default();
+        let Ok(fetched) = self.meta.get_players_batch(&misses) else {
+            // A single malformed row must not negative-cache all the other names.
+            for pid in misses {
+                if let Some(label) = self.player_name_owned(pid) {
+                    out.insert(pid, label);
+                }
+            }
+            return out;
+        };
         let mut fetched_map: HashMap<u64, (u8, String)> = HashMap::with_capacity(fetched.len());
         for p in fetched {
             out.insert(p.player_id, (Room::from_u8(p.room_id), p.name.clone()));
@@ -1581,12 +1583,17 @@ impl Database {
         }
     }
 
-    /// O(log S + log H) binary search for a live hand's location by monotonic `hand_uid`,
-    /// eliminating the duplicate `by_hand_uid` HashMap (~50% RAM reduction on 10M–100M+ hand DBs).
+    /// Locate a UID in O(log S) for ordered segments, plus O(log H) for sparse, compacted hands.
+    /// Callers check tombstones after the lookup, preserving the last matching segment's priority.
     fn find_hand_location_by_uid(&self, hand_uid: u64) -> Option<HandLocation> {
-        // Segments are usually appended with monotonically increasing hand_uids; check cached RAM range
-        // first without touching any `hands.bin` mmap page across non-matching segments.
-        for seg in self.segments.iter().rev() {
+        let candidates = if let Some(ends) = &self.segment_uid_ends {
+            let idx = ends.partition_point(|&end| end < hand_uid);
+            std::slice::from_ref(self.segments.get(idx)?)
+        } else {
+            // Keep reverse manifest order for legacy, unordered or overlapping ranges.
+            self.segments.as_slice()
+        };
+        for seg in candidates.iter().rev() {
             let Some((first_uid, last_uid)) = seg.hand_uid_range() else {
                 continue;
             };
@@ -1594,14 +1601,23 @@ impl Database {
                 continue;
             }
             let hands = seg.hands();
-            if let Ok(local_idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
-                return Some(HandLocation {
-                    hand_uid,
-                    segment_id: seg.segment_id(),
-                    local_idx: local_idx as u32,
-                    exposed_mask: UNKNOWN_EXPOSED_MASK,
-                });
-            }
+            // Fresh uploads have consecutive UIDs. Verify the candidate before trusting the offset.
+            let dense_idx = (hand_uid - first_uid) as usize;
+            let local_idx = if last_uid - first_uid == (hands.len() - 1) as u64
+                && hands.get(dense_idx).is_some_and(|h| h.hand_uid == hand_uid)
+            {
+                dense_idx
+            } else if let Ok(idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
+                idx
+            } else {
+                continue;
+            };
+            return Some(HandLocation {
+                hand_uid,
+                segment_id: seg.segment_id(),
+                local_idx: local_idx as u32,
+                exposed_mask: UNKNOWN_EXPOSED_MASK,
+            });
         }
         None
     }
@@ -2257,8 +2273,8 @@ impl Database {
         if let (Some(seg_id), Some(reader)) = (new_segment_id, new_reader) {
             self.manifest.active_segments.push(seg_id);
             let idx = self.segments.len();
-            self.segment_idx_by_id.insert(seg_id, idx);
             self.segments.push(reader);
+            self.index_segment(idx);
         }
         if has_new_seg || dirty_changed {
             self.manifest.updated_at = now_unix_secs();
@@ -3104,13 +3120,15 @@ impl Database {
         }
 
         if !fallback_uids.is_empty() {
+            // This subsequence of target_uids is sorted. Probe only IDs within each range,
+            // even when missing files or out-of-order segments force a fallback scan.
             for idx in 0..seg_count {
                 if let Some((min_u, max_u)) = probe_bounds(idx) {
-                    let sid = seg_ids[idx];
-                    for &uid in &fallback_uids {
-                        if uid >= min_u && uid <= max_u {
-                            seg_to_uids.entry(sid).or_default().push(uid);
-                        }
+                    let start = fallback_uids.partition_point(|&uid| uid < min_u);
+                    let end = fallback_uids.partition_point(|&uid| uid <= max_u);
+                    if start < end {
+                        seg_to_uids.entry(seg_ids[idx]).or_default()
+                            .extend_from_slice(&fallback_uids[start..end]);
                     }
                 }
             }
@@ -3916,12 +3934,8 @@ impl Database {
         // `manifest.json` now references the compacted segments; swap live readers immediately and
         // release old Windows mmap handles before finalizing dedup indices or cleaning old dirs.
         let new_readers = std::mem::take(&mut batch.new_readers);
-        let mut new_idx_map = HashMap::with_capacity(new_readers.len());
-        for (idx, r) in new_readers.iter().enumerate() {
-            new_idx_map.insert(r.segment_id(), idx);
-        }
         let old_segments = std::mem::replace(&mut self.segments, new_readers);
-        self.segment_idx_by_id = new_idx_map;
+        self.rebuild_segment_idx_map();
         drop(old_segments);
         self.invalidate_disk_bytes_cache();
 
@@ -4553,10 +4567,27 @@ impl Database {
     }
 
     #[inline]
+    fn index_segment(&mut self, idx: usize) {
+        let seg = &self.segments[idx];
+        self.segment_idx_by_id.insert(seg.segment_id(), idx);
+        if let Some(ends) = &mut self.segment_uid_ends {
+            match seg.hand_uid_range() {
+                Some((first, last)) if first <= last && ends.last().is_none_or(|&prev| prev < first) => {
+                    ends.push(last);
+                }
+                _ => self.segment_uid_ends = None,
+            }
+        }
+    }
+
     fn rebuild_segment_idx_map(&mut self) {
         self.segment_idx_by_id.clear();
-        for (idx, seg) in self.segments.iter().enumerate() {
-            self.segment_idx_by_id.insert(seg.segment_id(), idx);
+        self.segment_idx_by_id.reserve(self.segments.len());
+        let ends = self.segment_uid_ends.get_or_insert_with(Vec::new);
+        ends.clear();
+        ends.reserve(self.segments.len());
+        for idx in 0..self.segments.len() {
+            self.index_segment(idx);
         }
     }
 
@@ -4591,12 +4622,10 @@ impl Database {
         computed
     }
 
-    fn invalidate_disk_bytes_cache(&self) {
+    fn invalidate_disk_bytes_cache(&mut self) {
         self.cached_disk_bytes
             .store(DISK_BYTES_UNSET, Ordering::Relaxed);
-        if let Ok(mut lc) = self.live_counts.write() {
-            *lc = None;
-        }
+        self.live_counts.take();
     }
 
     fn estimate_disk_bytes_fast(&self) -> u64 {
@@ -4788,9 +4817,9 @@ impl Database {
         if !self.active_uploads.is_empty() {
             let req_set: HashSet<u64> = player_ids.iter().copied().collect();
             for handle in self.active_uploads.values() {
-                for (&pid, d) in &handle.pending_summary_deltas {
-                    if d.hands == 0 || !req_set.contains(&pid) {
-                        continue;
+                let mut apply = |pid, d: &PlayerSummaryDelta| {
+                    if d.hands == 0 {
+                        return;
                     }
                     let rec = map.entry(pid).or_insert(PlayerSummaryRecord {
                         player_id: pid,
@@ -4808,6 +4837,22 @@ impl Database {
                     rec.won_sd_count = (rec.won_sd_count as i64 + d.won_sd_count).max(0) as u64;
                     rec.net_bb_sum += d.net_bb_sum;
                     rec.ev_bb_sum += d.ev_bb_sum;
+                };
+                // Intersect on the smaller side. A short selection during a large
+                // import must not rescan every pending player for each batch.
+                let pending = &handle.pending_summary_deltas;
+                if req_set.len() < pending.len() {
+                    for &pid in &req_set {
+                        if let Some(d) = pending.get(&pid) {
+                            apply(pid, d);
+                        }
+                    }
+                } else {
+                    for (&pid, d) in pending {
+                        if req_set.contains(&pid) {
+                            apply(pid, d);
+                        }
+                    }
                 }
             }
             map.retain(|_, r| r.hands > 0);
@@ -6511,6 +6556,11 @@ mod tests {
         assert_eq!(comp.overlays_kept, 1);
         assert_eq!(comp.overlays_purged, 0);
 
+        // The compacted segment spans 1..=4, with UID 3 permanently removed.
+        assert_eq!(db.hand_timestamp_utc_by_uid(2), Some(1_700_002_000));
+        assert_eq!(db.hand_timestamp_utc_by_uid(3), None);
+        assert_eq!(db.hand_timestamp_utc_by_uid(4), Some(1_700_004_000));
+
         assert!(!tmp.path().join("segments").join("seg_000001").exists());
         assert!(!tmp.path().join("segments").join("seg_000002").exists());
         assert!(!tmp.path().join("segments").join("seg_000003").exists());
@@ -7466,6 +7516,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(db.get_player_summary(new_fish).unwrap().unwrap().hands, 1);
+
+        for selection in [vec![hero_id, hero_id], vec![hero_id, new_fish, u64::MAX]] {
+            let batch = db.get_player_summaries_batch(&selection).unwrap();
+            for pid in selection {
+                assert_eq!(batch.get(&pid).copied(), db.get_player_summary(pid).unwrap());
+            }
+            assert!(!batch.contains_key(&charlie_id));
+        }
 
         let _ = db.cancel_streaming_upload(u2, true).unwrap();
         assert_eq!(db.get_player_summary(hero_id).unwrap().unwrap().hands, 500);
@@ -8693,6 +8751,16 @@ mod tests {
         let live_p3 = live3.players.iter().find(|p| p.seat_no == 1).unwrap();
         assert_eq!(hero_p3.hole_len, live_p3.hole_len);
         assert_eq!(hero_p3.hole_cards, live_p3.hole_cards);
+
+        // Reverse order forces UID 2 and 3 down the fallback path. Include misses and repeats.
+        let mut manifest = read_validated_manifest(&db_path).unwrap();
+        manifest.active_segments.reverse();
+        fs::write(db_path.join("manifest.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let rows = Database::extract_hands_from_inactive_db(&db_path, &[3, 0, 1, 2, 2, u64::MAX]).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[&1].raw_text, live1.raw_text);
+        assert_eq!(rows[&2].hand.timestamp_utc, 1_700_000_201);
+        assert_eq!(rows[&3].raw_text, live3.raw_text);
     }
 
     #[test]
@@ -9340,11 +9408,24 @@ mod tests {
         assert_eq!(db.segment_by_id(seg1_id).unwrap().segment_id(), seg1_id);
         assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
 
+        // A manifest can list older segments last. Lookup must still find both boundaries.
+        let uid1 = rep1.first_hand_uid.unwrap();
+        for _ in 0..2 {
+            db.segments.reverse();
+            db.rebuild_segment_idx_map();
+            assert_eq!(db.hand_timestamp_utc_by_uid(uid1), Some(1_796_600_100));
+            assert_eq!(db.hand_timestamp_utc_by_uid(uid2), Some(1_796_600_200));
+            assert!(!db.hand_uid_is_live(0));
+            assert!(!db.hand_uid_is_live(u64::MAX));
+        }
+
         // Simulate missing segment reader recovery path + rebuild_segment_idx_map
         let removed = db.segments.remove(0);
         drop(removed);
         db.rebuild_segment_idx_map();
         assert!(db.segment_by_id(seg1_id).is_none());
+        assert!(!db.hand_uid_is_live(uid1));
+        assert!(db.hand_uid_is_live(uid2));
         assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
         drop(db);
 
