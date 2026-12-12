@@ -695,6 +695,19 @@ fn collect_new_runs_since(
     Ok(out)
 }
 
+// Unix installations may only provide python3. Fall back only when spawning
+// fails with ENOENT. Never run an approved script twice after it has started.
+pub(crate) fn launch_python<T>(
+    mut spawn: impl FnMut(&str) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let first = spawn("python");
+    #[cfg(unix)]
+    if matches!(&first, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return spawn("python3");
+    }
+    first
+}
+
 async fn execute_python_research_script(
     state: &Arc<AppState>,
     script_path: PathBuf,
@@ -727,39 +740,39 @@ async fn execute_python_research_script(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     let t0 = Instant::now();
-    let mut cmd = tokio::process::Command::new("python");
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    cmd.kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd.arg(&script_path);
-    for a in &args {
-        cmd.arg(a);
-    }
-    cmd.env("POKERDESK_DB", &db_path);
-    if let Some(ref dll) = dll_opt {
-        cmd.env("POKERDESK_DLL", dll);
-    }
-    if let Some(ref sdk_dir) = sdk_dir_opt {
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let next_pp = match std::env::var("PYTHONPATH") {
-            Ok(existing) if !existing.trim().is_empty() => {
-                format!("{}{sep}{existing}", sdk_dir.display())
-            }
-            _ => sdk_dir.display().to_string(),
-        };
-        cmd.env("PYTHONPATH", next_pp);
-    }
-    cmd.env("PYTHONIOENCODING", "utf-8");
-
-    let child = cmd
-        .spawn()
-        .map_err(|e| ApiError::internal(format!("failed to spawn python: {e}")))?;
+    let child = launch_python(|executable| {
+        let mut cmd = tokio::process::Command::new(executable);
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        cmd.kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.arg(&script_path);
+        for a in &args {
+            cmd.arg(a);
+        }
+        cmd.env("POKERDESK_DB", &db_path);
+        if let Some(ref dll) = dll_opt {
+            cmd.env("POKERDESK_DLL", dll);
+        }
+        if let Some(ref sdk_dir) = sdk_dir_opt {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let next_pp = match std::env::var("PYTHONPATH") {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    format!("{}{sep}{existing}", sdk_dir.display())
+                }
+                _ => sdk_dir.display().to_string(),
+            };
+            cmd.env("PYTHONPATH", next_pp);
+        }
+        cmd.env("PYTHONIOENCODING", "utf-8");
+        cmd.spawn()
+    })
+    .map_err(|e| ApiError::internal(format!("failed to spawn python: {e}")))?;
     #[cfg(windows)]
     let _job_guard = child.id().and_then(WindowsJobGuard::attach_pid);
 
@@ -2557,6 +2570,33 @@ pub async fn query_pots_report_tournament_hands(
 #[cfg(test)]
 mod tests {
     use super::resolve_script_timeout_secs;
+
+    #[cfg(unix)]
+    #[test]
+    fn python3_is_used_only_if_the_first_executable_is_missing() {
+        use std::io::{Error, ErrorKind};
+        let mut names = Vec::new();
+        let value = super::launch_python(|exe| {
+            names.push(exe.to_owned());
+            match exe {
+                "python" => Err(Error::from(ErrorKind::NotFound)),
+                "python3" => Ok(42),
+                _ => unreachable!(),
+            }
+        });
+        assert_eq!(value.unwrap(), 42);
+        assert_eq!(names, ["python", "python3"]);
+
+        for result in [Ok(true), Ok(false), Err(ErrorKind::PermissionDenied)] {
+            let mut calls = 0;
+            let outcome = super::launch_python(|_| {
+                calls += 1;
+                result.map_err(Error::from)
+            });
+            assert_eq!(outcome.map_err(|e| e.kind()), result);
+            assert_eq!(calls, 1);
+        }
+    }
 
     #[test]
     fn resolve_script_timeout_secs_uses_hour_default_and_four_hour_cap() {
