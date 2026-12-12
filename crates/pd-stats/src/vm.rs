@@ -2861,8 +2861,10 @@ impl CompiledPred {
                     bstack.push(pos_ok || straddle_ok);
                 }
                 PredOp::OpenerPosIn(mask) => {
+                    // The final opener is not known to a preflop decision before the first full raise.
+                    let before_open = ctx.dec.is_some_and(|d| d.street == Street::Preflop && d.n_bets == 0);
                     let op_pos = ctx.scratch.opener_pos();
-                    bstack.push(op_pos != 0 && (mask & (1u16 << (op_pos & 15))) != 0);
+                    bstack.push(!before_open && op_pos != 0 && (mask & (1u16 << (op_pos & 15))) != 0);
                 }
                 PredOp::AggrPosIn(mask) => {
                     let ap = ctx.dec.map_or(0, |d| d.aggr_pos);
@@ -8185,8 +8187,12 @@ fn scan_pred_replay_opts(pred: &Pred, scope: StatScope, opts: &mut ReplayOpts) {
             }
         }
         Pred::Not(p) => scan_pred_replay_opts(p, scope, opts),
-        Pred::OpenerPosIn(_)
-        | Pred::AggrPosIn(_)
+        Pred::OpenerPosIn(_) => {
+            opts.need_seat_positions = true;
+            // A hand-level opener may raise after the subject folds.
+            opts.need_after_hero_fold |= scope == StatScope::Hand;
+        }
+        Pred::AggrPosIn(_)
         | Pred::OppPosIn(_)
         | Pred::IsIpAll
         | Pred::IsOopAll
@@ -8821,6 +8827,9 @@ impl CompiledBatch {
             || (self.needs_replay
                 && hand.board_lens[0] >= self.replay_min_board_len
                 && (self.replay_pos_mask == u16::MAX
+                    // A position mismatch rules out decisions, not a hand stat's
+                    // investment on entry to a street being replayed in this batch.
+                    || (!self.hand_hot.is_empty() && self.replay_opts.max_street > 0 && hand.board_lens[0] >= 3)
                     || self.replay_pos_mask & (1u16 << (canonical_hero_position(hand, player) & 15)) != 0)
                 && (player.preflop_flags & self.replay_req_pf_flags) == self.replay_req_pf_flags)
     }

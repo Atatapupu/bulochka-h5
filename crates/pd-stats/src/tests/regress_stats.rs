@@ -447,6 +447,88 @@ fn preflop_position(id: &str, opp: Pred) -> PlainStatDef {
 }
 
 #[test]
+fn audit_position_filter_preserves_raw_hand_street_ev() {
+    with_hands(vec![raised_pot("position-ev", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
+        let mut reg = canonical_pack();
+        let q = QueryFilter::default();
+        let subject = Subject::player(hero);
+        for (id, pos, expected) in [("FLOP_BB", Position::Bb, 0), ("FLOP_BTN", Position::Btn, 1)] {
+            let def = PlainStatDef::freq(
+                id, StatScope::Flop, Pred::HeroPosIn(pos_bit(pos)), Pred::True, "",
+            );
+            let decisions = vm::CompiledBatch::compile(std::slice::from_ref(&def));
+            let seg = &db.segments()[0];
+            let player = seg.player_hands_slice(hero)[0];
+            assert_eq!(
+                decisions.hand_needs_replay_for_hand(&seg.hands()[0], &player, &q.compile(&subject)),
+                expected == 1,
+            );
+            reg.register_plain(def);
+            let ids = ["HANDS", id];
+            let single = StatEngine::compute(db, &reg, &subject, &q, &ids).unwrap();
+            let multi = StatEngine::compute_per_player(db, &reg, &q, &ids, 0, None).unwrap();
+            for values in [&single, &multi[&hero]] {
+                assert_eq!(values[id].opps, expected);
+                assert_eq!(values["HANDS"].ev_from_street_bb_total[..2], [2.5, 4.5], "{id}");
+            }
+        }
+    });
+}
+
+#[test]
+fn audit_opener_after_fold_is_visible_to_the_hand_but_not_the_earlier_decision() {
+    let bb = UNIT_SCALE;
+    let hand = mk_hand(
+        "late-open",
+        1_700_000_202,
+        Room::PokerStars,
+        GameFormat::Cash,
+        bb,
+        vec![
+            seat(1, "Button", 80 * bb, ""),
+            seat(2, "SB", 10 * bb, ""),
+            seat(3, "BB", 20 * bb, ""),
+            seat(4, "Hero", 50 * bb, "7h 2d"),
+        ],
+        vec![
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+            RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+            raise_ev(1, Street::Preflop, 2 * bb),
+            RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+            RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, bb),
+            RawEvent::simple(1, Street::Preflop, ActionKind::Collect, 5 * bb / 2),
+        ],
+        "",
+        0,
+    );
+    with_hands(vec![hand], |db, hero| {
+        let mut reg = StatRegistry::new();
+        for (id, scope) in [("WHOLE", StatScope::Hand), ("FACING", StatScope::Preflop)] {
+            reg.register_plain(PlainStatDef::freq(
+                id, scope, Pred::OpenerPosIn(pos_bit(Position::Btn)), Pred::True, "",
+            ));
+        }
+        reg.register_plain(PlainStatDef::mean(
+            "DEPTH", StatScope::Hand, Pred::True, NumericField::StartingEffStackBb, 1.0, "",
+        ));
+        let q = QueryFilter::default();
+        for ids in [&["WHOLE"][..], &["WHOLE", "DEPTH"]] {
+            let result = StatEngine::compute(db, &reg, &Subject::player(hero), &q, ids).unwrap();
+            assert_eq!((result["WHOLE"].opps, result["WHOLE"].actions), (1, 1));
+        }
+        let sb = db.resolve_player_id(Room::PokerStars, "SB").unwrap().unwrap();
+        for (pid, expected) in [(hero, 0), (sb, 1)] {
+            for ids in [&["FACING"][..], &["FACING", "DEPTH"]] {
+                let result = StatEngine::compute(db, &reg, &Subject::player(pid), &q, ids).unwrap();
+                assert_eq!(result["FACING"].opps, expected, "{pid} {ids:?}");
+            }
+        }
+    });
+}
+
+#[test]
 fn position_replay_empty_intersections_never_match() {
     with_hands(vec![raised_pot("disjoint", UNIT_SCALE, GameFormat::Cash)], |db, hero| {
         let btn = Pred::HeroPosIn(pos_bit(Position::Btn));
