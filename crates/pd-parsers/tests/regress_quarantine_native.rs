@@ -62,6 +62,39 @@ Bravo collected [ $0.50 ]
 "#;
 
 #[test]
+fn native_888_heads_up_tournament_open_and_fold_with_sb_in_the_award() {
+    let hand = r#"***** 888poker Hand History for Game 880105 *****
+25/50 Blinds No Limit Holdem - *** 01 05 2026 12:00:00
+Tournament #8801 Free - Table #3 9 Max (Real Money)
+Seat 1 is the button
+Total number of players : 2
+Seat 1: Alpha ( 1000 )
+Seat 2: Bravo ( 1000 )
+Alpha posts small blind [25]
+Bravo posts big blind [50]
+** Dealing down cards **
+Dealt to Alpha [ Qs, 7c ]
+Alpha raises [100]
+Bravo folds
+** Summary **
+Alpha collected [ 125 ]
+"#;
+    verify(
+        hand,
+        Room::Poker888,
+        (1_750_000, 750_000, 1_000_000, 0),
+        &[500_000, -500_000],
+    );
+    rejects_payout(hand, "collected [ 125 ]", "collected [ 126 ]");
+    rejects_payout(hand, "Alpha collected", "Bravo collected");
+    let cash = hand
+        .replace("Tournament #8801 Free - Table #3", "Table Synthetic")
+        .replace("25/50 Blinds", "$25/$50 Blinds")
+        .replace("collected [ 125 ]", "collected [ 100 ]");
+    rejects_payout(&cash, "collected [ 100 ]", "collected [ 125 ]");
+}
+
+#[test]
 fn native_888_short_banner_uses_stakes_to_distinguish_party() {
     verify(
         SHORT_888,

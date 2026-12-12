@@ -725,6 +725,30 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 }
             }
         }
+    } else if format.is_tournament()
+        && active_seats.len() == 2
+        && let [sb, bb, raise, fold, refund, award] = events.as_mut_slice()
+        && sb.action == ActionKind::PostSb
+        && bb.action == ActionKind::PostBb
+        && raise.action == ActionKind::Raise
+        && fold.action == ActionKind::Fold
+        && refund.action == ActionKind::UncalledReturn
+        && award.action == ActionKind::Collect
+        && raise.street == Street::Preflop
+        && sb.actor_seat == raise.actor_seat
+        && bb.actor_seat == fold.actor_seat
+        && refund.actor_seat == sb.actor_seat
+        && award.actor_seat == sb.actor_seat
+        && raise.amount == net_pot
+        && refund.amount > sb.amount
+        && total_collected > net_pot
+        && total_collected - net_pot == sb.amount
+    {
+        // In a heads-up tournament open/fold, the v5050 history includes the
+        // posted SB in the award on top of the matched pot. The excess is
+        // neither a full refund nor rake. Require the exact betting line.
+        award.amount = net_pot;
+        total_collected = net_pot;
     }
 
     let rake_units = if net_pot > total_collected
