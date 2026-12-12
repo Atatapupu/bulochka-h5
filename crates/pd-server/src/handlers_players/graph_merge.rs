@@ -73,7 +73,7 @@ pub(super) fn merge_cluster<T: bytemuck::Pod>(
     for (end, &si) in indices.iter().enumerate() {
         let n = hands(si);
         if end > start && count.saturating_add(n) > budget {
-            batches.push(&indices[start..end]);
+            batches.push((&indices[start..end], count));
             start = end;
             count = 0;
         }
@@ -88,7 +88,19 @@ pub(super) fn merge_cluster<T: bytemuck::Pod>(
     if batches.is_empty() {
         return merge_runs(evaluate(indices)?, key, output, |_, _| Ok(()));
     }
-    batches.push(&indices[start..]);
+    batches.push((&indices[start..], count));
+
+    // Leave one batch in its original sorted vectors when the final merge
+    // can fit it alongside one decoded block per spooled run. Process it
+    // last so two complete batches are never resident at the same time.
+    let refill_rows = ((batches.len() - 1) as u64).saturating_mul(BLOCK_ROWS as u64);
+    let keep = batches
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, rows))| rows.saturating_add(refill_rows) <= budget)
+        .max_by_key(|(_, (_, rows))| *rows)
+        .map(|(i, _)| i);
+    let resident = keep.map(|i| batches.remove(i).0);
 
     // One anonymous spool per query, shared by all runs. Small filtered
     // results never touch disk. Only numeric deltas, no raw histories.
@@ -97,7 +109,7 @@ pub(super) fn merge_cluster<T: bytemuck::Pod>(
     let mut compressor = zstd::bulk::Compressor::new(1).map_err(io_error)?;
     let mut block = Vec::with_capacity(BLOCK_ROWS);
     let mut offset = 0;
-    for batch in batches {
+    for (batch, _) in batches {
         check_cancelled(cancel)?;
         let mut run = VecDeque::new();
         let mut flush = |rows: &mut Vec<T>| -> ApiResult<()> {
@@ -131,11 +143,18 @@ pub(super) fn merge_cluster<T: bytemuck::Pod>(
         }
     }
 
+    drop(block);
+    drop(compressor);
+    let mut runs = vec![Vec::new(); blocks.len()];
+    if let Some(batch) = resident {
+        check_cancelled(cancel)?;
+        runs.extend(evaluate(batch)?);
+    }
     let mut decoder = zstd::bulk::Decompressor::new().map_err(io_error)?;
     let mut data = Vec::new();
-    merge_runs(vec![Vec::new(); blocks.len()], key, output, |i, rows| {
+    merge_runs(runs, key, output, |i, rows| {
         check_cancelled(cancel)?;
-        if let Some((offset, len, count)) = blocks[i].pop_front() {
+        if let Some((offset, len, count)) = blocks.get_mut(i).and_then(VecDeque::pop_front) {
             spool.seek(SeekFrom::Start(offset)).map_err(io_error)?;
             data.resize(len, 0);
             spool.read_exact(&mut data).map_err(io_error)?;
@@ -180,6 +199,54 @@ mod tests {
                 assert_eq!(actual, expected);
             }
         }
+    }
+
+    #[test]
+    fn graph_merge_keeps_only_a_batch_that_fits_with_the_refill_buffers() {
+        use std::cell::RefCell;
+        // The two batches sum to more than the budget. The larger one can
+        // stay in memory only once there is space for a 1024-row refill.
+        for (budget, expected_order) in [(4_000, [0, 1]), (5_000, [1, 0])] {
+            let visits = RefCell::new(Vec::new());
+            let mut output = Vec::new();
+            merge_cluster(
+                &[0, 1],
+                |si| [3_900, 3_000][si],
+                budget,
+                |ids| {
+                    visits.borrow_mut().push(ids[0]);
+                    // One segment lost every row to the hand filter.
+                    Ok(vec![if ids[0] == 0 { vec![1u64, 3] } else { vec![] }])
+                },
+                |&n| (0, n),
+                |&n| output.push(n),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!(*visits.borrow(), expected_order);
+            assert_eq!(output, [1, 3]);
+        }
+    }
+
+    #[test]
+    fn graph_merge_interleaves_resident_segments_with_multiple_refills() {
+        let mut output = Vec::new();
+        merge_cluster(
+            &[0, 1, 2],
+            |_| 2_000,
+            5_100,
+            |ids| {
+                Ok(ids
+                    .iter()
+                    .map(|&id| (0..2_000u64).map(|j| 3 * j + id as u64).collect())
+                    .collect())
+            },
+            |&n| ((n / 3) as i64, n),
+            |&n| output.push(n),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(output.into_iter().eq(0..6_000));
     }
 
     #[test]
