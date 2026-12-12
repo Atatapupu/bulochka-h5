@@ -2098,6 +2098,15 @@ impl Pred {
 // Flat Bytecode Representation (Zero heap pointer chasing per hand!)
 // ============================================================================
 
+#[inline]
+fn arithmetic_ratio(numerator: f64, denominator: f64) -> f64 {
+    if denominator == 0.0 {
+        f64::NAN
+    } else {
+        numerator / denominator
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 enum ArithOp {
     PushConst(f64),
@@ -2673,6 +2682,9 @@ impl CompiledPred {
         match ops {
             [ArithOp::PushField(f)] => return ctx.read_field(*f),
             [ArithOp::PushConst(v)] => return *v,
+            [ArithOp::PushField(a), ArithOp::PushField(b), ArithOp::Div] => {
+                return arithmetic_ratio(ctx.read_field(*a), ctx.read_field(*b));
+            }
             _ => {}
         }
         let mut stack = SmallF64Stack::new();
@@ -2711,7 +2723,7 @@ impl CompiledPred {
                 ArithOp::Div => {
                     let rhs = stack.pop();
                     if let Some(top) = stack.last_mut() {
-                        *top = if rhs == 0.0 { f64::NAN } else { *top / rhs };
+                        *top = arithmetic_ratio(*top, rhs);
                     }
                 }
                 ArithOp::Min => {
@@ -7465,36 +7477,43 @@ struct HotDecisionSlot {
 const _: () = assert!(std::mem::size_of::<HotDecisionSlot>() == 16);
 const DECISION_PAGE_LEN: usize = u16::MAX as usize + 1;
 
-/// Necessary (never sufficient) stack interval for a group of stat slots.
-/// Only use direct conjuncts. Bounds inside OR, NOT, or an arithmetic expression
-/// must still be interpreted by the VM. Store exact f64 bits for the group key.
+/// Necessary (never sufficient) numeric interval shared by a group of stats.
+/// Only inspect direct conjuncts. OR, NOT and more complex expressions still
+/// run through the VM. Both bounds must apply to exactly the same expression.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct StackBand {
+struct NumericBand {
     field: NumericField,
+    divisor: Option<NumericField>,
     low_bits: u64,
     high_bits: u64,
 }
 
-impl StackBand {
+impl NumericBand {
     fn from_opp(pred: &Pred) -> Option<Self> {
         let Pred::And(terms) = pred else { return None };
-        let mut bound_field = None;
+        let mut expression = None;
         let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
         for term in terms {
             let Pred::ArithCmp {
-                lhs: ArithExpr::Field(field),
+                lhs,
                 op: op @ (CmpOp::Ge | CmpOp::Le),
                 rhs: ArithExpr::Const(limit),
-            } = term else { continue };
-            if !matches!(field, NumericField::OwnStackBb | NumericField::EffTotalStreetStackBb
-                | NumericField::EffStackAtDecisionBb | NumericField::StartingStackBb
-                | NumericField::StartingEffStackBb | NumericField::PairwiseEffStackBb
-                | NumericField::EffStackVpipedBb)
-                || !limit.is_finite() || bound_field.is_some_and(|f| f != *field)
-            {
+            } = term
+            else {
+                continue;
+            };
+            let candidate = match lhs {
+                ArithExpr::Field(f) => (*f, None),
+                ArithExpr::Div(a, b) => match (&**a, &**b) {
+                    (ArithExpr::Field(a), ArithExpr::Field(b)) => (*a, Some(*b)),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            if !limit.is_finite() || expression.is_some_and(|e| e != candidate) {
                 continue;
             }
-            bound_field = Some(*field);
+            expression = Some(candidate);
             match op {
                 CmpOp::Ge => low = low.max(*limit),
                 _ => high = high.min(*limit),
@@ -7503,12 +7522,21 @@ impl StackBand {
         if !low.is_finite() || !high.is_finite() {
             return None;
         }
-        Some(Self { field: bound_field?, low_bits: low.to_bits(), high_bits: high.to_bits() })
+        let (field, divisor) = expression?;
+        Some(Self {
+            field,
+            divisor,
+            low_bits: low.to_bits(),
+            high_bits: high.to_bits(),
+        })
     }
 
     #[inline]
     fn matches(self, view: &EvalView<'_>) -> bool {
-        let value = view.read_field(self.field);
+        let mut value = view.read_field(self.field);
+        if let Some(divisor) = self.divisor {
+            value = arithmetic_ratio(value, view.read_field(divisor));
+        }
         value >= f64::from_bits(self.low_bits) && value <= f64::from_bits(self.high_bits)
     }
 }
@@ -7517,7 +7545,7 @@ struct DecisionGroup {
     // Keep the hot entry at 16 bytes. Its slot is relative to this page,
     // even when a popup and its expression dependencies exceed 65,536 stats.
     slot_base: usize,
-    band: Option<StackBand>,
+    band: Option<NumericBand>,
     slots: Vec<HotDecisionSlot>,
 }
 
@@ -7528,20 +7556,39 @@ impl DecisionGroup {
         groups: &mut Vec<Self>,
         slot_base: usize,
         slots: Vec<HotDecisionSlot>,
-        bands: &[Option<StackBand>],
+        bands: &[Option<NumericBand>],
     ) {
         if slots.is_empty() {
             return;
         }
         if slots.len() < 16 || !slots.iter().any(|h| bands[h.slot as usize].is_some()) {
-            groups.push(Self { slot_base, band: None, slots });
+            groups.push(Self {
+                slot_base,
+                band: None,
+                slots,
+            });
             return;
+        }
+        // Keep one-off ranges in the ordinary list. A high-cardinality set
+        // should not allocate a Vec and re-evaluate the range for every stat.
+        let mut repeated = HashMap::new();
+        for slot in &slots {
+            if let Some(band) = bands[slot.slot as usize] {
+                repeated
+                    .entry(band)
+                    .and_modify(|again| *again = true)
+                    .or_insert(false);
+            }
         }
         let mut indices = HashMap::new();
         for slot in slots {
-            let band = bands[slot.slot as usize];
+            let band = bands[slot.slot as usize].filter(|b| repeated[b]);
             let i = *indices.entry(band).or_insert_with(|| {
-                groups.push(Self { slot_base, band, slots: Vec::new() });
+                groups.push(Self {
+                    slot_base,
+                    band,
+                    slots: Vec::new(),
+                });
                 groups.len() - 1
             });
             groups[i].slots.push(slot);
@@ -8705,7 +8752,7 @@ impl CompiledBatch {
                 let base = slot - slot % DECISION_PAGE_LEN;
                 let bands: Vec<_> = defs[base..=slot]
                     .iter()
-                    .map(|def| StackBand::from_opp(&def.opp))
+                    .map(|def| NumericBand::from_opp(&def.opp))
                     .collect();
                 let pending = street_pos_hot.iter_mut().flatten().flatten();
                 for (dest, slots) in groups.iter_mut().flatten().flatten().zip(pending) {

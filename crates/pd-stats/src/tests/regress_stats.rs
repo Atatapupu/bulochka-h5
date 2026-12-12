@@ -553,8 +553,12 @@ fn stack_bands_match_individual_predicates_on_edges_and_inside_boolean_expressio
                 for pred in [
                     band.clone(),
                     Pred::not(band.clone()),
-                    Pred::or(vec![band.clone(), Pred::True]),
-                    Pred::and(vec![band, Pred::False]),
+                    Pred::or(vec![band, Pred::True]),
+                    Pred::and(vec![
+                        Pred::cmp_field(field, CmpOp::Ge, low),
+                        Pred::cmp_field(field, CmpOp::Le, high),
+                        Pred::False,
+                    ]),
                 ] {
                     defs.push(preflop_position(&format!("S{}", defs.len()), pred));
                 }
@@ -572,6 +576,69 @@ fn stack_bands_match_individual_predicates_on_edges_and_inside_boolean_expressio
             assert_eq!(*actual, plain[0], "{}", def.id);
         }
     });
+}
+
+#[test]
+fn repeated_numeric_bands_preserve_ratio_boundaries_and_zero_division() {
+    use ArithExpr::{Const, Div, Field};
+    use NumericField::{AnteBb, PotBeforeBb, StreetInitialSpr, ToCallBb};
+    with_hands(
+        vec![raised_pot("ratio", 100 * UNIT_SCALE, GameFormat::Mtt)],
+        |db, hero| {
+            let compare = |den, op, limit| Pred::ArithCmp {
+                lhs: Div(Box::new(Field(ToCallBb)), Box::new(Field(den))),
+                op,
+                rhs: Const(limit),
+            };
+            // Hero faces 1 bb into 1.5 bb. The ante is zero.
+            let edge = 1.0 / 1.5;
+            let ratio = |den, high| {
+                Pred::and(vec![
+                    compare(den, CmpOp::Ge, 0.0),
+                    compare(den, CmpOp::Le, high),
+                ])
+            };
+            let zero = ratio(AnteBb, 2.0);
+            let cases = [
+                (ratio(PotBeforeBb, edge), 1),
+                (ratio(PotBeforeBb, edge - 1e-8), 0),
+                (zero.clone(), 0),
+                (Pred::not(zero.clone()), 1),
+                (Pred::or(vec![zero, Pred::True]), 1),
+                (
+                    Pred::and(vec![
+                        Pred::cmp_field(StreetInitialSpr, CmpOp::Ge, 10.0),
+                        Pred::cmp_field(StreetInitialSpr, CmpOp::Le, 10.0),
+                    ]),
+                    1,
+                ),
+                (
+                    Pred::and(vec![
+                        compare(PotBeforeBb, CmpOp::Ge, 0.1),
+                        compare(AnteBb, CmpOp::Le, 1.0),
+                    ]),
+                    0,
+                ),
+            ];
+            let defs: Vec<_> = cases
+                .iter()
+                .cycle()
+                .take(32)
+                .enumerate()
+                .map(|(i, (p, _))| preflop_position(&format!("R{i}"), p.clone()))
+                .collect();
+            let subject = Subject::player(hero);
+            let q = QueryFilter::default();
+            let results = StatEngine::compute_plain_defs(db, &subject, &q, &defs).unwrap();
+            for (i, (def, value)) in defs.iter().zip(results).enumerate() {
+                let plain =
+                    StatEngine::compute_plain_defs(db, &subject, &q, std::slice::from_ref(def))
+                        .unwrap();
+                assert_eq!(value, plain[0], "{}", def.id);
+                assert_eq!(value.opps, cases[i % cases.len()].1, "{}", def.id);
+            }
+        },
+    );
 }
 
 #[test]
