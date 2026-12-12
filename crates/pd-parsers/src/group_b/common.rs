@@ -477,10 +477,20 @@ pub fn match_player_prefix<'a>(
     line: &'a str,
     names_by_len_desc: &[(String, u8)],
 ) -> Option<(u8, &'a str)> {
+    match_player_prefix_if(line, names_by_len_desc, |_| true)
+}
+
+fn match_player_prefix_if<'a>(
+    line: &'a str,
+    names_by_len_desc: &[(String, u8)],
+    valid_suffix: impl Fn(&str) -> bool,
+) -> Option<(u8, &'a str)> {
     for (name, seat_no) in names_by_len_desc {
         if let Some(rest) = line.strip_prefix(name.as_str()) {
             // Ensure boundary: next char is space, ':', or end of line
-            if rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace) {
+            if (rest.is_empty() || rest.starts_with(':') || rest.starts_with(char::is_whitespace))
+                && valid_suffix(rest)
+            {
                 return Some((*seat_no, rest));
             }
         }
@@ -828,9 +838,13 @@ pub fn parse_ps_like_hand(
             continue;
         }
 
-        // Resolve the longest seated nickname *before* interpreting a colon.
-        // A player named "Sky: Nova" can share a table with "Sky".
-        if let Some((sno, rest)) = match_player_prefix(line, &raw_name_to_seat_no) {
+        // Match the longest name that leaves a valid PS delimiter. If "Nova"
+        // and "Nova:" are seated, "Nova: raises" belongs to the former and
+        // "Nova:: raises" to the latter. Payouts may omit the separator.
+        if let Some((sno, rest)) = match_player_prefix_if(line, &raw_name_to_seat_no, |tail| {
+            let tail = tail.trim_start();
+            tail.starts_with(':') || tail.starts_with("collected ") || tail.starts_with("cashed out")
+        }) {
             let rest = rest.trim_start();
             let colon_action = rest.strip_prefix(':').map(str::trim_start);
             let r = colon_action.unwrap_or(rest);

@@ -76,6 +76,26 @@ fn check(text: &str, room: Room, dead: i64) {
 }
 
 #[test]
+fn audit_colon_delimiter_cannot_hide_a_shorter_seated_name() {
+    // Nova: posts as "Nova:: posts", while Nova raises as "Nova: raises".
+    let text = CASH.replace("Sky", "Nova:");
+    for (prefix, room) in [
+        ("PPP_", Room::PPPoker),
+        ("VBET_", Room::VBet),
+        ("CGG_", Room::ClubGG),
+    ] {
+        let raw = text.replace("PPP_", prefix);
+        check(&raw, room, 0);
+        check(&raw.replace(": posts", ":\tposts").replace(": raises", ":\traises"), room, 0);
+        let bad = raw.replace("6.20", "7.20");
+        assert!(matches!(
+            parse_hand_auto(&bad).and_then(|r| canonicalize_and_verify(r, 1, 1)),
+            Err(QuarantineReason::ChipImbalance { .. })
+        ));
+    }
+}
+
+#[test]
 fn shared_name_prefix_does_not_move_actions_or_the_payout_to_another_seat() {
     check(&CASH.replace("Nova", "Sky: Nova"), Room::PPPoker, 0);
     let missing = CASH

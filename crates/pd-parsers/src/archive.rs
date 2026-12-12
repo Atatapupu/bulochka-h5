@@ -542,6 +542,18 @@ fn is_numeric_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
 }
 
+// "ROUND #7: folds" and "#7 · A collected ..." can be ordinary player
+// lines inside other rooms. A ClubGG title/round describes a table or game.
+fn looks_like_player_action(text: &str) -> bool {
+    text.split(|ch: char| ch == ':' || ch.is_whitespace()).any(|word| {
+        matches!(
+            word,
+            "posts" | "folds" | "checks" | "bets" | "calls" | "raises" | "shows" | "mucks"
+                | "collected" | "cashed" | "said,"
+        )
+    })
+}
+
 /// Check if a line starts a new text-format hand across all 10+ supported rooms.
 #[inline]
 fn detect_text_boundary(raw_line: &str) -> Option<(BoundaryKind, Option<&str>)> {
@@ -589,12 +601,16 @@ fn detect_text_boundary_hint(
     }
     // Native ClubGG exports can start at the title or directly at ROUND.
     if let Some(title) = line.strip_prefix('#')
-        && title.split_once('·').is_some_and(|(id, _)| is_numeric_id(id.trim()))
+        && let Some((id, table)) = title.split_once('·')
+        && is_numeric_id(id.trim())
+        && !looks_like_player_action(table)
     {
         return Some((BoundaryKind::ClubGgTitle, None));
     }
     if let Some(round) = line.strip_prefix("ROUND #")
-        && round.split_once(':').is_some_and(|(id, _)| is_numeric_id(id.trim()))
+        && let Some((id, game)) = round.split_once(':')
+        && is_numeric_id(id.trim())
+        && !looks_like_player_action(game)
     {
         return Some((BoundaryKind::ClubGgRound, None));
     }

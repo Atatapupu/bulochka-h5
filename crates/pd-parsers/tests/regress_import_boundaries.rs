@@ -37,6 +37,29 @@ Total pot:1.00 Rake:0.00 Pot Count:1
 Seat 2 Collects 1.00 from pot";
 
 #[test]
+fn audit_clubgg_like_names_are_not_hand_boundaries() {
+    for nick in ["ROUND #7", "#7 · A", "#7 · PLO5"] {
+        for player in ["Hero", "Opp"] {
+            let hand = HAND.replace(player, nick);
+            let input = format!("{hand}\n{CLUB_ROUND}\n{hand}");
+            let mut hands = Vec::new();
+            split_hands_and_summaries_stream(
+                input.as_bytes(),
+                |h| hands.push(h),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(hands, [hand.as_str(), CLUB_ROUND, hand.as_str()], "{nick} {player}");
+            let raw = parse_hand_auto(&hands[0]).unwrap();
+            assert_eq!(raw.room, Room::GGPoker);
+            assert_eq!(raw.room_hand_id, "TM12");
+            assert!(raw.seats.iter().any(|s| s.player_name == nick));
+            assert_eq!(canonicalize_and_verify(raw, 1, 1).unwrap().accounting.imbalance_units, 0);
+        }
+    }
+}
+
+#[test]
 fn native_clubgg_rounds_survive_streaming_with_or_without_the_preamble() {
     let mut expected = Vec::new();
     for (i, prefix) in [
