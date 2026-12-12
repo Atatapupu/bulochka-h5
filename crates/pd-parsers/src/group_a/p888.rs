@@ -181,7 +181,7 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 continue;
             }
             let line = line.trim();
-            if line.starts_with("Total pot") || line.starts_with("Rake") || line == "No rake" {
+            if line.starts_with("Total pot") || line.starts_with("Rake") || line.starts_with("No rake") {
                 // A player can be named "Rake". An empty result is not a fee or a muck.
                 if split_888_actor(line, &seats)
                     .is_some_and(|(_, tail)| tail == "did not collect anything")

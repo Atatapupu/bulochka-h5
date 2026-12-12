@@ -256,6 +256,22 @@ fn price_after_a_game_word_at_the_start_of_the_title_is_preserved() {
 }
 
 #[test]
+fn audit_gg_grouped_place_never_uses_another_players_payout() {
+    let text = "Tournament #99, Daily\n4th : Other, $500\n4,000th : Actual, $12.50\n\
+                You finished in 4,000th place.";
+    let result = parse_gg_tournament_summary(text).unwrap();
+    assert_eq!(result.hero_place, Some(4000));
+    assert_eq!(result.hero_name, "Actual");
+    assert_eq!(result.hero_prize_cents, Some(1250));
+
+    let hero = parse_gg_tournament_summary("Tournament #99, Daily\n4,000th : Hero, $12.50").unwrap();
+    assert_eq!(hero.hero_place, Some(4000));
+    let malformed = parse_gg_tournament_summary(&text.replace("4,000th", "4,00th")).unwrap();
+    assert_eq!(malformed.hero_place, None);
+    assert_eq!(malformed.hero_prize_cents, None);
+}
+
+#[test]
 fn gg_hero_result_without_the_finish_sentence_keeps_the_rank() {
     let summary = parse_gg_tournament_summary(
         "Tournament #99, Daily $11\nBuy-in: $11\n2nd : Hero, $115.50\n",

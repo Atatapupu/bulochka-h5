@@ -157,7 +157,8 @@ struct XmlGame {
 /// each with one or more `<game>` elements) into individual `RawParsedHand` results.
 pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReason>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // Trim the complete value, preserving spaces between text and CDATA.
+    reader.config_mut().trim_text(false);
     reader.config_mut().check_end_names = false;
 
     let mut results: Vec<Result<RawParsedHand, QuarantineReason>> = Vec::new();
@@ -168,6 +169,7 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
     let mut cur_game = XmlGame::default();
     let mut cur_round: Option<XmlRound> = None;
     let mut cur_tag = String::new();
+    let mut tag_text = String::new();
     let mut pending_cards: Option<XmlCards> = None;
     let mut session_gen_start: usize = 0;
     let mut game_start_byte: usize = 0;
@@ -284,6 +286,7 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                     }
                     _ => {
                         cur_tag = name;
+                        tag_text.clear();
                     }
                 }
             }
@@ -312,11 +315,18 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                     }
                 }
             }
-            Ok(Event::Text(ref e)) => {
-                let txt = e.unescape().map(|c| c.into_owned()).unwrap_or_default();
+            Ok(Event::Text(ref e)) if pending_cards.is_some() || !cur_tag.is_empty() => {
+                let txt = e.unescape().unwrap_or_default();
                 if let Some(ref mut pc) = pending_cards {
                     pc.text.push_str(&txt);
-                } else if in_session_general {
+                } else {
+                    tag_text.push_str(&txt);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let txt = tag_text.trim().to_owned();
+                tag_text.clear();
+                if in_session_general && !txt.is_empty() {
                     match cur_tag.as_str() {
                         "nickname" => session.nickname = txt,
                         "tournamentcode" => session.tournament_code = txt,
@@ -329,7 +339,7 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         "gametype" => session.game_type = txt,
                         _ => {}
                     }
-                } else if in_game_general {
+                } else if in_game_general && !txt.is_empty() {
                     match cur_tag.as_str() {
                         "startdate" => cur_game.startdate = txt,
                         "smallblind" => {
@@ -363,8 +373,6 @@ pub fn parse_xml_session(xml: &str) -> Vec<Result<RawParsedHand, QuarantineReaso
                         _ => {}
                     }
                 }
-            }
-            Ok(Event::End(ref e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
                 match name.as_str() {
                     "general" => {

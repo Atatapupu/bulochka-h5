@@ -309,6 +309,27 @@ const IPOKER: &str = r#"<session sessioncode="8804">
 "#;
 
 #[test]
+fn audit_ipoker_mixed_xml_and_cdata_keep_the_complete_nickname() {
+    for (nickname, attr, expected) in [
+        ("A<![CDATA[&B]]>", "A&amp;B", "A&B"),
+        ("<![CDATA[A]]>&amp;B", "A&amp;B", "A&B"),
+        ("A<![CDATA[&amp;]]>B", "A&amp;amp;B", "A&amp;B"),
+        ("A <![CDATA[&]]> B", "A &amp; B", "A & B"),
+    ] {
+        let xml = IPOKER
+            .replace("A&amp;B", attr)
+            .replace("<![CDATA[A&B]]>", nickname)
+            .replace("Bravo", "&amp;B");
+        let raw = parse_hand_auto(&xml).unwrap();
+        assert_eq!(raw.seats[0].player_name, expected);
+        assert!(raw.seats[0].is_hero, "{nickname}");
+        assert!(!raw.seats[1].is_hero, "{nickname}");
+        assert_eq!(raw.seats[0].hole_cards.len, 2);
+        canonicalize_and_verify(raw, 1, 1).unwrap();
+    }
+}
+
+#[test]
 fn native_ipoker_cdata_preserves_timestamp_nickname_and_cards() {
     let hand = verify(
         IPOKER,
@@ -450,6 +471,19 @@ fn native_888_never_balances_an_ambiguous_or_excessive_award() {
         (80_000, 20_000, 57_000, 3000),
         &[-1500, -1500],
     );
+}
+
+#[test]
+fn audit_888_no_rake_checks_both_fields_in_either_order() {
+    for summary in ["No rake | Total pot $6", "Total pot $6 | No rake"] {
+        assert!(matches!(
+            parse_hand_auto(&format!("{ALL_IN_888}{summary}\n")),
+            Err(QuarantineReason::ParseError(_))
+        ));
+    }
+    let text = format!("{SHORT_888}No rake | Total pot $0.50\n");
+    verify(&text, Room::Poker888, (7500, 2500, 5000, 0), &[-2500, 2500]);
+    assert!(parse_hand_auto(&text.replace("Total pot $0.50", "Total pot $1")).is_err());
 }
 
 #[test]

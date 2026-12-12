@@ -2734,11 +2734,18 @@ fn parse_money_cents(raw: &str) -> Option<u64> {
 }
 
 fn parse_leading_place(tok: &str) -> Option<u32> {
-    let digits: String = tok.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
+    // "4,000th" must not match another player's fourth-place payout.
+    let digits = tok.trim_start().split(|c: char| !c.is_ascii_digit() && c != ',').next()?;
+    let mut groups = digits.split(',');
+    let first = groups.next()?;
+    let mut place = first.parse::<u32>().ok()?;
+    for group in groups {
+        if first.len() > 3 || group.len() != 3 {
+            return None;
+        }
+        place = place.checked_mul(1000)?.checked_add(group.parse::<u32>().ok()?)?;
     }
-    digits.parse::<u32>().ok().filter(|&p| p > 0)
+    (place > 0).then_some(place)
 }
 
 fn is_single_money_token(s: &str) -> bool {
