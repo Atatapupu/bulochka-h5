@@ -36,6 +36,13 @@ pub fn detect_room_hint(raw_hand: &str) -> &'static str {
     }
     for p in static_parsers() {
         if p.can_parse(trimmed) {
+            // The shared parser advertises PokerStars even when parsing a
+            // malformed native ClawPoker export fails before reading seats.
+            if p.room() == Room::PokerStars
+                && trimmed.trim_start_matches('\u{FEFF}').starts_with("ClawPoker Hand #")
+            {
+                return Room::ClawPoker.as_str();
+            }
             return p.room().as_str();
         }
     }
@@ -308,6 +315,14 @@ pub fn parse_hand_auto(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason
 #[cfg(test)]
 mod hint_tests {
     use super::*;
+
+    #[test]
+    fn clawpoker_quarantine_keeps_the_native_room_even_without_seats() {
+        let hand = "\u{FEFF}ClawPoker Hand #123: Hold'em No Limit ($1/$2 USD)\nTable 'North' 6-max";
+        assert!(parse_hand_auto(hand).is_err());
+        assert_eq!(detect_room_hint(hand), "clawpoker");
+        assert_eq!(detect_room_hint(&hand.replace("ClawPoker", "PokerStars")), "pokerstars");
+    }
 
     #[test]
     fn detect_source_format_hint_ignores_ancestor_folders() {

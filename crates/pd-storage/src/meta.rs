@@ -124,6 +124,23 @@ pub struct PlayerSummaryDelta {
     pub ev_bb_sum: f64,
 }
 
+impl PlayerSummaryDelta {
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.hands += other.hands;
+        self.vpip_opps += other.vpip_opps;
+        self.vpip_count += other.vpip_count;
+        self.pfr_count += other.pfr_count;
+        self.three_bet_opps += other.three_bet_opps;
+        self.three_bet_count += other.three_bet_count;
+        self.saw_flop_count += other.saw_flop_count;
+        self.wtsd_count += other.wtsd_count;
+        self.wwsf_count += other.wwsf_count;
+        self.won_sd_count += other.won_sd_count;
+        self.net_bb_sum += other.net_bb_sum;
+        self.ev_bb_sum += other.ev_bb_sum;
+    }
+}
+
 /// Filter & pagination parameters for querying `player_summary`.
 #[derive(Clone, Debug)]
 pub struct PlayerSummaryQuery<'a> {
@@ -1146,11 +1163,29 @@ impl MetaStore {
 
     /// Mark an upload tombstoned (`tombstoned = 1`). Returns `true` if a live upload was updated.
     pub fn rollback_upload(&mut self, upload_id: u32) -> Result<bool> {
-        let conn = self.conn();
-        let changed = conn.execute(
+        self.rollback_upload_with_summary(upload_id, &[])
+    }
+
+    /// Update liveness and its corresponding player totals in a single WAL transaction.
+    pub(crate) fn rollback_upload_with_summary(
+        &mut self,
+        upload_id: u32,
+        deltas: &[(u64, PlayerSummaryDelta)],
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE uploads SET tombstoned = 1 WHERE upload_id = ?1 AND tombstoned = 0",
             params![upload_id as i64],
         )?;
+        if changed > 0 && !deltas.is_empty() {
+            apply_summary_deltas_tx(&tx, deltas)?;
+        }
+        tx.commit()?;
+        drop(conn);
+        if changed > 0 && !deltas.is_empty() {
+            self.invalidate_player_summary_count();
+        }
         Ok(changed > 0)
     }
 

@@ -564,6 +564,7 @@ pub struct AppState {
     pub popup_cache: Mutex<HashMap<(i64, i64), Arc<CachedPopup>>>,
     pub popup_meta_cache: Mutex<HashMap<(i64, i64), CachedPopupListMeta>>,
     pub popup_eval_cache: Mutex<PopupEvalCache>,
+    pub popup_events: pd_storage::segment::PlayerEventCache,
     pub inspect_stat_cache: Mutex<InspectStatCache>,
     pub pots_report_index_cache: Mutex<LruDbCache<Arc<CachedPotHandIndex>>>,
     pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
@@ -692,6 +693,7 @@ impl AppState {
             popup_cache: Mutex::new(HashMap::new()),
             popup_meta_cache: Mutex::new(HashMap::new()),
             popup_eval_cache: Mutex::new(PopupEvalCache::default()),
+            popup_events: Default::default(),
             inspect_stat_cache: Mutex::new(InspectStatCache::default()),
             pots_report_index_cache: Mutex::new(LruDbCache::with_cap(2)),
             mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
@@ -2090,6 +2092,7 @@ impl AppState {
     }
 
     pub fn invalidate_db_caches(&self, db_path_str: &str) {
+        self.popup_events.clear();
         let clean = strip_windows_unc_prefix_str(db_path_str);
         if let Ok(mut c) = self.popup_eval_cache.lock() {
             c.invalidate_db(&clean);
@@ -2119,6 +2122,7 @@ impl AppState {
 
     pub fn invalidate_popup_caches(&self) {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.popup_events.clear();
         if let Ok(mut c) = self.popup_cache.lock() {
             c.clear();
         }

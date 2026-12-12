@@ -22,7 +22,8 @@ use pd_model::{
 use crate::group_a::ps_common::{
     contains_ascii_ci, detect_currency, detect_game_type, extract_button_seat,
     extract_header_timestamp, extract_max_seats, extract_table_name_fast, find_seat_by_name,
-    merge_hole_cards, parse_bracket_cards, parse_leading_units, parse_level, parse_ps_seat_line,
+    is_converted_room_table,
+    merge_hole_cards, parse_bracket_cards, parse_leading_units, level_and_stakes, parse_ps_seat_line,
     parse_ps_table_line, parse_stakes_parens, parse_summary_pot_line, split_actor_colon,
     split_actor_space, StreetProgression,
 };
@@ -65,13 +66,10 @@ impl RoomParser for CoinPokerParser {
                 }
             }
         }
-        if first.starts_with("PokerStars Hand #") {
-            if first.contains('₮') {
-                return true;
-            }
-            if let Some(t) = extract_table_name_fast(raw_hand) {
-                return t.starts_with("CPR_");
-            }
+        if first.starts_with("PokerStars Hand #") || first.starts_with("PokerStars Game #") {
+            let table = extract_table_name_fast(raw_hand);
+            return table.is_some_and(|t| t.starts_with("CPR_"))
+                || (first.contains('₮') && !table.is_some_and(is_converted_room_table));
         }
         false
     }
@@ -104,6 +102,7 @@ fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
     let clean = line.trim_start_matches('\u{FEFF}').trim();
     let hash_pos = clean
         .find("Hand #")
+        .or_else(|| clean.find("Game #"))
         .ok_or_else(|| QuarantineReason::ParseError("coinpoker: missing Hand #".into()))?;
     let after_hash = &clean[hash_pos + "Hand #".len()..];
     let colon_pos = after_hash
@@ -122,16 +121,14 @@ fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
     let mut bounty_pool_cents = 0;
     let mut buyin_currency = Currency::Chips;
     let mut buyin_known = false;
-    let mut tournament_level = 0;
     let mut title = rest.to_owned();
 
     if let Some(tpos) = rest.find("Tournament #") {
         is_tournament = true;
-        let after_t = &rest[tpos + "Tournament #".len()..];
-        let tid_end = after_t
-            .find(|c: char| c == ',' || c.is_whitespace())
-            .unwrap_or(after_t.len());
-        tournament_id = Some(after_t[..tid_end].to_owned());
+        let (tid, after_t) = crate::tournament_meta::split_tournament_header(
+            &rest[tpos + "Tournament #".len()..],
+        );
+        tournament_id = Some(tid.to_owned());
         let pb = parse_tournament_buyin(after_t);
         buyin_cents = pb.buyin_cents;
         bounty_pool_cents = pb.bounty_pool_cents;
@@ -140,17 +137,10 @@ fn parse_header(line: &str) -> Result<HeaderInfo, QuarantineReason> {
         title = after_t.to_owned();
     }
 
-    if let Some(lpos) = rest.find("Level") {
-        let after_l = rest[lpos + 5..].trim_start();
-        let lvl_tok = after_l
-            .split(|c: char| c.is_whitespace() || c == '(')
-            .next()
-            .unwrap_or("");
-        tournament_level = parse_level(lvl_tok);
-    }
+    let (tournament_level, stakes) = level_and_stakes(rest);
 
     // Find stakes parentheses `(...)` containing `/`
-    let (sb_units, bb_units, ante_units, stakes_slice) = find_stakes_in_header(rest)
+    let (sb_units, bb_units, ante_units, stakes_slice) = find_stakes_in_header(stakes)
         .ok_or_else(|| QuarantineReason::ParseError(format!("coinpoker: cannot parse stakes in `{clean}`")))?;
 
     let currency = if is_tournament {
@@ -214,7 +204,7 @@ fn find_stakes_in_header(rest: &str) -> Option<(Units, Units, Units, &str)> {
 }
 
 fn parse_coinpoker_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
-    let lines: Vec<&str> = raw_hand.lines().map(|l| l.trim_end_matches('\r')).collect();
+    let lines: Vec<&str> = super::ps_common::hand_lines(raw_hand).collect();
     if lines.len() < 3 {
         return Err(QuarantineReason::ParseError("coinpoker: too few lines".into()));
     }
@@ -1170,11 +1160,8 @@ fn parse_summary_board_line(line: &str) -> Option<(usize, Vec<pd_model::Card>)> 
 }
 
 fn parse_summary_seat_cards(line: &str, seats: &[RawSeat]) -> Option<(usize, HoleCards, bool, bool)> {
-    let rest = line.strip_prefix("Seat ")?;
-    let colon = rest.find(": ")?;
-    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let (seat_no, tail) = super::ps_common::split_seat_label(line)?;
     let sidx = seats.iter().position(|s| s.seat_no == seat_no)?;
-    let tail = &rest[colon + 2..];
     if let Some(pos) = tail.find("showed [") {
         let hc = HoleCards::parse_tokens(&tail[pos + 7..]);
         return Some((sidx, hc, true, false));
@@ -1190,11 +1177,8 @@ fn parse_summary_seat_cards(line: &str, seats: &[RawSeat]) -> Option<(usize, Hol
 }
 
 fn parse_summary_seat_won(line: &str, seats: &[RawSeat]) -> Option<(usize, Units)> {
-    let rest = line.strip_prefix("Seat ")?;
-    let colon = rest.find(": ")?;
-    let seat_no: u8 = rest[..colon].trim().parse().ok()?;
+    let (seat_no, tail) = super::ps_common::split_seat_label(line)?;
     let sidx = seats.iter().position(|s| s.seat_no == seat_no)?;
-    let tail = &rest[colon + 2..];
     let after_nick = tail
         .strip_prefix(seats[sidx].player_name.as_str())
         .unwrap_or(tail);

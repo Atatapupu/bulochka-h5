@@ -2279,6 +2279,8 @@ fn graph_currency_symbol(c: Currency) -> &'static str {
     }
 }
 
+mod graph_merge;
+
 pub async fn player_graph(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PlayerGraphRequest>,
@@ -2372,6 +2374,7 @@ pub async fn player_graph(
             });
 
             let has_fine_filter = compiled_qf.pos_mask != 0
+                || compiled_qf.br_stage_mask != 0
                 || compiled_qf.exclude_walks
                 || compiled_qf.only_with_hole_cards
                 || compiled_qf.board_texture_all != 0
@@ -2492,15 +2495,17 @@ pub async fn player_graph(
                 nsd_cash: f64,
             }
 
-            #[derive(Clone, Copy)]
+            #[repr(C)]
+            #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
             struct OrderedHandDelta {
                 ts: i64,
                 uid: u64,
-                room_id: u8,
                 tournament_hash: u64,
-                is_tourney: bool,
-                currency: u8,
                 seats: u32,
+                room_id: u8,
+                is_tourney: u8,
+                currency: u8,
+                _pad: u8,
                 net_bb: f64,
                 ev_bb: f64,
                 sd_bb: f64,
@@ -2539,31 +2544,18 @@ pub async fn player_graph(
                 })
                 .collect();
 
-            // Partition active segments into chronologically disjoint clusters (with bounded cluster hand budget)
-            // so overlapping multi-upload / multi-room segments merge in strict chronological order without RAM blowup!
+            // Only a strict timestamp gap permits concatenation. Overlap
+            // (including a shared boundary) requires one chronological merge.
             let mut clusters: Vec<Vec<usize>> = Vec::new();
             let mut cur_cluster: Vec<usize> = Vec::new();
-            let mut cur_max_ts: i64 = i64::MIN;
-            let mut cur_hands: u64 = 0;
+            let mut cur_max_ts = i64::MIN;
             for &si in &active_seg_indices {
                 let hdr = segments[si].header();
-                if cur_cluster.is_empty() {
-                    cur_cluster.push(si);
-                    cur_max_ts = hdr.max_timestamp_utc;
-                    cur_hands = hdr.n_hands;
-                } else if hdr.min_timestamp_utc < cur_max_ts
-                    && cur_cluster.len() < 16
-                    && cur_hands.saturating_add(hdr.n_hands) <= 800_000
-                {
-                    cur_cluster.push(si);
-                    cur_max_ts = cur_max_ts.max(hdr.max_timestamp_utc);
-                    cur_hands = cur_hands.saturating_add(hdr.n_hands);
-                } else {
+                if !cur_cluster.is_empty() && hdr.min_timestamp_utc > cur_max_ts {
                     clusters.push(std::mem::take(&mut cur_cluster));
-                    cur_cluster.push(si);
-                    cur_max_ts = hdr.max_timestamp_utc;
-                    cur_hands = hdr.n_hands;
                 }
+                cur_cluster.push(si);
+                cur_max_ts = cur_max_ts.max(hdr.max_timestamp_utc);
             }
             if !cur_cluster.is_empty() {
                 clusters.push(cur_cluster);
@@ -2602,7 +2594,7 @@ pub async fn player_graph(
                 *pts = next;
             };
 
-            let mut push_delta = |d: OrderedHandDelta| {
+            let mut push_delta = |d: &OrderedHandDelta| {
                 if !first_ts_set {
                     first_ts_set = true;
                     points.push(PlayerGraphPointDto {
@@ -2641,7 +2633,7 @@ pub async fn player_graph(
                 cum_nsd_cash += d.nsd_cash;
                 cum_rake_cash += d.rake_cash;
                 cum_splash_cash += d.splash_cash;
-                if d.is_tourney {
+                if d.is_tourney != 0 {
                     chips_hands += 1;
                     cum_net_chips += d.net_cash;
                     cum_ev_chips += d.ev_cash;
@@ -2827,13 +2819,16 @@ pub async fn player_graph(
                     let rake_cash = rake_u * inv_scale;
                     let splash_bb = splash_u * inv_bb;
                     let splash_cash = splash_u * inv_scale;
+                    let tournament_hash = seg.tournament_hash(hidx as u32);
                     deltas.push(OrderedHandDelta {
                         ts: h.timestamp_utc,
                         uid: h.hand_uid,
                         room_id: h.room_id,
-                        tournament_hash: seg.tournament_hash(hidx as u32),
-                        is_tourney: seg.tournament_hash(hidx as u32) != 0
-                            || pd_model::GameFormat::from_u8(h.format).is_tournament(),
+                        tournament_hash,
+                        is_tourney: u8::from(
+                            tournament_hash != 0 || pd_model::GameFormat::from_u8(h.format).is_tournament(),
+                        ),
+                        _pad: 0,
                         currency: h.currency,
                         seats: a.seats,
                         net_bb: a.net_bb,
@@ -2868,28 +2863,31 @@ pub async fn player_graph(
                     let chunk_results: Vec<ApiResult<Vec<OrderedHandDelta>>> = graph_pool
                         .install(|| run.par_iter().map(|&si| eval_segment_deltas(si)).collect());
                     for seg_res in chunk_results {
-                        for d in seg_res? {
-                            push_delta(d);
+                        for block in seg_res?.chunks(1024) {
+                            if client_cancelled.load(Ordering::Relaxed) {
+                                return Err(ApiError::cancelled("player graph cancelled by client"));
+                            }
+                            for d in block {
+                                push_delta(d);
+                            }
                         }
                     }
                 } else {
                     let cluster = &clusters[idx];
                     idx += 1;
-                    let chunk_results: Vec<ApiResult<Vec<OrderedHandDelta>>> = graph_pool
-                        .install(|| {
-                            cluster
-                                .par_iter()
-                                .map(|&si| eval_segment_deltas(si))
-                                .collect()
-                        });
-                    let mut merged: Vec<OrderedHandDelta> = Vec::new();
-                    for seg_res in chunk_results {
-                        merged.extend(seg_res?);
-                    }
-                    merged.sort_unstable_by_key(|d| (d.ts, d.uid));
-                    for d in merged {
-                        push_delta(d);
-                    }
+                    graph_merge::merge_cluster(
+                        cluster,
+                        |si| segments[si].header().n_hands,
+                        800_000,
+                        |batch| {
+                            graph_pool.install(|| {
+                                batch.par_iter().map(|&si| eval_segment_deltas(si)).collect()
+                            })
+                        },
+                        |d| (d.ts, d.uid),
+                        &mut push_delta,
+                        &client_cancelled,
+                    )?;
                 }
             }
 

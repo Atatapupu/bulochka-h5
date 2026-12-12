@@ -20,11 +20,11 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use crate::tournament_meta::{
-    parse_gg_tournament_summary, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
+    parse_gg_summary_block, parse_ipoker_xml_tournament_summary, ParsedTournamentSummary,
 };
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
 use flate2::read::MultiGzDecoder;
-use memchr::memchr2;
+use memchr::memchr;
 use pd_model::{QuarantineReason, RawParsedHand};
 use rayon::prelude::*;
 use sevenz_rust2::{ArchiveReader as SevenZArchiveReader, EntryDecision, Password as SevenZPassword};
@@ -144,7 +144,7 @@ pub fn decode_text_bytes(bytes: &[u8]) -> String {
 
 fn normalize_newlines_owned(s: String) -> String {
     let bytes = s.as_bytes();
-    if memchr2(b'\r', b'\r', bytes).is_none() && !s.starts_with('\u{FEFF}') {
+    if memchr(b'\r', bytes).is_none() && !s.starts_with('\u{FEFF}') {
         return s;
     }
     let mut out = String::with_capacity(s.len());
@@ -337,7 +337,7 @@ impl<R: Read> StreamingLineReader<R> {
                     self.encoding,
                     Some(DetectedEncoding::Utf8 | DetectedEncoding::Windows1252)
                 ) && slice.len() >= 256
-                    && slice.iter().filter(|&&b| b == 0).count() >= 16;
+                    && memchr::memchr_iter(0, slice).nth(15).is_some();
                 if is_binary_junk {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -355,7 +355,7 @@ impl<R: Read> StreamingLineReader<R> {
                 self.encoding,
                 Some(DetectedEncoding::Utf8 | DetectedEncoding::Windows1252)
             ) && n >= 256
-                && raw_buf[..n].iter().filter(|&&b| b == 0).count() >= 16;
+                && memchr::memchr_iter(0, &raw_buf[..n]).nth(15).is_some();
             if is_binary_junk {
                 self.raw_buf = raw_buf;
                 return Err(io::Error::new(
@@ -463,7 +463,7 @@ impl<R: Read> StreamingLineReader<R> {
         }
         let mut i = start;
         while i < bytes.len() {
-            if let Some(rel) = memchr2(b'\r', b'\r', &bytes[i..]) {
+            if let Some(rel) = memchr(b'\r', &bytes[i..]) {
                 let cr = i + rel;
                 if cr > i {
                     self.text_buf.push_str(&s[i..cr]);
@@ -486,9 +486,9 @@ impl<R: Read> StreamingLineReader<R> {
         }
     }
 
-    /// Reads the next `\n`-delimited line (without trailing `\n`) into `out`.
-    /// Returns `Ok(false)` at EOF, or `Err(InvalidData)` if a single line exceeds `MAX_SINGLE_LINE_BYTES`.
-    fn read_line(&mut self, out: &mut String) -> io::Result<bool> {
+    /// Borrow a complete line from the decoder buffer. Only copy into scratch
+    /// storage when a line crosses a refill or the final newline is absent.
+    fn read_line<'a>(&'a mut self, out: &'a mut String) -> io::Result<Option<&'a str>> {
         out.clear();
         loop {
             if self.text_pos < self.text_buf.len() {
@@ -500,9 +500,13 @@ impl<R: Read> StreamingLineReader<R> {
                             "line exceeds 128 KiB safety limit (binary or corrupted file)",
                         ));
                     }
-                    out.push_str(&self.text_buf[self.text_pos..self.text_pos + nl]);
+                    let line = &self.text_buf[self.text_pos..self.text_pos + nl];
                     self.text_pos += nl + 1;
-                    return Ok(true);
+                    if out.is_empty() {
+                        return Ok(Some(line));
+                    }
+                    out.push_str(line);
+                    return Ok(Some(out));
                 } else {
                     let avail = self.text_buf.len() - self.text_pos;
                     if out.len().saturating_add(avail) > MAX_SINGLE_LINE_BYTES {
@@ -516,7 +520,7 @@ impl<R: Read> StreamingLineReader<R> {
                 }
             }
             if !self.refill()? {
-                return Ok(!out.is_empty());
+                return Ok((!out.is_empty()).then_some(out.as_str()));
             }
         }
     }
@@ -529,7 +533,25 @@ enum BoundaryKind {
     P888Banner,
     ClubGgBanner,
     ClubGgDetail,
+    ClubGgTitle,
+    ClubGgRound,
     Standard,
+}
+
+fn is_numeric_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+}
+
+// "ROUND #7: folds" and "#7 · A collected ..." can be ordinary player
+// lines inside other rooms. A ClubGG title/round describes a table or game.
+fn looks_like_player_action(text: &str) -> bool {
+    text.split(|ch: char| ch == ':' || ch.is_whitespace()).any(|word| {
+        matches!(
+            word,
+            "posts" | "folds" | "checks" | "bets" | "calls" | "raises" | "shows" | "mucks"
+                | "collected" | "cashed" | "said,"
+        )
+    })
 }
 
 /// Check if a line starts a new text-format hand across all 10+ supported rooms.
@@ -577,6 +599,21 @@ fn detect_text_boundary_hint(
     if line == "Hand Detail" {
         return Some((BoundaryKind::ClubGgDetail, None));
     }
+    // Native ClubGG exports can start at the title or directly at ROUND.
+    if let Some(title) = line.strip_prefix('#')
+        && let Some((id, table)) = title.split_once('·')
+        && is_numeric_id(id.trim())
+        && !looks_like_player_action(table)
+    {
+        return Some((BoundaryKind::ClubGgTitle, None));
+    }
+    if let Some(round) = line.strip_prefix("ROUND #")
+        && let Some((id, game)) = round.split_once(':')
+        && is_numeric_id(id.trim())
+        && !looks_like_player_action(game)
+    {
+        return Some((BoundaryKind::ClubGgRound, None));
+    }
 
     // Fast first-byte prefilter for all remaining text headers
     match line.as_bytes()[0] {
@@ -596,6 +633,7 @@ fn detect_text_boundary_hint(
                 || line.starts_with("PokerStars Home Game Hand #")
                 || line.starts_with("PokerStars Game #")
                 || line.starts_with("Poker Hand #")
+                || line.starts_with("PokerOK Hand #")
                 || line.starts_with("PPPoker Hand #")
                 || line.starts_with("Pokerdom Hand #")
             {
@@ -753,6 +791,7 @@ const EMBEDDED_ROOM_HASH_PREFIXES: &[&str] = &[
     "IPoker Hand ",
     "iPoker Hand ",
     "Chico Hand ",
+    "PokerOK Hand ",
     "Poker Hand ",
     "Game Hand ",
     "WPTG Hand ",
@@ -1299,9 +1338,9 @@ fn split_ipoker_xml_stream<R: Read, F: FnMut(String), FS: FnMut(ParsedTournament
     };
 
     process_line(first_line);
-    let mut line = String::new();
-    while lines.read_line(&mut line)? {
-        process_line(&line);
+    let mut scratch = String::new();
+    while let Some(line) = lines.read_line(&mut scratch)? {
+        process_line(line);
     }
     if in_game {
         emit_xml_game(
@@ -1324,11 +1363,11 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     mut on_summary: FS,
 ) -> io::Result<usize> {
     let mut lines = StreamingLineReader::new(reader);
-    let mut line = String::with_capacity(256);
+    let mut scratch = String::new();
 
     // Peek first non-empty line to detect XML vs text stream.
     let mut first_non_empty = None;
-    while lines.read_line(&mut line)? {
+    while let Some(line) = lines.read_line(&mut scratch)? {
         let clean = line.trim_start_matches('\u{FEFF}').trim();
         if !clean.is_empty() {
             first_non_empty = Some(line.trim_start_matches('\u{FEFF}').to_owned());
@@ -1350,21 +1389,24 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     }
 
     const MAX_GG_SUMMARY_BYTES: usize = 64 * 1024;
+    // Large tournament payout lists can run past the ordinary buffer.
+    // Allow only the Hero row and finish sentence a small bounded tail.
+    const MAX_GG_RESULT_BYTES: usize = 1024;
     let mut emitted = 0usize;
     let mut cur = String::with_capacity(4096);
     let mut cur_kind: Option<BoundaryKind> = None;
     let mut cur_p888_id: Option<String> = None;
     let mut cur_non_empty_lines = 0usize;
-    let mut in_gg_summary = false;
     let mut gg_summary_buf = String::new();
+    let mut gg_truncated = false;
 
-    let mut flush_gg_summary = |in_gg: &mut bool, buf: &mut String| {
-        if *in_gg {
-            if let Some(summary) = parse_gg_tournament_summary(buf) {
+    let mut flush_gg_summary = |buf: &mut String, truncated: &mut bool| {
+        if !buf.is_empty() {
+            if let Some(summary) = parse_gg_summary_block(buf, *truncated) {
                 on_summary(summary);
             }
             buf.clear();
-            *in_gg = false;
+            *truncated = false;
         }
     };
 
@@ -1388,23 +1430,30 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     let mut feed_segment = |clean_seg: &str, has_mid_hash: Option<bool>| {
         // Skip non-hand tournament summary blocks (e.g. Winamax `*_summary.txt`) so they never pollute quarantine.
         if clean_seg.starts_with("Winamax Poker - Tournament summary") {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
             return;
         }
 
         // GG Tournament Summary (`Tournament #<id>, ...` without `Hand #`): parse cleanly with zero quarantine.
         let tr_seg = clean_seg.trim_start_matches('\u{FEFF}').trim_start();
-        if cur_kind.is_none() && tr_seg.starts_with("Tournament #") && !tr_seg.contains("Hand #") {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
-            in_gg_summary = true;
+        if let Some(tournament) = tr_seg.strip_prefix("Tournament #")
+            && !tr_seg.contains("Hand #")
+            && (cur_kind.is_none()
+                // A standalone GG summary can immediately follow a finished hand.
+                // Keep 888 tournament metadata and action lines inside their hand.
+                || (tournament.split_once(',').is_some_and(|(id, _)| is_numeric_id(id))
+                    && cur.contains("\n*** SUMMARY ***")))
+        {
+            flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
+            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             gg_summary_buf.push_str(tr_seg);
             gg_summary_buf.push('\n');
             return;
         }
 
         if let Some((kind, id_opt)) = detect_text_boundary_hint(clean_seg, has_mid_hash) {
-            flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+            flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
             // Special merge 1: 888 "***** ... Game <ID> *****" immediately following "#Game No : <ID>"
             let merge_888 = kind == BoundaryKind::P888Banner
                 && cur_kind == Some(BoundaryKind::P888GameNo)
@@ -1413,21 +1462,38 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
                     (Some(a), Some(b)) => a == b,
                     _ => true,
                 };
-            // Special merge 2: ClubGG "Hand Detail" right after "====== <ID> ======" banner
-            let merge_clubgg = kind == BoundaryKind::ClubGgDetail
-                && cur_kind == Some(BoundaryKind::ClubGgBanner)
-                && cur_non_empty_lines <= 1;
+            // Optional ClubGG banner, Hand Detail and title precede ROUND;
+            // observer lines may appear before ROUND too. A second ROUND
+            // always starts a new hand.
+            use BoundaryKind::{ClubGgBanner, ClubGgDetail, ClubGgRound, ClubGgTitle};
+            let merge_clubgg = match (cur_kind, kind) {
+                (Some(ClubGgBanner), ClubGgDetail) => cur_non_empty_lines <= 1,
+                (Some(ClubGgBanner | ClubGgDetail), ClubGgTitle)
+                | (Some(ClubGgBanner | ClubGgDetail | ClubGgTitle), ClubGgRound) => true,
+                _ => false,
+            };
 
-            if !merge_888 && !merge_clubgg {
+            if merge_clubgg {
+                cur_kind = Some(kind);
+            } else if !merge_888 {
                 flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
                 cur_kind = Some(kind);
                 cur_p888_id = id_opt.map(str::to_owned);
             }
-        } else if in_gg_summary && cur_kind.is_none() {
-            if gg_summary_buf.len().saturating_add(clean_seg.len() + 1) <= MAX_GG_SUMMARY_BYTES {
-                gg_summary_buf.push_str(clean_seg);
-                gg_summary_buf.push('\n');
+        } else if !gg_summary_buf.is_empty() && cur_kind.is_none() {
+            let new_len = gg_summary_buf.len().saturating_add(clean_seg.len() + 1);
+            if new_len > MAX_GG_SUMMARY_BYTES {
+                let result_line = clean_seg.trim_start().starts_with("You finished in ")
+                    || clean_seg.split_once(':')
+                        .and_then(|(_, rhs)| rhs.split_once(','))
+                        .is_some_and(|(name, _)| name.trim().eq_ignore_ascii_case("Hero"));
+                if !result_line || new_len > MAX_GG_SUMMARY_BYTES + MAX_GG_RESULT_BYTES {
+                    gg_truncated = true;
+                    return;
+                }
             }
+            gg_summary_buf.push_str(clean_seg);
+            gg_summary_buf.push('\n');
             return;
         }
 
@@ -1465,10 +1531,10 @@ pub fn split_hands_and_summaries_stream<R: Read, F: FnMut(String), FS: FnMut(Par
     };
 
     feed_line(&first);
-    while lines.read_line(&mut line)? {
-        feed_line(&line);
+    while let Some(line) = lines.read_line(&mut scratch)? {
+        feed_line(line);
     }
-    flush_gg_summary(&mut in_gg_summary, &mut gg_summary_buf);
+    flush_gg_summary(&mut gg_summary_buf, &mut gg_truncated);
     flush(&mut cur, &mut cur_kind, &mut cur_p888_id, &mut cur_non_empty_lines);
     Ok(emitted)
 }
@@ -3067,6 +3133,28 @@ mod tests {
         // Windows-1252 (0x80 = €)
         let w1252 = b"Winamax Poker - buyIn: 18\x80 + 2\x80\r\n";
         assert_eq!(decode_text_bytes(w1252), "Winamax Poker - buyIn: 18€ + 2€\n");
+    }
+
+    #[test]
+    fn streaming_lines_cross_chunks_without_losing_text_or_limits() {
+        let chunk = StreamingLineReader::<&[u8]>::CHUNK_SIZE;
+        let first = "a".repeat(chunk - 1);
+        let second = "b".repeat(chunk - 2);
+        // First boundary splits CRLF, second splits the UTF-8 euro symbol.
+        let input = format!("{first}\r\n{second}€\n\nlast");
+        let mut lines = StreamingLineReader::new(input.as_bytes());
+        let mut scratch = String::new();
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(first.as_str()));
+        assert_eq!(lines.read_line(&mut scratch).unwrap().unwrap(), format!("{second}€"));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(""));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some("last"));
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), None);
+
+        let long = "z".repeat(MAX_SINGLE_LINE_BYTES);
+        let input = format!("{long}\n{long}!\n");
+        let mut lines = StreamingLineReader::new(input.as_bytes());
+        assert_eq!(lines.read_line(&mut scratch).unwrap(), Some(long.as_str()));
+        assert_eq!(lines.read_line(&mut scratch).unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

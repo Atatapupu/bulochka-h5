@@ -14,6 +14,9 @@ pd-antifraud = { path = "../pd-antifraud" }
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true
+bytemuck.workspace = true
+tempfile = "3"
+zstd.workspace = true
 rayon.workspace = true
 anyhow.workspace = true
 axum.workspace = true

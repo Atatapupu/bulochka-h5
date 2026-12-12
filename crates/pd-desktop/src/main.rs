@@ -10,6 +10,7 @@
 mod config;
 mod icon;
 mod win32;
+mod window_host;
 
 use anyhow::{Context, Result};
 use axum::response::Html;
@@ -20,7 +21,8 @@ use config::{
     resolve_desktop_env, save_last_db_path, save_popout_sizes, save_window_zooms,
     write_runtime_info, DesktopCli, ResolvedDesktopEnv, RuntimeInfo, SavedWindowSize,
 };
-use pd_server::{build_router, AppState, DesktopWindowHost, OpenHandWindowRequest};
+use pd_server::{build_router, AppState};
+use window_host::{DesktopCommand, TaoWindowHost};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -415,104 +417,10 @@ fn compute_centered_geometry(
     )
 }
 
-#[derive(Debug)]
-enum DesktopCommand {
-    OpenHandWindow {
-        window_id: u64,
-        req: OpenHandWindowRequest,
-    },
-    SetAlwaysOnTop {
-        window_id: u64,
-        on_top: bool,
-    },
-    Resize {
-        window_id: u64,
-        width: u32,
-        height: u32,
-        mode: Option<String>,
-        auto_fit: bool,
-    },
-    SetMainZoom {
-        zoom: f64,
-    },
-    ZoomChanged {
-        window_id: Option<u64>,
-        zoom: f64,
-    },
-    ReapplyInitialZoom {
-        window_id: Option<u64>,
-    },
-    ServerStopped {
-        reason: String,
-    },
-    RequestGracefulExit,
-}
-
 #[derive(Default, Debug, Clone)]
 struct PendingWindowCommands {
     always_on_top: Option<bool>,
     resize: Option<(u32, u32, Option<String>, bool)>,
-}
-
-struct TaoWindowHost {
-    proxy: EventLoopProxy<DesktopCommand>,
-    next_id: AtomicU64,
-    live_main_zoom_bits: Arc<AtomicU64>,
-}
-
-impl DesktopWindowHost for TaoWindowHost {
-    fn open_hand_window(&self, req: OpenHandWindowRequest) -> Result<u64, String> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.proxy
-            .send_event(DesktopCommand::OpenHandWindow { window_id: id, req })
-            .map_err(|_| "desktop event loop closed".to_string())?;
-        Ok(id)
-    }
-
-    fn set_window_always_on_top(&self, window_id: u64, on_top: bool) -> Result<(), String> {
-        self.proxy
-            .send_event(DesktopCommand::SetAlwaysOnTop { window_id, on_top })
-            .map_err(|_| "desktop event loop closed".to_string())
-    }
-
-    fn resize_window(
-        &self,
-        window_id: u64,
-        width: u32,
-        height: u32,
-        mode: Option<String>,
-        auto_fit: bool,
-    ) -> Result<(), String> {
-        self.proxy
-            .send_event(DesktopCommand::Resize {
-                window_id,
-                width,
-                height,
-                mode,
-                auto_fit,
-            })
-            .map_err(|_| "desktop event loop closed".to_string())
-    }
-
-    fn get_main_zoom(&self) -> f64 {
-        f64::from_bits(self.live_main_zoom_bits.load(Ordering::Relaxed))
-    }
-
-    fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
-        let norm = normalize_zoom_factor(zoom).unwrap_or(1.0);
-        self.live_main_zoom_bits
-            .store(norm.to_bits(), Ordering::Relaxed);
-        self.proxy
-            .send_event(DesktopCommand::SetMainZoom { zoom: norm })
-            .map_err(|_| "desktop event loop closed".to_string())?;
-        Ok(norm)
-    }
-
-    fn request_graceful_exit(&self) -> Result<(), String> {
-        self.proxy
-            .send_event(DesktopCommand::RequestGracefulExit)
-            .map_err(|_| "desktop event loop closed".to_string())
-    }
 }
 
 struct DetachedWindowEntry {
@@ -954,11 +862,10 @@ fn run() -> Result<()> {
 
     let proxy = event_loop.create_proxy();
     server.set_event_proxy(proxy.clone());
-    server.state.set_window_host(Arc::new(TaoWindowHost {
-        proxy: proxy.clone(),
-        next_id: AtomicU64::new(1),
-        live_main_zoom_bits: Arc::clone(&live_main_zoom_bits),
-    }));
+    server.state.set_window_host(Arc::new(TaoWindowHost::new(
+        proxy.clone(),
+        Arc::clone(&live_main_zoom_bits),
+    )));
     let server_guard = Rc::new(RefCell::new(Some(server)));
     let _server_cleanup = ServerCleanup(Rc::clone(&server_guard));
 
@@ -2011,45 +1918,5 @@ mod tests {
         assert!(local_storage_dir.join("keep.ldb").is_file());
 
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn tao_window_host_dispatches_request_graceful_exit() {
-        let mut builder = EventLoopBuilder::<DesktopCommand>::with_user_event();
-        #[cfg(windows)]
-        {
-            builder.with_any_thread(true);
-        }
-        let mut event_loop = builder.build();
-        let host = TaoWindowHost {
-            proxy: event_loop.create_proxy(),
-            next_id: AtomicU64::new(1),
-            live_main_zoom_bits: Arc::new(AtomicU64::new(1.0_f64.to_bits())),
-        };
-        host.request_graceful_exit()
-            .expect("TaoWindowHost::request_graceful_exit should send event");
-
-        let mut saw_exit = false;
-        let mut ticks = 0u32;
-        event_loop.run_return(|ev, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
-            match ev {
-                Event::UserEvent(DesktopCommand::RequestGracefulExit) => {
-                    saw_exit = true;
-                    *control_flow = ControlFlow::Exit;
-                }
-                Event::MainEventsCleared => {
-                    ticks += 1;
-                    if ticks > 20 {
-                        *control_flow = ControlFlow::Exit;
-                    }
-                }
-                _ => {}
-            }
-        });
-        assert!(
-            saw_exit,
-            "EventLoop should receive DesktopCommand::RequestGracefulExit"
-        );
     }
 }

@@ -8065,12 +8065,14 @@ Total pot 125 | Rake 0";
 
     #[tokio::test]
     async fn wave3a_python_script_timeout_kills_child_cleanly() {
-        let py_ok = std::process::Command::new("python")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let py_ok = crate::handlers_research::launch_python(|executable| {
+            std::process::Command::new(executable)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        })
+        .is_ok_and(|s| s.success());
         if !py_ok {
             eprintln!("SKIP: python executable not found on PATH");
             return;

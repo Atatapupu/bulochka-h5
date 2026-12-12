@@ -12,6 +12,7 @@ use crate::vm::{
 };
 use pd_equity::classify::PostflopCategory;
 use pd_model::{ActionKind, Card, EventV2Rec, HandRec, PlayerHandRec, Position, Room, Street};
+use pd_storage::segment::{EventCursor, PlayerEventCache};
 use pd_storage::Database;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -337,6 +338,31 @@ pub fn query_stat_hands_with_minus_set_cancellable<F>(
 where
     F: Fn() -> bool + Sync,
 {
+    query_stat_hands_with_minus_set_and_cache(
+        db, registry, subject, query, stat_id, set, minus_stat, filter, limit, offset,
+        is_cancelled, None,
+    )
+}
+
+/// Page through matching hands with optional reuse of a single player's decoded histories.
+#[allow(clippy::too_many_arguments)]
+pub fn query_stat_hands_with_minus_set_and_cache<F>(
+    db: &Database,
+    registry: &StatRegistry,
+    subject: &Subject,
+    query: &QueryFilter,
+    stat_id: &str,
+    set: HandSet,
+    minus_stat: Option<(&str, HandSet)>,
+    filter: &DrilldownFilter,
+    limit: usize,
+    offset: usize,
+    is_cancelled: &F,
+    cache: Option<&PlayerEventCache>,
+) -> Result<HandDrilldownResult>
+where
+    F: Fn() -> bool + Sync,
+{
     if is_cancelled() {
         return Err(StatsError::Cancelled);
     }
@@ -429,6 +455,10 @@ where
     };
 
     let batch = CompiledBatch::compile(&all_defs);
+    let replay_cache = match subject {
+        Subject::SinglePlayer(id) => cache.map(|c| (c, *id)),
+        _ => None,
+    };
     let global_filter = query.compile(subject);
     let tombstoned = load_tombstoned_set(db)?;
     let has_tombstones = !tombstoned.is_empty();
@@ -677,15 +707,7 @@ where
         None
     };
 
-    let replay_opts =
-        if global_filter.has_decision_stack_filter() || batch.any_per_stat_dec_stack_filter {
-            crate::vm::ReplayOpts {
-                max_street: 3,
-                ..batch.replay_opts
-            }
-        } else {
-            batch.replay_opts
-        };
+    let replay_opts = batch.replay_opts_for_filter(&global_filter);
 
     let eval_hand_entry = |seg_id: u32,
                            hand: &HandRec,
@@ -974,7 +996,6 @@ where
                             }
                             recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
                         }
-                        let is_v2 = seg.is_v2();
                         let target = (recs.len() / 64).clamp(128, 1_024);
                         let mut ranges: Vec<(usize, usize)> = Vec::new();
                         let mut s = 0usize;
@@ -1000,7 +1021,7 @@ where
                                         if poll_cancel(&cancel_flag, is_cancelled) {
                                             return Err(StatsError::Cancelled);
                                         }
-                                        let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                        let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                         for (idx_r, &raw_rec) in recs[rs..re].iter().enumerate() {
                                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                 return Err(StatsError::Cancelled);
@@ -1031,28 +1052,9 @@ where
                                                     }
                                                 }
                                             }
-                                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                                                &[]
-                                            } else if !is_v2 {
-                                                seg.hand_events(hand)
-                                            } else {
-                                                let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                                        return Err(StatsError::Cancelled);
-                                                    }
-                                                    cur_blk = seg
-                                                        .read_event_block_into(b_idx, &mut ev_buf)?
-                                                        .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                                }
-                                                if let Some((_, base_off, ev_len)) = cur_blk {
-                                                    let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                                    let e_off = s_off.saturating_add(hand.event_count as usize);
-                                                    ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                                } else {
-                                                    &[]
-                                                }
-                                            };
+                                            let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
+                                                poll_cancel(&cancel_flag, is_cancelled)
+                                            })?;
                                             if let Some(entry) =
                                                 eval_hand_entry(seg_id, hand, &rec, ev_slice, &mut scratch)
                                             {
@@ -1101,7 +1103,6 @@ where
                                         }
                                         let seg_id = seg.header().segment_id;
                                         let hands = seg.hands();
-                                        let is_v2 = seg.is_v2();
                                         let seg_pruned = AtomicBool::new(false);
                                         let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
                                             seg_members,
@@ -1183,7 +1184,7 @@ where
                                                 (r.hand_local_idx, r.player_id, r.seat_idx)
                                             });
                                         }
-                                        let mut cur_blk: Option<(usize, u64, usize)> = None;
+                                        let mut cursor = EventCursor::new(seg, &mut ev_buf, replay_cache);
                                         for (idx_r, raw_rec) in recs.into_iter().enumerate() {
                                             if (idx_r & 63) == 0 && poll_cancel(&cancel_flag, is_cancelled) {
                                                 return Err(StatsError::Cancelled);
@@ -1214,28 +1215,9 @@ where
                                                     }
                                                 }
                                             }
-                                            let ev_slice: &[EventV2Rec] = if hand.event_count == 0 {
-                                                &[]
-                                            } else if !is_v2 {
-                                                seg.hand_events(hand)
-                                            } else {
-                                                let b_idx = seg.event_block_for_hand_idx(raw_rec.hand_local_idx);
-                                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                                                    if poll_cancel(&cancel_flag, is_cancelled) {
-                                                        return Err(StatsError::Cancelled);
-                                                    }
-                                                    cur_blk = seg
-                                                        .read_event_block_into(b_idx, &mut ev_buf)?
-                                                        .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-                                                }
-                                                if let Some((_, base_off, ev_len)) = cur_blk {
-                                                    let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                                                    let e_off = s_off.saturating_add(hand.event_count as usize);
-                                                    ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[])
-                                                } else {
-                                                    &[]
-                                                }
-                                            };
+                                            let ev_slice = cursor.read(raw_rec.hand_local_idx, || {
+                                                poll_cancel(&cancel_flag, is_cancelled)
+                                            })?;
                                             if let Some(entry) =
                                                 eval_hand_entry(seg_id, hand, &rec, ev_slice, &mut scratch)
                                             {

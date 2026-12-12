@@ -17,7 +17,7 @@ use pd_model::{
 
 use crate::group_a::ps_common::{
     detect_currency, detect_game_type, extract_max_seats, merge_hole_cards, parse_dmy_hms_utc,
-    StreetProgression,
+    parse_leading_units, StreetProgression,
 };
 use crate::group_b::common::slice_has_currency_marker;
 use crate::tournament_meta::{detect_tournament_format_canonical, parse_tournament_buyin};
@@ -31,9 +31,6 @@ impl RoomParser for P888Parser {
     }
 
     fn can_parse(&self, raw_hand: &str) -> bool {
-        if raw_hand.contains("Hand History For Game ") {
-            return false;
-        }
         let mut lines = raw_hand.lines().take(3);
         while let Some(l) = lines.next() {
             let t = l.trim_start_matches('\u{FEFF}').trim_start();
@@ -42,12 +39,17 @@ impl RoomParser for P888Parser {
                 || t.starts_with("***** Cassava")
                 || t.starts_with("***** 888.com")
             {
+                // Explicit 888 markers take precedence over the capitalization of "For".
                 return true;
             }
-            if t.starts_with("*****") && t.contains("Hand History for Game ") {
-                // Distinguish 888's short `***** Hand History for Game <id> *****` from any legacy
-                // lowercase PartyPoker exports (`Tourney ...` / `NL Texas` / `** Dealing down cards **`).
-                return !raw_hand.contains("** Dealing down cards **")
+            if t.starts_with("*****") && banner_game_id(t).is_some() {
+                // Both Party and 888 use "** Dealing down cards **". Only 888 follows
+                // its short banner with "<sb>/<bb> Blinds ... - *** <date>".
+                if lines.next().is_some_and(|s| s.contains(" Blinds ") && s.contains(" - *** ")) {
+                    return true;
+                }
+                return !raw_hand.contains("Hand History For Game ")
+                    && !raw_hand.contains("** Dealing down cards **")
                     && !raw_hand.contains("Tourney Texas")
                     && !raw_hand.contains("NL Texas");
             }
@@ -58,6 +60,12 @@ impl RoomParser for P888Parser {
     fn parse_hand(&self, raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         parse_888_hand(raw_hand)
     }
+}
+
+fn banner_game_id(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("Hand History for Game ")
+        .or_else(|| line.split_once("Hand History For Game "))?;
+    rest.split_whitespace().next().filter(|id| !id.starts_with('*'))
 }
 
 fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
@@ -101,6 +109,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
     let mut total_put: Vec<Units> = Vec::new();
     let mut total_returned: Units = 0;
     let mut total_collected: Units = 0;
+    let mut reported_pot = None;
+    let mut reported_rake = None;
     let mut seat_active_in_hand: Vec<bool> = Vec::new();
     let mut seat_folded: Vec<bool> = Vec::new();
     let mut did_not_show: Vec<bool> = Vec::new();
@@ -131,9 +141,8 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         }
         if line.starts_with("*****") {
             if room_hand_id.is_empty() {
-                if let Some(pos) = line.find("Hand History for Game ") {
-                    let after = &line[pos + "Hand History for Game ".len()..];
-                    room_hand_id = after.split_whitespace().next().unwrap_or("").to_owned();
+                if let Some(id) = banner_game_id(line) {
+                    room_hand_id = id.to_owned();
                 }
             }
             continue;
@@ -170,6 +179,31 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 seats[idx].mucked_hand = true;
                 seat_active_in_hand[idx] = true;
                 continue;
+            }
+            let line = line.trim();
+            if line.starts_with("Total pot") || line.starts_with("Rake") || line.starts_with("No rake") {
+                // A player can be named "Rake". An empty result is not a fee or a muck.
+                if split_888_actor(line, &seats)
+                    .is_some_and(|(_, tail)| tail == "did not collect anything")
+                {
+                    continue;
+                }
+                for field in line.split('|').map(str::trim) {
+                    let (target, amount) = if let Some(rest) = summary_value(field, "Total pot") {
+                        (&mut reported_pot, parse_leading_units(rest))
+                    } else if let Some(rest) = summary_value(field, "Rake") {
+                        (&mut reported_rake, parse_leading_units(rest))
+                    } else if field == "No rake" {
+                        (&mut reported_rake, Some(0))
+                    } else {
+                        continue;
+                    };
+                    let amount = amount
+                        .ok_or_else(|| QuarantineReason::ParseError("888: invalid pot or rake".into()))?;
+                    if target.replace(amount).is_some_and(|old| old != amount) {
+                        return Err(QuarantineReason::ParseError("888: conflicting pot or rake".into()));
+                    }
+                }
             }
             continue;
         }
@@ -245,14 +279,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                 is_cash = false;
                 currency = Currency::Chips;
                 title_for_format = line.to_owned();
-                let mut parts = rest.splitn(2, ' ');
-                if let Some(tid) = parts.next() {
-                    let clean_tid = tid.trim().trim_end_matches([',', ':']);
-                    if !clean_tid.is_empty() {
-                        tournament_id = Some(clean_tid.to_owned());
-                    }
+                let (tid, title) = crate::tournament_meta::split_tournament_header(rest);
+                if !tid.is_empty() {
+                    tournament_id = Some(tid.to_owned());
                 }
-                let pb = parse_tournament_buyin(rest);
+                let pb = parse_tournament_buyin(title);
                 buyin_cents = pb.buyin_cents;
                 bounty_pool_cents = pb.bounty_pool_cents;
                 buyin_currency = pb.currency;
@@ -403,7 +434,9 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
             continue;
         }
 
-        if let Some((idx, action, amt, allin_marked)) = parse_888_action_line(line, &seats) {
+        if let Some((idx, action, amt, allin_marked)) =
+            parse_888_action_line(line, &seats, &rem_stacks)
+        {
             seat_active_in_hand[idx] = true;
             let seat_no = seats[idx].seat_no;
             match action {
@@ -415,6 +448,11 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
                     events.push(RawEvent::simple(seat_no, current_street, ActionKind::Check, 0));
                 }
                 ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => {
+                    if action == ActionKind::AllIn && amt <= 0 {
+                        return Err(QuarantineReason::InvalidAction(format!(
+                            "888: invalid all-in amount at seat {seat_no}"
+                        )));
+                    }
                     let add = amt.min(rem_stacks[idx]);
                     rem_stacks[idx] -= add;
                     street_bet[idx] += add;
@@ -653,45 +691,77 @@ fn parse_888_hand(raw_hand: &str) -> Result<RawParsedHand, QuarantineReason> {
         table_max = active_seats.len().max(6) as u8;
     }
 
-    // Reconcile 888 PLO4 exports where BB walks include the uncalled blind inside `collected`
-    // (e.g., SB $0.50 + BB $1 -> `BB collected [$1.50]` while we also emitted `UncalledReturn($0.50)`).
     let sum_put_in: Units = total_put
         .iter()
         .copied()
         .try_fold(0i64, i64::checked_add)
         .ok_or_else(|| QuarantineReason::ParseError("888: pot overflow".into()))?;
-    if total_returned > 0 && total_collected > sum_put_in - total_returned && total_collected <= sum_put_in {
-        let excess_in_collected = total_collected - (sum_put_in - total_returned);
-        if let Some(last_uncalled_seat) = events
+    let net_pot = sum_put_in - total_returned;
+    // 888 Cash omits rake (at most 10% or two cents on micro pots). Tournaments are rake-free.
+    let valid_rake = |fee: Units| {
+        fee == 0 || (!format.is_tournament()
+            && fee > 0
+            && ((fee as i128) * 10 <= net_pot as i128 || fee <= 200))
+    };
+    // 888 sometimes includes the full uncalled bet in the winner's award (e.g. a BB walk).
+    // Subtracting only the excess over the pot would turn any rake into additional winnings.
+    if total_returned > 0
+        && total_collected > total_returned
+        && total_collected <= sum_put_in
+        // A small return can be less than rake. Require an explicit gross match then.
+        && (total_collected > net_pot || reported_rake == Some(sum_put_in - total_collected))
+        && valid_rake(sum_put_in - total_collected)
+    {
+        if let Some(owner) = events
             .iter()
-            .rev()
-            .find(|e| e.action == ActionKind::UncalledReturn)
+            .find(|e| e.action == ActionKind::UncalledReturn && e.amount == total_returned)
             .map(|e| e.actor_seat)
         {
-            if let Some(col_ev) = events
-                .iter_mut()
-                .rev()
-                .find(|e| e.action == ActionKind::Collect && e.actor_seat == last_uncalled_seat && e.amount >= excess_in_collected)
-            {
-                col_ev.amount -= excess_in_collected;
-                total_collected -= excess_in_collected;
+            let mut awards = events.iter_mut().filter(|e| e.action == ActionKind::Collect);
+            if let (Some(award), None) = (awards.next(), awards.next()) {
+                if award.actor_seat == owner {
+                    award.amount -= total_returned;
+                    total_collected -= total_returned;
+                }
             }
         }
+    } else if format.is_tournament()
+        && active_seats.len() == 2
+        && let [sb, bb, raise, fold, refund, award] = events.as_mut_slice()
+        && sb.action == ActionKind::PostSb
+        && bb.action == ActionKind::PostBb
+        && raise.action == ActionKind::Raise
+        && fold.action == ActionKind::Fold
+        && refund.action == ActionKind::UncalledReturn
+        && award.action == ActionKind::Collect
+        && raise.street == Street::Preflop
+        && sb.actor_seat == raise.actor_seat
+        && bb.actor_seat == fold.actor_seat
+        && refund.actor_seat == sb.actor_seat
+        && award.actor_seat == sb.actor_seat
+        && raise.amount == net_pot
+        && refund.amount > sb.amount
+        && total_collected > net_pot
+        && total_collected - net_pot == sb.amount
+    {
+        // In a heads-up tournament open/fold, the v5050 history includes the
+        // posted SB in the award on top of the matched pot. The excess is
+        // neither a full refund nor rake. Require the exact betting line.
+        award.amount = net_pot;
+        total_collected = net_pot;
     }
 
-    // Rake calculation for 888 Cash (888 Cash omits rake line; MTT/BLAST/SNG have 0 rake)
-    let net_pot = sum_put_in - total_returned;
-    let rake_units = if !format.is_tournament() && net_pot > total_collected && total_collected > 0 {
-        let diff = net_pot - total_collected;
-        // Guard against corrupt hands: 888 Cash rake is at most 10% (or up to 2 cents on micro pots)
-        if (diff as i128) * 10 <= net_pot as i128 || diff <= 200 {
-            diff
-        } else {
-            0
-        }
+    let rake_units = if net_pot > total_collected
+        && total_collected > 0
+        && valid_rake(net_pot - total_collected)
+    {
+        net_pot - total_collected
     } else {
         0
     };
+    if reported_pot.is_some_and(|v| v != net_pot) || reported_rake.is_some_and(|v| v != rake_units) {
+        return Err(QuarantineReason::ParseError("888: pot or rake mismatches summary".into()));
+    }
 
     Ok(RawParsedHand {
         room: Room::Poker888,
@@ -902,6 +972,7 @@ fn parse_888_post_line(line: &str, seats: &[RawSeat]) -> Option<(usize, Post888,
 fn parse_888_action_line(
     line: &str,
     seats: &[RawSeat],
+    rem_stacks: &[Units],
 ) -> Option<(usize, ActionKind, Units, bool)> {
     let (idx, tail) = split_888_actor(line, seats)?;
     let t = tail.trim();
@@ -927,7 +998,11 @@ fn parse_888_action_line(
         .strip_prefix("is all-In")
         .or_else(|| t.strip_prefix("is all-in"))
     {
-        let amt = parse_bracket_amount(rest).unwrap_or(0);
+        // Match canonical all-in accounting before computing uncalled bets and cash rake.
+        let amt = match rest.trim() {
+            "" | "." => rem_stacks[idx],
+            _ => parse_bracket_amount(rest).unwrap_or(0),
+        };
         return Some((idx, ActionKind::AllIn, amt, true));
     }
     None
@@ -962,6 +1037,11 @@ fn parse_888_shows_line<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, 
     } else {
         None
     }
+}
+
+// Keep an empty value so a declared field without an amount fails validation.
+fn summary_value<'a>(field: &'a str, label: &str) -> Option<&'a str> {
+    field.strip_prefix(label).filter(|s| s.is_empty() || s.starts_with(char::is_whitespace))
 }
 
 fn parse_888_collected_line(line: &str, seats: &[RawSeat]) -> Option<(usize, Units)> {
@@ -1000,14 +1080,14 @@ fn split_888_actor<'a>(line: &'a str, seats: &[RawSeat]) -> Option<(usize, &'a s
     for (idx, s) in seats.iter().enumerate() {
         let name = s.player_name.as_str();
         if let Some(rest) = line.strip_prefix(name) {
-            if rest.starts_with(' ') {
+            if rest.starts_with(char::is_whitespace) {
                 if best.is_none_or(|(_, blen)| name.len() > blen) {
                     best = Some((idx, name.len()));
                 }
             }
         }
     }
-    best.map(|(idx, len)| (idx, &line[len + 1..]))
+    best.map(|(idx, len)| (idx, line[len..].trim_start()))
 }
 
 fn find_seat_exact(seats: &[RawSeat], name: &str) -> Option<usize> {

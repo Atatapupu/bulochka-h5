@@ -474,3 +474,129 @@ fn non_br_hands_omit_br_stage_and_table() {
         "Non-BR database must have empty by_br_stage"
     );
 }
+
+#[tokio::test]
+async fn pot_strength_drills_use_the_requested_street_even_with_a_partial_index() {
+    use axum::{Json, extract::State};
+    use pd_server::handlers_research::{
+        compute_pots_report, query_pots_report_hand_uids, query_pots_report_hands,
+    };
+    use pd_server::{AppState, ServerConfig};
+    use serde_json::{from_value, json};
+
+    let tmp = temp_db_root("strength_drill");
+    let state = AppState::new_with_config_path(ServerConfig::default(), tmp.0.join("config.sqlite"))
+        .unwrap();
+    let (_, db) = state.open_or_create_db(&tmp.0.join("ft.pddb"), true, true).unwrap();
+    let hero = {
+        let mut db = db.write().unwrap();
+        db.ingest_hands("ft", vec![parse_canon(BR_MYSTERY_FT_3P, 1)], vec![]).unwrap();
+        db.resolve_player_id(Room::GGPoker, "Hero").unwrap().unwrap()
+    };
+    // Hero holds 55 on K-2-6-5-2. His full house only exists on the river.
+    let subject = json!({"kind": "player", "player_id": hero});
+    let drill = json!({"kind": "hand_strength", "slot": 18, "street": "last"});
+    let query = json!({"subject": subject, "drill": drill});
+    let cold = query_pots_report_hands(State(state.clone()), Json(from_value(query.clone()).unwrap()))
+        .await.unwrap().0;
+    assert_eq!(cold.total_count, 1);
+    let uid = cold.items[0].hand_uid;
+
+    for (enabled, street) in [(false, "last"), (true, "flop"), (true, "last")] {
+        let report = json!({
+            "subject": subject,
+            "sections": {"by_hand_strength": enabled},
+            "hand_strength_street": street,
+            "initial_hands_limit": 5,
+            "initial_hands_drill": drill,
+        });
+        let result = compute_pots_report(State(state.clone()), Json(from_value(report.clone()).unwrap()))
+            .await.unwrap().0;
+        let initial = result.initial_hands.unwrap();
+        assert_eq!(initial.total_count, 1, "initial drill, enabled={enabled}, street={street}");
+        assert_eq!(initial.items[0].hand_uid, uid);
+
+        let mut same_report = report;
+        same_report["drill"] = drill.clone();
+        for req in [same_report, query.clone()] {
+            let page = query_pots_report_hands(State(state.clone()), Json(from_value(req.clone()).unwrap()))
+                .await.unwrap().0;
+            let ids = query_pots_report_hand_uids(State(state.clone()), Json(from_value(req).unwrap()))
+                .await.unwrap().0;
+            assert_eq!(page.total_count, 1);
+            assert_eq!(page.items[0].hand_uid, uid);
+            assert_eq!(ids.hand_uids, [uid]);
+        }
+    }
+}
+
+async fn pool_graph(
+    tag: &str,
+    uploads: Vec<Vec<pd_model::CanonicalHand>>,
+    filter: FilterSpec,
+) -> pd_server::handlers_players::PlayerGraphResponse {
+    use axum::{extract::State, Json};
+    use pd_server::handlers_players::{player_graph, PlayerGraphRequest};
+    use pd_server::{AppState, ServerConfig};
+
+    let tmp = temp_db_root(tag);
+    let state = AppState::new_with_config_path(ServerConfig::default(), tmp.0.join("config.sqlite"))
+        .unwrap();
+    let (_, db) = state.open_or_create_db(&tmp.0.join("graph.pddb"), true, true).unwrap();
+    for hands in uploads {
+        db.write().unwrap().ingest_hands("graph", hands, vec![]).unwrap();
+    }
+    let request = PlayerGraphRequest {
+        filter: Some(filter),
+        max_points: Some(50),
+        ..Default::default()
+    };
+    player_graph(State(state), Json(request)).await.unwrap().0
+}
+
+fn timed_ps_hand(id: u64, ts: i64) -> pd_model::CanonicalHand {
+    let raw = PS_MTT_CONTROL.replace("25400123456", &format!("{}", 25400123456 + id));
+    let mut hand = parse_canon(&raw, id);
+    hand.hand_rec.timestamp_utc = ts;
+    hand
+}
+
+#[tokio::test]
+async fn pool_graph_does_not_thin_a_small_battle_royale_stage() {
+    let mut hands: Vec<_> = (1..=200).map(|i| timed_ps_hand(i, i as i64)).collect();
+    for i in 201..=205 {
+        let raw = BR_RUSH_5MAX.replace("1333744656", &format!("{}", 1333744656 + i));
+        hands.push(parse_canon(&raw, i));
+    }
+    let filter = FilterSpec {
+        battle_royale_stages: vec!["rush".into()],
+        ..Default::default()
+    };
+    let graph = pool_graph("rush_only", vec![hands], filter).await;
+    assert_eq!((graph.total_hands, graph.seat_hands), (5, 25));
+    assert_eq!(graph.points.len(), 6, "origin plus all five matching hands");
+}
+
+#[tokio::test]
+async fn pool_graph_orders_more_than_sixteen_overlapping_uploads() {
+    let uploads = (0..17)
+        .map(|i| vec![timed_ps_hand(i * 2 + 1, 100), timed_ps_hand(i * 2 + 2, 200)])
+        .collect();
+    let graph = pool_graph("overlap", uploads, FilterSpec::default()).await;
+    assert_eq!((graph.total_hands, graph.points.len()), (34, 35));
+    assert!(graph.points.windows(2).all(|w| w[0].timestamp_utc <= w[1].timestamp_utc));
+}
+
+#[tokio::test]
+async fn pool_graph_breaks_tied_upload_boundaries_by_uid() {
+    // Upload A at t=200 wins 0.5 BB in the big blind. Upload B starts earlier,
+    // then loses 1.6 BB in the flipout at the same t=200 but with a higher UID.
+    let mut flip = parse_canon(BR_FLIPOUT_2MAX, 3);
+    flip.hand_rec.timestamp_utc = 200;
+    let uploads = vec![vec![timed_ps_hand(1, 200)], vec![timed_ps_hand(2, 100), flip]];
+    let filter = FilterSpec { positions: vec!["BB".into()], ..Default::default() };
+    let graph = pool_graph("same_time", uploads, filter).await;
+    assert_eq!(graph.total_hands, 3);
+    assert_eq!(graph.points[2].net_bb, 1.0);
+    assert!((graph.net_bb + 0.6).abs() < 1e-9);
+}

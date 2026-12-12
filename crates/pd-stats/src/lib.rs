@@ -20,7 +20,8 @@ pub use custom_spec::{
 pub use distributions::{
     buckets_from_bb_edges, buckets_from_multiple_edges, buckets_from_pct_edges, combo_169_label,
     compute_cell_distribution, compute_cell_distribution_cancellable,
-    compute_cell_distribution_with_hands, compute_cell_distribution_with_hands_cancellable,
+    compute_cell_distribution_with_hands, compute_cell_distribution_with_hands_and_cache,
+    compute_cell_distribution_with_hands_cancellable,
     compute_plain_cell_distribution, compute_plain_cell_distribution_with_hands,
     compute_plain_cell_distribution_with_hands_cancellable, compute_stats_and_distribution,
     compute_stats_and_distribution_cancellable, default_buckets_for_basis,
@@ -35,7 +36,8 @@ pub use distributions::{
 pub use drilldown::{
     audit_branch_closure_hands, collect_stat_sample_uids_batch,
     collect_stat_sample_uids_batch_cancellable, query_stat_hands, query_stat_hands_cancellable,
-    query_stat_hands_with_minus_set, query_stat_hands_with_minus_set_cancellable,
+    query_stat_hands_with_minus_set, query_stat_hands_with_minus_set_and_cache,
+    query_stat_hands_with_minus_set_cancellable,
     validate_branch_closure, BranchClosureAudit, BranchClosureReport, BranchSummary,
     DrilldownEntry, DrilldownFilter, HandDrilldownResult, HandSet,
 };
@@ -66,6 +68,7 @@ pub use vm::{
 
 #[cfg(test)]
 mod tests {
+    mod regress_stats;
     use super::*;
     use pd_equity::classify::{enrich_hand, PostflopCategory};
     use pd_model::{
