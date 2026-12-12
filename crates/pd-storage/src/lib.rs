@@ -730,6 +730,8 @@ pub struct Database {
     player_point_cache: RwLock<HashMap<u64, Option<(u8, String)>>>,
     /// In-progress streaming chunked uploads keyed by `upload_id`.
     active_uploads: HashMap<u32, StreamingUploadHandle>,
+    /// Closed uploads whose final SQLite flush failed. Their committed chunks remain visible.
+    pending_finishes: HashMap<u32, StreamingUploadHandle>,
     /// Lazy cache of live quarantine entry fingerprints to avoid duplicating already-logged broken hands on re-import.
     quarantine_seen: Option<HashSet<u64>>,
     /// Cached database byte size on disk (`DISK_BYTES_UNSET` when uncomputed or invalidated after mutations).
@@ -1111,6 +1113,7 @@ impl Database {
             player_by_id: OnceLock::new(),
             player_point_cache: RwLock::new(HashMap::new()),
             active_uploads: HashMap::new(),
+            pending_finishes: HashMap::new(),
             quarantine_seen: None,
             cached_disk_bytes: AtomicU64::new(DISK_BYTES_UNSET),
             live_counts: OnceLock::new(),
@@ -1667,6 +1670,7 @@ impl Database {
         opts: IngestOptions,
     ) -> Result<u32> {
         let _writer = self.reserve_segment_output()?;
+        self.retry_pending_finishes()?;
         let upload_id = self.manifest.next_upload_id;
         let now = now_unix_secs();
         let source_path = source.as_ref().to_string();
@@ -1716,6 +1720,19 @@ impl Database {
     /// Inspect metadata & running totals for an active streaming upload.
     pub fn streaming_upload_handle(&self, upload_id: u32) -> Option<&StreamingUploadHandle> {
         self.active_uploads.get(&upload_id)
+    }
+
+    fn summary_uploads(&self) -> impl Iterator<Item = &StreamingUploadHandle> {
+        self.active_uploads.values().chain(self.pending_finishes.values())
+    }
+
+    // Server jobs end on a failed finish. Recover before the next import or maintenance
+    // operation even if nobody retries the old upload ID. Stop on the first persistent error.
+    fn retry_pending_finishes(&mut self) -> Result<()> {
+        while let Some(id) = self.pending_finishes.keys().next().copied() {
+            self.finish_streaming_upload(id)?;
+        }
+        Ok(())
     }
 
     /// Record hands that were fast-skipped as guaranteed live duplicates directly inside worker threads
@@ -2285,10 +2302,7 @@ impl Database {
 
         // Commit manifest & live in-memory segment list (skip manifest disk rewrite on 100% duplicate chunks!)
         let new_dirty = self.summary_dirty_on_open
-            || self
-                .active_uploads
-                .values()
-                .any(|h| !h.pending_summary_deltas.is_empty());
+            || self.summary_uploads().any(|h| !h.pending_summary_deltas.is_empty());
         let dirty_changed = new_dirty != self.manifest.summary_dirty;
         let has_new_seg = new_segment_id.is_some();
 
@@ -2348,36 +2362,41 @@ impl Database {
 
     /// Finalize an active streaming upload, flushing any deferred `player_summary` deltas into
     /// SQLite in a single transaction, and return its cumulative [`UploadReceipt`].
+    /// If the flush fails, retry this ID before the next import, rollback or compaction
+    /// commit. Those operations finish the closed upload automatically.
     pub fn finish_streaming_upload(&mut self, upload_id: u32) -> Result<UploadReceipt> {
         self.require_writable()?;
-        let mut handle = self.active_uploads.remove(&upload_id).ok_or_else(|| {
-            StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
-        })?;
+        let mut handle = self
+            .active_uploads
+            .remove(&upload_id)
+            .or_else(|| self.pending_finishes.remove(&upload_id))
+            .ok_or_else(|| {
+                StorageError::NotFound(format!("active streaming upload {upload_id} not found"))
+            })?;
+        // No worker can append after finish, even when SQLite needs a retry.
+        if self.active_uploads.is_empty() {
+            self.dedup.unload_dedup_index();
+            self.quarantine_seen = None;
+        }
         if !handle.pending_summary_deltas.is_empty() {
             let mut deltas: Vec<(u64, PlayerSummaryDelta)> =
                 std::mem::take(&mut handle.pending_summary_deltas).into_iter().collect();
             deltas.sort_unstable_by_key(|(pid, _)| *pid);
             if let Err(err) = self.meta.apply_player_summary_deltas(&deltas) {
-                // The WAL transaction rolled back. Keep the upload visible and retryable.
+                // Preserve deltas for reads and retries without blocking rollback or compaction.
                 handle.pending_summary_deltas = deltas.into_iter().collect();
-                self.active_uploads.insert(upload_id, handle);
+                self.pending_finishes.insert(upload_id, handle);
                 return Err(err);
             }
         }
         let still_dirty = self.summary_dirty_on_open
-            || self
-                .active_uploads
-                .values()
-                .any(|h| !h.pending_summary_deltas.is_empty());
+            || self.summary_uploads().any(|h| !h.pending_summary_deltas.is_empty());
         if self.manifest.summary_dirty != still_dirty {
             self.manifest.summary_dirty = still_dirty;
             self.manifest.updated_at = now_unix_secs();
             self.save_manifest()?;
         }
-        // Release the in-memory dedup HashMap (~528 MB on 10M hands) once all uploads finish.
         if self.active_uploads.is_empty() {
-            self.dedup.unload_dedup_index();
-            self.quarantine_seen = None;
             let _ = self.meta.checkpoint_passive();
         }
         self.invalidate_disk_bytes_cache();
@@ -3421,6 +3440,8 @@ impl Database {
                 "cannot rollback an upload while an import is in progress".into(),
             ));
         }
+        // Flush all positive contributions before subtracting any committed hands.
+        self.retry_pending_finishes()?;
         if self.meta.get_upload(upload_id)?.is_none_or(|u| u.tombstoned) {
             return Ok(false);
         }
@@ -3508,7 +3529,7 @@ impl Database {
         let rows: Vec<(u64, PlayerSummaryDelta)> = deltas.into_iter().collect();
         let written = self.meta.replace_all_player_summaries(&rows)?;
         // This scan included every committed segment, including unflushed upload chunks.
-        for handle in self.active_uploads.values_mut() {
+        for handle in self.active_uploads.values_mut().chain(self.pending_finishes.values_mut()) {
             handle.pending_summary_deltas.clear();
         }
         self.summary_dirty_on_open = false;
@@ -3981,6 +4002,10 @@ impl Database {
         {
             batch.cleanup_staged();
             return Err(StorageError::Busy("incomplete or mismatched compaction batch".into()));
+        }
+        if let Err(e) = self.retry_pending_finishes() {
+            batch.cleanup_staged();
+            return Err(e);
         }
         let (dedup_tmp, masks_tmp, dedup_count) = match batch.finish_dedup_writer() {
             Ok(v) => v,
@@ -4890,10 +4915,10 @@ impl Database {
     }
 
     /// O(1) lookup of a single player's incremental summary stats from `meta.sqlite::player_summary`
-    /// plus any in-flight deferred deltas from active streaming uploads.
+    /// plus any deferred deltas from committed chunks still awaiting a flush.
     pub fn get_player_summary(&self, player_id: u64) -> Result<Option<PlayerSummaryRecord>> {
         let mut base = self.meta.get_player_summary(player_id)?;
-        for handle in self.active_uploads.values() {
+        for handle in self.summary_uploads() {
             if let Some(d) = handle.pending_summary_deltas.get(&player_id) {
                 if d.hands == 0 {
                     continue;
@@ -4925,9 +4950,9 @@ impl Database {
         player_ids: &[u64],
     ) -> Result<HashMap<u64, PlayerSummaryRecord>> {
         let mut map = self.meta.get_player_summaries_batch(player_ids)?;
-        if !self.active_uploads.is_empty() {
+        if !self.active_uploads.is_empty() || !self.pending_finishes.is_empty() {
             let req_set: HashSet<u64> = player_ids.iter().copied().collect();
-            for handle in self.active_uploads.values() {
+            for handle in self.summary_uploads() {
                 let mut apply = |pid, d: &PlayerSummaryDelta| {
                     if d.hands == 0 {
                         return;
@@ -4974,12 +4999,12 @@ impl Database {
     /// Read all rows from `meta.sqlite::player_summary` (no `JOIN`, no truncation), plus active deltas.
     pub fn list_all_player_summaries_raw(&self) -> Result<Vec<PlayerSummaryRecord>> {
         let mut rows = self.meta.list_all_player_summaries_raw()?;
-        if !self.active_uploads.is_empty() {
+        if !self.active_uploads.is_empty() || !self.pending_finishes.is_empty() {
             let mut by_pid: HashMap<u64, PlayerSummaryRecord> = rows
                 .into_iter()
                 .map(|r| (r.player_id, r))
                 .collect();
-            for handle in self.active_uploads.values() {
+            for handle in self.summary_uploads() {
                 for (&pid, d) in &handle.pending_summary_deltas {
                     if d.hands == 0 {
                         continue;
@@ -5009,7 +5034,7 @@ impl Database {
 
     /// Return all `player_id`s in `player_summary` meeting `min_hands` (no `JOIN`, no truncation).
     pub fn list_player_ids_by_min_hands(&self, min_hands: u64) -> Result<Vec<u64>> {
-        if self.active_uploads.is_empty() {
+        if self.active_uploads.is_empty() && self.pending_finishes.is_empty() {
             return self.meta.list_player_ids_by_min_hands(min_hands);
         }
         Ok(self

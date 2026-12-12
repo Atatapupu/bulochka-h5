@@ -91,6 +91,72 @@ fn failed_final_flush_can_retry_without_losing_pending_hands() {
 }
 
 #[test]
+fn audit_new_import_recovers_failed_finish_once() {
+    let (dir, mut db) = fixture();
+    let id = two_chunks(&mut db);
+    fail_summary_writes(&dir);
+    assert!(db.finish_streaming_upload(id).is_err());
+    sql(&dir, "DROP TRIGGER fail_update");
+
+    // A server job ends on error. Retrying the file starts a different upload.
+    let retry = db
+        .ingest_hands("retry", vec![hand(2, ""), hand(3, ""), hand(4, "")], vec![])
+        .unwrap();
+    assert_eq!((retry.hands_deduped, retry.hands_inserted), (2, 1));
+    assert!(!db.is_summary_dirty());
+    assert!(db.rollback_upload(retry.upload_id).unwrap());
+    drop(db);
+    let db = Database::open_read_only(dir.path()).unwrap();
+    let hero = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+    assert_eq!(db.fast_live_hand_count(), 3);
+    assert_eq!(db.get_player_summary(hero).unwrap().unwrap().hands, 3);
+}
+
+#[test]
+fn audit_rollback_recovers_failed_finish_before_subtracting_summary() {
+    let (dir, mut db) = fixture();
+    let hero = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+    let id = two_chunks(&mut db);
+    fail_summary_writes(&dir);
+    assert!(db.finish_streaming_upload(id).is_err());
+    assert!(matches!(db.rollback_upload(id), Err(StorageError::Sqlite(_))));
+    assert!(db.hand_uid_is_live(3));
+    assert_eq!(db.get_player_summaries_batch(&[hero]).unwrap()[&hero].hands, 3);
+    assert!(db.list_player_ids_by_min_hands(3).unwrap().contains(&hero));
+
+    sql(&dir, "DROP TRIGGER fail_update");
+    assert!(db.rollback_upload(id).unwrap());
+    assert!(!db.rollback_upload(id).unwrap());
+    assert!(!db.is_summary_dirty());
+    assert_eq!(db.fast_live_hand_count(), 1);
+    assert_eq!(db.get_player_summary(hero).unwrap().unwrap().hands, 1);
+}
+
+#[test]
+fn audit_compaction_waits_for_live_import_and_recovers_failed_finish() {
+    let (dir, mut db) = fixture();
+    let id = two_chunks(&mut db);
+    let live = db.begin_streaming_upload("live", IngestOptions::default()).unwrap();
+    fail_summary_writes(&dir);
+    assert!(db.finish_streaming_upload(id).is_err());
+    assert!(matches!(db.rollback_upload(id), Err(StorageError::Busy(_))));
+    assert!(matches!(db.compact_segments(), Err(StorageError::Busy(_))));
+    db.cancel_streaming_upload(live, false).unwrap();
+    assert!(matches!(db.compact_segments(), Err(StorageError::Sqlite(_))));
+    assert!(db.is_summary_dirty());
+    assert!(db.hand_uid_is_live(3));
+
+    sql(&dir, "DROP TRIGGER fail_update");
+    assert_eq!(db.compact_segments().unwrap().hands_kept, 3);
+    drop(db);
+    let db = Database::open_read_only(dir.path()).unwrap();
+    let hero = db.resolve_player_id(Room::PokerStars, "Hero").unwrap().unwrap();
+    assert!(!db.is_summary_dirty());
+    assert_eq!(db.get_player_summary(hero).unwrap().unwrap().hands, 3);
+    assert!(db.hand_uid_is_live(3));
+}
+
+#[test]
 fn summary_rebuild_does_not_double_count_pending_chunks() {
     let (_dir, mut db) = fixture();
     let hero = db
