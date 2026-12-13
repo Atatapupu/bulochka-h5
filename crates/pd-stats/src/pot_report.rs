@@ -1,17 +1,87 @@
+#[path = "pot_meta_sidecar.rs"]
+mod pot_meta_sidecar;
+
 use crate::error::Result;
 use crate::query::{canonical_hero_position, AllInMode, QueryFilter, Subject, ALL_TOURNEY_FORMAT_MASK};
-use crate::vm::{db_has_live_overlays, load_tombstoned_set, stats_pool};
+use crate::vm::{
+    db_has_live_overlays, load_tombstoned_set, stats_pool, EventSuperchunkCursor,
+    POOL_EVENT_SUPERCHUNK_BLOCKS,
+};
 use pd_model::{
     ev_flags, pf_flags, ActionKind, Card, Currency, EventV2Rec, GameFormat, HandRec,
     PlayerHandRec, Position, Room, Units,
 };
-use pd_storage::Database;
+use pd_storage::{Database, SegmentReader};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
+
+/// Prebuild or verify `seg_XXXXXX/pot_meta.bin` sidecars across all live segments of a writable DB
+/// in parallel so subsequent Pot Reports skip `events.zst` decompression completely.
+/// Cleanly returns `0` without writing on read-only DBs.
+pub fn ensure_pot_meta_sidecars(db: &Database) -> usize {
+    if db.is_read_only() {
+        return 0;
+    }
+    let segs: Vec<&SegmentReader> = db
+        .segments()
+        .iter()
+        .filter(|s| s.header().n_hands > 0 && pot_meta_sidecar::load_pot_meta(s).is_none())
+        .collect();
+    if segs.is_empty() {
+        return 0;
+    }
+    stats_pool().install(|| {
+        segs.par_iter()
+            .filter(|seg| {
+                pot_meta_sidecar::build_pot_meta_in_memory(seg)
+                    .is_some_and(|m| pot_meta_sidecar::write_pot_meta_atomic(seg, &m))
+            })
+            .count()
+    })
+}
+
+/// Bulk-read `seg_XXXXXX/tournament_hashes.bin` into a `Vec<u64>` (zero per-hand `OnceLock` lookup).
+/// Stage B: swap directly to WS1's zero-copy `seg.tournament_hashes_slice()`.
+fn read_tournament_hashes_vec(seg: &SegmentReader) -> Option<Vec<u64>> {
+    if !seg.has_tournament_hashes() {
+        return None;
+    }
+    let path = seg.dir().join("tournament_hashes.bin");
+    let raw = std::fs::read(&path).ok()?;
+    let n_hands = seg.header().n_hands as usize;
+    if raw.len() != n_hands.saturating_mul(8) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n_hands);
+    for chunk in raw.chunks_exact(8) {
+        out.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    Some(out)
+}
+
+/// Read all `PlayerHandRec` records of `seg` sequentially using 64-block bulk OS reads
+/// without nested rayon thread-pool contention.
+fn read_all_player_hands_bulk_into(
+    seg: &SegmentReader,
+    cancel: Option<&AtomicBool>,
+    blk_buf: &mut Vec<PlayerHandRec>,
+    raw_buf: &mut Vec<u8>,
+    out: &mut Vec<PlayerHandRec>,
+) -> Result<usize> {
+    out.clear();
+    let expected = seg.header().n_player_hands as usize;
+    if out.capacity() < expected {
+        out.reserve(expected - out.capacity());
+    }
+    seg.for_each_player_block_bulk_cancellable(cancel, blk_buf, raw_buf, |blk| {
+        out.extend_from_slice(blk);
+    })?;
+    Ok(out.len())
+}
 
 fn default_true() -> bool {
     true
@@ -1019,6 +1089,551 @@ struct AnalyzedHand {
     strength_slot: Option<u8>,
 }
 
+/// Shared hand-level event scan result reused across all seats (6-9x faster on Pool / multi-seat scans).
+pub(super) struct HandPotShared {
+    pub pot: Units,
+    pub first_collect_pot: Units,
+    pub seen_stack_mask: u16,
+    pub table_stack_sum: i128,
+    pub table_stack_cnt: u8,
+    pub pf_raises: u8,
+    pub pf_limps: u8,
+    pub pf_allin_mask: u16,
+    pub pf_folded_mask: u16,
+    pub pf_nonfold_seats_mask: u16,
+    pub sb_seat: u8,
+    pub bb_seat: u8,
+    pub flop_players_from_ev: u8,
+    pub has_postflop_decision: bool,
+    pub seat_inv_excl_ante: [Units; 16],
+    pub seat_inv_preflop: [Units; 16],
+    pub seat_folded_street: [u8; 16],
+    pub seat_first_eff_stack: [Units; 16],
+    pub top1_pf_stack: Units,
+    pub top1_pf_seat: u8,
+    pub top2_pf_stack: Units,
+}
+
+pub(super) fn analyze_hand_shared(hand: &HandRec, events: &[EventV2Rec]) -> HandPotShared {
+    let strict_allin_mask = ev_flags::STRICT_ALLIN | ev_flags::ALLIN_ON_POST;
+
+    let mut pot: Units = hand.splash_units.max(0);
+    let mut first_collect_pot: Units = 0;
+    let mut seen_stack_mask: u16 = 0;
+    let mut table_stack_sum: i128 = 0;
+    let mut table_stack_cnt: u8 = 0;
+
+    let mut pf_raises: u8 = 0;
+    let mut pf_limps: u8 = 0;
+    let mut pf_allin_mask: u16 = 0;
+    let mut pf_folded_mask: u16 = 0;
+    let mut pf_nonfold_seats_mask: u16 = 0;
+    let mut sb_seat: u8 = 0xFF;
+    let mut bb_seat: u8 = 0xFF;
+    let mut flop_players_from_ev: u8 = 0;
+    let mut has_postflop_decision: bool = false;
+
+    let mut seat_inv_excl_ante = [0 as Units; 16];
+    let mut seat_inv_preflop = [0 as Units; 16];
+    let mut seat_folded_street = [0xFFu8; 16];
+    let mut seat_first_eff_stack = [0 as Units; 16];
+    let mut seat_max_pf_stack = [0 as Units; 16];
+    let mut other_max_pf_stack: Units = 0;
+
+    for ev in events {
+        let act = ActionKind::from_u8(ev.action);
+        let seat = ev.actor_seat;
+        let in_range = (seat as usize) < 16;
+        let s = seat as usize;
+        let seat_bit = if in_range { 1u16 << seat } else { 0 };
+
+        if in_range && ev.own_stack_before > 0 && (seen_stack_mask & seat_bit) == 0 {
+            seen_stack_mask |= seat_bit;
+            table_stack_sum += ev.own_stack_before as i128;
+            table_stack_cnt += 1;
+        }
+
+        if ev.street == 0 {
+            let is_pf_strict_ai = (ev.flags & strict_allin_mask) != 0
+                || ((act.is_post()
+                    || matches!(
+                        act,
+                        ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
+                    ))
+                    && ev.own_stack_before > 0
+                    && ev.amount >= ev.own_stack_before);
+            if is_pf_strict_ai {
+                pf_allin_mask |= seat_bit;
+            }
+            if in_range {
+                if ev.own_stack_before > seat_max_pf_stack[s] {
+                    seat_max_pf_stack[s] = ev.own_stack_before;
+                }
+                if seat_first_eff_stack[s] == 0
+                    && act.is_decision()
+                    && ev.eff_stack_at_decision > 0
+                {
+                    seat_first_eff_stack[s] = ev.eff_stack_at_decision;
+                }
+            } else if ev.own_stack_before > other_max_pf_stack {
+                other_max_pf_stack = ev.own_stack_before;
+            }
+        }
+        if ev.street >= 1 && act.is_decision() {
+            has_postflop_decision = true;
+        }
+        if ev.street == 1 && flop_players_from_ev == 0 && ev.players_in_pot > 0 {
+            flop_players_from_ev = ev.players_in_pot;
+        }
+
+        match act {
+            ActionKind::PostAnte => {
+                pot += ev.amount;
+                if in_range && ev.street == 0 {
+                    seat_inv_preflop[s] += ev.amount;
+                }
+            }
+            ActionKind::PostSb => {
+                pot += ev.amount;
+                if sb_seat == 0xFF {
+                    sb_seat = seat;
+                }
+                if in_range {
+                    seat_inv_excl_ante[s] += ev.amount;
+                    if ev.street == 0 {
+                        seat_inv_preflop[s] += ev.amount;
+                    }
+                }
+            }
+            ActionKind::PostBb => {
+                pot += ev.amount;
+                if bb_seat == 0xFF {
+                    bb_seat = seat;
+                }
+                if in_range {
+                    seat_inv_excl_ante[s] += ev.amount;
+                    if ev.street == 0 {
+                        seat_inv_preflop[s] += ev.amount;
+                    }
+                }
+            }
+            ActionKind::PostDead | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+                pot += ev.amount;
+                if in_range {
+                    seat_inv_excl_ante[s] += ev.amount;
+                    if ev.street == 0 {
+                        seat_inv_preflop[s] += ev.amount;
+                    }
+                }
+            }
+            ActionKind::Call => {
+                pot += ev.amount;
+                if ev.street == 0 {
+                    pf_nonfold_seats_mask |= seat_bit;
+                    if pf_raises == 0 {
+                        pf_limps = pf_limps.saturating_add(1);
+                    }
+                }
+                if in_range {
+                    seat_inv_excl_ante[s] += ev.amount;
+                    if ev.street == 0 {
+                        seat_inv_preflop[s] += ev.amount;
+                    }
+                }
+            }
+            ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => {
+                pot += ev.amount;
+                if ev.street == 0 {
+                    pf_nonfold_seats_mask |= seat_bit;
+                    if (act != ActionKind::AllIn || (ev.flags & ev_flags::IS_AGGRESSIVE) != 0)
+                        && (ev.flags & ev_flags::INCOMPLETE_ALLIN) == 0
+                    {
+                        pf_raises = pf_raises.saturating_add(1);
+                    }
+                }
+                if in_range {
+                    seat_inv_excl_ante[s] += ev.amount;
+                    if ev.street == 0 {
+                        seat_inv_preflop[s] += ev.amount;
+                    }
+                }
+            }
+            ActionKind::Check => {
+                if ev.street == 0 {
+                    pf_nonfold_seats_mask |= seat_bit;
+                }
+            }
+            ActionKind::Fold => {
+                if ev.street == 0 {
+                    pf_folded_mask |= seat_bit;
+                }
+                if in_range && ev.street < seat_folded_street[s] {
+                    seat_folded_street[s] = ev.street;
+                }
+            }
+            ActionKind::UncalledReturn => {
+                pot = (pot - ev.amount).max(0);
+                if in_range {
+                    seat_inv_excl_ante[s] -= ev.amount;
+                    if ev.street == 0 {
+                        seat_inv_preflop[s] -= ev.amount;
+                    }
+                }
+            }
+            ActionKind::Collect | ActionKind::CashOut => {
+                if first_collect_pot == 0 && ev.pot_before > 0 {
+                    first_collect_pot = ev.pot_before;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut top1_pf_stack: Units = other_max_pf_stack;
+    let mut top1_pf_seat: u8 = 0xFF;
+    let mut top2_pf_stack: Units = 0;
+    for (idx, &st) in seat_max_pf_stack.iter().enumerate() {
+        if st > top1_pf_stack {
+            top2_pf_stack = top1_pf_stack;
+            top1_pf_stack = st;
+            top1_pf_seat = idx as u8;
+        } else if st > top2_pf_stack {
+            top2_pf_stack = st;
+        }
+    }
+
+    HandPotShared {
+        pot,
+        first_collect_pot,
+        seen_stack_mask,
+        table_stack_sum,
+        table_stack_cnt,
+        pf_raises,
+        pf_limps,
+        pf_allin_mask,
+        pf_folded_mask,
+        pf_nonfold_seats_mask,
+        sb_seat,
+        bb_seat,
+        flop_players_from_ev,
+        has_postflop_decision,
+        seat_inv_excl_ante,
+        seat_inv_preflop,
+        seat_folded_street,
+        seat_first_eff_stack,
+        top1_pf_stack,
+        top1_pf_seat,
+        top2_pf_stack,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_analyzed_hand_from_parts(
+    hand: &HandRec,
+    player: &PlayerHandRec,
+    final_pot_units: Units,
+    table_stack_sum_in: i128,
+    table_stack_cnt_in: u8,
+    seen_stack_mask: u16,
+    pf_raises: u8,
+    pf_limps: u8,
+    pf_allin_mask_in: u16,
+    pf_folded_mask: u16,
+    pf_nonfold_seats_mask: u16,
+    sb_seat: u8,
+    bb_seat: u8,
+    flop_players_from_ev: u8,
+    has_postflop_decision: bool,
+    hero_inv_excl_ante: Units,
+    hero_inv_preflop: Units,
+    hero_folded_street: u8,
+    hero_first_eff_stack: Units,
+    max_other_stack: Units,
+    stack_basis: PotReportStackBasis,
+    hand_strength_street: Option<HandStrengthStreet>,
+) -> AnalyzedHand {
+    let hero_seat = player.seat_idx;
+    let bb = (hand.bb_units.max(1)) as f64;
+    let hero_pos_u8 = canonical_hero_position(hand, player);
+    let net_bb = player.net_units as f64 / bb;
+    let ev_bb = player.ev_net_units as f64 / bb;
+    let saw_flop_flag = (player.preflop_flags & pf_flags::SAW_FLOP) != 0;
+    let went_to_sd = (player.preflop_flags & pf_flags::WENT_TO_SD) != 0;
+    let vpip = (player.preflop_flags & pf_flags::VPIP) != 0;
+    let pfr = (player.preflop_flags & pf_flags::PFR) != 0;
+    let is_tourney = GameFormat::from_u8(hand.format).is_tournament();
+    let busted = is_tourney && (player.starting_stack + player.net_units) <= 100;
+
+    let hero_bit = 1u16 << hero_seat;
+    let mut table_stack_sum = table_stack_sum_in;
+    let mut table_stack_cnt = table_stack_cnt_in;
+    if player.starting_stack > 0 && (seen_stack_mask & hero_bit) == 0 {
+        table_stack_sum += player.starting_stack as i128;
+        table_stack_cnt += 1;
+    }
+    let avg_table_stack_units = if table_stack_cnt > 0 {
+        table_stack_sum as f64 / table_stack_cnt as f64
+    } else {
+        player.starting_stack.max(0) as f64
+    };
+
+    let hero_folded_pf = (pf_folded_mask & hero_bit) != 0;
+    let mut pf_allin_mask = pf_allin_mask_in;
+    let hero_strict_allin_pf = (pf_allin_mask & hero_bit) != 0
+        || (!hero_folded_pf
+            && player.starting_stack > 0
+            && (player.starting_stack - hero_inv_preflop) <= 0);
+    if hero_strict_allin_pf {
+        pf_allin_mask |= hero_bit;
+    }
+    let nonfolded_pf_count = hand
+        .n_players
+        .saturating_sub(pf_folded_mask.count_ones() as u8);
+    let pf_allin_nonfolded = (pf_allin_mask & !pf_folded_mask).count_ones() as u8;
+    let active_players_at_flop = nonfolded_pf_count.saturating_sub(pf_allin_nonfolded);
+    let any_pf_strict_allin = pf_allin_nonfolded > 0 || hero_strict_allin_pf;
+
+    let pot_bb = final_pot_units.max(0) as f64 / bb;
+    let invested_bb = hero_inv_excl_ante.max(0) as f64 / bb;
+
+    let saw_flop = saw_flop_flag || (hand.board_lens[0] >= 3 && !hero_folded_pf);
+    let strength_slot = hand_strength_street.and_then(|hs_street| {
+        let saw_turn = saw_flop
+            && hand.board_lens[0] >= 4
+            && ((player.preflop_flags & pf_flags::SAW_TURN) != 0 || hero_folded_street > 1);
+        let saw_river = saw_turn
+            && hand.board_lens[0] >= 5
+            && ((player.preflop_flags & pf_flags::SAW_RIVER) != 0 || hero_folded_street > 2);
+        let target_street = match hs_street {
+            HandStrengthStreet::Last => {
+                if saw_river {
+                    Some(pd_model::Street::River)
+                } else if saw_turn {
+                    Some(pd_model::Street::Turn)
+                } else if saw_flop {
+                    Some(pd_model::Street::Flop)
+                } else {
+                    None
+                }
+            }
+            HandStrengthStreet::Flop => saw_flop.then_some(pd_model::Street::Flop),
+            HandStrengthStreet::Turn => saw_turn.then_some(pd_model::Street::Turn),
+            HandStrengthStreet::River => saw_river.then_some(pd_model::Street::River),
+        };
+        target_street
+            .and_then(|st| crate::distributions::resolve_postflop_strength_slot(hand, player, st))
+    });
+    let allin_pf = saw_flop
+        && (any_pf_strict_allin || (!has_postflop_decision && hand.board_lens[0] >= 5))
+        && (hero_strict_allin_pf || active_players_at_flop <= 1);
+    let postflop_saw_flop = saw_flop && !allin_pf;
+    let wwsf_won = postflop_saw_flop
+        && ((player.preflop_flags & (pf_flags::WWSF_WON | pf_flags::WON_ANY_POT)) != 0);
+
+    let players_on_flop = if saw_flop {
+        if flop_players_from_ev >= 2 {
+            flop_players_from_ev
+        } else {
+            nonfolded_pf_count.max(2)
+        }
+    } else {
+        0
+    };
+
+    let hero_is_blind = hero_pos_u8 == Position::Sb as u8 || hero_pos_u8 == Position::Bb as u8;
+    let blinds_mask = (if sb_seat < 16 { 1u16 << sb_seat } else { 0 })
+        | (if bb_seat < 16 { 1u16 << bb_seat } else { 0 });
+    let is_bvb = hero_is_blind
+        && blinds_mask.count_ones() == 2
+        && (pf_nonfold_seats_mask & !blinds_mask) == 0
+        && (pf_nonfold_seats_mask & blinds_mask) != 0;
+
+    let pot_type = if pf_raises == 0 {
+        if pf_limps > 0 {
+            PotTypeFilter::Limped
+        } else {
+            PotTypeFilter::Unopened
+        }
+    } else if pf_raises == 1 {
+        PotTypeFilter::Srp
+    } else if pf_raises == 2 {
+        PotTypeFilter::ThreeBet
+    } else {
+        PotTypeFilter::FourBetPlus
+    };
+
+    let stack_units = match stack_basis {
+        PotReportStackBasis::Own => player.starting_stack,
+        PotReportStackBasis::Effective => {
+            if hero_first_eff_stack > 0 {
+                hero_first_eff_stack
+            } else if max_other_stack > 0 {
+                player.starting_stack.min(max_other_stack)
+            } else {
+                player.starting_stack
+            }
+        }
+    };
+    let stack_bb = stack_units.max(0) as f64 / bb;
+
+    let postflop_net_bb = if postflop_saw_flop {
+        (player.net_units + hero_inv_preflop) as f64 / bb
+    } else {
+        0.0
+    };
+
+    let bb_u = hand.bb_units.max(1) as i128;
+    let abs_net_u = (player.net_units as i128).abs();
+    let mut stas_mask = 0u8;
+    if !allin_pf && saw_flop && abs_net_u >= 2 * bb_u && abs_net_u <= 13 * bb_u {
+        stas_mask |= StasFilterTag::Net2To13.bit();
+    }
+    if !allin_pf && saw_flop && abs_net_u >= 13 * bb_u && abs_net_u <= 30 * bb_u {
+        stas_mask |= StasFilterTag::Net13To30.bit();
+    }
+    if !allin_pf && abs_net_u > 30 * bb_u {
+        stas_mask |= StasFilterTag::NetGt30.bit();
+    }
+    if !allin_pf && saw_flop && players_on_flop == 3 {
+        stas_mask |= StasFilterTag::Way3Flop.bit();
+    }
+    if allin_pf {
+        stas_mask |= StasFilterTag::AllinPf.bit();
+    }
+    if busted {
+        stas_mask |= StasFilterTag::Bust.bit();
+    }
+
+    let br_stage_u8 = hand.battle_royale_stage().map_or(0, |s| s as u8);
+    let n_players = hand.n_players;
+
+    AnalyzedHand {
+        hand_uid: hand.hand_uid,
+        hero_pos_u8,
+        net_bb,
+        net_units: player.net_units,
+        ev_bb,
+        postflop_net_bb,
+        pot_bb,
+        pot_units: final_pot_units,
+        invested_bb,
+        stack_bb,
+        avg_table_stack_units,
+        pot_type,
+        is_cash: !is_tourney,
+        currency: hand.currency,
+        is_bvb,
+        players_on_flop,
+        allin_preflop: allin_pf,
+        saw_flop,
+        went_to_sd,
+        vpip,
+        pfr,
+        wwsf_won,
+        busted,
+        stas_mask,
+        br_stage_u8,
+        n_players,
+        strength_slot,
+    }
+}
+
+#[inline]
+fn analyze_seat_from_shared(
+    hand: &HandRec,
+    player: &PlayerHandRec,
+    shared: &HandPotShared,
+    events: &[EventV2Rec],
+    stack_basis: PotReportStackBasis,
+    allin_mode: AllInMode,
+    hand_strength_street: Option<HandStrengthStreet>,
+) -> AnalyzedHand {
+    let hero_seat = player.seat_idx;
+    if hero_seat >= 16 {
+        return analyze_hand(
+            hand,
+            player,
+            events,
+            stack_basis,
+            allin_mode,
+            hand_strength_street,
+        );
+    }
+    let s = hero_seat as usize;
+    let max_other_stack = if shared.top1_pf_seat == hero_seat {
+        shared.top2_pf_stack
+    } else {
+        shared.top1_pf_stack
+    };
+    build_analyzed_hand_from_parts(
+        hand,
+        player,
+        shared.pot.max(shared.first_collect_pot),
+        shared.table_stack_sum,
+        shared.table_stack_cnt,
+        shared.seen_stack_mask,
+        shared.pf_raises,
+        shared.pf_limps,
+        shared.pf_allin_mask,
+        shared.pf_folded_mask,
+        shared.pf_nonfold_seats_mask,
+        shared.sb_seat,
+        shared.bb_seat,
+        shared.flop_players_from_ev,
+        shared.has_postflop_decision,
+        shared.seat_inv_excl_ante[s],
+        shared.seat_inv_preflop[s],
+        shared.seat_folded_street[s],
+        shared.seat_first_eff_stack[s],
+        max_other_stack,
+        stack_basis,
+        hand_strength_street,
+    )
+}
+
+#[inline]
+fn analyze_seat_from_pot_meta(
+    hand: &HandRec,
+    player: &PlayerHandRec,
+    meta: &pot_meta_sidecar::PotMetaSegment,
+    h_idx: usize,
+    stack_basis: PotReportStackBasis,
+    hand_strength_street: Option<HandStrengthStreet>,
+) -> Option<AnalyzedHand> {
+    let hm = meta.hand(h_idx)?;
+    let sv = meta.seat_vals(hm, player.seat_idx)?;
+    let max_other_stack = if hm.top1_pf_seat == player.seat_idx {
+        hm.top2_pf_stack
+    } else {
+        hm.top1_pf_stack
+    };
+    Some(build_analyzed_hand_from_parts(
+        hand,
+        player,
+        hm.final_pot_units,
+        hm.table_stack_sum as i128,
+        hm.table_stack_cnt,
+        hm.seen_stack_mask,
+        hm.pf_raises,
+        hm.pf_limps,
+        hm.pf_allin_mask,
+        hm.pf_folded_mask,
+        hm.pf_nonfold_seats_mask,
+        hm.sb_seat,
+        hm.bb_seat,
+        hm.flop_players_from_ev,
+        hm.has_postflop_decision(),
+        sv.inv_excl_ante,
+        sv.inv_preflop,
+        sv.folded_street,
+        sv.first_eff_stack,
+        max_other_stack,
+        stack_basis,
+        hand_strength_street,
+    ))
+}
+
 fn analyze_hand(
     hand: &HandRec,
     player: &PlayerHandRec,
@@ -1561,6 +2176,7 @@ struct ReportState {
     matched: u64,
     collect_index: bool,
     index_overflowed: bool,
+    local_cache_quota: usize,
     cached_hands: Vec<CachedPotHand>,
     mtt_stubs: Vec<MttHandStub>,
     summary: BucketAcc,
@@ -1614,6 +2230,7 @@ impl ReportState {
             matched: 0,
             collect_index,
             index_overflowed: false,
+            local_cache_quota: 0,
             cached_hands: Vec::new(),
             mtt_stubs: Vec::new(),
             summary: BucketAcc::new(),
@@ -2055,9 +2672,25 @@ fn record_matched_hand(
 ) {
     st.matched += 1;
     if st.collect_index && !st.index_overflowed {
-        if st.cached_hands.len() >= MAX_CACHED_POT_HANDS
-            || total_cached_hands.fetch_add(1, AtomicOrdering::Relaxed) >= MAX_CACHED_POT_HANDS
+        let can_push = if st.local_cache_quota > 0 {
+            st.local_cache_quota -= 1;
+            true
+        } else if st.cached_hands.len() >= MAX_CACHED_POT_HANDS
+            || total_cached_hands.load(AtomicOrdering::Relaxed) >= MAX_CACHED_POT_HANDS
         {
+            false
+        } else {
+            const BATCH: usize = 4_096;
+            let prev = total_cached_hands.fetch_add(BATCH, AtomicOrdering::Relaxed);
+            if prev >= MAX_CACHED_POT_HANDS {
+                false
+            } else {
+                let avail = (MAX_CACHED_POT_HANDS - prev).min(BATCH);
+                st.local_cache_quota = avail - 1;
+                true
+            }
+        };
+        if !can_push {
             st.index_overflowed = true;
             st.cached_hands.clear();
             st.cached_hands.shrink_to_fit();
@@ -2271,7 +2904,9 @@ fn pot_poll_cancel(flag: &AtomicBool, cancel: Option<&(dyn Fn() -> bool + Sync)>
 
 /// Compute the native Rust «Банки, позиции и стеки» + «Быстрые фильтры» report in a single
 /// bounded-RAM parallel streaming pass over `db` (safe from 10K up to 500M+ hands).
-const LARGE_EXPLICIT_MEMBER_THRESHOLD: usize = 64;
+const LARGE_EXPLICIT_MEMBER_THRESHOLD: usize = 2_048;
+/// Preserve the >64-member OOM guard on `mtt_stubs` / `MttEntriesSummary` aggregation.
+const MTT_STUBS_MEMBER_THRESHOLD: usize = 64;
 
 enum ExplicitMemberMatcher {
     Unbounded(std::collections::HashSet<u64>),
@@ -2459,7 +3094,7 @@ fn compute_pot_report_inner(
         && req_pf_flags == 0
         && subject.explicit_members().is_some_and(|ms| {
             !ms.is_empty()
-                && ms.len() <= LARGE_EXPLICIT_MEMBER_THRESHOLD
+                && ms.len() <= MTT_STUBS_MEMBER_THRESHOLD
                 && ms
                     .iter()
                     .all(|m| m.min_timestamp_utc.is_none() && m.max_timestamp_utc.is_none())
@@ -2519,6 +3154,9 @@ fn compute_pot_report_inner(
     };
 
     let allin_mode = spec.filter.allin_mode;
+    let overlays = db.card_overlay_view();
+    let can_use_pot_meta = !need_dec_stacks && spot_rt.is_none();
+    let allow_build_meta = !db.is_read_only();
 
     let explicit_list = subject.explicit_members();
     let large_matcher = explicit_list
@@ -2566,6 +3204,242 @@ fn compute_pot_report_inner(
                     seg_groups.push((seg_idx as u32, seg, seg_members));
                 }
             }
+
+            let eval_explicit_slice = |seg_idx: u32,
+                                       seg: &SegmentReader,
+                                       hands: &[HandRec],
+                                       slice: &[PlayerHandRec],
+                                       pot_meta: Option<&pot_meta_sidecar::PotMetaSegment>,
+                                       st: &mut ReportState,
+                                       spot_scratch: &mut Option<crate::vm::HandScratch>|
+             -> Result<()> {
+                let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                let last_b_idx = slice
+                    .last()
+                    .map_or(0, |r| seg.event_block_for_hand_idx(r.hand_local_idx));
+                let mut idx_r = 0usize;
+                let total_len = slice.len();
+                while idx_r < total_len {
+                    if (idx_r & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
+                        return Err(crate::error::StatsError::Cancelled);
+                    }
+                    let h_local = slice[idx_r].hand_local_idx;
+                    let mut group_end = idx_r + 1;
+                    while group_end < total_len && slice[group_end].hand_local_idx == h_local {
+                        group_end += 1;
+                    }
+                    let Some(hand) = hands.get(h_local as usize) else {
+                        idx_r = group_end;
+                        continue;
+                    };
+
+                    if let Some(meta) = pot_meta {
+                        for raw_rec in &slice[idx_r..group_end] {
+                            let mut rec = *raw_rec;
+                            if has_overlays {
+                                overlays.apply(&mut rec);
+                                if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                    continue;
+                                }
+                            }
+                            let a = if let Some(a_fast) = analyze_seat_from_pot_meta(
+                                hand,
+                                &rec,
+                                meta,
+                                h_local as usize,
+                                spec.stack_basis,
+                                strength_street_opt,
+                            ) {
+                                a_fast
+                            } else {
+                                let events = ev_cursor.read_for_hand(
+                                    hand,
+                                    h_local,
+                                    total_len.saturating_sub(idx_r + 1),
+                                    last_b_idx,
+                                    || pot_poll_cancel(&cancel_flag, cancel),
+                                )?;
+                                analyze_hand(
+                                    hand,
+                                    &rec,
+                                    events,
+                                    spec.stack_basis,
+                                    allin_mode,
+                                    strength_street_opt,
+                                )
+                            };
+                            st.scanned += 1;
+                            if passes_full_spec(&a, spec, required_stas_mask)
+                                && passes_stage_x_filter(
+                                    stage_base.as_ref(),
+                                    seg,
+                                    hand,
+                                    &rec,
+                                    &a,
+                                    spec,
+                                )
+                            {
+                                record_matched_hand(
+                                    st,
+                                    &total_cached_hands,
+                                    seg_idx,
+                                    hand,
+                                    &rec,
+                                    &a,
+                                    spec,
+                                    &stack_edges,
+                                    &pot_edges,
+                                    sample_cap,
+                                    top_cap,
+                                );
+                            }
+                        }
+                        idx_r = group_end;
+                        continue;
+                    }
+
+                    let group_len = group_end - idx_r;
+                    if group_len == 1 {
+                        let mut rec = slice[idx_r];
+                        if has_overlays {
+                            overlays.apply(&mut rec);
+                            if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                idx_r = group_end;
+                                continue;
+                            }
+                        }
+                        let events = ev_cursor.read_for_hand(
+                            hand,
+                            h_local,
+                            total_len.saturating_sub(idx_r + 1),
+                            last_b_idx,
+                            || pot_poll_cancel(&cancel_flag, cancel),
+                        )?;
+                        if need_dec_stacks
+                            && !crate::vm::hand_matches_decision_stacks(
+                                hand,
+                                &rec,
+                                events,
+                                &compiled_filter,
+                            )
+                        {
+                            idx_r = group_end;
+                            continue;
+                        }
+                        st.scanned += 1;
+                        let a = analyze_hand(
+                            hand,
+                            &rec,
+                            events,
+                            spec.stack_basis,
+                            allin_mode,
+                            strength_street_opt,
+                        );
+                        if passes_full_spec(&a, spec, required_stas_mask)
+                            && passes_stage_x_filter(
+                                stage_base.as_ref(),
+                                seg,
+                                hand,
+                                &rec,
+                                &a,
+                                spec,
+                            )
+                            && passes_spot_stat(
+                                spot_rt.as_ref(),
+                                spot_scratch,
+                                hand,
+                                &rec,
+                                events,
+                            )
+                        {
+                            record_matched_hand(
+                                st,
+                                &total_cached_hands,
+                                seg_idx,
+                                hand,
+                                &rec,
+                                &a,
+                                spec,
+                                &stack_edges,
+                                &pot_edges,
+                                sample_cap,
+                                top_cap,
+                            );
+                        }
+                    } else {
+                        let events = ev_cursor.read_for_hand(
+                            hand,
+                            h_local,
+                            total_len.saturating_sub(idx_r + 1),
+                            last_b_idx,
+                            || pot_poll_cancel(&cancel_flag, cancel),
+                        )?;
+                        let shared = analyze_hand_shared(hand, events);
+                        for raw_rec in &slice[idx_r..group_end] {
+                            let mut rec = *raw_rec;
+                            if has_overlays {
+                                overlays.apply(&mut rec);
+                                if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
+                                    continue;
+                                }
+                            }
+                            if need_dec_stacks
+                                && !crate::vm::hand_matches_decision_stacks(
+                                    hand,
+                                    &rec,
+                                    events,
+                                    &compiled_filter,
+                                )
+                            {
+                                continue;
+                            }
+                            st.scanned += 1;
+                            let a = analyze_seat_from_shared(
+                                hand,
+                                &rec,
+                                &shared,
+                                events,
+                                spec.stack_basis,
+                                allin_mode,
+                                strength_street_opt,
+                            );
+                            if passes_full_spec(&a, spec, required_stas_mask)
+                                && passes_stage_x_filter(
+                                    stage_base.as_ref(),
+                                    seg,
+                                    hand,
+                                    &rec,
+                                    &a,
+                                    spec,
+                                )
+                                && passes_spot_stat(
+                                    spot_rt.as_ref(),
+                                    spot_scratch,
+                                    hand,
+                                    &rec,
+                                    events,
+                                )
+                            {
+                                record_matched_hand(
+                                    st,
+                                    &total_cached_hands,
+                                    seg_idx,
+                                    hand,
+                                    &rec,
+                                    &a,
+                                    spec,
+                                    &stack_edges,
+                                    &pot_edges,
+                                    sample_cap,
+                                    top_cap,
+                                );
+                            }
+                        }
+                    }
+                    idx_r = group_end;
+                }
+                Ok(())
+            };
 
             let mut total = ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index);
             if seg_groups.len() <= 8 {
@@ -2624,11 +3498,14 @@ fn compute_pot_report_inner(
                         recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
                     }
                     if collect_mtt_inline && (seg.header().format_mask & mtt_format_mask) != 0 {
+                        let th_vec = read_tournament_hashes_vec(seg);
                         let seg_has_th = seg.has_tournament_hashes();
                         for rec in &recs {
                             if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
                                 if (mtt_format_mask & (1u32 << (hand.format & 31))) != 0 {
-                                    let th = if seg_has_th {
+                                    let th = if let Some(ref v) = th_vec {
+                                        v.get(rec.hand_local_idx as usize).copied().unwrap_or(0)
+                                    } else if seg_has_th {
                                         seg.tournament_hash(rec.hand_local_idx)
                                     } else {
                                         0
@@ -2656,7 +3533,13 @@ fn compute_pot_report_inner(
                             }
                         }
                     }
-                    let is_v2 = seg.is_v2();
+                    let pot_meta = if can_use_pot_meta {
+                        let should_build = allow_build_meta
+                            && recs.len().saturating_mul(4) >= hands.len();
+                        pot_meta_sidecar::load_or_build_pot_meta(seg, should_build)
+                    } else {
+                        None
+                    };
                     if recs.len() >= 512 {
                         let target = (recs.len() / 64).clamp(128, 2_048);
                         let mut ranges = Vec::new();
@@ -2685,47 +3568,846 @@ fn compute_pot_report_inner(
                                                 n_pot_buckets,
                                                 collect_index,
                                             ),
-                                            Vec::<EventV2Rec>::new(),
                                             None::<crate::vm::HandScratch>,
                                         )
                                     },
-                                    |(mut st, mut ev_buf, mut spot_scratch), (rs, re)| -> Result<_> {
+                                    |(mut st, mut spot_scratch), (rs, re)| -> Result<_> {
+                                        eval_explicit_slice(
+                                            seg_idx,
+                                            seg,
+                                            hands,
+                                            &recs[rs..re],
+                                            pot_meta.as_ref(),
+                                            &mut st,
+                                            &mut spot_scratch,
+                                        )?;
+                                        Ok((st, spot_scratch))
+                                    },
+                                )
+                                .map(|res| res.map(|(st, _)| st))
+                                .try_reduce(
+                                    || {
+                                        ReportState::new_boxed(
+                                            n_stack_buckets,
+                                            n_pot_buckets,
+                                            collect_index,
+                                        )
+                                    },
+                                    |mut a, b| {
+                                        a.merge(b, sample_cap, top_cap);
+                                        Ok(a)
+                                    },
+                                )
+                        })?;
+                        total.merge(seg_st, sample_cap, top_cap);
+                    } else {
+                        let mut spot_scratch: Option<crate::vm::HandScratch> = None;
+                        eval_explicit_slice(
+                            seg_idx,
+                            seg,
+                            hands,
+                            &recs,
+                            pot_meta.as_ref(),
+                            &mut total,
+                            &mut spot_scratch,
+                        )?;
+                    }
+                }
+            } else {
+                total = stats_pool().install(|| {
+                    seg_groups
+                        .into_par_iter()
+                        .try_fold(
+                            || {
+                                (
+                                    ReportState::new_boxed(
+                                        n_stack_buckets,
+                                        n_pot_buckets,
+                                        collect_index,
+                                    ),
+                                    None::<crate::vm::HandScratch>,
+                                )
+                            },
+                            |(mut st, mut spot_scratch), (seg_idx, seg, seg_members)| -> Result<_> {
+                                if pot_poll_cancel(&cancel_flag, cancel) {
+                                    return Err(crate::error::StatsError::Cancelled);
+                                }
+                                let hands = seg.hands();
+                                let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                    &seg_members,
+                                    req_pf_flags,
+                                    false,
+                                    Some(&cancel_flag),
+                                    |raw_rec, min_ts, max_ts| {
+                                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id)
+                                        {
+                                            return false;
+                                        }
+                                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
+                                        else {
+                                            return false;
+                                        };
+                                        if let Some(lo) = min_ts {
+                                            if hand.timestamp_utc < lo {
+                                                return false;
+                                            }
+                                        }
+                                        if let Some(hi) = max_ts {
+                                            if hand.timestamp_utc > hi {
+                                                return false;
+                                            }
+                                        }
+                                        if has_overlays {
+                                            if !compiled_filter.matches_hand_non_card(hand, raw_rec) {
+                                                return false;
+                                            }
+                                        } else if !compiled_filter.matches_hand(hand, raw_rec) {
+                                            return false;
+                                        }
+                                        passes_cheap_prefilter(hand, raw_rec, spec)
+                                    },
+                                )?;
+                                if recs.is_empty() {
+                                    return Ok((st, spot_scratch));
+                                }
+                                if seg_members.len() > 1 {
+                                    recs.sort_unstable_by_key(|r| {
+                                        (r.hand_local_idx, r.player_id, r.seat_idx)
+                                    });
+                                    recs.dedup_by_key(|r| {
+                                        (r.hand_local_idx, r.player_id, r.seat_idx)
+                                    });
+                                }
+                                if collect_mtt_inline
+                                    && (seg.header().format_mask & mtt_format_mask) != 0
+                                {
+                                    let th_vec = read_tournament_hashes_vec(seg);
+                                    let seg_has_th = seg.has_tournament_hashes();
+                                    for rec in &recs {
+                                        if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
+                                            if (mtt_format_mask & (1u32 << (hand.format & 31))) != 0 {
+                                                let th = if let Some(ref v) = th_vec {
+                                                    v.get(rec.hand_local_idx as usize)
+                                                        .copied()
+                                                        .unwrap_or(0)
+                                                } else if seg_has_th {
+                                                    seg.tournament_hash(rec.hand_local_idx)
+                                                } else {
+                                                    0
+                                                };
+                                                st.mtt_stubs.push(MttHandStub {
+                                                    player_id: rec.player_id,
+                                                    room_id: hand.room_id,
+                                                    game_format: hand.format,
+                                                    buyin_cents: hand.buyin_cents,
+                                                    buyin_usd_cents: hand.buyin_usd_cents(),
+                                                    buyin_currency: hand.buyin_currency,
+                                                    buyin_known: hand.buyin_is_known(),
+                                                    tournament_hash: th,
+                                                    timestamp_utc: hand.timestamp_utc,
+                                                    hand_uid: hand.hand_uid,
+                                                    starting_stack: rec.starting_stack,
+                                                    final_stack: rec
+                                                        .starting_stack
+                                                        .saturating_add(rec.net_units),
+                                                    bb_units: hand.bb_units,
+                                                    net_units: rec.net_units,
+                                                    ev_net_units: rec.ev_net_units,
+                                                    went_to_sd: (rec.preflop_flags
+                                                        & pf_flags::WENT_TO_SD)
+                                                        != 0,
+                                                    in_exact_window: true,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                                let pot_meta = if can_use_pot_meta {
+                                    let should_build = allow_build_meta
+                                        && recs.len().saturating_mul(4) >= hands.len();
+                                    pot_meta_sidecar::load_or_build_pot_meta(seg, should_build)
+                                } else {
+                                    None
+                                };
+                                eval_explicit_slice(
+                                    seg_idx,
+                                    seg,
+                                    hands,
+                                    &recs,
+                                    pot_meta.as_ref(),
+                                    &mut st,
+                                    &mut spot_scratch,
+                                )?;
+                                Ok((st, spot_scratch))
+                            },
+                        )
+                        .map(|res| res.map(|(st, _)| st))
+                        .try_reduce(
+                            || {
+                                ReportState::new_boxed(
+                                    n_stack_buckets,
+                                    n_pot_buckets,
+                                    collect_index,
+                                )
+                            },
+                            |mut a, b| {
+                                a.merge(b, sample_cap, top_cap);
+                                Ok(a)
+                            },
+                        )
+                })?;
+            }
+            total
+        }
+        _ => {
+            // RoomFilter / AllPlayers / large Cohort/Alias (> 2_048 members):
+            // 1. Zero-event `pot_meta.bin` sidecar + 64-block bulk player streaming (when available).
+            // 2. Superchunk event-block-ordered single-pass `analyze_hand_shared` via `hand_players_index()`.
+            // 3. Fallback: 64-block bulk player streaming + `EventSuperchunkCursor`.
+            let matching_segs: Vec<(u32, _)> = db
+                .segments()
+                .iter()
+                .enumerate()
+                .filter(|(_, seg)| {
+                    let hdr = seg.header();
+                    if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                        return false;
+                    }
+                    hdr.n_hands > 0
+                        && compiled_filter.segment_may_match(hdr)
+                        && (stage_base.is_none()
+                            || (seg.has_tournament_hashes()
+                                && (hdr.format_mask == 0
+                                    || (hdr.format_mask & ALL_TOURNEY_FORMAT_MASK) != 0)))
+                })
+                .map(|(i, s)| (i as u32, s))
+                .collect();
+            stats_pool().install(|| {
+                matching_segs
+                    .into_par_iter()
+                    .try_fold(
+                        || {
+                            (
+                                ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
+                                Vec::<PlayerHandRec>::with_capacity(4096),
+                                Vec::<u8>::new(),
+                                Vec::<PlayerHandRec>::new(),
+                                Vec::<EventV2Rec>::new(),
+                                Vec::<u8>::new(),
+                                None::<crate::vm::HandScratch>,
+                            )
+                        },
+                        |(
+                            mut st,
+                            mut blk_buf,
+                            mut ph_raw_buf,
+                            mut pending,
+                            mut ev_buf,
+                            mut ev_comp_buf,
+                            mut spot_scratch,
+                        ),
+                         (seg_idx, seg)|
+                         -> Result<_> {
+                            if pot_poll_cancel(&cancel_flag, cancel) {
+                                return Err(crate::error::StatsError::Cancelled);
+                            }
+                            let hands = seg.hands();
+                            let is_v2 = seg.is_v2();
+
+                            // Path A: Zero-event `pot_meta.bin` fast path (no `events.zst` decompression!).
+                            if can_use_pot_meta {
+                                if let Some(meta) =
+                                    pot_meta_sidecar::load_or_build_pot_meta(seg, allow_build_meta)
+                                {
+                                    let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                                    let mut stream_err: Option<crate::error::StatsError> = None;
+                                    seg.for_each_player_block_bulk_cancellable(
+                                        Some(&cancel_flag),
+                                        &mut blk_buf,
+                                        &mut ph_raw_buf,
+                                        |blk| {
+                                            if stream_err.is_some() {
+                                                return;
+                                            }
+                                            if pot_poll_cancel(&cancel_flag, cancel) {
+                                                stream_err =
+                                                    Some(crate::error::StatsError::Cancelled);
+                                                return;
+                                            }
+                                            for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                                if (idx_b & 63) == 0
+                                                    && pot_poll_cancel(&cancel_flag, cancel)
+                                                {
+                                                    stream_err =
+                                                        Some(crate::error::StatsError::Cancelled);
+                                                    return;
+                                                }
+                                                if has_tombstones
+                                                    && tombstoned.contains(&raw_rec.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(ref m) = large_matcher {
+                                                    if !m.contains_player(raw_rec.player_id) {
+                                                        continue;
+                                                    }
+                                                }
+                                                if req_pf_flags != 0
+                                                    && (raw_rec.preflop_flags & req_pf_flags)
+                                                        != req_pf_flags
+                                                {
+                                                    continue;
+                                                }
+                                                let h_idx = raw_rec.hand_local_idx as usize;
+                                                let Some(hand) = hands.get(h_idx) else {
+                                                    continue;
+                                                };
+                                                if has_tombstones
+                                                    && tombstoned.contains(&hand.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(ref m) = large_matcher {
+                                                    if !m.matches(
+                                                        raw_rec.player_id,
+                                                        hand.timestamp_utc,
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                }
+                                                if !compiled_filter
+                                                    .matches_hand_non_card(hand, &raw_rec)
+                                                {
+                                                    continue;
+                                                }
+                                                let mut rec = raw_rec;
+                                                if has_overlays {
+                                                    overlays.apply(&mut rec);
+                                                    if compiled_filter.only_with_hole_cards
+                                                        && rec.hole_len == 0
+                                                    {
+                                                        continue;
+                                                    }
+                                                }
+                                                if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                    continue;
+                                                }
+                                                let a = if let Some(a_fast) =
+                                                    analyze_seat_from_pot_meta(
+                                                        hand,
+                                                        &rec,
+                                                        &meta,
+                                                        h_idx,
+                                                        spec.stack_basis,
+                                                        strength_street_opt,
+                                                    )
+                                                {
+                                                    a_fast
+                                                } else {
+                                                    let events = match ev_cursor.read_for_hand(
+                                                        hand,
+                                                        rec.hand_local_idx,
+                                                        0,
+                                                        0,
+                                                        || pot_poll_cancel(&cancel_flag, cancel),
+                                                    ) {
+                                                        Ok(ev) => ev,
+                                                        Err(e) => {
+                                                            stream_err = Some(e);
+                                                            return;
+                                                        }
+                                                    };
+                                                    analyze_hand(
+                                                        hand,
+                                                        &rec,
+                                                        events,
+                                                        spec.stack_basis,
+                                                        allin_mode,
+                                                        strength_street_opt,
+                                                    )
+                                                };
+                                                st.scanned += 1;
+                                                if passes_full_spec(&a, spec, required_stas_mask)
+                                                    && passes_stage_x_filter(
+                                                        stage_base.as_ref(),
+                                                        seg,
+                                                        hand,
+                                                        &rec,
+                                                        &a,
+                                                        spec,
+                                                    )
+                                                {
+                                                    record_matched_hand(
+                                                        &mut st,
+                                                        &total_cached_hands,
+                                                        seg_idx,
+                                                        hand,
+                                                        &rec,
+                                                        &a,
+                                                        spec,
+                                                        &stack_edges,
+                                                        &pot_edges,
+                                                        sample_cap,
+                                                        top_cap,
+                                                    );
+                                                }
+                                            }
+                                        },
+                                    )?;
+                                    if let Some(e) = stream_err {
+                                        return Err(e);
+                                    }
+                                    return Ok((
+                                        st,
+                                        blk_buf,
+                                        ph_raw_buf,
+                                        pending,
+                                        ev_buf,
+                                        ev_comp_buf,
+                                        spot_scratch,
+                                    ));
+                                }
+                            }
+
+                            // Path B: Superchunk event-block-ordered single-pass `analyze_hand_shared` via `hand_players_index()`.
+                            if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+                                if seg.header().n_player_hands <= 1_000_000 {
+                                    let players_len = read_all_player_hands_bulk_into(
+                                        seg,
+                                        Some(&cancel_flag),
+                                        &mut blk_buf,
+                                        &mut ph_raw_buf,
+                                        &mut pending,
+                                    )?;
+                                    let players_buf = &pending[..players_len];
+                                    let n_blocks = seg.event_block_count();
+                                    let mut seat_recs: Vec<PlayerHandRec> = Vec::with_capacity(16);
+                                    let mut blk_idx = 0usize;
+                                    while blk_idx < n_blocks {
                                         if pot_poll_cancel(&cancel_flag, cancel) {
                                             return Err(crate::error::StatsError::Cancelled);
                                         }
-                                        let mut cur_blk: Option<(usize, u64, usize)> = None;
-                                        for (idx_r, &raw_rec) in recs[rs..re].iter().enumerate() {
-                                            if (idx_r & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
+                                        let super_opt = if is_v2 {
+                                            seg.read_event_superchunk_raw(
+                                                blk_idx,
+                                                POOL_EVENT_SUPERCHUNK_BLOCKS,
+                                                &mut ev_comp_buf,
+                                            )?
+                                        } else {
+                                            None
+                                        };
+                                        let (end_blk, base_file_off, comp_len) = match super_opt {
+                                            Some((eb, boff, clen)) if eb > blk_idx => {
+                                                (eb, boff, clen)
+                                            }
+                                            _ => ((blk_idx + 1).min(n_blocks), 0, 0),
+                                        };
+                                        let comp_slice = &ev_comp_buf[..comp_len];
+                                        for cur_b in blk_idx..end_blk {
+                                            if pot_poll_cancel(&cancel_flag, cancel) {
                                                 return Err(crate::error::StatsError::Cancelled);
                                             }
-                                            let Some(hand) =
-                                                hands.get(raw_rec.hand_local_idx as usize)
+                                            let Some((h_start, h_end)) =
+                                                seg.event_block_hand_range(cur_b)
                                             else {
                                                 continue;
                                             };
-                                            let mut rec = raw_rec;
-                                            if has_overlays {
-                                                db.apply_card_overlay(&mut rec);
-                                                if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                                    continue;
-                                                }
-                                            }
-                                            if is_v2 {
-                                                let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
+                                            let mut blk_loaded = false;
+                                            let mut base_ev_off = 0u64;
+                                            let mut ev_len = 0usize;
+                                            for h_idx in h_start..h_end {
+                                                if ((h_idx - h_start) & 63) == 0
                                                     && pot_poll_cancel(&cancel_flag, cancel)
                                                 {
                                                     return Err(crate::error::StatsError::Cancelled);
                                                 }
+                                                let hand = &hands[h_idx];
+                                                if has_tombstones
+                                                    && tombstoned.contains(&hand.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                seat_recs.clear();
+                                                let p_start = hp_offsets[h_idx] as usize;
+                                                let p_end = hp_offsets[h_idx + 1] as usize;
+                                                for &pos in
+                                                    hp_positions.get(p_start..p_end).unwrap_or(&[])
+                                                {
+                                                    let Some(&raw_rec) =
+                                                        players_buf.get(pos as usize)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if has_tombstones
+                                                        && tombstoned.contains(&raw_rec.upload_id)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if let Some(ref m) = large_matcher {
+                                                        if !m.matches(
+                                                            raw_rec.player_id,
+                                                            hand.timestamp_utc,
+                                                        ) {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if req_pf_flags != 0
+                                                        && (raw_rec.preflop_flags & req_pf_flags)
+                                                            != req_pf_flags
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if !compiled_filter
+                                                        .matches_hand_non_card(hand, &raw_rec)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let mut rec = raw_rec;
+                                                    if has_overlays {
+                                                        overlays.apply(&mut rec);
+                                                        if compiled_filter.only_with_hole_cards
+                                                            && rec.hole_len == 0
+                                                        {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                        continue;
+                                                    }
+                                                    seat_recs.push(rec);
+                                                }
+                                                if seat_recs.is_empty() {
+                                                    continue;
+                                                }
+                                                let events: &[EventV2Rec] = if hand.event_count == 0
+                                                {
+                                                    &[]
+                                                } else if !is_v2 {
+                                                    seg.hand_events(hand)
+                                                } else {
+                                                    if !blk_loaded {
+                                                        let loaded = if comp_len > 0 {
+                                                            seg.decompress_event_block_from_superchunk(
+                                                                cur_b,
+                                                                base_file_off,
+                                                                comp_slice,
+                                                                &mut ev_buf,
+                                                            )?
+                                                        } else {
+                                                            seg.read_event_block_into(
+                                                                cur_b,
+                                                                &mut ev_buf,
+                                                            )?
+                                                        };
+                                                        if let Some((_, _, boff, len)) = loaded {
+                                                            base_ev_off = boff;
+                                                            ev_len = len;
+                                                        }
+                                                        blk_loaded = true;
+                                                    }
+                                                    let rs = hand
+                                                        .event_offset
+                                                        .saturating_sub(base_ev_off)
+                                                        as usize;
+                                                    let re =
+                                                        rs.saturating_add(hand.event_count as usize);
+                                                    ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                };
+                                                let shared = analyze_hand_shared(hand, events);
+                                                for rec in &seat_recs {
+                                                    if need_dec_stacks
+                                                        && !crate::vm::hand_matches_decision_stacks(
+                                                            hand,
+                                                            rec,
+                                                            events,
+                                                            &compiled_filter,
+                                                        )
+                                                    {
+                                                        continue;
+                                                    }
+                                                    st.scanned += 1;
+                                                    let a = analyze_seat_from_shared(
+                                                        hand,
+                                                        rec,
+                                                        &shared,
+                                                        events,
+                                                        spec.stack_basis,
+                                                        allin_mode,
+                                                        strength_street_opt,
+                                                    );
+                                                    if passes_full_spec(
+                                                        &a,
+                                                        spec,
+                                                        required_stas_mask,
+                                                    ) && passes_stage_x_filter(
+                                                        stage_base.as_ref(),
+                                                        seg,
+                                                        hand,
+                                                        rec,
+                                                        &a,
+                                                        spec,
+                                                    ) && passes_spot_stat(
+                                                        spot_rt.as_ref(),
+                                                        &mut spot_scratch,
+                                                        hand,
+                                                        rec,
+                                                        events,
+                                                    ) {
+                                                        record_matched_hand(
+                                                            &mut st,
+                                                            &total_cached_hands,
+                                                            seg_idx,
+                                                            hand,
+                                                            rec,
+                                                            &a,
+                                                            spec,
+                                                            &stack_edges,
+                                                            &pot_edges,
+                                                            sample_cap,
+                                                            top_cap,
+                                                        );
+                                                    }
+                                                }
                                             }
-                                            let events = resolve_hand_events(
+                                        }
+                                        blk_idx = end_blk;
+                                    }
+                                    return Ok((
+                                        st,
+                                        blk_buf,
+                                        ph_raw_buf,
+                                        pending,
+                                        ev_buf,
+                                        ev_comp_buf,
+                                        spot_scratch,
+                                    ));
+                                }
+                            }
+
+                            // Path C: Fallback for segments without `hand_players_index` or > 1M player_hands.
+                            let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                            let mut flush_err: Option<crate::error::StatsError> = None;
+                            pending.clear();
+
+                            let flush_pending = |pending: &mut Vec<PlayerHandRec>,
+                                                 st: &mut ReportState,
+                                                 ev_cursor: &mut EventSuperchunkCursor<'_>,
+                                                 spot_scratch: &mut Option<crate::vm::HandScratch>,
+                                                 flush_err: &mut Option<crate::error::StatsError>| {
+                                if pending.is_empty() || flush_err.is_some() {
+                                    pending.clear();
+                                    return;
+                                }
+                                pending.sort_unstable_by_key(|r| r.hand_local_idx);
+                                let last_b = pending
+                                    .last()
+                                    .map_or(0, |r| seg.event_block_for_hand_idx(r.hand_local_idx));
+                                let total_p = pending.len();
+                                let mut idx_p = 0usize;
+                                while idx_p < total_p {
+                                    if (idx_p & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
+                                        *flush_err = Some(crate::error::StatsError::Cancelled);
+                                        break;
+                                    }
+                                    let h_local = pending[idx_p].hand_local_idx;
+                                    let mut g_end = idx_p + 1;
+                                    while g_end < total_p && pending[g_end].hand_local_idx == h_local
+                                    {
+                                        g_end += 1;
+                                    }
+                                    let Some(hand) = hands.get(h_local as usize) else {
+                                        idx_p = g_end;
+                                        continue;
+                                    };
+                                    let events = match ev_cursor.read_for_hand(
+                                        hand,
+                                        h_local,
+                                        total_p.saturating_sub(idx_p + 1),
+                                        last_b,
+                                        || pot_poll_cancel(&cancel_flag, cancel),
+                                    ) {
+                                        Ok(ev) => ev,
+                                        Err(e) => {
+                                            *flush_err = Some(e);
+                                            break;
+                                        }
+                                    };
+                                    if g_end - idx_p == 1 {
+                                        let rec = &pending[idx_p];
+                                        if need_dec_stacks
+                                            && !crate::vm::hand_matches_decision_stacks(
+                                                hand,
+                                                rec,
+                                                events,
+                                                &compiled_filter,
+                                            )
+                                        {
+                                            idx_p = g_end;
+                                            continue;
+                                        }
+                                        st.scanned += 1;
+                                        let a = analyze_hand(
+                                            hand,
+                                            rec,
+                                            events,
+                                            spec.stack_basis,
+                                            allin_mode,
+                                            strength_street_opt,
+                                        );
+                                        if passes_full_spec(&a, spec, required_stas_mask)
+                                            && passes_stage_x_filter(
+                                                stage_base.as_ref(),
                                                 seg,
                                                 hand,
-                                                rec.hand_local_idx,
-                                                is_v2,
-                                                &mut cur_blk,
-                                                &mut ev_buf,
-                                            )?;
+                                                rec,
+                                                &a,
+                                                spec,
+                                            )
+                                            && passes_spot_stat(
+                                                spot_rt.as_ref(),
+                                                spot_scratch,
+                                                hand,
+                                                rec,
+                                                events,
+                                            )
+                                        {
+                                            record_matched_hand(
+                                                st,
+                                                &total_cached_hands,
+                                                seg_idx,
+                                                hand,
+                                                rec,
+                                                &a,
+                                                spec,
+                                                &stack_edges,
+                                                &pot_edges,
+                                                sample_cap,
+                                                top_cap,
+                                            );
+                                        }
+                                    } else {
+                                        let shared = analyze_hand_shared(hand, events);
+                                        for rec in &pending[idx_p..g_end] {
+                                            if need_dec_stacks
+                                                && !crate::vm::hand_matches_decision_stacks(
+                                                    hand,
+                                                    rec,
+                                                    events,
+                                                    &compiled_filter,
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            st.scanned += 1;
+                                            let a = analyze_seat_from_shared(
+                                                hand,
+                                                rec,
+                                                &shared,
+                                                events,
+                                                spec.stack_basis,
+                                                allin_mode,
+                                                strength_street_opt,
+                                            );
+                                            if passes_full_spec(&a, spec, required_stas_mask)
+                                                && passes_stage_x_filter(
+                                                    stage_base.as_ref(),
+                                                    seg,
+                                                    hand,
+                                                    rec,
+                                                    &a,
+                                                    spec,
+                                                )
+                                                && passes_spot_stat(
+                                                    spot_rt.as_ref(),
+                                                    spot_scratch,
+                                                    hand,
+                                                    rec,
+                                                    events,
+                                                )
+                                            {
+                                                record_matched_hand(
+                                                    st,
+                                                    &total_cached_hands,
+                                                    seg_idx,
+                                                    hand,
+                                                    rec,
+                                                    &a,
+                                                    spec,
+                                                    &stack_edges,
+                                                    &pot_edges,
+                                                    sample_cap,
+                                                    top_cap,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    idx_p = g_end;
+                                }
+                                pending.clear();
+                            };
+
+                            seg.for_each_player_block_bulk_cancellable(
+                                Some(&cancel_flag),
+                                &mut blk_buf,
+                                &mut ph_raw_buf,
+                                |blk| {
+                                    if flush_err.is_some() {
+                                        return;
+                                    }
+                                    if pot_poll_cancel(&cancel_flag, cancel) {
+                                        flush_err = Some(crate::error::StatsError::Cancelled);
+                                        return;
+                                    }
+                                    for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                        if (idx_b & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel)
+                                        {
+                                            flush_err = Some(crate::error::StatsError::Cancelled);
+                                            return;
+                                        }
+                                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id)
+                                        {
+                                            continue;
+                                        }
+                                        if let Some(ref m) = large_matcher {
+                                            if !m.contains_player(raw_rec.player_id) {
+                                                continue;
+                                            }
+                                        }
+                                        if req_pf_flags != 0
+                                            && (raw_rec.preflop_flags & req_pf_flags)
+                                                != req_pf_flags
+                                        {
+                                            continue;
+                                        }
+                                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
+                                        else {
+                                            continue;
+                                        };
+                                        if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                            continue;
+                                        }
+                                        if let Some(ref m) = large_matcher {
+                                            if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
+                                                continue;
+                                            }
+                                        }
+                                        if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                        let mut rec = raw_rec;
+                                        if has_overlays {
+                                            overlays.apply(&mut rec);
+                                            if compiled_filter.only_with_hole_cards
+                                                && rec.hole_len == 0
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        if !passes_cheap_prefilter(hand, &rec, spec) {
+                                            continue;
+                                        }
+                                        if !is_v2 {
+                                            let events = seg.hand_events(hand);
                                             if need_dec_stacks
                                                 && !crate::vm::hand_matches_decision_stacks(
                                                     hand,
@@ -2776,598 +4458,46 @@ fn compute_pot_report_inner(
                                                     top_cap,
                                                 );
                                             }
+                                        } else {
+                                            pending.push(rec);
+                                            if pending.len() >= ALL_PLAYERS_FLUSH_RECS {
+                                                flush_pending(
+                                                    &mut pending,
+                                                    &mut st,
+                                                    &mut ev_cursor,
+                                                    &mut spot_scratch,
+                                                    &mut flush_err,
+                                                );
+                                                if flush_err.is_some() {
+                                                    break;
+                                                }
+                                            }
                                         }
-                                        Ok((st, ev_buf, spot_scratch))
-                                    },
-                                )
-                                .map(|res| res.map(|(st, _, _)| st))
-                                .try_reduce(
-                                    || {
-                                        ReportState::new_boxed(
-                                            n_stack_buckets,
-                                            n_pot_buckets,
-                                            collect_index,
-                                        )
-                                    },
-                                    |mut a, b| {
-                                        a.merge(b, sample_cap, top_cap);
-                                        Ok(a)
-                                    },
-                                )
-                        })?;
-                        total.merge(seg_st, sample_cap, top_cap);
-                    } else {
-                        let mut ev_buf = Vec::<EventV2Rec>::new();
-                        let mut cur_blk: Option<(usize, u64, usize)> = None;
-                        let mut spot_scratch: Option<crate::vm::HandScratch> = None;
-                        for (idx_r, raw_rec) in recs.into_iter().enumerate() {
-                            if (idx_r & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
-                                return Err(crate::error::StatsError::Cancelled);
-                            }
-                            let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                                continue;
-                            };
-                            let mut rec = raw_rec;
-                            if has_overlays {
-                                db.apply_card_overlay(&mut rec);
-                                if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                    continue;
-                                }
-                            }
-                            if is_v2 {
-                                let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                                if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
-                                    && pot_poll_cancel(&cancel_flag, cancel)
-                                {
-                                    return Err(crate::error::StatsError::Cancelled);
-                                }
-                            }
-                            let events = resolve_hand_events(
-                                seg,
-                                hand,
-                                rec.hand_local_idx,
-                                is_v2,
-                                &mut cur_blk,
-                                &mut ev_buf,
+                                    }
+                                },
                             )?;
-                            if need_dec_stacks
-                                && !crate::vm::hand_matches_decision_stacks(
-                                    hand,
-                                    &rec,
-                                    events,
-                                    &compiled_filter,
-                                )
-                            {
-                                continue;
-                            }
-                            total.scanned += 1;
-                            let a = analyze_hand(
-                                hand,
-                                &rec,
-                                events,
-                                spec.stack_basis,
-                                allin_mode,
-                                strength_street_opt,
-                            );
-                            if passes_full_spec(&a, spec, required_stas_mask)
-                                && passes_stage_x_filter(
-                                    stage_base.as_ref(),
-                                    seg,
-                                    hand,
-                                    &rec,
-                                    &a,
-                                    spec,
-                                )
-                                && passes_spot_stat(
-                                    spot_rt.as_ref(),
-                                    &mut spot_scratch,
-                                    hand,
-                                    &rec,
-                                    events,
-                                )
-                            {
-                                record_matched_hand(
-                                    &mut total,
-                                    &total_cached_hands,
-                                    seg_idx,
-                                    hand,
-                                    &rec,
-                                    &a,
-                                    spec,
-                                    &stack_edges,
-                                    &pot_edges,
-                                    sample_cap,
-                                    top_cap,
-                                );
-                            }
-                        }
-                    }
-                }
-            } else {
-                total = stats_pool().install(|| {
-                    seg_groups
-                        .into_par_iter()
-                        .try_fold(
-                            || {
-                                (
-                                    ReportState::new_boxed(
-                                        n_stack_buckets,
-                                        n_pot_buckets,
-                                        collect_index,
-                                    ),
-                                    Vec::<EventV2Rec>::new(),
-                                    None::<crate::vm::HandScratch>,
-                                )
-                            },
-                            |(mut st, mut ev_buf, mut spot_scratch), (seg_idx, seg, seg_members)| -> Result<_> {
-                                if pot_poll_cancel(&cancel_flag, cancel) {
-                                    return Err(crate::error::StatsError::Cancelled);
-                                }
-                                let hands = seg.hands();
-                                let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
-                                    &seg_members,
-                                    req_pf_flags,
-                                    false,
-                                    Some(&cancel_flag),
-                                    |raw_rec, min_ts, max_ts| {
-                                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id)
-                                        {
-                                            return false;
-                                        }
-                                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
-                                        else {
-                                            return false;
-                                        };
-                                        if let Some(lo) = min_ts {
-                                            if hand.timestamp_utc < lo {
-                                                return false;
-                                            }
-                                        }
-                                        if let Some(hi) = max_ts {
-                                            if hand.timestamp_utc > hi {
-                                                return false;
-                                            }
-                                        }
-                                        if has_overlays {
-                                            if !compiled_filter.matches_hand_non_card(hand, raw_rec) {
-                                                return false;
-                                            }
-                                        } else if !compiled_filter.matches_hand(hand, raw_rec) {
-                                            return false;
-                                        }
-                                        passes_cheap_prefilter(hand, raw_rec, spec)
-                                    },
-                                )?;
-                                if recs.is_empty() {
-                                    return Ok((st, ev_buf, spot_scratch));
-                                }
-                                if seg_members.len() > 1 {
-                                    recs.sort_unstable_by_key(|r| {
-                                        (r.hand_local_idx, r.player_id, r.seat_idx)
-                                    });
-                                    recs.dedup_by_key(|r| {
-                                        (r.hand_local_idx, r.player_id, r.seat_idx)
-                                    });
-                                }
-                                if collect_mtt_inline
-                                    && (seg.header().format_mask & mtt_format_mask) != 0
-                                {
-                                    let seg_has_th = seg.has_tournament_hashes();
-                                    for rec in &recs {
-                                        if let Some(hand) = hands.get(rec.hand_local_idx as usize) {
-                                            if (mtt_format_mask & (1u32 << (hand.format & 31))) != 0 {
-                                                let th = if seg_has_th {
-                                                    seg.tournament_hash(rec.hand_local_idx)
-                                                } else {
-                                                    0
-                                                };
-                                                st.mtt_stubs.push(MttHandStub {
-                                                    player_id: rec.player_id,
-                                                    room_id: hand.room_id,
-                                                    game_format: hand.format,
-                                                    buyin_cents: hand.buyin_cents,
-                                                    buyin_usd_cents: hand.buyin_usd_cents(),
-                                                    buyin_currency: hand.buyin_currency,
-                                                    buyin_known: hand.buyin_is_known(),
-                                                    tournament_hash: th,
-                                                    timestamp_utc: hand.timestamp_utc,
-                                                    hand_uid: hand.hand_uid,
-                                                    starting_stack: rec.starting_stack,
-                                                    final_stack: rec
-                                                        .starting_stack
-                                                        .saturating_add(rec.net_units),
-                                                    bb_units: hand.bb_units,
-                                                    net_units: rec.net_units,
-                                                    ev_net_units: rec.ev_net_units,
-                                                    went_to_sd: (rec.preflop_flags
-                                                        & pf_flags::WENT_TO_SD)
-                                                        != 0,
-                                                    in_exact_window: true,
-                                                });
-                                            }
-                                        }
-                                    }
-                                }
-                                let is_v2 = seg.is_v2();
-                                let mut cur_blk: Option<(usize, u64, usize)> = None;
-                                for (idx_r, raw_rec) in recs.into_iter().enumerate() {
-                                    if (idx_r & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
-                                        return Err(crate::error::StatsError::Cancelled);
-                                    }
-                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
-                                    else {
-                                        continue;
-                                    };
-                                    let mut rec = raw_rec;
-                                    if has_overlays {
-                                        db.apply_card_overlay(&mut rec);
-                                        if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                            continue;
-                                        }
-                                    }
-                                    if is_v2 {
-                                        let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                                        if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
-                                            && pot_poll_cancel(&cancel_flag, cancel)
-                                        {
-                                            return Err(crate::error::StatsError::Cancelled);
-                                        }
-                                    }
-                                    let events = resolve_hand_events(
-                                        seg,
-                                        hand,
-                                        rec.hand_local_idx,
-                                        is_v2,
-                                        &mut cur_blk,
-                                        &mut ev_buf,
-                                    )?;
-                                    if need_dec_stacks
-                                        && !crate::vm::hand_matches_decision_stacks(
-                                            hand,
-                                            &rec,
-                                            events,
-                                            &compiled_filter,
-                                        )
-                                    {
-                                        continue;
-                                    }
-                                    st.scanned += 1;
-                                    let a = analyze_hand(
-                                        hand,
-                                        &rec,
-                                        events,
-                                        spec.stack_basis,
-                                        allin_mode,
-                                        strength_street_opt,
-                                    );
-                                    if passes_full_spec(&a, spec, required_stas_mask)
-                                        && passes_stage_x_filter(
-                                            stage_base.as_ref(),
-                                            seg,
-                                            hand,
-                                            &rec,
-                                            &a,
-                                            spec,
-                                        )
-                                        && passes_spot_stat(
-                                            spot_rt.as_ref(),
-                                            &mut spot_scratch,
-                                            hand,
-                                            &rec,
-                                            events,
-                                        )
-                                    {
-                                        record_matched_hand(
-                                            &mut st,
-                                            &total_cached_hands,
-                                            seg_idx,
-                                            hand,
-                                            &rec,
-                                            &a,
-                                            spec,
-                                            &stack_edges,
-                                            &pot_edges,
-                                            sample_cap,
-                                            top_cap,
-                                        );
-                                    }
-                                }
-                                Ok((st, ev_buf, spot_scratch))
-                            },
-                        )
-                        .map(|res| res.map(|(st, _, _)| st))
-                        .try_reduce(
-                            || {
-                                ReportState::new_boxed(
-                                    n_stack_buckets,
-                                    n_pot_buckets,
-                                    collect_index,
-                                )
-                            },
-                            |mut a, b| {
-                                a.merge(b, sample_cap, top_cap);
-                                Ok(a)
-                            },
-                        )
-                })?;
-            }
-            total
-        }
-        _ => {
-            // RoomFilter / AllPlayers / large Cohort/Alias (> 64 members):
-            // bounded-RAM streaming scan over 4,096-rec player blocks,
-            // batch-sorted by `hand_local_idx` before event decompression so each 256-hand
-            // `event_block` is decompressed ONCE (eliminates 99% cache-miss thrashing on 270M DBs!).
-            let matching_segs: Vec<(u32, _)> = db
-                .segments()
-                .iter()
-                .enumerate()
-                .filter(|(_, seg)| {
-                    let hdr = seg.header();
-                    if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-                        return false;
-                    }
-                    hdr.n_hands > 0
-                        && compiled_filter.segment_may_match(hdr)
-                        && (stage_base.is_none()
-                            || (seg.has_tournament_hashes()
-                                && (hdr.format_mask == 0
-                                    || (hdr.format_mask & ALL_TOURNEY_FORMAT_MASK) != 0)))
-                })
-                .map(|(i, s)| (i as u32, s))
-                .collect();
-            stats_pool().install(|| {
-                matching_segs
-                    .into_par_iter()
-                    .try_fold(
-                        || {
-                            (
-                                ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
-                                Vec::<PlayerHandRec>::with_capacity(4096),
-                                Vec::<PlayerHandRec>::new(),
-                                Vec::<EventV2Rec>::new(),
-                                None::<crate::vm::HandScratch>,
-                            )
-                        },
-                        |(mut st, mut blk_buf, mut pending, mut ev_buf, mut spot_scratch), (seg_idx, seg)| -> Result<_> {
-                            if pot_poll_cancel(&cancel_flag, cancel) {
-                                return Err(crate::error::StatsError::Cancelled);
-                            }
-                            let hands = seg.hands();
-                            let is_v2 = seg.is_v2();
-                            let mut cur_blk: Option<(usize, u64, usize)> = None;
-                            let mut flush_err: Option<crate::error::StatsError> = None;
-                            pending.clear();
-
-                            let flush_pending = |pending: &mut Vec<PlayerHandRec>,
-                                                 st: &mut ReportState,
-                                                 cur_blk: &mut Option<(usize, u64, usize)>,
-                                                 ev_buf: &mut Vec<EventV2Rec>,
-                                                 spot_scratch: &mut Option<crate::vm::HandScratch>,
-                                                 flush_err: &mut Option<crate::error::StatsError>| {
-                                if pending.is_empty() || flush_err.is_some() {
-                                    pending.clear();
-                                    return;
-                                }
-                                pending.sort_unstable_by_key(|r| r.hand_local_idx);
-                                for (idx_p, rec) in pending.drain(..).enumerate() {
-                                    if (idx_p & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
-                                        *flush_err = Some(crate::error::StatsError::Cancelled);
-                                        break;
-                                    }
-                                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                                        continue;
-                                    };
-                                    if is_v2 {
-                                        let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                                        if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
-                                            && pot_poll_cancel(&cancel_flag, cancel)
-                                        {
-                                            *flush_err = Some(crate::error::StatsError::Cancelled);
-                                            break;
-                                        }
-                                    }
-                                    let events = match resolve_hand_events(
-                                        seg,
-                                        hand,
-                                        rec.hand_local_idx,
-                                        is_v2,
-                                        cur_blk,
-                                        ev_buf,
-                                    ) {
-                                        Ok(ev) => ev,
-                                        Err(e) => {
-                                            *flush_err = Some(e);
-                                            break;
-                                        }
-                                    };
-                                    if need_dec_stacks
-                                        && !crate::vm::hand_matches_decision_stacks(
-                                            hand,
-                                            &rec,
-                                            events,
-                                            &compiled_filter,
-                                        )
-                                    {
-                                        continue;
-                                    }
-                                    st.scanned += 1;
-                                    let a = analyze_hand(
-                                        hand,
-                                        &rec,
-                                        events,
-                                        spec.stack_basis,
-                                        allin_mode,
-                                        strength_street_opt,
-                                    );
-                                    if passes_full_spec(&a, spec, required_stas_mask)
-                                        && passes_stage_x_filter(
-                                            stage_base.as_ref(),
-                                            seg,
-                                            hand,
-                                            &rec,
-                                            &a,
-                                            spec,
-                                        )
-                                        && passes_spot_stat(
-                                            spot_rt.as_ref(),
-                                            spot_scratch,
-                                            hand,
-                                            &rec,
-                                            events,
-                                        )
-                                    {
-                                        record_matched_hand(
-                                            st,
-                                            &total_cached_hands,
-                                            seg_idx,
-                                            hand,
-                                            &rec,
-                                            &a,
-                                            spec,
-                                            &stack_edges,
-                                            &pot_edges,
-                                            sample_cap,
-                                            top_cap,
-                                        );
-                                    }
-                                }
-                                pending.clear();
-                            };
-
-                            seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
-                                if flush_err.is_some() {
-                                    return;
-                                }
-                                if pot_poll_cancel(&cancel_flag, cancel) {
-                                    flush_err = Some(crate::error::StatsError::Cancelled);
-                                    return;
-                                }
-                                for (idx_b, &raw_rec) in blk.iter().enumerate() {
-                                    if (idx_b & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
-                                        flush_err = Some(crate::error::StatsError::Cancelled);
-                                        return;
-                                    }
-                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                        continue;
-                                    }
-                                    if let Some(ref m) = large_matcher {
-                                        if !m.contains_player(raw_rec.player_id) {
-                                            continue;
-                                        }
-                                    }
-                                    if req_pf_flags != 0
-                                        && (raw_rec.preflop_flags & req_pf_flags) != req_pf_flags
-                                    {
-                                        continue;
-                                    }
-                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
-                                    else {
-                                        continue;
-                                    };
-                                    if let Some(ref m) = large_matcher {
-                                        if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
-                                            continue;
-                                        }
-                                    }
-                                    if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
-                                        continue;
-                                    }
-                                    let mut rec = raw_rec;
-                                    if has_overlays {
-                                        db.apply_card_overlay(&mut rec);
-                                        if compiled_filter.only_with_hole_cards && rec.hole_len == 0 {
-                                            continue;
-                                        }
-                                    }
-                                    if !passes_cheap_prefilter(hand, &rec, spec) {
-                                        continue;
-                                    }
-                                    if !is_v2 {
-                                        let events = seg.hand_events(hand);
-                                        if need_dec_stacks
-                                            && !crate::vm::hand_matches_decision_stacks(
-                                                hand,
-                                                &rec,
-                                                events,
-                                                &compiled_filter,
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                        st.scanned += 1;
-                                        let a = analyze_hand(
-                                            hand,
-                                            &rec,
-                                            events,
-                                            spec.stack_basis,
-                                            allin_mode,
-                                            strength_street_opt,
-                                        );
-                                        if passes_full_spec(&a, spec, required_stas_mask)
-                                            && passes_stage_x_filter(
-                                                stage_base.as_ref(),
-                                                seg,
-                                                hand,
-                                                &rec,
-                                                &a,
-                                                spec,
-                                            )
-                                            && passes_spot_stat(
-                                                spot_rt.as_ref(),
-                                                &mut spot_scratch,
-                                                hand,
-                                                &rec,
-                                                events,
-                                            )
-                                        {
-                                            record_matched_hand(
-                                                &mut st,
-                                                &total_cached_hands,
-                                                seg_idx,
-                                                hand,
-                                                &rec,
-                                                &a,
-                                                spec,
-                                                &stack_edges,
-                                                &pot_edges,
-                                                sample_cap,
-                                                top_cap,
-                                            );
-                                        }
-                                    } else {
-                                        pending.push(rec);
-                                        if pending.len() >= ALL_PLAYERS_FLUSH_RECS {
-                                            flush_pending(
-                                                &mut pending,
-                                                &mut st,
-                                                &mut cur_blk,
-                                                &mut ev_buf,
-                                                &mut spot_scratch,
-                                                &mut flush_err,
-                                            );
-                                            if flush_err.is_some() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            })?;
                             flush_pending(
                                 &mut pending,
                                 &mut st,
-                                &mut cur_blk,
-                                &mut ev_buf,
+                                &mut ev_cursor,
                                 &mut spot_scratch,
                                 &mut flush_err,
                             );
                             if let Some(e) = flush_err {
                                 return Err(e);
                             }
-                            Ok((st, blk_buf, pending, ev_buf, spot_scratch))
+                            Ok((
+                                st,
+                                blk_buf,
+                                ph_raw_buf,
+                                pending,
+                                ev_buf,
+                                ev_comp_buf,
+                                spot_scratch,
+                            ))
                         },
                     )
-                    .map(|res| res.map(|(st, _, _, _, _)| st))
+                    .map(|res| res.map(|(st, _, _, _, _, _, _)| st))
                     .try_reduce(
                         || ReportState::new_boxed(n_stack_buckets, n_pot_buckets, collect_index),
                         |mut a, b| {
@@ -3651,7 +4781,13 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
     if stubs.is_empty() {
         return None;
     }
-    stubs.sort_unstable_by_key(|s| (s.player_id, s.hand_uid));
+    if stubs.len() >= 16_384 {
+        stats_pool().install(|| {
+            stubs.par_sort_unstable_by_key(|s| (s.player_id, s.hand_uid));
+        });
+    } else {
+        stubs.sort_unstable_by_key(|s| (s.player_id, s.hand_uid));
+    }
     stubs.dedup_by_key(|s| (s.player_id, s.hand_uid));
 
     let mut total_mtt_hands = 0u64;
@@ -3691,15 +4827,29 @@ fn aggregate_mtt_stubs(mut stubs: Vec<MttHandStub>) -> Option<MttEntriesSummary>
     stubs.retain(|s| {
         s.tournament_hash != 0 && s.bb_units > 0 && s.starting_stack > 0 && s.timestamp_utc > 0
     });
-    stubs.sort_unstable_by_key(|s| {
-        (
-            s.player_id,
-            s.room_id,
-            s.tournament_hash,
-            s.timestamp_utc,
-            s.hand_uid,
-        )
-    });
+    if stubs.len() >= 16_384 {
+        stats_pool().install(|| {
+            stubs.par_sort_unstable_by_key(|s| {
+                (
+                    s.player_id,
+                    s.room_id,
+                    s.tournament_hash,
+                    s.timestamp_utc,
+                    s.hand_uid,
+                )
+            });
+        });
+    } else {
+        stubs.sort_unstable_by_key(|s| {
+            (
+                s.player_id,
+                s.room_id,
+                s.tournament_hash,
+                s.timestamp_utc,
+                s.hand_uid,
+            )
+        });
+    }
 
     let mut initial_entries: Vec<(f64, i64, u64)> = Vec::new();
     let mut reentries: Vec<(f64, i64, u64)> = Vec::new();
@@ -4002,7 +5152,7 @@ fn compute_mtt_entries_with_tombstones(
     let Some(members) = subject.explicit_members() else {
         return Ok(None);
     };
-    if members.is_empty() || members.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD {
+    if members.is_empty() || members.len() > MTT_STUBS_MEMBER_THRESHOLD {
         return Ok(None);
     }
 
@@ -4138,24 +5288,81 @@ fn compute_mtt_entries_with_tombstones(
         if recs.is_empty() {
             return Ok(Vec::new());
         }
+        let th_vec = read_tournament_hashes_vec(seg);
         let seg_has_th = seg.has_tournament_hashes();
         let need_events = stage.is_some() || compiled.has_decision_stack_filter();
-        let is_v2 = seg.is_v2();
-        let mut cur_blk: Option<(usize, u64, usize)> = None;
-        let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-        let mut out = Vec::with_capacity(recs.len());
-        for rec in recs {
+        let pot_meta = if stage.is_some() && !compiled.has_decision_stack_filter() {
+            pot_meta_sidecar::load_pot_meta(seg)
+        } else {
+            None
+        };
+        let mut ev_cursor = EventSuperchunkCursor::new(seg);
+        let last_b = recs
+            .last()
+            .map_or(0, |r| seg.event_block_for_hand_idx(r.hand_local_idx));
+        let total_recs = recs.len();
+        let mut out = Vec::with_capacity(total_recs);
+        for (idx_r, rec) in recs.into_iter().enumerate() {
             let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                 continue;
             };
             if need_events {
-                let events = resolve_hand_events(
-                    seg,
+                if let Some((spec, base)) = stage {
+                    if !compiled.has_decision_stack_filter() {
+                        if let Some(ref meta) = pot_meta {
+                            if let Some(a) = analyze_seat_from_pot_meta(
+                                hand,
+                                &rec,
+                                meta,
+                                rec.hand_local_idx as usize,
+                                spec.stack_basis,
+                                None,
+                            ) {
+                                if !passes_stage_x_filter(Some(base), seg, hand, &rec, &a, spec) {
+                                    continue;
+                                }
+                                let th = if let Some(ref v) = th_vec {
+                                    v.get(rec.hand_local_idx as usize).copied().unwrap_or(0)
+                                } else if seg_has_th {
+                                    seg.tournament_hash(rec.hand_local_idx)
+                                } else {
+                                    0
+                                };
+                                let in_exact = ts_in_member_windows(
+                                    &member_windows,
+                                    rec.player_id,
+                                    hand.timestamp_utc,
+                                );
+                                out.push(MttHandStub {
+                                    player_id: rec.player_id,
+                                    room_id: hand.room_id,
+                                    game_format: hand.format,
+                                    buyin_cents: hand.buyin_cents,
+                                    buyin_usd_cents: hand.buyin_usd_cents(),
+                                    buyin_currency: hand.buyin_currency,
+                                    buyin_known: hand.buyin_is_known(),
+                                    tournament_hash: th,
+                                    timestamp_utc: hand.timestamp_utc,
+                                    hand_uid: hand.hand_uid,
+                                    starting_stack: rec.starting_stack,
+                                    final_stack: rec.starting_stack.saturating_add(rec.net_units),
+                                    bb_units: hand.bb_units,
+                                    net_units: rec.net_units,
+                                    ev_net_units: rec.ev_net_units,
+                                    went_to_sd: (rec.preflop_flags & pf_flags::WENT_TO_SD) != 0,
+                                    in_exact_window: in_exact,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                let events = ev_cursor.read_for_hand(
                     hand,
                     rec.hand_local_idx,
-                    is_v2,
-                    &mut cur_blk,
-                    &mut ev_buf,
+                    total_recs.saturating_sub(idx_r + 1),
+                    last_b,
+                    || pot_poll_cancel(&cancel_flag, cancel),
                 )?;
                 if compiled.has_decision_stack_filter()
                     && !crate::vm::hand_matches_decision_stacks(hand, &rec, events, &compiled)
@@ -4176,7 +5383,9 @@ fn compute_mtt_entries_with_tombstones(
                     }
                 }
             }
-            let th = if seg_has_th {
+            let th = if let Some(ref v) = th_vec {
+                v.get(rec.hand_local_idx as usize).copied().unwrap_or(0)
+            } else if seg_has_th {
                 seg.tournament_hash(rec.hand_local_idx)
             } else {
                 0
@@ -5575,6 +6784,170 @@ pub fn query_pot_report_hands(
     query_pot_report_hands_cancellable(db, subject, spec, drill, sort, offset, limit, &|| false)
 }
 
+#[inline]
+fn pot_ranking_needs_events(
+    spec: &PotReportSpec,
+    drill: Option<&PotBucketDrill>,
+    sort: PotHandsSort,
+    need_dec_stacks: bool,
+    has_spot_rt: bool,
+    has_stage_base: bool,
+) -> bool {
+    if need_dec_stacks || has_spot_rt || has_stage_base {
+        return true;
+    }
+    if spec.saw_flop != TriFilter::Any
+        || spec.allin_preflop != TriFilter::Any
+        || spec.flop_players != FlopPlayersFilter::Any
+        || !spec.pot_types.is_empty()
+        || !spec.stas_tags.is_empty()
+        || spec.min_pot_bb.is_some()
+        || spec.max_pot_bb.is_some()
+        || spec.min_invested_bb.is_some()
+        || spec.max_invested_bb.is_some()
+    {
+        return true;
+    }
+    if spec.stack_basis == PotReportStackBasis::Effective
+        && (spec.min_stack_bb.is_some() || spec.max_stack_bb.is_some())
+    {
+        return true;
+    }
+    if spec.net_scope == NetThresholdScope::Postflop
+        && (spec.min_won_bb.is_some()
+            || spec.min_lost_bb.is_some()
+            || spec.min_abs_net_bb.is_some())
+    {
+        return true;
+    }
+    if let Some(d) = drill {
+        let drill_needs_ev = match d {
+            PotBucketDrill::Position { .. } | PotBucketDrill::BattleRoyaleStage { .. } => false,
+            PotBucketDrill::StackBucket { .. } => spec.stack_basis != PotReportStackBasis::Own,
+            PotBucketDrill::StasTag { tag } => *tag != StasFilterTag::Bust,
+            PotBucketDrill::PotBucket { .. }
+            | PotBucketDrill::PotTypeRow { .. }
+            | PotBucketDrill::HandStrength { .. } => true,
+        };
+        if drill_needs_ev {
+            return true;
+        }
+    }
+    match sort {
+        PotHandsSort::WonDesc
+        | PotHandsSort::LostAsc
+        | PotHandsSort::ChipsDesc
+        | PotHandsSort::ChipsAsc
+        | PotHandsSort::EvBbDesc
+        | PotHandsSort::EvBbAsc
+        | PotHandsSort::EvDiffDesc
+        | PotHandsSort::EvDiffAsc
+        | PotHandsSort::DateDesc
+        | PotHandsSort::DateAsc => false,
+        PotHandsSort::StackDesc | PotHandsSort::StackAsc => {
+            spec.stack_basis != PotReportStackBasis::Own
+        }
+        PotHandsSort::PotDesc
+        | PotHandsSort::PotAsc
+        | PotHandsSort::InvestedDesc
+        | PotHandsSort::InvestedAsc => true,
+    }
+}
+
+/// Exact zero-event filter + sort key when `pot_ranking_needs_events(...) == false`.
+/// Provably identical to `analyze_hand` + `passes_full_spec` + `matches_drill` + `sort_key_for_hand`.
+#[inline]
+fn rank_hand_without_events(
+    hand: &HandRec,
+    player: &PlayerHandRec,
+    spec: &PotReportSpec,
+    drill: Option<&PotBucketDrill>,
+    sort: PotHandsSort,
+) -> Option<f64> {
+    let bb = (hand.bb_units.max(1)) as f64;
+    let net_bb = player.net_units as f64 / bb;
+    let ev_bb = player.ev_net_units as f64 / bb;
+    let went_to_sd = (player.preflop_flags & pf_flags::WENT_TO_SD) != 0;
+    let vpip = (player.preflop_flags & pf_flags::VPIP) != 0;
+    let is_tourney = GameFormat::from_u8(hand.format).is_tournament();
+    let busted = is_tourney && (player.starting_stack + player.net_units) <= 100;
+
+    if !spec.went_to_sd.matches(went_to_sd) {
+        return None;
+    }
+    if spec.vpip_only && !vpip {
+        return None;
+    }
+    if spec.busted_only && !busted {
+        return None;
+    }
+    let stack_bb = player.starting_stack.max(0) as f64 / bb;
+    if let Some(lo) = spec.min_stack_bb {
+        if stack_bb < lo {
+            return None;
+        }
+    }
+    if let Some(hi) = spec.max_stack_bb {
+        if stack_bb > hi {
+            return None;
+        }
+    }
+    if let Some(min_w) = spec.min_won_bb {
+        if net_bb < min_w {
+            return None;
+        }
+    }
+    if let Some(min_l) = spec.min_lost_bb {
+        if net_bb > -min_l.abs() {
+            return None;
+        }
+    }
+    if let Some(min_abs) = spec.min_abs_net_bb {
+        if net_bb.abs() < min_abs.abs() {
+            return None;
+        }
+    }
+    if let Some(d) = drill {
+        let ok = match d {
+            PotBucketDrill::Position { position } => {
+                Position::from_u8(canonical_hero_position(hand, player))
+                    .as_str()
+                    .eq_ignore_ascii_case(position.trim())
+            }
+            PotBucketDrill::BattleRoyaleStage { key } => {
+                let br_stage_u8 = hand.battle_royale_stage().map_or(0, |s| s as u8);
+                matches_br_stage_key(br_stage_u8, hand.n_players, key)
+            }
+            PotBucketDrill::StackBucket { min_bb, max_bb } => {
+                min_bb.is_none_or(|lo| stack_bb >= lo) && max_bb.is_none_or(|hi| stack_bb < hi)
+            }
+            PotBucketDrill::StasTag {
+                tag: StasFilterTag::Bust,
+            } => busted,
+            _ => unreachable!("pot_ranking_needs_events must be true for this drill"),
+        };
+        if !ok {
+            return None;
+        }
+    }
+    let score = match sort {
+        PotHandsSort::WonDesc => net_bb,
+        PotHandsSort::LostAsc => -net_bb,
+        PotHandsSort::ChipsDesc => player.net_units as f64,
+        PotHandsSort::ChipsAsc => -(player.net_units as f64),
+        PotHandsSort::EvBbDesc => ev_bb,
+        PotHandsSort::EvBbAsc => -ev_bb,
+        PotHandsSort::EvDiffDesc => net_bb - ev_bb,
+        PotHandsSort::EvDiffAsc => ev_bb - net_bb,
+        PotHandsSort::DateDesc => hand.timestamp_utc as f64,
+        PotHandsSort::DateAsc => -(hand.timestamp_utc as f64),
+        PotHandsSort::StackDesc => stack_bb,
+        PotHandsSort::StackAsc => -stack_bb,
+        _ => unreachable!("pot_ranking_needs_events must be true for this sort"),
+    };
+    Some(score)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rank_pot_report_hands_cancellable<F>(
     db: &Database,
@@ -5647,6 +7020,16 @@ where
     };
 
     let allin_mode = spec.filter.allin_mode;
+    let overlays = db.card_overlay_view();
+    let ranking_needs_events = pot_ranking_needs_events(
+        spec,
+        drill,
+        sort,
+        need_dec_stacks,
+        spot_rt.is_some(),
+        stage_base.is_some(),
+    );
+    let can_use_pot_meta = ranking_needs_events && !need_dec_stacks && spot_rt.is_none();
 
     let explicit_list = subject.explicit_members();
     let large_matcher = explicit_list
@@ -5698,14 +7081,49 @@ where
             let eval_chunk = |seg_idx: u32,
                               seg: &pd_storage::SegmentReader,
                               hands: &[HandRec],
-                              is_v2: bool,
+                              pot_meta: Option<&pot_meta_sidecar::PotMetaSegment>,
                               chunk: &[PlayerHandRec]|
              -> Result<(Vec<RankedHandRef>, u64)> {
                 let mut acc = Vec::new();
                 let mut cnt = 0u64;
-                let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                let mut cur_blk: Option<(usize, u64, usize)> = None;
+                if !ranking_needs_events {
+                    for (idx_c, raw_rec) in chunk.iter().enumerate() {
+                        if (idx_c & 255) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
+                            return Err(crate::error::StatsError::Cancelled);
+                        }
+                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                            continue;
+                        };
+                        let mut rec = *raw_rec;
+                        if has_overlays {
+                            overlays.apply(&mut rec);
+                        }
+                        if need_hole_cards && rec.hole_len < 2 {
+                            continue;
+                        }
+                        let Some(score) =
+                            rank_hand_without_events(hand, &rec, spec, drill, sort)
+                        else {
+                            continue;
+                        };
+                        cnt += 1;
+                        acc.push(RankedHandRef {
+                            score,
+                            hand_uid: hand.hand_uid,
+                            seg_idx,
+                            rec,
+                        });
+                        trim_ranked_keep(&mut acc, keep_target);
+                    }
+                    return Ok((acc, cnt));
+                }
+
+                let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                let last_b = chunk
+                    .last()
+                    .map_or(0, |r| seg.event_block_for_hand_idx(r.hand_local_idx));
                 let mut spot_scratch: Option<crate::vm::HandScratch> = None;
+                let total_c = chunk.len();
                 for (idx_c, raw_rec) in chunk.iter().enumerate() {
                     if (idx_c & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
                         return Err(crate::error::StatsError::Cancelled);
@@ -5715,26 +7133,55 @@ where
                     };
                     let mut rec = *raw_rec;
                     if has_overlays {
-                        db.apply_card_overlay(&mut rec);
+                        overlays.apply(&mut rec);
                     }
                     if need_hole_cards && rec.hole_len < 2 {
                         continue;
                     }
-                    if is_v2 {
-                        let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                        if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
-                            && pot_poll_cancel(&cancel_flag, cancel)
-                        {
-                            return Err(crate::error::StatsError::Cancelled);
+                    if let Some(meta) = pot_meta {
+                        if let Some(a) = analyze_seat_from_pot_meta(
+                            hand,
+                            &rec,
+                            meta,
+                            rec.hand_local_idx as usize,
+                            spec.stack_basis,
+                            strength_street_opt,
+                        ) {
+                            if !passes_full_spec(&a, spec, required_stas_mask)
+                                || !passes_stage_x_filter(
+                                    stage_base.as_ref(),
+                                    seg,
+                                    hand,
+                                    &rec,
+                                    &a,
+                                    spec,
+                                )
+                            {
+                                continue;
+                            }
+                            if let Some(d) = drill {
+                                if !matches_drill(&a, d) {
+                                    continue;
+                                }
+                            }
+                            let score = sort_key_for_hand(&a, hand.timestamp_utc, sort);
+                            cnt += 1;
+                            acc.push(RankedHandRef {
+                                score,
+                                hand_uid: hand.hand_uid,
+                                seg_idx,
+                                rec,
+                            });
+                            trim_ranked_keep(&mut acc, keep_target);
+                            continue;
                         }
                     }
-                    let events = resolve_hand_events(
-                        seg,
+                    let events = ev_cursor.read_for_hand(
                         hand,
                         rec.hand_local_idx,
-                        is_v2,
-                        &mut cur_blk,
-                        &mut ev_buf,
+                        total_c.saturating_sub(idx_c + 1),
+                        last_b,
+                        || pot_poll_cancel(&cancel_flag, cancel),
                     )?;
                     if need_dec_stacks
                         && !crate::vm::hand_matches_decision_stacks(
@@ -5848,16 +7295,22 @@ where
                                     (r.hand_local_idx, r.player_id, r.seat_idx)
                                 });
                             }
-                            let is_v2 = seg.is_v2();
+                            let pot_meta = if can_use_pot_meta {
+                                pot_meta_sidecar::load_pot_meta(seg)
+                            } else {
+                                None
+                            };
                             if use_inner_par && recs.len() >= 4_096 {
-                                if seg_members.len() == 1 {
+                                if seg_members.len() == 1 && ranking_needs_events && pot_meta.is_none() {
                                     recs.sort_unstable_by_key(|r| {
                                         (r.hand_local_idx, r.player_id, r.seat_idx)
                                     });
                                 }
                                 let (mut seg_acc, seg_cnt) = recs
                                     .par_chunks(2_048)
-                                    .map(|chunk| eval_chunk(seg_idx, seg, hands, is_v2, chunk))
+                                    .map(|chunk| {
+                                        eval_chunk(seg_idx, seg, hands, pot_meta.as_ref(), chunk)
+                                    })
                                     .try_reduce(
                                         || (Vec::new(), 0u64),
                                         |(mut a, ca), (mut b, cb)| {
@@ -5871,7 +7324,7 @@ where
                                 cnt += seg_cnt;
                             } else {
                                 let (mut seg_acc, seg_cnt) =
-                                    eval_chunk(seg_idx, seg, hands, is_v2, &recs)?;
+                                    eval_chunk(seg_idx, seg, hands, pot_meta.as_ref(), &recs)?;
                                 acc.append(&mut seg_acc);
                                 trim_ranked_keep(&mut acc, keep_target);
                                 cnt += seg_cnt;
@@ -5891,10 +7344,11 @@ where
             })?
         }
         _ => {
-            // AllPlayers / RoomFilter / large Cohort/Alias (> 64 members):
-            // bounded-RAM streaming collect with exact total count,
-            // batch-sorted by `hand_local_idx` before event decompression so each 256-hand
-            // `event_block` is decompressed ONCE!
+            // AllPlayers / RoomFilter / large Cohort/Alias (> 2_048 members):
+            // 1. Zero-event fast path when ranking doesn't depend on events.
+            // 2. Zero-event `pot_meta.bin` fast path when present.
+            // 3. Superchunk event-block-ordered single-pass `analyze_hand_shared` via `hand_players_index()`.
+            // 4. Fallback: bulk player blocks + `EventSuperchunkCursor`.
             let matching_segs: Vec<(u32, _)> = segs
                 .iter()
                 .enumerate()
@@ -5921,12 +7375,23 @@ where
                                 Vec::<RankedHandRef>::new(),
                                 0u64,
                                 Vec::<PlayerHandRec>::with_capacity(4096),
+                                Vec::<u8>::new(),
                                 Vec::<PlayerHandRec>::new(),
                                 Vec::<EventV2Rec>::new(),
+                                Vec::<u8>::new(),
                                 None::<crate::vm::HandScratch>,
                             )
                         },
-                        |(mut acc, mut cnt, mut blk_buf, mut pending, mut ev_buf, mut spot_scratch),
+                        |(
+                            mut acc,
+                            mut cnt,
+                            mut blk_buf,
+                            mut ph_raw_buf,
+                            mut pending,
+                            mut ev_buf,
+                            mut ev_comp_buf,
+                            mut spot_scratch,
+                        ),
                          (seg_idx, seg)|
                          -> Result<_> {
                             if pot_poll_cancel(&cancel_flag, cancel) {
@@ -5934,15 +7399,520 @@ where
                             }
                             let hands = seg.hands();
                             let is_v2 = seg.is_v2();
-                            let mut cur_blk: Option<(usize, u64, usize)> = None;
+
+                            // Path 0: Zero-event ranking fast path (64-block bulk player stream, ZERO events!).
+                            if !ranking_needs_events {
+                                let mut stream_err: Option<crate::error::StatsError> = None;
+                                seg.for_each_player_block_bulk_cancellable(
+                                    Some(&cancel_flag),
+                                    &mut blk_buf,
+                                    &mut ph_raw_buf,
+                                    |blk| {
+                                        if stream_err.is_some() {
+                                            return;
+                                        }
+                                        if pot_poll_cancel(&cancel_flag, cancel) {
+                                            stream_err = Some(crate::error::StatsError::Cancelled);
+                                            return;
+                                        }
+                                        for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                            if (idx_b & 255) == 0
+                                                && pot_poll_cancel(&cancel_flag, cancel)
+                                            {
+                                                stream_err =
+                                                    Some(crate::error::StatsError::Cancelled);
+                                                return;
+                                            }
+                                            if has_tombstones
+                                                && tombstoned.contains(&raw_rec.upload_id)
+                                            {
+                                                continue;
+                                            }
+                                            if let Some(ref m) = large_matcher {
+                                                if !m.contains_player(raw_rec.player_id) {
+                                                    continue;
+                                                }
+                                            }
+                                            if req_pf_flags != 0
+                                                && (raw_rec.preflop_flags & req_pf_flags)
+                                                    != req_pf_flags
+                                            {
+                                                continue;
+                                            }
+                                            let Some(hand) =
+                                                hands.get(raw_rec.hand_local_idx as usize)
+                                            else {
+                                                continue;
+                                            };
+                                            if has_tombstones
+                                                && tombstoned.contains(&hand.upload_id)
+                                            {
+                                                continue;
+                                            }
+                                            if let Some(ref m) = large_matcher {
+                                                if !m.matches(raw_rec.player_id, hand.timestamp_utc)
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                            if !compiled_filter
+                                                .matches_hand_non_card(hand, &raw_rec)
+                                            {
+                                                continue;
+                                            }
+                                            let mut rec = raw_rec;
+                                            if has_overlays {
+                                                overlays.apply(&mut rec);
+                                            }
+                                            if need_hole_cards && rec.hole_len < 2 {
+                                                continue;
+                                            }
+                                            if let Some(pos_str) = drill_pos_filter {
+                                                if !Position::from_u8(canonical_hero_position(
+                                                    hand, &rec,
+                                                ))
+                                                .as_str()
+                                                .eq_ignore_ascii_case(pos_str)
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                            if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                continue;
+                                            }
+                                            let Some(score) = rank_hand_without_events(
+                                                hand, &rec, spec, drill, sort,
+                                            ) else {
+                                                continue;
+                                            };
+                                            cnt += 1;
+                                            acc.push(RankedHandRef {
+                                                score,
+                                                hand_uid: hand.hand_uid,
+                                                seg_idx,
+                                                rec,
+                                            });
+                                            trim_ranked_keep(&mut acc, keep_target);
+                                        }
+                                    },
+                                )?;
+                                if let Some(e) = stream_err {
+                                    return Err(e);
+                                }
+                                return Ok((
+                                    acc,
+                                    cnt,
+                                    blk_buf,
+                                    ph_raw_buf,
+                                    pending,
+                                    ev_buf,
+                                    ev_comp_buf,
+                                    spot_scratch,
+                                ));
+                            }
+
+                            // Path 1: Zero-event `pot_meta.bin` sidecar path.
+                            if can_use_pot_meta {
+                                if let Some(meta) = pot_meta_sidecar::load_pot_meta(seg) {
+                                    let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                                    let mut stream_err: Option<crate::error::StatsError> = None;
+                                    seg.for_each_player_block_bulk_cancellable(
+                                        Some(&cancel_flag),
+                                        &mut blk_buf,
+                                        &mut ph_raw_buf,
+                                        |blk| {
+                                            if stream_err.is_some() {
+                                                return;
+                                            }
+                                            if pot_poll_cancel(&cancel_flag, cancel) {
+                                                stream_err =
+                                                    Some(crate::error::StatsError::Cancelled);
+                                                return;
+                                            }
+                                            for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                                if (idx_b & 63) == 0
+                                                    && pot_poll_cancel(&cancel_flag, cancel)
+                                                {
+                                                    stream_err =
+                                                        Some(crate::error::StatsError::Cancelled);
+                                                    return;
+                                                }
+                                                if has_tombstones
+                                                    && tombstoned.contains(&raw_rec.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(ref m) = large_matcher {
+                                                    if !m.contains_player(raw_rec.player_id) {
+                                                        continue;
+                                                    }
+                                                }
+                                                if req_pf_flags != 0
+                                                    && (raw_rec.preflop_flags & req_pf_flags)
+                                                        != req_pf_flags
+                                                {
+                                                    continue;
+                                                }
+                                                let h_idx = raw_rec.hand_local_idx as usize;
+                                                let Some(hand) = hands.get(h_idx) else {
+                                                    continue;
+                                                };
+                                                if has_tombstones
+                                                    && tombstoned.contains(&hand.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(ref m) = large_matcher {
+                                                    if !m.matches(
+                                                        raw_rec.player_id,
+                                                        hand.timestamp_utc,
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                }
+                                                if !compiled_filter
+                                                    .matches_hand_non_card(hand, &raw_rec)
+                                                {
+                                                    continue;
+                                                }
+                                                let mut rec = raw_rec;
+                                                if has_overlays {
+                                                    overlays.apply(&mut rec);
+                                                }
+                                                if need_hole_cards && rec.hole_len < 2 {
+                                                    continue;
+                                                }
+                                                if let Some(pos_str) = drill_pos_filter {
+                                                    if !Position::from_u8(canonical_hero_position(
+                                                        hand, &rec,
+                                                    ))
+                                                    .as_str()
+                                                    .eq_ignore_ascii_case(pos_str)
+                                                    {
+                                                        continue;
+                                                    }
+                                                }
+                                                if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                    continue;
+                                                }
+                                                let a = if let Some(a_fast) =
+                                                    analyze_seat_from_pot_meta(
+                                                        hand,
+                                                        &rec,
+                                                        &meta,
+                                                        h_idx,
+                                                        spec.stack_basis,
+                                                        strength_street_opt,
+                                                    )
+                                                {
+                                                    a_fast
+                                                } else {
+                                                    let events = match ev_cursor.read_for_hand(
+                                                        hand,
+                                                        rec.hand_local_idx,
+                                                        0,
+                                                        0,
+                                                        || pot_poll_cancel(&cancel_flag, cancel),
+                                                    ) {
+                                                        Ok(ev) => ev,
+                                                        Err(e) => {
+                                                            stream_err = Some(e);
+                                                            return;
+                                                        }
+                                                    };
+                                                    analyze_hand(
+                                                        hand,
+                                                        &rec,
+                                                        events,
+                                                        spec.stack_basis,
+                                                        allin_mode,
+                                                        strength_street_opt,
+                                                    )
+                                                };
+                                                if !passes_full_spec(&a, spec, required_stas_mask)
+                                                    || !passes_stage_x_filter(
+                                                        stage_base.as_ref(),
+                                                        seg,
+                                                        hand,
+                                                        &rec,
+                                                        &a,
+                                                        spec,
+                                                    )
+                                                {
+                                                    continue;
+                                                }
+                                                if let Some(d) = drill {
+                                                    if !matches_drill(&a, d) {
+                                                        continue;
+                                                    }
+                                                }
+                                                let score =
+                                                    sort_key_for_hand(&a, hand.timestamp_utc, sort);
+                                                cnt += 1;
+                                                acc.push(RankedHandRef {
+                                                    score,
+                                                    hand_uid: hand.hand_uid,
+                                                    seg_idx,
+                                                    rec,
+                                                });
+                                                trim_ranked_keep(&mut acc, keep_target);
+                                            }
+                                        },
+                                    )?;
+                                    if let Some(e) = stream_err {
+                                        return Err(e);
+                                    }
+                                    return Ok((
+                                        acc,
+                                        cnt,
+                                        blk_buf,
+                                        ph_raw_buf,
+                                        pending,
+                                        ev_buf,
+                                        ev_comp_buf,
+                                        spot_scratch,
+                                    ));
+                                }
+                            }
+
+                            // Path 2: Superchunk event-block-ordered single-pass `analyze_hand_shared` via `hand_players_index()`.
+                            if let Some((hp_offsets, hp_positions)) = seg.hand_players_index() {
+                                if seg.header().n_player_hands <= 1_000_000 {
+                                    let players_len = read_all_player_hands_bulk_into(
+                                        seg,
+                                        Some(&cancel_flag),
+                                        &mut blk_buf,
+                                        &mut ph_raw_buf,
+                                        &mut pending,
+                                    )?;
+                                    let players_buf = &pending[..players_len];
+                                    let n_blocks = seg.event_block_count();
+                                    let mut seat_recs: Vec<PlayerHandRec> = Vec::with_capacity(16);
+                                    let mut blk_idx = 0usize;
+                                    while blk_idx < n_blocks {
+                                        if pot_poll_cancel(&cancel_flag, cancel) {
+                                            return Err(crate::error::StatsError::Cancelled);
+                                        }
+                                        let super_opt = if is_v2 {
+                                            seg.read_event_superchunk_raw(
+                                                blk_idx,
+                                                POOL_EVENT_SUPERCHUNK_BLOCKS,
+                                                &mut ev_comp_buf,
+                                            )?
+                                        } else {
+                                            None
+                                        };
+                                        let (end_blk, base_file_off, comp_len) = match super_opt {
+                                            Some((eb, boff, clen)) if eb > blk_idx => {
+                                                (eb, boff, clen)
+                                            }
+                                            _ => ((blk_idx + 1).min(n_blocks), 0, 0),
+                                        };
+                                        let comp_slice = &ev_comp_buf[..comp_len];
+                                        for cur_b in blk_idx..end_blk {
+                                            if pot_poll_cancel(&cancel_flag, cancel) {
+                                                return Err(crate::error::StatsError::Cancelled);
+                                            }
+                                            let Some((h_start, h_end)) =
+                                                seg.event_block_hand_range(cur_b)
+                                            else {
+                                                continue;
+                                            };
+                                            let mut blk_loaded = false;
+                                            let mut base_ev_off = 0u64;
+                                            let mut ev_len = 0usize;
+                                            for h_idx in h_start..h_end {
+                                                if ((h_idx - h_start) & 63) == 0
+                                                    && pot_poll_cancel(&cancel_flag, cancel)
+                                                {
+                                                    return Err(crate::error::StatsError::Cancelled);
+                                                }
+                                                let hand = &hands[h_idx];
+                                                if has_tombstones
+                                                    && tombstoned.contains(&hand.upload_id)
+                                                {
+                                                    continue;
+                                                }
+                                                seat_recs.clear();
+                                                let p_start = hp_offsets[h_idx] as usize;
+                                                let p_end = hp_offsets[h_idx + 1] as usize;
+                                                for &pos in
+                                                    hp_positions.get(p_start..p_end).unwrap_or(&[])
+                                                {
+                                                    let Some(&raw_rec) =
+                                                        players_buf.get(pos as usize)
+                                                    else {
+                                                        continue;
+                                                    };
+                                                    if has_tombstones
+                                                        && tombstoned.contains(&raw_rec.upload_id)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if let Some(ref m) = large_matcher {
+                                                        if !m.matches(
+                                                            raw_rec.player_id,
+                                                            hand.timestamp_utc,
+                                                        ) {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if req_pf_flags != 0
+                                                        && (raw_rec.preflop_flags & req_pf_flags)
+                                                            != req_pf_flags
+                                                    {
+                                                        continue;
+                                                    }
+                                                    if !compiled_filter
+                                                        .matches_hand_non_card(hand, &raw_rec)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let mut rec = raw_rec;
+                                                    if has_overlays {
+                                                        overlays.apply(&mut rec);
+                                                    }
+                                                    if need_hole_cards && rec.hole_len < 2 {
+                                                        continue;
+                                                    }
+                                                    if let Some(pos_str) = drill_pos_filter {
+                                                        if !Position::from_u8(
+                                                            canonical_hero_position(hand, &rec),
+                                                        )
+                                                        .as_str()
+                                                        .eq_ignore_ascii_case(pos_str)
+                                                        {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    if !passes_cheap_prefilter(hand, &rec, spec) {
+                                                        continue;
+                                                    }
+                                                    seat_recs.push(rec);
+                                                }
+                                                if seat_recs.is_empty() {
+                                                    continue;
+                                                }
+                                                let events: &[EventV2Rec] = if hand.event_count == 0
+                                                {
+                                                    &[]
+                                                } else if !is_v2 {
+                                                    seg.hand_events(hand)
+                                                } else {
+                                                    if !blk_loaded {
+                                                        let loaded = if comp_len > 0 {
+                                                            seg.decompress_event_block_from_superchunk(
+                                                                cur_b,
+                                                                base_file_off,
+                                                                comp_slice,
+                                                                &mut ev_buf,
+                                                            )?
+                                                        } else {
+                                                            seg.read_event_block_into(
+                                                                cur_b,
+                                                                &mut ev_buf,
+                                                            )?
+                                                        };
+                                                        if let Some((_, _, boff, len)) = loaded {
+                                                            base_ev_off = boff;
+                                                            ev_len = len;
+                                                        }
+                                                        blk_loaded = true;
+                                                    }
+                                                    let rs = hand
+                                                        .event_offset
+                                                        .saturating_sub(base_ev_off)
+                                                        as usize;
+                                                    let re =
+                                                        rs.saturating_add(hand.event_count as usize);
+                                                    ev_buf[..ev_len].get(rs..re).unwrap_or(&[])
+                                                };
+                                                let shared = analyze_hand_shared(hand, events);
+                                                for rec in seat_recs.drain(..) {
+                                                    if need_dec_stacks
+                                                        && !crate::vm::hand_matches_decision_stacks(
+                                                            hand,
+                                                            &rec,
+                                                            events,
+                                                            &compiled_filter,
+                                                        )
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let a = analyze_seat_from_shared(
+                                                        hand,
+                                                        &rec,
+                                                        &shared,
+                                                        events,
+                                                        spec.stack_basis,
+                                                        allin_mode,
+                                                        strength_street_opt,
+                                                    );
+                                                    if !passes_full_spec(
+                                                        &a,
+                                                        spec,
+                                                        required_stas_mask,
+                                                    ) || !passes_stage_x_filter(
+                                                        stage_base.as_ref(),
+                                                        seg,
+                                                        hand,
+                                                        &rec,
+                                                        &a,
+                                                        spec,
+                                                    ) || !passes_spot_stat(
+                                                        spot_rt.as_ref(),
+                                                        &mut spot_scratch,
+                                                        hand,
+                                                        &rec,
+                                                        events,
+                                                    ) {
+                                                        continue;
+                                                    }
+                                                    if let Some(d) = drill {
+                                                        if !matches_drill(&a, d) {
+                                                            continue;
+                                                        }
+                                                    }
+                                                    let score = sort_key_for_hand(
+                                                        &a,
+                                                        hand.timestamp_utc,
+                                                        sort,
+                                                    );
+                                                    cnt += 1;
+                                                    acc.push(RankedHandRef {
+                                                        score,
+                                                        hand_uid: hand.hand_uid,
+                                                        seg_idx,
+                                                        rec,
+                                                    });
+                                                    trim_ranked_keep(&mut acc, keep_target);
+                                                }
+                                            }
+                                        }
+                                        blk_idx = end_blk;
+                                    }
+                                    return Ok((
+                                        acc,
+                                        cnt,
+                                        blk_buf,
+                                        ph_raw_buf,
+                                        pending,
+                                        ev_buf,
+                                        ev_comp_buf,
+                                        spot_scratch,
+                                    ));
+                                }
+                            }
+
+                            // Path 3: Fallback bulk player stream + `EventSuperchunkCursor`.
+                            let mut ev_cursor = EventSuperchunkCursor::new(seg);
                             let mut flush_err: Option<crate::error::StatsError> = None;
                             pending.clear();
 
                             let flush_pending = |pending: &mut Vec<PlayerHandRec>,
                                                  acc: &mut Vec<RankedHandRef>,
                                                  cnt: &mut u64,
-                                                 cur_blk: &mut Option<(usize, u64, usize)>,
-                                                 ev_buf: &mut Vec<EventV2Rec>,
+                                                 ev_cursor: &mut EventSuperchunkCursor<'_>,
                                                  spot_scratch: &mut Option<crate::vm::HandScratch>,
                                                  flush_err: &mut Option<crate::error::StatsError>| {
                                 if pending.is_empty() || flush_err.is_some() {
@@ -5950,6 +7920,10 @@ where
                                     return;
                                 }
                                 pending.sort_unstable_by_key(|r| r.hand_local_idx);
+                                let last_b = pending
+                                    .last()
+                                    .map_or(0, |r| seg.event_block_for_hand_idx(r.hand_local_idx));
+                                let total_p = pending.len();
                                 for (idx_p, rec) in pending.drain(..).enumerate() {
                                     if (idx_p & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
                                         *flush_err = Some(crate::error::StatsError::Cancelled);
@@ -5958,22 +7932,12 @@ where
                                     let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                                         continue;
                                     };
-                                    if is_v2 {
-                                        let b_idx = seg.event_block_for_hand_idx(rec.hand_local_idx);
-                                        if cur_blk.is_none_or(|(b, _, _)| b != b_idx)
-                                            && pot_poll_cancel(&cancel_flag, cancel)
-                                        {
-                                            *flush_err = Some(crate::error::StatsError::Cancelled);
-                                            break;
-                                        }
-                                    }
-                                    let events = match resolve_hand_events(
-                                        seg,
+                                    let events = match ev_cursor.read_for_hand(
                                         hand,
                                         rec.hand_local_idx,
-                                        is_v2,
-                                        cur_blk,
-                                        ev_buf,
+                                        total_p.saturating_sub(idx_p + 1),
+                                        last_b,
+                                        || pot_poll_cancel(&cancel_flag, cancel),
                                     ) {
                                         Ok(ev) => ev,
                                         Err(e) => {
@@ -6036,158 +8000,190 @@ where
                                 pending.clear();
                             };
 
-                            seg.for_each_player_block_into_cancellable(Some(&cancel_flag), &mut blk_buf, |blk| {
-                                if flush_err.is_some() {
-                                    return;
-                                }
-                                if pot_poll_cancel(&cancel_flag, cancel) {
-                                    flush_err = Some(crate::error::StatsError::Cancelled);
-                                    return;
-                                }
-                                for (idx_b, &raw_rec) in blk.iter().enumerate() {
-                                    if (idx_b & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel) {
+                            seg.for_each_player_block_bulk_cancellable(
+                                Some(&cancel_flag),
+                                &mut blk_buf,
+                                &mut ph_raw_buf,
+                                |blk| {
+                                    if flush_err.is_some() {
+                                        return;
+                                    }
+                                    if pot_poll_cancel(&cancel_flag, cancel) {
                                         flush_err = Some(crate::error::StatsError::Cancelled);
                                         return;
                                     }
-                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                        continue;
-                                    }
-                                    if let Some(ref m) = large_matcher {
-                                        if !m.contains_player(raw_rec.player_id) {
-                                            continue;
+                                    for (idx_b, &raw_rec) in blk.iter().enumerate() {
+                                        if (idx_b & 63) == 0 && pot_poll_cancel(&cancel_flag, cancel)
+                                        {
+                                            flush_err = Some(crate::error::StatsError::Cancelled);
+                                            return;
                                         }
-                                    }
-                                    if req_pf_flags != 0
-                                        && (raw_rec.preflop_flags & req_pf_flags) != req_pf_flags
-                                    {
-                                        continue;
-                                    }
-                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
-                                    else {
-                                        continue;
-                                    };
-                                    if let Some(ref m) = large_matcher {
-                                        if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
-                                            continue;
-                                        }
-                                    }
-                                    if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
-                                        continue;
-                                    }
-                                    let mut rec = raw_rec;
-                                    if has_overlays {
-                                        db.apply_card_overlay(&mut rec);
-                                    }
-                                    if need_hole_cards && rec.hole_len < 2 {
-                                        continue;
-                                    }
-                                    if let Some(pos_str) = drill_pos_filter {
-                                        if !Position::from_u8(canonical_hero_position(hand, &rec))
-                                            .as_str()
-                                            .eq_ignore_ascii_case(pos_str)
+                                        if has_tombstones && tombstoned.contains(&raw_rec.upload_id)
                                         {
                                             continue;
                                         }
-                                    }
-                                    if !passes_cheap_prefilter(hand, &rec, spec) {
-                                        continue;
-                                    }
-                                    if !is_v2 {
-                                        let events = seg.hand_events(hand);
-                                        if need_dec_stacks
-                                            && !crate::vm::hand_matches_decision_stacks(
-                                                hand,
-                                                &rec,
-                                                events,
-                                                &compiled_filter,
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                        let a = analyze_hand(
-                                            hand,
-                                            &rec,
-                                            events,
-                                            spec.stack_basis,
-                                            allin_mode,
-                                            strength_street_opt,
-                                        );
-                                        if !passes_full_spec(&a, spec, required_stas_mask)
-                                            || !passes_stage_x_filter(
-                                                stage_base.as_ref(),
-                                                seg,
-                                                hand,
-                                                &rec,
-                                                &a,
-                                                spec,
-                                            )
-                                            || !passes_spot_stat(
-                                                spot_rt.as_ref(),
-                                                &mut spot_scratch,
-                                                hand,
-                                                &rec,
-                                                events,
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                        if let Some(d) = drill {
-                                            if !matches_drill(&a, d) {
+                                        if let Some(ref m) = large_matcher {
+                                            if !m.contains_player(raw_rec.player_id) {
                                                 continue;
                                             }
                                         }
-                                        let score = sort_key_for_hand(&a, hand.timestamp_utc, sort);
-                                        cnt += 1;
-                                        acc.push(RankedHandRef {
-                                            score,
-                                            hand_uid: hand.hand_uid,
-                                            seg_idx,
-                                            rec,
-                                        });
-                                        trim_ranked_keep(&mut acc, keep_target);
-                                    } else {
-                                        pending.push(rec);
-                                        if pending.len() >= ALL_PLAYERS_FLUSH_RECS {
-                                            flush_pending(
-                                                &mut pending,
-                                                &mut acc,
-                                                &mut cnt,
-                                                &mut cur_blk,
-                                                &mut ev_buf,
-                                                &mut spot_scratch,
-                                                &mut flush_err,
+                                        if req_pf_flags != 0
+                                            && (raw_rec.preflop_flags & req_pf_flags)
+                                                != req_pf_flags
+                                        {
+                                            continue;
+                                        }
+                                        let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
+                                        else {
+                                            continue;
+                                        };
+                                        if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                                            continue;
+                                        }
+                                        if let Some(ref m) = large_matcher {
+                                            if !m.matches(raw_rec.player_id, hand.timestamp_utc) {
+                                                continue;
+                                            }
+                                        }
+                                        if !compiled_filter.matches_hand_non_card(hand, &raw_rec) {
+                                            continue;
+                                        }
+                                        let mut rec = raw_rec;
+                                        if has_overlays {
+                                            overlays.apply(&mut rec);
+                                        }
+                                        if need_hole_cards && rec.hole_len < 2 {
+                                            continue;
+                                        }
+                                        if let Some(pos_str) = drill_pos_filter {
+                                            if !Position::from_u8(canonical_hero_position(
+                                                hand, &rec,
+                                            ))
+                                            .as_str()
+                                            .eq_ignore_ascii_case(pos_str)
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        if !passes_cheap_prefilter(hand, &rec, spec) {
+                                            continue;
+                                        }
+                                        if !is_v2 {
+                                            let events = seg.hand_events(hand);
+                                            if need_dec_stacks
+                                                && !crate::vm::hand_matches_decision_stacks(
+                                                    hand,
+                                                    &rec,
+                                                    events,
+                                                    &compiled_filter,
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            let a = analyze_hand(
+                                                hand,
+                                                &rec,
+                                                events,
+                                                spec.stack_basis,
+                                                allin_mode,
+                                                strength_street_opt,
                                             );
-                                            if flush_err.is_some() {
-                                                break;
+                                            if !passes_full_spec(&a, spec, required_stas_mask)
+                                                || !passes_stage_x_filter(
+                                                    stage_base.as_ref(),
+                                                    seg,
+                                                    hand,
+                                                    &rec,
+                                                    &a,
+                                                    spec,
+                                                )
+                                                || !passes_spot_stat(
+                                                    spot_rt.as_ref(),
+                                                    &mut spot_scratch,
+                                                    hand,
+                                                    &rec,
+                                                    events,
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            if let Some(d) = drill {
+                                                if !matches_drill(&a, d) {
+                                                    continue;
+                                                }
+                                            }
+                                            let score =
+                                                sort_key_for_hand(&a, hand.timestamp_utc, sort);
+                                            cnt += 1;
+                                            acc.push(RankedHandRef {
+                                                score,
+                                                hand_uid: hand.hand_uid,
+                                                seg_idx,
+                                                rec,
+                                            });
+                                            trim_ranked_keep(&mut acc, keep_target);
+                                        } else {
+                                            pending.push(rec);
+                                            if pending.len() >= ALL_PLAYERS_FLUSH_RECS {
+                                                flush_pending(
+                                                    &mut pending,
+                                                    &mut acc,
+                                                    &mut cnt,
+                                                    &mut ev_cursor,
+                                                    &mut spot_scratch,
+                                                    &mut flush_err,
+                                                );
+                                                if flush_err.is_some() {
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                            })?;
+                                },
+                            )?;
                             flush_pending(
                                 &mut pending,
                                 &mut acc,
                                 &mut cnt,
-                                &mut cur_blk,
-                                &mut ev_buf,
+                                &mut ev_cursor,
                                 &mut spot_scratch,
                                 &mut flush_err,
                             );
                             if let Some(e) = flush_err {
                                 return Err(e);
                             }
-                            Ok((acc, cnt, blk_buf, pending, ev_buf, spot_scratch))
+                            Ok((
+                                acc,
+                                cnt,
+                                blk_buf,
+                                ph_raw_buf,
+                                pending,
+                                ev_buf,
+                                ev_comp_buf,
+                                spot_scratch,
+                            ))
                         },
                     )
                     .try_reduce(
-                        || (Vec::new(), 0u64, Vec::new(), Vec::new(), Vec::new(), None),
-                        |(mut a, ca, b1, b2, b3, _), (mut b, cb, _, _, _, _)| {
+                        || {
+                            (
+                                Vec::new(),
+                                0u64,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                None,
+                            )
+                        },
+                        |(mut a, ca, b1, b2, b3, b4, b5, _), (mut b, cb, _, _, _, _, _, _)| {
                             a.append(&mut b);
                             trim_ranked_keep(&mut a, keep_target);
-                            Ok((a, ca + cb, b1, b2, b3, None))
+                            Ok((a, ca + cb, b1, b2, b3, b4, b5, None))
                         },
                     )
-                    .map(|(v, total, _, _, _, _)| (v, Some(total)))
+                    .map(|(v, total, _, _, _, _, _, _)| (v, Some(total)))
             })?
         }
     };
@@ -6384,158 +8380,197 @@ pub fn collect_tournament_hands_with_tail(
         row: PotTopHand,
     }
 
-    let large_matcher = (members.len() > LARGE_EXPLICIT_MEMBER_THRESHOLD)
-        .then(|| ExplicitMemberMatcher::from_members(&members));
-    let mut seg_groups = Vec::new();
-    for seg in db.segments() {
-        let hdr = seg.header();
-        if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
-            continue;
-        }
-        if hdr.n_hands == 0 || !seg.has_tournament_hashes() {
-            continue;
-        }
-        if room_bit != 0 && hdr.room_mask != 0 && (hdr.room_mask & room_bit) == 0 {
-            continue;
-        }
-        if large_matcher.is_some() {
-            seg_groups.push((seg, Vec::new()));
-        } else {
-            let mut seg_members = Vec::new();
-            for m in &members {
-                if let Some(lo) = m.min_timestamp_utc {
-                    if hdr.max_timestamp_utc < lo {
-                        continue;
-                    }
-                }
-                if let Some(hi) = m.max_timestamp_utc {
-                    if hdr.min_timestamp_utc > hi {
-                        continue;
-                    }
-                }
-                if seg.player_csr_entry(m.player_id).is_some() {
-                    seg_members.push((m.player_id, m.min_timestamp_utc, m.max_timestamp_utc));
-                }
+    let member_matcher = ExplicitMemberMatcher::from_members(&members);
+    let candidate_segs: Vec<&SegmentReader> = db
+        .segments()
+        .iter()
+        .filter(|seg| {
+            let hdr = seg.header();
+            if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                return false;
             }
-            if !seg_members.is_empty() {
-                seg_groups.push((seg, seg_members));
+            if hdr.n_hands == 0 || !seg.has_tournament_hashes() {
+                return false;
             }
-        }
-    }
-    if seg_groups.is_empty() {
+            if room_bit != 0 && hdr.room_mask != 0 && (hdr.room_mask & room_bit) == 0 {
+                return false;
+            }
+            true
+        })
+        .collect();
+    if candidate_segs.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut items: Vec<CollectedItem> = Vec::new();
-    let mut ev_buf = Vec::<EventV2Rec>::new();
-    let mut blk_buf = Vec::<PlayerHandRec>::with_capacity(4096);
-    for (seg, seg_members) in seg_groups {
-        let hands = seg.hands();
-        let mut recs = if let Some(ref matcher) = large_matcher {
-            let mut streamed = Vec::new();
-            seg.for_each_player_block_into_cancellable(None, &mut blk_buf, |blk| {
-                for &raw_rec in blk {
-                    if !matcher.contains_player(raw_rec.player_id) {
-                        continue;
+    // Parallel scan of `tournament_hashes.bin` (8 B/hand, zero Zstd!) to prune ~99% of segments
+    // in ~1-2 ms, then read ONLY matching hands!
+    // Stage B: swap `read_tournament_hashes_vec` -> `seg.tournament_hashes_slice()` and sparse
+    // read -> `seg.read_player_positions_ephemeral(&positions)` from WS1.
+    let mut items: Vec<CollectedItem> = stats_pool().install(|| {
+        candidate_segs
+            .into_par_iter()
+            .try_fold(Vec::<CollectedItem>::new, |mut local_items, seg| -> Result<_> {
+                let hands = seg.hands();
+                let mut matched_hands: Vec<u32> = Vec::new();
+                if let Some(hashes) = read_tournament_hashes_vec(seg) {
+                    for (h_idx, &th) in hashes.iter().enumerate() {
+                        if th == tournament_hash {
+                            if let Some(hand) = hands.get(h_idx) {
+                                if hand.room_id == room_id
+                                    && !(has_tombstones && tombstoned.contains(&hand.upload_id))
+                                {
+                                    matched_hands.push(h_idx as u32);
+                                }
+                            }
+                        }
                     }
-                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                        continue;
+                } else {
+                    for (h_idx, hand) in hands.iter().enumerate() {
+                        if hand.room_id == room_id
+                            && !(has_tombstones && tombstoned.contains(&hand.upload_id))
+                            && seg.tournament_hash(h_idx as u32) == tournament_hash
+                        {
+                            matched_hands.push(h_idx as u32);
+                        }
                     }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        continue;
-                    };
-                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                        continue;
-                    }
-                    if hand.room_id != room_id
-                        || seg.tournament_hash(raw_rec.hand_local_idx) != tournament_hash
-                    {
-                        continue;
-                    }
-                    if !matcher.matches(raw_rec.player_id, hand.timestamp_utc) {
-                        continue;
-                    }
-                    streamed.push(raw_rec);
                 }
-            })?;
-            streamed
-        } else {
-            seg.read_multi_player_hands_ephemeral_cancellable(
-                &seg_members,
-                0,
-                false,
-                None,
-                |raw_rec, min_ts, max_ts| {
-                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                        return false;
-                    }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        return false;
-                    };
-                    if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                        return false;
-                    }
-                    if hand.room_id != room_id
-                        || seg.tournament_hash(raw_rec.hand_local_idx) != tournament_hash
-                    {
-                        return false;
-                    }
-                    if let Some(lo) = min_ts {
-                        if hand.timestamp_utc < lo {
-                            return false;
-                        }
-                    }
-                    if let Some(hi) = max_ts {
-                        if hand.timestamp_utc > hi {
-                            return false;
-                        }
-                    }
-                    true
-                },
-            )?
-        };
-        if recs.is_empty() {
-            continue;
-        }
-        recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
-        recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+                if matched_hands.is_empty() {
+                    return Ok(local_items);
+                }
 
-        let is_v2 = seg.is_v2();
-        let mut cur_blk: Option<(usize, u64, usize)> = None;
-        for mut rec in recs {
-            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                continue;
-            };
-            if let Some(ref ov) = overlay_view {
-                ov.apply(&mut rec);
-            }
-            let events = resolve_hand_events(
-                seg,
-                hand,
-                rec.hand_local_idx,
-                is_v2,
-                &mut cur_blk,
-                &mut ev_buf,
-            )?;
-            let a = analyze_hand(
-                hand,
-                &rec,
-                events,
-                PotReportStackBasis::Effective,
-                AllInMode::Strict,
-                None,
-            );
-            items.push(CollectedItem {
-                hand_uid: hand.hand_uid,
-                player_id: rec.player_id,
-                seat_idx: rec.seat_idx,
-                timestamp_utc: hand.timestamp_utc,
-                starting_stack: rec.starting_stack,
-                final_stack: rec.starting_stack.saturating_add(rec.net_units),
-                row: make_top_hand(hand, &rec, &a),
-            });
-        }
-    }
+                let mut recs: Vec<PlayerHandRec> = if seg.hand_players_index().is_some()
+                    && matched_hands.len() <= 512
+                {
+                    let mut block_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> =
+                        HashMap::new();
+                    let mut out = Vec::with_capacity(matched_hands.len() * 2);
+                    for &h_idx in &matched_hands {
+                        let Some(hand) = hands.get(h_idx as usize) else {
+                            continue;
+                        };
+                        for raw_rec in seg.hand_players_ephemeral_cached(h_idx, &mut block_cache) {
+                            if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                continue;
+                            }
+                            if member_matcher.matches(raw_rec.player_id, hand.timestamp_utc) {
+                                out.push(raw_rec);
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    let matched_set: HashSet<u32> = matched_hands.iter().copied().collect();
+                    let mut blk_buf = Vec::<PlayerHandRec>::with_capacity(4096);
+                    let mut raw_buf = Vec::<u8>::new();
+                    let mut streamed = Vec::new();
+                    seg.for_each_player_block_bulk_cancellable(
+                        None,
+                        &mut blk_buf,
+                        &mut raw_buf,
+                        |blk| {
+                            for &raw_rec in blk {
+                                if !matched_set.contains(&raw_rec.hand_local_idx) {
+                                    continue;
+                                }
+                                if !member_matcher.contains_player(raw_rec.player_id) {
+                                    continue;
+                                }
+                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                    continue;
+                                }
+                                let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
+                                    continue;
+                                };
+                                if !member_matcher.matches(raw_rec.player_id, hand.timestamp_utc) {
+                                    continue;
+                                }
+                                streamed.push(raw_rec);
+                            }
+                        },
+                    )?;
+                    streamed
+                };
+
+                if recs.is_empty() {
+                    return Ok(local_items);
+                }
+                recs.sort_unstable_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+                recs.dedup_by_key(|r| (r.hand_local_idx, r.player_id, r.seat_idx));
+
+                let pot_meta = pot_meta_sidecar::load_pot_meta(seg);
+                let mut ev_cursor = EventSuperchunkCursor::new(seg);
+                let last_b = recs
+                    .last()
+                    .map_or(0, |r| seg.event_block_for_hand_idx(r.hand_local_idx));
+                let total_r = recs.len();
+                for (idx_r, mut rec) in recs.into_iter().enumerate() {
+                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                        continue;
+                    };
+                    if let Some(ref ov) = overlay_view {
+                        ov.apply(&mut rec);
+                    }
+                    let a = if let Some(ref meta) = pot_meta {
+                        if let Some(a_fast) = analyze_seat_from_pot_meta(
+                            hand,
+                            &rec,
+                            meta,
+                            rec.hand_local_idx as usize,
+                            PotReportStackBasis::Effective,
+                            None,
+                        ) {
+                            a_fast
+                        } else {
+                            let events = ev_cursor.read_for_hand(
+                                hand,
+                                rec.hand_local_idx,
+                                total_r.saturating_sub(idx_r + 1),
+                                last_b,
+                                || false,
+                            )?;
+                            analyze_hand(
+                                hand,
+                                &rec,
+                                events,
+                                PotReportStackBasis::Effective,
+                                AllInMode::Strict,
+                                None,
+                            )
+                        }
+                    } else {
+                        let events = ev_cursor.read_for_hand(
+                            hand,
+                            rec.hand_local_idx,
+                            total_r.saturating_sub(idx_r + 1),
+                            last_b,
+                            || false,
+                        )?;
+                        analyze_hand(
+                            hand,
+                            &rec,
+                            events,
+                            PotReportStackBasis::Effective,
+                            AllInMode::Strict,
+                            None,
+                        )
+                    };
+                    local_items.push(CollectedItem {
+                        hand_uid: hand.hand_uid,
+                        player_id: rec.player_id,
+                        seat_idx: rec.seat_idx,
+                        timestamp_utc: hand.timestamp_utc,
+                        starting_stack: rec.starting_stack,
+                        final_stack: rec.starting_stack.saturating_add(rec.net_units),
+                        row: make_top_hand(hand, &rec, &a),
+                    });
+                }
+                Ok(local_items)
+            })
+            .try_reduce(Vec::new, |mut a, b| {
+                a.extend(b);
+                Ok(a)
+            })
+    })?;
 
     if items.is_empty() {
         return Ok(Vec::new());
@@ -9144,6 +11179,416 @@ mod tests {
             vec![1_750_000_400, 1_750_000_500]
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws3_pot_meta_sidecar_shared_analysis_and_zero_event_ranking_parity() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pd_ws3_pot_parity_{}_{nanos}", std::process::id()));
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb: Units = 10_000;
+
+        let parse_cards = |s: &str| -> Vec<Card> {
+            s.split_whitespace()
+                .map(|t| Card::parse(t).expect("valid card"))
+                .collect()
+        };
+        let raise_to = |seat: u8, street: Street, to_amt: Units| RawEvent {
+            actor_seat: seat,
+            street,
+            action: ActionKind::Raise,
+            amount: to_amt,
+            is_raise_to: true,
+            is_allin_marked: false,
+            board_idx: 0,
+            time_ms: 0,
+            synthesized: false,
+        };
+
+        // Segment 1: Cash 4-max with ante, flop fold, RIT flag, and BvB hand
+        let mut bs1 = BoardSet::EMPTY;
+        bs1.set_board(0, &parse_cards("As Kd 7c 2h 9s"));
+        let h_cash_mw = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: "ws3_1".into(),
+                tournament_id: None,
+                table_name: "CashT".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_760_000_100,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 1_000,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Chips,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: true,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Qh"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Vill1".into(),
+                        starting_stack: 80 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ks Js"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "Vill2".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("7d 6d"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 4,
+                        player_name: "AnteFolder".into(),
+                        starting_stack: 50 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("2c 3d"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostAnte, 1_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostAnte, 1_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostAnte, 1_000),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::PostAnte, 1_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent::simple(4, Street::Preflop, ActionKind::Fold, 0),
+                    raise_to(1, Street::Preflop, 3 * bb),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 25_000),
+                    RawEvent::simple(3, Street::Preflop, ActionKind::Call, 2 * bb),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Bet, 4 * bb),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Call, 4 * bb),
+                    RawEvent::simple(3, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(2, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Turn, ActionKind::Check, 0),
+                    RawEvent::simple(2, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::River, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 174_000),
+                ],
+                boards: bs1,
+                raw_text: "WS3 Hand 1".into(),
+            },
+            1,
+            1,
+        )
+        .expect("cash mw hand");
+
+        // Segment 2: MTT preflop all-in + tournament lookup parity
+        let mut bs2 = BoardSet::EMPTY;
+        bs2.set_board(0, &parse_cards("Qc Jc 4d 8s 2h"));
+        let h_mtt_ai = canonicalize_and_verify(
+            RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: "ws3_2".into(),
+                tournament_id: Some("T99001".into()),
+                table_name: "MttT".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Mtt,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_760_000_200,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 1000,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "Hero".into(),
+                        starting_stack: 15 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ac Kc"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "Vill1".into(),
+                        starting_stack: 25 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Qd Qs"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::AllIn,
+                        amount: 145_000,
+                        is_raise_to: false,
+                        is_allin_marked: true,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 14 * bb),
+                    RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 30 * bb),
+                ],
+                boards: bs2,
+                raw_text: "WS3 Hand 2".into(),
+            },
+            1,
+            2,
+        )
+        .expect("mtt ai hand");
+
+        db.ingest_hands("seg1.txt", vec![h_cash_mw], vec![]).unwrap();
+        db.ingest_hands("seg2.txt", vec![h_mtt_ai], vec![]).unwrap();
+
+        // 1. Direct bit-exact field comparison: analyze_hand vs analyze_seat_from_shared vs pot_meta.bin
+        let built = ensure_pot_meta_sidecars(&db);
+        assert_eq!(built, 2, "must build pot_meta.bin for both segments");
+        for seg in db.segments() {
+            let meta = pot_meta_sidecar::load_pot_meta(seg).expect("pot_meta must load");
+            assert!(meta.byte_len() > 48);
+            let hands = seg.hands();
+            let players = seg.read_all_player_hands_ephemeral().unwrap();
+            for p in &players {
+                let h_idx = p.hand_local_idx as usize;
+                let hand = &hands[h_idx];
+                let evs = seg.read_hand_events(hand).unwrap();
+                let shared = analyze_hand_shared(hand, &evs);
+                for basis in [PotReportStackBasis::Own, PotReportStackBasis::Effective] {
+                    for allin_mode in [AllInMode::Strict, AllInMode::H2n15Bb] {
+                        for hs in [
+                            None,
+                            Some(HandStrengthStreet::Last),
+                            Some(HandStrengthStreet::Flop),
+                            Some(HandStrengthStreet::Turn),
+                            Some(HandStrengthStreet::River),
+                        ] {
+                            let ref_a = analyze_hand(hand, p, &evs, basis, allin_mode, hs);
+                            let sh_a =
+                                analyze_seat_from_shared(hand, p, &shared, &evs, basis, allin_mode, hs);
+                            let pm_a = analyze_seat_from_pot_meta(hand, p, &meta, h_idx, basis, hs)
+                                .expect("seat < 16 must hit pot_meta");
+                            for (label, got) in [("shared", &sh_a), ("pot_meta", &pm_a)] {
+                                assert_eq!(got.hand_uid, ref_a.hand_uid, "{label}");
+                                assert_eq!(got.hero_pos_u8, ref_a.hero_pos_u8, "{label}");
+                                assert_eq!(got.net_units, ref_a.net_units, "{label}");
+                                assert_eq!(got.pot_units, ref_a.pot_units, "{label}");
+                                assert_eq!(got.pot_type, ref_a.pot_type, "{label}");
+                                assert_eq!(got.is_bvb, ref_a.is_bvb, "{label}");
+                                assert_eq!(got.players_on_flop, ref_a.players_on_flop, "{label}");
+                                assert_eq!(got.allin_preflop, ref_a.allin_preflop, "{label}");
+                                assert_eq!(got.saw_flop, ref_a.saw_flop, "{label}");
+                                assert_eq!(got.wwsf_won, ref_a.wwsf_won, "{label}");
+                                assert_eq!(got.busted, ref_a.busted, "{label}");
+                                assert_eq!(got.stas_mask, ref_a.stas_mask, "{label}");
+                                assert_eq!(got.strength_slot, ref_a.strength_slot, "{label}");
+                                assert_eq!(got.net_bb.to_bits(), ref_a.net_bb.to_bits(), "{label}");
+                                assert_eq!(got.ev_bb.to_bits(), ref_a.ev_bb.to_bits(), "{label}");
+                                assert_eq!(got.pot_bb.to_bits(), ref_a.pot_bb.to_bits(), "{label}");
+                                assert_eq!(
+                                    got.invested_bb.to_bits(),
+                                    ref_a.invested_bb.to_bits(),
+                                    "{label}"
+                                );
+                                assert_eq!(
+                                    got.stack_bb.to_bits(),
+                                    ref_a.stack_bb.to_bits(),
+                                    "{label}"
+                                );
+                                assert_eq!(
+                                    got.postflop_net_bb.to_bits(),
+                                    ref_a.postflop_net_bb.to_bits(),
+                                    "{label}"
+                                );
+                                assert_eq!(
+                                    got.avg_table_stack_units.to_bits(),
+                                    ref_a.avg_table_stack_units.to_bits(),
+                                    "{label}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Verify seat >= 16 triggers clean fallback (`None`)
+            let mut p_ge16 = players[0];
+            p_ge16.seat_idx = 16;
+            assert!(
+                analyze_seat_from_pot_meta(
+                    &hands[0],
+                    &p_ge16,
+                    &meta,
+                    0,
+                    PotReportStackBasis::Effective,
+                    None
+                )
+                .is_none()
+            );
+        }
+
+        // 2. Compare full Pool report WITH pot_meta.bin vs WITHOUT (read-only + removed sidecar -> superchunk shared path)
+        let mut spec = PotReportSpec::default();
+        spec.sections.by_hand_strength = true;
+        let (with_meta, with_idx) =
+            compute_pot_report_with_index(&db, &Subject::AllPlayers, "Pool", &spec, None).unwrap();
+
+        // Corrupt one sidecar and delete the other, then reopen read-only so fallback path runs!
+        std::fs::write(pot_meta_sidecar::pot_meta_path(&db.segments()[0]), b"BAD").unwrap();
+        let _ = std::fs::remove_file(pot_meta_sidecar::pot_meta_path(&db.segments()[1]));
+        let ro_db = Database::open_read_only(&dir).unwrap();
+        assert!(pot_meta_sidecar::load_pot_meta(&ro_db.segments()[0]).is_none());
+        assert!(pot_meta_sidecar::load_pot_meta(&ro_db.segments()[1]).is_none());
+        let (no_meta, _) =
+            compute_pot_report_with_index(&ro_db, &Subject::AllPlayers, "Pool", &spec, None)
+                .unwrap();
+
+        assert_eq!(with_meta.scanned_hands, no_meta.scanned_hands);
+        assert_eq!(with_meta.matched_hands, no_meta.matched_hands);
+        assert_eq!(
+            serde_json::to_value(&with_meta.summary).unwrap(),
+            serde_json::to_value(&no_meta.summary).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.by_position).unwrap(),
+            serde_json::to_value(&no_meta.by_position).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.by_stack).unwrap(),
+            serde_json::to_value(&no_meta.by_stack).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.by_pot_size).unwrap(),
+            serde_json::to_value(&no_meta.by_pot_size).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.by_pot_type).unwrap(),
+            serde_json::to_value(&no_meta.by_pot_type).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.by_hand_strength).unwrap(),
+            serde_json::to_value(&no_meta.by_hand_strength).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.top_won).unwrap(),
+            serde_json::to_value(&no_meta.top_won).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.top_lost).unwrap(),
+            serde_json::to_value(&no_meta.top_lost).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.largest_pots).unwrap(),
+            serde_json::to_value(&no_meta.largest_pots).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&with_meta.biggest_ev_diff).unwrap(),
+            serde_json::to_value(&no_meta.biggest_ev_diff).unwrap()
+        );
+
+        // 3. Zero-event ranking fast path vs cached pot index across sorts
+        let idx = with_idx.expect("cached index");
+        for sort in [
+            PotHandsSort::WonDesc,
+            PotHandsSort::LostAsc,
+            PotHandsSort::EvBbDesc,
+            PotHandsSort::DateDesc,
+            PotHandsSort::PotDesc,
+        ] {
+            let uncached =
+                query_pot_report_hands(&ro_db, &Subject::AllPlayers, &spec, None, sort, 0, 20)
+                    .unwrap();
+            let cached = query_cached_pot_hands(&ro_db, &idx, None, sort, 0, 20).unwrap();
+            assert_eq!(uncached.total_count, cached.total_count, "{sort:?}");
+            assert_eq!(
+                serde_json::to_value(&uncached.items).unwrap(),
+                serde_json::to_value(&cached.items).unwrap(),
+                "{sort:?}"
+            );
+        }
+
+        // 4. Parallel tournament_hashes.bin scan parity
+        let gg_hero = ro_db.resolve_player_id(Room::GGPoker, "Hero").unwrap().unwrap();
+        let gg_v1 = ro_db.resolve_player_id(Room::GGPoker, "Vill1").unwrap().unwrap();
+        let thash = ro_db.segments()[1].tournament_hash(0);
+        assert_ne!(thash, 0);
+        let alias = Subject::alias(
+            "Pair",
+            vec![
+                crate::AliasMember::unbounded(gg_hero),
+                crate::AliasMember::unbounded(gg_v1),
+            ],
+        );
+        let t_hands =
+            collect_tournament_hands(&ro_db, &alias, Room::GGPoker as u8, thash, 50).unwrap();
+        assert_eq!(t_hands.len(), 2);
+
+        drop(ro_db);
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
