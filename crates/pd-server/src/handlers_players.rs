@@ -3319,17 +3319,20 @@ pub async fn player_graph(
                                 });
                             };
 
-                        // Zero-Zstd `hand_seats_hot` fast path whenever overlays aren't needed and
-                        // either we're scanning multiple members/bulk or a heavy single player (>= 128 hands
-                        // in this segment, where scanning 8 B/seat `player_ids` beats Zstd decompression).
+                        // Zero-Zstd `hand_seats_hot` fast path only when overlays aren't needed AND
+                        // scanning the full segment linearly beats CSR lookups:
+                        // - non-CSR bulk (`!use_csr`), OR
+                        // - large member set (`seg_members.len() >= 64`), OR
+                        // - dense member coverage (`est_hands * 16 >= n_player_hands`).
+                        // Sparse aliases/cohorts (e.g. 2-10 players with a handful of hands in a
+                        // 100k-hand segment) stay on CSR (~5 ms) instead of scanning every seat.
                         let use_hot = if !apply_overlays {
                             seg.hand_seats_hot().filter(|_| {
-                                !use_csr
-                                    || seg_members.len() >= 2
-                                    || seg_members.first().is_some_and(|&(pid, _, _)| {
-                                        seg.player_csr_entry(pid)
-                                            .is_some_and(|e| e.count >= 128)
-                                    })
+                                should_use_hot_for_explicit_segment(
+                                    use_csr,
+                                    &seg_members,
+                                    seg,
+                                )
                             })
                         } else {
                             None
@@ -3829,6 +3832,30 @@ pub async fn player_graph(
     Ok(Json(resp))
 }
 
+/// Decide whether explicit player/alias/cohort graph scanning on `seg` should scan the full
+/// segment via `hand_seats_hot` instead of CSR indexed lookups.
+///
+/// Scanning `hand_seats_hot` visits every seat in the segment; CSR only decompresses the exact
+/// blocks containing `seg_members`. Only prefer `hand_seats_hot` when CSR is disabled, the
+/// member set is large (`>= 64` members present in the segment), or the members account for at
+/// least 1/16 of the segment's total seat records (`est_hands * 16 >= n_player_hands`).
+#[inline]
+fn should_use_hot_for_explicit_segment(
+    use_csr: bool,
+    seg_members: &[(u64, Option<i64>, Option<i64>)],
+    seg: &pd_storage::SegmentReader,
+) -> bool {
+    if !use_csr || seg_members.len() >= 64 {
+        return true;
+    }
+    let est_hands: u64 = seg_members
+        .iter()
+        .filter_map(|&(pid, _, _)| seg.player_csr_entry(pid))
+        .map(|e| e.count as u64)
+        .sum();
+    est_hands.saturating_mul(16) >= seg.header().n_player_hands
+}
+
 #[cfg(test)]
 mod ws5_player_graph_parity_tests {
     use super::*;
@@ -4152,6 +4179,99 @@ mod ws5_player_graph_parity_tests {
         assert_eq!(pool_mtt.tournaments_count, 1);
         assert!(pool_mtt.net_bb.abs() < 1e-9);
         assert!(pool_mtt.rake_bb.abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws5_explicit_graph_use_hot_keeps_sparse_aliases_on_csr() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_use_hot_sparse_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = pd_storage::Database::open_or_create(&dir).unwrap();
+
+        // Build 1 segment with 60 hands (180 player_hands total):
+        // - SparseA and SparseB each appear in 2 hands (4 seats total; 4 * 16 = 64 < 180 -> CSR!)
+        // - DenseHero appears in 30 hands (30 * 16 = 480 >= 180 -> hot scan!)
+        let mut texts = Vec::with_capacity(60);
+        for i in 0..60u64 {
+            let p1 = if i < 2 {
+                "SparseA".to_string()
+            } else if i < 4 {
+                "SparseB".to_string()
+            } else if i < 34 {
+                "DenseHero".to_string()
+            } else {
+                format!("FillerA{i}")
+            };
+            let p2 = format!("FillerB{i}");
+            let p3 = format!("FillerC{i}");
+            texts.push(make_graph_hand(
+                900_000 + i,
+                (1, 10 + (i / 60) as u32, (i % 60) as u32),
+                false,
+                &p1,
+                &p2,
+                &p3,
+                (i % 2) == 0,
+            ));
+        }
+        let (chunk, quality) = crate::importer::process_hand_chunk(texts, true, 1);
+        db.ingest_hands("sparse_vs_dense.txt", chunk, quality).unwrap();
+
+        let seg = &db.segments()[0];
+        assert_eq!(seg.header().n_player_hands, 180);
+
+        let sparse_a = db
+            .resolve_player_id(pd_model::Room::PokerStars, "SparseA")
+            .unwrap()
+            .unwrap();
+        let sparse_b = db
+            .resolve_player_id(pd_model::Room::PokerStars, "SparseB")
+            .unwrap()
+            .unwrap();
+        let dense_hero = db
+            .resolve_player_id(pd_model::Room::PokerStars, "DenseHero")
+            .unwrap()
+            .unwrap();
+
+        // Sparse 2-player alias (4/180 seats): MUST stay on CSR (not scan entire segment!).
+        assert!(
+            !should_use_hot_for_explicit_segment(
+                true,
+                &[(sparse_a, None, None), (sparse_b, None, None)],
+                seg,
+            ),
+            "sparse 2-player alias must use CSR, not full-segment hot scan"
+        );
+        // Single sparse player: MUST stay on CSR.
+        assert!(!should_use_hot_for_explicit_segment(
+            true,
+            &[(sparse_a, None, None)],
+            seg,
+        ));
+        // Dense player (30/180 seats >= 1/16): SHOULD use hot scan.
+        assert!(should_use_hot_for_explicit_segment(
+            true,
+            &[(dense_hero, None, None)],
+            seg,
+        ));
+        // Non-CSR bulk: SHOULD use hot scan.
+        assert!(should_use_hot_for_explicit_segment(false, &[], seg));
+        // Large member set (>= 64 members): SHOULD use hot scan.
+        let many_members: Vec<(u64, Option<i64>, Option<i64>)> =
+            (0..64).map(|_| (sparse_a, None, None)).collect();
+        assert!(should_use_hot_for_explicit_segment(
+            true,
+            &many_members,
+            seg,
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

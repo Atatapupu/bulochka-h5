@@ -1534,11 +1534,74 @@ pub(crate) fn load_batch_hand_summaries(
     let tombstoned = db.tombstoned_uploads();
     let has_tombstones = !tombstoned.is_empty();
 
-    let locate_uid = |hand_uid: u64| -> Option<(usize, u32)> {
-        let check_seg = |si: usize| -> Option<(usize, u32)> {
-            let (first_uid, last_uid) = seg_ranges[si]?;
-            if hand_uid < first_uid || hand_uid > last_uid {
+    const POT_META_FILENAME: &str = "pot_meta.bin";
+    const POT_META_MAGIC: [u8; 8] = *b"PDPOTM01";
+    const POT_META_VERSION: u32 = 1;
+    const POT_META_HEADER_BYTES: usize = 48;
+    const POT_META_HAND_BYTES: usize = 64;
+    const POT_META_FLAGS_OFFSET: usize = 53;
+    const POT_META_FLAG_FALLBACK: u8 = 1 << 1;
+
+    /// Zero-copy reader for `pot_meta.bin::final_pot_units` (bytes `0..8` of each 64B
+    /// `PotHandMeta` record). Mathematically bit-exact with `compute_hand_preview_final_pot`:
+    /// both initialize `pot = hand.splash_units.max(0)`, add `ev.amount` on every `is_post()`
+    /// and `Call|Bet|Raise|AllIn`, clamp `(pot - ev.amount).max(0)` on `UncalledReturn`,
+    /// capture the first positive `ev.pot_before` on `Collect|CashOut`, and return
+    /// `pot.max(first_collect_pot).max(0)`. Hands flagged `META_FLAG_FALLBACK` fall back to
+    /// `events.zst`.
+    struct PotMetaFinalPotReader {
+        mmap: pd_storage::Mmap,
+        n_hands: usize,
+    }
+
+    impl PotMetaFinalPotReader {
+        fn open(seg: &pd_storage::SegmentReader) -> Option<Self> {
+            let mmap =
+                seg.open_sidecar_mmap(POT_META_FILENAME, POT_META_MAGIC, POT_META_VERSION)?;
+            let hdr = pd_storage::read_sidecar_header(&mmap)?;
+            let n_hands = usize::try_from(hdr.n_hands).ok()?;
+            if n_hands != seg.hands().len() {
                 return None;
+            }
+            let n_vals = hdr.flags as usize;
+            let hands_bytes = n_hands.checked_mul(POT_META_HAND_BYTES)?;
+            let vals_bytes = n_vals.checked_mul(8)?;
+            let expected_len = POT_META_HEADER_BYTES
+                .checked_add(hands_bytes)?
+                .checked_add(vals_bytes)?;
+            if mmap.len() != expected_len {
+                return None;
+            }
+            Some(Self { mmap, n_hands })
+        }
+
+        #[inline]
+        fn final_pot(&self, local_idx: usize) -> Option<i64> {
+            if local_idx >= self.n_hands {
+                return None;
+            }
+            let off = POT_META_HEADER_BYTES + local_idx * POT_META_HAND_BYTES;
+            if (self.mmap[off + POT_META_FLAGS_OFFSET] & POT_META_FLAG_FALLBACK) != 0 {
+                return None;
+            }
+            let raw = i64::from_le_bytes(self.mmap[off..off + 8].try_into().ok()?);
+            Some(raw.max(0))
+        }
+    }
+
+    enum SegUidLookup {
+        Absent,
+        Tombstoned,
+        Found(usize, u32),
+    }
+
+    let locate_uid = |hand_uid: u64| -> Option<(usize, u32)> {
+        let check_seg = |si: usize| -> SegUidLookup {
+            let Some((first_uid, last_uid)) = seg_ranges[si] else {
+                return SegUidLookup::Absent;
+            };
+            if hand_uid < first_uid || hand_uid > last_uid {
+                return SegUidLookup::Absent;
             }
             let hands = segments[si].hands();
             let dense_idx = (hand_uid - first_uid) as usize;
@@ -1549,25 +1612,33 @@ pub(crate) fn load_batch_hand_summaries(
             } else if let Ok(idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
                 idx
             } else {
-                return None;
+                return SegUidLookup::Absent;
             };
             let hand = &hands[local_idx];
             if has_tombstones && tombstoned.contains(&hand.upload_id) {
-                return None;
+                return SegUidLookup::Tombstoned;
             }
-            Some((si, local_idx as u32))
+            SegUidLookup::Found(si, local_idx as u32)
         };
 
         if let Some(ref ends) = ordered_ends {
             let si = ends.partition_point(|&end| end < hand_uid);
             if si < segments.len() {
-                return check_seg(si);
+                return match check_seg(si) {
+                    SegUidLookup::Found(seg_i, idx) => Some((seg_i, idx)),
+                    SegUidLookup::Absent | SegUidLookup::Tombstoned => None,
+                };
             }
             return None;
         }
         for si in (0..segments.len()).rev() {
-            if let Some(hit) = check_seg(si) {
-                return Some(hit);
+            match check_seg(si) {
+                SegUidLookup::Found(seg_i, idx) => return Some((seg_i, idx)),
+                // Match `Database::find_hand_location_by_uid` + `get_hand_by_uid`:
+                // the newest segment containing `hand_uid` wins even when tombstoned;
+                // never fall through to an older overlapping segment.
+                SegUidLookup::Tombstoned => return None,
+                SegUidLookup::Absent => {}
             }
         }
         None
@@ -1611,38 +1682,62 @@ pub(crate) fn load_batch_hand_summaries(
         let hands = seg.hands();
         let n_req = seg_reqs.len();
 
-        // 1. Grouped event-block pass: decompress each Zstd event block AT MOST ONCE.
+        // 1. Final pot pass: zero-Zstd `pot_meta.bin` mmap lookup when present (proven
+        // bit-exact with `compute_hand_preview_final_pot`), falling back to grouped
+        // `events.zst` decompression (each Zstd event block decompressed AT MOST ONCE)
+        // only when `pot_meta.bin` is absent or a hand carries `META_FLAG_FALLBACK`.
         let mut final_pots = vec![0i64; n_req];
-        if !seg.is_v2() {
+        let pot_meta = PotMetaFinalPotReader::open(seg);
+        let mut need_event_reqs: Vec<(usize, u32)> = Vec::new();
+        if let Some(ref pm) = pot_meta {
             for (req_i, &(_, local_idx)) in seg_reqs.iter().enumerate() {
-                let hand = &hands[local_idx as usize];
-                final_pots[req_i] = compute_hand_preview_final_pot(hand, seg.hand_events(hand));
+                if let Some(pot) = pm.final_pot(local_idx as usize) {
+                    final_pots[req_i] = pot;
+                } else {
+                    need_event_reqs.push((req_i, local_idx));
+                }
             }
         } else {
-            let mut ev_order: Vec<(usize, usize, u32)> = seg_reqs
-                .iter()
-                .enumerate()
-                .map(|(req_i, &(_, local_idx))| {
-                    (seg.event_block_for_hand_idx(local_idx), req_i, local_idx)
-                })
-                .collect();
-            ev_order.sort_unstable_by_key(|&(blk, _, local_idx)| (blk, local_idx));
+            need_event_reqs.extend(
+                seg_reqs
+                    .iter()
+                    .enumerate()
+                    .map(|(req_i, &(_, local_idx))| (req_i, local_idx)),
+            );
+        }
 
-            let last_ev_blk = ev_order.last().map(|&(b, _, _)| b).unwrap_or(0);
-            let mut ev_cursor = pd_storage::EventSuperchunkCursor::new(seg);
-            for (_, req_i, local_idx) in ev_order {
-                let hand = &hands[local_idx as usize];
-                if hand.event_count == 0 {
-                    final_pots[req_i] = compute_hand_preview_final_pot(hand, &[]);
-                    continue;
+        if !need_event_reqs.is_empty() {
+            if !seg.is_v2() {
+                for (req_i, local_idx) in need_event_reqs {
+                    let hand = &hands[local_idx as usize];
+                    final_pots[req_i] =
+                        compute_hand_preview_final_pot(hand, seg.hand_events(hand));
                 }
-                match ev_cursor.hand_events_bounded(local_idx, last_ev_blk, None) {
-                    Ok(evs) => {
-                        final_pots[req_i] = compute_hand_preview_final_pot(hand, evs);
+            } else {
+                let mut ev_order: Vec<(usize, usize, u32)> = need_event_reqs
+                    .into_iter()
+                    .map(|(req_i, local_idx)| {
+                        (seg.event_block_for_hand_idx(local_idx), req_i, local_idx)
+                    })
+                    .collect();
+                ev_order.sort_unstable_by_key(|&(blk, _, local_idx)| (blk, local_idx));
+
+                let last_ev_blk = ev_order.last().map(|&(b, _, _)| b).unwrap_or(0);
+                let mut ev_cursor = pd_storage::EventSuperchunkCursor::new(seg);
+                for (_, req_i, local_idx) in ev_order {
+                    let hand = &hands[local_idx as usize];
+                    if hand.event_count == 0 {
+                        final_pots[req_i] = compute_hand_preview_final_pot(hand, &[]);
+                        continue;
                     }
-                    Err(_) => {
-                        let evs = seg.read_hand_events(hand)?;
-                        final_pots[req_i] = compute_hand_preview_final_pot(hand, &evs);
+                    match ev_cursor.hand_events_bounded(local_idx, last_ev_blk, None) {
+                        Ok(evs) => {
+                            final_pots[req_i] = compute_hand_preview_final_pot(hand, evs);
+                        }
+                        Err(_) => {
+                            let evs = seg.read_hand_events(hand)?;
+                            final_pots[req_i] = compute_hand_preview_final_pot(hand, &evs);
+                        }
                     }
                 }
             }
@@ -4527,6 +4622,244 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
             let actual_uids: Vec<u64> = actual.iter().map(|i| i.hand_uid).collect();
             assert_eq!(actual_uids, vec![18, 2, 15, 2, 1, 20, 7, 15, 13, 5, 19, 3]);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws5_batch_hand_summaries_overlapping_uid_tombstone_does_not_fall_through() {
+        let base = std::env::temp_dir().join(format!(
+            "pd_ws5_overlap_tomb_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_a = base.join("db_a");
+        let dir_b = base.join("db_b");
+        let _ = std::fs::remove_dir_all(&base);
+
+        let make_hand = |hid: u64, min: u32, hero: &str, v1: &str, v2: &str| {
+            format!(
+                "PokerStars Hand #{hid}:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/02 12:{min:02}:00 UTC\n\
+                 Table 'OverlapT' 6-max Seat #1 is the button\n\
+                 Seat 1: {hero} ($100.00 in chips)\n\
+                 Seat 2: {v1} ($100.00 in chips)\n\
+                 Seat 3: {v2} ($100.00 in chips)\n\
+                 {v1}: posts small blind $0.50\n\
+                 {v2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {hero} [Ah Kd]\n\
+                 {hero}: raises $2.00 to $3.00\n\
+                 {v1}: folds\n\
+                 {v2}: folds\n\
+                 Uncalled bet ($2.00) returned to {hero}\n\
+                 {hero} collected $2.50 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $2.50 | Rake $0.00\n\n"
+            )
+        };
+
+        // DB A: seg 1 (upload 1, live) has UIDs 1..=4; seg 2 (upload 2, tombstoned) has UIDs 5..=6.
+        let seg2_a_dir;
+        {
+            let mut db_a = Database::open_or_create(&dir_a).unwrap();
+            let s1: Vec<String> = (0..4u64)
+                .map(|i| make_hand(10_000 + i, i as u32, "HeroA", "VillB", "VillC"))
+                .collect();
+            let (c1, q1) = crate::importer::process_hand_chunk(s1, true, 1);
+            db_a.ingest_hands("a_seg1.txt", c1, q1).unwrap();
+
+            let s2: Vec<String> = (0..2u64)
+                .map(|i| make_hand(20_000 + i, (10 + i) as u32, "HeroA", "VillB", "VillC"))
+                .collect();
+            let (c2, q2) = crate::importer::process_hand_chunk(s2, true, 1);
+            let rep2 = db_a.ingest_hands("a_seg2.txt", c2, q2).unwrap();
+            db_a.rollback_upload(rep2.upload_id).unwrap();
+            seg2_a_dir = db_a.segments()[1].dir().to_path_buf();
+        }
+
+        // DB B: seg 1 (upload 1) has UID 1; seg 2 (upload 2) has UIDs 2..=5 (overlaps DB A's seg 1!).
+        let seg2_b_dir;
+        {
+            let mut db_b = Database::open_or_create(&dir_b).unwrap();
+            let s1 = vec![make_hand(30_000, 0, "HeroA", "VillB", "VillC")];
+            let (c1, q1) = crate::importer::process_hand_chunk(s1, true, 1);
+            db_b.ingest_hands("b_seg1.txt", c1, q1).unwrap();
+
+            let s2: Vec<String> = (0..4u64)
+                .map(|i| make_hand(40_000 + i, (20 + i) as u32, "HeroA", "VillB", "VillC"))
+                .collect();
+            let (c2, q2) = crate::importer::process_hand_chunk(s2, true, 1);
+            db_b.ingest_hands("b_seg2.txt", c2, q2).unwrap();
+            seg2_b_dir = db_b.segments()[1].dir().to_path_buf();
+        }
+
+        // Swap DB A's tombstoned seg_000002 with DB B's overlapping seg_000002 (same seg_id=2, upload_id=2,
+        // UIDs 2..=5 overlapping live seg_000001 UIDs 1..=4).
+        std::fs::remove_dir_all(&seg2_a_dir).unwrap();
+        std::fs::create_dir_all(&seg2_a_dir).unwrap();
+        for entry in std::fs::read_dir(&seg2_b_dir).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(entry.path(), seg2_a_dir.join(entry.file_name())).unwrap();
+        }
+
+        let db = Database::open_or_create(&dir_a).unwrap();
+        let req_uids = vec![1, 2, 3, 4, 5];
+
+        // Reference: `get_hand_by_uid` finds UIDs 2..=4 in newer tombstoned seg 2 -> None!
+        assert!(db.get_hand_by_uid(1).unwrap().is_some());
+        for uid in [2u64, 3, 4, 5] {
+            assert!(
+                db.get_hand_by_uid(uid).unwrap().is_none(),
+                "reference get_hand_by_uid({uid}) must return None when newer overlapping segment is tombstoned"
+            );
+        }
+
+        let expected: Vec<HandPreviewItemDto> = req_uids
+            .iter()
+            .filter_map(|&uid| {
+                let stored = db.get_hand_by_uid(uid).unwrap()?;
+                Some(build_hand_preview_item(&db, &stored, None))
+            })
+            .collect();
+        let actual = load_batch_hand_summaries(&db, &req_uids, None, None).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.iter().map(|i| i.hand_uid).collect::<Vec<_>>(),
+            vec![1],
+            "tombstoned overlapping UIDs 2..=4 must NOT fall through to older live segment"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ws5_batch_hand_summaries_pot_meta_fast_path_is_bit_exact_and_falls_back_on_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_pot_meta_batch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        // Mix of hand shapes: uncalled bet, multi-street showdown with rake, walk, and MTT antes + all-in.
+        let hands = vec![
+            // 1. Walk (SB folds, BB wins uncalled)
+            "PokerStars Hand #51001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/03 10:00:00 UTC\n\
+             Table 'PotMeta1' 6-max Seat #1 is the button\n\
+             Seat 1: HeroA ($100.00 in chips)\n\
+             Seat 2: VillB ($100.00 in chips)\n\
+             HeroA: posts small blind $0.50\n\
+             VillB: posts big blind $1.00\n\
+             *** HOLE CARDS ***\n\
+             Dealt to HeroA [7c 2d]\n\
+             HeroA: folds\n\
+             Uncalled bet ($0.50) returned to VillB\n\
+             VillB collected $1.00 from pot\n\
+             *** SUMMARY ***\n\
+             Total pot $1.00 | Rake $0.00\n\n"
+                .to_string(),
+            // 2. Multi-street showdown with rake
+            "PokerStars Hand #51002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/03 10:01:00 UTC\n\
+             Table 'PotMeta1' 6-max Seat #1 is the button\n\
+             Seat 1: HeroA ($100.00 in chips)\n\
+             Seat 2: VillB ($100.00 in chips)\n\
+             Seat 3: VillC ($100.00 in chips)\n\
+             VillB: posts small blind $0.50\n\
+             VillC: posts big blind $1.00\n\
+             *** HOLE CARDS ***\n\
+             Dealt to HeroA [As Ks]\n\
+             HeroA: raises $2.00 to $3.00\n\
+             VillB: calls $2.50\n\
+             VillC: folds\n\
+             *** FLOP *** [Ah 9d 2c]\n\
+             VillB: checks\n\
+             HeroA: bets $4.00\n\
+             VillB: calls $4.00\n\
+             *** TURN *** [Ah 9d 2c] [Kd]\n\
+             VillB: checks\n\
+             HeroA: bets $10.00\n\
+             VillB: calls $10.00\n\
+             *** RIVER *** [Ah 9d 2c Kd] [3s]\n\
+             VillB: checks\n\
+             HeroA: checks\n\
+             *** SHOW DOWN ***\n\
+             HeroA: shows [As Ks] (two pair, Aces and Kings)\n\
+             VillB: mucks hand\n\
+             HeroA collected $33.50 from pot\n\
+             *** SUMMARY ***\n\
+             Total pot $35.00 | Rake $1.50\n\
+             Board [Ah 9d 2c Kd 3s]\n\n"
+                .to_string(),
+            // 3. MTT with antes + uncalled all-in
+            "PokerStars Hand #51003: Tournament #999001, $10+$1 USD Hold'em No Limit - Level III (25/50) - 2026/05/03 10:02:00 UTC\n\
+             Table '999001 1' 6-max Seat #1 is the button\n\
+             Seat 1: HeroA (1500 in chips)\n\
+             Seat 2: VillB (900 in chips)\n\
+             Seat 3: VillC (1200 in chips)\n\
+             HeroA: posts the ante 10\n\
+             VillB: posts the ante 10\n\
+             VillC: posts the ante 10\n\
+             VillB: posts small blind 25\n\
+             VillC: posts big blind 50\n\
+             *** HOLE CARDS ***\n\
+             Dealt to HeroA [Qh Qd]\n\
+             HeroA: raises 1440 to 1490 and is all-in\n\
+             VillB: calls 865 and is all-in\n\
+             VillC: folds\n\
+             Uncalled bet (600) returned to HeroA\n\
+             *** FLOP *** [Qc 4h 2s]\n\
+             *** TURN *** [Qc 4h 2s] [9s]\n\
+             *** RIVER *** [Qc 4h 2s 9s] [Jd]\n\
+             *** SHOW DOWN ***\n\
+             HeroA: shows [Qh Qd] (three of a kind, Queens)\n\
+             VillB: shows [Ad Kh] (high card Ace)\n\
+             HeroA collected 1860 from pot\n\
+             *** SUMMARY ***\n\
+             Total pot 1860 | Rake 0\n\
+             Board [Qc 4h 2s 9s Jd]\n\n"
+                .to_string(),
+        ];
+        let (chunk, quality) = crate::importer::process_hand_chunk(hands, true, 1);
+        db.ingest_hands("pot_meta_test.txt", chunk, quality).unwrap();
+
+        let seg = &db.segments()[0];
+        let pot_meta_path = seg.sidecar_path("pot_meta.bin");
+        assert!(!pot_meta_path.exists(), "pot_meta.bin should not exist yet");
+
+        let uids = vec![1, 2, 3, 2];
+        let without_sidecar = load_batch_hand_summaries(&db, &uids, None, None).unwrap();
+
+        // Trigger pot_meta.bin creation via `compute_pot_report`.
+        pd_stats::compute_pot_report(
+            &db,
+            &pd_stats::Subject::AllPlayers,
+            "Pool",
+            &pd_stats::PotReportSpec::default(),
+        )
+        .unwrap();
+        assert!(
+            pot_meta_path.is_file(),
+            "compute_pot_report must materialize pot_meta.bin"
+        );
+
+        let with_sidecar = load_batch_hand_summaries(&db, &uids, None, None).unwrap();
+        assert_eq!(
+            with_sidecar, without_sidecar,
+            "pot_meta.bin fast-path must be 100% bit-exact with EventSuperchunkCursor"
+        );
+        assert!(with_sidecar.iter().all(|h| h.pot_bb > 0.0));
+
+        // Corrupt/truncate pot_meta.bin -> must cleanly fall back to events.zst with identical output!
+        std::fs::write(&pot_meta_path, b"PDPOTM01truncated").unwrap();
+        let after_corrupt = load_batch_hand_summaries(&db, &uids, None, None).unwrap();
+        assert_eq!(after_corrupt, without_sidecar);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
