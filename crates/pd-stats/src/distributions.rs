@@ -1776,7 +1776,7 @@ impl DistFastCtx {
             return None;
         }
         let need_ev = self.dec_rule.is_some();
-        SegmentDecisionsSidecar::open(seg, need_ev, false)
+        SegmentDecisionsSidecar::open(seg, need_ev, false, false)
     }
 }
 
