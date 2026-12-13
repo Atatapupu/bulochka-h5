@@ -6,6 +6,8 @@ use crate::dto::{
 use crate::error::{ApiError, ApiResult};
 use crate::state::{AppState, CancelOnDrop};
 use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 pub use pd_h2n::resolve_stat_id_in_registry;
 use pd_model::{ev_flags, ActionKind, Card, Street};
@@ -2231,6 +2233,90 @@ pub struct StatsByPlayerResponse {
     pub players: Vec<PlayerStatsRowDto>,
 }
 
+/// Fast HTTP JSON wrapper for [`StatsByPlayerResponse`].
+///
+/// Keeps `.0: StatsByPlayerResponse` source-compatible with direct handler callers while
+/// serializing large payloads (e.g. 40k+ players / ~32 MB JSON) into a single pre-sized buffer
+/// using parallel Rayon chunks — byte-for-byte identical to `serde_json::to_vec`.
+pub struct StatsByPlayerJson(pub StatsByPlayerResponse);
+
+fn stats_by_player_json_bytes(resp: &StatsByPlayerResponse) -> Result<Vec<u8>, serde_json::Error> {
+    use rayon::prelude::*;
+    use std::io::Write;
+
+    let n_stats = resp.players.first().map_or(1, |r| r.stats.len().max(1));
+    let est_row_bytes = 96 + n_stats * 144;
+
+    if resp.players.len() <= 2_048 {
+        let mut buf = Vec::with_capacity(64 + resp.players.len() * est_row_bytes);
+        serde_json::to_writer(&mut buf, resp)?;
+        return Ok(buf);
+    }
+
+    let mut header_buf = Vec::with_capacity(96);
+    header_buf.extend_from_slice(b"{\"eval_ms\":");
+    serde_json::to_writer(&mut header_buf, &resp.eval_ms)?;
+    let _ = write!(
+        &mut header_buf,
+        ",\"total_players\":{},\"players\":[",
+        resp.total_players
+    );
+
+    const CHUNK_ROWS: usize = 2_048;
+    let chunks: Result<Vec<Vec<u8>>, serde_json::Error> = resp
+        .players
+        .par_chunks(CHUNK_ROWS)
+        .map(|chunk| {
+            let mut buf = Vec::with_capacity(chunk.len() * est_row_bytes);
+            for (i, row) in chunk.iter().enumerate() {
+                if i > 0 {
+                    buf.push(b',');
+                }
+                serde_json::to_writer(&mut buf, row)?;
+            }
+            Ok(buf)
+        })
+        .collect();
+    let chunks = chunks?;
+
+    let payload_len: usize = chunks.iter().map(Vec::len).sum();
+    let commas = chunks.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(header_buf.len() + payload_len + commas + 2);
+    out.extend_from_slice(&header_buf);
+    for (i, ch) in chunks.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(ch);
+    }
+    out.extend_from_slice(b"]}");
+    Ok(out)
+}
+
+impl IntoResponse for StatsByPlayerJson {
+    fn into_response(self) -> Response {
+        match stats_by_player_json_bytes(&self.0) {
+            Ok(bytes) => (
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                )],
+                bytes,
+            )
+                .into_response(),
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/plain; charset=utf-8"),
+                )],
+                err.to_string(),
+            )
+                .into_response(),
+        }
+    }
+}
+
 /// Use the same in-flight deltas as point reads. If a batch fails, preserve
 /// the original best-effort behavior for every other player in the selection.
 fn selected_summaries(db: &Database, ids: &[u64]) -> HashMap<u64, PlayerSummaryRecord> {
@@ -2259,6 +2345,65 @@ enum SummaryFastStatKind {
     EvNetBbMean { scale: f64 },
 }
 
+#[derive(Clone, Copy)]
+enum HybridStatSource {
+    Summary(SummaryFastStatKind),
+    Compact(usize),
+}
+
+#[inline]
+fn classify_summary_fast_stat(reg: &StatRegistry, rid: &str) -> Option<SummaryFastStatKind> {
+    let StatDef::Plain(p) = reg.get(rid)? else {
+        return None;
+    };
+    if p.filter.is_some() || p.scope != StatScope::Hand || p.opp != Pred::True {
+        return None;
+    }
+    match p.value_mode {
+        StatValueMode::Count if p.act == Pred::True => Some(SummaryFastStatKind::Hands),
+        StatValueMode::Mean {
+            field: pd_stats::NumericField::NetBb,
+            scale,
+        } => Some(SummaryFastStatKind::NetBbMean { scale }),
+        StatValueMode::Mean {
+            field: pd_stats::NumericField::EvNetBb,
+            scale,
+        } => Some(SummaryFastStatKind::EvNetBbMean { scale }),
+        _ => None,
+    }
+}
+
+#[inline]
+fn build_summary_cell(s: &PlayerSummaryRecord, kind: SummaryFastStatKind) -> PlayerStatCellDto {
+    let val = match kind {
+        SummaryFastStatKind::Hands => Some(s.hands as f64),
+        SummaryFastStatKind::NetBbMean { scale } => Some((s.net_bb_sum / (s.hands as f64)) * scale),
+        SummaryFastStatKind::EvNetBbMean { scale } => {
+            Some((s.ev_bb_sum / (s.hands as f64)) * scale)
+        }
+    };
+    PlayerStatCellDto {
+        value: val,
+        pct: None,
+        actions: s.hands,
+        opps: s.hands,
+        ev_from_node_bb_total: s.ev_bb_sum,
+        net_bb_total: s.net_bb_sum,
+    }
+}
+
+#[inline]
+fn build_compact_cell(c: &pd_stats::CompactStatCell) -> PlayerStatCellDto {
+    PlayerStatCellDto {
+        value: c.value,
+        pct: c.pct,
+        actions: c.actions,
+        opps: c.opps,
+        ev_from_node_bb_total: c.ev_from_node_bb_total,
+        net_bb_total: c.net_bb_total,
+    }
+}
+
 /// Exact `player_summary` fast-path for unfiltered `/api/stats/by-player` requests.
 ///
 /// **Strict Zero-Accuracy-Loss Proof:**
@@ -2279,7 +2424,9 @@ enum SummaryFastStatKind {
 ///   3. `THREEBET` in the VM is Decision-scope (`NBets == 1 && NShortAllins == 0 && RaiseAvail`
 ///      under `AllInMode`), not `pf_flags::THREE_BET_OPP`; `WTSD`/`WWSF`/`WSD` use `Pred::ActedFlop`
 ///      and `WON_ANY_POT`, whereas `player_summary` uses `saw_flop_count` and `WWSF_WON`.
-///   These stats must evaluate through `StatEngine::compute_per_player[_compact]_cancellable`.
+///   These stats must evaluate through `StatEngine::compute_per_player[_compact]_cancellable`
+///   (and mixed requests combining summary-exact + compact stats use
+///   `try_stats_by_player_hybrid_fast_path`).
 fn try_stats_by_player_summary_fast_path(
     db: &Database,
     reg: &StatRegistry,
@@ -2288,6 +2435,8 @@ fn try_stats_by_player_summary_fast_path(
     min_hands: u64,
     only_pids: Option<&std::collections::HashSet<u64>>,
 ) -> Option<Vec<PlayerStatsRowDto>> {
+    use rayon::prelude::*;
+
     if db.is_summary_dirty()
         || !query_filter.is_unfiltered_for_summary()
         || db.count_player_summaries().unwrap_or(0) == 0
@@ -2297,51 +2446,14 @@ fn try_stats_by_player_summary_fast_path(
 
     let mut stat_kinds = Vec::with_capacity(resolved_ids.len());
     for (raw_key, rid) in resolved_ids {
-        let StatDef::Plain(p) = reg.get(rid)? else {
-            return None;
-        };
-        if p.filter.is_some() || p.scope != StatScope::Hand || p.opp != Pred::True {
-            return None;
-        }
-        let kind = match p.value_mode {
-            StatValueMode::Count if p.act == Pred::True => SummaryFastStatKind::Hands,
-            StatValueMode::Mean {
-                field: pd_stats::NumericField::NetBb,
-                scale,
-            } => SummaryFastStatKind::NetBbMean { scale },
-            StatValueMode::Mean {
-                field: pd_stats::NumericField::EvNetBb,
-                scale,
-            } => SummaryFastStatKind::EvNetBbMean { scale },
-            _ => return None,
-        };
-        stat_kinds.push((raw_key, kind));
+        let kind = classify_summary_fast_stat(reg, rid)?;
+        stat_kinds.push((raw_key.as_str(), kind));
     }
 
-    let make_row = |pid, s: PlayerSummaryRecord, label| {
-        let (room, name) = player_label(db, pid, label);
+    let build_row_from_parts = |pid: u64, s: PlayerSummaryRecord, room: String, name: String| {
         let mut stats_out = std::collections::BTreeMap::new();
         for &(raw_key, kind) in &stat_kinds {
-            let val = match kind {
-                SummaryFastStatKind::Hands => Some(s.hands as f64),
-                SummaryFastStatKind::NetBbMean { scale } => {
-                    Some((s.net_bb_sum / (s.hands as f64)) * scale)
-                }
-                SummaryFastStatKind::EvNetBbMean { scale } => {
-                    Some((s.ev_bb_sum / (s.hands as f64)) * scale)
-                }
-            };
-            stats_out.insert(
-                raw_key.clone(),
-                PlayerStatCellDto {
-                    value: val,
-                    pct: None,
-                    actions: s.hands,
-                    opps: s.hands,
-                    ev_from_node_bb_total: s.ev_bb_sum,
-                    net_bb_total: s.net_bb_sum,
-                },
-            );
+            stats_out.insert(raw_key.to_string(), build_summary_cell(&s, kind));
         }
         PlayerStatsRowDto {
             player_id: pid,
@@ -2361,7 +2473,8 @@ fn try_stats_by_player_summary_fast_path(
             let selected: Vec<_> = summaries.keys().copied().collect();
             let mut names = db.player_names_batch(&selected);
             for (pid, s) in summaries {
-                rows.push(make_row(pid, s, names.remove(&pid)));
+                let (room, name) = player_label(db, pid, names.remove(&pid));
+                rows.push(build_row_from_parts(pid, s, room, name));
             }
         }
         rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
@@ -2380,20 +2493,292 @@ fn try_stats_by_player_summary_fast_path(
             offset: 0,
         })
         .ok()?;
-    let rows = page.rows.into_iter()
-        .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
-        .map(|r| {
-            let label = (pd_model::Room::from_u8(r.room_id), r.name);
-            make_row(r.player_id, r.summary, Some(label))
-        })
-        .collect();
+    let rows = if page.rows.len() > 2_048 {
+        page.rows
+            .into_par_iter()
+            .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
+            .map(|r| {
+                let room = pd_model::Room::from_u8(r.room_id).as_str().to_string();
+                build_row_from_parts(r.player_id, r.summary, room, r.name)
+            })
+            .collect()
+    } else {
+        page.rows
+            .into_iter()
+            .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
+            .map(|r| {
+                let room = pd_model::Room::from_u8(r.room_id).as_str().to_string();
+                build_row_from_parts(r.player_id, r.summary, room, r.name)
+            })
+            .collect()
+    };
     Some(rows)
+}
+
+/// Zero-loss hybrid fast-path for unfiltered `/api/stats/by-player` requests that combine
+/// summary-exact stats (`HANDS`, `BB_PER_100`, `EV_BB_PER_100`) with `CompactFreqAcc`-compatible
+/// frequency/count stats (`VPIP`, `PFR`, `THREEBET`, `CBET_FLOP`, etc.).
+///
+/// Runs `player_summary` SQLite query and Lean-sidecar `compute_per_player_compact_cancellable`
+/// concurrently via `std::thread::scope`, then merges per player in exact `(hands DESC, player_id ASC)`
+/// order without ever falling back to heavy 152B `StatAccumulator`.
+fn try_stats_by_player_hybrid_fast_path<F>(
+    db: &Database,
+    reg: &StatRegistry,
+    resolved_ids: &[(String, String)],
+    query_filter: &pd_stats::QueryFilter,
+    min_hands: u64,
+    only_pids: Option<&std::collections::HashSet<u64>>,
+    is_aborted: &F,
+) -> ApiResult<Option<Vec<PlayerStatsRowDto>>>
+where
+    F: Fn() -> bool + Sync,
+{
+    use rayon::prelude::*;
+
+    if db.is_summary_dirty()
+        || !query_filter.is_unfiltered_for_summary()
+        || db.count_player_summaries().unwrap_or(0) == 0
+    {
+        return Ok(None);
+    }
+
+    let mut plan: Vec<(&str, HybridStatSource)> = Vec::with_capacity(resolved_ids.len());
+    let mut compact_id_refs: Vec<&str> = Vec::new();
+    let mut has_summary = false;
+
+    for (raw_key, rid) in resolved_ids {
+        if let Some(kind) = classify_summary_fast_stat(reg, rid) {
+            has_summary = true;
+            plan.push((raw_key.as_str(), HybridStatSource::Summary(kind)));
+        } else {
+            let Some(StatDef::Plain(p)) = reg.get(rid) else {
+                return Ok(None);
+            };
+            if !matches!(
+                p.value_mode,
+                StatValueMode::Frequency | StatValueMode::Count
+            ) {
+                return Ok(None);
+            }
+            let c_idx = compact_id_refs.len();
+            compact_id_refs.push(rid.as_str());
+            plan.push((raw_key.as_str(), HybridStatSource::Compact(c_idx)));
+        }
+    }
+
+    // Pure summary or pure compact requests are handled by their dedicated paths.
+    if !has_summary || compact_id_refs.is_empty() {
+        return Ok(None);
+    }
+
+    if is_aborted() {
+        return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
+    }
+
+    const ZERO_COMPACT_CELL: pd_stats::CompactStatCell = pd_stats::CompactStatCell {
+        value: None,
+        pct: None,
+        actions: 0,
+        opps: 0,
+        ev_from_node_bb_total: 0.0,
+        net_bb_total: 0.0,
+    };
+    let n_compact = compact_id_refs.len();
+
+    let build_merged_row = |pid: u64,
+                            s: &PlayerSummaryRecord,
+                            room: String,
+                            name: String,
+                            compact_slice: &[pd_stats::CompactStatCell]| {
+        let mut stats_out = std::collections::BTreeMap::new();
+        for &(raw_key, src) in &plan {
+            let cell = match src {
+                HybridStatSource::Summary(kind) => build_summary_cell(s, kind),
+                HybridStatSource::Compact(c_idx) => build_compact_cell(&compact_slice[c_idx]),
+            };
+            stats_out.insert(raw_key.to_string(), cell);
+        }
+        PlayerStatsRowDto {
+            player_id: pid,
+            room,
+            name,
+            hands: s.hands,
+            stats: stats_out,
+        }
+    };
+
+    if let Some(pids) = only_pids {
+        let (summary_rows, compact_opt): (
+            Vec<(u64, PlayerSummaryRecord, String, String)>,
+            Option<pd_stats::CompactPerPlayerResult>,
+        ) = std::thread::scope(|scope| -> ApiResult<_> {
+            let sum_handle = scope.spawn(|| {
+                let ids: Vec<_> = pids.iter().copied().collect();
+                let mut out = Vec::with_capacity(ids.len());
+                for batch in ids.chunks(2_000) {
+                    let mut summaries = selected_summaries(db, batch);
+                    summaries.retain(|_, s| s.hands > 0 && s.hands >= min_hands);
+                    let selected: Vec<_> = summaries.keys().copied().collect();
+                    let mut names = db.player_names_batch(&selected);
+                    for (pid, s) in summaries {
+                        let (room, name) = player_label(db, pid, names.remove(&pid));
+                        out.push((pid, s, room, name));
+                    }
+                }
+                out.sort_unstable_by(|a, b| b.1.hands.cmp(&a.1.hands).then_with(|| a.0.cmp(&b.0)));
+                out
+            });
+            let compact_res = StatEngine::compute_per_player_compact_cancellable(
+                db,
+                reg,
+                query_filter,
+                &compact_id_refs,
+                min_hands,
+                Some(pids),
+                is_aborted,
+            );
+            let sum_rows = sum_handle
+                .join()
+                .map_err(|_| ApiError::internal("hybrid summary worker panicked"))?;
+            Ok((sum_rows, compact_res?))
+        })?;
+
+        let Some(mut compact) = compact_opt else {
+            return Ok(None);
+        };
+        if is_aborted() {
+            return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
+        }
+
+        let mut cells_buf = Vec::with_capacity(n_compact);
+        let mut rows = Vec::with_capacity(summary_rows.len());
+        let zero_slice = vec![ZERO_COMPACT_CELL; n_compact];
+        for (pid, s, room, name) in summary_rows {
+            let c_slice: &[pd_stats::CompactStatCell] =
+                if compact.take_player_cells(pid, &mut cells_buf) {
+                    &cells_buf
+                } else {
+                    &zero_slice
+                };
+            rows.push(build_merged_row(pid, &s, room, name, c_slice));
+        }
+        let mut had_extra = false;
+        compact.for_each_remaining(|_, _| had_extra = true);
+        if had_extra {
+            return Ok(None);
+        }
+        return Ok(Some(rows));
+    }
+
+    // Full-DB unfiltered hybrid query: overlap SQLite `query_player_summaries` with Lean
+    // `compute_per_player_compact_cancellable` across threads so wall-clock is max(SQLite, VM).
+    const SUMMARY_LIMIT: usize = 5_000_000;
+    let (sum_page_res, compact_opt) = std::thread::scope(|scope| -> ApiResult<_> {
+        let sum_handle = scope.spawn(|| {
+            db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                room_id: None,
+                name_contains: None,
+                min_hands: Some(min_hands.max(1)),
+                sort_by: "hands",
+                limit: SUMMARY_LIMIT,
+                offset: 0,
+            })
+        });
+        let compact_res = StatEngine::compute_per_player_compact_cancellable(
+            db,
+            reg,
+            query_filter,
+            &compact_id_refs,
+            min_hands,
+            None,
+            is_aborted,
+        );
+        let sum_res = sum_handle
+            .join()
+            .map_err(|_| ApiError::internal("hybrid summary worker panicked"))?;
+        Ok((sum_res, compact_res?))
+    })?;
+
+    let Ok(sum_page) = sum_page_res else {
+        return Ok(None);
+    };
+    let Some(mut compact) = compact_opt else {
+        return Ok(None);
+    };
+    if is_aborted() {
+        return Err(ApiError::cancelled("stats-by-player scan cancelled by client"));
+    }
+    if sum_page.rows.len() >= SUMMARY_LIMIT {
+        return Ok(None);
+    }
+
+    // Drain compact cells into one contiguous arena (1 allocation) in exact summary order.
+    let valid_rows: Vec<_> = sum_page
+        .rows
+        .into_iter()
+        .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
+        .collect();
+    let mut flat_compact: Vec<pd_stats::CompactStatCell> =
+        Vec::with_capacity(valid_rows.len() * n_compact);
+    let mut cells_buf: Vec<pd_stats::CompactStatCell> = Vec::with_capacity(n_compact);
+    for r in &valid_rows {
+        if compact.take_player_cells(r.player_id, &mut cells_buf) {
+            flat_compact.extend_from_slice(&cells_buf);
+        } else {
+            flat_compact.extend(std::iter::repeat(ZERO_COMPACT_CELL).take(n_compact));
+        }
+    }
+
+    // Safety guard: if any player in the segment scan was missing from `player_summary`,
+    // fall back to full `compute_per_player_cancellable` for 100% parity.
+    let mut had_extra = false;
+    compact.for_each_remaining(|_, _| had_extra = true);
+    if had_extra {
+        return Ok(None);
+    }
+
+    let rows = if valid_rows.len() > 2_048 {
+        valid_rows
+            .into_par_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let room = pd_model::Room::from_u8(r.room_id).as_str().to_string();
+                let off = idx * n_compact;
+                build_merged_row(
+                    r.player_id,
+                    &r.summary,
+                    room,
+                    r.name,
+                    &flat_compact[off..off + n_compact],
+                )
+            })
+            .collect()
+    } else {
+        valid_rows
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                let room = pd_model::Room::from_u8(r.room_id).as_str().to_string();
+                let off = idx * n_compact;
+                build_merged_row(
+                    r.player_id,
+                    &r.summary,
+                    room,
+                    r.name,
+                    &flat_compact[off..off + n_compact],
+                )
+            })
+            .collect()
+    };
+
+    Ok(Some(rows))
 }
 
 pub async fn stats_by_player(
     State(state): State<Arc<AppState>>,
     Json(req): Json<StatsByPlayerRequest>,
-) -> ApiResult<Json<StatsByPlayerResponse>> {
+) -> ApiResult<StatsByPlayerJson> {
     if req.stat_ids.is_empty() {
         return Err(ApiError::bad_request("stat_ids cannot be empty"));
     }
@@ -2476,6 +2861,23 @@ pub async fn stats_by_player(
             min_hands,
             only_pids.as_ref(),
         ) {
+            let total_players = rows.len();
+            return Ok(StatsByPlayerResponse {
+                eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                total_players,
+                players: rows,
+            });
+        }
+
+        if let Some(rows) = try_stats_by_player_hybrid_fast_path(
+            &db,
+            &reg,
+            &resolved_ids,
+            &query_filter,
+            min_hands,
+            only_pids.as_ref(),
+            &is_aborted,
+        )? {
             let total_players = rows.len();
             return Ok(StatsByPlayerResponse {
                 eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2644,7 +3046,7 @@ pub async fn stats_by_player(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
-    Ok(Json(resp))
+    Ok(StatsByPlayerJson(resp))
 }
 
 #[cfg(test)]
@@ -2848,6 +3250,187 @@ Total pot $1.00 | Rake $0.00"
             )
             .is_none(),
             "filtered HANDS shadow must bypass unfiltered summary fast-path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws5_stats_by_player_hybrid_fast_path_exact_parity_and_parallel_json_byte_identical() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_stats_hybrid_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let (chunk, quality) =
+            crate::importer::process_hand_chunk(make_ps_hands_with_walk_and_vpip(), true, 1);
+        db.ingest_hands("hybrid_test.txt", chunk, quality).unwrap();
+
+        let reg = pd_stats::canonical_pack();
+        let qf = pd_stats::QueryFilter::default();
+
+        // Exact HTTP_13 stat set + CBET_FLOP (exercises zero-opp player who never saw a flop!).
+        let mixed: Vec<(String, String)> = [
+            "HANDS",
+            "VPIP",
+            "PFR",
+            "BB_PER_100",
+            "EV_BB_PER_100",
+            "CBET_FLOP",
+        ]
+        .iter()
+        .map(|s| ((*s).to_string(), (*s).to_string()))
+        .collect();
+        let mixed_refs: Vec<&str> = mixed.iter().map(|(_, rid)| rid.as_str()).collect();
+
+        // Full-DB hybrid vs full StatEngine::compute_per_player_cancellable
+        let hybrid_rows = try_stats_by_player_hybrid_fast_path(
+            &db,
+            &reg,
+            &mixed,
+            &qf,
+            1,
+            None,
+            &|| false,
+        )
+        .unwrap()
+        .expect("mixed summary + compact stats must hit hybrid fast-path");
+        let vm_map = StatEngine::compute_per_player_cancellable(
+            &db,
+            &reg,
+            &qf,
+            &mixed_refs,
+            1,
+            None,
+            &|| false,
+        )
+        .unwrap();
+
+        assert_eq!(hybrid_rows.len(), vm_map.len());
+        assert!(hybrid_rows
+            .windows(2)
+            .all(|w| (w[0].hands > w[1].hands)
+                || (w[0].hands == w[1].hands && w[0].player_id < w[1].player_id)));
+
+        for row in &hybrid_rows {
+            let vm_stats = &vm_map[&row.player_id];
+            for (k, _) in &mixed {
+                let got = &row.stats[k];
+                let exp = &vm_stats[k];
+                assert_eq!(got.actions, exp.actions, "pid={} stat={k} actions", row.player_id);
+                assert_eq!(got.opps, exp.opps, "pid={} stat={k} opps", row.player_id);
+                match (got.value, exp.value) {
+                    (Some(a), Some(b)) => assert!(
+                        (a - b).abs() < 1e-9,
+                        "pid={} stat={k} value {a} vs {b}",
+                        row.player_id
+                    ),
+                    (a, b) => assert_eq!(a, b, "pid={} stat={k} value", row.player_id),
+                }
+                match (got.pct, exp.pct) {
+                    (Some(a), Some(b)) => assert!(
+                        (a - b).abs() < 1e-9,
+                        "pid={} stat={k} pct {a} vs {b}",
+                        row.player_id
+                    ),
+                    (a, b) => assert_eq!(a, b, "pid={} stat={k} pct", row.player_id),
+                }
+                assert!(
+                    (got.net_bb_total - exp.net_bb_total).abs() < 1e-9,
+                    "pid={} stat={k} net_bb_total {} vs {}",
+                    row.player_id,
+                    got.net_bb_total,
+                    exp.net_bb_total
+                );
+                assert!(
+                    (got.ev_from_node_bb_total - exp.ev_from_node_bb_total).abs() < 1e-9,
+                    "pid={} stat={k} ev_from_node_bb_total {} vs {}",
+                    row.player_id,
+                    got.ev_from_node_bb_total,
+                    exp.ev_from_node_bb_total
+                );
+            }
+        }
+
+        // Subset `only_pids` hybrid parity
+        let subset: std::collections::HashSet<u64> =
+            hybrid_rows.iter().take(2).map(|r| r.player_id).collect();
+        let hybrid_sub = try_stats_by_player_hybrid_fast_path(
+            &db,
+            &reg,
+            &mixed,
+            &qf,
+            1,
+            Some(&subset),
+            &|| false,
+        )
+        .unwrap()
+        .expect("subset must hit hybrid fast-path");
+        assert_eq!(hybrid_sub.len(), 2);
+        for (a, b) in hybrid_sub.iter().zip(hybrid_rows.iter().take(2)) {
+            assert_eq!(a.player_id, b.player_id);
+            assert_eq!(serde_json::json!(a.stats), serde_json::json!(b.stats));
+        }
+
+        // Filtered query MUST bypass hybrid fast-path
+        let mut filtered_qf = pd_stats::QueryFilter::default();
+        filtered_qf.exclude_walks = true;
+        assert!(
+            try_stats_by_player_hybrid_fast_path(
+                &db,
+                &reg,
+                &mixed,
+                &filtered_qf,
+                1,
+                None,
+                &|| false,
+            )
+            .unwrap()
+            .is_none(),
+            "filtered query must bypass hybrid fast-path"
+        );
+
+        // Parallel JSON serializer (> 2,048 rows) must be byte-for-byte identical to `serde_json::to_vec`!
+        let mut big_players = Vec::with_capacity(4_200);
+        for i in 0..4_200u64 {
+            let tmpl = &hybrid_rows[(i as usize) % hybrid_rows.len()];
+            let mut stats_clone = std::collections::BTreeMap::new();
+            for (k, v) in &tmpl.stats {
+                stats_clone.insert(
+                    k.clone(),
+                    PlayerStatCellDto {
+                        value: v.value,
+                        pct: v.pct,
+                        actions: v.actions,
+                        opps: v.opps,
+                        ev_from_node_bb_total: v.ev_from_node_bb_total,
+                        net_bb_total: v.net_bb_total,
+                    },
+                );
+            }
+            big_players.push(PlayerStatsRowDto {
+                player_id: i + 1,
+                room: tmpl.room.clone(),
+                name: format!("Player_{i}_\"quote\""),
+                hands: tmpl.hands,
+                stats: stats_clone,
+            });
+        }
+        let big_resp = StatsByPlayerResponse {
+            eval_ms: 12.345,
+            total_players: big_players.len(),
+            players: big_players,
+        };
+        let fast_bytes = stats_by_player_json_bytes(&big_resp).unwrap();
+        let ref_bytes = serde_json::to_vec(&big_resp).unwrap();
+        assert_eq!(
+            fast_bytes, ref_bytes,
+            "parallel StatsByPlayerJson serializer must be 100% byte-identical to serde_json::to_vec"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
