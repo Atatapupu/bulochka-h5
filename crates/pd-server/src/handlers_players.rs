@@ -2356,35 +2356,6 @@ pub async fn player_graph(
         let apply_overlays = compiled_qf.only_with_hole_cards && db.has_overlays();
         let overlays = db.card_overlay_view();
 
-        fn resolve_graph_hand_events<'a>(
-            seg: &'a pd_storage::SegmentReader,
-            hand: &pd_model::HandRec,
-            hand_local_idx: u32,
-            is_v2: bool,
-            cur_blk: &mut Option<(usize, u64, usize)>,
-            ev_buf: &'a mut Vec<EventV2Rec>,
-        ) -> ApiResult<&'a [EventV2Rec]> {
-            if hand.event_count == 0 {
-                return Ok(&[]);
-            }
-            if !is_v2 {
-                return Ok(seg.hand_events(hand));
-            }
-            let b_idx = seg.event_block_for_hand_idx(hand_local_idx);
-            if cur_blk.is_none_or(|(b, _, _)| b != b_idx) {
-                *cur_blk = seg
-                    .read_event_block_into(b_idx, ev_buf)?
-                    .map(|(_, _, base_off, len)| (b_idx, base_off, len));
-            }
-            if let Some((_, base_off, ev_len)) = *cur_blk {
-                let s_off = hand.event_offset.saturating_sub(base_off) as usize;
-                let e_off = s_off.saturating_add(hand.event_count as usize);
-                Ok(ev_buf[..ev_len].get(s_off..e_off).unwrap_or(&[]))
-            } else {
-                Ok(&[])
-            }
-        }
-
         if is_pool_mode {
             // Bounded-RAM parallel streaming pool graph (100M+ hand safe!):
             // Precompiles filter ONCE, uses O(S) header fast-path + exact `matches_hand_header`,
@@ -2736,80 +2707,175 @@ pub async fn player_graph(
                         a.sd_units += rec.net_units;
                     }
                 };
-                // STAGE-B HOOK (WS1): when `seg.hand_seats_hot()` mmap is available, scan it
-                // directly with zero Zstd decompression instead of `for_each_player_block_bulk_cancellable`.
-                let mut blk_buf: Vec<pd_model::PlayerHandRec> = Vec::new();
-                let mut comp_buf: Vec<u8> = Vec::new();
-                if need_dec_stacks {
-                    let is_v2 = seg.is_v2();
-                    let mut pending: Vec<pd_model::PlayerHandRec> = Vec::new();
-                    seg.for_each_player_block_bulk_cancellable(
-                        Some(&client_cancelled),
-                        &mut blk_buf,
-                        &mut comp_buf,
-                        |blk| {
-                            for raw_rec in blk {
-                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                let hot_opt = if !apply_overlays {
+                    seg.hand_seats_hot()
+                } else {
+                    None
+                };
+                if let Some(hot) = hot_opt {
+                    let upload_ids_col = hot.upload_ids_col();
+                    let preflop_flags = hot.preflop_flags();
+                    let fin = hot.fin();
+                    if !need_dec_stacks && !has_fine_filter {
+                        for (hidx, hand) in hands.iter().enumerate() {
+                            if (hidx & 4095) == 0 && client_cancelled.load(Ordering::Relaxed) {
+                                return Err(ApiError::cancelled("player graph cancelled by client"));
+                            }
+                            if has_tombstones
+                                && upload_ids_col.is_none()
+                                && tombstoned.contains(&hand.upload_id)
+                            {
+                                continue;
+                            }
+                            if !compiled_qf.matches_hand_header(hand) {
+                                continue;
+                            }
+                            let a = &mut aggs[hidx];
+                            for slot in hot.hand_seat_range(hidx) {
+                                if has_tombstones
+                                    && upload_ids_col
+                                        .is_some_and(|col| tombstoned.contains(&col[slot]))
+                                {
                                     continue;
                                 }
-                                let hidx = raw_rec.hand_local_idx as usize;
-                                let Some(hand) = hands.get(hidx) else {
-                                    continue;
-                                };
-                                let mut rec = *raw_rec;
-                                if apply_overlays {
-                                    overlays.apply(&mut rec);
-                                }
-                                if compiled_qf.matches_hand(hand, &rec) {
-                                    pending.push(rec);
+                                let f = fin[slot];
+                                a.seats += 1;
+                                a.rake_units += hot.rake_units(slot).max(0);
+                                a.net_units += f.net_units;
+                                a.ev_units += f.ev_net_units;
+                                if (preflop_flags[slot] & pf_flags::WENT_TO_SD) != 0 {
+                                    a.sd_units += f.net_units;
                                 }
                             }
-                        },
-                    )?;
-                    pending.sort_unstable_by_key(|r| r.hand_local_idx);
-                    let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                    let mut cur_blk: Option<(usize, u64, usize)> = None;
-                    for (pi, rec) in pending.into_iter().enumerate() {
-                        if (pi & 255) == 0 && client_cancelled.load(Ordering::Relaxed) {
-                            return Err(ApiError::cancelled("player graph cancelled by client"));
                         }
-                        let hand = &hands[rec.hand_local_idx as usize];
-                        let events = resolve_graph_hand_events(
-                            seg,
-                            hand,
-                            rec.hand_local_idx,
-                            is_v2,
-                            &mut cur_blk,
-                            &mut ev_buf,
-                        )?;
-                        if pd_stats::hand_matches_decision_stacks(hand, &rec, events, &compiled_qf) {
-                            accum_rec(hand, &rec);
+                    } else {
+                        let mut ev_cursor = if need_dec_stacks {
+                            Some(pd_storage::EventSuperchunkCursor::new(seg))
+                        } else {
+                            None
+                        };
+                        let last_ev_blk = seg.event_block_count().saturating_sub(1);
+                        for (hidx, hand) in hands.iter().enumerate() {
+                            if (hidx & 4095) == 0 && client_cancelled.load(Ordering::Relaxed) {
+                                return Err(ApiError::cancelled("player graph cancelled by client"));
+                            }
+                            if has_tombstones
+                                && upload_ids_col.is_none()
+                                && tombstoned.contains(&hand.upload_id)
+                            {
+                                continue;
+                            }
+                            if !compiled_qf.matches_hand_header(hand) {
+                                continue;
+                            }
+                            for slot in hot.hand_seat_range(hidx) {
+                                if has_tombstones
+                                    && upload_ids_col
+                                        .is_some_and(|col| tombstoned.contains(&col[slot]))
+                                {
+                                    continue;
+                                }
+                                let rec = hot.reconstruct_player_hand_rec(hidx as u32, slot, hand);
+                                if !compiled_qf.matches_hand(hand, &rec) {
+                                    continue;
+                                }
+                                if let Some(ref mut cur) = ev_cursor {
+                                    let events = cur.hand_events_bounded(
+                                        hidx as u32,
+                                        last_ev_blk,
+                                        Some(&client_cancelled),
+                                    )?;
+                                    if !pd_stats::hand_matches_decision_stacks(
+                                        hand,
+                                        &rec,
+                                        events,
+                                        &compiled_qf,
+                                    ) {
+                                        continue;
+                                    }
+                                }
+                                accum_rec(hand, &rec);
+                            }
                         }
                     }
                 } else {
-                    seg.for_each_player_block_bulk_cancellable(
-                        Some(&client_cancelled),
-                        &mut blk_buf,
-                        &mut comp_buf,
-                        |blk| {
-                            for raw_rec in blk {
-                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                    continue;
+                    let mut blk_buf: Vec<pd_model::PlayerHandRec> = Vec::new();
+                    let mut comp_buf: Vec<u8> = Vec::new();
+                    if need_dec_stacks {
+                        let mut pending: Vec<pd_model::PlayerHandRec> = Vec::new();
+                        seg.for_each_player_block_bulk_cancellable(
+                            Some(&client_cancelled),
+                            &mut blk_buf,
+                            &mut comp_buf,
+                            |blk| {
+                                for raw_rec in blk {
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        continue;
+                                    }
+                                    let hidx = raw_rec.hand_local_idx as usize;
+                                    let Some(hand) = hands.get(hidx) else {
+                                        continue;
+                                    };
+                                    let mut rec = *raw_rec;
+                                    if apply_overlays {
+                                        overlays.apply(&mut rec);
+                                    }
+                                    if compiled_qf.matches_hand(hand, &rec) {
+                                        pending.push(rec);
+                                    }
                                 }
-                                let hidx = raw_rec.hand_local_idx as usize;
-                                let Some(hand) = hands.get(hidx) else {
-                                    continue;
-                                };
-                                let mut rec = *raw_rec;
-                                if apply_overlays {
-                                    overlays.apply(&mut rec);
-                                }
-                                if compiled_qf.matches_hand(hand, &rec) {
-                                    accum_rec(hand, &rec);
-                                }
+                            },
+                        )?;
+                        pending.sort_unstable_by_key(|r| r.hand_local_idx);
+                        let last_ev_blk = pending
+                            .last()
+                            .map(|r| seg.event_block_for_hand_idx(r.hand_local_idx))
+                            .unwrap_or(0);
+                        let mut ev_cursor = pd_storage::EventSuperchunkCursor::new(seg);
+                        for (pi, rec) in pending.into_iter().enumerate() {
+                            if (pi & 255) == 0 && client_cancelled.load(Ordering::Relaxed) {
+                                return Err(ApiError::cancelled("player graph cancelled by client"));
                             }
-                        },
-                    )?;
+                            let hand = &hands[rec.hand_local_idx as usize];
+                            let events = ev_cursor.hand_events_bounded(
+                                rec.hand_local_idx,
+                                last_ev_blk,
+                                Some(&client_cancelled),
+                            )?;
+                            if pd_stats::hand_matches_decision_stacks(
+                                hand,
+                                &rec,
+                                events,
+                                &compiled_qf,
+                            ) {
+                                accum_rec(hand, &rec);
+                            }
+                        }
+                    } else {
+                        seg.for_each_player_block_bulk_cancellable(
+                            Some(&client_cancelled),
+                            &mut blk_buf,
+                            &mut comp_buf,
+                            |blk| {
+                                for raw_rec in blk {
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        continue;
+                                    }
+                                    let hidx = raw_rec.hand_local_idx as usize;
+                                    let Some(hand) = hands.get(hidx) else {
+                                        continue;
+                                    };
+                                    let mut rec = *raw_rec;
+                                    if apply_overlays {
+                                        overlays.apply(&mut rec);
+                                    }
+                                    if compiled_qf.matches_hand(hand, &rec) {
+                                        accum_rec(hand, &rec);
+                                    }
+                                }
+                            },
+                        )?;
+                    }
                 }
                 let mut order: Vec<usize> = aggs
                     .iter()
@@ -2825,7 +2891,7 @@ pub async fn player_graph(
                     order.sort_unstable_by_key(|&i| (hands[i].timestamp_utc, hands[i].hand_uid));
                 }
 
-                // STAGE-B HOOK (WS1): use `seg.tournament_hashes_slice()` once WS1 lands.
+                let th_slice = seg.tournament_hashes_slice();
                 let mut deltas = Vec::with_capacity(order.len());
                 for hidx in order {
                     let h = &hands[hidx];
@@ -2854,7 +2920,9 @@ pub async fn player_graph(
                     let splash_bb = splash_u * inv_bb;
                     let splash_cash = splash_u * inv_scale;
                     let nsd_units = a.net_units - a.sd_units;
-                    let tournament_hash = seg.tournament_hash(hidx as u32);
+                    let tournament_hash = th_slice
+                        .and_then(|s| s.get(hidx).copied())
+                        .unwrap_or(0);
                     deltas.push(OrderedHandDelta {
                         ts: h.timestamp_utc,
                         uid: h.hand_uid,
@@ -3193,6 +3261,7 @@ pub async fn player_graph(
                             return Err(ApiError::cancelled("player graph cancelled by client"));
                         }
                         let hands = seg.hands();
+                        let th_slice = seg.tournament_hashes_slice();
                         let mut seg_pending: Vec<pd_model::PlayerHandRec> = Vec::new();
                         let mut push_matched_rec =
                             |hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
@@ -3224,8 +3293,9 @@ pub async fn player_graph(
 
                                 let ci = (hand.currency as usize).min(15);
                                 local_cc[ci] += 1;
-                                // STAGE-B HOOK (WS1): use `seg.tournament_hashes_slice()` once WS1 lands.
-                                let thash = seg.tournament_hash(rec.hand_local_idx);
+                                let thash = th_slice
+                                    .and_then(|s| s.get(rec.hand_local_idx as usize).copied())
+                                    .unwrap_or(0);
                                 if thash != 0 {
                                     local_dt.insert((hand.room_id, thash));
                                 }
@@ -3249,7 +3319,92 @@ pub async fn player_graph(
                                 });
                             };
 
-                        if use_csr {
+                        // Zero-Zstd `hand_seats_hot` fast path whenever overlays aren't needed and
+                        // either we're scanning multiple members/bulk or a heavy single player (>= 128 hands
+                        // in this segment, where scanning 8 B/seat `player_ids` beats Zstd decompression).
+                        let use_hot = if !apply_overlays {
+                            seg.hand_seats_hot().filter(|_| {
+                                !use_csr
+                                    || seg_members.len() >= 2
+                                    || seg_members.first().is_some_and(|&(pid, _, _)| {
+                                        seg.player_csr_entry(pid)
+                                            .is_some_and(|e| e.count >= 128)
+                                    })
+                            })
+                        } else {
+                            None
+                        };
+
+                        if let Some(hot) = use_hot {
+                            let player_ids = hot.player_ids();
+                            let upload_ids_col = hot.upload_ids_col();
+                            for (hidx, hand) in hands.iter().enumerate() {
+                                if (hidx & 4095) == 0 && client_cancelled.load(Ordering::Relaxed) {
+                                    return Err(ApiError::cancelled(
+                                        "player graph cancelled by client",
+                                    ));
+                                }
+                                if has_tombstones
+                                    && upload_ids_col.is_none()
+                                    && tombstoned.contains(&hand.upload_id)
+                                {
+                                    continue;
+                                }
+                                if !compiled_qf.matches_hand_header(hand) {
+                                    continue;
+                                }
+                                for slot in hot.hand_seat_range(hidx) {
+                                    let pid = player_ids[slot];
+                                    match &subject {
+                                        Subject::SinglePlayer(target_pid) => {
+                                            if pid != *target_pid {
+                                                continue;
+                                            }
+                                        }
+                                        Subject::Alias { .. } => {
+                                            let ok = alias_map.as_ref().is_some_and(|m| {
+                                                m.get(&pid).is_some_and(|ranges| {
+                                                    ranges.iter().any(|&(lo, hi)| {
+                                                        lo.is_none_or(|l| hand.timestamp_utc >= l)
+                                                            && hi.is_none_or(|h| {
+                                                                hand.timestamp_utc <= h
+                                                            })
+                                                    })
+                                                })
+                                            });
+                                            if !ok {
+                                                continue;
+                                            }
+                                        }
+                                        Subject::Cohort { .. } => {
+                                            if !cohort_set
+                                                .as_ref()
+                                                .is_some_and(|s| s.contains(&pid))
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        Subject::AllPlayers | Subject::RoomFilter(_) => {}
+                                    }
+                                    if has_tombstones
+                                        && upload_ids_col
+                                            .is_some_and(|col| tombstoned.contains(&col[slot]))
+                                    {
+                                        continue;
+                                    }
+                                    let rec =
+                                        hot.reconstruct_player_hand_rec(hidx as u32, slot, hand);
+                                    if !compiled_qf.matches_hand(hand, &rec) {
+                                        continue;
+                                    }
+                                    if need_dec_stacks {
+                                        seg_pending.push(rec);
+                                    } else {
+                                        push_matched_rec(hand, &rec);
+                                    }
+                                }
+                            }
+                        } else if use_csr {
                             let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
                                 &seg_members,
                                 0,
@@ -3377,10 +3532,12 @@ pub async fn player_graph(
                         }
 
                         if need_dec_stacks && !seg_pending.is_empty() {
-                            let is_v2 = seg.is_v2();
                             seg_pending.sort_unstable_by_key(|r| r.hand_local_idx);
-                            let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                            let mut cur_blk: Option<(usize, u64, usize)> = None;
+                            let last_ev_blk = seg_pending
+                                .last()
+                                .map(|r| seg.event_block_for_hand_idx(r.hand_local_idx))
+                                .unwrap_or(0);
+                            let mut ev_cursor = pd_storage::EventSuperchunkCursor::new(seg);
                             for (pi, rec) in seg_pending.into_iter().enumerate() {
                                 if (pi & 255) == 0 && client_cancelled.load(Ordering::Relaxed) {
                                     return Err(ApiError::cancelled(
@@ -3390,13 +3547,10 @@ pub async fn player_graph(
                                 let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                                     continue;
                                 };
-                                let events = resolve_graph_hand_events(
-                                    seg,
-                                    hand,
+                                let events = ev_cursor.hand_events_bounded(
                                     rec.hand_local_idx,
-                                    is_v2,
-                                    &mut cur_blk,
-                                    &mut ev_buf,
+                                    last_ev_blk,
+                                    Some(&client_cancelled),
                                 )?;
                                 if pd_stats::hand_matches_decision_stacks(
                                     hand,

@@ -1628,51 +1628,38 @@ pub(crate) fn load_batch_hand_summaries(
                 .collect();
             ev_order.sort_unstable_by_key(|&(blk, _, local_idx)| (blk, local_idx));
 
-            let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-            let mut cur_blk: Option<(usize, u64, usize)> = None;
-            for (blk_idx, req_i, local_idx) in ev_order {
+            let last_ev_blk = ev_order.last().map(|&(b, _, _)| b).unwrap_or(0);
+            let mut ev_cursor = pd_storage::EventSuperchunkCursor::new(seg);
+            for (_, req_i, local_idx) in ev_order {
                 let hand = &hands[local_idx as usize];
                 if hand.event_count == 0 {
                     final_pots[req_i] = compute_hand_preview_final_pot(hand, &[]);
                     continue;
                 }
-                if cur_blk.is_none_or(|(b, _, _)| b != blk_idx) {
-                    cur_blk = seg
-                        .read_event_block_into(blk_idx, &mut ev_buf)?
-                        .map(|(_, _, base_off, len)| (blk_idx, base_off, len));
-                }
-                let sliced = cur_blk.and_then(|(_, base_off, ev_len)| {
-                    if hand.event_offset < base_off {
-                        return None;
+                match ev_cursor.hand_events_bounded(local_idx, last_ev_blk, None) {
+                    Ok(evs) => {
+                        final_pots[req_i] = compute_hand_preview_final_pot(hand, evs);
                     }
-                    let rel_start = (hand.event_offset - base_off) as usize;
-                    let rel_end = rel_start.checked_add(hand.event_count as usize)?;
-                    if rel_end <= ev_len {
-                        ev_buf.get(rel_start..rel_end)
-                    } else {
-                        None
+                    Err(_) => {
+                        let evs = seg.read_hand_events(hand)?;
+                        final_pots[req_i] = compute_hand_preview_final_pot(hand, &evs);
                     }
-                });
-                if let Some(evs) = sliced {
-                    final_pots[req_i] = compute_hand_preview_final_pot(hand, evs);
-                } else {
-                    let evs = seg.read_hand_events(hand)?;
-                    final_pots[req_i] = compute_hand_preview_final_pot(hand, &evs);
                 }
             }
         }
 
-        // 2. Grouped player-block pass: decompress each Zstd player block AT MOST ONCE.
-        // STAGE-B HOOK (WS1): swap to `seg.read_player_positions_ephemeral` or `seg.hand_seats_hot()`.
+        // 2. Grouped player-block pass: decompress each Zstd player block AT MOST ONCE using
+        // WS1's zero-LRU-thrashing `read_player_positions_ephemeral` for sparse batches, falling
+        // back to sequential super-chunk bulk scan only when touching >= 50% of the segment's blocks.
         let mut hand_players: Vec<Vec<PlayerHandRec>> = Vec::with_capacity(n_req);
         if !seg.is_v2() {
             for &(_, local_idx) in &seg_reqs {
                 hand_players.push(seg.hand_players(local_idx));
             }
         } else if let Some((offsets, positions)) = seg.hand_players_index() {
-            const EPHEMERAL_CACHE_SAFE_MAX: usize = 63;
             let n_hands = seg.header().n_hands as usize;
             let mut needed_blocks: HashSet<usize> = HashSet::new();
+            let mut all_positions: Vec<u32> = Vec::with_capacity(n_req * 6);
             let mut valid_spans = true;
             for &(_, local_idx) in &seg_reqs {
                 let idx = local_idx as usize;
@@ -1688,18 +1675,30 @@ pub(crate) fn load_batch_hand_summaries(
                 }
                 for &pos in &positions[start..end] {
                     needed_blocks.insert((pos as usize) / pd_storage::segment::PLAYER_BLOCK_RECS);
+                    all_positions.push(pos);
                 }
             }
 
-            if valid_spans && needed_blocks.len() <= EPHEMERAL_CACHE_SAFE_MAX {
-                let mut block_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> =
-                    HashMap::with_capacity(needed_blocks.len());
+            let dense_bulk_wins =
+                needed_blocks.len() >= 64 && needed_blocks.len() * 2 >= seg.player_block_count();
+            if valid_spans && !dense_bulk_wins {
+                let recs = seg.read_player_positions_ephemeral(&all_positions)?;
+                let mut by_hand: HashMap<u32, Vec<PlayerHandRec>> =
+                    HashMap::with_capacity(n_req);
+                for rec in recs {
+                    by_hand.entry(rec.hand_local_idx).or_default().push(rec);
+                }
+                for seats in by_hand.values_mut() {
+                    if seats.len() > 1 {
+                        seats.sort_unstable_by_key(|r| r.seat_idx);
+                    }
+                }
                 for &(_, local_idx) in &seg_reqs {
-                    hand_players.push(seg.hand_players_ephemeral_cached(local_idx, &mut block_cache));
+                    hand_players.push(by_hand.get(&local_idx).cloned().unwrap_or_default());
                 }
             } else if valid_spans {
-                // Touching >= 64 distinct player blocks in one segment: single sequential bulk pass
-                // with early stop once all needed blocks are collected (zero redundant decompressions!).
+                // Touching >= 50% of a large segment's player blocks: single sequential 64-block
+                // bulk pass with early stop once all needed blocks are collected.
                 let mut block_slots: HashMap<usize, Vec<(usize, usize, usize)>> =
                     HashMap::with_capacity(needed_blocks.len());
                 let mut slots_opt: Vec<Vec<Option<PlayerHandRec>>> = Vec::with_capacity(n_req);
