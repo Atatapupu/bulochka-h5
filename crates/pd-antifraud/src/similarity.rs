@@ -11,7 +11,6 @@
 //!
 //! Strictly NO medians anywhere (only Mean / Sum / n / Min..Max / sigma).
 
-use crate::behavioral::EventSuperchunkCursor;
 use crate::error::{AntiFraudError, Result};
 use crate::spin_blast::{
     build_spin_blast_profile, SpinBlastConfig, SpinBlastProfileReport,
@@ -24,7 +23,9 @@ use pd_model::{
     Position, Room, Street,
 };
 use pd_stats::{canonical_hero_position, default_registry, QueryFilter, StatEngine, Subject};
-use pd_storage::Database;
+use pd_storage::{
+    Database, EventSuperchunkCursor as StorageEventCursor, EventSuperchunkScratch, SegmentReader,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -330,6 +331,183 @@ pub fn extract_player_fingerprint(
 
 const POS_TAG_COUNT: usize = 13; // 0..=11 = Position u8, 12 = "HU"
 const POS_TAG_HU: u8 = 12;
+const PRE_RANGES_SLOTS: usize = 3 * POS_TAG_COUNT * 169;
+const SIM_EVENT_CHUNK_BLOCKS: usize = 32;
+
+#[inline]
+fn pre_range_slot(spot_i: u8, pos_i: u8, c169: u8) -> usize {
+    ((spot_i as usize) * POS_TAG_COUNT + (pos_i as usize)) * 169 + (c169 as usize)
+}
+
+/// Exact zero-event skip check for fingerprint extraction (100% bit-exact):
+/// - If hero neither VPIP'd nor saw any postflop street:
+///   - `open_sizes` (preflop bet/raise/allin -> VPIP) cannot fire;
+///   - `post_sizes` & `post_by_hand` (postflop decisions -> SAW_FLOP/TURN/RIVER) cannot fire;
+///   - `pre_ranges` cannot fire if hero has no valid 2-card holdem combo OR got a `BB_WALK` (zero decisions).
+#[inline]
+fn rec_needs_fingerprint_events(rec: &PlayerHandRec) -> bool {
+    const ACTIVE_MASK: u64 =
+        pf_flags::VPIP | pf_flags::SAW_FLOP | pf_flags::SAW_TURN | pf_flags::SAW_RIVER;
+    if (rec.preflop_flags & ACTIVE_MASK) != 0 {
+        return true;
+    }
+    if (rec.preflop_flags & pf_flags::BB_WALK) != 0 {
+        return false;
+    }
+    rec.hole_len == 2
+        && Card::matrix_169_index(Card(rec.hole_cards[0]), Card(rec.hole_cards[1])).is_some()
+}
+
+/// Partition a `hand_local_idx`-sorted slice into disjoint block-aligned chunks spanning at most
+/// `SIM_EVENT_CHUNK_BLOCKS` event blocks each. Guarantees zero duplicate block decompression and
+/// eliminates coarse segment wave tails on heterogeneous P/E-core CPUs.
+pub(crate) fn split_sorted_into_block_chunks<T>(
+    seg: &SegmentReader,
+    items: &[T],
+    hand_idx_fn: impl Fn(&T) -> u32,
+) -> Vec<(usize, usize, usize)> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    if !seg.is_v2() {
+        // V1 zero-copy mmap: split by ~4,096 items for even parallelism.
+        const V1_CHUNK: usize = 4_096;
+        let mut out = Vec::with_capacity((items.len() + V1_CHUNK - 1) / V1_CHUNK);
+        let mut start = 0usize;
+        while start < items.len() {
+            let end = (start + V1_CHUNK).min(items.len());
+            out.push((start, end, 0));
+            start = end;
+        }
+        return out;
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut first_b = seg.event_block_for_hand_idx(hand_idx_fn(&items[0]));
+    let mut last_b = first_b;
+    for (i, item) in items.iter().enumerate().skip(1) {
+        let b = seg.event_block_for_hand_idx(hand_idx_fn(item));
+        if b != last_b && b.saturating_sub(first_b) >= SIM_EVENT_CHUNK_BLOCKS {
+            chunks.push((start, i, last_b));
+            start = i;
+            first_b = b;
+            last_b = b;
+        } else {
+            last_b = b;
+        }
+    }
+    chunks.push((start, items.len(), last_b));
+    chunks
+}
+
+/// Process a block-aligned slice of sorted items by loading each referenced event block ONCE
+/// (direct slice indexing, zero per-hand cursor lookup overhead) and reusing `scratch`.
+pub(crate) fn for_each_hand_events_in_chunk<T, F, C>(
+    seg: &SegmentReader,
+    items: &[T],
+    last_b_idx: usize,
+    scratch: &mut EventSuperchunkScratch,
+    is_cancelled: &C,
+    hand_idx_fn: impl Fn(&T) -> u32,
+    mut on_hand: F,
+) -> Result<()>
+where
+    F: FnMut(&T, &HandRec, &[EventV2Rec]),
+    C: Fn() -> bool + Sync,
+{
+    if items.is_empty() {
+        return Ok(());
+    }
+    let hands = seg.hands();
+    if !seg.is_v2() {
+        for (i, item) in items.iter().enumerate() {
+            if (i & 0xFF) == 0 && is_cancelled() {
+                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+            }
+            let hand = &hands[hand_idx_fn(item) as usize];
+            if hand.event_count == 0 {
+                continue;
+            }
+            on_hand(item, hand, seg.hand_events(hand));
+        }
+        return Ok(());
+    }
+
+    let cancel_flag = AtomicBool::new(false);
+    let owned_scratch = std::mem::take(scratch);
+    let mut cursor =
+        StorageEventCursor::from_scratch_with_max_blocks(seg, owned_scratch, SIM_EVENT_CHUNK_BLOCKS);
+    let mut res = Ok(());
+    let mut i = 0usize;
+    let n = items.len();
+    while i < n {
+        if is_cancelled() {
+            cancel_flag.store(true, Ordering::Relaxed);
+            res = Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+            break;
+        }
+        let h_idx0 = hand_idx_fn(&items[i]);
+        let b_idx = seg.event_block_for_hand_idx(h_idx0);
+        // Find contiguous run of items inside this exact event block.
+        let mut j = i + 1;
+        while j < n && seg.event_block_for_hand_idx(hand_idx_fn(&items[j])) == b_idx {
+            j += 1;
+        }
+        let bounded_last = if n - i >= 4 { last_b_idx } else { b_idx };
+        match cursor.load_block_bounded(b_idx, bounded_last, Some(&cancel_flag)) {
+            Ok(Some((_, _, first_off, blk_events))) => {
+                for item in &items[i..j] {
+                    let hand = &hands[hand_idx_fn(item) as usize];
+                    if hand.event_count == 0 {
+                        continue;
+                    }
+                    let Some(rel_start_u64) = hand.event_offset.checked_sub(first_off) else {
+                        res = Err(AntiFraudError::Storage(pd_storage::StorageError::Corrupt {
+                            path: seg.dir().join("event_blocks.idx"),
+                            detail: format!("invalid event offset for hand {}", hand.hand_uid),
+                        }));
+                        break;
+                    };
+                    let start = rel_start_u64 as usize;
+                    let end = start.saturating_add(hand.event_count as usize);
+                    let Some(ev_slice) = blk_events.get(start..end) else {
+                        res = Err(AntiFraudError::Storage(pd_storage::StorageError::Corrupt {
+                            path: seg.dir().join("events.zst"),
+                            detail: format!("truncated event slice for hand {}", hand.hand_uid),
+                        }));
+                        break;
+                    };
+                    on_hand(item, hand, ev_slice);
+                }
+                if res.is_err() {
+                    break;
+                }
+            }
+            Ok(None) => {
+                let hand = &hands[h_idx0 as usize];
+                res = Err(AntiFraudError::Storage(pd_storage::StorageError::Corrupt {
+                    path: seg.dir().join("event_blocks.idx"),
+                    detail: format!(
+                        "missing event block {b_idx} for hand {}",
+                        hand.hand_uid
+                    ),
+                }));
+                break;
+            }
+            Err(pd_storage::StorageError::Cancelled) => {
+                res = Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                break;
+            }
+            Err(e) => {
+                res = Err(AntiFraudError::Storage(e));
+                break;
+            }
+        }
+        i = j;
+    }
+    *scratch = cursor.into_scratch();
+    res
+}
 
 #[inline]
 fn pos_tag_str(pos_idx: u8) -> &'static str {
@@ -340,14 +518,15 @@ fn pos_tag_str(pos_idx: u8) -> &'static str {
     }
 }
 
-/// Compact zero-String-allocation per-player accumulator for behavioral fingerprint extraction.
-/// Converts into the exact `BTreeMap<String, Vec<u64>>` fields of `PlayerFingerprint` once at the end.
+/// Compact zero-String-allocation, zero-SipHash per-player accumulator for behavioral fingerprint
+/// extraction. Converts into the exact `BTreeMap<String, Vec<u64>>` fields of `PlayerFingerprint`
+/// once at the end.
 struct FingerprintAcc {
     hands: u64,
     first_timestamp_utc: Option<i64>,
     last_timestamp_utc: Option<i64>,
-    /// `(spot_idx [0=RFI, 1=DEF, 2=V3B], pos_idx [0..13], combo_169)` -> `[fold, call, raise]`.
-    pre_ranges: HashMap<(u8, u8, u8), [u64; 3]>,
+    /// Lazily allocated flat `(spot_idx [0..3], pos_idx [0..13], combo_169 [0..169]) -> [fold, call, raise]`.
+    pre_ranges: Vec<[u64; 3]>,
     open_sizes: [[u64; OPEN_SIZE_EDGES_BB_CENTS.len() + 1]; POS_TAG_COUNT],
     open_sizes_seen: [bool; POS_TAG_COUNT],
     /// `[street 0..3][role 0=bet,1=raise][bucket 0..10]`
@@ -367,7 +546,7 @@ impl Default for FingerprintAcc {
             hands: 0,
             first_timestamp_utc: None,
             last_timestamp_utc: None,
-            pre_ranges: HashMap::new(),
+            pre_ranges: Vec::new(),
             open_sizes: [[0; OPEN_SIZE_EDGES_BB_CENTS.len() + 1]; POS_TAG_COUNT],
             open_sizes_seen: [false; POS_TAG_COUNT],
             post_sizes: [[[0; POST_SIZE_EDGES_BP.len() + 1]; 2]; 3],
@@ -381,6 +560,15 @@ impl Default for FingerprintAcc {
 }
 
 impl FingerprintAcc {
+    #[inline]
+    fn record_pre_range(&mut self, spot_i: u8, pos_i: u8, c169: u8, slot: usize) {
+        if self.pre_ranges.is_empty() {
+            self.pre_ranges = vec![[0u64; 3]; PRE_RANGES_SLOTS];
+        }
+        let idx = pre_range_slot(spot_i, pos_i, c169);
+        self.pre_ranges[idx][slot] += 1;
+    }
+
     fn merge(&mut self, other: Self) {
         self.hands += other.hands;
         if let Some(t) = other.first_timestamp_utc {
@@ -389,11 +577,16 @@ impl FingerprintAcc {
         if let Some(t) = other.last_timestamp_utc {
             self.last_timestamp_utc = Some(self.last_timestamp_utc.map_or(t, |cur| cur.max(t)));
         }
-        for (k, v) in other.pre_ranges {
-            let dst = self.pre_ranges.entry(k).or_insert([0; 3]);
-            dst[0] += v[0];
-            dst[1] += v[1];
-            dst[2] += v[2];
+        if !other.pre_ranges.is_empty() {
+            if self.pre_ranges.is_empty() {
+                self.pre_ranges = other.pre_ranges;
+            } else {
+                for (dst, src) in self.pre_ranges.iter_mut().zip(other.pre_ranges.iter()) {
+                    dst[0] += src[0];
+                    dst[1] += src[1];
+                    dst[2] += src[2];
+                }
+            }
         }
         for p in 0..POS_TAG_COUNT {
             if other.open_sizes_seen[p] {
@@ -443,11 +636,20 @@ impl FingerprintAcc {
         const ROLE_NAMES: [&str; 2] = ["bet", "raise"];
         const IP_NAMES: [&str; 3] = ["ip", "oop", "mid"];
 
-        for ((spot_i, pos_i, c169), cnt) in self.pre_ranges {
-            let tag = SPOT_NAMES[spot_i as usize];
-            let pos = pos_tag_str(pos_i);
-            fp.pre_ranges
-                .insert(format!("{tag}:{pos}:{c169}"), cnt.to_vec());
+        if !self.pre_ranges.is_empty() {
+            for (idx, cnt) in self.pre_ranges.into_iter().enumerate() {
+                if (cnt[0] | cnt[1] | cnt[2]) == 0 {
+                    continue;
+                }
+                let c169 = (idx % 169) as u8;
+                let rem = idx / 169;
+                let pos_i = (rem % POS_TAG_COUNT) as u8;
+                let spot_i = rem / POS_TAG_COUNT;
+                let tag = SPOT_NAMES[spot_i];
+                let pos = pos_tag_str(pos_i);
+                fp.pre_ranges
+                    .insert(format!("{tag}:{pos}:{c169}"), cnt.to_vec());
+            }
         }
         for p in 0..POS_TAG_COUNT {
             if self.open_sizes_seen[p] {
@@ -532,49 +734,64 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
         }
     }
 
-    // Lock-free, bounded-RAM parallel ephemeral scan over segments touching `player_id`
-    // using 64-block event superchunks + reusable buffers + zero-alloc FingerprintAcc.
+    // Lock-free, bounded-RAM parallel ephemeral scan over segments touching `player_id`:
+    // Phase 2a: read CSR `PlayerHandRec`s, apply filters & exact zero-event skips.
+    // Phase 2b: fine-grained 32-block superchunk parallel event decoding (zero P/E-core wave tail,
+    // per-block direct slicing, thread-local reusable scratch & zero-SipHash FingerprintAcc).
     let compiled = query.compile(&Subject::player(player_id));
     let overlays = db.card_overlay_view();
     let has_overlays = db.has_overlays();
+    let has_tombstones = db.has_tombstoned_uploads();
 
-    let candidate_segs: Vec<&pd_storage::SegmentReader> = db
+    let candidate_segs: Vec<&SegmentReader> = db
         .segments()
         .iter()
         .filter(|seg| {
             let hdr = seg.header();
-            if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+            if has_tombstones && hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
                 return false;
             }
             compiled.segment_may_match(hdr) && seg.player_csr_entry(player_id).is_some()
         })
         .collect();
 
-    let partials: Vec<FingerprintAcc> = antifraud_pool().install(|| {
+    struct SegPrepSingle {
+        hands: u64,
+        first_ts: Option<i64>,
+        last_ts: Option<i64>,
+        matched: Vec<PlayerHandRec>,
+    }
+
+    let seg_preps: Vec<SegPrepSingle> = antifraud_pool().install(|| {
         candidate_segs
             .par_iter()
-            .map(|seg| -> Result<FingerprintAcc> {
+            .map(|seg| -> Result<SegPrepSingle> {
                 if is_cancelled() {
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
-                let mut part = FingerprintAcc::default();
+                let mut prep = SegPrepSingle {
+                    hands: 0,
+                    first_ts: None,
+                    last_ts: None,
+                    matched: Vec::new(),
+                };
                 let recs = seg.read_player_hands_ephemeral(player_id)?;
                 if recs.is_empty() {
-                    return Ok(part);
+                    return Ok(prep);
                 }
                 let hands = seg.hands();
-                let mut matched: Vec<PlayerHandRec> = Vec::with_capacity(recs.len());
+                prep.matched.reserve(recs.len());
                 for (rec_idx, mut rec) in recs.into_iter().enumerate() {
                     if (rec_idx & 0xFF) == 0 && is_cancelled() {
                         return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                     }
-                    if db.is_upload_tombstoned(rec.upload_id) {
+                    if has_tombstones && db.is_upload_tombstoned(rec.upload_id) {
                         continue;
                     }
                     let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                         continue;
                     };
-                    if db.is_upload_tombstoned(hand.upload_id) {
+                    if has_tombstones && db.is_upload_tombstoned(hand.upload_id) {
                         continue;
                     }
                     if has_overlays {
@@ -583,55 +800,81 @@ pub fn extract_player_fingerprint_cancellable<F: Fn() -> bool + Sync>(
                     if !compiled.matches_hand(hand, &rec) {
                         continue;
                     }
-                    part.hands += 1;
+                    prep.hands += 1;
                     if hand.timestamp_utc > 0 {
-                        part.first_timestamp_utc = Some(
-                            part.first_timestamp_utc
-                                .map_or(hand.timestamp_utc, |t| t.min(hand.timestamp_utc)),
-                        );
-                        part.last_timestamp_utc = Some(
-                            part.last_timestamp_utc
-                                .map_or(hand.timestamp_utc, |t| t.max(hand.timestamp_utc)),
-                        );
+                        prep.first_ts =
+                            Some(prep.first_ts.map_or(hand.timestamp_utc, |t| t.min(hand.timestamp_utc)));
+                        prep.last_ts =
+                            Some(prep.last_ts.map_or(hand.timestamp_utc, |t| t.max(hand.timestamp_utc)));
                     }
-                    if hand.event_count > 0 {
-                        matched.push(rec);
+                    if hand.event_count > 0 && rec_needs_fingerprint_events(&rec) {
+                        prep.matched.push(rec);
                     }
                 }
-                if matched.is_empty() {
-                    return Ok(part);
+                if !prep.matched.is_empty() {
+                    prep.matched
+                        .sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
                 }
-                matched.sort_unstable_by_key(|r| (r.hand_local_idx, r.seat_idx));
-                let last_b_idx = matched
-                    .last()
-                    .map(|r| seg.event_block_for_hand_idx(r.hand_local_idx))
-                    .unwrap_or(0);
-                let mut ev_cursor = EventSuperchunkCursor::new(seg);
-                let total_matched = matched.len();
-                for (idx, rec) in matched.into_iter().enumerate() {
-                    if (idx & 0xFF) == 0 && is_cancelled() {
-                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-                    }
-                    let hand = &hands[rec.hand_local_idx as usize];
-                    let remaining_after = total_matched.saturating_sub(idx + 1);
-                    let ev_slice = ev_cursor.read_for_hand(
-                        hand,
-                        rec.hand_local_idx,
-                        remaining_after,
-                        last_b_idx,
-                        is_cancelled,
-                    )?;
-                    accumulate_hand_into_fingerprint_acc(&mut part, hand, &rec, ev_slice);
-                }
-                Ok(part)
+                Ok(prep)
             })
             .collect::<Result<Vec<_>>>()
     })?;
 
     let mut total_acc = FingerprintAcc::default();
-    for part in partials {
-        total_acc.merge(part);
+    let mut chunk_tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (seg_idx, prep) in seg_preps.iter().enumerate() {
+        total_acc.hands += prep.hands;
+        if let Some(t) = prep.first_ts {
+            total_acc.first_timestamp_utc =
+                Some(total_acc.first_timestamp_utc.map_or(t, |cur| cur.min(t)));
+        }
+        if let Some(t) = prep.last_ts {
+            total_acc.last_timestamp_utc =
+                Some(total_acc.last_timestamp_utc.map_or(t, |cur| cur.max(t)));
+        }
+        if !prep.matched.is_empty() {
+            for (s, e, last_b) in
+                split_sorted_into_block_chunks(candidate_segs[seg_idx], &prep.matched, |r| {
+                    r.hand_local_idx
+                })
+            {
+                chunk_tasks.push((seg_idx, s, e, last_b));
+            }
+        }
     }
+
+    if !chunk_tasks.is_empty() {
+        let ev_acc: FingerprintAcc = antifraud_pool().install(|| {
+            chunk_tasks
+                .par_iter()
+                .try_fold(
+                    || (EventSuperchunkScratch::new(), FingerprintAcc::default()),
+                    |(mut scratch, mut acc), &(seg_idx, start, end, last_b)| -> Result<(EventSuperchunkScratch, FingerprintAcc)> {
+                        let seg = candidate_segs[seg_idx];
+                        let slice = &seg_preps[seg_idx].matched[start..end];
+                        for_each_hand_events_in_chunk(
+                            seg,
+                            slice,
+                            last_b,
+                            &mut scratch,
+                            is_cancelled,
+                            |r| r.hand_local_idx,
+                            |rec, hand, ev_slice| {
+                                accumulate_hand_into_fingerprint_acc(&mut acc, hand, rec, ev_slice);
+                            },
+                        )?;
+                        Ok((scratch, acc))
+                    },
+                )
+                .map(|r| r.map(|(_, acc)| acc))
+                .try_reduce(FingerprintAcc::default, |mut a, b| {
+                    a.merge(b);
+                    Ok(a)
+                })
+        })?;
+        total_acc.merge(ev_acc);
+    }
+
     total_acc.write_into_fingerprint(&mut fp);
 
     Ok(fp)
@@ -693,12 +936,13 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
     stat_keys.extend_from_slice(&PRE_STAT_KEYS);
     stat_keys.extend_from_slice(&POST_STAT_KEYS);
 
+    let has_tombstones = db.has_tombstoned_uploads();
     let mut total_db_player_hands = 0u64;
     let mut total_est_hands = 0u64;
-    let check_sparse = unique_pids.len() <= 64;
+    let check_sparse = unique_pids.len() <= 32;
     for seg in db.segments() {
         let hdr = seg.header();
-        if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+        if has_tombstones && hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
             continue;
         }
         total_db_player_hands = total_db_player_hands.saturating_add(hdr.n_player_hands);
@@ -710,8 +954,10 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
             }
         }
     }
+    // Use fast parallel per-player `compute_cancellable` (CSR + `decisions_hot.bin`) whenever the
+    // batch is <= 32 players covering < 25% of DB seats (e.g. 6-player hero+opponents similarity!).
     let use_sparse_csr_stats =
-        check_sparse && total_est_hands.saturating_mul(16) < total_db_player_hands;
+        check_sparse && total_est_hands.saturating_mul(4) < total_db_player_hands;
 
     let batch_stats: HashMap<u64, HashMap<String, pd_stats::StatResult>> = if use_sparse_csr_stats {
         let per_pid: Vec<(u64, HashMap<String, pd_stats::StatResult>)> =
@@ -759,12 +1005,12 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
     };
     let use_csr_multi = unique_pids.len() <= 64;
 
-    let candidate_segs: Vec<&pd_storage::SegmentReader> = db
+    let candidate_segs: Vec<&SegmentReader> = db
         .segments()
         .iter()
         .filter(|seg| {
             let hdr = seg.header();
-            if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+            if has_tombstones && hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
                 return false;
             }
             if !compiled.segment_may_match(hdr) {
@@ -780,32 +1026,41 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
         })
         .collect();
 
-    let seg_partials: Vec<HashMap<usize, FingerprintAcc>> = antifraud_pool().install(|| {
+    let n_unique = unique_pids.len();
+
+    struct SegPrepBatch {
+        meta: HashMap<usize, (u64, Option<i64>, Option<i64>)>,
+        matched: Vec<(u32, u8, usize, PlayerHandRec)>,
+    }
+
+    let seg_preps: Vec<SegPrepBatch> = antifraud_pool().install(|| {
         candidate_segs
             .par_iter()
-            .map(|seg| -> Result<HashMap<usize, FingerprintAcc>> {
+            .map(|seg| -> Result<SegPrepBatch> {
                 if is_cancelled() {
                     return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                 }
-                let mut local_accs: HashMap<usize, FingerprintAcc> = HashMap::new();
+                let mut prep = SegPrepBatch {
+                    meta: HashMap::new(),
+                    matched: Vec::new(),
+                };
                 let hands = seg.hands();
                 if hands.is_empty() {
-                    return Ok(local_accs);
+                    return Ok(prep);
                 }
                 let cancel_flag = AtomicBool::new(false);
-                let mut matched: Vec<(u32, u8, usize, PlayerHandRec)> = Vec::new();
 
                 let mut accept_rec = |mut rec: PlayerHandRec| {
                     let Some(&slot_idx) = pid_to_idx.get(&rec.player_id) else {
                         return;
                     };
-                    if db.is_upload_tombstoned(rec.upload_id) {
+                    if has_tombstones && db.is_upload_tombstoned(rec.upload_id) {
                         return;
                     }
                     let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
                         return;
                     };
-                    if db.is_upload_tombstoned(hand.upload_id) {
+                    if has_tombstones && db.is_upload_tombstoned(hand.upload_id) {
                         return;
                     }
                     if has_overlays {
@@ -814,20 +1069,15 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                     if !compiled.matches_hand(hand, &rec) {
                         return;
                     }
-                    let part = local_accs.entry(slot_idx).or_default();
-                    part.hands += 1;
+                    let m = prep.meta.entry(slot_idx).or_insert((0, None, None));
+                    m.0 += 1;
                     if hand.timestamp_utc > 0 {
-                        part.first_timestamp_utc = Some(
-                            part.first_timestamp_utc
-                                .map_or(hand.timestamp_utc, |t| t.min(hand.timestamp_utc)),
-                        );
-                        part.last_timestamp_utc = Some(
-                            part.last_timestamp_utc
-                                .map_or(hand.timestamp_utc, |t| t.max(hand.timestamp_utc)),
-                        );
+                        m.1 = Some(m.1.map_or(hand.timestamp_utc, |t| t.min(hand.timestamp_utc)));
+                        m.2 = Some(m.2.map_or(hand.timestamp_utc, |t| t.max(hand.timestamp_utc)));
                     }
-                    if hand.event_count > 0 {
-                        matched.push((rec.hand_local_idx, rec.seat_idx, slot_idx, rec));
+                    if hand.event_count > 0 && rec_needs_fingerprint_events(&rec) {
+                        prep.matched
+                            .push((rec.hand_local_idx, rec.seat_idx, slot_idx, rec));
                     }
                 };
 
@@ -838,12 +1088,12 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                         0,
                         is_cancelled,
                         |rec, _, _| {
-                            if db.is_upload_tombstoned(rec.upload_id) {
+                            if has_tombstones && db.is_upload_tombstoned(rec.upload_id) {
                                 return false;
                             }
                             hands
                                 .get(rec.hand_local_idx as usize)
-                                .is_some_and(|h| !db.is_upload_tombstoned(h.upload_id))
+                                .is_some_and(|h| !(has_tombstones && db.is_upload_tombstoned(h.upload_id)))
                         },
                     )?;
                     for (idx_r, rec) in recs.into_iter().enumerate() {
@@ -882,45 +1132,135 @@ pub fn extract_fingerprints_batch_cancellable<F: Fn() -> bool + Sync>(
                     bulk_res?;
                 }
 
-                if matched.is_empty() {
-                    return Ok(local_accs);
+                if !prep.matched.is_empty() {
+                    // Sort by `(hand_local_idx, seat_idx)` so shared hands & blocks decompress ONCE!
+                    prep.matched.sort_unstable_by_key(|x| (x.0, x.1));
                 }
-                // Sort by `(hand_local_idx, seat_idx)` so shared hands & blocks decompress ONCE!
-                matched.sort_unstable_by_key(|x| (x.0, x.1));
-                let last_b_idx = matched
-                    .last()
-                    .map(|x| seg.event_block_for_hand_idx(x.0))
-                    .unwrap_or(0);
-                let mut ev_cursor = EventSuperchunkCursor::new(seg);
-                let total_matched = matched.len();
-                for (idx, (h_idx, _seat, slot_idx, rec)) in matched.into_iter().enumerate() {
-                    if (idx & 0xFF) == 0 && is_cancelled() {
-                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-                    }
-                    let hand = &hands[h_idx as usize];
-                    let remaining_after = total_matched.saturating_sub(idx + 1);
-                    let ev_slice = ev_cursor.read_for_hand(
-                        hand,
-                        h_idx,
-                        remaining_after,
-                        last_b_idx,
-                        is_cancelled,
-                    )?;
-                    if let Some(part) = local_accs.get_mut(&slot_idx) {
-                        accumulate_hand_into_fingerprint_acc(part, hand, &rec, ev_slice);
-                    }
-                }
-                Ok(local_accs)
+                Ok(prep)
             })
             .collect::<Result<Vec<_>>>()
     })?;
 
-    let mut merged_accs: Vec<FingerprintAcc> = (0..unique_pids.len())
+    let mut merged_accs: Vec<FingerprintAcc> = (0..n_unique)
         .map(|_| FingerprintAcc::default())
         .collect();
-    for part_map in seg_partials {
-        for (slot_idx, acc) in part_map {
-            merged_accs[slot_idx].merge(acc);
+    let mut chunk_tasks: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (seg_idx, prep) in seg_preps.iter().enumerate() {
+        for (&slot_idx, &(h_cnt, f_ts, l_ts)) in &prep.meta {
+            let dst = &mut merged_accs[slot_idx];
+            dst.hands += h_cnt;
+            if let Some(t) = f_ts {
+                dst.first_timestamp_utc =
+                    Some(dst.first_timestamp_utc.map_or(t, |cur| cur.min(t)));
+            }
+            if let Some(t) = l_ts {
+                dst.last_timestamp_utc =
+                    Some(dst.last_timestamp_utc.map_or(t, |cur| cur.max(t)));
+            }
+        }
+        if !prep.matched.is_empty() {
+            for (s, e, last_b) in
+                split_sorted_into_block_chunks(candidate_segs[seg_idx], &prep.matched, |x| x.0)
+            {
+                chunk_tasks.push((seg_idx, s, e, last_b));
+            }
+        }
+    }
+
+    if !chunk_tasks.is_empty() {
+        if n_unique <= 32 {
+            let ev_accs: Vec<FingerprintAcc> = antifraud_pool().install(|| {
+                chunk_tasks
+                    .par_iter()
+                    .try_fold(
+                        || {
+                            (
+                                EventSuperchunkScratch::new(),
+                                (0..n_unique)
+                                    .map(|_| FingerprintAcc::default())
+                                    .collect::<Vec<_>>(),
+                            )
+                        },
+                        |(mut scratch, mut accs), &(seg_idx, start, end, last_b)| -> Result<(EventSuperchunkScratch, Vec<FingerprintAcc>)> {
+                            let seg = candidate_segs[seg_idx];
+                            let slice = &seg_preps[seg_idx].matched[start..end];
+                            for_each_hand_events_in_chunk(
+                                seg,
+                                slice,
+                                last_b,
+                                &mut scratch,
+                                is_cancelled,
+                                |x| x.0,
+                                |item, hand, ev_slice| {
+                                    accumulate_hand_into_fingerprint_acc(
+                                        &mut accs[item.2],
+                                        hand,
+                                        &item.3,
+                                        ev_slice,
+                                    );
+                                },
+                            )?;
+                            Ok((scratch, accs))
+                        },
+                    )
+                    .map(|r| r.map(|(_, accs)| accs))
+                    .try_reduce(
+                        || {
+                            (0..n_unique)
+                                .map(|_| FingerprintAcc::default())
+                                .collect::<Vec<_>>()
+                        },
+                        |mut a, b| {
+                            for (dst, src) in a.iter_mut().zip(b) {
+                                dst.merge(src);
+                            }
+                            Ok(a)
+                        },
+                    )
+            })?;
+            for (dst, src) in merged_accs.iter_mut().zip(ev_accs) {
+                dst.merge(src);
+            }
+        } else {
+            let ev_map: HashMap<usize, FingerprintAcc> = antifraud_pool().install(|| {
+                chunk_tasks
+                    .par_iter()
+                    .try_fold(
+                        || (EventSuperchunkScratch::new(), HashMap::<usize, FingerprintAcc>::new()),
+                        |(mut scratch, mut accs), &(seg_idx, start, end, last_b)| -> Result<(EventSuperchunkScratch, HashMap<usize, FingerprintAcc>)> {
+                            let seg = candidate_segs[seg_idx];
+                            let slice = &seg_preps[seg_idx].matched[start..end];
+                            for_each_hand_events_in_chunk(
+                                seg,
+                                slice,
+                                last_b,
+                                &mut scratch,
+                                is_cancelled,
+                                |x| x.0,
+                                |item, hand, ev_slice| {
+                                    let part = accs.entry(item.2).or_default();
+                                    accumulate_hand_into_fingerprint_acc(
+                                        part,
+                                        hand,
+                                        &item.3,
+                                        ev_slice,
+                                    );
+                                },
+                            )?;
+                            Ok((scratch, accs))
+                        },
+                    )
+                    .map(|r| r.map(|(_, accs)| accs))
+                    .try_reduce(HashMap::new, |mut a, b| {
+                        for (k, v) in b {
+                            a.entry(k).or_default().merge(v);
+                        }
+                        Ok(a)
+                    })
+            })?;
+            for (slot_idx, acc) in ev_map {
+                merged_accs[slot_idx].merge(acc);
+            }
         }
     }
 
@@ -980,6 +1320,9 @@ fn accumulate_hand_into_fingerprint_acc(
         None
     };
 
+    let saw_postflop = (player.preflop_flags
+        & (pf_flags::SAW_FLOP | pf_flags::SAW_TURN | pf_flags::SAW_RIVER))
+        != 0;
     let mut pre_raises = 0u8;
     let mut pre_limpers = 0u8;
     let mut hero_pre_acted = false;
@@ -1011,14 +1354,19 @@ fn accumulate_hand_into_fingerprint_acc(
                     None
                 };
 
-                // Component 2: pre_ranges `[fold, call, raise]`
+                // Component 2: pre_ranges `[fold, call, raise]` (flat zero-SipHash array)
                 if let (Some(tag_i), Some(c169)) = (spot_idx, combo_opt) {
-                    let cell = fp.pre_ranges.entry((tag_i, pos_idx, c169)).or_insert([0; 3]);
-                    match act {
-                        ActionKind::Fold => cell[0] += 1,
-                        ActionKind::Call | ActionKind::Check => cell[1] += 1,
-                        ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => cell[2] += 1,
-                        _ => {}
+                    if (pos_idx as usize) < POS_TAG_COUNT {
+                        match act {
+                            ActionKind::Fold => fp.record_pre_range(tag_i, pos_idx, c169, 0),
+                            ActionKind::Call | ActionKind::Check => {
+                                fp.record_pre_range(tag_i, pos_idx, c169, 1)
+                            }
+                            ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn => {
+                                fp.record_pre_range(tag_i, pos_idx, c169, 2)
+                            }
+                            _ => {}
+                        }
                     }
                 }
 
@@ -1036,6 +1384,11 @@ fn accumulate_hand_into_fingerprint_acc(
                     }
                 }
                 hero_pre_acted = true;
+                if act == ActionKind::Fold
+                    || (!saw_postflop && (!hero_opened_pre || pre_raises >= 2))
+                {
+                    break;
+                }
             }
 
             match act {
@@ -1057,6 +1410,9 @@ fn accumulate_hand_into_fingerprint_acc(
                 _ => {}
             }
         } else {
+            if !saw_postflop {
+                break;
+            }
             // Postflop (Flop=1, Turn=2, River=3)
             let nb = street_bets[st_i];
             if is_hero {
@@ -1132,6 +1488,9 @@ fn accumulate_hand_into_fingerprint_acc(
                             _ => {}
                         }
                     }
+                }
+                if act == ActionKind::Fold {
+                    break;
                 }
             }
             if matches!(act, ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn) {
@@ -1896,6 +2255,290 @@ mod ws4_parity_tests {
             assert_eq!(got.post_sizes, single.post_sizes);
             assert_eq!(got.post_by_hand, single.post_by_hand);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws4_w25_fingerprint_zero_event_skip_and_flat_pre_ranges_parity() {
+        use pd_model::{
+            canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat, GameType,
+            HoleCards, RawEvent, RawParsedHand, RawSeat, Street,
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "pd_af_w25_sim_skip_flat_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        // Build hands covering:
+        // (a) HeroCards with hole cards folding RFI (tests flat `pre_ranges` + early break on Fold)
+        // (b) OppNoCards without hole cards folding preflop (`rec_needs_fingerprint_events == false`)
+        // (c) BB_WALK hand (everyone folds to BB -> `BB_WALK` zero-event skip)
+        let mk_fold_hand = |id: &str, ts: i64, sb_folds: bool| {
+            let mut events = vec![
+                RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::PostSb,
+                    amount: 5_000,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::PostBb,
+                    amount: 10_000,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+                // Seat 3 (BTN / OppNoCards) folds preflop without hole cards -> !VPIP && !SAW_FLOP!
+                RawEvent {
+                    actor_seat: 3,
+                    street: Street::Preflop,
+                    action: ActionKind::Fold,
+                    amount: 0,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                },
+            ];
+            let total_pot = if sb_folds {
+                events.push(RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Fold,
+                    amount: 0,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::UncalledReturn,
+                    amount: 5_000,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(RawEvent {
+                    actor_seat: 2,
+                    street: Street::Showdown,
+                    action: ActionKind::Collect,
+                    amount: 10_000,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                10_000
+            } else {
+                events.push(RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::Raise,
+                    amount: 25_000,
+                    is_raise_to: true,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(RawEvent {
+                    actor_seat: 2,
+                    street: Street::Preflop,
+                    action: ActionKind::Fold,
+                    amount: 0,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(RawEvent {
+                    actor_seat: 1,
+                    street: Street::Preflop,
+                    action: ActionKind::UncalledReturn,
+                    amount: 15_000,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                events.push(RawEvent {
+                    actor_seat: 1,
+                    street: Street::Showdown,
+                    action: ActionKind::Collect,
+                    amount: 20_000,
+                    is_raise_to: false,
+                    is_allin_marked: false,
+                    board_idx: 0,
+                    time_ms: 0,
+                    synthesized: false,
+                });
+                20_000
+            };
+
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: id.into(),
+                tournament_id: None,
+                table_name: "T_Skip".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 3,
+                button_seat: 3,
+                timestamp_utc: ts,
+                sb_units: 5_000,
+                bb_units: 10_000,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: Some(total_pot),
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Chips,
+                buyin_known: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "HeroCards".into(),
+                        starting_stack: 1_000_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::from_slice(&[
+                            Card::parse("Ah").unwrap(),
+                            Card::parse("Kh").unwrap(),
+                        ]),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "WalkBB".into(),
+                        starting_stack: 1_000_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::from_slice(&[
+                            Card::parse("7c").unwrap(),
+                            Card::parse("2d").unwrap(),
+                        ]),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 3,
+                        player_name: "OppNoCards".into(),
+                        starting_stack: 1_000_000,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events,
+                boards: BoardSet::EMPTY,
+                raw_text: format!("Hand #{id}"),
+            };
+            canonicalize_and_verify(raw, 1, 1).unwrap()
+        };
+
+        let mut hands = Vec::new();
+        for i in 0..20i64 {
+            hands.push(mk_fold_hand(
+                &format!("skip_{i}"),
+                1_756_000_000 + i * 60,
+                i % 2 == 0,
+            ));
+        }
+        db.ingest_hands("skip_test.txt", hands, vec![]).unwrap();
+
+        let id_hero = db
+            .resolve_player_id(Room::PokerStars, "HeroCards")
+            .unwrap()
+            .unwrap();
+        let id_bb = db
+            .resolve_player_id(Room::PokerStars, "WalkBB")
+            .unwrap()
+            .unwrap();
+        let id_opp = db
+            .resolve_player_id(Room::PokerStars, "OppNoCards")
+            .unwrap()
+            .unwrap();
+
+        let q = QueryFilter::new();
+        let batch = extract_fingerprints_batch(&db, &[id_hero, id_bb, id_opp], &q).unwrap();
+        for (got, &pid) in batch.iter().zip([id_hero, id_bb, id_opp].iter()) {
+            let single = extract_player_fingerprint(&db, pid, &q).unwrap();
+            assert_eq!(got.hands, single.hands);
+            assert_eq!(got.pre_stats, single.pre_stats);
+            assert_eq!(got.post_stats, single.post_stats);
+            assert_eq!(got.pre_ranges, single.pre_ranges);
+            assert_eq!(got.open_sizes, single.open_sizes);
+            assert_eq!(got.post_sizes, single.post_sizes);
+            assert_eq!(got.post_by_hand, single.post_by_hand);
+        }
+
+        // Verify exact flat `pre_ranges` counts:
+        // HeroCards (SB, AKs = combo 1): 10 RFI folds + 10 RFI raises => [10, 0, 10]!
+        let hero_fp = &batch[0];
+        assert_eq!(hero_fp.hands, 20);
+        assert_eq!(
+            hero_fp.pre_ranges.get("RFI:SB:1").map(Vec::as_slice),
+            Some([10u64, 0, 10].as_slice())
+        );
+        // WalkBB (BB, 72o): 10 walks (skipped!) + 10 DEF folds vs SB open!
+        let bb_fp = &batch[1];
+        assert_eq!(bb_fp.hands, 20);
+        let c72o = Card::matrix_169_index(Card::parse("7c").unwrap(), Card::parse("2d").unwrap())
+            .unwrap();
+        assert_eq!(
+            bb_fp
+                .pre_ranges
+                .get(&format!("DEF:BB:{c72o}"))
+                .map(Vec::as_slice),
+            Some([10u64, 0, 0].as_slice())
+        );
+        // OppNoCards (BTN, no hole cards, all folds): 20 hands, 0 pre_ranges/open_sizes/post_sizes!
+        let opp_fp = &batch[2];
+        assert_eq!(opp_fp.hands, 20);
+        assert!(opp_fp.pre_ranges.is_empty());
+        assert!(opp_fp.open_sizes.is_empty());
+        assert!(opp_fp.post_sizes.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

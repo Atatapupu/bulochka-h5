@@ -525,10 +525,9 @@ where
     let any_pool = prepared
         .iter()
         .any(|(subj, _)| subj.explicit_members().is_none());
-    let use_multi_subject = if any_pool || prepared.len() >= 4 {
+    let use_multi_subject = if any_pool || prepared.len() >= 16 {
         true
     } else {
-        let mut total_db_seats = 0u64;
         let mut unique_pids = std::collections::HashSet::new();
         for (subj, _) in prepared {
             if let Some(members) = subj.explicit_members() {
@@ -537,16 +536,26 @@ where
                 }
             }
         }
-        let mut est_seats = 0u64;
-        for seg in db.segments() {
-            total_db_seats = total_db_seats.saturating_add(seg.header().n_player_hands);
-            for &pid in &unique_pids {
-                if let Some(e) = seg.player_csr_entry(pid) {
-                    est_seats = est_seats.saturating_add(e.count as u64);
+        if unique_pids.len() >= 256 {
+            true
+        } else {
+            let has_tombstones = db.has_tombstoned_uploads();
+            let mut total_db_seats = 0u64;
+            let mut est_seats = 0u64;
+            for seg in db.segments() {
+                let hdr = seg.header();
+                if has_tombstones && hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+                    continue;
+                }
+                total_db_seats = total_db_seats.saturating_add(hdr.n_player_hands);
+                for &pid in &unique_pids {
+                    if let Some(e) = seg.player_csr_entry(pid) {
+                        est_seats = est_seats.saturating_add(e.count as u64);
+                    }
                 }
             }
+            total_db_seats == 0 || est_seats.saturating_mul(8) >= total_db_seats
         }
-        total_db_seats == 0 || est_seats.saturating_mul(8) >= total_db_seats
     };
 
     if use_multi_subject {
