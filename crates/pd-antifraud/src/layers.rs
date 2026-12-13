@@ -11,17 +11,21 @@
 //! - Strictly NO medians anywhere (only `HonestSummary`: n, sum, mean, min..max, std_dev).
 
 use crate::error::{AntiFraudError, Result};
-use crate::stats_math::HonestSummary;
-use pd_model::{Room, Street};
+use crate::stats_math::{antifraud_pool, HonestSummary};
+use pd_model::{pf_flags, PlayerHandRec, Room, Street};
 use pd_stats::{
-    default_registry, portrait_cubes_pack, ActionMask, CmpOp, DrilldownFilter, ExpressionStatDef,
-    HandSet, NumericField, PlainStatDef, PortraitCubesPack, PortraitGroup, Pred, QueryFilter,
-    StatEngine, StatRegistry, StatResult, StatScope, Subject,
+    default_registry, is_identity_value_expr, portrait_cubes_pack, ActionMask, CmpOp,
+    DrilldownFilter, ExpressionStatDef, HandSet, NumericField, PlainStatDef, PortraitCubesPack,
+    PortraitGroup, Pred, QueryFilter, StackBasis, StatDef, StatEngine, StatRegistry, StatResult,
+    StatScope, StatValueMode, Subject,
 };
-use pd_storage::Database;
+use pd_storage::{Database, SegmentReader};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const MTT_RIVSZ: [&str; 7] = [
     "BF_MTT_RIVSZ_0_25",
@@ -1259,7 +1263,9 @@ where
     };
     let empty_stats: HashMap<String, StatResult> = HashMap::new();
 
-    let mut rows: Vec<PlayerLayerVerdict> = Vec::with_capacity(candidates.len());
+    // Phase 1: Evaluate Reduce -> Prove -> Veto for all candidates in memory (sub-ms).
+    let mut evaluated = Vec::with_capacity(candidates.len());
+    let mut need_ev_pids: Vec<u64> = Vec::new();
     for (p, hc) in candidates {
         if is_cancelled() {
             return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
@@ -1267,42 +1273,26 @@ where
         let stats = batch_stats.get(&p.player_id).unwrap_or(&empty_stats);
         let values = extract_profile_values(&compiled, stats);
         let verdict = evaluate_layers(&values, &compiled.layers);
-
-        // Collect evidence hands for players passing reduce or all layers
-        let mut evidence_hand_uids = Vec::new();
         if max_ev > 0 && (verdict.passed_all_layers || verdict.reduce) {
-            if let Some(ev_stat) = evidence_stat_id {
-                match pd_stats::query_stat_hands_cancellable(
-                    db,
-                    reg,
-                    &Subject::player(p.player_id),
-                    query,
-                    ev_stat,
-                    HandSet::Action,
-                    None,
-                    &DrilldownFilter::none(),
-                    max_ev,
-                    0,
-                    is_cancelled,
-                ) {
-                    Ok(dd) => {
-                        evidence_hand_uids = dd.hands.into_iter().map(|e| e.hand_uid).collect();
-                    }
-                    Err(pd_stats::StatsError::Cancelled) => {
-                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-                    }
-                    Err(_) => {}
-                }
-            }
-            if is_cancelled() {
-                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
-            }
-            if evidence_hand_uids.is_empty() {
-                evidence_hand_uids =
-                    crate::behavioral::collect_player_sample_uids_ephemeral(db, p.player_id, max_ev);
-            }
+            need_ev_pids.push(p.player_id);
         }
+        evaluated.push((p, hc, values, verdict));
+    }
 
+    // Phase 2: Collect bounded evidence hands for ALL passed players in ONE parallel batched pass!
+    let mut evidence_by_player = collect_profile_evidence_batch(
+        db,
+        reg,
+        query,
+        evidence_stat_id,
+        &need_ev_pids,
+        max_ev,
+        is_cancelled,
+    )?;
+
+    let mut rows: Vec<PlayerLayerVerdict> = Vec::with_capacity(evaluated.len());
+    for (p, hc, values, verdict) in evaluated {
+        let evidence_hand_uids = evidence_by_player.remove(&p.player_id).unwrap_or_default();
         let mark_entry = marks_map.get(&(p.room_id, p.name.to_lowercase()));
         rows.push(PlayerLayerVerdict {
             player_id: p.player_id,
@@ -1370,6 +1360,400 @@ where
         passed_axis_summaries,
         rows,
     })
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum FastEvidenceKind {
+    AllHands,
+    Vpip,
+    Pfr,
+}
+
+impl FastEvidenceKind {
+    #[inline]
+    fn req_pf_flags(self) -> u64 {
+        match self {
+            Self::AllHands => 0,
+            Self::Vpip => pf_flags::VPIP,
+            Self::Pfr => pf_flags::PFR,
+        }
+    }
+
+    #[inline]
+    fn matches_rec(self, hand: &pd_model::HandRec, rec: &PlayerHandRec) -> bool {
+        match self {
+            Self::AllHands => true,
+            Self::Vpip => {
+                rec.seat_idx < 16
+                    && hand.event_count > 0
+                    && (rec.preflop_flags & pf_flags::VPIP) != 0
+            }
+            Self::Pfr => {
+                rec.seat_idx < 16
+                    && hand.event_count > 0
+                    && (rec.preflop_flags & pf_flags::PFR) != 0
+            }
+        }
+    }
+}
+
+/// Detect whether `ev_stat` for `HandSet::Action` is provably 100% equivalent to an O(1)
+/// `PlayerHandRec.preflop_flags` check without event decompression.
+fn detect_fast_evidence_kind(
+    reg: &StatRegistry,
+    query: &QueryFilter,
+    ev_stat: &str,
+) -> Option<FastEvidenceKind> {
+    if query
+        .stack_filters
+        .iter()
+        .any(|sf| !matches!(sf.basis, StackBasis::StartingOwnStack))
+    {
+        return None;
+    }
+    let deps = reg.resolve_plain_dependencies(ev_stat).ok()?;
+    if deps.len() != 1 {
+        return None;
+    }
+    if matches!(reg.get(ev_stat), Some(StatDef::Expression(_)))
+        && !is_identity_value_expr(ev_stat, reg)
+    {
+        return None;
+    }
+    let def = reg.get_plain(&deps[0])?;
+    if def.scope != StatScope::Hand || def.filter.is_some() {
+        return None;
+    }
+    match (&def.value_mode, &def.opp, &def.act) {
+        (StatValueMode::Count | StatValueMode::Frequency, Pred::True, Pred::True) => {
+            Some(FastEvidenceKind::AllHands)
+        }
+        (StatValueMode::Frequency, Pred::ActedPre, Pred::Vpip) => Some(FastEvidenceKind::Vpip),
+        (StatValueMode::Frequency, Pred::ActedPre, Pred::Pfr) => Some(FastEvidenceKind::Pfr),
+        _ => None,
+    }
+}
+
+#[inline]
+fn prune_top_k_evidence(v: &mut Vec<(i64, u64, u8)>, max_ev: usize) {
+    if v.len() > 1 {
+        v.sort_unstable_by_key(|&(ts, uid, seat)| (Reverse(ts), Reverse(uid), seat));
+        v.dedup_by_key(|&mut (_, uid, seat)| (uid, seat));
+    }
+    if v.len() > max_ev {
+        v.truncate(max_ev);
+    }
+}
+
+/// Collect bounded evidence hand UIDs for ALL passed players simultaneously with 100% exact parity
+/// with serial `query_stat_hands_cancellable(..., HandSet::Action, None, &DrilldownFilter::none(), max_ev, 0)`
+/// + `collect_player_sample_uids_ephemeral` fallback.
+fn collect_profile_evidence_batch<F: Fn() -> bool + Sync>(
+    db: &Database,
+    reg: &StatRegistry,
+    query: &QueryFilter,
+    evidence_stat_id: Option<&str>,
+    need_ev_pids: &[u64],
+    max_ev: usize,
+    is_cancelled: &F,
+) -> Result<HashMap<u64, Vec<u64>>> {
+    if max_ev == 0 || need_ev_pids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if is_cancelled() {
+        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+    }
+
+    let Some(ev_stat) = evidence_stat_id else {
+        return crate::behavioral::collect_player_sample_uids_batch_ephemeral(
+            db,
+            need_ev_pids,
+            max_ev,
+            is_cancelled,
+        );
+    };
+
+    // Non-identity / multi-dependency expressions always return empty from `query_stat_hands`.
+    let is_empty_expr = match reg.resolve_plain_dependencies(ev_stat) {
+        Ok(deps) => {
+            matches!(reg.get(ev_stat), Some(StatDef::Expression(_)))
+                && (deps.len() > 1 || !is_identity_value_expr(ev_stat, reg))
+        }
+        Err(_) => true,
+    };
+    if is_empty_expr {
+        return crate::behavioral::collect_player_sample_uids_batch_ephemeral(
+            db,
+            need_ev_pids,
+            max_ev,
+            is_cancelled,
+        );
+    }
+
+    let mut out: HashMap<u64, Vec<u64>> = HashMap::with_capacity(need_ev_pids.len());
+
+    if let Some(fast_kind) = detect_fast_evidence_kind(reg, query, ev_stat) {
+        // Single-pass newest-first wave parallel scan over `player_hands.zst` (0 event decompression!).
+        let compiled = query.compile(&Subject::AllPlayers);
+        let overlays = db.card_overlay_view();
+        let has_overlays = db.has_overlays();
+        let req_pf = fast_kind.req_pf_flags();
+
+        let mut seg_refs: Vec<&SegmentReader> = db
+            .segments()
+            .iter()
+            .filter(|seg| {
+                let hdr = seg.header();
+                if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+                    return false;
+                }
+                compiled.segment_may_match(hdr)
+            })
+            .collect();
+        // Match `drilldown.rs` exact newest-first ordering so top-K cutoffs are provably exact.
+        seg_refs.sort_unstable_by_key(|s| {
+            let h = s.header();
+            (Reverse(h.max_timestamp_utc), Reverse(h.segment_id))
+        });
+
+        // `remaining`: player_id -> optional minimum timestamp cutoff (exact kth timestamp so far).
+        let mut remaining: HashMap<u64, Option<i64>> = need_ev_pids
+            .iter()
+            .map(|&pid| (pid, None))
+            .collect();
+        let mut top_by_player: HashMap<u64, Vec<(i64, u64, u8)>> =
+            HashMap::with_capacity(need_ev_pids.len());
+
+        const WAVE_SEGS: usize = 12;
+        let mut wave_start = 0usize;
+        while wave_start < seg_refs.len() && !remaining.is_empty() {
+            if is_cancelled() {
+                return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+            }
+            let wave_end = (wave_start + WAVE_SEGS).min(seg_refs.len());
+            let wave = &seg_refs[wave_start..wave_end];
+
+            let small_members: Option<Vec<(u64, Option<i64>, Option<i64>)>> =
+                if remaining.len() <= 32 {
+                    let mut v: Vec<(u64, Option<i64>, Option<i64>)> =
+                        remaining.keys().map(|&pid| (pid, None, None)).collect();
+                    v.sort_unstable_by_key(|x| x.0);
+                    Some(v)
+                } else {
+                    None
+                };
+
+            let wave_parts: Vec<HashMap<u64, Vec<(i64, u64, u8)>>> = antifraud_pool().install(|| {
+                wave.par_iter()
+                    .map(|seg| -> Result<HashMap<u64, Vec<(i64, u64, u8)>>> {
+                        if is_cancelled() {
+                            return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                        }
+                        let mut local: HashMap<u64, Vec<(i64, u64, u8)>> = HashMap::new();
+                        let hands = seg.hands();
+                        if hands.is_empty() {
+                            return Ok(local);
+                        }
+                        let cancel_flag = AtomicBool::new(false);
+                        let mut push_match = |mut rec: PlayerHandRec| {
+                            let Some(&cutoff_opt) = remaining.get(&rec.player_id) else {
+                                return;
+                            };
+                            if db.is_upload_tombstoned(rec.upload_id) {
+                                return;
+                            }
+                            let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                return;
+                            };
+                            if db.is_upload_tombstoned(hand.upload_id) {
+                                return;
+                            }
+                            if let Some(c_ts) = cutoff_opt {
+                                if hand.timestamp_utc < c_ts {
+                                    return;
+                                }
+                            }
+                            if !fast_kind.matches_rec(hand, &rec) {
+                                return;
+                            }
+                            if has_overlays {
+                                overlays.apply(&mut rec);
+                            }
+                            if !compiled.matches_hand(hand, &rec) {
+                                return;
+                            }
+                            let v = local.entry(rec.player_id).or_default();
+                            v.push((hand.timestamp_utc, hand.hand_uid, rec.seat_idx));
+                            if v.len() >= max_ev.saturating_mul(4).max(32) {
+                                prune_top_k_evidence(v, max_ev);
+                            }
+                        };
+
+                        if let Some(ref members) = small_members {
+                            let recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                members,
+                                req_pf,
+                                false,
+                                Some(&cancel_flag),
+                                |rec, _, _| {
+                                    if db.is_upload_tombstoned(rec.upload_id) {
+                                        return false;
+                                    }
+                                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                        return false;
+                                    };
+                                    !db.is_upload_tombstoned(hand.upload_id)
+                                        && fast_kind.matches_rec(hand, rec)
+                                },
+                            )?;
+                            for rec in recs {
+                                push_match(rec);
+                            }
+                        } else {
+                            let mut cancelled = false;
+                            let mut ph_blk_buf: Vec<PlayerHandRec> = Vec::new();
+                            let mut ph_comp_buf: Vec<u8> = Vec::new();
+                            let bulk_res = seg.for_each_player_block_bulk_cancellable(
+                                Some(&cancel_flag),
+                                &mut ph_blk_buf,
+                                &mut ph_comp_buf,
+                                |blk| {
+                                    if cancelled {
+                                        return;
+                                    }
+                                    if is_cancelled() {
+                                        cancel_flag.store(true, Ordering::Relaxed);
+                                        cancelled = true;
+                                        return;
+                                    }
+                                    for rec in blk {
+                                        if (rec.preflop_flags & req_pf) != req_pf {
+                                            continue;
+                                        }
+                                        if !remaining.contains_key(&rec.player_id) {
+                                            continue;
+                                        }
+                                        push_match(*rec);
+                                    }
+                                },
+                            );
+                            if cancelled
+                                || matches!(bulk_res, Err(pd_storage::StorageError::Cancelled))
+                            {
+                                return Err(AntiFraudError::Stats(
+                                    pd_stats::StatsError::Cancelled,
+                                ));
+                            }
+                            bulk_res?;
+                        }
+
+                        for v in local.values_mut() {
+                            prune_top_k_evidence(v, max_ev);
+                        }
+                        Ok(local)
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })?;
+
+            for part in wave_parts {
+                for (pid, mut entries) in part {
+                    let dst = top_by_player.entry(pid).or_default();
+                    dst.append(&mut entries);
+                }
+            }
+
+            let next_wave_max_ts = seg_refs
+                .get(wave_end)
+                .map(|s| s.header().max_timestamp_utc);
+
+            // Consolidate top-K per touched player and drop players provably finished before next wave.
+            let mut finished_pids: Vec<u64> = Vec::new();
+            for (&pid, cutoff_slot) in remaining.iter_mut() {
+                if let Some(dst) = top_by_player.get_mut(&pid) {
+                    prune_top_k_evidence(dst, max_ev);
+                    if dst.len() >= max_ev {
+                        let kth_ts = dst[max_ev - 1].0;
+                        *cutoff_slot = Some(cutoff_slot.map_or(kth_ts, |cur| cur.max(kth_ts)));
+                        if let Some(next_ts) = next_wave_max_ts {
+                            if kth_ts > next_ts {
+                                finished_pids.push(pid);
+                            }
+                        }
+                    }
+                }
+            }
+            for pid in finished_pids {
+                remaining.remove(&pid);
+            }
+
+            wave_start = wave_end;
+        }
+
+        for (pid, mut entries) in top_by_player {
+            prune_top_k_evidence(&mut entries, max_ev);
+            if !entries.is_empty() {
+                out.insert(pid, entries.into_iter().map(|(_, uid, _)| uid).collect());
+            }
+        }
+    } else {
+        // General plain stat: parallelize across passed players on `antifraud_pool()`.
+        let per_player: Vec<(u64, Vec<u64>)> = antifraud_pool().install(|| {
+            need_ev_pids
+                .par_iter()
+                .map(|&pid| -> Result<(u64, Vec<u64>)> {
+                    if is_cancelled() {
+                        return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
+                    }
+                    match pd_stats::query_stat_hands_cancellable(
+                        db,
+                        reg,
+                        &Subject::player(pid),
+                        query,
+                        ev_stat,
+                        HandSet::Action,
+                        None,
+                        &DrilldownFilter::none(),
+                        max_ev,
+                        0,
+                        is_cancelled,
+                    ) {
+                        Ok(dd) => Ok((pid, dd.hands.into_iter().map(|e| e.hand_uid).collect())),
+                        Err(pd_stats::StatsError::Cancelled) => {
+                            Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled))
+                        }
+                        Err(_) => Ok((pid, Vec::new())),
+                    }
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        for (pid, uids) in per_player {
+            if !uids.is_empty() {
+                out.insert(pid, uids);
+            }
+        }
+    }
+
+    // Batched fallback for any passed players whose evidence stat returned 0 hands.
+    let missing_pids: Vec<u64> = need_ev_pids
+        .iter()
+        .copied()
+        .filter(|pid| out.get(pid).is_none_or(Vec::is_empty))
+        .collect();
+    if !missing_pids.is_empty() {
+        let fallback = crate::behavioral::collect_player_sample_uids_batch_ephemeral(
+            db,
+            &missing_pids,
+            max_ev,
+            is_cancelled,
+        )?;
+        for (pid, uids) in fallback {
+            if !uids.is_empty() {
+                out.insert(pid, uids);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Evaluate all 94 `portrait-cubes` HUD axes for a single player (honest raw `actions/opps/pct`).
@@ -1476,4 +1860,212 @@ pub fn evaluate_player_portrait_with_pack_cancellable<F: Fn() -> bool + Sync>(
         human_mark: mark.as_ref().map(|m| m.mark.clone()),
         human_note: mark.map(|m| m.note).filter(|n| !n.is_empty()),
     })
+}
+
+#[cfg(test)]
+mod ws4_parity_tests {
+    use super::*;
+    use pd_model::{
+        canonicalize_and_verify, ActionKind, BoardSet, Currency, GameFormat, GameType, HoleCards,
+        RawEvent, RawParsedHand, RawSeat, UNIT_SCALE,
+    };
+
+    fn mk_hand(hid: &str, ts: i64, p1: &str, p2: &str, p1_raise: bool) -> pd_model::CanonicalHand {
+        let bb = 100 * UNIT_SCALE;
+        let seats = vec![
+            RawSeat {
+                seat_no: 1,
+                player_name: p1.to_string(),
+                starting_stack: 100 * bb,
+                bounty: 0,
+                is_hero: true,
+                is_sitting_out: false,
+                hole_cards: HoleCards::parse_tokens("As Ks"),
+                showed_hand: false,
+                mucked_hand: false,
+            },
+            RawSeat {
+                seat_no: 2,
+                player_name: p2.to_string(),
+                starting_stack: 100 * bb,
+                bounty: 0,
+                is_hero: false,
+                is_sitting_out: false,
+                hole_cards: HoleCards::EMPTY,
+                showed_hand: false,
+                mucked_hand: false,
+            },
+        ];
+        let mut events = vec![
+            RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+            RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+        ];
+        if p1_raise {
+            events.push(RawEvent {
+                actor_seat: 1,
+                street: Street::Preflop,
+                action: ActionKind::Raise,
+                amount: 3 * bb,
+                is_raise_to: true,
+                is_allin_marked: false,
+                board_idx: 0,
+                time_ms: 0,
+                synthesized: false,
+            });
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0));
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 2 * bb));
+            events.push(RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 2 * bb));
+        } else {
+            events.push(RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0));
+            events.push(RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, bb / 2));
+            events.push(RawEvent::simple(2, Street::Showdown, ActionKind::Collect, bb));
+        }
+        let raw = RawParsedHand {
+            room: Room::PokerStars,
+            room_hand_id: hid.to_string(),
+            tournament_id: None,
+            table_name: "L1".to_string(),
+            game_type: GameType::Nlh,
+            format: GameFormat::Cash,
+            currency: Currency::Usd,
+            table_max: 2,
+            button_seat: 1,
+            timestamp_utc: ts,
+            sb_units: bb / 2,
+            bb_units: bb,
+            ante_units: 0,
+            straddle_units: 0,
+            buyin_cents: 0,
+            bounty_pool_cents: 0,
+            buyin_currency: Currency::Usd,
+            buyin_known: false,
+            tournament_level: 0,
+            rake_units: 0,
+            splash_fee_units: 0,
+            splash_dropped_units: 0,
+            jackpot_units: 0,
+            cashout_fee_units: 0,
+            total_pot_reported: None,
+            is_rit: false,
+            is_two_boards: false,
+            is_bomb_pot: false,
+            fixed_short_bb: false,
+            seats,
+            events,
+            boards: BoardSet::EMPTY,
+            raw_text: format!("Hand #{hid}"),
+        };
+        canonicalize_and_verify(raw, 1, 1).unwrap()
+    }
+
+    #[test]
+    fn ws4_run_profile_batched_evidence_matches_serial_drilldown_exact() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_af_ws4_layers_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        // Ingest 3 segments with overlapping & tied timestamps across 4 players
+        for seg_idx in 0..3i64 {
+            let mut batch = Vec::new();
+            for i in 0..12i64 {
+                let p1 = if i % 2 == 0 { "Alice" } else { "Bob" };
+                let p2 = if i % 3 == 0 { "Carol" } else { "Dave" };
+                // Intentionally introduce timestamp ties & slight segment overlap
+                let ts = 1_750_000_000 + seg_idx * 500 + (i / 2) * 100;
+                batch.push(mk_hand(
+                    &format!("l_{seg_idx}_{i}"),
+                    ts,
+                    p1,
+                    p2,
+                    i % 3 != 0,
+                ));
+            }
+            db.ingest_hands(&format!("s{seg_idx}.txt"), batch, vec![]).unwrap();
+        }
+
+        let reg = antifraud_registry();
+        let prof = builtin_profiles().into_iter().next().unwrap(); // pd-core-screen (ev_stat = "VPIP")
+        let opts = RunProfileOptions {
+            min_hands: Some(1),
+            max_evidence_hands: 5,
+            ..Default::default()
+        };
+        let rep = run_profile(&db, &prof, Some(&reg), &opts).unwrap();
+        assert!(!rep.rows.is_empty());
+
+        for row in &rep.rows {
+            if !(row.passed_all_layers || row.reduce) {
+                assert!(row.evidence_hand_uids.is_empty());
+                continue;
+            }
+            let mut expected: Vec<u64> = pd_stats::query_stat_hands(
+                &db,
+                &reg,
+                &Subject::player(row.player_id),
+                &opts.query,
+                "VPIP",
+                HandSet::Action,
+                None,
+                &DrilldownFilter::none(),
+                opts.max_evidence_hands,
+                0,
+            )
+            .map(|dd| dd.hands.into_iter().map(|e| e.hand_uid).collect())
+            .unwrap_or_default();
+            if expected.is_empty() {
+                expected = crate::behavioral::collect_player_sample_uids_ephemeral(
+                    &db,
+                    row.player_id,
+                    opts.max_evidence_hands,
+                );
+            }
+            assert_eq!(
+                row.evidence_hand_uids, expected,
+                "evidence mismatch for player {}",
+                row.player_name
+            );
+        }
+
+        // Also verify PFR fast-path directly against serial query_stat_hands
+        let all_pids: Vec<u64> = rep.rows.iter().map(|r| r.player_id).collect();
+        let pfr_batch = collect_profile_evidence_batch(
+            &db,
+            &reg,
+            &opts.query,
+            Some("PFR"),
+            &all_pids,
+            5,
+            &|| false,
+        )
+        .unwrap();
+        for &pid in &all_pids {
+            let mut exp: Vec<u64> = pd_stats::query_stat_hands(
+                &db,
+                &reg,
+                &Subject::player(pid),
+                &opts.query,
+                "PFR",
+                HandSet::Action,
+                None,
+                &DrilldownFilter::none(),
+                5,
+                0,
+            )
+            .map(|dd| dd.hands.into_iter().map(|e| e.hand_uid).collect())
+            .unwrap_or_default();
+            if exp.is_empty() {
+                exp = crate::behavioral::collect_player_sample_uids_ephemeral(&db, pid, 5);
+            }
+            assert_eq!(pfr_batch.get(&pid).cloned().unwrap_or_default(), exp);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

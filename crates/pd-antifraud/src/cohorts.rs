@@ -92,6 +92,36 @@ impl CohortRule {
         }
     }
 
+    /// Returns `true` if any node in this rule tree references `MarkIn`.
+    fn uses_marks(&self) -> bool {
+        match self {
+            Self::MarkIn { .. } => true,
+            Self::All { rules } | Self::Any { rules } => rules.iter().any(Self::uses_marks),
+            Self::Not { rule } => rule.uses_marks(),
+            Self::Hands { .. } | Self::Stat { .. } | Self::RoomIn { .. } => false,
+        }
+    }
+
+    /// Extract a conservative top-level allowed room set from `RoomIn` / `All` nodes for O(1) pruning.
+    fn top_level_allowed_rooms(&self) -> Option<HashSet<Room>> {
+        match self {
+            Self::RoomIn { rooms } => Some(rooms.iter().copied().collect()),
+            Self::All { rules } => {
+                let mut acc: Option<HashSet<Room>> = None;
+                for r in rules {
+                    if let Some(sub) = r.top_level_allowed_rooms() {
+                        acc = Some(match acc {
+                            None => sub,
+                            Some(cur) => cur.intersection(&sub).copied().collect(),
+                        });
+                    }
+                }
+                acc
+            }
+            _ => None,
+        }
+    }
+
     fn eval(
         &self,
         hands: u64,
@@ -496,19 +526,28 @@ where
     let stat_ids: Vec<&str> = stat_ids_owned.iter().map(String::as_str).collect();
 
     let min_hands_floor = rule.min_hands_lower_bound();
+    let allowed_rooms = rule.top_level_allowed_rooms();
     let all_players = db.list_players(None, None, 1_000_000, 0)?;
     let players_scanned = all_players.len() as u64;
 
-    let marks_list = db.list_player_marks(None)?;
-    let marks_map: HashMap<(u8, String), String> = marks_list
-        .into_iter()
-        .map(|m| ((m.room_id, m.player_name.to_lowercase()), m.mark))
-        .collect();
+    let marks_map: HashMap<(u8, String), String> = if rule.uses_marks() {
+        db.list_player_marks(None)?
+            .into_iter()
+            .map(|m| ((m.room_id, m.player_name.to_lowercase()), m.mark))
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
-    // Pre-filter on O(1) hand count floor before entering StatVM
+    // Pre-filter on O(1) hand count floor and top-level room constraints before entering StatVM
     let pre_candidates: Vec<_> = all_players
         .into_iter()
         .filter_map(|p| {
+            if let Some(ref rooms) = allowed_rooms {
+                if !rooms.contains(&Room::from_u8(p.room_id)) {
+                    return None;
+                }
+            }
             let hc = db.player_hand_count(p.player_id);
             if hc >= min_hands_floor {
                 Some((p, hc))
