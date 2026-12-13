@@ -1778,6 +1778,8 @@ dependencies = [
 name = "pd-stats"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "memmap2",
  "pd-equity",
  "pd-model",
  "pd-storage",
