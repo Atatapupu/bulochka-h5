@@ -1493,26 +1493,46 @@ where
                 })
                 .collect();
 
-            let wave_sz = if exact_top_k { 4 } else { live_segs.len().max(1) };
-            for wave in live_segs.chunks(wave_sz) {
+            // Probe newest segment(s) ONE AT A TIME when `exact_top_k` is true (saturating all
+            // CPU cores inside that segment via parallel player decompression + superchunk blocks)
+            // to establish a tight `(ts, hand_uid)` top-K cutoff before pruning all older segments
+            // with `max_timestamp_utc < cut_ts` and launching multi-segment parallel waves.
+            let mut players_buf_reuse: Vec<PlayerHandRec> = Vec::new();
+            let mut seg_cursor = 0usize;
+            while seg_cursor < live_segs.len() {
                 if poll_cancel(&cancel_flag, is_cancelled) {
                     return Err(StatsError::Cancelled);
                 }
                 let wave_cut = if exact_top_k { cutoff_ts_uid } else { None };
                 if let Some((cut_ts, _)) = wave_cut {
-                    if wave[0].header().max_timestamp_utc < cut_ts {
+                    if live_segs[seg_cursor].header().max_timestamp_utc < cut_ts {
                         pruned_any = true;
                         break;
                     }
                 }
+                let wave_len = if !exact_top_k {
+                    live_segs.len() - seg_cursor
+                } else if seg_cursor == 0 || (cutoff_ts_uid.is_none() && seg_cursor < 2) {
+                    1
+                } else if let Some((cut_ts, _)) = cutoff_ts_uid {
+                    let mut eligible_rem = 0usize;
+                    while seg_cursor + eligible_rem < live_segs.len()
+                        && live_segs[seg_cursor + eligible_rem].header().max_timestamp_utc >= cut_ts
+                    {
+                        eligible_rem += 1;
+                    }
+                    if eligible_rem == 0 {
+                        pruned_any = true;
+                        break;
+                    }
+                    eligible_rem.min(4)
+                } else {
+                    (live_segs.len() - seg_cursor).min(4)
+                };
+                let wave = &live_segs[seg_cursor..seg_cursor + wave_len];
+                seg_cursor += wave_len;
                 let (wave_entries, wave_pruned): (Vec<DrilldownEntry>, bool) = if wave.len() == 1 {
                     let seg = wave[0];
-                    if let Some((cut_ts, _)) = wave_cut {
-                        if seg.header().max_timestamp_utc < cut_ts {
-                            pruned_any = true;
-                            break;
-                        }
-                    }
                     let hdr = seg.header();
                     let seg_id = hdr.segment_id;
                     let hands = seg.hands();
@@ -1521,20 +1541,17 @@ where
                         if n_blocks == 0 {
                             (Vec::new(), false)
                         } else {
-                            let mut players_buf = Vec::new();
-                            let mut blk_buf = Vec::new();
-                            let mut raw_buf = Vec::new();
-                            let players_len = read_all_player_hands_bulk_into(
-                                seg,
+                            let players_len = seg.read_all_player_hands_into_cancellable(
                                 Some(&cancel_flag),
-                                &mut blk_buf,
-                                &mut raw_buf,
-                                &mut players_buf,
+                                &mut players_buf_reuse,
                             )?;
-                            let players_slice = &players_buf[..players_len];
+                            let players_slice = &players_buf_reuse[..players_len];
                             let is_v2 = seg.is_v2();
+                            let n_threads = stats_pool().current_num_threads().max(1);
+                            let chunk_blocks = (n_blocks / (n_threads * 2))
+                                .clamp(4, POOL_EVENT_SUPERCHUNK_BLOCKS);
                             let super_starts: Vec<usize> =
-                                (0..n_blocks).step_by(POOL_EVENT_SUPERCHUNK_BLOCKS).collect();
+                                (0..n_blocks).step_by(chunk_blocks).collect();
                             stats_pool().install(|| {
                                 super_starts
                                     .par_iter()
@@ -1566,8 +1583,7 @@ where
                                             if poll_cancel(&cancel_flag, is_cancelled) {
                                                 return Err(StatsError::Cancelled);
                                             }
-                                            let end_limit = (s_blk + POOL_EVENT_SUPERCHUNK_BLOCKS)
-                                                .min(n_blocks);
+                                            let end_limit = (s_blk + chunk_blocks).min(n_blocks);
                                             let super_opt = if is_v2 {
                                                 seg.read_event_superchunk_raw(
                                                     s_blk,
@@ -3461,6 +3477,204 @@ mod tests {
             "mixing HANDS with CBET_FLOP in pool batch must not clobber multi.scratch"
         );
         assert_eq!(mixed["CBET_FLOP"].len(), 1);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws3_d04_pool_exact_top_k_probes_newest_segment_and_matches_full_scan() {
+        use crate::{canonical_pack, query_stat_hands, HandSet, QueryFilter, Subject};
+        use pd_model::{
+            canonicalize_and_verify, ActionKind, BoardSet, Card, Currency, GameFormat, GameType,
+            HoleCards, RawEvent, RawParsedHand, RawSeat, Room, Street, UNIT_SCALE,
+        };
+        use pd_storage::Database;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pd_stats_ws3_d04_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let bb = 100 * UNIT_SCALE;
+
+        let mk_cbet = |idx: i64, ts: i64| {
+            let mut bs = BoardSet::EMPTY;
+            bs.boards[0][0] = Card::parse("As").unwrap();
+            bs.boards[0][1] = Card::parse("7d").unwrap();
+            bs.boards[0][2] = Card::parse("2c").unwrap();
+            bs.lens[0] = 3;
+            let raw = RawParsedHand {
+                room: Room::PokerStars,
+                room_hand_id: format!("D04_{idx}"),
+                tournament_id: None,
+                table_name: "D04T".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Cash,
+                currency: Currency::Usd,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: ts,
+                sb_units: bb / 2,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 0,
+                bounty_pool_cents: 0,
+                buyin_currency: Currency::Usd,
+                buyin_known: false,
+                tournament_level: 0,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                fixed_short_bb: false,
+                seats: vec![
+                    RawSeat {
+                        seat_no: 1,
+                        player_name: "BtnHero".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::parse_tokens("Ah Kd"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    RawSeat {
+                        seat_no: 2,
+                        player_name: "BbVill".into(),
+                        starting_stack: 100 * bb,
+                        bounty: 0,
+                        hole_cards: HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, bb / 2),
+                    RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, bb),
+                    RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::Raise,
+                        amount: 3 * bb,
+                        is_raise_to: true,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: false,
+                    },
+                    RawEvent::simple(2, Street::Preflop, ActionKind::Call, 2 * bb),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Check, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::Bet, 2 * bb),
+                    RawEvent::simple(2, Street::Flop, ActionKind::Fold, 0),
+                    RawEvent::simple(1, Street::Flop, ActionKind::UncalledReturn, 2 * bb),
+                    RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 6 * bb),
+                ],
+                boards: bs,
+                raw_text: format!("D04 #{idx}"),
+            };
+            canonicalize_and_verify(raw, 1, idx as u32).unwrap()
+        };
+
+        // 4 older non-overlapping segments + 1 newest segment with 520 CBET_FLOP hits (> k_target=500)
+        // so probing segment 0 alone establishes cutoff_ts_uid and prunes all 4 older segments!
+        let mut seq = 0i64;
+        for seg_i in 0..4i64 {
+            let base_ts = 1_760_000_000 + seg_i * 100_000;
+            let hs: Vec<_> = (0..10i64)
+                .map(|j| {
+                    seq += 1;
+                    mk_cbet(seq, base_ts + j * 10)
+                })
+                .collect();
+            db.ingest_hands(&format!("old_{seg_i}.txt"), hs, vec![])
+                .unwrap();
+        }
+        let newest_base = 1_761_000_000i64;
+        let newest_hs: Vec<_> = (0..520i64)
+            .map(|j| {
+                seq += 1;
+                mk_cbet(seq, newest_base + j * 10)
+            })
+            .collect();
+        db.ingest_hands("newest.txt", newest_hs, vec![]).unwrap();
+
+        let reg = canonical_pack();
+        let qf = QueryFilter::default();
+        let df = DrilldownFilter::default();
+
+        let full = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &df,
+            0,
+            0,
+        )
+        .unwrap();
+        assert!(!full.total_is_lower_bound);
+        assert_eq!(full.total_count, 560);
+
+        let p0 = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &df,
+            50,
+            0,
+        )
+        .unwrap();
+        let p1 = query_stat_hands(
+            &db,
+            &reg,
+            &Subject::AllPlayers,
+            &qf,
+            "CBET_FLOP",
+            HandSet::Action,
+            None,
+            &df,
+            50,
+            50,
+        )
+        .unwrap();
+        assert!(
+            p0.total_is_lower_bound,
+            "older non-overlapping segments must be pruned once newest segment fills k_target=500"
+        );
+        assert_eq!(
+            p0.total_count, 520,
+            "only newest segment (520 hits) should be scanned before pruning older segments"
+        );
+        assert_eq!(
+            serde_json::to_value(&p0.hands).unwrap(),
+            serde_json::to_value(&full.hands[0..50]).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&p1.hands).unwrap(),
+            serde_json::to_value(&full.hands[50..100]).unwrap()
+        );
 
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
