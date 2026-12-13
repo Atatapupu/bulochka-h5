@@ -1824,8 +1824,14 @@ impl SegmentReader {
         let meta = match fs::metadata(&path) {
             Ok(m) if m.is_file() && m.len() > 0 => m,
             _ => {
-                if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
-                    guard.remove(filename);
+                if self
+                    .cached_sidecar_mmaps
+                    .read()
+                    .is_ok_and(|g| g.contains_key(filename))
+                {
+                    if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
+                        guard.remove(filename);
+                    }
                 }
                 return None;
             }
@@ -1848,8 +1854,14 @@ impl SegmentReader {
         // above prevents reading past truncated files if replaced externally.
         let mmap = unsafe { Mmap::map(&file).ok()? };
         if !validate(&mmap) {
-            if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
-                guard.remove(filename);
+            if self
+                .cached_sidecar_mmaps
+                .read()
+                .is_ok_and(|g| g.contains_key(filename))
+            {
+                if let Ok(mut guard) = self.cached_sidecar_mmaps.write() {
+                    guard.remove(filename);
+                }
             }
             return None;
         }
