@@ -29,6 +29,7 @@ pub use dedup::{
     DedupStore, HandLocation, UNKNOWN_EXPOSED_MASK,
 };
 pub use error::{Result, StorageError};
+pub use memmap2::Mmap;
 pub use fast_index::{
     read_sidecar_header, FastIndexBuildReport, HandSeatsHotView, HAND_SEATS_HOT_FILENAME,
     HAND_SEATS_HOT_MAGIC, HAND_SEATS_HOT_VERSION, SEATS_FLAG_HAS_BOUNTY, SEATS_FLAG_HAS_RAKE,

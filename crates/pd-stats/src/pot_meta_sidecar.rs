@@ -18,11 +18,9 @@
 
 use super::{analyze_hand_shared, HandPotShared};
 use pd_model::{EventV2Rec, HandRec, Units};
-use pd_storage::SegmentReader;
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use pd_storage::{read_sidecar_header, Mmap, SegmentReader};
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) const POT_META_FILENAME: &str = "pot_meta.bin";
 const POT_META_MAGIC: [u8; 8] = *b"PDPOTM01";
@@ -32,8 +30,6 @@ const HAND_META_BYTES: usize = 64;
 
 pub(super) const META_FLAG_HAS_POSTFLOP_DEC: u8 = 1 << 0;
 pub(super) const META_FLAG_FALLBACK: u8 = 1 << 1;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Compact 64-byte (1 cache line) per-hand deterministic pot metadata.
 #[derive(Clone, Copy, Debug)]
@@ -69,9 +65,19 @@ pub(super) struct PotSeatVals {
     pub folded_street: u8,
 }
 
-pub(super) struct PotMetaSegment {
-    pub hands: Vec<PotHandMeta>,
-    pub vals: Vec<i64>,
+pub(super) enum PotMetaSegment {
+    /// Zero-copy memory-mapped `seg_XXXXXX/pot_meta.bin` validated via WS1 `open_sidecar_mmap`.
+    Mmap {
+        mmap: Mmap,
+        n_hands: usize,
+        n_vals: usize,
+        vals_byte_offset: usize,
+    },
+    /// In-memory freshly built sidecar (returned before/without mmap reopen or on read-only FS).
+    Owned {
+        hands: Vec<PotHandMeta>,
+        vals: Vec<i64>,
+    },
 }
 
 impl PotHandMeta {
@@ -227,8 +233,48 @@ impl PotHandMeta {
 
 impl PotMetaSegment {
     #[inline]
-    pub fn hand(&self, h_idx: usize) -> Option<&PotHandMeta> {
-        self.hands.get(h_idx)
+    pub fn n_hands(&self) -> usize {
+        match self {
+            Self::Mmap { n_hands, .. } => *n_hands,
+            Self::Owned { hands, .. } => hands.len(),
+        }
+    }
+
+    #[inline]
+    pub fn n_vals(&self) -> usize {
+        match self {
+            Self::Mmap { n_vals, .. } => *n_vals,
+            Self::Owned { vals, .. } => vals.len(),
+        }
+    }
+
+    #[inline]
+    pub fn hand(&self, h_idx: usize) -> Option<PotHandMeta> {
+        match self {
+            Self::Mmap { mmap, n_hands, .. } => {
+                if h_idx >= *n_hands {
+                    return None;
+                }
+                let off = HEADER_BYTES + h_idx * HAND_META_BYTES;
+                Some(PotHandMeta::decode_from(&mmap[off..off + HAND_META_BYTES]))
+            }
+            Self::Owned { hands, .. } => hands.get(h_idx).copied(),
+        }
+    }
+
+    #[inline]
+    fn val_at(&self, idx: usize) -> i64 {
+        match self {
+            Self::Mmap {
+                mmap,
+                vals_byte_offset,
+                ..
+            } => {
+                let off = vals_byte_offset + idx * 8;
+                i64::from_le_bytes(mmap[off..off + 8].try_into().unwrap())
+            }
+            Self::Owned { vals, .. } => vals[idx],
+        }
     }
 
     #[inline]
@@ -242,26 +288,26 @@ impl PotMetaSegment {
         let inv_cnt = m.has_inv_mask.count_ones() as usize;
         let diff_cnt = m.diff_pf_inv_mask.count_ones() as usize;
         let eff_cnt = m.has_eff_mask.count_ones() as usize;
-        if base.saturating_add(inv_cnt + diff_cnt + eff_cnt) > self.vals.len() {
+        if base.saturating_add(inv_cnt + diff_cnt + eff_cnt) > self.n_vals() {
             return None;
         }
         let inv_excl_ante = if (m.has_inv_mask & bit) != 0 {
             let idx = base + (m.has_inv_mask & before).count_ones() as usize;
-            self.vals[idx]
+            self.val_at(idx)
         } else {
             0
         };
         let diff_base = base + inv_cnt;
         let inv_preflop = if (m.diff_pf_inv_mask & bit) != 0 {
             let idx = diff_base + (m.diff_pf_inv_mask & before).count_ones() as usize;
-            self.vals[idx]
+            self.val_at(idx)
         } else {
             inv_excl_ante
         };
         let eff_base = diff_base + diff_cnt;
         let first_eff_stack = if (m.has_eff_mask & bit) != 0 {
             let idx = eff_base + (m.has_eff_mask & before).count_ones() as usize;
-            self.vals[idx]
+            self.val_at(idx)
         } else {
             0
         };
@@ -277,68 +323,36 @@ impl PotMetaSegment {
 
     #[allow(dead_code)]
     pub fn byte_len(&self) -> usize {
-        HEADER_BYTES + self.hands.len() * HAND_META_BYTES + self.vals.len() * 8
+        HEADER_BYTES + self.n_hands() * HAND_META_BYTES + self.n_vals() * 8
     }
 }
 
 #[inline]
+#[allow(dead_code)]
 pub(super) fn pot_meta_path(seg: &SegmentReader) -> PathBuf {
-    seg.dir().join(POT_META_FILENAME)
+    seg.sidecar_path(POT_META_FILENAME)
 }
 
-/// Load and validate `seg_XXXXXX/pot_meta.bin` if present and matching the segment header.
-/// Stage B: can swap the file read directly to WS1's `seg.open_sidecar_mmap(...)` for zero-copy!
+/// Zero-copy mmap open & validation of `seg_XXXXXX/pot_meta.bin` via WS1 `open_sidecar_mmap`.
+/// Validates magic, version, `segment_id`, `n_hands`, `n_events`, `n_player_hands`, and exact size.
 pub(super) fn load_pot_meta(seg: &SegmentReader) -> Option<PotMetaSegment> {
-    let path = pot_meta_path(seg);
-    let raw = fs::read(&path).ok()?;
-    parse_pot_meta_bytes(seg, &raw)
-}
-
-fn parse_pot_meta_bytes(seg: &SegmentReader, raw: &[u8]) -> Option<PotMetaSegment> {
-    if raw.len() < HEADER_BYTES {
-        return None;
-    }
-    if raw[0..8] != POT_META_MAGIC {
-        return None;
-    }
-    let version = u32::from_le_bytes(raw[8..12].try_into().ok()?);
-    if version != POT_META_VERSION {
-        return None;
-    }
-    let hdr = seg.header();
-    let seg_id = u32::from_le_bytes(raw[12..16].try_into().ok()?);
-    let n_hands = u32::from_le_bytes(raw[16..20].try_into().ok()?);
-    let n_player_hands = u32::from_le_bytes(raw[20..24].try_into().ok()?);
-    let n_events = u64::from_le_bytes(raw[24..32].try_into().ok()?);
-    let n_vals = u32::from_le_bytes(raw[32..36].try_into().ok()?) as usize;
-
-    if seg_id != hdr.segment_id
-        || n_hands as u64 != hdr.n_hands
-        || n_player_hands as u64 != hdr.n_player_hands
-        || n_events != hdr.n_events
-    {
-        return None;
-    }
-    let hands_bytes = (n_hands as usize).checked_mul(HAND_META_BYTES)?;
+    let mmap = seg.open_sidecar_mmap(POT_META_FILENAME, POT_META_MAGIC, POT_META_VERSION)?;
+    let hdr = read_sidecar_header(&mmap)?;
+    let n_hands = usize::try_from(hdr.n_hands).ok()?;
+    let n_vals = hdr.flags as usize;
+    let hands_bytes = n_hands.checked_mul(HAND_META_BYTES)?;
     let vals_bytes = n_vals.checked_mul(8)?;
-    let expected_len = HEADER_BYTES.checked_add(hands_bytes)?.checked_add(vals_bytes)?;
-    if raw.len() != expected_len {
+    let vals_byte_offset = HEADER_BYTES.checked_add(hands_bytes)?;
+    let expected_len = vals_byte_offset.checked_add(vals_bytes)?;
+    if mmap.len() != expected_len {
         return None;
     }
-
-    let mut hands = Vec::with_capacity(n_hands as usize);
-    let hands_slice = &raw[HEADER_BYTES..HEADER_BYTES + hands_bytes];
-    for chunk in hands_slice.chunks_exact(HAND_META_BYTES) {
-        hands.push(PotHandMeta::decode_from(chunk));
-    }
-
-    let mut vals = Vec::with_capacity(n_vals);
-    let vals_slice = &raw[HEADER_BYTES + hands_bytes..];
-    for chunk in vals_slice.chunks_exact(8) {
-        vals.push(i64::from_le_bytes(chunk.try_into().unwrap()));
-    }
-
-    Some(PotMetaSegment { hands, vals })
+    Some(PotMetaSegment::Mmap {
+        mmap,
+        n_hands,
+        n_vals,
+        vals_byte_offset,
+    })
 }
 
 /// Build `PotMetaSegment` in memory by streaming all event blocks of `seg` once using
@@ -360,7 +374,7 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
             let shared = analyze_hand_shared(hand, events);
             out_hands.push(PotHandMeta::from_shared(&shared, had_ge_16, &mut vals)?);
         }
-        return Some(PotMetaSegment {
+        return Some(PotMetaSegment::Owned {
             hands: out_hands,
             vals,
         });
@@ -423,69 +437,39 @@ pub(super) fn build_pot_meta_in_memory(seg: &SegmentReader) -> Option<PotMetaSeg
         return None;
     }
 
-    Some(PotMetaSegment {
+    Some(PotMetaSegment::Owned {
         hands: out_hands,
         vals,
     })
 }
 
-/// Atomically write `meta` to `seg_XXXXXX/pot_meta.bin` via `tmp -> sync_data -> rename`.
-/// Returns `true` if persisted, `false` cleanly on read-only FS or any I/O error.
+/// Atomically write `meta` to `seg_XXXXXX/pot_meta.bin` via WS1's `write_sidecar_atomic_with_flags`
+/// (`tmp -> sync_all -> rename`; returns `false` cleanly on read-only FS or any I/O error).
 pub(super) fn write_pot_meta_atomic(seg: &SegmentReader, meta: &PotMetaSegment) -> bool {
-    let hdr = seg.header();
-    let Ok(n_hands_u32) = u32::try_from(meta.hands.len()) else {
+    let PotMetaSegment::Owned { hands, vals } = meta else {
+        return true;
+    };
+    let Ok(n_vals_u32) = u32::try_from(vals.len()) else {
         return false;
     };
-    let Ok(n_ph_u32) = u32::try_from(hdr.n_player_hands) else {
-        return false;
-    };
-    let Ok(n_vals_u32) = u32::try_from(meta.vals.len()) else {
-        return false;
-    };
-
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = seg
-        .dir()
-        .join(format!("{POT_META_FILENAME}.tmp.{}.{seq}", std::process::id()));
-    let final_path = pot_meta_path(seg);
-
-    let write_res = (|| -> std::io::Result<()> {
-        let file = File::create(&tmp_path)?;
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
-
-        let mut header = [0u8; HEADER_BYTES];
-        header[0..8].copy_from_slice(&POT_META_MAGIC);
-        header[8..12].copy_from_slice(&POT_META_VERSION.to_le_bytes());
-        header[12..16].copy_from_slice(&hdr.segment_id.to_le_bytes());
-        header[16..20].copy_from_slice(&n_hands_u32.to_le_bytes());
-        header[20..24].copy_from_slice(&n_ph_u32.to_le_bytes());
-        header[24..32].copy_from_slice(&hdr.n_events.to_le_bytes());
-        header[32..36].copy_from_slice(&n_vals_u32.to_le_bytes());
-        w.write_all(&header)?;
-
-        let mut rec_buf = [0u8; HAND_META_BYTES];
-        for h in &meta.hands {
-            h.encode_into(&mut rec_buf);
-            w.write_all(&rec_buf)?;
-        }
-        for &v in &meta.vals {
-            w.write_all(&v.to_le_bytes())?;
-        }
-        w.flush()?;
-        let file = w.into_inner().map_err(|e| e.into_error())?;
-        let _ = file.sync_data();
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    if fs::rename(&tmp_path, &final_path).is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return false;
-    }
-    true
+    seg.write_sidecar_atomic_with_flags(
+        POT_META_FILENAME,
+        POT_META_MAGIC,
+        POT_META_VERSION,
+        n_vals_u32,
+        |w| {
+            let mut rec_buf = [0u8; HAND_META_BYTES];
+            for h in hands {
+                h.encode_into(&mut rec_buf);
+                w.write_all(&rec_buf)?;
+            }
+            for &v in vals {
+                w.write_all(&v.to_le_bytes())?;
+            }
+            Ok(())
+        },
+    )
+    .unwrap_or(false)
 }
 
 /// Load existing `pot_meta.bin` or (if `allow_build` is true) build and atomically persist it.

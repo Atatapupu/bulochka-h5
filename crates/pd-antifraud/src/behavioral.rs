@@ -573,7 +573,50 @@ pub fn detect_coseat_cancellable(
                             *acc.player_stratum.entry((tid, stratum)).or_insert(0) += 1;
                         }
 
-                        if tid_h_idxs.len() <= 2 {
+                        if let Some(hot) = seg.hand_seats_hot() {
+                            // Zero-Zstd direct mmap lookup of target player's exact hands!
+                            let player_ids = hot.player_ids();
+                            let upload_ids_col = hot.upload_ids_col();
+                            let mut opp_pids: Vec<u64> = Vec::with_capacity(10);
+                            for (i_h, &h_idx) in tid_h_idxs.iter().enumerate() {
+                                if (i_h & 1023) == 0 && is_cancelled() {
+                                    return Err(AntiFraudError::Stats(
+                                        pd_stats::StatsError::Cancelled,
+                                    ));
+                                }
+                                let hand = &hands[h_idx as usize];
+                                opp_pids.clear();
+                                for slot in hot.hand_seat_range(h_idx as usize) {
+                                    let opp = player_ids[slot];
+                                    if opp == tid {
+                                        continue;
+                                    }
+                                    if upload_ids_col
+                                        .is_some_and(|c| db.is_upload_tombstoned(c[slot]))
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(ref fset) = focus_set {
+                                        if !fset.contains(&opp) {
+                                            continue;
+                                        }
+                                    }
+                                    opp_pids.push(opp);
+                                }
+                                opp_pids.sort_unstable();
+                                opp_pids.dedup();
+                                for &opp in &opp_pids {
+                                    let key = ordered_pair(tid, opp);
+                                    *acc.pair_counts.entry(key).or_insert(0) += 1;
+                                    if cfg.max_evidence_hands > 0 {
+                                        let ev = acc.pair_evidence.entry(key).or_default();
+                                        if ev.len() < cfg.max_evidence_hands {
+                                            ev.push(hand.hand_uid);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if tid_h_idxs.len() <= 2 {
                             let mut hp_blk_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> =
                                 HashMap::new();
                             let mut opp_pids: Vec<u64> = Vec::with_capacity(10);
@@ -697,7 +740,36 @@ pub fn detect_coseat_cancellable(
                     let fset = focus_set.as_ref().unwrap();
                     let mut focus_entries: Vec<(u32, u64)> = Vec::new();
                     let cancel_flag = AtomicBool::new(false);
-                    if f_ids.len() <= 256 {
+                    if let Some(hot) = seg.hand_seats_hot() {
+                        let player_ids = hot.player_ids();
+                        let upload_ids_col = hot.upload_ids_col();
+                        for (h_idx, hand) in hands.iter().enumerate() {
+                            if (h_idx & 4095) == 0 && is_cancelled() {
+                                return Err(AntiFraudError::Stats(
+                                    pd_stats::StatsError::Cancelled,
+                                ));
+                            }
+                            if db.is_upload_tombstoned(hand.upload_id)
+                                || hand.n_players < 2
+                                || (cfg.hu_only && hand.n_players != 2)
+                                || !compiled.matches_hand_header(hand)
+                            {
+                                continue;
+                            }
+                            for slot in hot.hand_seat_range(h_idx) {
+                                let pid = player_ids[slot];
+                                if !fset.contains(&pid) {
+                                    continue;
+                                }
+                                if upload_ids_col
+                                    .is_some_and(|c| db.is_upload_tombstoned(c[slot]))
+                                {
+                                    continue;
+                                }
+                                focus_entries.push((h_idx as u32, pid));
+                            }
+                        }
+                    } else if f_ids.len() <= 256 {
                         if is_cancelled() {
                             return Err(AntiFraudError::Stats(pd_stats::StatsError::Cancelled));
                         }
@@ -1002,7 +1074,51 @@ pub fn detect_coseat_cancellable(
 
                                 let mut last_pid = u64::MAX;
                                 let mut last_h_idx = u32::MAX;
-                                if use_csr_multi {
+                                if let Some(hot) = seg.hand_seats_hot().filter(|_| !use_csr_multi || qualifying_opps.len() >= 4) {
+                                    let player_ids = hot.player_ids();
+                                    let upload_ids_col = hot.upload_ids_col();
+                                    let mut hand_opps: Vec<u64> = Vec::with_capacity(10);
+                                    for (h_idx, hand) in hands.iter().enumerate() {
+                                        if (h_idx & 4095) == 0 && is_cancelled() {
+                                            return Err(AntiFraudError::Stats(
+                                                pd_stats::StatsError::Cancelled,
+                                            ));
+                                        }
+                                        if db.is_upload_tombstoned(hand.upload_id)
+                                            || hand.n_players < 2
+                                            || (cfg.hu_only && hand.n_players != 2)
+                                            || !compiled.matches_hand_header(hand)
+                                        {
+                                            continue;
+                                        }
+                                        hand_opps.clear();
+                                        for slot in hot.hand_seat_range(h_idx) {
+                                            let opp = player_ids[slot];
+                                            if !opp_set.contains(&opp) {
+                                                continue;
+                                            }
+                                            if upload_ids_col
+                                                .is_some_and(|c| db.is_upload_tombstoned(c[slot]))
+                                            {
+                                                continue;
+                                            }
+                                            hand_opps.push(opp);
+                                        }
+                                        if hand_opps.is_empty() {
+                                            continue;
+                                        }
+                                        if hand_opps.len() > 1 {
+                                            hand_opps.sort_unstable();
+                                            hand_opps.dedup();
+                                        }
+                                        let stratum: Stratum =
+                                            (hand.room_id, hand.format, hand.bb_units);
+                                        for &opp in &hand_opps {
+                                            *pt.entry(opp).or_insert(0) += 1;
+                                            *ps.entry((opp, stratum)).or_insert(0) += 1;
+                                        }
+                                    }
+                                } else if use_csr_multi {
                                     let recs = seg.read_multi_player_hands_ephemeral_cancellable(
                                         &opp_members,
                                         0,
