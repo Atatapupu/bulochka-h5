@@ -3183,13 +3183,14 @@ pub async fn evaluate_popup(
             HashMap::new()
         } else {
             let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
-            StatEngine::compute_cancellable(
+            StatEngine::compute_cancellable_with_cache(
                 &db,
                 &cached.registry,
                 &subject,
                 &qf,
                 &stat_refs,
                 &is_aborted,
+                Some(&state_cl.popup_events),
             )?
         };
         let total_hands = results

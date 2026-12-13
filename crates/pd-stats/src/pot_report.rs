@@ -587,6 +587,8 @@ struct BucketAcc {
     max_net_bb: f64,
     /// Deterministic bounded sample prioritized by `|net_bb|` (score, hand_uid).
     samples: Vec<(f64, u64)>,
+    /// Worst retained rank after a trim with a full set of distinct hands.
+    sample_floor: Option<(f64, u64)>,
 }
 
 impl BucketAcc {
@@ -616,6 +618,7 @@ impl BucketAcc {
             min_net_bb: f64::INFINITY,
             max_net_bb: f64::NEG_INFINITY,
             samples: Vec::new(),
+            sample_floor: None,
         }
     }
 
@@ -677,8 +680,24 @@ impl BucketAcc {
         }
         if sample_cap > 0 {
             let score = h.net_bb.abs() + h.pot_bb * 0.01;
-            push_top_sample(&mut self.samples, (score, h.hand_uid), sample_cap);
+            self.push_sample((score, h.hand_uid), sample_cap);
         }
+    }
+
+    #[inline]
+    fn push_sample(&mut self, item: (f64, u64), cap: usize) {
+        // Once cap distinct hands outrank an item, later inserts and merges cannot
+        // make it competitive. Never take the floor from an untrimmed buffer.
+        if self.samples.len() >= cap * 2 {
+            trim_top_samples(&mut self.samples, cap);
+            self.sample_floor = self.samples.get(cap - 1).copied();
+        }
+        if let Some(floor) = &self.sample_floor {
+            if cmp_sample_desc(&item, floor) != Ordering::Less {
+                return;
+            }
+        }
+        self.samples.push(item);
     }
 
     fn merge(&mut self, other: Self, sample_cap: usize) {
@@ -726,6 +745,7 @@ impl BucketAcc {
         if sample_cap > 0 && !other.samples.is_empty() {
             self.samples.extend(other.samples);
             trim_top_samples(&mut self.samples, sample_cap);
+            self.sample_floor = self.samples.get(sample_cap - 1).copied();
         }
     }
 
@@ -838,20 +858,6 @@ fn cmp_sample_desc(a: &(f64, u64), b: &(f64, u64)) -> Ordering {
     b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1))
 }
 
-#[inline]
-fn push_top_sample(buf: &mut Vec<(f64, u64)>, item: (f64, u64), cap: usize) {
-    if buf.len() < cap * 2 {
-        buf.push(item);
-        return;
-    }
-    trim_top_samples(buf, cap);
-    if let Some(last) = buf.last() {
-        if cmp_sample_desc(&item, last) == Ordering::Less {
-            buf.push(item);
-        }
-    }
-}
-
 fn trim_top_samples(buf: &mut Vec<(f64, u64)>, cap: usize) {
     if buf.is_empty() || cap == 0 {
         buf.clear();
@@ -860,10 +866,7 @@ fn trim_top_samples(buf: &mut Vec<(f64, u64)>, cap: usize) {
     buf.sort_unstable_by(cmp_sample_desc);
     // Dedup same hand_uid while preserving highest score
     let mut seen = std::collections::HashSet::with_capacity(cap.min(buf.len()));
-    buf.retain(|(_, uid)| seen.insert(*uid));
-    if buf.len() > cap {
-        buf.truncate(cap);
-    }
+    buf.retain(|(_, uid)| seen.len() < cap && seen.insert(*uid));
 }
 
 struct TopHandBuf {
@@ -940,10 +943,7 @@ where
     }
     buf.sort_unstable_by(cmp_desc);
     let mut seen = std::collections::HashSet::with_capacity(cap.min(buf.len()));
-    buf.retain(|h| seen.insert(h.hand_uid));
-    if buf.len() > cap {
-        buf.truncate(cap);
-    }
+    buf.retain(|h| seen.len() < cap && seen.insert(h.hand_uid));
 }
 
 #[inline]
@@ -3995,48 +3995,25 @@ fn compute_mtt_entries_with_tombstones(
         return Ok(None);
     }
 
-    let mut format_mask = MTT_ALLOWED_FORMAT_MASK;
-    if !filter.game_formats.is_empty() {
-        let mut req_fmt = 0u32;
-        for &f in &filter.game_formats {
-            let bit = f as u8;
-            if bit < 32 {
-                req_fmt |= 1u32 << bit;
-            }
-        }
-        format_mask = MTT_SELECTABLE_FORMAT_MASK & req_fmt;
-        if format_mask == 0 {
-            return Ok(None);
-        }
+    // Share all global filters with the main report. Only time has different
+    // semantics here: collect a lookback, then count within each exact window.
+    let mut compiled = filter.compile(subject);
+    compiled.min_timestamp_utc = None;
+    compiled.max_timestamp_utc = None;
+    compiled.format_mask = if compiled.format_mask != 0 {
+        compiled.format_mask & MTT_SELECTABLE_FORMAT_MASK
+    } else if compiled.br_stage_mask != 0 {
+        1u32 << (GameFormat::BattleRoyale as u8)
+    } else {
+        MTT_ALLOWED_FORMAT_MASK
+    };
+    if compiled.format_mask == 0 || compiled.impossible {
+        return Ok(None);
     }
-
-    let mut room_mask = 0u32;
-    for &r in &filter.rooms {
-        let bit = r as u8;
-        if bit < 32 {
-            room_mask |= 1u32 << bit;
-        }
-    }
-    let mut game_mask = 0u32;
-    for &g in &filter.game_types {
-        let bit = g as u8;
-        if bit < 32 {
-            game_mask |= 1u32 << bit;
-        }
-    }
-    let min_buyin = filter.min_buyin_cents;
-    let max_buyin = filter.max_buyin_cents;
-    let only_unknown_buyin = filter.only_unknown_buyin;
-    let has_buyin_filter = only_unknown_buyin || min_buyin.is_some() || max_buyin.is_some();
+    let overlays = (compiled.only_with_hole_cards && db_has_live_overlays(db))
+        .then(|| db.card_overlay_view());
     let global_min_ts = filter.min_timestamp_utc;
     let global_max_ts = filter.max_timestamp_utc;
-    let min_level = filter.min_tournament_level;
-    let max_level = filter.max_tournament_level;
-    let has_level_filter = min_level.is_some() || max_level.is_some();
-    let compiled_dec = {
-        let cf = filter.compile(subject);
-        (!cf.decision_stack_filters.is_empty()).then_some(cf)
-    };
 
     let mut member_windows: std::collections::HashMap<u64, Vec<(Option<i64>, Option<i64>)>> =
         std::collections::HashMap::new();
@@ -4074,13 +4051,7 @@ fn compute_mtt_entries_with_tombstones(
         if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
             continue;
         }
-        if hdr.n_hands == 0 || (hdr.format_mask & format_mask) == 0 {
-            continue;
-        }
-        if room_mask != 0 && (hdr.room_mask & room_mask) == 0 {
-            continue;
-        }
-        if game_mask != 0 && (hdr.game_mask & game_mask) == 0 {
+        if !compiled.segment_may_match(hdr) {
             continue;
         }
         let mut seg_members: Vec<(u64, Option<i64>, Option<i64>)> = Vec::new();
@@ -4128,44 +4099,15 @@ fn compute_mtt_entries_with_tombstones(
                 if has_tombstones && tombstoned.contains(&hand.upload_id) {
                     return false;
                 }
-                if (format_mask & (1u32 << (hand.format & 31))) == 0 {
+                if !compiled.matches_hand_non_card(hand, raw_rec) {
                     return false;
                 }
-                if room_mask != 0 && (room_mask & (1u32 << (hand.room_id & 31))) == 0 {
-                    return false;
-                }
-                if game_mask != 0 && (game_mask & (1u32 << (hand.game_type & 31))) == 0 {
-                    return false;
-                }
-                if has_buyin_filter {
-                    if only_unknown_buyin {
-                        if hand.buyin_is_known() {
-                            return false;
-                        }
-                    } else {
-                        if !hand.buyin_is_known() {
-                            return false;
-                        }
-                        let usd = hand.buyin_usd_cents();
-                        if let Some(min_bi) = min_buyin {
-                            if usd < min_bi {
-                                return false;
-                            }
-                        }
-                        if let Some(max_bi) = max_buyin {
-                            if usd > max_bi {
-                                return false;
-                            }
-                        }
+                if compiled.only_with_hole_cards && raw_rec.hole_len == 0 {
+                    let mut rec = *raw_rec;
+                    if let Some(view) = overlays {
+                        view.apply(&mut rec);
                     }
-                }
-                if has_level_filter {
-                    if hand.tournament_level <= 0 {
-                        return false;
-                    }
-                    if min_level.is_some_and(|lo| hand.tournament_level < lo)
-                        || max_level.is_some_and(|hi| hand.tournament_level > hi)
-                    {
+                    if rec.hole_len == 0 {
                         return false;
                     }
                 }
@@ -4186,7 +4128,7 @@ fn compute_mtt_entries_with_tombstones(
             return Ok(Vec::new());
         }
         let seg_has_th = seg.has_tournament_hashes();
-        let need_events = stage.is_some() || compiled_dec.is_some();
+        let need_events = stage.is_some() || compiled.has_decision_stack_filter();
         let is_v2 = seg.is_v2();
         let mut cur_blk: Option<(usize, u64, usize)> = None;
         let mut ev_buf: Vec<EventV2Rec> = Vec::new();
@@ -4204,10 +4146,10 @@ fn compute_mtt_entries_with_tombstones(
                     &mut cur_blk,
                     &mut ev_buf,
                 )?;
-                if let Some(ref cf) = compiled_dec {
-                    if !crate::vm::hand_matches_decision_stacks(hand, &rec, events, cf) {
-                        continue;
-                    }
+                if compiled.has_decision_stack_filter()
+                    && !crate::vm::hand_matches_decision_stacks(hand, &rec, events, &compiled)
+                {
+                    continue;
                 }
                 if let Some((spec, base)) = stage {
                     let a = analyze_hand(
@@ -5288,11 +5230,39 @@ fn cmp_ranked_desc(a: &RankedHandRef, b: &RankedHandRef) -> Ordering {
         .then_with(|| a.rec.seat_idx.cmp(&b.rec.seat_idx))
 }
 
+#[derive(Clone, Copy)]
+enum RankTarget {
+    PlayerRows(usize),
+    UniqueHands(usize),
+}
+
 #[inline]
-fn trim_ranked_keep(acc: &mut Vec<RankedHandRef>, keep_target: usize) {
-    if acc.len() >= keep_target.saturating_mul(4) {
-        acc.sort_unstable_by(cmp_ranked_desc);
-        acc.truncate(keep_target.saturating_mul(2));
+fn trim_ranked_keep(acc: &mut Vec<RankedHandRef>, target: RankTarget) {
+    let limit = match target {
+        RankTarget::PlayerRows(n) | RankTarget::UniqueHands(n) => n,
+    };
+    if acc.len() < limit.saturating_mul(4) {
+        return;
+    }
+    if matches!(target, RankTarget::UniqueHands(_)) {
+        // Several players may contribute the same hand at different scores.
+        // Keep its best row before trimming, or duplicates can evict other UIDs.
+        let mut best = std::collections::HashMap::with_capacity(acc.len());
+        for i in 0..acc.len() {
+            let row = acc[i];
+            let next = best.len();
+            let dst = *best.entry(row.hand_uid).or_insert(next);
+            if dst == next || cmp_ranked_desc(&row, &acc[dst]) == Ordering::Less {
+                acc[dst] = row;
+            }
+        }
+        acc.truncate(best.len());
+    }
+    // Partial buffers are only appended to each other. Order the survivors once.
+    let keep = limit.saturating_mul(2);
+    if keep < acc.len() {
+        acc.select_nth_unstable_by(keep, cmp_ranked_desc);
+        acc.truncate(keep);
     }
 }
 
@@ -5479,6 +5449,24 @@ fn cmp_cached_pot_match(
         .then_with(|| a.seat_idx.cmp(&b.seat_idx))
 }
 
+/// Partition off the requested ranks, ordering only the returned window.
+/// The remaining suffix can be used for the next window without revisiting earlier ranks.
+fn rank_cached_window(
+    index: &CachedPotHandIndex,
+    rows: &mut [(f64, u32)],
+    offset: usize,
+    end: usize,
+) {
+    let cmp = |a: &(f64, u32), b: &(f64, u32)| cmp_cached_pot_match(index, a, b);
+    if end < rows.len() {
+        rows.select_nth_unstable_by(end, cmp);
+    }
+    if offset > 0 {
+        rows[..end].select_nth_unstable_by(offset, cmp);
+    }
+    rows[offset..end].sort_unstable_by(cmp);
+}
+
 /// Fast O(N) in-RAM query over [`CachedPotHandIndex`] for row drilldowns, sorting, and pagination.
 /// Hydrates only the requested `[offset..offset+limit]` slice directly via mmap without
 /// decompressing `events.zst` or `players.zst`!
@@ -5502,10 +5490,7 @@ pub fn query_cached_pot_hands(
 
     let mut items = Vec::with_capacity(end.saturating_sub(offset));
     if offset < end {
-        if end < matched.len() {
-            matched.select_nth_unstable_by(end - 1, |a, b| cmp_cached_pot_match(index, a, b));
-        }
-        matched[..end].sort_unstable_by(|a, b| cmp_cached_pot_match(index, a, b));
+        rank_cached_window(index, &mut matched, offset, end);
         let segs = db.segments();
         for &(_, idx) in &matched[offset..end] {
             let c = &index.hands[idx as usize];
@@ -5541,20 +5526,26 @@ pub fn query_cached_pot_hand_uids(
     let limit = limit.clamp(1, 50_000);
     let mut matched = collect_cached_pot_matches(index, drill, sort, only_with_hole_cards);
     let total_count = matched.len() as u64;
-    if matched.is_empty() {
-        return (Vec::new(), 0);
-    }
-    matched.sort_unstable_by(|a, b| cmp_cached_pot_match(index, a, b));
     let mut seen = HashSet::with_capacity(limit.min(matched.len()));
     let mut uids = Vec::with_capacity(limit.min(matched.len()));
-    for &(_, idx) in &matched {
-        let uid = index.hands[idx as usize].hand_uid;
-        if seen.insert(uid) {
-            uids.push(uid);
-            if uids.len() >= limit {
-                break;
+    // Several players can contribute the same hand, even with different scores.
+    // Expand into the lower-ranked suffix only when duplicates leave the result short.
+    let mut remaining = matched.as_mut_slice();
+    let mut batch = limit;
+    while !remaining.is_empty() {
+        let end = batch.min(remaining.len());
+        rank_cached_window(index, remaining, 0, end);
+        for &(_, idx) in &remaining[..end] {
+            let uid = index.hands[idx as usize].hand_uid;
+            if seen.insert(uid) {
+                uids.push(uid);
+                if uids.len() == limit {
+                    return (uids, total_count);
+                }
             }
         }
+        remaining = &mut remaining[end..];
+        batch = batch.saturating_mul(2);
     }
     (uids, total_count)
 }
@@ -5580,7 +5571,7 @@ fn rank_pot_report_hands_cancellable<F>(
     spec: &PotReportSpec,
     drill: Option<&PotBucketDrill>,
     sort: PotHandsSort,
-    keep_target: usize,
+    keep_target: RankTarget,
     only_with_hole_cards: bool,
     is_cancelled: &F,
 ) -> Result<(Vec<RankedHandRef>, u64)>
@@ -6230,7 +6221,7 @@ where
         spec,
         drill,
         sort,
-        keep_target,
+        RankTarget::PlayerRows(keep_target),
         false,
         is_cancelled,
     )?;
@@ -6307,14 +6298,13 @@ where
     F: Fn() -> bool + Sync,
 {
     let limit = limit.clamp(1, 50_000);
-    let keep_target = limit.saturating_mul(2).max(2_000);
     let (ranked, total_count) = rank_pot_report_hands_cancellable(
         db,
         subject,
         spec,
         drill,
         sort,
-        keep_target,
+        RankTarget::UniqueHands(limit.max(2_000)),
         only_with_hole_cards,
         is_cancelled,
     )?;
@@ -7440,6 +7430,134 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&cash_dir);
+    }
+
+    #[test]
+    fn pot_sample_floor_preserves_unique_hands_across_merges() {
+        for cap in [1, 7, 40, 100] {
+            let mut expected = Vec::new();
+            let mut combined = BucketAcc::new();
+            for batch in 0..5 {
+                let mut local = BucketAcc::new();
+                local.hands = 512;
+                for i in 0..512 {
+                    let item = (((i * 17 + batch) % 21) as f64, (i + batch * 23) % 173);
+                    expected.push(item);
+                    local.push_sample(item, cap);
+                }
+                combined.merge(local, cap);
+            }
+            expected.sort_unstable_by(cmp_sample_desc);
+            let mut seen = HashSet::new();
+            expected.retain(|&(_, uid)| seen.insert(uid));
+            assert_eq!(combined.samples, expected[..cap]);
+        }
+        // Raw record count alone must never create a floor when the same
+        // hand appears for multiple members of a cohort.
+        let mut bucket = BucketAcc::new();
+        for i in 0..6 {
+            bucket.push_sample((i as f64, 1), 3);
+        }
+        // Trimming six players from the same pot leaves room for two smaller pots.
+        bucket.push_sample((1.0, 2), 3);
+        assert_eq!(bucket.sample_floor, None);
+        bucket.push_sample((1.0, 3), 3);
+        trim_top_samples(&mut bucket.samples, 3);
+        assert_eq!(bucket.samples, [(5.0, 1), (1.0, 3), (1.0, 2)]);
+    }
+
+    #[test]
+    fn pot_rank_windows_and_unique_ids_match_full_sort() {
+        // Ties across seats and repeated UIDs across scores force multiple batches.
+        let index = CachedPotHandIndex {
+            hands: (0..512u32)
+                .map(|i| CachedPotHand {
+                    seg_idx: 0,
+                    hand_local_idx: i / 8,
+                    hand_uid: (i / 8) as u64,
+                    player_id: (i % 4) as u64,
+                    timestamp_utc: (i / 16) as i64,
+                    net_units: 0,
+                    pot_units: 0,
+                    net_bb: ((i * 17) % 13) as f64,
+                    ev_bb: 0.0,
+                    postflop_net_bb: 0.0,
+                    pot_bb: 0.0,
+                    invested_bb: 0.0,
+                    stack_bb: 0.0,
+                    seat_idx: (i % 8) as u8,
+                    hero_pos_u8: 0,
+                    pot_type_u8: 0,
+                    players_on_flop: 0,
+                    stas_mask: 0,
+                    br_stage_u8: 0,
+                    n_players: 8,
+                    flags: 0,
+                    hole_len: if i % 3 == 0 { 0 } else { 2 },
+                    strength_slot: None,
+                    hole_cards: [0xff; 6],
+                })
+                .collect(),
+        };
+        for sort in [PotHandsSort::WonDesc, PotHandsSort::DateAsc] {
+            for only_known in [false, true] {
+                let rows = collect_cached_pot_matches(&index, None, sort, only_known);
+                let mut ordered = rows.clone();
+                ordered.sort_unstable_by(|a, b| cmp_cached_pot_match(&index, a, b));
+                let mut seen = HashSet::new();
+                let ids: Vec<_> = ordered
+                    .iter()
+                    .map(|&(_, idx)| index.hands[idx as usize].hand_uid)
+                    .filter(|id| seen.insert(*id))
+                    .collect();
+                for limit in [0, 1, 4, 31, 64, 100] {
+                    let (actual, count) =
+                        query_cached_pot_hand_uids(&index, None, sort, limit, only_known);
+                    assert_eq!(count, rows.len() as u64);
+                    assert_eq!(actual, ids[..limit.clamp(1, ids.len())]);
+                }
+                for (start, end) in [(0, 1), (11, 72), (200, rows.len())] {
+                    let mut partial = rows.clone();
+                    rank_cached_window(&index, &mut partial, start, end);
+                    assert_eq!(partial[start..end], ordered[start..end]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pot_intermediate_trims_preserve_best_ranks_across_batches() {
+        let mut reference = Vec::new();
+        let mut partial = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..1024 {
+            let row = RankedHandRef {
+                score: ((i * 19) % 7) as f64,
+                hand_uid: i,
+                seg_idx: 0,
+                rec: zero_player(),
+            };
+            all.push(row);
+            reference.push(row);
+            if reference.len() >= 124 {
+                reference.sort_unstable_by(cmp_ranked_desc);
+                reference.truncate(62);
+            }
+            partial.push(row);
+            trim_ranked_keep(&mut partial, RankTarget::PlayerRows(31));
+        }
+        all.sort_unstable_by(cmp_ranked_desc);
+        reference.sort_unstable_by(cmp_ranked_desc);
+        partial.sort_unstable_by(cmp_ranked_desc);
+        assert_eq!(partial.len(), reference.len());
+        // Only the first 62 ranks are guaranteed globally. The remaining rows
+        // belong to the unfinished batch and must match the old trimming policy.
+        for (row, best) in partial[..62].iter().zip(&all) {
+            assert_eq!(row.hand_uid, best.hand_uid);
+        }
+        for (row, best) in partial.iter().zip(&reference) {
+            assert_eq!(row.hand_uid, best.hand_uid);
+        }
     }
 
     #[test]

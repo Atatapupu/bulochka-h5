@@ -41,7 +41,10 @@ impl RoomParser for ClubGgParser {
             {
                 return true;
             }
-            if l.starts_with("PokerStars Hand #") || l.starts_with("Poker Hand #") {
+            if l.starts_with("PokerStars Hand #")
+                || l.starts_with("PokerStars Game #")
+                || l.starts_with("Poker Hand #")
+            {
                 return table_has_prefix(trimmed, "CGG_");
             }
             if l.starts_with('#') && l.contains('·') {
@@ -61,6 +64,7 @@ impl RoomParser for ClubGgParser {
             .ok_or_else(|| QuarantineReason::ParseError("empty ClubGG hand".into()))?;
 
         if first.starts_with("PokerStars Hand #")
+            || first.starts_with("PokerStars Game #")
             || first.starts_with("Poker Hand #")
             || first.starts_with("ClubGG Hand #")
         {

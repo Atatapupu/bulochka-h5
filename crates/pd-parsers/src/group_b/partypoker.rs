@@ -17,7 +17,7 @@ use pd_model::{
 };
 
 use crate::group_a::ps_common::{contains_ascii_ci, merge_hole_cards, parse_tz_offset_secs_at, StreetProgression};
-use crate::group_b::common::{detect_currency, detect_game_type, parse_cards_in_brackets};
+use crate::group_b::common::{detect_currency, detect_game_type, parse_cards_in_brackets, split_stack_bounty};
 use crate::tournament_meta::{
     detect_tournament_format_canonical, extract_tournament_id_from_raw, parse_tournament_buyin,
 };
@@ -234,14 +234,13 @@ fn parse_partypoker_seat_line(line: &str) -> Option<(RawSeat, bool)> {
         return None;
     }
     let inside = after_colon[open + 1..close].trim();
-    let mut parts = inside.split(',');
-    let stack_tok = parts.next()?.trim();
+    let (stack_tok, bounty_part) = split_stack_bounty(inside);
     let stack_first = stack_tok.split_whitespace().next().unwrap_or(stack_tok);
     let starting_stack = parse_units(stack_first)?;
 
     let mut bounty: Units = 0;
     let mut saw_bounty = false;
-    if let Some(b_part) = parts.next() {
+    if let Some(b_part) = bounty_part {
         let blo = b_part.to_ascii_lowercase();
         if blo.contains("bounty") || blo.contains("ko") {
             saw_bounty = true;

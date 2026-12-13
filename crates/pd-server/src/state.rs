@@ -564,6 +564,7 @@ pub struct AppState {
     pub popup_cache: Mutex<HashMap<(i64, i64), Arc<CachedPopup>>>,
     pub popup_meta_cache: Mutex<HashMap<(i64, i64), CachedPopupListMeta>>,
     pub popup_eval_cache: Mutex<PopupEvalCache>,
+    pub popup_events: pd_storage::segment::PlayerEventCache,
     pub inspect_stat_cache: Mutex<InspectStatCache>,
     pub pots_report_index_cache: Mutex<LruDbCache<Arc<CachedPotHandIndex>>>,
     pub mtt_entries_cache: Mutex<LruDbCache<Option<MttEntriesSummary>>>,
@@ -692,6 +693,7 @@ impl AppState {
             popup_cache: Mutex::new(HashMap::new()),
             popup_meta_cache: Mutex::new(HashMap::new()),
             popup_eval_cache: Mutex::new(PopupEvalCache::default()),
+            popup_events: Default::default(),
             inspect_stat_cache: Mutex::new(InspectStatCache::default()),
             pots_report_index_cache: Mutex::new(LruDbCache::with_cap(2)),
             mtt_entries_cache: Mutex::new(LruDbCache::with_cap(16)),
@@ -1019,15 +1021,23 @@ impl AppState {
                     .db_mgr
                     .write()
                     .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+                let switched_active = (activate || mgr.active_path.is_none())
+                    && mgr
+                        .active_path
+                        .as_deref()
+                        .is_none_or(|p| !Self::same_db_path(p, &norm));
                 mgr.databases.get(&norm).cloned().map(|existing| {
                     if activate || mgr.active_path.is_none() {
                         mgr.active_path = Some(norm.clone());
                         record_recent = true;
                     }
-                    (norm.clone(), existing)
+                    (norm.clone(), existing, switched_active)
                 })
             };
-            if let Some((p, existing)) = existing_res {
+            if let Some((p, existing, switched_active)) = existing_res {
+                if switched_active {
+                    self.popup_events.clear();
+                }
                 if record_recent {
                     self.record_recent_db_best_effort(&p);
                     if activate {
@@ -1061,7 +1071,7 @@ impl AppState {
             c.remove(&canonical_norm);
         }
         self.clear_inactive_db_failed(&canonical_norm);
-        let (final_arc, is_active_after_insert) = {
+        let (final_arc, is_active_after_insert, switched_active) = {
             // Lock ordering: `deleting_dbs` -> `db_mgr`.
             let del = self
                 .deleting_dbs
@@ -1099,6 +1109,11 @@ impl AppState {
                     "background database open superseded by active database switch",
                 ));
             }
+            let switched_active = (activate || mgr.active_path.is_none())
+                && mgr
+                    .active_path
+                    .as_deref()
+                    .is_none_or(|p| !Self::same_db_path(p, &canonical_norm));
             let chosen = if let Some(existing) = mgr.databases.get(&canonical_norm).cloned() {
                 existing
             } else {
@@ -1112,8 +1127,11 @@ impl AppState {
             } else {
                 false
             };
-            (chosen, act)
+            (chosen, act, switched_active)
         };
+        if switched_active {
+            self.popup_events.clear();
+        }
         if is_active_after_insert {
             self.record_recent_db_best_effort(&canonical_norm);
             self.evict_idle_inactive_dbs(&canonical_norm);
@@ -1666,17 +1684,25 @@ impl AppState {
             ));
         }
         {
-            let existing = {
+            let (existing, switched_active) = {
                 let mut mgr = self
                     .db_mgr
                     .write()
                     .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
-                mgr.databases.get(&norm).cloned().map(|existing| {
+                let switched = mgr
+                    .active_path
+                    .as_deref()
+                    .is_none_or(|p| !Self::same_db_path(p, &norm));
+                let ex = mgr.databases.get(&norm).cloned().map(|existing| {
                     mgr.active_path = Some(norm.clone());
                     existing
-                })
+                });
+                (ex, switched)
             };
             if let Some(existing) = existing {
+                if switched_active {
+                    self.popup_events.clear();
+                }
                 self.record_recent_db_best_effort(&norm);
                 self.evict_idle_inactive_dbs(&norm);
                 return Ok((norm, existing));
@@ -1733,8 +1759,12 @@ impl AppState {
                 }
             }
         }
+        let evicted_any = !evicted.is_empty();
         // Explicitly drop evicted DB handles strictly off `db_mgr` lock.
         drop(evicted);
+        if evicted_any {
+            self.popup_events.clear();
+        }
     }
 
     pub fn active_db(&self) -> ApiResult<(PathBuf, Arc<RwLock<Database>>)> {
@@ -2090,6 +2120,7 @@ impl AppState {
     }
 
     pub fn invalidate_db_caches(&self, db_path_str: &str) {
+        self.popup_events.clear();
         let clean = strip_windows_unc_prefix_str(db_path_str);
         if let Ok(mut c) = self.popup_eval_cache.lock() {
             c.invalidate_db(&clean);
@@ -2119,6 +2150,7 @@ impl AppState {
 
     pub fn invalidate_popup_caches(&self) {
         self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.popup_events.clear();
         if let Ok(mut c) = self.popup_cache.lock() {
             c.clear();
         }

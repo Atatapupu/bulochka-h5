@@ -759,6 +759,41 @@ impl DedupStore {
     /// Append newly committed hands to `dedup.idx` (and aligned `dedup_masks.bin` when present)
     /// and update in-memory index with known seat exposure masks.
     pub fn append_dedup_entries_with_masks(&mut self, entries: &[DedupEntry], masks: &[u16]) -> Result<()> {
+        self.commit_chunk_logs(entries, masks, &[], |_| Ok(()))
+    }
+
+    /// Keep each original log length until SQLite accepts the chunk. In particular, parallel
+    /// import workers must not be told to skip a hand whose metadata commit can still fail.
+    pub(crate) fn commit_chunk_logs(
+        &mut self,
+        entries: &[DedupEntry],
+        masks: &[u16],
+        overlays: &[CardOverlayRec],
+        commit: impl FnOnce(&mut ChunkAppends) -> Result<()>,
+    ) -> Result<()> {
+        let mut logs = ChunkAppends::default();
+        let result = (|| {
+            self.write_dedup_records(&mut logs, entries, masks)?;
+            if !overlays.is_empty() {
+                append_pod_records(&mut logs, &self.overlay_path, &OVERLAY_MAGIC, overlays)?;
+            }
+            commit(&mut logs)
+        })();
+        if let Err(err) = result {
+            logs.rollback()?;
+            return Err(err);
+        }
+        self.index_dedup_records(entries, masks);
+        self.index_overlays(overlays);
+        Ok(())
+    }
+
+    fn write_dedup_records(
+        &self,
+        logs: &mut ChunkAppends,
+        entries: &[DedupEntry],
+        masks: &[u16],
+    ) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
@@ -772,14 +807,18 @@ impl DedupStore {
             dedup_pre_count == 0
         };
 
-        append_pod_records(&self.dedup_path, &DEDUP_MAGIC, entries)?;
+        append_pod_records(logs, &self.dedup_path, &DEDUP_MAGIC, entries)?;
         if masks_aligned {
             let aligned_masks: Vec<u16> = (0..entries.len())
                 .map(|i| masks.get(i).copied().unwrap_or(UNKNOWN_EXPOSED_MASK))
                 .collect();
-            let _ = append_pod_records(&self.masks_path, &DEDUP_MASK_MAGIC, &aligned_masks);
+            append_pod_records(logs, &self.masks_path, &DEDUP_MASK_MAGIC, &aligned_masks)?;
         }
-        if self.dedup_loaded {
+        Ok(())
+    }
+
+    fn index_dedup_records(&mut self, entries: &[DedupEntry], masks: &[u16]) {
+        if self.dedup_loaded && !entries.is_empty() {
             let mut buckets: [Vec<(DedupEntry, u16)>; DEDUP_SHARDS] =
                 std::array::from_fn(|_| Vec::new());
             for (i, &e) in entries.iter().enumerate() {
@@ -806,7 +845,6 @@ impl DedupStore {
             }
             self.entry_count.fetch_add(entries.len() as u64, Ordering::Release);
         }
-        Ok(())
     }
 
     /// Append newly committed hands to `dedup.idx` and update in-memory indices.
@@ -816,10 +854,13 @@ impl DedupStore {
 
     /// Append newly revealed shared-table hole cards to `card_overlay.log` non-destructively.
     pub fn append_overlays(&mut self, recs: &[CardOverlayRec]) -> Result<()> {
+        self.commit_chunk_logs(&[], &[], recs, |_| Ok(()))
+    }
+
+    fn index_overlays(&mut self, recs: &[CardOverlayRec]) {
         if recs.is_empty() {
-            return Ok(());
+            return;
         }
-        append_pod_records(&self.overlay_path, &OVERLAY_MAGIC, recs)?;
         for &rec in recs {
             let h = overlay_record_hash(&rec);
             let entry = self.by_upload_stats.entry(rec.upload_id).or_insert((0, 0));
@@ -846,7 +887,6 @@ impl DedupStore {
                 self.overlay_bloom.insert(rec.hand_uid);
             }
         }
-        Ok(())
     }
 
     fn rebuild_overlay_bloom(&mut self) {
@@ -1404,7 +1444,35 @@ fn init_log_file(path: &Path, magic: &[u8; 8]) -> Result<()> {
     atomic_write_file(path, &header)
 }
 
-fn append_pod_records<T: Pod>(path: &Path, magic: &[u8; 8], records: &[T]) -> Result<()> {
+/// Only files opened for this chunk are rewound on a failed commit. Keep handles so a
+/// later rename or replacement cannot cause a different file to be truncated.
+#[derive(Default)]
+pub(crate) struct ChunkAppends(Vec<(File, u64)>);
+
+impl ChunkAppends {
+    pub(crate) fn track(&mut self, mut file: File) -> Result<&mut File> {
+        let len = file.seek(SeekFrom::End(0))?;
+        self.0.push((file, len));
+        Ok(&mut self.0.last_mut().unwrap().0)
+    }
+
+    fn rollback(self) -> Result<()> {
+        let mut result = Ok(());
+        for (file, len) in self.0.into_iter().rev() {
+            if let Err(err) = file.set_len(len).and_then(|_| file.sync_data()) {
+                result = Err(StorageError::Io(err));
+            }
+        }
+        result
+    }
+}
+
+fn append_pod_records<T: Pod>(
+    logs: &mut ChunkAppends,
+    path: &Path,
+    magic: &[u8; 8],
+    records: &[T],
+) -> Result<()> {
     if !path.exists() {
         init_log_file(path, magic)?;
     }
@@ -1425,14 +1493,13 @@ fn append_pod_records<T: Pod>(path: &Path, magic: &[u8; 8], records: &[T]) -> Re
         if rem != 0 {
             file.set_len(len - rem)?;
         }
-        file.seek(SeekFrom::End(0))?;
     } else {
         return Err(StorageError::Corrupt {
             path: path.to_path_buf(),
             detail: format!("log file truncated below header ({len} bytes)"),
         });
     }
-    let mut w = BufWriter::with_capacity(256 * 1024, file);
+    let mut w = BufWriter::with_capacity(256 * 1024, logs.track(file)?);
     w.write_all(bytemuck::cast_slice(records))?;
     w.flush()?;
     w.get_ref().sync_all()?;

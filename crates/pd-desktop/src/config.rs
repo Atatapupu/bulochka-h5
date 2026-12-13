@@ -329,13 +329,7 @@ pub fn save_last_db_path(settings_path: &Path, db_path: &Path) {
     write_settings_atomic(settings_path, &settings);
 }
 
-pub fn normalize_zoom_factor(raw: f64) -> Option<f64> {
-    if !raw.is_finite() || raw <= 0.0 {
-        return None;
-    }
-    let clamped = raw.clamp(0.50, 2.00);
-    Some((clamped * 100.0).round() / 100.0)
-}
+pub(crate) use crate::window_host::normalize_zoom_factor;
 
 pub fn save_popout_sizes(settings_path: &Path, sizes: &HashMap<String, SavedWindowSize>) {
     if sizes.is_empty() {

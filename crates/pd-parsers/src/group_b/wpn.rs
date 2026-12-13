@@ -1,4 +1,4 @@
-use crate::group_a::ps_common::StreetProgression;
+use crate::group_a::ps_common::{parse_leading_units, StreetProgression};
 use crate::group_b::common::{
     deduct_proportionally, default_sentinel_stack, detect_currency, detect_game_type,
     extract_summary_won_amount, infer_uncalled_if_needed, match_player_prefix,
@@ -597,15 +597,14 @@ fn parse_wpn_cash_blinds(header: &str) -> Option<(Units, Units, Units)> {
     // `Hand #2589292762 - Holdem (No Limit) - $2.00/$4.00 - 2025/10/31 21:00:23 UTC`
     for seg in header.split(" - ") {
         let s = seg.trim();
-        if s.contains('/') && !s.contains("202") && !s.contains("201") {
-            let parts: Vec<&str> = s.split('/').collect();
-            if parts.len() == 2 {
-                if let (Some(sb), Some(bb)) = (parse_units(parts[0]), parse_units(parts[1])) {
-                    if bb > 0 {
-                        return Some((sb, bb, 0));
-                    }
-                }
-            }
+        // A date contains two slashes. Looking for year substrings also
+        // discards legitimate stakes such as $101/$202 in compact exports.
+        if let Some((small, big)) = s.split_once('/')
+            && !big.contains('/')
+            && let (Some(sb), Some(bb)) = (parse_units(small), parse_units(big))
+            && bb > 0
+        {
+            return Some((sb, bb, 0));
         }
     }
     None
@@ -704,20 +703,22 @@ fn parse_wpn_action(
         return Some(vec![RawEvent::simple(sno, street, ActionKind::Check, 0)]);
     }
     if let Some(after) = clean.strip_prefix("calls ") {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         let mut ev = RawEvent::simple(sno, street, ActionKind::Call, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
     }
     if let Some(after) = clean.strip_prefix("bets ") {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         let mut ev = RawEvent::simple(sno, street, ActionKind::Bet, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
     }
     if let Some(after) = clean.strip_prefix("raises ") {
-        if let Some(to_pos) = after.find(" to ") {
-            let to_amt = parse_units(after[to_pos + 4..].split_whitespace().next()?)?;
+        if let Some(target) = after.strip_prefix("to ")
+            .or_else(|| after.split_once(" to ").map(|(_, target)| target))
+        {
+            let to_amt = parse_leading_units(target)?;
             return Some(vec![RawEvent {
                 actor_seat: sno,
                 street,
@@ -730,7 +731,7 @@ fn parse_wpn_action(
                 synthesized: false,
             }]);
         }
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         let mut ev = RawEvent::simple(sno, street, ActionKind::Raise, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
@@ -739,7 +740,7 @@ fn parse_wpn_action(
         .strip_prefix("posts ante ")
         .or_else(|| clean.strip_prefix("posts the ante "))
     {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         if amt > 0 && *ante_units == 0 {
             *ante_units = amt;
         }
@@ -751,7 +752,7 @@ fn parse_wpn_action(
         .strip_prefix("posts the small blind ")
         .or_else(|| clean.strip_prefix("posts small blind "))
     {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostSb, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
@@ -760,13 +761,19 @@ fn parse_wpn_action(
         .strip_prefix("posts the big blind ")
         .or_else(|| clean.strip_prefix("posts big blind "))
     {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostBb, amt);
         ev.is_allin_marked = is_allin;
         return Some(vec![ev]);
     }
+    if let Some(after) = clean.strip_prefix("posts dead blind ") {
+        let amt = parse_leading_units(after)?;
+        let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, amt);
+        ev.is_allin_marked = is_allin;
+        return Some(vec![ev]);
+    }
     if let Some(after) = clean.strip_prefix("posts dead ") {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         // WPN/KingsHands logs missed SB+BB post as `posts dead $1.50` ($0.50 dead + $1.00 live BB!)
         if amt > bb_units && sb_units > 0 && amt == bb_units + sb_units {
             return Some(vec![
@@ -790,7 +797,7 @@ fn parse_wpn_action(
     }
     // Bare `nick posts $X` (dead blind / live post out of turn)
     if let Some(after) = clean.strip_prefix("posts ") {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         if amt > bb_units && sb_units > 0 && amt == bb_units + sb_units {
             return Some(vec![
                 RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, sb_units),
@@ -839,7 +846,7 @@ fn parse_wpn_action(
         return Some(vec![RawEvent::simple(sno, show_street, ActionKind::Muck, 0)]);
     }
     if let Some(after) = clean.strip_prefix("collected ") {
-        let amt = parse_units(after.split_whitespace().next()?)?;
+        let amt = parse_leading_units(after)?;
         *has_action_collect = true;
         let after_lo = after.to_ascii_lowercase();
         let is_side_pot = after_lo.contains("side pot");
@@ -878,22 +885,16 @@ fn parse_wpn_summary_line(
         for part in line.split('|') {
             let p = part.trim();
             if let Some(rest) = p.strip_prefix("Total pot ") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(u) = parse_units(tok) {
-                        *total_pot_reported = Some(u);
-                    }
+                if let Some(u) = parse_leading_units(rest) {
+                    *total_pot_reported = Some(u);
                 }
             } else if let Some(rest) = p.strip_prefix("Rake ") {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(u) = parse_units(tok) {
-                        *rake_units = u;
-                    }
+                if let Some(u) = parse_leading_units(rest) {
+                    *rake_units = u;
                 }
             } else if let Some(rest) = p.strip_prefix("Jackpot ").or_else(|| p.strip_prefix("JP ")) {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    if let Some(u) = parse_units(tok) {
-                        *jackpot_units += u;
-                    }
+                if let Some(u) = parse_leading_units(rest) {
+                    *jackpot_units += u;
                 }
             }
         }
@@ -1315,10 +1316,8 @@ fn extract_wpn_pot_line_rake(line: &str) -> Units {
     for part in line.split('|') {
         let p = part.trim();
         if let Some(rest) = p.strip_prefix("Rake ") {
-            if let Some(tok) = rest.split_whitespace().next() {
-                if let Some(u) = parse_units(tok) {
-                    return u.max(0);
-                }
+            if let Some(u) = parse_leading_units(rest) {
+                return u.max(0);
             }
         }
     }

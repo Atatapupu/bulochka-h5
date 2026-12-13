@@ -29,6 +29,7 @@ rusqlite = { version = "0.34", features = ["bundled"] }
 zip = { version = "2", default-features = false, features = ["deflate", "deflate64"] }
 sevenz-rust2 = { version = "0.27", default-features = false, features = ["bzip2", "deflate", "ppmd", "zstd"] }
 flate2 = "1"
+tempfile = "3"
 bytemuck = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 clap = { version = "4", features = ["derive"] }

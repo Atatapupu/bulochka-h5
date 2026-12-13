@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod cursor;
+pub use cursor::{EventCursor, PlayerEventCache};
+
 #[derive(Copy, Clone, Default)]
 pub(crate) struct HandSummaryMasks {
     pub(crate) acted_mask: u16,
@@ -511,6 +514,8 @@ impl RawBlockDraft {
 
 /// Builder for writing an immutable `.pddb` v2 compressed segment directory (`segments/seg_XXXXXX/`).
 pub struct SegmentWriter {
+    /// Keep the next segment reserved while a compaction writer is outside its batch.
+    pub(super) writer_lock: Option<Arc<File>>,
     segment_dir: PathBuf,
     segment_id: u32,
     upload_id: u32,
@@ -564,6 +569,7 @@ impl SegmentWriter {
             0
         };
         Self {
+            writer_lock: None,
             segment_dir: segment_dir.into(),
             segment_id,
             upload_id,
@@ -760,19 +766,7 @@ impl SegmentWriter {
         let mut merged = iter.next().unwrap_or_default();
         for local in iter {
             for (pid, d) in local {
-                let e = merged.entry(pid).or_default();
-                e.hands += d.hands;
-                e.vpip_opps += d.vpip_opps;
-                e.vpip_count += d.vpip_count;
-                e.pfr_count += d.pfr_count;
-                e.three_bet_opps += d.three_bet_opps;
-                e.three_bet_count += d.three_bet_count;
-                e.saw_flop_count += d.saw_flop_count;
-                e.wtsd_count += d.wtsd_count;
-                e.wwsf_count += d.wwsf_count;
-                e.won_sd_count += d.won_sd_count;
-                e.net_bb_sum += d.net_bb_sum;
-                e.ev_bb_sum += d.ev_bb_sum;
+                merged.entry(pid).or_default().merge(d);
             }
         }
         merged.into_iter().collect()
@@ -1281,6 +1275,9 @@ enum SegmentPayload {
 /// Metadata indices stay memory-mapped while compressed `.zst` payloads use positional file I/O
 /// so large 500M+ hand databases keep minimal kernel WorkingSet and page-table overhead.
 pub struct SegmentReader {
+    // A segment number or file name can be reused after closing and replacing a DB.
+    // Only the lifetime of this reader identifies one immutable set of event blocks.
+    reader_id: u64,
     dir: PathBuf,
     header: SegmentHeader,
     first_hand_uid: u64,
@@ -1454,7 +1451,9 @@ impl SegmentReader {
             _ => (0, 0),
         };
 
+        static NEXT_READER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Ok(Self {
+            reader_id: NEXT_READER.fetch_add(1, Ordering::Relaxed),
             dir,
             header,
             first_hand_uid,
@@ -2969,7 +2968,7 @@ impl SegmentReader {
             if idx < n_hands {
                 let start = offsets[idx] as usize;
                 let end = offsets[idx + 1] as usize;
-                if end <= positions.len() {
+                if start <= end && end <= positions.len() {
                     let mut out = Vec::with_capacity(end - start);
                     match &self.payload {
                         SegmentPayload::V1 { .. } => {
@@ -3030,7 +3029,7 @@ impl SegmentReader {
             if idx < n_hands {
                 let start = offsets[idx] as usize;
                 let end = offsets[idx + 1] as usize;
-                if end <= positions.len() {
+                if start <= end && end <= positions.len() {
                     let mut out = Vec::with_capacity(end - start);
                     match &self.payload {
                         SegmentPayload::V1 { .. } => {

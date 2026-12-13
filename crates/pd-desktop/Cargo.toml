@@ -11,6 +11,12 @@ build = "build.rs"
 name = "Bulochka-h5"
 path = "src/main.rs"
 
+# Tao requires the process main thread on macOS. libtest runs each test
+# on a worker, even with --test-threads=1.
+[[test]]
+name = "tao_exit"
+harness = false
+
 [dependencies]
 pd-server = { path = "../pd-server" }
 pd-storage = { path = "../pd-storage" }

@@ -8065,12 +8065,14 @@ Total pot 125 | Rake 0";
 
     #[tokio::test]
     async fn wave3a_python_script_timeout_kills_child_cleanly() {
-        let py_ok = std::process::Command::new("python")
-            .arg("--version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+        let py_ok = crate::handlers_research::launch_python(|executable| {
+            std::process::Command::new(executable)
+                .arg("--version")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+        })
+        .is_ok_and(|s| s.success());
         if !py_ok {
             eprintln!("SKIP: python executable not found on PATH");
             return;
@@ -9974,7 +9976,24 @@ Total pot $1.00 | Rake $0
         .await;
         assert_eq!(imp_a.status, 200);
 
-        // Switching to newly activated `db_b` must evict idle `db_a` from `db_mgr`
+        // Warm the bounded popup event cache on db_a player 1
+        let st_pop = http_request(addr, "POST", "/api/popups/starter", None).await;
+        assert_eq!(st_pop.status, 200);
+        let pid_pop = st_pop.json()["popup_id"].as_i64().unwrap();
+        let ev_a = http_request(
+            addr,
+            "POST",
+            &format!("/api/popups/{pid_pop}/evaluate"),
+            Some(&serde_json::json!({ "subject": { "kind": "player", "player_id": 1 } })),
+        )
+        .await;
+        assert_eq!(ev_a.status, 200);
+        assert!(
+            state.popup_events.cached_bytes() > 0,
+            "single-player popup evaluation should populate popup_events cache"
+        );
+
+        // Switching to newly activated `db_b` must evict idle `db_a` AND clear popup_events cache
         let open_b = http_request(
             addr,
             "POST",
@@ -9987,6 +10006,11 @@ Total pot $1.00 | Rake $0
         )
         .await;
         assert_eq!(open_b.status, 200);
+        assert_eq!(
+            state.popup_events.cached_bytes(),
+            0,
+            "switching active DB must clear popup_events so old-DB player 1 never starves new-DB player 1"
+        );
         {
             let (active, reg) = state.list_registered_dbs().unwrap();
             let paths: Vec<_> = reg.iter().map(|(p, _)| p).collect();
@@ -11792,7 +11816,7 @@ Dealt to Hero888 [ As, Kd ]
 Hero888 raises [$200]
 Opp888 folds
 ** Summary **
-Hero888 collected [ $250 ]
+Hero888 collected [ $200 ]
 
 #Game No : 1352865792
 ***** 888poker Hand History for Game 1352865792 *****

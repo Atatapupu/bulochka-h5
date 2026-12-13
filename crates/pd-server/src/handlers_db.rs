@@ -2531,6 +2531,18 @@ pub async fn start_compact_job(
         let db_arc_cl = Arc::clone(&db_arc);
         let db_path_cl = db_path.clone();
         tokio::task::spawn_blocking(move || -> ApiResult<(pd_storage::CompactionPlan, u64)> {
+            let needs_retry = {
+                let db = db_arc_cl
+                    .read()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.has_pending_finishes() && !db.has_active_uploads()
+            };
+            if needs_retry {
+                let mut db = db_arc_cl
+                    .write()
+                    .map_err(|_| ApiError::internal("db lock poisoned"))?;
+                db.retry_pending_finishes()?;
+            }
             let plan = {
                 let db = db_arc_cl
                     .read()

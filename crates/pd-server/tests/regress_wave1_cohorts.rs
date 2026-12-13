@@ -94,6 +94,35 @@ Total pot $1.00 | Rake $0
     (state, TempDir(dir))
 }
 
+#[tokio::test]
+async fn by_player_selection_keeps_labels_order_and_stats() {
+    use pd_server::handlers_stats::{stats_by_player, StatsByPlayerRequest};
+
+    let (state, _tmp) = setup_nlh_state("by_player_selection");
+    for stat_ids in [vec!["HANDS", "BB_PER_100"], vec!["HANDS", "VPIP"]] {
+        let request = |player_ids| StatsByPlayerRequest {
+            popup_id: None,
+            stat_ids: stat_ids.iter().map(|s| s.to_string()).collect(),
+            min_hands: Some(2),
+            player_ids,
+            filter: None,
+        };
+        let all = stats_by_player(State(state.clone()), Json(request(None))).await.unwrap().0;
+        assert_eq!(all.players.len(), 2);
+        let a = &all.players[0];
+        let b = &all.players[1];
+        assert_eq!((a.hands, b.hands), (2, 2));
+        assert!(a.player_id < b.player_id);
+        assert_eq!((a.name.as_str(), b.name.as_str()), ("Alpha", "Bravo"));
+        let ids = vec![b.player_id, 999_999, a.player_id, b.player_id];
+        let selected = stats_by_player(State(state.clone()), Json(request(Some(ids))))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(serde_json::json!(selected.players), serde_json::json!(all.players));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn svd4_empty_conditions_dynamic_cohort_honors_rule_filter() {
     let (state, _tmp) = setup_nlh_state("svd4");

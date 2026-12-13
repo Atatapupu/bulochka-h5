@@ -15,14 +15,16 @@ pub use pd_stats::{
     CustomStatStoredSpec, ExpressionBuilderSpec, PlainBuilderSpec,
 };
 use pd_stats::{
-    combo_169_label, compute_cell_distribution_with_hands_cancellable, is_identity_value_expr,
-    query_stat_hands_with_minus_set_cancellable, BxCounts, CellDistributionRequest,
+    combo_169_label, compute_cell_distribution_with_hands_and_cache, is_identity_value_expr,
+    query_stat_hands_with_minus_set_and_cache, query_stat_hands_with_minus_set_cancellable,
+    BxCounts, CellDistributionRequest,
     DrilldownEntry, DrilldownFilter, ExpressionStatDef, FcrCounts, HandSet, HistogramSpec,
     InlineDrilldownSpec, Matrix13x13, PostflopCategoryBreakdown, PostflopDiagram19, Pred,
     SizingBasis, StatDef, StatEngine, StatRegistry, StatScope, StatValueMode,
     CANONICAL_NUMERIC_FIELDS, H2N_STRENGTH_META, H2N_STRENGTH_SLOTS,
 };
-use pd_storage::Database;
+use pd_storage::{Database, PlayerSummaryRecord};
+use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -1145,6 +1147,9 @@ pub async fn inspect_stat(
         }
 
         let (metric, decimals) = infer_stat_metric_and_decimals(registry, &resolved_stat_id);
+        // Reuse only decoded events from the popup. Each inspector query
+        // still applies its own filters, sizing and hand-set selection.
+        let event_cache = cached_popup.as_ref().map(|_| &state_cl.popup_events);
 
         // Check if this is an expression stat without any plain stat dependency (e.g. constant H2N3 stub)
         let has_plain_deps = match registry.get(&resolved_stat_id) {
@@ -1223,7 +1228,7 @@ pub async fn inspect_stat(
             .map(|mid| (mid, minus_hand_set.unwrap_or(hand_set)));
 
         if req.hands_only {
-            let dd = query_stat_hands_with_minus_set_cancellable(
+            let dd = query_stat_hands_with_minus_set_and_cache(
                 &db,
                 registry,
                 &subject,
@@ -1235,6 +1240,7 @@ pub async fn inspect_stat(
                 limit,
                 offset,
                 &is_aborted,
+                event_cache,
             )?;
             let items: Vec<DrilldownHandDto> = dd
                 .hands
@@ -1316,7 +1322,9 @@ pub async fn inspect_stat(
                     }
                 }
                 let refs: Vec<&str> = eval_ids.iter().map(String::as_str).collect();
-                let res_map = StatEngine::compute_cancellable(&db, registry, &subject, &qf, &refs, &is_aborted)?;
+                let res_map = StatEngine::compute_cancellable_with_cache(
+                    &db, registry, &subject, &qf, &refs, &is_aborted, event_cache,
+                )?;
                 let main_res = res_map.get(&resolved_stat_id).cloned().unwrap_or_else(|| {
                     pd_stats::StatResult::from_expression(resolved_stat_id.clone(), None)
                 });
@@ -1407,7 +1415,7 @@ pub async fn inspect_stat(
             None
         };
 
-        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_cancellable(
+        let (dist, inline_dd_opt) = compute_cell_distribution_with_hands_and_cache(
             &db,
             registry,
             &subject,
@@ -1416,6 +1424,7 @@ pub async fn inspect_stat(
             &build_h2n_distribution_request(&sizing_cfg),
             inline_spec.as_ref(),
             &is_aborted,
+            event_cache,
         )?;
 
         // Automatically align drilldown sizing direction with the exact histogram mode computed by `dist`.
@@ -1430,7 +1439,7 @@ pub async fn inspect_stat(
 
         let dd = match inline_dd_opt {
             Some(dd) => dd,
-            None => query_stat_hands_with_minus_set_cancellable(
+            None => query_stat_hands_with_minus_set_and_cache(
                 &db,
                 registry,
                 &subject,
@@ -1442,6 +1451,7 @@ pub async fn inspect_stat(
                 limit,
                 offset,
                 &is_aborted,
+                event_cache,
             )?,
         };
 
@@ -2220,6 +2230,27 @@ pub struct StatsByPlayerResponse {
     pub players: Vec<PlayerStatsRowDto>,
 }
 
+/// Use the same in-flight deltas as point reads. If a batch fails, preserve
+/// the original best-effort behavior for every other player in the selection.
+fn selected_summaries(db: &Database, ids: &[u64]) -> HashMap<u64, PlayerSummaryRecord> {
+    db.get_player_summaries_batch(ids).unwrap_or_else(|_| {
+        ids.iter()
+            .filter_map(|&pid| db.get_player_summary(pid).ok().flatten().map(|s| (pid, s)))
+            .collect()
+    })
+}
+
+fn player_label(
+    db: &Database,
+    pid: u64,
+    loaded: Option<(pd_model::Room, String)>,
+) -> (String, String) {
+    loaded
+        .or_else(|| db.player_name_owned(pid))
+        .map(|(room, name)| (room.as_str().to_string(), name))
+        .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")))
+}
+
 fn try_stats_by_player_summary_fast_path(
     db: &Database,
     resolved_ids: &[(String, String)],
@@ -2242,40 +2273,8 @@ fn try_stats_by_player_summary_fast_path(
         return None;
     }
 
-    let summary_rows: Vec<(u64, pd_storage::PlayerSummaryRecord)> = if let Some(pids) = only_pids {
-        let mut out = Vec::with_capacity(pids.len());
-        for &pid in pids {
-            if let Ok(Some(s)) = db.get_player_summary(pid) {
-                if s.hands > 0 && s.hands >= min_hands {
-                    out.push((pid, s));
-                }
-            }
-        }
-        out
-    } else {
-        let page = db
-            .query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: Some(min_hands.max(1)),
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })
-            .ok()?;
-        page.rows
-            .into_iter()
-            .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
-            .map(|r| (r.player_id, r.summary))
-            .collect()
-    };
-
-    let mut rows = Vec::with_capacity(summary_rows.len());
-    for (pid, s) in summary_rows {
-        let (room, name) = db
-            .player_name_owned(pid)
-            .map(|(r, n)| (r.as_str().to_string(), n))
-            .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
+    let make_row = |pid, s: PlayerSummaryRecord, label| {
+        let (room, name) = player_label(db, pid, label);
         let mut stats_out = std::collections::BTreeMap::new();
         for (raw_key, rid) in resolved_ids {
             let val = if rid.eq_ignore_ascii_case("HANDS") {
@@ -2297,15 +2296,50 @@ fn try_stats_by_player_summary_fast_path(
                 },
             );
         }
-        rows.push(PlayerStatsRowDto {
+        PlayerStatsRowDto {
             player_id: pid,
             room,
             name,
             hands: s.hands,
             stats: stats_out,
-        });
+        }
+    };
+
+    if let Some(pids) = only_pids {
+        let ids: Vec<_> = pids.iter().copied().collect();
+        let mut rows = Vec::new();
+        for batch in ids.chunks(2_000) {
+            let mut summaries = selected_summaries(db, batch);
+            summaries.retain(|_, s| s.hands > 0 && s.hands >= min_hands);
+            let selected: Vec<_> = summaries.keys().copied().collect();
+            let mut names = db.player_names_batch(&selected);
+            for (pid, s) in summaries {
+                rows.push(make_row(pid, s, names.remove(&pid)));
+            }
+        }
+        rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+        return Some(rows);
     }
-    rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+
+    // The join already supplies the name and room, in hands DESC, player_id ASC
+    // order. Do not throw them away and perform another SQLite read per player.
+    let page = db
+        .query_player_summaries(&pd_storage::PlayerSummaryQuery {
+            room_id: None,
+            name_contains: None,
+            min_hands: Some(min_hands.max(1)),
+            sort_by: "hands",
+            limit: 5_000_000,
+            offset: 0,
+        })
+        .ok()?;
+    let rows = page.rows.into_iter()
+        .filter(|r| r.summary.hands > 0 && r.summary.hands >= min_hands)
+        .map(|r| {
+            let label = (pd_model::Room::from_u8(r.room_id), r.name);
+            make_row(r.player_id, r.summary, Some(label))
+        })
+        .collect();
     Some(rows)
 }
 
@@ -2403,7 +2437,7 @@ pub async fn stats_by_player(
         }
 
         let id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
-        let by_player = StatEngine::compute_per_player_cancellable(
+        let mut by_player = StatEngine::compute_per_player_cancellable(
             &db,
             &reg,
             &query_filter,
@@ -2413,38 +2447,9 @@ pub async fn stats_by_player(
             &is_aborted,
         )?;
 
-        // Fetch total hands per player for ONLY the returned player_ids when small (avoids 5M full-table read!)
-        let hands_map: std::collections::HashMap<u64, u64> = if by_player.len() <= 2_000 {
-            let mut m = std::collections::HashMap::with_capacity(by_player.len());
-            for &pid in by_player.keys() {
-                if let Ok(Some(s)) = db.get_player_summary(pid) {
-                    m.insert(pid, s.hands);
-                }
-            }
-            m
-        } else {
-            let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
-                room_id: None,
-                name_contains: None,
-                min_hands: if min_hands > 0 { Some(min_hands) } else { None },
-                sort_by: "hands",
-                limit: 5_000_000,
-                offset: 0,
-            })?;
-            sum_page
-                .rows
-                .into_iter()
-                .map(|r| (r.player_id, r.summary.hands))
-                .collect()
-        };
-
-        let mut rows: Vec<PlayerStatsRowDto> = Vec::with_capacity(by_player.len());
-        for (pid, smap) in by_player {
-            let (room, name) = db
-                .player_name_owned(pid)
-                .map(|(r, n)| (r.as_str().to_string(), n))
-                .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")));
-            let hands = hands_map.get(&pid).copied().unwrap_or(0);
+        let mut rows = Vec::with_capacity(by_player.len());
+        let mut push_row = |pid, hands, label, smap: HashMap<String, pd_stats::StatResult>| {
+            let (room, name) = player_label(&db, pid, label);
             let mut stats_out = std::collections::BTreeMap::new();
             for (raw_key, rid) in &resolved_ids {
                 if let Some(r) = smap.get(rid) {
@@ -2468,6 +2473,37 @@ pub async fn stats_by_player(
                 hands,
                 stats: stats_out,
             });
+        };
+
+        if by_player.len() <= 2_000 {
+            let ids: Vec<_> = by_player.keys().copied().collect();
+            let summaries = selected_summaries(&db, &ids);
+            let mut names = db.player_names_batch(&ids);
+            for (pid, smap) in by_player {
+                let hands = summaries.get(&pid).map_or(0, |s| s.hands);
+                push_row(pid, hands, names.remove(&pid), smap);
+            }
+        } else {
+            let sum_page = db.query_player_summaries(&pd_storage::PlayerSummaryQuery {
+                room_id: None,
+                name_contains: None,
+                min_hands: if min_hands > 0 { Some(min_hands) } else { None },
+                sort_by: "hands",
+                limit: 5_000_000,
+                offset: 0,
+            })?;
+            // Consume the joined rows directly instead of building a second,
+            // potentially multi-million-entry map and fetching all names again.
+            for r in sum_page.rows {
+                if let Some(smap) = by_player.remove(&r.player_id) {
+                    let label = (pd_model::Room::from_u8(r.room_id), r.name);
+                    push_row(r.player_id, r.summary.hands, Some(label), smap);
+                }
+            }
+            // A legacy or incomplete summary can omit players found by the scan.
+            for (pid, smap) in by_player {
+                push_row(pid, 0, None, smap);
+            }
         }
         rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
         let total_players = rows.len();
