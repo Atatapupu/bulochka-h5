@@ -2252,8 +2252,37 @@ fn player_label(
         .unwrap_or_else(|| ("unknown".to_string(), format!("Player #{pid}")))
 }
 
+#[derive(Clone, Copy)]
+enum SummaryFastStatKind {
+    Hands,
+    NetBbMean { scale: f64 },
+    EvNetBbMean { scale: f64 },
+}
+
+/// Exact `player_summary` fast-path for unfiltered `/api/stats/by-player` requests.
+///
+/// **Strict Zero-Accuracy-Loss Proof:**
+/// - **Supported (100% bit-exact across all 6 `PlayerStatCellDto` fields):**
+///   Unfiltered `StatScope::Hand` stats with `opp == Pred::True` and no per-stat filter:
+///   `HANDS` (`Count`, `act == Pred::True`), `BB_PER_100` (`Mean { NetBb, scale }`), and
+///   `EV_BB_PER_100` (`Mean { EvNetBb, scale }`). Both VM and `player_summary` include walks,
+///   `DEAD_SB_HAND`, and 0-bb hands (`bb_units.max(1)`), ignore card overlays (unfiltered),
+///   and reflect tombstoned uploads whenever `!db.is_summary_dirty()`. Validating `StatDef::Plain`
+///   against `reg` also prevents a custom/popup stat with a per-stat filter from shadowing a
+///   canonical ID and hitting this fast-path.
+/// - **Intentionally EXCLUDED (`VPIP`, `PFR`, `THREEBET`, `WTSD`, `WWSF`, `WSD`):**
+///   1. `PlayerStatCellDto` unconditionally serializes `net_bb_total` and `ev_from_node_bb_total`
+///      summed ONLY over matched action hands (e.g. hands where Hero VPIP'd/PFR'd), whereas
+///      `player_summary` only stores all-hands `net_bb_sum` / `ev_bb_sum`.
+///   2. `scan_hand_summary_masks` sets `pfr_mask` on every preflop `ActionKind::AllIn` (even
+///      all-in calls) and skips `seat >= 16`, whereas the VM resolves call-vs-raise exactly.
+///   3. `THREEBET` in the VM is Decision-scope (`NBets == 1 && NShortAllins == 0 && RaiseAvail`
+///      under `AllInMode`), not `pf_flags::THREE_BET_OPP`; `WTSD`/`WWSF`/`WSD` use `Pred::ActedFlop`
+///      and `WON_ANY_POT`, whereas `player_summary` uses `saw_flop_count` and `WWSF_WON`.
+///   These stats must evaluate through `StatEngine::compute_per_player[_compact]_cancellable`.
 fn try_stats_by_player_summary_fast_path(
     db: &Database,
+    reg: &StatRegistry,
     resolved_ids: &[(String, String)],
     query_filter: &pd_stats::QueryFilter,
     min_hands: u64,
@@ -2265,25 +2294,42 @@ fn try_stats_by_player_summary_fast_path(
     {
         return None;
     }
-    let all_supported = resolved_ids.iter().all(|(_, rid)| {
-        rid.eq_ignore_ascii_case("HANDS")
-            || rid.eq_ignore_ascii_case("BB_PER_100")
-            || rid.eq_ignore_ascii_case("EV_BB_PER_100")
-    });
-    if !all_supported {
-        return None;
+
+    let mut stat_kinds = Vec::with_capacity(resolved_ids.len());
+    for (raw_key, rid) in resolved_ids {
+        let StatDef::Plain(p) = reg.get(rid)? else {
+            return None;
+        };
+        if p.filter.is_some() || p.scope != StatScope::Hand || p.opp != Pred::True {
+            return None;
+        }
+        let kind = match p.value_mode {
+            StatValueMode::Count if p.act == Pred::True => SummaryFastStatKind::Hands,
+            StatValueMode::Mean {
+                field: pd_stats::NumericField::NetBb,
+                scale,
+            } => SummaryFastStatKind::NetBbMean { scale },
+            StatValueMode::Mean {
+                field: pd_stats::NumericField::EvNetBb,
+                scale,
+            } => SummaryFastStatKind::EvNetBbMean { scale },
+            _ => return None,
+        };
+        stat_kinds.push((raw_key, kind));
     }
 
     let make_row = |pid, s: PlayerSummaryRecord, label| {
         let (room, name) = player_label(db, pid, label);
         let mut stats_out = std::collections::BTreeMap::new();
-        for (raw_key, rid) in resolved_ids {
-            let val = if rid.eq_ignore_ascii_case("HANDS") {
-                Some(s.hands as f64)
-            } else if rid.eq_ignore_ascii_case("BB_PER_100") {
-                Some((s.net_bb_sum / (s.hands as f64)) * 100.0)
-            } else {
-                Some((s.ev_bb_sum / (s.hands as f64)) * 100.0)
+        for &(raw_key, kind) in &stat_kinds {
+            let val = match kind {
+                SummaryFastStatKind::Hands => Some(s.hands as f64),
+                SummaryFastStatKind::NetBbMean { scale } => {
+                    Some((s.net_bb_sum / (s.hands as f64)) * scale)
+                }
+                SummaryFastStatKind::EvNetBbMean { scale } => {
+                    Some((s.ev_bb_sum / (s.hands as f64)) * scale)
+                }
             };
             stats_out.insert(
                 raw_key.clone(),
@@ -2424,6 +2470,7 @@ pub async fn stats_by_player(
 
         if let Some(rows) = try_stats_by_player_summary_fast_path(
             &db,
+            &reg,
             &resolved_ids,
             &query_filter,
             min_hands,
@@ -2438,6 +2485,9 @@ pub async fn stats_by_player(
         }
 
         let id_refs: Vec<&str> = resolved_ids.iter().map(|(_, rid)| rid.as_str()).collect();
+        // STAGE-B HOOK (WS2): wire `StatEngine::compute_per_player_compact_cancellable` here
+        // once WS2 merges (zero-hash dense slab + 32B `CompactFreqAcc` preserving exact
+        // `net_bb_total` & `ev_from_node_bb_total` for Frequency/Count batches).
         let mut by_player = StatEngine::compute_per_player_cancellable(
             &db,
             &reg,
@@ -2476,6 +2526,7 @@ pub async fn stats_by_player(
             });
         };
 
+        let mut needs_sort = true;
         if by_player.len() <= 2_000 {
             let ids: Vec<_> = by_player.keys().copied().collect();
             let summaries = selected_summaries(&db, &ids);
@@ -2493,20 +2544,25 @@ pub async fn stats_by_player(
                 limit: 5_000_000,
                 offset: 0,
             })?;
-            // Consume the joined rows directly instead of building a second,
-            // potentially multi-million-entry map and fetching all names again.
+            // Consume the joined rows directly in `hands DESC, player_id ASC` order instead of
+            // building a second map and fetching all names again.
             for r in sum_page.rows {
                 if let Some(smap) = by_player.remove(&r.player_id) {
                     let label = (pd_model::Room::from_u8(r.room_id), r.name);
                     push_row(r.player_id, r.summary.hands, Some(label), smap);
                 }
             }
+            // If every player was matched in `sum_page.rows`, `rows` is already strictly sorted
+            // by `(hands DESC, player_id ASC)` from SQLite's `ORDER BY ps.hands DESC, ps.player_id ASC`.
+            needs_sort = !by_player.is_empty();
             // A legacy or incomplete summary can omit players found by the scan.
             for (pid, smap) in by_player {
                 push_row(pid, 0, None, smap);
             }
         }
-        rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+        if needs_sort {
+            rows.sort_unstable_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.player_id.cmp(&b.player_id)));
+        }
         let total_players = rows.len();
 
         Ok(StatsByPlayerResponse {
@@ -2519,4 +2575,211 @@ pub async fn stats_by_player(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod ws5_stats_fast_path_tests {
+    use super::*;
+
+    fn make_ps_hands_with_walk_and_vpip() -> Vec<String> {
+        vec![
+            "\
+PokerStars Hand #910001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:00:00 UTC
+Table 'WalkTest' 6-max Seat #1 is the button
+Seat 1: Alpha ($100.00 in chips)
+Seat 2: Beta ($100.00 in chips)
+Seat 3: Gamma ($100.00 in chips)
+Beta: posts small blind $0.50
+Gamma: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [Ah Kd]
+Alpha: raises $2.00 to $3.00
+Beta: folds
+Gamma: calls $2.00
+*** FLOP *** [As 7d 2c]
+Gamma: checks
+Alpha: bets $4.00
+Gamma: folds
+Uncalled bet ($4.00) returned to Alpha
+Alpha collected $6.25 from pot
+*** SUMMARY ***
+Total pot $6.50 | Rake $0.25
+Board [As 7d 2c]"
+                .to_string(),
+            "\
+PokerStars Hand #910002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:01:00 UTC
+Table 'WalkTest' 6-max Seat #2 is the button
+Seat 1: Alpha ($103.25 in chips)
+Seat 2: Beta ($99.50 in chips)
+Seat 3: Gamma ($97.00 in chips)
+Gamma: posts small blind $0.50
+Alpha: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [7c 2d]
+Beta: folds
+Gamma: folds
+Uncalled bet ($0.50) returned to Alpha
+Alpha collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00"
+                .to_string(),
+            "\
+PokerStars Hand #910003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:02:00 UTC
+Table 'WalkTest' 6-max Seat #3 is the button
+Seat 1: Alpha ($103.75 in chips)
+Seat 2: Beta ($99.50 in chips)
+Seat 3: Gamma ($96.50 in chips)
+Alpha: posts small blind $0.50
+Beta: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Alpha [9s 9h]
+Gamma: folds
+Alpha: folds
+Uncalled bet ($0.50) returned to Beta
+Beta collected $1.00 from pot
+*** SUMMARY ***
+Total pot $1.00 | Rake $0.00"
+                .to_string(),
+        ]
+    }
+
+    #[test]
+    fn ws5_summary_fast_path_bit_exact_with_vm_and_strictly_guards_conditional_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_stats_fp_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+        let (canonical, quarantine) =
+            crate::importer::process_hand_chunk(make_ps_hands_with_walk_and_vpip(), true, 1);
+        assert_eq!(canonical.len(), 3);
+        db.ingest_hands("walk_test.txt", canonical, quarantine)
+            .unwrap();
+
+        let reg = pd_stats::canonical_pack();
+        let qf = pd_stats::QueryFilter::default();
+
+        // 1. Supported unfiltered Hand-scope Pred::True stats match VM compute_per_player bit-for-bit
+        //    (including on walk hand #910002!).
+        let supported = vec![
+            ("HANDS".to_string(), "HANDS".to_string()),
+            ("BB_PER_100".to_string(), "BB_PER_100".to_string()),
+            ("EV_BB_PER_100".to_string(), "EV_BB_PER_100".to_string()),
+        ];
+        let fp_rows = try_stats_by_player_summary_fast_path(&db, &reg, &supported, &qf, 1, None)
+            .expect("HANDS/BB_PER_100/EV_BB_PER_100 must hit summary fast-path");
+        let vm_map = StatEngine::compute_per_player_cancellable(
+            &db,
+            &reg,
+            &qf,
+            &["HANDS", "BB_PER_100", "EV_BB_PER_100"],
+            1,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(fp_rows.len(), vm_map.len());
+        assert_eq!(fp_rows.len(), 3);
+        for row in &fp_rows {
+            let vm_row = vm_map.get(&row.player_id).expect("player present in VM");
+            for key in ["HANDS", "BB_PER_100", "EV_BB_PER_100"] {
+                let fc = &row.stats[key];
+                let vc = &vm_row[key];
+                assert_eq!(fc.actions, vc.actions, "actions mismatch for {key}");
+                assert_eq!(fc.opps, vc.opps, "opps mismatch for {key}");
+                assert_eq!(fc.pct, vc.pct, "pct mismatch for {key}");
+                assert!(
+                    (fc.value.unwrap() - vc.value.unwrap()).abs() < 1e-12,
+                    "value mismatch for {key}"
+                );
+                assert!(
+                    (fc.net_bb_total - vc.net_bb_total).abs() < 1e-12,
+                    "net_bb_total mismatch for {key}"
+                );
+                assert!(
+                    (fc.ev_from_node_bb_total - vc.ev_from_node_bb_total).abs() < 1e-12,
+                    "ev_from_node_bb_total mismatch for {key}"
+                );
+            }
+        }
+
+        // Also test `only_pids` subset fast-path parity.
+        let subset: std::collections::HashSet<u64> =
+            fp_rows.iter().take(2).map(|r| r.player_id).collect();
+        let fp_sub =
+            try_stats_by_player_summary_fast_path(&db, &reg, &supported, &qf, 1, Some(&subset))
+                .expect("subset must hit fast-path");
+        assert_eq!(fp_sub.len(), 2);
+
+        // 2. VPIP / PFR / THREEBET / WTSD / WWSF / WSD MUST bypass summary fast-path because
+        //    VM `net_bb_total` / `ev_from_node_bb_total` sum ONLY over matched action hands!
+        for forbidden in ["VPIP", "PFR", "THREEBET", "WTSD", "WWSF", "WSD"] {
+            let req_ids = vec![
+                ("HANDS".to_string(), "HANDS".to_string()),
+                (forbidden.to_string(), forbidden.to_string()),
+            ];
+            assert!(
+                try_stats_by_player_summary_fast_path(&db, &reg, &req_ids, &qf, 1, None).is_none(),
+                "{forbidden} MUST NOT use player_summary fast-path"
+            );
+        }
+
+        // Prove mathematically on Alpha: Alpha VPIP'd in hand 1 (+3.25bb), walked in hand 2 (+0.50bb),
+        // folded SB in hand 3 (-0.50bb). Total net_bb = +3.25bb, while VPIP net_bb_total = +3.25bb;
+        // for Gamma: VPIP'd in hand 1 (-3.00bb), folded SB in hand 2 (-0.50bb), folded BTN in hand 3 (0).
+        // Total net_bb = -3.50bb != VPIP net_bb_total = -3.00bb!
+        let vpip_vm = StatEngine::compute_per_player_cancellable(
+            &db,
+            &reg,
+            &qf,
+            &["HANDS", "VPIP"],
+            1,
+            None,
+            &|| false,
+        )
+        .unwrap();
+        let gamma_id = fp_rows
+            .iter()
+            .find(|r| r.name == "Gamma")
+            .unwrap()
+            .player_id;
+        let gamma_hands_net = vpip_vm[&gamma_id]["HANDS"].net_bb_total;
+        let gamma_vpip_net = vpip_vm[&gamma_id]["VPIP"].net_bb_total;
+        assert!(
+            (gamma_hands_net - gamma_vpip_net).abs() > 0.25,
+            "VPIP conditional net_bb_total ({gamma_vpip_net}) differs from all-hands net_bb_sum ({gamma_hands_net})"
+        );
+
+        // 3. A custom/popup stat shadowing "HANDS" with a per-stat filter MUST bypass fast-path.
+        let mut custom_reg = pd_stats::canonical_pack();
+        let mut filtered_hands = pd_stats::PlainStatDef::count(
+            "HANDS",
+            StatScope::Hand,
+            Pred::True,
+            "Filtered hands shadow",
+        );
+        let mut fqf = pd_stats::QueryFilter::default();
+        fqf.exclude_walks = true;
+        filtered_hands.filter = Some(fqf);
+        custom_reg.register_plain(filtered_hands);
+        assert!(
+            try_stats_by_player_summary_fast_path(
+                &db,
+                &custom_reg,
+                &[("HANDS".to_string(), "HANDS".to_string())],
+                &qf,
+                1,
+                None,
+            )
+            .is_none(),
+            "filtered HANDS shadow must bypass unfiltered summary fast-path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

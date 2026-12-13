@@ -2281,6 +2281,34 @@ fn graph_currency_symbol(c: Currency) -> &'static str {
 
 mod graph_merge;
 
+/// Fast non-cryptographic Fx hasher for high-cardinality `(room_id, tournament_hash)` sets
+/// in `player_graph` (zero external crate dependency).
+#[derive(Default)]
+struct FxGraphHasher(u64);
+
+impl std::hash::Hasher for FxGraphHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FxGraphSet<T> = HashSet<T, std::hash::BuildHasherDefault<FxGraphHasher>>;
+
 pub async fn player_graph(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PlayerGraphRequest>,
@@ -2454,7 +2482,7 @@ pub async fn player_graph(
             let mut currency_counts: [u64; 16] = [0; 16];
             let mut total_hands: u64 = 0;
             let mut seat_hands: u64 = 0;
-            let mut distinct_tournaments: HashSet<(u8, u64)> = HashSet::new();
+            let mut distinct_tournaments: FxGraphSet<(u8, u64)> = FxGraphSet::default();
             let mut cum_net_bb = 0.0f64;
             let mut cum_ev_bb = 0.0f64;
             let mut cum_sd_bb = 0.0f64;
@@ -2480,19 +2508,15 @@ pub async fn player_graph(
             let mut bucket_max: Option<PlayerGraphPointDto> = None;
             let mut in_bucket: u64 = 0;
 
+            // Compact 40B integer per-hand accumulator (half the cache footprint of float fields;
+            // converts `i64` units -> `f64` bb/cash ONCE per hand instead of per seat).
             #[derive(Default, Clone, Copy)]
             struct HandAgg {
-                seen: bool,
-                seats: u32,
+                net_units: i64,
+                ev_units: i64,
+                sd_units: i64,
                 rake_units: i64,
-                net_bb: f64,
-                ev_bb: f64,
-                sd_bb: f64,
-                nsd_bb: f64,
-                net_cash: f64,
-                ev_cash: f64,
-                sd_cash: f64,
-                nsd_cash: f64,
+                seats: u32,
             }
 
             #[repr(C)]
@@ -2520,11 +2544,11 @@ pub async fn player_graph(
                 splash_cash: f64,
             }
 
-            // Shared bounded 4-thread pool for parallel Zstd decompression & segment aggregation (keeps CPU <= 70%).
+            // Shared bounded thread pool for parallel Zstd decompression & segment aggregation (keeps CPU <= 70%).
             static GRAPH_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
             let graph_pool = GRAPH_POOL.get_or_init(|| {
                 let threads = std::thread::available_parallelism()
-                    .map(|n| n.get().clamp(2, 6))
+                    .map(|n| ((n.get() * 2) / 3).clamp(4, 16))
                     .unwrap_or(4);
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
@@ -2701,50 +2725,47 @@ pub async fn player_graph(
                 let hands = seg.hands();
                 let mut aggs = vec![HandAgg::default(); hands.len()];
                 let inv_scale = 1.0 / scale;
-                let mut accum_rec = |hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
-                    let inv_bb = 1.0 / (hand.bb_units.max(1) as f64);
-                    let n_bb = (rec.net_units as f64) * inv_bb;
-                    let e_bb = (rec.ev_net_units as f64) * inv_bb;
-                    let n_c = (rec.net_units as f64) * inv_scale;
-                    let e_c = (rec.ev_net_units as f64) * inv_scale;
+                let mut accum_rec = |_hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
                     let is_sd = (rec.preflop_flags & pf_flags::WENT_TO_SD) != 0;
                     let a = &mut aggs[rec.hand_local_idx as usize];
-                    a.seen = true;
                     a.seats += 1;
                     a.rake_units += rec.rake_units.max(0);
-                    a.net_bb += n_bb;
-                    a.ev_bb += e_bb;
-                    a.net_cash += n_c;
-                    a.ev_cash += e_c;
+                    a.net_units += rec.net_units;
+                    a.ev_units += rec.ev_net_units;
                     if is_sd {
-                        a.sd_bb += n_bb;
-                        a.sd_cash += n_c;
-                    } else {
-                        a.nsd_bb += n_bb;
-                        a.nsd_cash += n_c;
+                        a.sd_units += rec.net_units;
                     }
                 };
+                // STAGE-B HOOK (WS1): when `seg.hand_seats_hot()` mmap is available, scan it
+                // directly with zero Zstd decompression instead of `for_each_player_block_bulk_cancellable`.
+                let mut blk_buf: Vec<pd_model::PlayerHandRec> = Vec::new();
+                let mut comp_buf: Vec<u8> = Vec::new();
                 if need_dec_stacks {
                     let is_v2 = seg.is_v2();
                     let mut pending: Vec<pd_model::PlayerHandRec> = Vec::new();
-                    seg.for_each_player_block_serial_cancellable(Some(&client_cancelled), |blk| {
-                        for raw_rec in blk {
-                            if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                continue;
+                    seg.for_each_player_block_bulk_cancellable(
+                        Some(&client_cancelled),
+                        &mut blk_buf,
+                        &mut comp_buf,
+                        |blk| {
+                            for raw_rec in blk {
+                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                    continue;
+                                }
+                                let hidx = raw_rec.hand_local_idx as usize;
+                                let Some(hand) = hands.get(hidx) else {
+                                    continue;
+                                };
+                                let mut rec = *raw_rec;
+                                if apply_overlays {
+                                    overlays.apply(&mut rec);
+                                }
+                                if compiled_qf.matches_hand(hand, &rec) {
+                                    pending.push(rec);
+                                }
                             }
-                            let hidx = raw_rec.hand_local_idx as usize;
-                            let Some(hand) = hands.get(hidx) else {
-                                continue;
-                            };
-                            let mut rec = *raw_rec;
-                            if apply_overlays {
-                                overlays.apply(&mut rec);
-                            }
-                            if compiled_qf.matches_hand(hand, &rec) {
-                                pending.push(rec);
-                            }
-                        }
-                    })?;
+                        },
+                    )?;
                     pending.sort_unstable_by_key(|r| r.hand_local_idx);
                     let mut ev_buf: Vec<EventV2Rec> = Vec::new();
                     let mut cur_blk: Option<(usize, u64, usize)> = None;
@@ -2766,32 +2787,45 @@ pub async fn player_graph(
                         }
                     }
                 } else {
-                    seg.for_each_player_block_serial_cancellable(Some(&client_cancelled), |blk| {
-                        for raw_rec in blk {
-                            if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
-                                continue;
+                    seg.for_each_player_block_bulk_cancellable(
+                        Some(&client_cancelled),
+                        &mut blk_buf,
+                        &mut comp_buf,
+                        |blk| {
+                            for raw_rec in blk {
+                                if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                    continue;
+                                }
+                                let hidx = raw_rec.hand_local_idx as usize;
+                                let Some(hand) = hands.get(hidx) else {
+                                    continue;
+                                };
+                                let mut rec = *raw_rec;
+                                if apply_overlays {
+                                    overlays.apply(&mut rec);
+                                }
+                                if compiled_qf.matches_hand(hand, &rec) {
+                                    accum_rec(hand, &rec);
+                                }
                             }
-                            let hidx = raw_rec.hand_local_idx as usize;
-                            let Some(hand) = hands.get(hidx) else {
-                                continue;
-                            };
-                            let mut rec = *raw_rec;
-                            if apply_overlays {
-                                overlays.apply(&mut rec);
-                            }
-                            if compiled_qf.matches_hand(hand, &rec) {
-                                accum_rec(hand, &rec);
-                            }
-                        }
-                    })?;
+                        },
+                    )?;
                 }
                 let mut order: Vec<usize> = aggs
                     .iter()
                     .enumerate()
-                    .filter_map(|(i, a)| if a.seen { Some(i) } else { None })
+                    .filter_map(|(i, a)| if a.seats > 0 { Some(i) } else { None })
                     .collect();
-                order.sort_unstable_by_key(|&i| (hands[i].timestamp_utc, hands[i].hand_uid));
+                let already_sorted = order.windows(2).all(|w| {
+                    let a = &hands[w[0]];
+                    let b = &hands[w[1]];
+                    (a.timestamp_utc, a.hand_uid) <= (b.timestamp_utc, b.hand_uid)
+                });
+                if !already_sorted {
+                    order.sort_unstable_by_key(|&i| (hands[i].timestamp_utc, hands[i].hand_uid));
+                }
 
+                // STAGE-B HOOK (WS1): use `seg.tournament_hashes_slice()` once WS1 lands.
                 let mut deltas = Vec::with_capacity(order.len());
                 for hidx in order {
                     let h = &hands[hidx];
@@ -2819,6 +2853,7 @@ pub async fn player_graph(
                     let rake_cash = rake_u * inv_scale;
                     let splash_bb = splash_u * inv_bb;
                     let splash_cash = splash_u * inv_scale;
+                    let nsd_units = a.net_units - a.sd_units;
                     let tournament_hash = seg.tournament_hash(hidx as u32);
                     deltas.push(OrderedHandDelta {
                         ts: h.timestamp_utc,
@@ -2831,16 +2866,16 @@ pub async fn player_graph(
                         _pad: 0,
                         currency: h.currency,
                         seats: a.seats,
-                        net_bb: a.net_bb,
-                        ev_bb: a.ev_bb,
-                        sd_bb: a.sd_bb,
-                        nsd_bb: a.nsd_bb,
+                        net_bb: (a.net_units as f64) * inv_bb,
+                        ev_bb: (a.ev_units as f64) * inv_bb,
+                        sd_bb: (a.sd_units as f64) * inv_bb,
+                        nsd_bb: (nsd_units as f64) * inv_bb,
                         rake_bb,
                         splash_bb,
-                        net_cash: a.net_cash,
-                        ev_cash: a.ev_cash,
-                        sd_cash: a.sd_cash,
-                        nsd_cash: a.nsd_cash,
+                        net_cash: (a.net_units as f64) * inv_scale,
+                        ev_cash: (a.ev_units as f64) * inv_scale,
+                        sd_cash: (a.sd_units as f64) * inv_scale,
+                        nsd_cash: (nsd_units as f64) * inv_scale,
                         rake_cash,
                         splash_cash,
                     });
@@ -2848,7 +2883,7 @@ pub async fn player_graph(
                 Ok(deltas)
             };
 
-            // Execute disjoint singleton runs in parallel chunks of 8; merge-sort overlapping clusters chronologically!
+            // Execute disjoint singleton runs in parallel; merge-sort overlapping clusters chronologically!
             let graph_spool_dir = if !db.is_read_only() && clusters.iter().any(|c| c.len() > 1) {
                 let d = db.path().join(".tmp_graph");
                 if std::fs::create_dir_all(&d).is_ok() {
@@ -2859,6 +2894,7 @@ pub async fn player_graph(
             } else {
                 None
             };
+            let singleton_chunk = graph_pool.current_num_threads().max(8);
             let mut idx = 0usize;
             while idx < clusters.len() {
                 if client_cancelled.load(Ordering::Relaxed) {
@@ -2868,8 +2904,8 @@ pub async fn player_graph(
                     return Err(ApiError::cancelled("player graph cancelled by client"));
                 }
                 if clusters[idx].len() == 1 {
-                    let mut run = Vec::with_capacity(8);
-                    while idx < clusters.len() && clusters[idx].len() == 1 && run.len() < 8 {
+                    let mut run = Vec::with_capacity(singleton_chunk);
+                    while idx < clusters.len() && clusters[idx].len() == 1 && run.len() < singleton_chunk {
                         run.push(clusters[idx][0]);
                         idx += 1;
                     }
@@ -2900,10 +2936,13 @@ pub async fn player_graph(
                 } else {
                     let cluster = &clusters[idx];
                     idx += 1;
+                    // Bounded RAM budget: 1.2M × 128B OrderedHandDelta ≈ 153 MB (+ <=16 MB fan-in refill
+                    // via MAX_MERGE_FANIN = 128 -> <=170 MB worst-case even on 500M-hand DBs) while
+                    // merging <=1M overlapping DBs completely in memory without SpooledTempFile Zstd!
                     if let Err(e) = graph_merge::merge_cluster(
                         cluster,
                         |si| segments[si].header().n_hands,
-                        800_000,
+                        1_200_000,
                         graph_spool_dir.as_deref(),
                         |batch| {
                             graph_pool.install(|| {
@@ -3036,20 +3075,21 @@ pub async fn player_graph(
             });
         }
 
-        // Single-player / Alias / Cohort chronological graph (zero OnceLock RAM leaks!)
+        // Single-player / Alias / Cohort chronological graph (parallel across segments, CSR up to 2,048 members!)
         struct RawPt {
             ts: i64,
             uid: u64,
             net_bb: f64,
             ev_bb: f64,
-            is_sd: bool,
             rake_bb: f64,
             splash_bb: f64,
             net_cash: f64,
             ev_cash: f64,
             rake_cash: f64,
             splash_cash: f64,
+            is_sd: bool,
             is_tourney: bool,
+            seat_idx: u8,
         }
 
         let alias_map: Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>> = match &subject {
@@ -3069,200 +3109,338 @@ pub async fn player_graph(
             _ => None,
         };
 
-        let mut rows: Vec<RawPt> = Vec::new();
-        let mut currency_counts: [u64; 16] = [0; 16];
-        let mut distinct_tournaments: HashSet<(u8, u64)> = HashSet::new();
+        let explicit_members: Vec<(u64, Option<i64>, Option<i64>)> = match &subject {
+            Subject::SinglePlayer(pid) => vec![(*pid, None, None)],
+            Subject::Alias { members, .. } => members
+                .iter()
+                .map(|m| (m.player_id, m.min_timestamp_utc, m.max_timestamp_utc))
+                .collect(),
+            Subject::Cohort { .. } => cohort_set
+                .as_ref()
+                .map(|s| s.iter().map(|&pid| (pid, None, None)).collect())
+                .unwrap_or_default(),
+            Subject::AllPlayers | Subject::RoomFilter(_) => Vec::new(),
+        };
+        let use_csr = !explicit_members.is_empty() && explicit_members.len() <= 2_048;
 
-        for seg in db.segments() {
-            if client_cancelled.load(Ordering::Relaxed) {
-                return Err(ApiError::cancelled("player graph cancelled by client"));
-            }
-            let hdr = seg.header();
-            if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
-                continue;
-            }
-            if !compiled_qf.segment_may_match(hdr) {
-                continue;
-            }
-            let hands = seg.hands();
-            let mut seg_pending: Vec<pd_model::PlayerHandRec> = Vec::new();
-            let mut push_matched_rec = |hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
-                let bb = hand.bb_units.max(1) as f64;
-                let net_bb = (rec.net_units as f64) / bb;
-                let ev_bb = (rec.ev_net_units as f64) / bb;
-                let rake_bb = (rec.rake_units as f64) / bb;
-                let net_cash = (rec.net_units as f64) / scale;
-                let ev_cash = (rec.ev_net_units as f64) / scale;
-                let rake_cash = (rec.rake_units as f64) / scale;
-                // Proportional player share of net splash fee/drop (works even on 0-rake hands!)
-                let net_splash_fee_units = (-hand.splash_units) - (-hand.rake_units).max(0);
-                let splash_share = if net_splash_fee_units != 0 {
-                    if hand.rake_units > 0 {
-                        (net_splash_fee_units as f64)
-                            * ((rec.rake_units.max(0) as f64) / (hand.rake_units as f64))
+        let tombstoned = db.tombstoned_uploads();
+        let has_tombstones = !tombstoned.is_empty();
+
+        static PLAYER_GRAPH_POOL: std::sync::OnceLock<rayon::ThreadPool> =
+            std::sync::OnceLock::new();
+        let pg_pool = PLAYER_GRAPH_POOL.get_or_init(|| {
+            let threads = std::thread::available_parallelism()
+                .map(|n| ((n.get() * 2) / 3).clamp(4, 16))
+                .unwrap_or(4);
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("failed to build player graph rayon pool")
+        });
+
+        let candidate_segs: Vec<(&pd_storage::SegmentReader, Vec<(u64, Option<i64>, Option<i64>)>)> =
+            db.segments()
+                .iter()
+                .filter_map(|seg| {
+                    let hdr = seg.header();
+                    if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
+                        return None;
+                    }
+                    if !compiled_qf.segment_may_match(hdr) {
+                        return None;
+                    }
+                    if use_csr {
+                        let mut seg_members = Vec::new();
+                        for &(pid, lo, hi) in &explicit_members {
+                            if let Some(l) = lo {
+                                if hdr.max_timestamp_utc < l {
+                                    continue;
+                                }
+                            }
+                            if let Some(h) = hi {
+                                if hdr.min_timestamp_utc > h {
+                                    continue;
+                                }
+                            }
+                            if seg.player_csr_entry(pid).is_some() {
+                                seg_members.push((pid, lo, hi));
+                            }
+                        }
+                        if seg_members.is_empty() {
+                            None
+                        } else {
+                            Some((seg, seg_members))
+                        }
                     } else {
-                        (net_splash_fee_units as f64) / (hand.n_players.max(1) as f64)
+                        Some((seg, Vec::new()))
                     }
-                } else {
-                    0.0
-                };
-                let splash_bb = splash_share / bb;
-                let splash_cash = splash_share / scale;
-                let is_sd = (rec.preflop_flags & pf_flags::WENT_TO_SD) != 0;
+                })
+                .collect();
 
-                let ci = (hand.currency as usize).min(15);
-                currency_counts[ci] += 1;
-                let thash = seg.tournament_hash(rec.hand_local_idx);
-                if thash != 0 {
-                    distinct_tournaments.insert((hand.room_id, thash));
-                }
+        let (mut rows, currency_counts, distinct_tournaments) = pg_pool.install(|| {
+            candidate_segs
+                .into_par_iter()
+                .try_fold(
+                    || {
+                        (
+                            Vec::<RawPt>::new(),
+                            [0u64; 16],
+                            FxGraphSet::<(u8, u64)>::default(),
+                        )
+                    },
+                    |(mut local_rows, mut local_cc, mut local_dt), (seg, seg_members)| -> ApiResult<_> {
+                        if client_cancelled.load(Ordering::Relaxed) {
+                            return Err(ApiError::cancelled("player graph cancelled by client"));
+                        }
+                        let hands = seg.hands();
+                        let mut seg_pending: Vec<pd_model::PlayerHandRec> = Vec::new();
+                        let mut push_matched_rec =
+                            |hand: &pd_model::HandRec, rec: &pd_model::PlayerHandRec| {
+                                let bb = hand.bb_units.max(1) as f64;
+                                let net_bb = (rec.net_units as f64) / bb;
+                                let ev_bb = (rec.ev_net_units as f64) / bb;
+                                let rake_bb = (rec.rake_units as f64) / bb;
+                                let net_cash = (rec.net_units as f64) / scale;
+                                let ev_cash = (rec.ev_net_units as f64) / scale;
+                                let rake_cash = (rec.rake_units as f64) / scale;
+                                // Proportional player share of net splash fee/drop (works even on 0-rake hands!)
+                                let net_splash_fee_units =
+                                    (-hand.splash_units) - (-hand.rake_units).max(0);
+                                let splash_share = if net_splash_fee_units != 0 {
+                                    if hand.rake_units > 0 {
+                                        (net_splash_fee_units as f64)
+                                            * ((rec.rake_units.max(0) as f64)
+                                                / (hand.rake_units as f64))
+                                    } else {
+                                        (net_splash_fee_units as f64)
+                                            / (hand.n_players.max(1) as f64)
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                let splash_bb = splash_share / bb;
+                                let splash_cash = splash_share / scale;
+                                let is_sd = (rec.preflop_flags & pf_flags::WENT_TO_SD) != 0;
 
-                rows.push(RawPt {
-                    ts: hand.timestamp_utc,
-                    uid: hand.hand_uid,
-                    net_bb,
-                    ev_bb,
-                    is_sd,
-                    rake_bb,
-                    splash_bb,
-                    net_cash,
-                    ev_cash,
-                    rake_cash,
-                    splash_cash,
-                    is_tourney: thash != 0 || pd_model::GameFormat::from_u8(hand.format).is_tournament(),
-                });
-            };
-            {
-                let mut visit_rec = |raw_rec: &pd_model::PlayerHandRec| {
-                    if db.is_upload_tombstoned(raw_rec.upload_id) {
-                        return;
-                    }
-                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize) else {
-                        return;
-                    };
-                    match &subject {
-                        Subject::SinglePlayer(pid) => {
-                            if raw_rec.player_id != *pid {
-                                return;
-                            }
-                        }
-                        Subject::Alias { .. } => {
-                            let ok = alias_map.as_ref().is_some_and(|m| {
-                                m.get(&raw_rec.player_id).is_some_and(|ranges| {
-                                    ranges.iter().any(|&(lo, hi)| {
-                                        lo.is_none_or(|l| hand.timestamp_utc >= l)
-                                            && hi.is_none_or(|h| hand.timestamp_utc <= h)
-                                    })
-                                })
-                            });
-                            if !ok {
-                                return;
-                            }
-                        }
-                        Subject::Cohort { .. } => {
-                            if !cohort_set
-                                .as_ref()
-                                .is_some_and(|s| s.contains(&raw_rec.player_id))
-                            {
-                                return;
-                            }
-                        }
-                        Subject::AllPlayers | Subject::RoomFilter(_) => {}
-                    }
-                    let mut rec = *raw_rec;
-                    if apply_overlays {
-                        overlays.apply(&mut rec);
-                    }
-                    if !compiled_qf.matches_hand(hand, &rec) {
-                        return;
-                    }
-                    if need_dec_stacks {
-                        seg_pending.push(rec);
-                    } else {
-                        push_matched_rec(hand, &rec);
-                    }
-                };
+                                let ci = (hand.currency as usize).min(15);
+                                local_cc[ci] += 1;
+                                // STAGE-B HOOK (WS1): use `seg.tournament_hashes_slice()` once WS1 lands.
+                                let thash = seg.tournament_hash(rec.hand_local_idx);
+                                if thash != 0 {
+                                    local_dt.insert((hand.room_id, thash));
+                                }
 
-                match &subject {
-                    Subject::SinglePlayer(pid) => {
-                        for rec in seg.read_multi_player_hands_ephemeral_cancellable(
-                            &[(*pid, None, None)],
-                            0,
-                            false,
-                            Some(&client_cancelled),
-                            |_, _, _| true,
-                        )? {
-                            visit_rec(&rec);
-                        }
-                    }
-                    Subject::Cohort { player_ids, .. } if player_ids.len() <= 32 => {
-                        let members: Vec<(u64, Option<i64>, Option<i64>)> =
-                            player_ids.iter().map(|&pid| (pid, None, None)).collect();
-                        for rec in seg.read_multi_player_hands_ephemeral_cancellable(
-                            &members,
-                            0,
-                            false,
-                            Some(&client_cancelled),
-                            |_, _, _| true,
-                        )? {
-                            visit_rec(&rec);
-                        }
-                    }
-                    Subject::Alias { .. } if alias_map.as_ref().is_some_and(|m| m.len() <= 32) => {
-                        if let Some(ref m) = alias_map {
-                            let members: Vec<(u64, Option<i64>, Option<i64>)> =
-                                m.keys().map(|&pid| (pid, None, None)).collect();
-                            for rec in seg.read_multi_player_hands_ephemeral_cancellable(
-                                &members,
+                                local_rows.push(RawPt {
+                                    ts: hand.timestamp_utc,
+                                    uid: hand.hand_uid,
+                                    net_bb,
+                                    ev_bb,
+                                    rake_bb,
+                                    splash_bb,
+                                    net_cash,
+                                    ev_cash,
+                                    rake_cash,
+                                    splash_cash,
+                                    is_sd,
+                                    is_tourney: thash != 0
+                                        || pd_model::GameFormat::from_u8(hand.format)
+                                            .is_tournament(),
+                                    seat_idx: rec.seat_idx,
+                                });
+                            };
+
+                        if use_csr {
+                            let mut recs = seg.read_multi_player_hands_ephemeral_cancellable(
+                                &seg_members,
                                 0,
                                 false,
                                 Some(&client_cancelled),
-                                |_, _, _| true,
-                            )? {
-                                visit_rec(&rec);
+                                |raw_rec, min_ts, max_ts| {
+                                    if has_tombstones && tombstoned.contains(&raw_rec.upload_id) {
+                                        return false;
+                                    }
+                                    let Some(hand) = hands.get(raw_rec.hand_local_idx as usize)
+                                    else {
+                                        return false;
+                                    };
+                                    if let Some(lo) = min_ts {
+                                        if hand.timestamp_utc < lo {
+                                            return false;
+                                        }
+                                    }
+                                    if let Some(hi) = max_ts {
+                                        if hand.timestamp_utc > hi {
+                                            return false;
+                                        }
+                                    }
+                                    if apply_overlays {
+                                        compiled_qf.matches_hand_non_card(hand, raw_rec)
+                                    } else {
+                                        compiled_qf.matches_hand(hand, raw_rec)
+                                    }
+                                },
+                            )?;
+                            // Deduplicate records when an alias has multiple overlapping member windows
+                            // for the same player_id in this segment.
+                            if seg_members.len() > 1 {
+                                recs.sort_unstable_by_key(|r| {
+                                    (r.hand_local_idx, r.player_id, r.seat_idx)
+                                });
+                                recs.dedup_by_key(|r| {
+                                    (r.hand_local_idx, r.player_id, r.seat_idx)
+                                });
+                            }
+                            for mut rec in recs {
+                                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                    continue;
+                                };
+                                if apply_overlays {
+                                    overlays.apply(&mut rec);
+                                    if !compiled_qf.matches_hand(hand, &rec) {
+                                        continue;
+                                    }
+                                }
+                                if need_dec_stacks {
+                                    seg_pending.push(rec);
+                                } else {
+                                    push_matched_rec(hand, &rec);
+                                }
+                            }
+                        } else {
+                            let mut blk_buf: Vec<pd_model::PlayerHandRec> = Vec::new();
+                            let mut comp_buf: Vec<u8> = Vec::new();
+                            seg.for_each_player_block_bulk_cancellable(
+                                Some(&client_cancelled),
+                                &mut blk_buf,
+                                &mut comp_buf,
+                                |blk| {
+                                    for raw_rec in blk {
+                                        if has_tombstones
+                                            && tombstoned.contains(&raw_rec.upload_id)
+                                        {
+                                            continue;
+                                        }
+                                        let Some(hand) =
+                                            hands.get(raw_rec.hand_local_idx as usize)
+                                        else {
+                                            continue;
+                                        };
+                                        match &subject {
+                                            Subject::SinglePlayer(pid) => {
+                                                if raw_rec.player_id != *pid {
+                                                    continue;
+                                                }
+                                            }
+                                            Subject::Alias { .. } => {
+                                                let ok = alias_map.as_ref().is_some_and(|m| {
+                                                    m.get(&raw_rec.player_id).is_some_and(
+                                                        |ranges| {
+                                                            ranges.iter().any(|&(lo, hi)| {
+                                                                lo.is_none_or(|l| {
+                                                                    hand.timestamp_utc >= l
+                                                                }) && hi.is_none_or(|h| {
+                                                                    hand.timestamp_utc <= h
+                                                                })
+                                                            })
+                                                        },
+                                                    )
+                                                });
+                                                if !ok {
+                                                    continue;
+                                                }
+                                            }
+                                            Subject::Cohort { .. } => {
+                                                if !cohort_set
+                                                    .as_ref()
+                                                    .is_some_and(|s| s.contains(&raw_rec.player_id))
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                            Subject::AllPlayers | Subject::RoomFilter(_) => {}
+                                        }
+                                        let mut rec = *raw_rec;
+                                        if apply_overlays {
+                                            overlays.apply(&mut rec);
+                                        }
+                                        if !compiled_qf.matches_hand(hand, &rec) {
+                                            continue;
+                                        }
+                                        if need_dec_stacks {
+                                            seg_pending.push(rec);
+                                        } else {
+                                            push_matched_rec(hand, &rec);
+                                        }
+                                    }
+                                },
+                            )?;
+                        }
+
+                        if need_dec_stacks && !seg_pending.is_empty() {
+                            let is_v2 = seg.is_v2();
+                            seg_pending.sort_unstable_by_key(|r| r.hand_local_idx);
+                            let mut ev_buf: Vec<EventV2Rec> = Vec::new();
+                            let mut cur_blk: Option<(usize, u64, usize)> = None;
+                            for (pi, rec) in seg_pending.into_iter().enumerate() {
+                                if (pi & 255) == 0 && client_cancelled.load(Ordering::Relaxed) {
+                                    return Err(ApiError::cancelled(
+                                        "player graph cancelled by client",
+                                    ));
+                                }
+                                let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                                    continue;
+                                };
+                                let events = resolve_graph_hand_events(
+                                    seg,
+                                    hand,
+                                    rec.hand_local_idx,
+                                    is_v2,
+                                    &mut cur_blk,
+                                    &mut ev_buf,
+                                )?;
+                                if pd_stats::hand_matches_decision_stacks(
+                                    hand,
+                                    &rec,
+                                    events,
+                                    &compiled_qf,
+                                ) {
+                                    push_matched_rec(hand, &rec);
+                                }
                             }
                         }
-                    }
-                    _ => {
-                        seg.for_each_player_block_serial_cancellable(
-                            Some(&client_cancelled),
-                            |blk| {
-                                for rec in blk {
-                                    visit_rec(rec);
-                                }
-                            },
-                        )?;
-                    }
-                }
-            }
-            if need_dec_stacks && !seg_pending.is_empty() {
-                let is_v2 = seg.is_v2();
-                seg_pending.sort_unstable_by_key(|r| r.hand_local_idx);
-                let mut ev_buf: Vec<EventV2Rec> = Vec::new();
-                let mut cur_blk: Option<(usize, u64, usize)> = None;
-                for (pi, rec) in seg_pending.into_iter().enumerate() {
-                    if (pi & 255) == 0 && client_cancelled.load(Ordering::Relaxed) {
-                        return Err(ApiError::cancelled("player graph cancelled by client"));
-                    }
-                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
-                        continue;
-                    };
-                    let events = resolve_graph_hand_events(
-                        seg,
-                        hand,
-                        rec.hand_local_idx,
-                        is_v2,
-                        &mut cur_blk,
-                        &mut ev_buf,
-                    )?;
-                    if pd_stats::hand_matches_decision_stacks(hand, &rec, events, &compiled_qf) {
-                        push_matched_rec(hand, &rec);
-                    }
-                }
-            }
-        }
 
-        rows.sort_unstable_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.uid.cmp(&b.uid)));
+                        Ok((local_rows, local_cc, local_dt))
+                    },
+                )
+                .try_reduce(
+                    || {
+                        (
+                            Vec::<RawPt>::new(),
+                            [0u64; 16],
+                            FxGraphSet::<(u8, u64)>::default(),
+                        )
+                    },
+                    |(mut ra, mut cca, mut dta), (mut rb, ccb, dtb)| {
+                        if rb.len() > ra.len() {
+                            std::mem::swap(&mut ra, &mut rb);
+                        }
+                        ra.extend(rb);
+                        for i in 0..16 {
+                            cca[i] += ccb[i];
+                        }
+                        dta.extend(dtb);
+                        Ok((ra, cca, dta))
+                    },
+                )
+        })?;
+
+        pg_pool.install(|| {
+            rows.par_sort_unstable_by(|a, b| {
+                a.ts.cmp(&b.ts)
+                    .then_with(|| a.uid.cmp(&b.uid))
+                    .then_with(|| a.seat_idx.cmp(&b.seat_idx))
+            });
+        });
 
         let total_hands = rows.len() as u64;
         let dominant_currency = currency_counts
@@ -3495,4 +3673,332 @@ pub async fn player_graph(
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod ws5_player_graph_parity_tests {
+    use super::*;
+    use crate::state::ServerConfig;
+
+    fn make_graph_hand(
+        hid: u64,
+        ts_day_hour_min: (u32, u32, u32),
+        is_mtt: bool,
+        p1: &str,
+        p2: &str,
+        p3: &str,
+        p1_wins: bool,
+    ) -> String {
+        let (day, hour, min) = ts_day_hour_min;
+        let header = if is_mtt {
+            format!(
+                "PokerStars Hand #{hid}: Tournament #77001, $10+$1 USD Hold'em No Limit - Level I (50/100) - 2026/05/{day:02} {hour:02}:{min:02}:00 UTC\n\
+                 Table '77001 1' 6-max Seat #1 is the button\n\
+                 Seat 1: {p1} (10000 in chips)\n\
+                 Seat 2: {p2} (10000 in chips)\n\
+                 Seat 3: {p3} (10000 in chips)\n\
+                 {p2}: posts small blind 50\n\
+                 {p3}: posts big blind 100\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {p1} [Ah Kd]\n"
+            )
+        } else {
+            format!(
+                "PokerStars Hand #{hid}:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/{day:02} {hour:02}:{min:02}:00 UTC\n\
+                 Table 'GraphT' 6-max Seat #1 is the button\n\
+                 Seat 1: {p1} ($100.00 in chips)\n\
+                 Seat 2: {p2} ($100.00 in chips)\n\
+                 Seat 3: {p3} ($100.00 in chips)\n\
+                 {p2}: posts small blind $0.50\n\
+                 {p3}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {p1} [Ah Kd]\n"
+            )
+        };
+        if is_mtt {
+            if p1_wins {
+                format!(
+                    "{header}\
+                     {p1}: raises 150 to 250\n\
+                     {p2}: folds\n\
+                     {p3}: calls 150\n\
+                     *** FLOP *** [As 7d 2c]\n\
+                     {p3}: checks\n\
+                     {p1}: bets 200\n\
+                     {p3}: folds\n\
+                     Uncalled bet (200) returned to {p1}\n\
+                     {p1} collected 550 from pot\n\
+                     *** SUMMARY ***\n\
+                     Total pot 550 | Rake 0\n\
+                     Board [As 7d 2c]\n\n"
+                )
+            } else {
+                format!(
+                    "{header}\
+                     {p1}: raises 150 to 250\n\
+                     {p2}: folds\n\
+                     {p3}: calls 150\n\
+                     *** FLOP *** [As 7d 2c]\n\
+                     {p3}: bets 300\n\
+                     {p1}: folds\n\
+                     Uncalled bet (300) returned to {p3}\n\
+                     {p3} collected 550 from pot\n\
+                     *** SUMMARY ***\n\
+                     Total pot 550 | Rake 0\n\
+                     Board [As 7d 2c]\n\n"
+                )
+            }
+        } else if p1_wins {
+            format!(
+                "{header}\
+                 {p1}: raises $2.00 to $3.00\n\
+                 {p2}: folds\n\
+                 {p3}: calls $2.00\n\
+                 *** FLOP *** [As 7d 2c]\n\
+                 {p3}: checks\n\
+                 {p1}: bets $3.00\n\
+                 {p3}: folds\n\
+                 Uncalled bet ($3.00) returned to {p1}\n\
+                 {p1} collected $6.25 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $6.50 | Rake $0.25\n\
+                 Board [As 7d 2c]\n\n"
+            )
+        } else {
+            format!(
+                "{header}\
+                 {p1}: raises $2.00 to $3.00\n\
+                 {p2}: folds\n\
+                 {p3}: calls $2.00\n\
+                 *** FLOP *** [As 7d 2c]\n\
+                 {p3}: bets $4.00\n\
+                 {p1}: folds\n\
+                 Uncalled bet ($4.00) returned to {p3}\n\
+                 {p3} collected $6.25 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $6.50 | Rake $0.25\n\
+                 Board [As 7d 2c]\n\n"
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn ws5_player_graph_single_alias50_overlap_cohort50_pool_and_filtered_parity() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_graph_parity_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let db_path = dir.join("graph.pddb");
+
+        let state = AppState::new_with_config_path(ServerConfig::default(), cfg_path).unwrap();
+        let (_, db_arc) = state.open_or_create_db(&db_path, true, true).unwrap();
+
+        // Segment 1 (overlapping timestamps: 12:00..12:49, cash, 50 distinct players Reg_00..Reg_49)
+        let seg1_hands: Vec<String> = (0..50usize)
+            .map(|i| {
+                let p1 = format!("Reg_{i:02}");
+                let p2 = format!("Reg_{:02}", (i + 1) % 50);
+                let p3 = format!("Reg_{:02}", (i + 2) % 50);
+                make_graph_hand(
+                    5000 + i as u64,
+                    (1, 12, i as u32),
+                    false,
+                    &p1,
+                    &p2,
+                    &p3,
+                    i % 2 == 0,
+                )
+            })
+            .collect();
+        // Segment 2 (overlapping timestamps: 12:15..12:34, MTT, overlaps seg1 chronologically!)
+        let seg2_hands: Vec<String> = (0..20usize)
+            .map(|i| {
+                let p1 = format!("Reg_{i:02}");
+                let p2 = format!("Reg_{:02}", (i + 1) % 50);
+                let p3 = format!("Reg_{:02}", (i + 2) % 50);
+                make_graph_hand(
+                    6000 + i as u64,
+                    (1, 12, (15 + i) as u32),
+                    true,
+                    &p1,
+                    &p2,
+                    &p3,
+                    true,
+                )
+            })
+            .collect();
+        {
+            let (c1, q1) = crate::importer::process_hand_chunk(seg1_hands, true, 1);
+            let (c2, q2) = crate::importer::process_hand_chunk(seg2_hands, true, 1);
+            let mut db = db_arc.write().unwrap();
+            db.ingest_hands("seg1_cash.txt", c1, q1).unwrap();
+            db.ingest_hands("seg2_mtt.txt", c2, q2).unwrap();
+        }
+
+        let reg_ids: Vec<u64> = {
+            let db = db_arc.read().unwrap();
+            (0..50usize)
+                .map(|i| {
+                    db.resolve_player_id(Room::PokerStars, &format!("Reg_{i:02}"))
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect()
+        };
+
+        // Create a 50-player Alias where Reg_00 ALSO appears twice with overlapping timestamp windows!
+        // (Must NEVER double-count Reg_00 hands in the overlap!)
+        let ts_lo = chrono::DateTime::parse_from_rfc3339("2026-05-01T12:00:00Z")
+            .unwrap()
+            .timestamp();
+        let ts_mid = chrono::DateTime::parse_from_rfc3339("2026-05-01T12:25:00Z")
+            .unwrap()
+            .timestamp();
+        let ts_hi = chrono::DateTime::parse_from_rfc3339("2026-05-01T12:59:00Z")
+            .unwrap()
+            .timestamp();
+        let mut alias_members_json = vec![
+            serde_json::json!({ "player_id": reg_ids[0], "min_timestamp_utc": ts_lo, "max_timestamp_utc": ts_mid + 300 }),
+            serde_json::json!({ "player_id": reg_ids[0], "min_timestamp_utc": ts_mid - 300, "max_timestamp_utc": ts_hi }),
+        ];
+        for &pid in &reg_ids[1..] {
+            alias_members_json.push(serde_json::json!({ "player_id": pid }));
+        }
+        let alias_id = {
+            let mut cfg = state.global_config.lock().unwrap();
+            cfg.upsert_alias(
+                "Alias50Overlap",
+                &serde_json::to_string(&alias_members_json).unwrap(),
+            )
+            .unwrap()
+            .alias_id
+        };
+
+        // Create a 50-player Cohort (with an intentional duplicate player_id to verify dedup).
+        let mut cohort_pids = reg_ids.clone();
+        cohort_pids.push(reg_ids[0]);
+        let cohort_id = {
+            let mut db = db_arc.write().unwrap();
+            db.create_cohort(
+                "Cohort50Dup",
+                "manual",
+                "{}",
+                "",
+                &serde_json::to_string(&cohort_pids).unwrap(),
+            )
+            .unwrap()
+            .cohort_id
+        };
+
+        // 1. Single player graph (Reg_00)
+        let single = player_graph(
+            State(state.clone()),
+            Json(PlayerGraphRequest {
+                subject: SubjectSpec::Player {
+                    player_id: reg_ids[0],
+                },
+                filter: None,
+                max_points: Some(450),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        // Reg_00 plays 3 hands in seg1 (i=0, 48, 49) + 1 hand in seg2 (i=0) = 4 hands.
+        assert_eq!(single.total_hands, 4);
+        assert_eq!(single.tournaments_count, 1);
+        assert!(single.points.windows(2).all(|w| w[0].timestamp_utc <= w[1].timestamp_utc));
+
+        // 2. 50-player Alias with overlapping windows MUST equal 50-player Cohort (exact dedup!).
+        let alias50 = player_graph(
+            State(state.clone()),
+            Json(PlayerGraphRequest {
+                subject: SubjectSpec::Alias { alias_id },
+                filter: None,
+                max_points: Some(450),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let cohort50 = player_graph(
+            State(state.clone()),
+            Json(PlayerGraphRequest {
+                subject: SubjectSpec::Cohort { cohort_id },
+                filter: None,
+                max_points: Some(450),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        // 70 total hands × 3 seats = 210 player-hand rows (zero double-counting!)
+        assert_eq!(alias50.total_hands, 210);
+        assert_eq!(cohort50.total_hands, 210);
+        assert_eq!(alias50.tournaments_count, 1);
+        assert_eq!(cohort50.tournaments_count, 1);
+        assert!((alias50.net_bb - cohort50.net_bb).abs() < 1e-9);
+        assert!((alias50.ev_bb - cohort50.ev_bb).abs() < 1e-9);
+        assert!((alias50.rake_bb - cohort50.rake_bb).abs() < 1e-9);
+        assert!(alias50.points.windows(2).all(|w| w[0].timestamp_utc <= w[1].timestamp_utc));
+
+        // 3. Full Pool graph across overlapping segments (tests HandAgg integer sum + merge_cluster + .tmp_graph cleanup)
+        let pool = player_graph(
+            State(state.clone()),
+            Json(PlayerGraphRequest {
+                subject: SubjectSpec::All,
+                filter: None,
+                max_points: Some(450),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(pool.total_hands, 70);
+        assert_eq!(pool.seat_hands, 210);
+        assert_eq!(pool.tournaments_count, 1);
+        // Pool sum of net_bb equals -(total rake in bb) = -(50 * 0.25) = -12.50 bb!
+        assert!(
+            (pool.net_bb - (-12.5)).abs() < 1e-9,
+            "pool net_bb ({}) must equal -total_rake (-12.5)",
+            pool.net_bb
+        );
+        assert!((pool.rake_bb - 12.5).abs() < 1e-9);
+        assert!((pool.net_bb - alias50.net_bb).abs() < 1e-9);
+        assert!(pool.points.windows(2).all(|w| w[0].timestamp_utc <= w[1].timestamp_utc));
+        assert!(
+            !db_path.join(".tmp_graph").exists(),
+            ".tmp_graph directory must be cleaned up after pool graph"
+        );
+
+        // 4. Filtered Pool graph (MTT only -> 20 hands, 0 rake, 0 net_bb sum across all seats!)
+        let pool_mtt = player_graph(
+            State(state.clone()),
+            Json(PlayerGraphRequest {
+                subject: SubjectSpec::All,
+                filter: Some(FilterSpec {
+                    game_formats: vec!["mtt".to_string()],
+                    ..Default::default()
+                }),
+                max_points: Some(450),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(pool_mtt.total_hands, 20);
+        assert_eq!(pool_mtt.seat_hands, 60);
+        assert_eq!(pool_mtt.tournaments_count, 1);
+        assert!(pool_mtt.net_bb.abs() < 1e-9);
+        assert!(pool_mtt.rake_bb.abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

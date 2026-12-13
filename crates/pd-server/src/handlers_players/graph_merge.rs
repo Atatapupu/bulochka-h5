@@ -36,6 +36,22 @@ fn merge_runs<T>(
     mut emit: impl FnMut(&T) -> ApiResult<()>,
     mut refill: impl FnMut(usize, &mut Vec<T>) -> ApiResult<()>,
 ) -> ApiResult<()> {
+    if runs.len() == 1 {
+        let run = &mut runs[0];
+        loop {
+            if run.is_empty() {
+                refill(0, run)?;
+                if run.is_empty() {
+                    break;
+                }
+            }
+            for row in run.iter() {
+                emit(row)?;
+            }
+            run.clear();
+        }
+        return Ok(());
+    }
     let mut heads = BinaryHeap::with_capacity(runs.len());
     for (i, run) in runs.iter_mut().enumerate() {
         if run.is_empty() {

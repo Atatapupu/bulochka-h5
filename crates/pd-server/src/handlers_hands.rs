@@ -1307,7 +1307,7 @@ pub struct HandSummariesRequest {
     pub alias_id: Option<i64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct HandPreviewItemDto {
     pub hand_uid: u64,
     pub room: String,
@@ -1326,12 +1326,88 @@ pub struct HandSummariesResponse {
     pub items: Vec<HandPreviewItemDto>,
 }
 
-fn build_hand_preview_item(
-    db: &Database,
-    stored: &StoredHand,
+fn compute_hand_preview_final_pot(h: &HandRec, events: &[EventV2Rec]) -> i64 {
+    let mut running_pot: i64 = h.splash_units.max(0);
+    let mut first_collect_pot: i64 = 0;
+    for ev in events {
+        let act = ActionKind::from_u8(ev.action);
+        if act.is_post()
+            || matches!(
+                act,
+                ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
+            )
+        {
+            running_pot += ev.amount;
+        } else if act == ActionKind::UncalledReturn {
+            running_pot = (running_pot - ev.amount).max(0);
+        } else if matches!(act, ActionKind::Collect | ActionKind::CashOut)
+            && first_collect_pot == 0
+            && ev.pot_before > 0
+        {
+            first_collect_pot = ev.pot_before;
+        }
+    }
+    running_pot.max(first_collect_pot).max(0)
+}
+
+fn resolve_target_player_for_players(
+    players: &[PlayerHandRec],
+    target_player_id: Option<u64>,
+    alias_pids: Option<&HashSet<u64>>,
+) -> Option<u64> {
+    if let Some(pid) = target_player_id.filter(|&p| p > 0) {
+        if players.iter().any(|p| p.player_id == pid) {
+            return Some(pid);
+        }
+    }
+    if let Some(pids) = alias_pids.filter(|s| !s.is_empty()) {
+        // Prefer IS_HERO alias member with hole cards, then hole cards, then IS_HERO, then any seated member.
+        if let Some(p) = players
+            .iter()
+            .find(|p| {
+                pids.contains(&p.player_id)
+                    && (p.preflop_flags & pf_flags::IS_HERO) != 0
+                    && p.hole_len >= 2
+            })
+            .or_else(|| {
+                players
+                    .iter()
+                    .find(|p| pids.contains(&p.player_id) && p.hole_len >= 2)
+            })
+            .or_else(|| {
+                players.iter().find(|p| {
+                    pids.contains(&p.player_id) && (p.preflop_flags & pf_flags::IS_HERO) != 0
+                })
+            })
+            .or_else(|| players.iter().find(|p| pids.contains(&p.player_id)))
+        {
+            return Some(p.player_id);
+        }
+    }
+    None
+}
+
+fn select_focus_player<'a>(
+    players: &'a [PlayerHandRec],
     target_pid: Option<u64>,
+) -> Option<&'a PlayerHandRec> {
+    target_pid
+        .and_then(|pid| players.iter().find(|p| p.player_id == pid))
+        .or_else(|| {
+            players
+                .iter()
+                .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+        })
+        .or_else(|| players.iter().find(|p| p.hole_len >= 2))
+        .or_else(|| players.first())
+}
+
+fn build_hand_preview_item_from_parts(
+    h: HandRec,
+    focus: Option<&PlayerHandRec>,
+    player_name_opt: Option<&str>,
+    final_pot: i64,
 ) -> HandPreviewItemDto {
-    let h = stored.hand;
     let uid = h.hand_uid;
     let bb_f = h.bb_units.max(1) as f64;
     let room = Room::from_u8(h.room_id).as_str().to_string();
@@ -1346,22 +1422,9 @@ fn build_hand_preview_item(
         }
     }
 
-    // Pick target player -> hero -> winner -> first player with known cards -> first player
-    let focus = target_pid
-        .and_then(|pid| stored.players.iter().find(|p| p.player_id == pid))
-        .or_else(|| {
-            stored
-                .players
-                .iter()
-                .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
-        })
-        .or_else(|| stored.players.iter().find(|p| p.hole_len >= 2))
-        .or_else(|| stored.players.first());
-
     let (position, player_name, hole_cards, net_bb) = if let Some(p) = focus {
-        let name = db
-            .player_name_owned(p.player_id)
-            .map(|(_, n)| n)
+        let name = player_name_opt
+            .map(str::to_string)
             .unwrap_or_else(|| format!("Seat {}", p.seat_no));
         let mut hc = Vec::with_capacity(p.hole_len as usize);
         for i in 0..(p.hole_len as usize).min(6) {
@@ -1382,28 +1445,6 @@ fn build_hand_preview_item(
         ("UNK".to_string(), String::new(), Vec::new(), 0.0)
     };
 
-    let mut running_pot: i64 = h.splash_units.max(0);
-    let mut first_collect_pot: i64 = 0;
-    for ev in &stored.events {
-        let act = ActionKind::from_u8(ev.action);
-        if act.is_post()
-            || matches!(
-                act,
-                ActionKind::Call | ActionKind::Bet | ActionKind::Raise | ActionKind::AllIn
-            )
-        {
-            running_pot += ev.amount;
-        } else if act == ActionKind::UncalledReturn {
-            running_pot = (running_pot - ev.amount).max(0);
-        } else if matches!(act, ActionKind::Collect | ActionKind::CashOut)
-            && first_collect_pot == 0
-            && ev.pot_before > 0
-        {
-            first_collect_pot = ev.pot_before;
-        }
-    }
-    let final_pot = running_pot.max(first_collect_pot).max(0);
-
     HandPreviewItemDto {
         hand_uid: uid,
         room,
@@ -1416,6 +1457,17 @@ fn build_hand_preview_item(
         net_bb,
         timestamp_utc: h.timestamp_utc,
     }
+}
+
+fn build_hand_preview_item(
+    db: &Database,
+    stored: &StoredHand,
+    target_pid: Option<u64>,
+) -> HandPreviewItemDto {
+    let focus = select_focus_player(&stored.players, target_pid);
+    let owned_name = focus.and_then(|p| db.player_name_owned(p.player_id).map(|(_, n)| n));
+    let final_pot = compute_hand_preview_final_pot(&stored.hand, &stored.events);
+    build_hand_preview_item_from_parts(stored.hand, focus, owned_name.as_deref(), final_pot)
 }
 
 fn select_deal_seat_for_export<'a>(
@@ -1432,6 +1484,365 @@ fn select_deal_seat_for_export<'a>(
         return (hero_rec.hole_len > 0).then_some(hero_rec);
     }
     players_sorted.iter().find(|p| p.hole_len > 0)
+}
+
+/// Block-grouped batch loader for `POST /api/hands/summaries`.
+///
+/// Groups requested UIDs by `(segment_id, event_block_idx)` and `(segment_id, player_block_idx)`
+/// so each Zstd event/player block is decompressed AT MOST ONCE, skips unused `raw_*.zst` text
+/// decompression completely, batches player-name lookups, and preserves exact output ordering
+/// (including duplicate UIDs, missing/tombstoned filtering, and live card overlays).
+pub(crate) fn load_batch_hand_summaries(
+    db: &Database,
+    uids: &[u64],
+    target_pid: Option<u64>,
+    alias_pids: Option<&HashSet<u64>>,
+) -> ApiResult<Vec<HandPreviewItemDto>> {
+    use rayon::prelude::*;
+    use std::collections::BTreeMap;
+
+    if uids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let segments = db.segments();
+    if segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Build fast UID -> (seg_idx, local_idx) lookup matching `Database::find_hand_location_by_uid`
+    // (reverse manifest priority + dense O(1) probe + binary search fallback + tombstone check).
+    let seg_ranges: Vec<Option<(u64, u64)>> =
+        segments.iter().map(|s| s.hand_uid_range()).collect();
+    let mut ordered_ends: Option<Vec<u64>> = Some(Vec::with_capacity(segments.len()));
+    let mut prev_end: Option<u64> = None;
+    for r in &seg_ranges {
+        let Some((first_uid, last_uid)) = *r else {
+            ordered_ends = None;
+            break;
+        };
+        if prev_end.is_some_and(|pe| first_uid <= pe) {
+            ordered_ends = None;
+            break;
+        }
+        if let Some(ref mut ends) = ordered_ends {
+            ends.push(last_uid);
+        }
+        prev_end = Some(last_uid);
+    }
+
+    let tombstoned = db.tombstoned_uploads();
+    let has_tombstones = !tombstoned.is_empty();
+
+    let locate_uid = |hand_uid: u64| -> Option<(usize, u32)> {
+        let check_seg = |si: usize| -> Option<(usize, u32)> {
+            let (first_uid, last_uid) = seg_ranges[si]?;
+            if hand_uid < first_uid || hand_uid > last_uid {
+                return None;
+            }
+            let hands = segments[si].hands();
+            let dense_idx = (hand_uid - first_uid) as usize;
+            let local_idx = if last_uid - first_uid == (hands.len().saturating_sub(1)) as u64
+                && hands.get(dense_idx).is_some_and(|h| h.hand_uid == hand_uid)
+            {
+                dense_idx
+            } else if let Ok(idx) = hands.binary_search_by_key(&hand_uid, |h| h.hand_uid) {
+                idx
+            } else {
+                return None;
+            };
+            let hand = &hands[local_idx];
+            if has_tombstones && tombstoned.contains(&hand.upload_id) {
+                return None;
+            }
+            Some((si, local_idx as u32))
+        };
+
+        if let Some(ref ends) = ordered_ends {
+            let si = ends.partition_point(|&end| end < hand_uid);
+            if si < segments.len() {
+                return check_seg(si);
+            }
+            return None;
+        }
+        for si in (0..segments.len()).rev() {
+            if let Some(hit) = check_seg(si) {
+                return Some(hit);
+            }
+        }
+        None
+    };
+
+    let mut uid_to_slot: Vec<Option<usize>> = Vec::with_capacity(uids.len());
+    let mut loc_to_slot: HashMap<(usize, u32), usize> = HashMap::with_capacity(uids.len());
+    let mut by_seg: BTreeMap<usize, Vec<(usize, u32)>> = BTreeMap::new();
+    let mut n_unique = 0usize;
+
+    for &uid in uids {
+        if let Some((si, local_idx)) = locate_uid(uid) {
+            let slot = *loc_to_slot.entry((si, local_idx)).or_insert_with(|| {
+                let id = n_unique;
+                n_unique += 1;
+                by_seg.entry(si).or_default().push((id, local_idx));
+                id
+            });
+            uid_to_slot.push(Some(slot));
+        } else {
+            uid_to_slot.push(None);
+        }
+    }
+
+    if n_unique == 0 {
+        return Ok(Vec::new());
+    }
+
+    let apply_overlays = db.has_overlays();
+    let overlays = db.card_overlay_view();
+
+    struct DecodedPreviewHand {
+        slot: usize,
+        hand: HandRec,
+        focus: Option<PlayerHandRec>,
+        final_pot: i64,
+    }
+
+    let decode_segment = |(si, seg_reqs): (usize, Vec<(usize, u32)>)| -> ApiResult<Vec<DecodedPreviewHand>> {
+        let seg = &segments[si];
+        let hands = seg.hands();
+        let n_req = seg_reqs.len();
+
+        // 1. Grouped event-block pass: decompress each Zstd event block AT MOST ONCE.
+        let mut final_pots = vec![0i64; n_req];
+        if !seg.is_v2() {
+            for (req_i, &(_, local_idx)) in seg_reqs.iter().enumerate() {
+                let hand = &hands[local_idx as usize];
+                final_pots[req_i] = compute_hand_preview_final_pot(hand, seg.hand_events(hand));
+            }
+        } else {
+            let mut ev_order: Vec<(usize, usize, u32)> = seg_reqs
+                .iter()
+                .enumerate()
+                .map(|(req_i, &(_, local_idx))| {
+                    (seg.event_block_for_hand_idx(local_idx), req_i, local_idx)
+                })
+                .collect();
+            ev_order.sort_unstable_by_key(|&(blk, _, local_idx)| (blk, local_idx));
+
+            let mut ev_buf: Vec<EventV2Rec> = Vec::new();
+            let mut cur_blk: Option<(usize, u64, usize)> = None;
+            for (blk_idx, req_i, local_idx) in ev_order {
+                let hand = &hands[local_idx as usize];
+                if hand.event_count == 0 {
+                    final_pots[req_i] = compute_hand_preview_final_pot(hand, &[]);
+                    continue;
+                }
+                if cur_blk.is_none_or(|(b, _, _)| b != blk_idx) {
+                    cur_blk = seg
+                        .read_event_block_into(blk_idx, &mut ev_buf)?
+                        .map(|(_, _, base_off, len)| (blk_idx, base_off, len));
+                }
+                let sliced = cur_blk.and_then(|(_, base_off, ev_len)| {
+                    if hand.event_offset < base_off {
+                        return None;
+                    }
+                    let rel_start = (hand.event_offset - base_off) as usize;
+                    let rel_end = rel_start.checked_add(hand.event_count as usize)?;
+                    if rel_end <= ev_len {
+                        ev_buf.get(rel_start..rel_end)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(evs) = sliced {
+                    final_pots[req_i] = compute_hand_preview_final_pot(hand, evs);
+                } else {
+                    let evs = seg.read_hand_events(hand)?;
+                    final_pots[req_i] = compute_hand_preview_final_pot(hand, &evs);
+                }
+            }
+        }
+
+        // 2. Grouped player-block pass: decompress each Zstd player block AT MOST ONCE.
+        // STAGE-B HOOK (WS1): swap to `seg.read_player_positions_ephemeral` or `seg.hand_seats_hot()`.
+        let mut hand_players: Vec<Vec<PlayerHandRec>> = Vec::with_capacity(n_req);
+        if !seg.is_v2() {
+            for &(_, local_idx) in &seg_reqs {
+                hand_players.push(seg.hand_players(local_idx));
+            }
+        } else if let Some((offsets, positions)) = seg.hand_players_index() {
+            const EPHEMERAL_CACHE_SAFE_MAX: usize = 63;
+            let n_hands = seg.header().n_hands as usize;
+            let mut needed_blocks: HashSet<usize> = HashSet::new();
+            let mut valid_spans = true;
+            for &(_, local_idx) in &seg_reqs {
+                let idx = local_idx as usize;
+                if idx >= n_hands {
+                    valid_spans = false;
+                    break;
+                }
+                let start = offsets[idx] as usize;
+                let end = offsets[idx + 1] as usize;
+                if start > end || end > positions.len() {
+                    valid_spans = false;
+                    break;
+                }
+                for &pos in &positions[start..end] {
+                    needed_blocks.insert((pos as usize) / pd_storage::segment::PLAYER_BLOCK_RECS);
+                }
+            }
+
+            if valid_spans && needed_blocks.len() <= EPHEMERAL_CACHE_SAFE_MAX {
+                let mut block_cache: HashMap<(u32, usize), Vec<PlayerHandRec>> =
+                    HashMap::with_capacity(needed_blocks.len());
+                for &(_, local_idx) in &seg_reqs {
+                    hand_players.push(seg.hand_players_ephemeral_cached(local_idx, &mut block_cache));
+                }
+            } else if valid_spans {
+                // Touching >= 64 distinct player blocks in one segment: single sequential bulk pass
+                // with early stop once all needed blocks are collected (zero redundant decompressions!).
+                let mut block_slots: HashMap<usize, Vec<(usize, usize, usize)>> =
+                    HashMap::with_capacity(needed_blocks.len());
+                let mut slots_opt: Vec<Vec<Option<PlayerHandRec>>> = Vec::with_capacity(n_req);
+                for (req_i, &(_, local_idx)) in seg_reqs.iter().enumerate() {
+                    let idx = local_idx as usize;
+                    let start = offsets[idx] as usize;
+                    let end = offsets[idx + 1] as usize;
+                    let span = &positions[start..end];
+                    slots_opt.push(vec![None; span.len()]);
+                    for (seat_i, &pos) in span.iter().enumerate() {
+                        let p = pos as usize;
+                        let blk = p / pd_storage::segment::PLAYER_BLOCK_RECS;
+                        let rel = p % pd_storage::segment::PLAYER_BLOCK_RECS;
+                        block_slots.entry(blk).or_default().push((req_i, seat_i, rel));
+                    }
+                }
+
+                let mut remaining = block_slots.len();
+                let done_flag = AtomicBool::new(remaining == 0);
+                let mut blk_idx = 0usize;
+                let mut blk_buf = Vec::new();
+                let mut comp_buf = Vec::new();
+                let scan_res = seg.for_each_player_block_bulk_cancellable(
+                    Some(&done_flag),
+                    &mut blk_buf,
+                    &mut comp_buf,
+                    |blk| {
+                        if let Some(entries) = block_slots.get(&blk_idx) {
+                            for &(req_i, seat_i, rel) in entries {
+                                if let Some(&rec) = blk.get(rel) {
+                                    slots_opt[req_i][seat_i] = Some(rec);
+                                }
+                            }
+                            remaining = remaining.saturating_sub(1);
+                            if remaining == 0 {
+                                done_flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        blk_idx += 1;
+                    },
+                );
+                match scan_res {
+                    Ok(()) => {}
+                    Err(pd_storage::StorageError::Cancelled) if remaining == 0 => {}
+                    Err(e) => return Err(e.into()),
+                }
+                for seats in slots_opt {
+                    hand_players.push(seats.into_iter().flatten().collect());
+                }
+            } else {
+                for &(_, local_idx) in &seg_reqs {
+                    hand_players.push(seg.hand_players(local_idx));
+                }
+            }
+        } else {
+            for &(_, local_idx) in &seg_reqs {
+                hand_players.push(seg.hand_players(local_idx));
+            }
+        }
+
+        // 3. Apply live card overlays and select focus seat for each hand.
+        let mut out = Vec::with_capacity(n_req);
+        for (req_i, ((slot, local_idx), mut players)) in
+            seg_reqs.into_iter().zip(hand_players.into_iter()).enumerate()
+        {
+            let mut hand = hands[local_idx as usize];
+            let mut exposed_cnt = 0usize;
+            for p in &mut players {
+                if apply_overlays {
+                    overlays.apply(p);
+                }
+                if p.hole_len > 0 {
+                    exposed_cnt += 1;
+                }
+            }
+            if exposed_cnt >= 2 {
+                hand.flags |= hand_flags::HAS_EXPOSED_CARDS;
+            }
+            let resolved_pid =
+                resolve_target_player_for_players(&players, target_pid, alias_pids);
+            let focus = select_focus_player(&players, resolved_pid).copied();
+            out.push(DecodedPreviewHand {
+                slot,
+                hand,
+                focus,
+                final_pot: final_pots[req_i],
+            });
+        }
+        Ok(out)
+    };
+
+    let seg_batches: Vec<(usize, Vec<(usize, u32)>)> = by_seg.into_iter().collect();
+    let decoded_groups: Vec<Vec<DecodedPreviewHand>> = if seg_batches.len() > 1 {
+        seg_batches
+            .into_par_iter()
+            .map(decode_segment)
+            .collect::<ApiResult<Vec<_>>>()?
+    } else {
+        seg_batches
+            .into_iter()
+            .map(decode_segment)
+            .collect::<ApiResult<Vec<_>>>()?
+    };
+
+    // 4. Batch-resolve all focus player names once.
+    let mut focus_pids: Vec<u64> = Vec::with_capacity(n_unique);
+    for grp in &decoded_groups {
+        for item in grp {
+            if let Some(p) = &item.focus {
+                focus_pids.push(p.player_id);
+            }
+        }
+    }
+    focus_pids.sort_unstable();
+    focus_pids.dedup();
+    let player_names = db.player_names_batch(&focus_pids);
+
+    let mut slot_items: Vec<Option<HandPreviewItemDto>> = vec![None; n_unique];
+    for grp in decoded_groups {
+        for item in grp {
+            let name_opt = item
+                .focus
+                .as_ref()
+                .and_then(|p| player_names.get(&p.player_id).map(|(_, n)| n.as_str()));
+            slot_items[item.slot] = Some(build_hand_preview_item_from_parts(
+                item.hand,
+                item.focus.as_ref(),
+                name_opt,
+                item.final_pot,
+            ));
+        }
+    }
+
+    // 5. Reassemble response in exact requested UID order (preserving duplicates & skipping missing).
+    let mut out = Vec::with_capacity(uids.len());
+    for slot_opt in uid_to_slot {
+        if let Some(slot) = slot_opt {
+            if let Some(dto) = &slot_items[slot] {
+                out.push(dto.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub async fn batch_hand_summaries(
@@ -1460,20 +1871,7 @@ pub async fn batch_hand_summaries(
                 .and_then(|(s, _)| s.explicit_members())
                 .map(|ms| ms.into_iter().map(|m| m.player_id).collect())
             });
-        let mut out = Vec::with_capacity(uids.len());
-        for uid in uids {
-            let Some(stored) = db.get_hand_by_uid(uid)? else {
-                continue;
-            };
-            let resolved_pid =
-                crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
-                    &stored,
-                    target_pid,
-                    alias_pids.as_ref(),
-                );
-            out.push(build_hand_preview_item(&db, &stored, resolved_pid));
-        }
-        Ok(out)
+        load_batch_hand_summaries(&db, &uids, target_pid, alias_pids.as_ref())
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -4027,6 +4425,110 @@ Seat 8: tuktuk1 (button) folded on the Pre-Flop";
             !exported.contains("Dealt to HeroNoCards ["),
             "hidden hero must not fabricate Dealt to:\n{exported}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ws5_batch_hand_summaries_matches_reference_order_duplicates_overlays_and_tombstones() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_ws5_batch_summaries_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = Database::open_or_create(&dir).unwrap();
+
+        let make_hand = |hid: u64, min: u32, hero: &str, v1: &str, v2: &str| {
+            format!(
+                "PokerStars Hand #{hid}:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/05/01 12:{min:02}:00 UTC\n\
+                 Table 'BatchT' 6-max Seat #1 is the button\n\
+                 Seat 1: {hero} ($100.00 in chips)\n\
+                 Seat 2: {v1} ($100.00 in chips)\n\
+                 Seat 3: {v2} ($100.00 in chips)\n\
+                 {v1}: posts small blind $0.50\n\
+                 {v2}: posts big blind $1.00\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to {hero} [Ah Kd]\n\
+                 {hero}: raises $2.00 to $3.00\n\
+                 {v1}: folds\n\
+                 {v2}: calls $2.00\n\
+                 *** FLOP *** [As 7d 2c]\n\
+                 {v2}: checks\n\
+                 {hero}: bets $3.00\n\
+                 {v2}: folds\n\
+                 Uncalled bet ($3.00) returned to {hero}\n\
+                 {hero} collected $6.25 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot $6.50 | Rake $0.25\n\
+                 Board [As 7d 2c]\n\n"
+            )
+        };
+
+        // Ingest across 3 separate segments, tombstone segment 2.
+        let s1: Vec<String> = (0..8u64)
+            .map(|i| make_hand(2000 + i, i as u32, "HeroA", "VillB", "VillC"))
+            .collect();
+        let (c1, q1) = crate::importer::process_hand_chunk(s1, true, 1);
+        db.ingest_hands("seg1.txt", c1, q1).unwrap();
+
+        let s2: Vec<String> = (0..4u64)
+            .map(|i| make_hand(3000 + i, (10 + i) as u32, "HeroA", "VillD", "VillE"))
+            .collect();
+        let (c2, q2) = crate::importer::process_hand_chunk(s2, true, 1);
+        let tomb_rep = db.ingest_hands("seg2_tomb.txt", c2, q2).unwrap();
+
+        let s3: Vec<String> = (0..8u64)
+            .map(|i| make_hand(4000 + i, (20 + i) as u32, "HeroB", "VillC", "VillF"))
+            .collect();
+        let (c3, q3) = crate::importer::process_hand_chunk(s3, true, 1);
+        db.ingest_hands("seg3.txt", c3, q3).unwrap();
+
+        db.rollback_upload(tomb_rep.upload_id).unwrap();
+
+        let all_uids = vec![
+            18, 2, 15, 999_999, 10, 2, 1, 20, 11, 7, 15, 13, 5, 19, 3,
+        ];
+        let vill_c_id = db
+            .resolve_player_id(Room::PokerStars, "VillC")
+            .unwrap()
+            .expect("VillC id");
+        let hero_b_id = db
+            .resolve_player_id(Room::PokerStars, "HeroB")
+            .unwrap()
+            .expect("HeroB id");
+        let alias_set: HashSet<u64> = [vill_c_id, hero_b_id].into_iter().collect();
+
+        for (target_pid, alias_opt) in [
+            (None, None),
+            (Some(vill_c_id), None),
+            (None, Some(&alias_set)),
+        ] {
+            let expected: Vec<HandPreviewItemDto> = all_uids
+                .iter()
+                .filter_map(|&uid| {
+                    let stored = db.get_hand_by_uid(uid).unwrap()?;
+                    let resolved =
+                        crate::handlers_bulochka::resolve_target_player_for_hand_with_alias_pids(
+                            &stored, target_pid, alias_opt,
+                        );
+                    Some(build_hand_preview_item(&db, &stored, resolved))
+                })
+                .collect();
+
+            let actual = load_batch_hand_summaries(&db, &all_uids, target_pid, alias_opt).unwrap();
+            assert_eq!(
+                actual, expected,
+                "batch_hand_summaries must be bit-exact with reference get_hand_by_uid"
+            );
+            // Tombstoned UIDs (10, 11) and missing UID (999_999) must be omitted,
+            // while duplicate UIDs (2, 15) must remain in exact input order!
+            let actual_uids: Vec<u64> = actual.iter().map(|i| i.hand_uid).collect();
+            assert_eq!(actual_uids, vec![18, 2, 15, 2, 1, 20, 7, 15, 13, 5, 19, 3]);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
